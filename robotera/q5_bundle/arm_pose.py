@@ -14,7 +14,6 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 import numpy as np
-from scipy.optimize import least_squares
 
 from control_contract import q5_is_control_ready
 from joint_limits import URDF_PATH
@@ -193,7 +192,7 @@ class Plugin:
                     self._transport = _RosTransport(self._executor, self._on_feedback)
                 except ImportError:
                     pass
-            return self._info()
+            return {"state": "ready" if self._transport is not None else "unavailable"}
 
     def stop(self):
         with self._state_lock:
@@ -657,6 +656,39 @@ def _flange_model(side):
     return tuple(reversed(chain))
 
 
+def _bounded_step(jacobian, residual, lower, upper):
+    """Minimize the linearized residual with box constraints on the joint step."""
+    hessian = jacobian.T @ jacobian
+    gradient = jacobian.T @ residual
+    step = np.zeros_like(gradient)
+    active = np.zeros(len(step), dtype=int)
+    for _ in range(4 * len(step)):
+        free = active == 0
+        direction = np.zeros_like(step)
+        if np.any(free):
+            direction[free] = np.linalg.solve(hessian[np.ix_(free, free)],
+                                              -(gradient + hessian @ step)[free])
+        trial = step + direction
+        below, above = trial < lower, trial > upper
+        if np.any(below | above):
+            fractions = np.full(len(step), np.inf)
+            fractions[below] = (lower[below] - step[below]) / direction[below]
+            fractions[above] = (upper[above] - step[above]) / direction[above]
+            bound = int(np.argmin(fractions))
+            step = np.clip(step + fractions[bound] * direction, lower, upper)
+            active[bound] = -1 if below[bound] else 1
+            step[bound] = lower[bound] if below[bound] else upper[bound]
+            continue
+        step = trial
+        # Release a bound if moving back inside would decrease the cost.
+        violations = active * (gradient + hessian @ step)
+        bound = int(np.argmax(violations))
+        if violations[bound] <= 1e-12:
+            break
+        active[bound] = 0
+    return step
+
+
 class FlangeChain:
     def __init__(self, side, joints):
         self.chain = _flange_model(side)
@@ -703,26 +735,18 @@ class FlangeChain:
             lower = np.maximum(lower, seed - max_delta)
             upper = np.minimum(upper, seed + max_delta)
         initial = np.clip(seed, lower, upper)
-        last_values = last_state = None
-        # Prefer motion near the previous solution in redundant directions.
-        # This also makes the position-only least-squares system full rank.
+        # Regularization favors the previous joint solution and makes the
+        # linearized least-squares system full rank.
         regularization = 0.0005 * np.eye(len(seed))
 
         def state(values):
-            nonlocal last_values, last_state
             if time.monotonic() >= deadline:
                 raise PlanningTimeout("Flange IK exceeded the preflight time budget")
-            if last_values is None or not np.array_equal(values, last_values):
-                last_state = self.forward(values)
-                last_values = values.copy()
-            return last_state
-
-        def residual(values):
-            point, rotation, _ = state(values)
+            point, rotation, jacobian = self.forward(values)
             error = point - target
             joint_bias = regularization @ (values - initial)
             if orientation is None:
-                return np.r_[error, joint_bias]
+                return np.r_[error, joint_bias], np.vstack((jacobian[:3], regularization))
             relative = rotation @ orientation.T
             angle = _rotation_angle(relative)
             angular = quaternion_from_matrix(relative)
@@ -730,18 +754,29 @@ class FlangeChain:
                 angular = -angular
             axis_norm = np.linalg.norm(angular[:3])
             rotation_error = angular[:3] * (angle / axis_norm) if axis_norm else np.zeros(3)
-            return np.r_[error, 0.25 * rotation_error, joint_bias]
+            return (np.r_[error, 0.25 * rotation_error, joint_bias],
+                    np.vstack((jacobian[:3], 0.25 * jacobian[3:], regularization)))
 
-        def position_jacobian(values):
-            return np.vstack((state(values)[2][:3], regularization))
+        values = initial
+        residual, jacobian = state(values)
+        for _ in range(40):
+            step = _bounded_step(jacobian, residual, np.maximum(lower - values, -0.3),
+                                 np.minimum(upper - values, 0.3))
+            if np.linalg.norm(step, ord=np.inf) <= 1e-8:
+                break
+            cost = residual @ residual
+            for scale in (1.0, 0.5, 0.25, 0.125, 0.0625):
+                trial = np.clip(values + scale * step, lower, upper)
+                trial_residual, trial_jacobian = state(trial)
+                if trial_residual @ trial_residual < cost:
+                    values, residual, jacobian = trial, trial_residual, trial_jacobian
+                    break
+            else:
+                break
 
-        fit = least_squares(residual, initial, bounds=(lower, upper), method="trf",
-                            jac=position_jacobian if orientation is None else "2-point",
-                            max_nfev=110, ftol=1e-8, xtol=1e-9, gtol=1e-10)
-        point, rotation, _ = state(fit.x)
-        position_ok = np.linalg.norm(point - target) <= 0.00002
-        if position_ok and (orientation is None or _rotation_angle(rotation @ orientation.T) <= 0.0002):
-            return fit.x
+        position_ok = np.linalg.norm(residual[:3]) <= 0.00002
+        if position_ok and (orientation is None or np.linalg.norm(residual[3:6]) <= 0.00005):
+            return values
         raise InvalidPath("Q5 flange IK did not converge within joint limits")
 
 

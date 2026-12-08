@@ -30,7 +30,6 @@ ENV PYTHONUNBUFFERED=1
 # above and are absent from the final image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-numpy \
-    python3-scipy \
     python3-pil \
     ffmpeg \
     openssh-client \
