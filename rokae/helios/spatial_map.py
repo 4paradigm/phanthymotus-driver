@@ -340,7 +340,7 @@ class HeliosSpatialMap:
             self.maps(refresh=True)
             with self._lock:
                 self._publish()
-            return self._info("ready")
+            return self._info("running" if action == "start" else "ready")
         raise ValueError(f"Unknown action: {action}")
 
     def _enable(self, key):

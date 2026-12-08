@@ -61,6 +61,11 @@ def test_g1_card_contracts(g1_spatial):
     for key in ("speed", "mode"):
         # Helios documents the supported VMR policy in these field descriptions.
         expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
+    for action in ("navigate_to_tag", "navigate_to_pose"):
+        # Helios also exposes the optional timeout to per-action canvas and LLM tools.
+        params = expected["inputSchema"]["x-action-params"][action]["params"]
+        if "stall_timeout" not in params:
+            params.append("stall_timeout")
     assert control == expected
 
 
@@ -279,7 +284,8 @@ def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
     assert control("tag_place", name="desk")["status"] == "tagged"
 
     sensor._cloud_message, sensor._map_publisher = SimpleNamespace, Mock()
-    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "ready"
+    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "running"
+    assert bundle.dispatch(sensor.PREFIX, {"action": "refresh"})["state"] == "ready"
     wait_for(lambda: (sensor._tick(), sensor.cloud.points)[1] == struct.pack("<fff", 4, 5, 6))
     assert fetch.call_count == 1
 
