@@ -56,7 +56,17 @@ def test_g1_card_contracts(g1_spatial):
     from unitree.g1.controlled_spatial_map import ControlledSpatialMapPlugin
     view, control = DriverBundle([HeliosSpatialMap({}, namespace="robot")]).get_all_tools()
     ref_view = SimpleNamespace(PREFIX="controlled_spatial_map", _map_topic="/robot/controlled_spatial/map")
-    assert view == ControlledSpatialMapPlugin.get_tool(ref_view)
+    expected_view = ControlledSpatialMapPlugin.get_tool(ref_view)
+    actions = view["inputSchema"].pop("x-action-params")
+    assert list(actions) == expected_view["inputSchema"]["properties"]["action"]["enum"]
+    for action, meta in actions.items():
+        if action in ("select_map", "record_cloud"):
+            assert meta["params"] == (["map_name", "overwrite"] if action == "record_cloud" else ["map_name"])
+            assert meta["required"] == ["map_name"]
+        else:
+            assert meta["params"] == meta.get("required", []) == []
+    expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
+    assert view == expected_view
     expected = g1_spatial._tool_def(None)
     for key in ("speed", "mode"):
         # Helios documents the supported VMR policy in these field descriptions.

@@ -56,10 +56,21 @@ class HeliosSpatialMap:
         self._last_read = self._next_attempt = 0.0
 
     def get_tool(self) -> dict:
-        actions = ["start", "stop", "info", "refresh", "select_map", "list_maps", "save_cloud", "record_cloud", "stop_record_cloud"]
-        schema = {"type": "object", "properties": {
-            "action": {"type": "string", "enum": actions, "description": "Optional map-view control action"},
-            "map_name": {"type": "string", "description": "Map name for select_map"},
+        actions = {
+            "start": {"params": [], "description": "Start the map preview"},
+            "stop": {"params": [], "description": "Stop the map preview"},
+            "info": {"params": [], "description": "Show preview and recording status"},
+            "refresh": {"params": [], "description": "Refresh the map catalog and preview"},
+            "select_map": {"params": ["map_name"], "required": ["map_name"], "description": "Select a map to preview"},
+            "list_maps": {"params": [], "description": "List available maps and their tags"},
+            "save_cloud": {"params": [], "description": "Save the current preview cloud"},
+            "record_cloud": {"params": ["map_name", "overwrite"], "required": ["map_name"],
+                             "description": "Record a preview cloud under the given map name"},
+            "stop_record_cloud": {"params": [], "description": "Stop recording and save the preview cloud"},
+        }
+        schema = {"type": "object", "x-action-params": actions, "properties": {
+            "action": {"type": "string", "enum": list(actions), "description": "Optional map-view control action"},
+            "map_name": {"type": "string", "description": "Map name for select_map or record_cloud"},
             "overwrite": {"type": "boolean", "description": "Whether record_cloud may overwrite an existing cached cloud"},
         }}
         return tool(self.PREFIX, "sensor", "Controlled spatial map view — saved maps, tags, live robot pose, "
