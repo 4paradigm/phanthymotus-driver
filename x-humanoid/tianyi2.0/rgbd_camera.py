@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from array import array
 from copy import copy, deepcopy
 import json
+import math
 import os
 import queue
 import threading
@@ -530,13 +531,16 @@ class RgbdCameraPlugin:
             self._imu(kind, msg)
 
     def _imu_extrinsics(self, msg):
-        from rclpy.time import Time
+        time_cls = getattr(self, '_rclpy_time_cls', None)
+        if time_cls is None:
+            from rclpy.time import Time as time_cls
+            self._rclpy_time_cls = time_cls
         frame = msg.header.frame_id
         if not frame:
             raise ValueError('camera motion frame is missing')
         # Each motion stream has its own real frame and capture timestamp.
         transform = self.imu_buffer.lookup_transform(
-            self.geometry['frame_id'], frame, Time.from_msg(msg.header.stamp))
+            self.geometry['frame_id'], frame, time_cls.from_msg(msg.header.stamp))
         if (transform.header.frame_id != self.geometry['frame_id'] or
                 transform.child_frame_id != frame):
             raise ValueError('camera motion TF frame mismatch')
@@ -549,7 +553,7 @@ class RgbdCameraPlugin:
         try:
             t = transform.transform.translation
             translation = [float(t.x), float(t.y), float(t.z)]
-            if not np.isfinite(translation).all():
+            if not all(math.isfinite(v) for v in translation):
                 raise ValueError('nonfinite camera motion TF translation')
         except (AttributeError, TypeError, ValueError):
             translation = None
@@ -575,7 +579,7 @@ class RgbdCameraPlugin:
                 if not msg.header.frame_id:
                     raise ValueError('camera motion frame is missing')
                 vector = getattr(msg, 'angular_velocity' if kind == 'gyro' else 'linear_acceleration')
-                if not np.isfinite([vector.x, vector.y, vector.z]).all():
+                if not (math.isfinite(vector.x) and math.isfinite(vector.y) and math.isfinite(vector.z)):
                     raise ValueError('nonfinite camera motion measurement')
                 if kind == 'gyro' and stamp <= self.imu_last_stamp:
                     raise ValueError('nonmonotonic camera gyro capture stamp')
@@ -619,10 +623,13 @@ class RgbdCameraPlugin:
                     now = self.sub_node.get_clock().now().nanoseconds
                     if any(not -50_000_000 <= now-s <= 500_000_000 for s in (gyro_stamp, accel_stamp)):
                         raise ValueError('camera motion capture became stale during TF processing')
-                    from std_msgs.msg import String
+                    str_cls = getattr(self, '_std_string_cls', None)
+                    if str_cls is None:
+                        from std_msgs.msg import String as str_cls
+                        self._std_string_cls = str_cls
                     if self._publishes('imu', gyro_stamp):
                         self.imu_publication_attempts += 1
-                        if self.imu_pub.publish(String(data=json.dumps(packet, allow_nan=False))) is False:
+                        if self.imu_pub.publish(str_cls(data=json.dumps(packet, allow_nan=False))) is False:
                             raise RuntimeError('IMU bridge write failed')
                         if self.imu_last_stamp:
                             self.imu_max_capture_gap_ns = max(self.imu_max_capture_gap_ns, gyro_stamp-self.imu_last_stamp)
@@ -838,17 +845,24 @@ class RgbdCameraPlugin:
         if (image.width <= 0 or image.height <= 0 or image.step < image.width * bpp
                 or len(image.data) != image.height * image.step):
             return None
-        pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * bpp]
         output = CompressedImage()
         output.header = deepcopy(image.header)
         g = self.geometry
         if kind == 'color':
             if image.encoding not in ('rgb8', 'bgr8'):
                 return None
+            pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * bpp]
             rgb = pixels.reshape(image.height, image.width, 3)
             if image.encoding == 'rgb8':
                 rgb = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            rectified = cv2.remap(rgb, g['color_x'], g['color_y'], cv2.INTER_LINEAR)
+            cmaps = g.get('_color_maps')
+            if cmaps is None:
+                if hasattr(cv2, 'convertMaps') and hasattr(cv2, 'CV_16SC2'):
+                    cmaps = cv2.convertMaps(g['color_x'], g['color_y'], cv2.CV_16SC2)
+                else:
+                    cmaps = (g['color_x'], g['color_y'])
+                g['_color_maps'] = cmaps
+            rectified = cv2.remap(rgb, cmaps[0], cmaps[1], cv2.INTER_LINEAR)
             ok, jpg = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 90])
             if not ok:
                 raise ValueError('RGB-D color encoding failed')
@@ -856,8 +870,31 @@ class RgbdCameraPlugin:
         else:
             if image.encoding != '16UC1' or image.is_bigendian:
                 return None
-            z16 = pixels.copy().view('<u2').reshape(image.height, image.width)
-            metric = cv2.remap(z16, g['depth_x'], g['depth_y'], cv2.INTER_NEAREST)
+            if image.step == image.width * 2:
+                z16 = np.frombuffer(image.data, dtype='<u2').reshape(image.height, image.width)
+            else:
+                pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * 2]
+                z16 = np.ascontiguousarray(pixels).view('<u2').reshape(image.height, image.width)
+            depth_identity = g.get('_depth_identity')
+            if depth_identity is None:
+                dx, dy = g['depth_x'], g['depth_y']
+                depth_identity = (
+                    dx.shape == (480, 640)
+                    and float(np.max(np.abs(dx - np.arange(640, dtype=np.float32)))) < 1e-4
+                    and float(np.max(np.abs(dy - np.arange(480, dtype=np.float32)[:, None]))) < 1e-4
+                )
+                g['_depth_identity'] = depth_identity
+            if depth_identity and z16.shape == (480, 640):
+                metric = z16
+            else:
+                dmaps = g.get('_depth_maps')
+                if dmaps is None:
+                    if hasattr(cv2, 'convertMaps') and hasattr(cv2, 'CV_16SC2'):
+                        dmaps = cv2.convertMaps(g['depth_x'], g['depth_y'], cv2.CV_16SC2, nninterpolation=True)
+                    else:
+                        dmaps = (g['depth_x'], g['depth_y'])
+                    g['_depth_maps'] = dmaps
+                metric = cv2.remap(z16, dmaps[0], dmaps[1], cv2.INTER_NEAREST)
             output.format = '16UC1; compressedDepth zlib'
             output.data = array('B', zlib_compress(metric.astype('<u2', copy=False).tobytes(), 1))
         return output

@@ -87,6 +87,7 @@ class BodyMountSource:
         self._closed = False
         self._setup_reason = None
         self._tf_setup_reason = None
+        self._using_static_fallback = False
         self.reset()
         try:
             from std_msgs.msg import String
@@ -100,6 +101,7 @@ class BodyMountSource:
                 # Only wake the publisher here. Never write to a bridge socket
                 # from the native TF listener's callback.
                 def wake_pending():
+                    self._using_static_fallback = False
                     if self._pending:
                         self._tf_updated.set()
 
@@ -149,7 +151,7 @@ class BodyMountSource:
         Call outside camera locks: the TF listener shares its image executor.
         The delivery wait does not change the synchronization or error budget.
         """
-        if self._closed or self.buffer is None:
+        if self._closed or self.buffer is None or self._using_static_fallback:
             return
         try:
             from rclpy.time import Time
@@ -261,6 +263,7 @@ class BodyMountSource:
             if self.buffer is not None:
                 try:
                     packet['matrix'] = self._lookup(packet)
+                    self._using_static_fallback = False
                 except Exception as tf_error:
                     if 'extrapolation into the future' in str(tf_error).lower() or self.fixed_matrix is None:
                         raise
@@ -268,11 +271,13 @@ class BodyMountSource:
                     self._pending.clear()
                     packet['matrix'] = deepcopy(self.fixed_matrix)
                     packet['source'] = 'static_fallback'
+                    self._using_static_fallback = True
             elif self.fixed_matrix is not None:
                 self._last_measurement = None
                 self._pending.clear()
                 packet['matrix'] = deepcopy(self.fixed_matrix)
                 packet['source'] = 'static_fallback'
+                self._using_static_fallback = True
             else:
                 raise RuntimeError(self._tf_setup_reason or 'body mount tf2_ros unavailable')
         except Exception as error:
@@ -310,6 +315,7 @@ class BodyMountSource:
         with self._lock:
             self._last_measurement = None
             self._pending = OrderedDict()
+            self._using_static_fallback = False
             self.epoch = uuid.uuid4().hex
             self._stamp_ns = None
             self._reason = self._setup_reason or 'waiting for capture-time body-camera TF'

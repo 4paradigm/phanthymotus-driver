@@ -757,12 +757,14 @@ class StatePlugin:
                 "is_power_on": msg.is_power_on.data,
             }
 
-    _force_last_pub = 0
+    _force_last_left = 0.0
+    _force_last_right = 0.0
 
     def _on_force_left(self, msg):
-        now = time.time()
-        if now - self._force_last_pub < 0.2:  # 5Hz throttle
+        now = time.monotonic()
+        if now - self._force_last_left < 0.2:  # 5Hz throttle
             return
+        self._force_last_left = now
         with self._lock:
             self._force_left = {
                 "fx": msg.wrench.force.x,
@@ -774,6 +776,10 @@ class StatePlugin:
             }
 
     def _on_force_right(self, msg):
+        now = time.monotonic()
+        if now - self._force_last_right < 0.2:  # 5Hz throttle
+            return
+        self._force_last_right = now
         with self._lock:
             self._force_right = {
                 "fx": msg.wrench.force.x,
@@ -1636,6 +1642,15 @@ class CameraSnapshotPlugin:
         with self._frame_lock:
             self._latest_frame = msg
 
+    def _wait_for_frame(self, timeout: float = 2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._frame_lock:
+                frame = self._latest_frame
+            if frame is not None or time.monotonic() >= deadline or not self._running:
+                return frame
+            time.sleep(0.02)
+
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
             try:
@@ -1677,11 +1692,15 @@ class CameraSnapshotPlugin:
                 stem = self._file_stem(args, "video_name") or self._default_stem("VID")
             except ValueError as e:
                 return {"error": str(e)}
+            if not self._running:
+                try:
+                    self.start()
+                except Exception as e:
+                    return {"error": f"camera snapshot initialization failed: {e}"}
             with self._recording_lock:
                 if self._recording_thread and self._recording_thread.is_alive():
                     return {"error": f"recording already active: {Path(self._recording_path).name}"}
-                with self._frame_lock:
-                    first = self._latest_frame
+                first = self._wait_for_frame()
                 if first is None:
                     return {"error": "no camera frame received yet"}
                 path = self._native_dir / f"{stem}.mp4"
@@ -1720,8 +1739,7 @@ class CameraSnapshotPlugin:
                     self.start()
                 except Exception as e:
                     return {"error": f"camera snapshot initialization failed: {e}"}
-            with self._frame_lock:
-                first = self._latest_frame
+            first = self._wait_for_frame()
             if first is None:
                 return {"error": "no camera frame received yet"}
             writer = None
@@ -1762,8 +1780,7 @@ class CameraSnapshotPlugin:
             except Exception as e:
                 return {"error": f"camera snapshot initialization failed: {e}"}
 
-        with self._frame_lock:
-            msg = self._latest_frame
+        msg = self._wait_for_frame()
         if msg is None:
             return {
                 "error": "no camera frame received yet",

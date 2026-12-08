@@ -523,3 +523,25 @@ def test_tianyi_nominal_fallback_matrix_is_orthonormal_and_accepted_by_navi_capt
             assert sample[key] == declared[key]
         assert sample['status'] == 'available'
 
+
+def test_static_fallback_skips_tf_wait_until_live_tf_arrives(source, monkeypatch):
+    mount, node = source
+    fixed = [[1., 0., 0., .1], [0., 1., 0., .2], [0., 0., 1., 1.5], [0., 0., 0., 1.]]
+    mount.fixed_matrix = fixed
+    waits = []
+    monkeypatch.setitem(sys.modules, 'rclpy.duration', NS(Duration=lambda **kw: NS(**kw)))
+    monkeypatch.setattr(mount.buffer, 'can_transform', lambda *a, **kw: waits.append(kw['timeout'].seconds) or False, raising=False)
+    mount.buffer.failure = LookupError('no live tf')
+
+    # First publish falls back to static_fallback and arms the skip flag.
+    assert mount.publish(100) is True
+    assert node.messages[-1]['source'] == 'static_fallback'
+    mount.wait_for_capture(200, timeout_s=.04)
+    assert waits == [], 'wait_for_capture must not block 40ms/frame while on static_fallback'
+
+    # Once live TF arrives, CaptureBuffer.set_transform clears the skip flag.
+    mount.buffer.set_transform(transform(), 'tf')
+    mount.wait_for_capture(300, timeout_s=.04)
+    assert waits == [.04]
+
+
