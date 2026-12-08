@@ -193,7 +193,7 @@ import yaml  # noqa: E402
 
 import device  # noqa: E402
 import main  # noqa: E402
-from skill_state import protobuf_payload  # noqa: E402
+from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber, protobuf_payload  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
@@ -4123,6 +4123,24 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(charging.dispatch("charge_start", {})["auto_charging"], "unavailable")
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
+    def test_auto_charging_lifecycle_stop_returns_idle_while_cancellation_is_pending(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self._charging_status("Navigating")
+            self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
+            calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+            self.assertEqual([body["command"] for _, body in calls],
+                             ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+            notify.assert_not_called()
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "cancelled", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
+
     def test_auto_charging_aimrt_mqtt_packet_unwraps_status(self):
         metadata = b"\x0c\x00aimrt-pub_ts\x03\x00123"
         payload = b"\x08\x02\x30\x01"
@@ -4132,6 +4150,26 @@ class RpcDispatchTests(unittest.TestCase):
             protobuf_payload(frame[:7])
         with self.assertRaisesRegex(ValueError, "payload"):
             protobuf_payload(frame[:-len(payload)])
+
+    def test_auto_charging_invalid_mqtt_payload_does_not_refresh_status(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+
+        def decode(payload):
+            if payload != b"\x30\x01":
+                raise ValueError("could not decode SkillPilotState")
+            self._charging_status("Idle")
+
+        subscriber = SkillStateSubscriber.__new__(SkillStateSubscriber)
+        subscriber._on_payload = decode
+        subscriber._logged_invalid = False
+        message = types.SimpleNamespace(topic=SKILL_STATE_TOPIC, retain=False, payload=b"\x02pb\x00\x30\x01")
+        subscriber._receive(None, None, message)
+        self.assertEqual(charging.dispatch("state", {}), {"auto_charging": "AutoChargingState_Idle"})
+        self.nodes._skill_status_received_at -= 6
+
+        message.payload = b"\x02pb\x00\x30"
+        subscriber._receive(None, None, message)
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
 
     def test_auto_charging_timeout_stops_before_reporting_error(self):
         charging = find_plugin(self.plugins, "auto_charging")

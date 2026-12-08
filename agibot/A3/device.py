@@ -5727,7 +5727,10 @@ class AutoChargingPlugin:
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
-        if action in ("stop", "interrupt_charge"):
+        if action == "stop":
+            self.stop()
+            return {"state": "idle"}
+        if action == "interrupt_charge":
             return self._stop_charge(active_only=True)
         if action == "info":
             return {"state": "ready"}
