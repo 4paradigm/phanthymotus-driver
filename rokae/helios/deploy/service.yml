@@ -39,6 +39,7 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw
     # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
   environment:
@@ -50,6 +51,7 @@ rokae-helios:
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
+    - PHANTHY_CHANNEL_OUTPUT_DIR=${PHANTHY_CHANNEL_OUTPUT_DIR:-}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
   logging:

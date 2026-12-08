@@ -8,15 +8,42 @@ import threading
 
 from common.camera_info import build
 from common.vendor_runtime import action_schema, tool
-from .camera_capture import SOURCES, CameraCapture, output_size
+from .camera_capture import SOURCES, CameraSources, output_size
 
 
 # Letters first, then letters/digits; "-" only between them, never doubled: maps
 # one-to-one onto a valid ROS 2 token (no "__", no leading digit) by "-" -> "_".
 READABLE_INSTANCE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*")
 
+DEFAULT_CAMERA = "chest_rgb"
+
+
+def camera_instance_tool(definition):
+    definition["multiInstance"] = True
+    definition["configSchema"] = {"type": "object", "properties": {
+        "camera": {"type": "string", "description": "Camera", "scope": "instance",
+                   "default": DEFAULT_CAMERA, "oneOf": [
+                       {"const": name, "title": source["label"]} for name, source in SOURCES.items()]},
+    }}
+    return definition
+
+
+def camera_instance_id(args, *, required=False):
+    value = args.get("instance_id", "")
+    if not isinstance(value, str) or len(value) > 128 or value != value.strip() or (required and not value):
+        raise ValueError("instance_id is required and must be at most 128 characters")
+    return value
+
+
+def selected_camera(args, default):
+    source_id = args.get("camera", default)
+    if not isinstance(source_id, str) or source_id not in SOURCES:
+        raise ValueError("Unknown Helios camera")
+    return source_id
+
+
 class RosCameraStream:
-    def __init__(self, ros2, namespace, source_id, source, fps):
+    def __init__(self, ros2, source_id, cameras):
         from rclpy.node import Node
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
         from sensor_msgs.msg import CompressedImage
@@ -30,7 +57,9 @@ class RosCameraStream:
             self._frame_id = f"helios_{source_id}_color_optical_frame"
             self._qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                                   history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
-            self.capture = CameraCapture(source, self._publish, fps)
+            self._cameras = cameras
+            self._source_id = source_id
+            self.capture = None
             ros2.executor_core.add_node(self.node)
         except Exception:
             self.node.destroy_node()
@@ -58,10 +87,12 @@ class RosCameraStream:
                 self.node.destroy_publisher(publisher)
 
     def start(self):
-        self.capture.start()
+        self.capture = self._cameras.acquire(self._source_id, self._publish)
 
     def stop(self):
-        self.capture.stop()
+        if self.capture is not None:
+            self._cameras.release(self._source_id, self._publish)
+            self.capture = None
         self._ros2.executor_core.remove_node(self.node)
         self.node.destroy_node()
 
@@ -71,24 +102,24 @@ class RosCameraStream:
 
 class HeliosCamera:
     PREFIX = "camera"
+    TOOL_NAME = "camera_rgb"
 
-    def __init__(self, config, namespace="rokae_helios", ros2=None, *, stream_factory=None):
+    def __init__(self, config, namespace="rokae_helios", ros2=None, *, cameras=None, stream_factory=None):
         self._ros2 = ros2
         self._namespace = namespace
-        self._fps = config.get("camera_publish_fps", 15)
-        if isinstance(self._fps, bool) or not isinstance(self._fps, int) or not 1 <= self._fps <= 15:
-            raise ValueError("camera_publish_fps must be an integer from 1 to 15")
+        cameras = cameras if cameras is not None else CameraSources(config)
+        self._fps = cameras.fps
         if not re.fullmatch(r"[a-zA-Z0-9_]+", namespace):
             raise ValueError("invalid camera namespace")
         self._factory = stream_factory or (
-            lambda source_id: RosCameraStream(ros2, namespace, source_id, SOURCES[source_id], self._fps))
+            lambda source_id: RosCameraStream(ros2, source_id, cameras))
         self._lock = threading.RLock()
         self._configs = {}
         self._active = {}  # instance -> source; multiple instances may share a producer.
         self._streams = {}
 
     def get_tools(self):
-        definition = tool("camera_rgb", "sensor",
+        definition = tool(self.TOOL_NAME, "sensor",
                           "Helios RGB camera — JPEG with the standard Unitree camera view and FPS. "
                           "Choose one of five upper-body colour cameras: chest, head, head-front fisheye, head-rear-left fisheye, head-rear-right fisheye. "
                           "Capture starts on demand; no robot or obstacle-perception control.",
@@ -96,13 +127,7 @@ class HeliosCamera:
                                          "stop": ([], "Release this card's RGB stream"),
                                          "info": ([], "Camera sources, live status and optical metadata")}, {}),
                           topic_out=[{"format": "image/jpeg", "desc": "RGB JPEG stream"}])
-        definition["multiInstance"] = True
-        definition["configSchema"] = {"type": "object", "properties": {
-            "camera": {"type": "string", "description": "Camera", "scope": "instance",
-                       "default": "chest_rgb", "oneOf": [
-                           {"const": name, "title": source["label"]} for name, source in SOURCES.items()]},
-        }}
-        return [definition]
+        return [camera_instance_tool(definition)]
 
     def start(self):
         pass  # Driver startup must not open cameras not requested by a canvas card.
@@ -114,19 +139,6 @@ class HeliosCamera:
             self._streams.clear()
             self._active.clear()
 
-    @staticmethod
-    def _instance(args, *, required=False):
-        value = args.get("instance_id", "")
-        if not isinstance(value, str) or len(value) > 128 or (required and not value):
-            raise ValueError("instance_id is required and must be at most 128 characters")
-        return value
-
-    def _source(self, instance, args):
-        source_id = args.get("camera", self._configs.get(instance, "chest_rgb"))
-        if not isinstance(source_id, str) or source_id not in SOURCES:
-            raise ValueError("Unknown Helios camera")
-        return source_id
-
     def _topic(self, instance):
         # One topic per card, stable when the card switches camera, so Core's
         # subscription stays valid. Core card ids (card-mwvl5yh15sat) only use ASCII
@@ -134,11 +146,11 @@ class HeliosCamera:
         # convention as the G1/Go2 external cameras (card_mwvl5yh15sat). Any other id is
         # hashed under a separate "id/" level, so the two forms can never collide.
         if not instance:
-            return f"/{self._namespace}/camera/preview/rgb"
+            return f"/{self._namespace}/{self.PREFIX}/preview/rgb"
         if READABLE_INSTANCE.fullmatch(instance):
-            return f"/{self._namespace}/camera/{instance.replace('-', '_')}/rgb"
+            return f"/{self._namespace}/{self.PREFIX}/{instance.replace('-', '_')}/rgb"
         digest = hashlib.sha256(instance.encode()).hexdigest()[:24]
-        return f"/{self._namespace}/camera/id/h{digest}/rgb"
+        return f"/{self._namespace}/{self.PREFIX}/id/h{digest}/rgb"
 
     def _release(self, instance):
         previous = self._active.pop(instance, None)
@@ -196,11 +208,11 @@ class HeliosCamera:
                             for key, value in SOURCES.items()]}
 
     def dispatch(self, action, args):
-        if args.get("_tool_name", "camera_rgb") != "camera_rgb":
+        if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:
             return None
         with self._lock:
-            instance = self._instance(args, required=action in ("start", "stop", "config"))
-            source_id = self._source(instance, args)
+            instance = camera_instance_id(args, required=action in ("start", "stop", "config"))
+            source_id = selected_camera(args, self._configs.get(instance, DEFAULT_CAMERA))
             if action == "info":
                 # Report the source actually in use, including during a failed switch.
                 return self._info(instance, self._active.get(instance, source_id))

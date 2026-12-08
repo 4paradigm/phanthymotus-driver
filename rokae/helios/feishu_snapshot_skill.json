@@ -1,0 +1,8 @@
+{
+  "slug": "helios-feishu-snapshot",
+  "name": "Helios 拍照回传飞书",
+  "oneLiner": "将 Helios 本次拍摄的 JPG 或录制的 MP4 作为附件回复到飞书原会话。",
+  "version": "1.1.0",
+  "requiredTools": ["vision_capture", "channel_reply"],
+  "instruction": "仅在飞书会话中收到用户明确的拍照或录像回传请求时执行。拍照调用 Helios 的 vision_capture.capture_image，收到 state=captured 后发送；录像调用 vision_capture.record_video，传入用户指定的 duration 或使用默认时长，等本次任务返回最终 state=recorded 后发送。选择配置为目标机位的卡片实例，调用时传该实例的 instance_id。多个实例且机位不明确时，先向用户确认。名称未指定时，省略 image_name 或 video_name。\n发送时使用该会话绑定的 channel_reply，传 action=send、当前触发消息的 source_message_id，以及 files=[{\"path\": \"<本次结果的 channel_reply_path>\"}]。将占位符替换为本次成功结果实际返回的 channel_reply_path，原样传递，保留部署配置的目录映射。\n如果只收到 recording 或没有附件路径，等待本次任务的完成结果；如果任务失败、取消或超时，回复原因。只有 channel_reply 确认附件发送成功后，才告知用户已发回。"
+}

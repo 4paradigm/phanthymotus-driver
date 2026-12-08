@@ -93,7 +93,7 @@ def test_capture_real_subprocess_continuous_frames_and_restart():
     command = [sys.executable, "-u", "-c",
                f"import sys,time\nwhile True:\n sys.stdout.buffer.write(bytes.fromhex('{frame.hex()}')); "
                "sys.stdout.buffer.flush(); time.sleep(.03)"]
-    worker = CameraCapture(SOURCES["chest_rgb"], lambda jpeg, ts: received.append((jpeg, ts)),
+    worker = CameraCapture(SOURCES["chest_rgb"], lambda jpeg, ts: received.append((jpeg, ts)), 15,
                            device_resolver=lambda _: "/dev/fake", command_builder=lambda *_: command)
     try:
         worker.start(timeout=2)
@@ -115,7 +115,7 @@ def test_capture_real_subprocess_continuous_frames_and_restart():
 
 def test_no_frame_timeout_reaps_process_and_fails_start():
     command = [sys.executable, "-u", "-c", "import time; time.sleep(30)"]
-    worker = CameraCapture(SOURCES["chest_rgb"], lambda *_: pytest.fail("unexpected frame"),
+    worker = CameraCapture(SOURCES["chest_rgb"], lambda *_: pytest.fail("unexpected frame"), 15,
                            device_resolver=lambda _: "/dev/fake", command_builder=lambda *_: command,
                            stall_timeout_s=.15)
     with pytest.raises(ValueError, match="stopped producing frames"):
@@ -160,21 +160,31 @@ def test_ros_fanout_receive_stamp_and_detaching_one_subscriber(monkeypatch):
     nodes = []
     ros = SimpleNamespace(ctx_core=object(), executor_core=SimpleNamespace(
         add_node=nodes.append, remove_node=nodes.remove))
-    stream = RosCameraStream(ros, "rokae_helios", "chest_rgb", SOURCES["chest_rgb"], 5)
+    previews = {}
+
+    def acquire(camera, callback):
+        previews[camera] = callback
+        return object()
+
+    def release(camera, callback):
+        assert previews.pop(camera) == callback
+
+    stream = RosCameraStream(ros, "chest_rgb", SimpleNamespace(acquire=acquire, release=release))
+    stream.start()
     stream.attach("a", "/camera/a/rgb")
     stream.attach("b", "/camera/b/rgb")
     first, second = stream._publishers["a"], stream._publishers["b"]
-    stream._publish(header_jpeg(), 1_234_567_890)
+    previews["chest_rgb"](header_jpeg(), 1_234_567_890)
     assert len(first.messages) == len(second.messages) == 1
     assert first.messages[0].header.stamp.sec == 1
     assert first.messages[0].header.stamp.nanosec == 234_567_890
     assert first.messages[0].format == "jpeg"
     stream.detach("a")
-    stream._publish(header_jpeg(), 2_345_678_901)
+    previews["chest_rgb"](header_jpeg(), 2_345_678_901)
     assert len(first.messages) == 1 and len(second.messages) == 2
     assert first in stream.node.destroyed_publishers
     stream.stop()
-    assert not nodes and stream.node.destroyed
+    assert not nodes and not previews and stream.node.destroyed
 
 
 class FakeStream:
