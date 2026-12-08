@@ -1,0 +1,85 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from agibot.A3.loco_servo import LocoServoPlugin, WATCHDOG_MS, ZERO_TWIST
+
+
+class LocoServoReceiveTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.nodes = Mock()
+        self.plugin = LocoServoPlugin(
+            self.nodes, clock=lambda: self.now, wall_clock=lambda: self.now,
+        )
+        reply = self.plugin.dispatch("start", {"input_topic": "/test/velocity"})
+        self.assertEqual(reply["state"], "running")
+        self.receive = self.nodes.core.create_subscription.call_args.args[2]
+        self.tick = self.nodes.robot.create_timer.call_args.args[1]
+        self.addCleanup(self.plugin.stop)
+
+    def command(self, **overrides):
+        command = {
+            "schema": "motus.control/1", "mode": "twist", "dof": 6,
+            "values": [0.1, 0.0, 0.0, 0.0, 0.0, 0.2],
+            "source": "test", "seq": 1, "stamp_ms": self.now,
+            "obs_stamp_ms": self.now, "ttl_ms": 100,
+        }
+        command.update(overrides)
+        return SimpleNamespace(data=json.dumps(command))
+
+    def info(self):
+        return self.plugin.dispatch("info", {})
+
+    def test_valid_command_is_previewed(self):
+        self.receive(self.command())
+        self.assertEqual(self.info()["preview_velocity"], [0.1, 0, 0, 0, 0, 0.2])
+        self.assertEqual(self.info()["last"]["verdict"], "applied")
+        self.assertTrue(self.info()["control_interface"]["dry_run"])
+
+    def test_drops_expired_commands(self):
+        self.receive(self.command(stamp_ms=self.now - 101))
+        self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+        self.assertIn("expired", self.info()["last"]["reason"])
+
+    def test_invalid_json_and_non_object_are_rejected(self):
+        for text in ("{broken", "[]"):
+            with self.subTest(text=text):
+                self.receive(SimpleNamespace(data=text))
+                self.assertEqual(self.info()["last"]["verdict"], "rejected")
+                self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+
+    def test_unsupported_velocity_axis_is_rejected(self):
+        self.receive(self.command(values=[0.1, 0.1, 0, 0, 0, 0]))
+        self.assertEqual(self.info()["last"]["verdict"], "rejected")
+        self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+
+    def test_preview_expires_when_a_short_lease_ends(self):
+        self.receive(self.command())
+        self.now += 100
+        self.tick()
+        self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+        self.assertEqual(self.info()["last"]["reason"], "command lease expired")
+
+    def test_watchdog_clears_preview_after_stream_goes_silent(self):
+        self.receive(self.command(ttl_ms=WATCHDOG_MS))
+        self.now += WATCHDOG_MS - 1
+        self.tick()
+        self.assertNotEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+        self.now += 1
+        self.tick()
+        self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+        self.assertIn("watchdog", self.info()["last"]["reason"])
+
+    def test_stop_detaches_subscription_and_ignores_old_callbacks(self):
+        self.plugin.dispatch("stop", {})
+        self.nodes.core.destroy_subscription.assert_called_once()
+        self.nodes.robot.destroy_timer.assert_called_once()
+        self.plugin.dispatch("start", {"input_topics": ["/test/next"]})
+        self.receive(self.command())
+        self.assertEqual(self.info()["input"], "/test/next")
+        self.assertEqual(self.info()["preview_velocity"], list(ZERO_TWIST))
+
+    def test_start_without_a_topic_is_rejected(self):
+        self.assertEqual(self.plugin.dispatch("start", {})["state"], "error")

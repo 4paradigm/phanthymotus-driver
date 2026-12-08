@@ -28,7 +28,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -216,7 +216,7 @@ FULL_PLUGINS = {
     "lidar_cloud": {"enabled": True}, "battery": {"enabled": True},
     "estop": {"enabled": True},
     "mc_mode": {"enabled": True},
-    "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "loco": {"enabled": True}, "loco_servo": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
@@ -468,7 +468,7 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
-            "mc_mode", "loco", "arm_control", "hand_control", "head_control",
+            "mc_mode", "loco", "loco_servo", "arm_control", "hand_control", "head_control",
             "waist_control", "motion_play", "tts", "audio", "interaction",
             "face_play", "skill_play", "controlled_spatial", "spatial_map", "auto_charging",
         }
@@ -533,7 +533,7 @@ class ToolInventoryTests(unittest.TestCase):
                                                 "camera_chest_front_d457_depth"])
 
     def test_jazzy_relay_camera_subscriptions_use_media_executor(self):
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
 
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
@@ -1448,6 +1448,57 @@ class RpcDispatchTests(unittest.TestCase):
         frames = self._loco_payloads()
         self.assertGreater(frames[0]["data"]["lateral_velocity"], 0)
         self.assertEqual([f["data"]["lateral_velocity"] for f in frames[1:]], [0])
+
+    def test_loco_servo_callback_drives_the_existing_publisher_backend(self):
+        loco = self.plugins["loco"]
+        nodes = Mock()
+        card = device.LocoServoPlugin(nodes, motion=loco)
+        self.addCleanup(card.stop)
+        self.assertEqual(card.dispatch("start", {"input_topic": "/test/velocity"})["state"], "running")
+        receive = nodes.core.create_subscription.call_args.args[2]
+        now_ms = int(time.time() * 1000)
+        message = {
+            "schema": "motus.control/1", "mode": "twist", "dof": 6,
+            "values": [0.1, 0, 0, 0, 0, 0.2], "source": "navi", "seq": 1,
+            "stamp_ms": now_ms, "obs_stamp_ms": now_ms, "ttl_ms": 250,
+        }
+        receive(types.SimpleNamespace(data=json.dumps(message)))
+        self.assertEqual(card.dispatch("info", {})["last"]["verdict"], "applied")
+        self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
+        card.dispatch("stop", {})
+        self._wait_until(lambda: loco._thread is None)
+        self.assertEqual(self._loco_payloads()[-1]["data"]["forward_velocity"], 0.0)
+
+    def test_loco_servo_backend_brakes_when_the_command_lease_expires(self):
+        loco = self.plugins["loco"]
+        captured = self._capture_notifications()
+        owner = loco.open_velocity_stream()
+        with self.assertRaisesRegex(RuntimeError, "未空闲"):
+            loco.open_velocity_stream()
+        self.assertEqual(loco.dispatch("move", {"vx": 0.1, "duration": 1})["code"], "BUSY")
+        loco.submit_velocity_stream(owner, (0.15, 0, 0, 0, 0, 0.2), time.monotonic() + 0.25)
+        self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
+        self._wait_until(lambda: loco._thread is None)
+        frames = [f["data"] for f in self._loco_payloads()]
+        self.assertTrue(any(f["angular_velocity"] > 0 for f in frames))
+        self.assertTrue(all(f["forward_velocity"] == 0 and f["angular_velocity"] == 0
+                            for f in frames[-loco.STOP_FRAMES:]))
+        self.assertEqual(captured, [])
+        with self.assertRaisesRegex(RuntimeError, "未持有"):
+            loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.1)
+        self.assertEqual(loco.dispatch("move", {"vx": 0.1, "duration": 1})["state"], "accepted")
+
+    def test_loco_servo_backend_rejects_firmware_limit_and_honors_loco_stop(self):
+        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, angular_velocity_limit_max=0.1)}
+        loco = self.plugins["loco"]
+        owner = loco.open_velocity_stream()
+        with self.assertRaisesRegex(ValueError, "超出"):
+            loco.submit_velocity_stream(owner, (0, 0, 0, 0, 0, 0.2), time.monotonic() + 0.2)
+        self.assertEqual(self._loco_payloads(), [])
+        loco.dispatch("stop_move", {})
+        with self.assertRaisesRegex(RuntimeError, "未持有"):
+            loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.2)
 
     def test_loco_move_publishes_full_navigation_channel(self):
         loco = find_plugin(self.plugins, "loco")

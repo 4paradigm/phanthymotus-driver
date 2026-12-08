@@ -80,6 +80,9 @@ plugins:
     # vyaw 是相对转角。vx、vy 均为 0 或省略时为 [-180, 180]°，任一非零时为 [-45, 45]°。
     # 平移时 duration ∈ (0,60] 秒，vyaw/duration 须在 ±45°/s 和固件限速内。
     # 到时平移减速，可继续修正朝向最多 6 秒。原地转动可省略 duration。转角由腿部里程计确认到位、停稳后回报 ACP。
+  loco_servo:
+    enabled: true
+    # Preview only, for checking the Motus velocity stream.
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).

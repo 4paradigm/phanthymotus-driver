@@ -38,6 +38,7 @@ cards:
   # --- actuators ---
   - { name: mc_mode,         type: actuator }
   - { name: loco,           type: actuator }
+  - { name: loco_servo,     type: actuator }
   - { name: arm_control,     type: actuator }
   - { name: hand_control,    type: actuator }
   - { name: head_control,    type: actuator }
