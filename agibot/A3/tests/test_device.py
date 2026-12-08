@@ -913,6 +913,94 @@ class StartStopLifecycleTests(unittest.TestCase):
                 else:
                     os.environ["A3_RELAY_ACTIVE_STREAMS"] = previous_active
 
+class RelayControlTests(unittest.TestCase):
+    def test_camera_sync_preserves_non_camera_controls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            control = Path(temp_dir) / "active_streams"
+            control.write_text("head_right_fisheye\nmap_cloud\nother_consumer\n")
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control)}):
+                self.assertIsNone(device._sync_relay_streams({"head_left_fisheye"}))
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"head_left_fisheye", "map_cloud", "other_consumer"})
+                self.assertIsNone(device._sync_relay_streams(set()))
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"map_cloud", "other_consumer"})
+                device._set_relay_stream("head_left_fisheye", True)
+                device._set_relay_stream("map_cloud", False)
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"head_left_fisheye", "other_consumer"})
+
+    def test_camera_sync_and_map_toggle_serialize_entire_update(self):
+        for camera_first in (True, False):
+            for enable_map in (True, False):
+                with self.subTest(camera_first=camera_first, enable_map=enable_map), \
+                        tempfile.TemporaryDirectory() as temp_dir:
+                    control = Path(temp_dir) / "active_streams"
+                    initial = {"head_right_fisheye"}
+                    if not enable_map:
+                        initial.add("map_cloud")
+                    control.write_text("".join(f"{key}\n" for key in sorted(initial)))
+                    replacing = threading.Event()
+                    release = threading.Event()
+                    second_started = threading.Event()
+                    second_finished = threading.Event()
+                    errors = []
+                    replace = os.replace
+
+                    def paused_replace(source, target):
+                        if not replacing.is_set():
+                            replacing.set()
+                            if not release.wait(3):
+                                raise RuntimeError("timed out releasing first writer")
+                        return replace(source, target)
+
+                    def sync_camera():
+                        result = device._sync_relay_streams({"head_left_fisheye"})
+                        if result is not None:
+                            raise RuntimeError(result)
+
+                    def toggle_map():
+                        device._set_relay_stream("map_cloud", enable_map)
+
+                    first, second = ((sync_camera, toggle_map) if camera_first
+                                     else (toggle_map, sync_camera))
+
+                    def run(operation, is_second=False):
+                        if is_second:
+                            second_started.set()
+                        try:
+                            operation()
+                        except Exception as exc:
+                            errors.append(exc)
+                        finally:
+                            if is_second:
+                                second_finished.set()
+
+                    with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control)}), \
+                            patch.object(device.os, "replace", side_effect=paused_replace):
+                        writer1 = threading.Thread(target=run, args=(first,), daemon=True)
+                        writer2 = threading.Thread(target=run, args=(second, True), daemon=True)
+                        writer1.start()
+                        try:
+                            self.assertTrue(replacing.wait(2))
+                            writer2.start()
+                            self.assertTrue(second_started.wait(2))
+                            self.assertFalse(second_finished.wait(0.1),
+                                             "second writer bypassed the control lock")
+                        finally:
+                            release.set()
+                            writer1.join(3)
+                            if writer2.ident is not None:
+                                writer2.join(3)
+                        self.assertFalse(writer1.is_alive())
+                        self.assertFalse(writer2.is_alive())
+                    self.assertEqual(errors, [])
+                    expected = {"head_left_fisheye"}
+                    if enable_map:
+                        expected.add("map_cloud")
+                    self.assertEqual(set(control.read_text().splitlines()), expected)
+
+
 # ---------------------------------------------------------------------------
 # vision_capture: latest-frame cache + snapshot card wiring
 # ---------------------------------------------------------------------------

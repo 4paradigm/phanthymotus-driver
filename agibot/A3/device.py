@@ -2276,41 +2276,46 @@ def _stream_tool(key, stream, description):
     return tool(key, "sensor", description, topic_out=[{"topic": stream["topic"], "format": stream["format"]}])
 
 
-def _set_relay_stream(stream_name, enabled):
-    """Toggle one host-relay encoder through the host-mounted control file."""
+_RELAY_CONTROL_LOCK = threading.RLock()
+
+
+def _update_relay_streams(update):
+    """Serialize driver-side read/modify/replace operations on relay controls."""
     path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
-    try:
+    with _RELAY_CONTROL_LOCK:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         current = set()
         try:
             with open(path, encoding="utf-8") as handle:
                 current = {line.strip() for line in handle if line.strip()}
-        except OSError:
+        except FileNotFoundError:
             pass
-        if enabled:
-            current.add(stream_name)
-        else:
-            current.discard(stream_name)
+        current = update(current)
+        if current is None:
+            return
         temporary = f"{path}.tmp.{os.getpid()}"
         with open(temporary, "w", encoding="utf-8") as handle:
             handle.write("".join(f"{item}\n" for item in sorted(current)))
         os.replace(temporary, path)
+
+
+def _set_relay_stream(stream_name, enabled):
+    """Toggle one host-relay control entry, preserving all other entries."""
+    try:
+        _update_relay_streams(lambda current: (current | {stream_name}) if enabled
+                              else (current - {stream_name}))
     except OSError as exc:
         print(f"[relay] stream activation unavailable: {exc}", flush=True)
 
 
 def _sync_relay_streams(stream_names):
-    """Overwrite the host-relay control file with the exact active stream set.
+    """Replace camera controls while preserving map_cloud and other consumers.
 
     Returns None on success or an error string when the control file cannot be updated.
     """
-    path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = f"{path}.tmp.{os.getpid()}"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write("".join(f"{item}\n" for item in sorted(set(stream_names))))
-        os.replace(temporary, path)
+        active = set(stream_names)
+        _update_relay_streams(lambda current: (current - set(a3_cameras.STREAMS)) | active)
         return None
     except OSError as exc:
         print(f"[relay] stream activation unavailable: {exc}", flush=True)
@@ -2406,17 +2411,11 @@ def _ensure_relay_defaults():
     may be absent when the frontend only subscribes to the advertised topic,
     so the relay must have a stable set of inputs before any card is opened.
     """
-    path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
     configured = os.environ.get("A3_RELAY_ACTIVE_STREAMS")
     defaults = configured if configured is not None else ""
     try:
-        if configured is None and os.path.exists(path) and os.path.getsize(path) > 0:
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = f"{path}.tmp.{os.getpid()}"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write("".join(f"{item.strip()}\n" for item in defaults.split(",") if item.strip()))
-        os.replace(temporary, path)
+        _update_relay_streams(lambda current: None if configured is None and current
+                              else {item.strip() for item in defaults.split(",") if item.strip()})
     except OSError as exc:
         print(f"[relay] default activation unavailable: {exc}", flush=True)
 
