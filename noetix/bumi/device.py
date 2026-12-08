@@ -2334,6 +2334,97 @@ class SpeakerPlugin:
 
 # ── CameraPlugin (sensor, subprocess) ────────────────────────────────────────
 
+class _CameraPreviewWorker:
+    """One running preview, one latest pending frame, and bounded gyro history."""
+
+    def __init__(self, process, enabled=True):
+        from collections import deque
+
+        self._process = process
+        self._condition = threading.Condition()
+        self._pending = self._result = None
+        self._samples = deque(maxlen=256)
+        self._enabled = bool(enabled)
+        self._generation = 0
+        self._reset_visual = self._reset_imu = True
+        self._closed = self._busy = False
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="bumi_camera_preview")
+        self._thread.start()
+
+    def set_enabled(self, enabled):
+        with self._condition:
+            if self._enabled != bool(enabled):
+                self._enabled = bool(enabled)
+                self._invalidate()
+
+    def _invalidate(self):
+        # Caller owns the condition. Never mutate the active stabilizer here.
+        self._generation += 1
+        self._pending = self._result = None
+        self._samples.clear()
+        self._reset_visual = self._reset_imu = True
+
+    def submit(self, frame, gyro_samples, reset_visual=False, reset_imu=False):
+        with self._condition:
+            if self._closed or not self._enabled:
+                return
+            if reset_visual:
+                self._invalidate()
+            if reset_imu:
+                self._samples.clear()
+                self._reset_imu = True
+            # Replacing a waiting image must not lose the gyro packets or the
+            # reset that arrived with that image. No frame queue can grow here.
+            self._samples.extend(gyro_samples)
+            self._pending = frame
+            self._condition.notify()
+
+    def take_result(self):
+        with self._condition:
+            result, self._result = self._result, None
+            return result
+
+    def close(self, timeout=0.5):
+        with self._condition:
+            self._closed = True
+            self._invalidate()
+            self._condition.notify()
+        self._thread.join(timeout=timeout)
+
+    def _run(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                if self._closed:
+                    return
+                frame, self._pending = self._pending, None
+                samples = list(self._samples)
+                self._samples.clear()
+                generation = self._generation
+                reset_visual, reset_imu = self._reset_visual, self._reset_imu
+                self._reset_visual = self._reset_imu = False
+                self._busy = True
+            try:
+                result = self._process(frame, samples, reset_visual, reset_imu)
+            except Exception as exc:
+                # Keep an optional display failure out of the capture thread.
+                print(f"[camera_subprocess] preview worker failed: {exc}", flush=True)
+                result = None
+                reset_visual = True
+            else:
+                reset_visual = False
+            finally:
+                # Release SDK handles before waiting for the next image.
+                frame = samples = None
+            with self._condition:
+                if generation == self._generation and not self._closed:
+                    self._result = result
+                    self._reset_visual |= reset_visual
+                self._busy = False
+                self._condition.notify_all()
+
+
 def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_config=None):
     """Camera subprocess — captures Realsense D435i color+depth, publishes to ROS2."""
     # Match the Q5 camera worker's child-process logging protection.
@@ -2367,18 +2458,24 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     import pyrealsense2 as rs
     import cv2
 
-    # Try turbojpeg for faster encoding, fallback to cv2
-    try:
-        from turbojpeg import TurboJPEG, TJPF_BGR
-        _tj = TurboJPEG()
-        def encode_jpeg(bgr_image):
-            return _tj.encode(bgr_image, pixel_format=TJPF_BGR, quality=80)
-        print("[camera_subprocess] using TurboJPEG encoder", flush=True)
-    except Exception:
-        def encode_jpeg(bgr_image):
-            _, buf = cv2.imencode('.jpg', bgr_image, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            return buf.tobytes()
-        print("[camera_subprocess] using cv2 JPEG encoder", flush=True)
+    def make_jpeg_encoder():
+        # Each thread owns its encoder. Sharing/locking TurboJPEG would let a
+        # slow preview encode hold up raw media publication again.
+        try:
+            from turbojpeg import TurboJPEG, TJPF_BGR
+            encoder = TurboJPEG()
+
+            def encode(bgr_image):
+                return encoder.encode(bgr_image, pixel_format=TJPF_BGR, quality=80)
+            print("[camera_subprocess] using TurboJPEG encoder", flush=True)
+        except Exception:
+            def encode(bgr_image):
+                _, buf = cv2.imencode('.jpg', bgr_image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                return buf.tobytes()
+            print("[camera_subprocess] using cv2 JPEG encoder", flush=True)
+        return encode
+
+    encode_jpeg = make_jpeg_encoder()
 
     _rclpy.init()
     node = _Node("bumi_camera_sub")
@@ -2398,18 +2495,16 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     from std_msgs.msg import Bool
     from camera_motion import RealSenseCapture
     stabilizer = None
+    preview_worker = None
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
-
-    def reset_stabilization():
-        nonlocal stabilizer
-        stabilizer = None
 
     def set_stabilize(msg):
         nonlocal stabilize
         if stabilize != bool(msg.data):
             stabilize = bool(msg.data)
-            reset_stabilization()
+            if preview_worker is not None:
+                preview_worker.set_enabled(stabilize)
 
     node.create_subscription(
         Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
@@ -2518,18 +2613,22 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
 
     frame_count = 0
     preview_failures = 0
+    encode_preview = None
 
-    def publish_preview(frame):
-        nonlocal stabilizer, stabilization_config
-        nonlocal preview_failures, last_stabilization_status, status_stamp
+    def process_preview(frame, gyro_samples, reset_visual, reset_imu):
+        nonlocal stabilizer, stabilization_config, encode_preview
         # Keep RealSense handles alive while their NumPy views are processed.
-        handles, color, depth, jpeg, stamp, captured_at, imu_stamp, arrived, gyro_samples = frame
-        status = {"mode": "waiting" if stabilize else "off"}
+        (handles, color, depth, jpeg, stamp, captured_at, imu_stamp, arrived,
+         motion_status, gyro_enabled) = frame
+        status = {"mode": "waiting"}
         frame_id = optical_frame
+        failure = None
         try:
-            if color is None:
+            if reset_visual or color is None:
                 stabilizer = None
-            elif stabilize:
+            elif reset_imu and stabilizer is not None:
+                stabilizer.reset_imu()
+            if color is not None:
                 if stabilizer is None:
                     from camera_stabilization import CameraStabilizer
                     try:
@@ -2540,25 +2639,41 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                               "using uncalibrated defaults", flush=True)
                         stabilization_config = {}
                         stabilizer = CameraStabilizer(_streams.get("color"))
-                if capture.gyro_enabled:
+                if gyro_enabled:
                     stabilizer.add_camera_imu(gyro_samples)
                 preview = stabilizer.process(
                     color, depth, arrived, capture_stamp=captured_at, imu_stamp=imu_stamp)
                 if preview is not color:
-                    jpeg = encode_jpeg(preview)
+                    if encode_preview is None:
+                        encode_preview = make_jpeg_encoder()
+                    jpeg = encode_preview(preview)
                     frame_id += "_stabilized"
                 status = dict(stabilizer.status)
-                status.update(capture.motion_status)
-            if color is not None:
-                publish(preview_pub, jpeg, "jpeg", stamp, frame_id)
+                status.update(motion_status)
         except Exception as exc:
-            reset_stabilization()
+            stabilizer = None
+            jpeg = None
             status = {"mode": "error"}
+            failure = ' '.join(str(exc).split())[:300]
+        return jpeg, stamp, frame_id, status, failure
+
+    def publish_preview(jpeg, stamp, frame_id, status, failure=None):
+        nonlocal preview_failures
+        if jpeg is not None:
+            try:
+                publish(preview_pub, jpeg, "jpeg", stamp, frame_id)
+            except Exception as exc:
+                status = {"mode": "error"}
+                failure = ' '.join(str(exc).split())[:300]
+        if failure is not None:
             preview_failures += 1
             if preview_failures == 1 or preview_failures % 100 == 0:
-                detail = ' '.join(str(exc).split())[:300]
                 print(f"[camera_subprocess] preview failed "
-                      f"(failure #{preview_failures}): {detail}", flush=True)
+                      f"(failure #{preview_failures}): {failure}", flush=True)
+        report_stabilization(status)
+
+    def report_stabilization(status):
+        nonlocal last_stabilization_status, status_stamp
         now = _time.monotonic()
         if status != last_stabilization_status and (
                 now-status_stamp >= 1 or status["mode"] in ("off", "waiting")
@@ -2567,6 +2682,13 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             last_stabilization_status = dict(status)
             status_stamp = now
 
+    preview_worker = _CameraPreviewWorker(process_preview, enabled=stabilize)
+
+    def publish_preview_result():
+        result = preview_worker.take_result()
+        if result is not None:
+            publish_preview(*result)
+
     t_start = _time.monotonic()
     try:
         while True:
@@ -2574,6 +2696,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # separate process from the bundle executor, so it must service its
             # own callbacks; otherwise card stop/start never reaches it.
             _rclpy.spin_once(node, timeout_sec=0)
+            publish_preview_result()
             t0 = _time.monotonic()
             source_frames = capture.wait_for_frames(timeout_ms=1000)
             arrived = _time.monotonic()
@@ -2592,7 +2715,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             color_image = _np.asanyarray(color_frame.get_data()) if color_frame else None
             depth_image = _np.asanyarray(depth_frame.get_data()) if depth_frame else None
             # Geometry consumers always receive the original aligned RGB-D.
-            # Finish these publications before optional preview work can fail.
+            # Preview processing runs separately and never waits in this loop.
             t_enc = 0.0
             jpeg_bytes = None
             if color_image is not None:
@@ -2614,6 +2737,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
             captured_at, imu_stamp, gyro_samples = arrived, arrived, []
+            reset_visual, reset_imu = color_image is None, False
             if color_image is not None:
                 try:
                     # RGB and gyro use the same native camera clock; USB/DDS
@@ -2622,15 +2746,19 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                     if sensor_stamp is not None:
                         captured_at = capture.visual_stamp
                         imu_stamp = sensor_stamp
-                    if epoch_reset:
-                        reset_stabilization()
-                    elif capture.motion_status.get("imu_reset") and stabilizer is not None:
-                        stabilizer.reset_imu()
+                    reset_visual = epoch_reset
+                    reset_imu = bool(capture.motion_status.get("imu_reset"))
                 except (RuntimeError, ValueError, TypeError):
-                    reset_stabilization()
-            frame = ((color_frame, depth_frame), color_image, depth_image,
-                     jpeg_bytes, frame_stamp, captured_at, imu_stamp, arrived, gyro_samples)
-            publish_preview(frame)
+                    reset_visual = reset_imu = True
+            if stabilize:
+                frame = ((color_frame, depth_frame), color_image, depth_image,
+                         jpeg_bytes, frame_stamp, captured_at, imu_stamp, arrived,
+                         dict(capture.motion_status), capture.gyro_enabled)
+                preview_worker.submit(frame, gyro_samples,
+                                      reset_visual=reset_visual, reset_imu=reset_imu)
+                publish_preview_result()
+            else:
+                publish_preview(jpeg_bytes, frame_stamp, optical_frame, {"mode": "off"})
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
@@ -2642,6 +2770,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     except Exception as e:
         print(f"[camera_subprocess] error: {e}", flush=True)
     finally:
+        preview_worker.close()
         capture.stop()
 
 
