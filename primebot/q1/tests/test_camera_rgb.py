@@ -17,7 +17,7 @@ from common.vendor_runtime import DriverBundle
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import camera_rgb
-from camera_rgb import CameraRgbCard, JpegPipe, jpeg_size
+from camera_rgb import CameraRgbCard, JpegPipe
 
 
 JPEG_640X464 = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
@@ -35,9 +35,12 @@ class CameraLifecycleTest(unittest.TestCase):
             "std_msgs.msg": SimpleNamespace(String=Mock()),
         }
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera"}):
+            import battery
             from primebot.q1.main import build_plugins
 
-            bundle = DriverBundle(build_plugins(config, "test_q1", ros))
+            # Battery tests can import the real ROS Node before the fake modules are installed.
+            with patch.object(battery, "Node", Mock()):
+                bundle = DriverBundle(build_plugins(config, "test_q1", ros))
 
         card = next(plugin for plugin in bundle.plugins if plugin.PREFIX == "camera_rgb")
         definition, = [tool for tool in bundle.get_all_tools() if tool["name"] == card.PREFIX]
