@@ -576,17 +576,16 @@ class ToolInventoryTests(unittest.TestCase):
             config["plugins"] = FULL_PLUGINS
             plugins, _ = build_bundle_plugins(config)
             names = {d["name"] for d in tool_definitions(plugins)}
-            for hidden in ("loco", "waist_control", "face_play"):
+            for hidden in ("loco", "waist_control"):
                 self.assertNotIn(hidden, names,
                                  f"{hidden} must be withheld without ros2_plugin_proto")
             nodes = next(iter(plugins.values())).nodes
             self.assertFalse(nodes.wrapper_available)
             self.assertTrue(nodes.locomotion_pub is None)
             self.assertTrue(nodes.waist_pub is None)
-            self.assertTrue(nodes.face_play_pub is None)
-            # non-wrapper cards all still present
+            # non-wrapper cards all still present; face_play uses SkillPilot RPC now
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
-                         "motion_play", "tts", "skill_play"):
+                         "motion_play", "tts", "skill_play", "face_play"):
                 self.assertIn(name, names)
         finally:
             sys.modules.update(saved)
@@ -2380,16 +2379,18 @@ class RpcDispatchTests(unittest.TestCase):
             waist.dispatch("send", {"yaw": 2.0})
 
     def test_face_play_and_cancel(self):
+        # play / cancel go to MDU :52893 SkillPilotService (dev guide v3.3); the v3.2
+        # /skill/pilot/face/play ROS 2 topic has no consumer on shipped robots.
         face = find_plugin(self.plugins, "face_play")
         face.dispatch("play", {"e_path": "/agibot/data/resources/default/emoticon/smile"})
-        (play_msg,) = self.nodes.face_play_pub.published
-        play_payload = json.loads(b"".join(play_msg.data))
-        self.assertEqual(play_payload["e_path"], "/agibot/data/resources/default/emoticon/smile")
-        self.assertFalse(play_payload["is_stop"])
+        ((url, play),) = self.transport.calls_to("SkillPilotService", "PlayEmoticon")
+        self.assertEqual(url, "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/PlayEmoticon")
+        self.assertEqual(play["e_path"], "/agibot/data/resources/default/emoticon/smile")
+        self.assertEqual((play["e_id"], play["repeat"], play["priority"]), (-1, 1, 440))
         face.dispatch("cancel", {})
-        cancel_msg = self.nodes.face_play_pub.published[-1]
-        cancel_payload = json.loads(b"".join(cancel_msg.data))
-        self.assertTrue(cancel_payload["is_stop"])
+        ((_, stop),) = self.transport.calls_to("SkillPilotService", "StopEmoticon")
+        self.assertEqual(stop["priority"], 440)
+        self.assertFalse(any("face/play" in topic for topic in self.nodes.robot.publishers))
 
     # -- arm / head / hand JointState publishers --
 
@@ -5826,6 +5827,110 @@ class RelayDepthContractTests(unittest.TestCase):
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
         self.assertLess(int(payload.max()), width * height)
+
+
+class FacePlayWiringTests(unittest.TestCase):
+    """face_play 卡片外壳的接线测试：钩子、手动播放和 list 走到正确的机器人 RPC。
+
+    仲裁规则和固件绕法在 tests/test_face_play.py 里用内存 adapter 测，这里只验
+    device.py 把它们接到 A3Rpc 和站立检查上。
+    """
+
+    EFFECTS = {
+        "on_kws_wakeup": {"e_path": "/emo/wake", "repeat": 1},
+        "on_thinking": {"e_path": "/emo/think", "repeat": 0},
+        "on_error": {"e_path": "", "repeat": 1},
+        "on_idle": {"cancel": True},
+    }
+
+    def _face(self, face_config=None, responses=None):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = json.loads(json.dumps(FULL_PLUGINS))
+        if face_config is not None:
+            config["plugins"]["face_play"] = {"enabled": True, **face_config}
+        plugins, transport = build_bundle_plugins(config, RecordingTransport(responses))
+        return find_plugin(plugins, "face_play"), transport
+
+    @staticmethod
+    def _emoticon_calls(transport):
+        marker = "/rpc/aimdk.protocol.SkillPilotService/"
+        return [(url.rsplit("/", 1)[-1], body) for url, body in transport.calls
+                if marker in url and url.endswith("Emoticon")]
+
+    def test_schema_declares_state_hooks(self):
+        face, _ = self._face()
+        schema = face.get_tool()["inputSchema"]
+        self.assertEqual(sorted(schema["properties"]), ["action", "e_id", "e_path", "repeat"])
+        self.assertEqual(schema["x-resource"], "head")
+        self.assertEqual(schema["x-hooks"], {
+            hook_id: {"action": "effect", "params": {"hook_id": hook_id}}
+            for hook_id in ("on_kws_wakeup", "on_thinking", "on_error", "on_idle")})
+
+    def test_default_config_hooks_make_no_robot_calls(self):
+        # 上游默认配置没有 effects：每轮对话触发的钩子不能多出任何 RPC。
+        face, transport = self._face()
+        for hook_id in ("on_kws_wakeup", "on_thinking", "on_error", "on_idle"):
+            self.assertEqual(face.dispatch("effect", {"hook_id": hook_id}), {"state": "skipped"})
+        self.assertEqual(transport.calls, [])
+
+    def test_thinking_loop_then_turn_end_reaches_skillpilot(self):
+        face, transport = self._face({"effects": self.EFFECTS})
+        face.dispatch("effect", {"hook_id": "on_thinking"})
+        self.assertTrue(face.dispatch("info", {})["loop_active"])
+        face.dispatch("effect", {"hook_id": "on_idle"})
+        calls = [(method, body.get("e_path"), body.get("repeat"), body["priority"])
+                 for method, body in self._emoticon_calls(transport)]
+        self.assertEqual(calls, [("PlayEmoticon", "/emo/think", -1, 440),
+                                 ("PlayEmoticon", "/emo/think", 1, 440),
+                                 ("StopEmoticon", None, None, 440)])
+        info = face.dispatch("info", {})
+        self.assertFalse(info["screen_owned"])
+        self.assertFalse(info["loop_active"])
+
+    def test_hooks_skip_when_not_standing(self):
+        face, transport = self._face(
+            {"effects": self.EFFECTS},
+            {"MotionControlActionService": {"info": {"current_action": "MotionControlAction_GET_UP"}}})
+        self.assertEqual(face.dispatch("effect", {"hook_id": "on_kws_wakeup"}), {"state": "skipped"})
+        self.assertEqual(self._emoticon_calls(transport), [])
+        self.assertEqual(face.dispatch("info", {})["skipped"], 1)
+
+    def test_manual_play_rejected_when_not_standing(self):
+        face, transport = self._face(
+            None, {"MotionControlActionService": {"info": {"current_action": "MotionControlAction_LIE_DOWN"}}})
+        out = face.dispatch("play", {"e_path": "/emo/manual"})
+        self.assertEqual(out["state"], "rejected")
+        self.assertEqual(self._emoticon_calls(transport), [])
+
+    def test_robot_rejection_surfaces_and_keeps_screen_free(self):
+        face, _ = self._face({"effects": self.EFFECTS},
+                             {"SkillPilotService/PlayEmoticon": {"header": {"code": "3", "msg": "busy"}}})
+        with self.assertRaises(device.RpcError):
+            face.dispatch("effect", {"hook_id": "on_kws_wakeup"})
+        self.assertFalse(face.dispatch("info", {})["screen_owned"])
+
+    def test_manual_play_validates_arguments(self):
+        face, transport = self._face()
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {})
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {"e_path": "/emo/manual", "repeat": -1})
+        self.assertEqual(transport.calls, [])
+        out = face.dispatch("play", {"e_path": "/emo/manual", "e_id": 15, "repeat": 0})
+        self.assertEqual(out["mode"], "manual")
+        ((_, play),) = self._emoticon_calls(transport)
+        self.assertEqual((play["e_id"], play["repeat"]), (15, -1))
+
+    def test_list_reads_top_level_resources(self):
+        # 量产固件 GetResourceList 把 resources 放在顶层（12-02 A3 实测）。
+        path = "/agibot/data/resources/default/emoticon/x/emoticon.mp4"
+        face, _ = self._face(None, {"ResourceService": {"header": {"code": "0"},
+                                                        "resources": [{"resource_path": path}]}})
+        self.assertEqual(face.dispatch("list", {})["resources"][0]["resource_path"], path)
+
+    def test_bad_effects_config_fails_startup(self):
+        with self.assertRaises(ValueError):
+            self._face({"effects": {"on_hearing": {"e_path": "/x"}}})
 
 
 if __name__ == "__main__":

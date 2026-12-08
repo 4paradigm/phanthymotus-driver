@@ -91,6 +91,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
 | SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
+| SkillPilotService@MDU:52893 | PlayEmoticon / StopEmoticon | `face_play` (`play` / `cancel`, state hooks) | dev guide v3.3 §7.10.5–6; `priority` 440; robot `repeat` −1 = loop (card exposes 0 = loop); `e_id` −1 when unset. Shipped firmware: StopEmoticon answers code 0 but does not end a loop (the forwarded HFAEmoction carries no priority); re-sending the same file with `repeat` 1 ends it after the current pass, so `cancel` does that first (A3 Ultra, 2026-12-07) |
 | MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
 | MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
@@ -119,12 +120,13 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
 
+`/skill/pilot/face/play` (RosMsgWrapper `HFAEmoction`, dev guide v3.2) is no longer used: on shipped robots MDU `skillpilot.yaml` enables only the `mqtt` backend for it, so ROS 2 samples have no consumer. `face_play` uses the SkillPilot RPC above.
+
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
-| `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
 | `/motion/control/hand_joint_command` | sensor_msgs/JointState | `hand_control` | 0..2000 per finger; frame_id = AgiHand/O10Hand |
 | `/motion/control/neck_joint_command` | sensor_msgs/JointState | `head_control` | head_yaw/head_pitch |

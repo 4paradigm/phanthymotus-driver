@@ -1010,11 +1010,6 @@ class A3Nodes:
                 })
             except (ImportError, AttributeError):
                 pass
-            try:
-                from aimdk.protocol.aim_master import am_channel_pb2
-                self._pb.setdefault("commands", {})["HFAEmoction"] = am_channel_pb2.HFAEmoction
-            except (ImportError, AttributeError):
-                pass
         # ProcessedAudioOutput is optional across A3 SDK wheel revisions. It
         # must never disable the independent BMS/emergency decoders.
         if self._pb is not None:
@@ -1080,14 +1075,10 @@ class A3Nodes:
                 self._wrapper_msg_type, "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel", 10)
             self.waist_pub = self.robot.create_publisher(
                 self._wrapper_msg_type, "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel", 10)
-            self.face_play_pub = self.robot.create_publisher(
-                self._wrapper_msg_type,
-                "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction", 10)
         else:
             self.locomotion_pub = None
             self.waist_pub = None
-            self.face_play_pub = None
-            print("[warn] ros2_plugin_proto not importable — loco/waist_control/face_play "
+            print("[warn] ros2_plugin_proto not importable — loco/waist_control "
                   "command publishers withheld (install the AimDK dev-kit prebuilt)")
         self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
@@ -1674,7 +1665,6 @@ class A3Nodes:
     _PB_TOPIC_MESSAGES = {
         "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel": "MotionControlLocomotionVelocityChannel",
         "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel": "MotionControlMoveWaistChannel",
-        "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction": "HFAEmoction",
     }
 
     def _encode_pb(self, topic, proto_dict):
@@ -2129,6 +2119,21 @@ class A3Rpc:
         """
         payload = {"type": f"PosturalTransitionType_{kind}", "req_header": create_header()}
         return self._unit(self.mdu_port, 52893).call("SkillPilotService", "PosturalTransition", payload)
+
+    # Dev guide v3.3 §7.10.5/§7.10.6. The v3.2 `/skill/pilot/face/play` ROS 2 topic is
+    # not a working path on shipped robots: MDU skillpilot.yaml enables only the mqtt
+    # backend for it, so RosMsgWrapper samples have no consumer (A3 Ultra, 2026-12-07).
+    def play_emoticon(self, e_path: str, e_id: int, repeat: int, priority: int) -> dict:
+        """PlayEmoticon: robot ``repeat`` −1 loops; ``e_id`` −1 when unset."""
+        payload = {"header": create_header(), "e_path": e_path, "e_id": int(e_id),
+                   "repeat": int(repeat), "priority": int(priority)}
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "PlayEmoticon", payload)
+
+    def stop_emoticon(self, priority: int) -> dict:
+        """StopEmoticon. Shipped firmware answers code 0 but does not end a loop;
+        face_play.SkillPilotFaceScreen works around it."""
+        payload = {"header": create_header(), "priority": int(priority)}
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "StopEmoticon", payload)
 
     def arm_compliance(self, method: str) -> dict:
         # EnableArmCompliance / DisableArmCompliance / CheckArmCompliance all take {}
@@ -5077,32 +5082,51 @@ class InteractionPlugin:
 
 
 class FacePlayPlugin:
-    """face_play 卡片：表情播放 + 表情资源列表。
+    """face_play 卡片：表情播放 + 表情资源列表 + agent 状态表情。
 
-    对应 /skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction 话题
-    （RosMsgWrapper + HFAEmoction）+ HDU
-    ResourceService/GetResourceList（emoticon 类）。is_stop=true 可取消所有
-    正在播放的表情（此场景其余字段可空）。
+    - list：HDU ResourceService/GetResourceList（emoticon 类）。
+    - play / cancel：MDU :52893 SkillPilotService/PlayEmoticon、StopEmoticon
+      （开发指南 v3.3）。v3.2 的 /skill/pilot/face/play ROS 2 话题在量产机上没有
+      接收端（MDU skillpilot 只开了 mqtt 后端），不再使用。
+    - x-hooks：agent-core 在唤醒 / 思考 / 报错 / 回合结束时调内部动作 effect，
+      按 config.yaml 的 plugins.face_play.effects 播放；默认全空，行为不变。
+
+    谁能占屏、何时交回原厂由 face_play.FaceArbiter 决定，固件细节在
+    face_play.SkillPilotFaceScreen 里；本类只做 schema、参数校验和站立检查。
     """
 
     def __init__(self, nodes):
+        from face_play import FaceArbiter, SkillPilotFaceScreen
         self.nodes = nodes
+        config = nodes.config.get("plugins", {}).get("face_play", {}) or {}
+        self.screen = SkillPilotFaceScreen(nodes.rpc)
+        self.arbiter = FaceArbiter.from_config(
+            self.screen, config,
+            standing=lambda: _motion_gate(nodes.rpc, "face_play") is None)
 
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path"], "播放表情动画（e_id 可选，repeat 为重播次数）"),
-             "cancel": ([], "取消所有表情播放（is_stop=true）")},
+             "play": (["e_path"], "播放表情动画（e_id 可选，repeat 为重播次数；手动播放期间"
+                                  "agent 状态表情让路）"),
+             "cancel": ([], "停止本卡播放的表情（循环表情播完当前一遍后结束）；也退出手动模式")},
             {
                 "e_path": {"type": "string", "description": "表情文件绝对路径（list → emoticon）"},
                 "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
-                "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
+                "repeat": {"type": "integer", "default": 1,
+                           "description": "重播次数：1 播一次，0 循环播放"},
             },
         )
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
-        return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
-                                             "GetResourceList RPC；e_path 为 emoticon 资源绝对路径，priority 固定 440）",
+        schema["x-hooks"] = {
+            hook_id: {"action": "effect", "params": {"hook_id": hook_id}}
+            for hook_id in self.arbiter.HOOKS
+        }
+        return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（MDU SkillPilotService "
+                                             "PlayEmoticon/StopEmoticon RPC + GetResourceList RPC；e_path 为 "
+                                             "emoticon 资源绝对路径，priority 固定 440；"
+                                             "支持按 agent 状态自动播放表情，配置 plugins.face_play.effects）",
                     schema)
 
     def start(self):
@@ -5117,31 +5141,29 @@ class FacePlayPlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready"}
+            return {"state": "ready", **self.arbiter.info(),
+                    "loop_active": self.screen.loop_active}
+        if action == "effect":
+            return self.arbiter.on_hook(args.get("hook_id"))
         if action == "list":
             response = self.nodes.rpc.resource_list("emoticon")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
+            # 量产固件把 resources 放在顶层；旧格式嵌在 data 里，两种都认。
+            resources = response.get("resources")
+            if not isinstance(resources, list):
+                resources = (response.get("data") or {}).get("resources", [])
+            return {"resources": resources}
         if action == "play":
             e_path = args.get("e_path", "")
             _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")
+            repeat = int(args.get("repeat", 1))
+            _require(repeat >= 0, "repeat 必须是非负整数")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
-            payload = {
-                "header": create_header(),
-                "e_path": e_path,
-                "e_id": int(args.get("e_id", 0)),
-                "repeat": int(args.get("repeat", 1)),
-                "priority": 440,
-                "is_stop": False,
-            }
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {**payload, "state": "published"}
+            e_id = args.get("e_id")
+            return self.arbiter.manual_play(e_path, None if e_id is None else int(e_id), repeat)
         if action == "cancel":
-            payload = {"header": create_header(), "e_path": "", "e_id": 0,
-                       "repeat": 0, "priority": 440, "is_stop": True}
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {"state": "published", "is_stop": True}
+            return self.arbiter.cancel()
         raise ValueError(f"face_play: unknown action {action!r}")
 
 
@@ -6787,7 +6809,7 @@ def build_plugins(config, namespace, ros2):
         plugins["interaction"] = InteractionPlugin(nodes)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
-    if enabled("face_play") and wrapper_cmds:
+    if enabled("face_play"):
         plugins["face_play"] = FacePlayPlugin(nodes)
     if enabled("skill_play"):
         plugins["skill_play"] = SkillPlayPlugin(nodes)
