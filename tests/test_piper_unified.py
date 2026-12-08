@@ -146,8 +146,8 @@ class UnifiedTests(unittest.TestCase):
         # faults stays None when the arm read fails; Get status must still answer.
         with patch.object(self.driver, 'get_state', side_effect=RuntimeError('六轴反馈无效')):
             result = self.call('get_status')
-        self.assertIsNone(result['faults'])
-        self.assertFalse(result['controller_recovery']['required'])
+        self.assertIsNone(result['snapshot']['faults'])
+        self.assertFalse(result['snapshot']['controller_recovery']['required'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')
