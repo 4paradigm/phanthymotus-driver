@@ -53,6 +53,9 @@ WAKE_S = 2.0
 # robot (958b99a) the brake code (2, 2) was still set 2 s after the first command and the move
 # failed without moving; the base usually starts 2.1-2.7 s after the first command.
 WAKE_MAX_S = 4.0
+# Right after a previous move stops, the base holds the brake at level 1 for a few seconds. Wait
+# up to REST_WAIT_S for it to report level 0 before refusing to start; nothing is commanded meanwhile.
+REST_WAIT_S = 4.0
 
 
 def log(message):
@@ -350,6 +353,15 @@ class Exceptions:
         return f"chassis_exception level={level} codes={sorted(codes)}"
 
 
+def wait_for_rest(exceptions, stop, clock=time.monotonic, sleep=time.sleep):
+    """Wait for a level-1 base (still braking after a previous move) to settle back to level 0.
+
+    The level-0 sample also records the resting notices the wake check later tolerates."""
+    until = clock() + REST_WAIT_S
+    while exceptions.blocked() and exceptions.state[0] == 1 and clock() < until and not stop.is_set():
+        sleep(0.05)
+
+
 def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
                       clock=time.monotonic, sleep=time.sleep):
     """Give healthy localization the existing 3 s setup window before falling back to odometry."""
@@ -454,6 +466,7 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     if prefer_localization:
         localization.loc_state(feedback.on_loc)
     wait_for_feedback(feedback, exceptions, stop, prefer_localization)
+    wait_for_rest(exceptions, stop)
     if stop.is_set():
         return finish("cancelled", {"stop_reason": "cancelled"})
     if exceptions.blocked() or not (feedback.pose("localization") or feedback.pose("odometry")):

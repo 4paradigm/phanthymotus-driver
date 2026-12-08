@@ -974,3 +974,46 @@ def test_notices_are_not_tolerated_without_a_level_zero_sample():
     exceptions.on_state(SimpleNamespace(robot_exception=SimpleNamespace(value=1), exceptions=[
         SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in [(2, 2), (311, 1)]]))
     assert exceptions.blocked(waking=True)
+
+
+def _sample(exceptions, level, codes):
+    exceptions.on_state(SimpleNamespace(robot_exception=SimpleNamespace(value=level), exceptions=[
+        SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in codes]))
+
+
+def test_start_waits_for_a_braking_base_to_return_to_level_zero():
+    # Seen on the robot (7ac807e): a move sent right after the previous one stopped was refused
+    # because the new worker only saw the post-stop brake at level 1.
+    exceptions, now = worker.Exceptions(), [0.0]
+    braking = [(0, 1), (2, 2), (4, 1), (116, 1), (311, 1)]
+    resting = [(0, 1), (2, 7), (4, 1), (116, 1), (311, 1)]
+    _sample(exceptions, 1, braking)
+
+    def sleep(dt):
+        now[0] += dt
+        if now[0] >= 1.5:
+            _sample(exceptions, 0, resting)
+
+    worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0], sleep=sleep)
+    assert exceptions.blocked() is None and now[0] < 1.6
+    _sample(exceptions, 1, braking)  # the wake that follows is now tolerated
+    assert exceptions.blocked(waking=True) is None
+
+
+def test_start_wait_gives_up_after_the_rest_window():
+    exceptions, now = worker.Exceptions(), [0.0]
+    _sample(exceptions, 1, [(2, 2), (311, 1)])
+
+    def sleep(dt):
+        now[0] += dt
+
+    worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0], sleep=sleep)
+    assert exceptions.blocked() and worker.REST_WAIT_S <= now[0] < worker.REST_WAIT_S + 0.1
+
+
+def test_start_does_not_wait_on_a_level_two_fault():
+    exceptions, now = worker.Exceptions(), [0.0]
+    _sample(exceptions, 2, [(2, 2)])
+    worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0],
+                         sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+    assert now[0] == 0.0
