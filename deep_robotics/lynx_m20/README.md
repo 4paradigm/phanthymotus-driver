@@ -34,9 +34,9 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 状态与事件卡
 
-- `hard_estop`、`charge_status`、`gps` 从机器人 DDS 域订阅对应话题，画布数据流保留原始消息字段。直接查询卡片可看到 `publisher_count`、`sample_age_sec` 和最近收到的 `sample`。`data_status` 区分未发现发布端、等待首帧、已收样本和连续数据过期。没有收到过数据时，`sample` 为 `null`。
+- `hard_estop`、`charge_status`、`gps` 从机器人 DDS 域订阅对应话题，沿用 A3 急停和电池卡的 `data/json` 查看方式，保留原始消息字段。直接查询或调用 `info` 可看到 `publisher_count`、`sample_age_sec` 和最近收到的 `sample`。`data_status` 区分未发现发布端、等待首帧、已收样本和连续数据过期。没有收到过数据时，`sample` 为 `null`。
 - 急停状态保留厂商的 `value`，充电状态保留 `state` 与 `error_code`。这两路状态可能长时间不变，样本年龄用于告知最近的接收时间。GPS 额外报告 `fix_status`，区分明确未定位、源端报告了定位质量和当前未知。`gps` 与 `motion_events` 的运动反馈超过 5 秒未更新时标为过期。
-- `motion_events` 的 `info` 返回画布订阅所需的 `topic_out`。第一次收到运动反馈时记录状态和步态基线，后续发生变化时发送事件。直接查询可看到原始运动反馈及其接收状态，便于在机器人静置时核对数据来源。
+- `motion_events` 的 `info` 返回画布订阅所需的 `topic_out`。事件沿用 G1 的 `type` 和 `timestamp` 字段，共用 `motion_start`、`new_command`、`motion_stop` 三种类型，同时保留 M20 原来的 `event` 字段。第一次收到运动反馈时记录状态和步态基线，后续发生变化时发送事件。直接查询可看到原始运动反馈及其接收状态。
 
 ## 型号边界
 

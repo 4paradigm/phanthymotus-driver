@@ -193,15 +193,32 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin = m20.M20MotionEventsPlugin(nodes)
 
         info = plugin.dispatch("info", {"_tool_name": "motion_events"})
-        self.assertEqual("ready", info["state"])
+        self.assertEqual("running", info["state"])
         self.assertEqual(plugin.get_tool()["topic_out"], info["topic_out"])
 
-        self.assertEqual("ready", plugin.dispatch("start", {"_tool_name": "motion_events"})["state"])
+        self.assertEqual("running", plugin.dispatch("start", {"_tool_name": "motion_events"})["state"])
         self.assertEqual("idle", plugin.dispatch("stop", {"_tool_name": "motion_events"})["state"])
 
         read = plugin.dispatch("motion_events", {"_tool_name": "motion_events"})
+        self.assertEqual(info["topic_out"], read["topic_out"])
         self.assertEqual(["motion_info"], nodes.observation_calls)
         self.assertEqual(observation, read["feedback"])
+
+    def test_motion_events_publish_common_type_and_keep_existing_event_name(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes._event_lock = threading.Lock()
+        nodes._motion_event_seq = 0
+        messages = []
+        nodes.motion_event_pub = SimpleNamespace(publish=lambda msg: messages.append(json.loads(msg.data)))
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            for event in ("motion_started", "motion_updated", "motion_stopped", "gait_changed"):
+                nodes.publish_motion_event(event)
+
+        self.assertEqual(["motion_start", "new_command", "motion_stop", "gait_changed"],
+                         [message["type"] for message in messages])
+        self.assertEqual(["motion_started", "motion_updated", "motion_stopped", "gait_changed"],
+                         [message["event"] for message in messages])
+        self.assertEqual([1, 2, 3, 4], [message["seq"] for message in messages])
 
     def test_motion_feedback_first_sample_sets_baseline_and_zero_is_a_real_transition(self):
         nodes = object.__new__(m20.M20Nodes)
@@ -301,6 +318,16 @@ class LynxM20ContractTests(unittest.TestCase):
             hard_estop = plugin.dispatch("hard_estop", {"_tool_name": "hard_estop"})
             charge_status = plugin.dispatch("charge_status", {"_tool_name": "charge_status"})
             gps = plugin.dispatch("gps", {"_tool_name": "gps"})
+            for name, read in (("hard_estop", hard_estop), ("charge_status", charge_status), ("gps", gps)):
+                args = {"_tool_name": name}
+                with self.subTest(card=name):
+                    self.assertEqual({"state": "running"}, plugin.dispatch("start", args))
+                    self.assertEqual({"state": "idle"}, plugin.dispatch("stop", args))
+                    info = plugin.dispatch("info", args)
+                    self.assertEqual("running", info["state"])
+                    self.assertEqual(read["topic_out"], info["topic_out"])
+                    self.assertEqual(read["data_status"], info["data_status"])
+                    self.assertEqual(read["sample"], info["sample"])
 
         self.assertEqual("received", hard_estop["data_status"])
         self.assertEqual(1, hard_estop["publisher_count"])

@@ -13,9 +13,18 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
-STATUS_SENSORS = {"hard_estop", "charge_status", "gps"}
+STATUS_SENSORS = {
+    "hard_estop": "山猫 M20 硬件急停状态流",
+    "charge_status": "山猫 M20 自动充电状态及故障码（需配备充电组件）",
+    "gps": "山猫 M20 GNSS 状态流（经纬度、定位质量、卫星数，需配备 GNSS 模块）",
+}
 CONTINUOUS_STATUS_SOURCES = {"gps", "motion_info"}
 STATUS_MAX_AGE_SEC = 5.0
+MOTION_EVENT_TYPES = {
+    "motion_started": "motion_start",
+    "motion_updated": "new_command",
+    "motion_stopped": "motion_stop",
+}
 
 
 class M20Nodes:
@@ -167,7 +176,13 @@ class M20Nodes:
         from std_msgs.msg import String
         with self._event_lock:
             self._motion_event_seq += 1
-            payload = {"event": event, "seq": self._motion_event_seq, "timestamp": time.time(), **data}
+            payload = {
+                "type": MOTION_EVENT_TYPES.get(event, event),
+                "event": event,
+                "seq": self._motion_event_seq,
+                "timestamp": time.time(),
+                **data,
+            }
             msg = String()
             msg.data = json.dumps(payload, ensure_ascii=False)
             self.motion_event_pub.publish(msg)
@@ -374,7 +389,13 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        result.extend(
+            tool(
+                key, "sensor", STATUS_SENSORS.get(key, f"山猫 M20 {key} 数据流"),
+                topic_out=[{"topic": item["topic"], "format": item["format"]}],
+            )
+            for key, item in self.nodes.streams.items()
+        )
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -391,10 +412,13 @@ class M20StatePlugin:
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                return {
+                result = {
                     "state": "ready",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
                 }
+                if name in STATUS_SENSORS:
+                    result.update(state="running", **self.nodes.stream_observation(name))
+                return result
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
@@ -402,11 +426,16 @@ class M20StatePlugin:
                     "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
                 }
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        if action == "start":
+            return {"state": "running" if name in STATUS_SENSORS else "ready"}
+        if action == "stop":
+            return {"state": "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams:
-            result = {"state": "running", **self.nodes.streams[name]}
+            stream = self.nodes.streams[name]
+            result = {"state": "running", **stream}
             if name in STATUS_SENSORS:
+                result["topic_out"] = [{"topic": stream["topic"], "format": stream["format"]}]
                 result.update(self.nodes.stream_observation(name))
             return result
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
@@ -530,12 +559,14 @@ class M20MotionEventsPlugin:
     def stop(self): pass
     def dispatch(self, action, args):
         if action == "info":
-            return {"state": "ready", "topic_out": self._topic_out()}
+            return {"state": "running", "topic_out": self._topic_out()}
         if action in ("start", "stop"):
-            return {"state": "ready" if action == "start" else "idle"}
+            return {"state": "running" if action == "start" else "idle"}
+        topic_out = self._topic_out()
         return {
             "state": "running",
-            **self._topic_out()[0],
+            **topic_out[0],
+            "topic_out": topic_out,
             "feedback": self.nodes.stream_observation("motion_info"),
         }
 
