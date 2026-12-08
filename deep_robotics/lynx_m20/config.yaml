@@ -32,3 +32,7 @@ inspection_camera:
   enabled: false
   host: null
   rtsp_url_file: /run/secrets/m20_inspection_camera_rtsp_url
+  scheme: https
+  allow_plain_http: false
+  credential_file: /run/secrets/m20_hikvision.json
+  snapshot_channel_id: null
