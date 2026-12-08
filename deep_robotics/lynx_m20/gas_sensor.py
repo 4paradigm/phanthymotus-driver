@@ -10,26 +10,62 @@ from common.vendor_runtime import tool
 UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
 MAGIC = bytes.fromhex("22010f01")
 
-def decode_frame(raw):
+ENV_FIELDS = {"temperature_c": "C", "humidity_pct": "%RH", "pressure_pa": "Pa",
+              "instrument_fault": None, "calibration_status_raw": None}
+
+
+def unknown_environment():
+    return {**dict.fromkeys(ENV_FIELDS), "alarm_active": None, "alarm_semantics_verified": False}
+
+
+def decode_frame(raw, verified_extensions=None):
+    # The historic relay has exactly six gases. Extra names are accepted only
+    # via an explicitly verified deployment mapping, never guessed registers.
+    extensions = {} if verified_extensions is None else verified_extensions
+    if not isinstance(extensions,dict):
+        raise ValueError("invalid extension configuration")
+    mapping = {}
+    for field, spec in extensions.items():
+        if field not in ENV_FIELDS or not isinstance(spec, dict):
+            raise ValueError("invalid verified extension mapping")
+        name, unit = spec.get("name"), spec.get("unit")
+        if not isinstance(name,str) or not name or name in UNITS or name in mapping:
+            raise ValueError("invalid extension name")
+        if not isinstance(unit,str) or (ENV_FIELDS[field] is not None and unit!=ENV_FIELDS[field]):
+            raise ValueError("invalid extension unit")
+        mapping[name] = (field, unit)
     if len(raw) < 6 or len(raw) > 8192 or raw[:4] != MAGIC or int.from_bytes(raw[4:6], "big") != len(raw)-6:
         raise ValueError("invalid gas relay frame")
     rows = json.loads(raw[6:])
-    if not isinstance(rows, list) or len(rows) != len(UNITS):
+    if not isinstance(rows, list) or not len(UNITS)<=len(rows)<=len(UNITS)+len(mapping):
         raise ValueError("expected six channels")
-    result = {}
+    result = unknown_environment()
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid channel")
         name = row.get("name")
+        if name in mapping:
+            field,unit = mapping[name]
+            if name in seen or row.get("unit")!=unit or isinstance(row.get("value"),bool):
+                raise ValueError("invalid extension")
+            value=float(row["value"])
+            if not math.isfinite(value) or (field=="humidity_pct" and not 0<=value<=100) or (field=="pressure_pa" and value<=0):
+                raise ValueError("invalid environment value")
+            seen.add(name)
+            result[field]=value
+            continue
         if name not in UNITS or name in seen or row.get("unit") != UNITS[name]:
             raise ValueError("unexpected, duplicate or mismatched channel")
         seen.add(name)
         value = float(row["value"])
         if isinstance(row["value"], bool) or not math.isfinite(value):
             raise ValueError("nonfinite concentration")
+        alarm=row["alarmStatus"]
+        if type(alarm) not in (str,int) or len(str(alarm))>64:
+            raise ValueError("invalid raw alarm code")
         key = name.lower()
-        result.update({key: value, key+"_unit": UNITS[name], key+"_alarm": str(row["alarmStatus"])})
+        result.update({key: value, key+"_unit": UNITS[name], key+"_alarm": str(alarm)})
     return result
 
 class GasSensorPlugin:
@@ -46,7 +82,7 @@ class GasSensorPlugin:
         self.rejected = 0
 
     def get_tool(self):
-        return tool("gas_sensor", "sensor", "Six gas concentrations from the optional gas-modbus relay; alarm codes are raw, not a safety determination.", topic_out=[{"topic": self.topic, "format": "data/json"}])
+        return tool("gas_sensor", "sensor", "Six gas concentrations and verified optional environment fields; alarm meanings unknown, not a safety determination.", topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def start(self):
         pass  # Explicit card start only: the relay has a single receiver.
@@ -56,7 +92,7 @@ class GasSensorPlugin:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             age = None if self.received_mono is None else time.monotonic()-self.received_mono
             fresh = running and age is not None and age <= 3
-            values = {k.lower(): None for k in UNITS}
+            values = {**unknown_environment(), **{k.lower(): None for k in UNITS}}
             values.update({k.lower()+"_unit": v for k,v in UNITS.items()})
             values.update({k.lower()+"_alarm": None for k in UNITS})
             if fresh:
@@ -77,7 +113,7 @@ class GasSensorPlugin:
         while not self.cancel.is_set():
             try:
                 raw = sock.recv(8193)
-                sample = decode_frame(raw)
+                sample = decode_frame(raw,self.cfg.get("verified_extensions"))
                 with self.lock:
                     if self.cancel.is_set(): break
                     self.sample, self.received_mono, self.received_at = sample, time.monotonic(), time.time()

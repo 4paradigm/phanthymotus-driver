@@ -45,3 +45,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## Optional gas sensor
 
 The existing local gas relay on GOS sends six gas channels in a UDP datagram. This card parses concentrations and raw alarm codes without scaling again. It does not open the serial port or write Modbus registers. Its default configuration refuses registration: the vendor relay retains only the last registered receiver, even after the local socket closes. Enable only after the operator confirms exclusive use; do not repeatedly register or take over an existing receiver. The driver must share the relay host network namespace. A sample becomes stale after three seconds; unknown values are null. No measurement timestamp or environmental safety assertion is inferred. Offline tests use constructed frames matching the previously observed protocol. Robot/Canvas acceptance pending.
+
+## 环境数据扩展
+
+六气体历史 UDP 契约保留。可选温度(C)、湿度(%RH)、气压(Pa)、仪器故障/校准原始数值只接受已核实的同一 relay 附加命名字段及精确单位，verified_extensions 默认空；没有真实扩展字段时为 null，报警语义未经核实保持 unknown。当前已观察六气体数据，没有温湿度/压力/故障寄存器证据，不宣称实际扩展已接通。不访问串口、不更改报警或校准、默认禁止单接收端登记。
