@@ -57,6 +57,7 @@ resources and `model` remain available for explicit use.
 {"action":"set_joints","joint_mode":"relative","joints_deg":[1,0,0,0,0,0],"speed_percent":1}
 {"action":"reset","speed_percent":1}
 {"action":"set_gripper_opening","width_mm":20}
+{"action":"read_feedback"}
 {"action":"stop_motion"}
 {"action":"get_status"}
 ```
@@ -69,7 +70,9 @@ targets, default speed/ranges and no-op handling retain their existing behavior.
 Official Core retains some inactive hidden fields in requests; the driver ignores
 only declared inactive fields and still validates active values strictly.
 
-Only one gripper action is public: Set gripper, using millimetres, normally 0–70.
+Set gripper sets the opening in millimetres, normally 0–70. Read feedback
+reads one sample from the connected gripper without sending a control command.
+Its `ok` state means the feedback is fresh. Set gripper confirms arrival at the requested opening.
 Open/Close and Set position are absent from schema, descriptions and completion
 metadata. Direct legacy requests fail before taking control. Reset uses an
 explicitly recorded `intent_control.reset_joints_deg` target when configured;
