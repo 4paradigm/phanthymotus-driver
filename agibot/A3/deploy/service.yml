@@ -31,10 +31,15 @@ agibot-a3:
     # and publishes converted media back to robot domain 232. The A3 process
     # then forwards those small samples to domain 42 through its child bridge.
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - A3_JAZZY_RELAY=1
+    # Only the isolated host Jazzy localization subscriber uses this DDS setup.
+    - A3_SLAM_DDS_PROFILE=/agibot/software/v0/entry/cfg/ros_dds_configuration.xml
+    - A3_SLAM_DISCOVERY_SERVERS=10.42.10.10:11811;10.42.10.12:11811
+    # Robot-domain (232) driver and relay share these servers.
+    # Domain-42 bridge workers clear the variable before ROS initialization.
     - ROS_DISCOVERY_SERVER=${A3_ROBOT_DISCOVERY_SERVERS-10.42.10.10:11811;10.42.10.12:11811}
     - ROS_SUPER_CLIENT=TRUE
     - ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT
-    - A3_JAZZY_RELAY=1
     # Subscribe all configured camera inputs at startup. The relay still bounds
     # memory/CPU with resize, JPEG quality and newest-frame replacement; relying
     # on canvas start/stop made the stream disappear when lifecycle callbacks
