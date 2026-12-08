@@ -13,6 +13,8 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+TELEMETRY_STREAMS = ("motion_info", "imu", "joints")
+TELEMETRY_MAX_AGE_SEC = 3.0
 
 
 class M20Nodes:
@@ -40,6 +42,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self._telemetry_received_at = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -91,6 +94,7 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            received_at = time.monotonic() if key in TELEMETRY_STREAMS else None
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
@@ -106,6 +110,8 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
+                if received_at is not None:
+                    self._telemetry_received_at[key] = received_at
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -119,6 +125,38 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
+
+    def telemetry_status(self, key, *, include_sample=False):
+        source = self.streams[key]["robot_topic"]
+        publisher_count = self.robot.count_publishers(source)
+        with self.lock:
+            sample = self.values.get(key)
+            received_at = self._telemetry_received_at.get(key)
+        age = None if received_at is None else time.monotonic() - received_at
+        if age is None:
+            data_status = "waiting" if publisher_count else "no_publisher"
+        elif age > TELEMETRY_MAX_AGE_SEC:
+            data_status = "stale"
+        else:
+            data_status = "received"
+        fields = sample if isinstance(sample, dict) else {}
+        stamp = fields.get("header", {}).get("stamp")
+        result = {
+            "robot_topic": source,
+            "publisher_count": publisher_count,
+            "data_status": data_status,
+            "sample_age_sec": None if age is None else round(age, 3),
+            "source_stamp": stamp if stamp and (stamp.get("sec") or stamp.get("nanosec")) else None,
+        }
+        if key == "joints":
+            joints = fields.get("data", {}).get("joints_data")
+            result["joint_count"] = len(joints) if isinstance(joints, list) else None
+        if include_sample:
+            result["sample"] = sample
+        return result
+
+    def telemetry_sources(self):
+        return {name: self.telemetry_status(name) for name in TELEMETRY_STREAMS}
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -343,15 +381,34 @@ class M20StatePlugin:
         return result
     def start(self): self.nodes.native.start()
     def stop(self): self.nodes.close()
+
+    def _read_errors(self):
+        try:
+            reply = self.nodes.native.request(1002, 3)
+        except (OSError, ValueError) as exc:
+            return {"state": "unavailable", "error": str(exc)}
+        if reply.get("state") == "disabled":
+            return reply
+        report = reply.get("PatrolDevice")
+        items = report.get("Items") if isinstance(report, dict) else None
+        if isinstance(items, dict) and items.get("ErrorCode"):
+            return {**reply, "state": "error"}
+        if not isinstance(items, dict) or not isinstance(items.get("ErrorList"), list):
+            return {**reply, "state": "invalid"}
+        return {**reply, "state": "received"}
+
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                return {
+                info = {
                     "state": "ready",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
                 }
+                if name in TELEMETRY_STREAMS:
+                    info.update(self.nodes.telemetry_status(name))
+                return info
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
@@ -361,18 +418,32 @@ class M20StatePlugin:
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
+        if name in TELEMETRY_STREAMS:
+            stream = self.nodes.streams[name]
+            status = self.nodes.telemetry_status(name, include_sample=True)
+            state = "running" if status["data_status"] == "received" else status["data_status"]
+            return {"state": state, **stream, **status}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
+        if name == "errors":
+            return self._read_errors()
+        native_queries = {"native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
-        if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
+        if name == "ros_graph":
+            return {
+                "topics": self.nodes.robot.get_topic_names_and_types(),
+                "nodes": self.nodes.robot.get_node_names_and_namespaces(),
+                "telemetry_sources": self.nodes.telemetry_sources(),
+            }
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+            "model_source": "configuration",
             "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
             "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
             "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
+            "telemetry_sources": self.nodes.telemetry_sources(),
         }
 
 

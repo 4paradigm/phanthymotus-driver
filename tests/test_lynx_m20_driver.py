@@ -7,6 +7,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,6 +163,9 @@ class LynxM20ContractTests(unittest.TestCase):
                 "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
             }
 
+            def telemetry_status(self, name):
+                return {"data_status": "waiting"}
+
         plugin = m20.M20StatePlugin(FakeStateNodes())
         static_topics = {
             definition["name"]: definition["topic_out"]
@@ -193,6 +198,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
         nodes.values = {}
+        nodes._telemetry_received_at = {}
         publisher = FakePublisher()
         callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
         callback(FakeImu())
@@ -200,6 +206,81 @@ class LynxM20ContractTests(unittest.TestCase):
         payload = json.loads(publisher.messages[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
+
+    def test_telemetry_cards_preserve_wire_samples_and_report_source_freshness(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._telemetry_received_at = {}
+        nodes.robot = Mock()
+        nodes.robot.get_topic_names_and_types.return_value = [("/robot/imu", ["sensor_msgs/msg/Imu"])]
+        nodes.robot.get_node_names_and_namespaces.return_value = [("imu_publisher", "/robot")]
+        nodes.is_pro = True
+        nodes.rtsp_streams = {}
+        sources = {"motion_info": "/MOTION_INFO", "imu": "/robot/imu", "joints": "/JOINTS_DATA"}
+        nodes.streams = {
+            name: {"robot_topic": topic, "topic": f"/host/lynx_m20/{name}", "format": "data/json"}
+            for name, topic in sources.items()
+        }
+        samples = {
+            "motion_info": {"header": {"stamp": {"sec": 0, "nanosec": 0}}, "data": {"vel_x": 0.0, "height": 0.0812}},
+            "imu": {"header": {"stamp": {"sec": 12, "nanosec": 5}}, "linear_acceleration": {"z": 9.8}},
+            "joints": {"data": {"joints_data": [{"position": i / 10} for i in range(16)]}},
+        }
+        plugin = m20.M20StatePlugin(nodes)
+        for name, sample in samples.items():
+            with self.subTest(card=name), patch.object(m20.time, "monotonic", return_value=10) as clock:
+                args = {"_tool_name": name}
+                nodes.robot.count_publishers.return_value = 0
+                absent = plugin.dispatch(name, args)
+                self.assertEqual("no_publisher", absent["state"])
+                self.assertIsNone(absent["sample"])
+                nodes.robot.count_publishers.return_value = 1
+                self.assertEqual("waiting", plugin.dispatch("info", args)["data_status"])
+                publisher = Mock()
+                nodes._callback(name, publisher, as_json=True, string_type=SimpleNamespace)(sample)
+                self.assertEqual(sample, json.loads(publisher.publish.call_args.args[0].data))
+                live = plugin.dispatch(name, args)
+                self.assertEqual(("running", "received", 0.0), (live["state"], live["data_status"], live["sample_age_sec"]))
+                self.assertEqual(sample, live["sample"])
+                nodes.robot.count_publishers.assert_called_with(sources[name])
+                if name == "motion_info":
+                    self.assertIsNone(live["source_stamp"])
+                elif name == "imu":
+                    self.assertEqual({"sec": 12, "nanosec": 5}, live["source_stamp"])
+                else:
+                    self.assertEqual(16, live["joint_count"])
+                clock.return_value = 14
+                stale = plugin.dispatch(name, args)
+                self.assertEqual(("stale", 4.0, sample), (stale["state"], stale["sample_age_sec"], stale["sample"]))
+        graph = plugin.dispatch("ros_graph", {"_tool_name": "ros_graph"})
+        capabilities = plugin.dispatch("capabilities", {"_tool_name": "capabilities"})
+        self.assertEqual(nodes.robot.get_node_names_and_namespaces.return_value, graph["nodes"])
+        self.assertEqual(sources, {name: value["robot_topic"] for name, value in graph["telemetry_sources"].items()})
+        self.assertEqual(graph["telemetry_sources"].keys(), capabilities["telemetry_sources"].keys())
+        self.assertEqual("configuration", capabilities["model_source"])
+        self.assertFalse(capabilities["hardware_validated"])
+
+    def test_errors_card_distinguishes_empty_fault_list_from_missing_or_failed_reply(self):
+        request = Mock()
+        nodes = SimpleNamespace(native=SimpleNamespace(request=request), streams={}, rtsp_streams={})
+        plugin = m20.M20StatePlugin(nodes)
+        args = {"_tool_name": "errors"}
+        for items, state in (
+            ({"ErrorList": []}, "received"),
+            ({"ErrorList": [{"errorCode": 1}]}, "received"),
+            ({"ErrorCode": 57347}, "error"),
+            ({}, "invalid"),
+        ):
+            with self.subTest(items=items):
+                envelope = {"PatrolDevice": {"Type": 1002, "Command": 3, "Items": items}}
+                request.return_value = envelope
+                self.assertEqual({**envelope, "state": state}, plugin.dispatch("errors", args))
+                request.assert_called_with(1002, 3)
+        request.return_value = {"state": "disabled"}
+        self.assertEqual({"state": "disabled"}, plugin.dispatch("errors", args))
+        request.side_effect = TimeoutError("no reply")
+        self.assertEqual({"state": "unavailable", "error": "no reply"}, plugin.dispatch("errors", args))
 
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()
@@ -340,8 +421,11 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
-        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text(encoding="utf-8").lower()]
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            m20_rows = (line.lower() for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line)
+            if any(old_model in row for row in m20_rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):
