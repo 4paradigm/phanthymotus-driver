@@ -199,6 +199,17 @@ class TrajectoryPlannerPlugin(UnifiedControlPlugin):
                 return self.run_async(CARD, "execute", checked)
             finally:
                 self.worker_context.public_call = previous
+        if action == "start":
+            self.start(CARD)
+            return {"state": "ready", "executed": False}
+        if action == "stop":
+            # Lifecycle stop must halt this card only.  request_stop(CARD) marks
+            # the planner stopped without revoking Arm control's permission;
+            # stop_motion() still cancels a shared in-flight arm task (the
+            # runtime gate is owned by arm_control during execute).
+            stopped = self.request_stop(CARD)
+            motion = self.stop_motion()
+            return {**stopped, "motion": motion}
         return super().dispatch(action, {**checked, "_tool_name": CONTROL})
 
     def dispatch_sync(self, action, args):
@@ -215,6 +226,12 @@ class TrajectoryPlannerPlugin(UnifiedControlPlugin):
             self.worker_context.operation_object = "arm"
             try:
                 result = super().dispatch_sync(delegated, {**delegated_args, "_tool_name": CONTROL})
+            except BaseException as exc:
+                # Preserve planner metadata on cancelled/error ACP records: the
+                # completion layer folds this payload into its terminal result.
+                if not isinstance(getattr(exc, "completion_result", None), dict):
+                    exc.completion_result = self._decorate({}, checked, delegated, delegated_args)
+                raise
             finally:
                 self.worker_context.public_call = previous
                 self.worker_context.operation_object = previous_object

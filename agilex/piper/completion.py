@@ -129,8 +129,13 @@ def run_async(runtime, name, action, args, *, error_text=str):
             outcome.update(status='completed', result=runtime.dispatch_sync(action, dict(args)))
         except BaseException as exc:
             cancelled = runtime.cancel.is_set()
-            outcome.update(status='cancelled' if cancelled else 'error',
-                           result={'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
+            # A delegating plugin may attach an already-decorated payload so a
+            # cancelled/error ACP record keeps its public metadata. Plain
+            # exceptions (no such attribute) keep the existing result shape.
+            base = getattr(exc, 'completion_result', None)
+            result = dict(base) if isinstance(base, dict) else {}
+            result.update(state='cancelled' if cancelled else 'failed', error=error_text(exc))
+            outcome.update(status='cancelled' if cancelled else 'error', result=result)
         finally:
             try:
                 completions.finish(action_id, outcome['status'], outcome['result'])

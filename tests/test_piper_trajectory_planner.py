@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from agilex.piper.device import build_plugins
 from agilex.piper.trajectory_planner import CARD, map_speed, translate, enabled
+from agilex.piper.intent_control import CONTROL
 from agilex.piper.user_motion import execute_target
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from common.vendor_runtime import DriverBundle
@@ -168,6 +169,17 @@ class TrajectoryPlannerTests(unittest.TestCase):
             self.call(**self.pose_args())
         self.assertEqual(self.sdk.calls, [])
 
+    def test_lifecycle_stop_halts_only_planner_not_arm_control(self):
+        result = self.bundle.dispatch(CARD, {'action': 'stop'})
+        self.assertIn(CARD, self.runtime.stopped_cards)
+        self.assertNotIn(CONTROL, self.runtime.stopped_cards)
+        self.assertTrue(self.runtime.motion_enabled)
+        self.assertEqual(result['state'], 'idle')
+        # The planner can be started again without restarting Arm control.
+        self.bundle.dispatch(CARD, {'action': 'start'})
+        self.assertNotIn(CARD, self.runtime.stopped_cards)
+        self.assertNotIn(CONTROL, self.runtime.stopped_cards)
+
     def test_info_is_passive(self):
         result = self.bundle.dispatch(CARD, {'action': 'info'})
         self.assertIn('snapshot', result)
@@ -234,3 +246,27 @@ class PlannerAsyncCompletionTests(unittest.TestCase):
                          [(CARD, 'execute', 'completed')])
         self.assertEqual(list(self.runtime.last_actions), [CARD])
         self.assertEqual(self.runtime.last_actions[CARD]['result']['planner']['mode'], 'run')
+
+    def test_async_cancel_keeps_planner_identity_and_metadata(self):
+        # A slower worker leaves time to issue execute(mode="stop") while the
+        # shared arm task is in flight; cancellation must still be reported as
+        # trajectory_planner/execute with planner metadata intact.
+        with patch('agilex.piper.unified_control.execute_target',
+                   side_effect=lambda *a, **k: (time.sleep(.4), fast_execute(*a, **k))[1]):
+            started = self.bundle.dispatch(CARD, {
+                'action': 'execute', 'mode': 'run', 'x_mm': 201, 'y_mm': 0, 'z_mm': 250,
+                'roll_deg': 0, 'pitch_deg': 0, 'yaw_deg': 0, 'speed_percent': 50})
+            self.assertEqual(started['state'], 'running')
+            stop = self.bundle.dispatch(CARD, {'action': 'execute', 'mode': 'stop'})
+            self.assertIn(stop['state'], ('stopping', 'stopped'))
+            self.runtime.completions.wait(5)
+
+        self.assertEqual(len(self.sent), 1)
+        name, action_id, status, payload = self.sent[0]
+        self.assertEqual(name, CARD)
+        self.assertEqual(status, 'cancelled')
+        self.assertEqual(payload['planner']['mode'], 'run')
+        self.assertEqual(payload['planner']['delegated_action'], 'pose')
+        self.assertEqual([(r['tool'], r['action'], r['status'])
+                          for r in self.runtime.completions.snapshot()],
+                         [(CARD, 'execute', 'cancelled')])
