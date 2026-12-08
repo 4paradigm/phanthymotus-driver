@@ -543,14 +543,15 @@ class M20LedPlugin:
         return tool(
             "led", "actuator",
             "山猫 M20 前后照明灯独立开关（basic_server Type=1101 Cmd=2）。"
-            "只支持 on/off，供应商未提供 RGB/亮度接口；stop 默认关闭前后灯。",
+            "只支持 on/off，供应商未提供 RGB/亮度接口。"
+            "stop 只停卡、不改变灯的物理状态；要关灯请 set front=false rear=false。",
             led_spec.input_schema(),
         )
 
     def start(self): return {"state": "ready"}
     def stop(self):
-        self._items = {"Front": 0, "Back": 0}
-        self._last_response = None
+        # 生命周期结束不等于关灯：这里不重置 _items，否则 info 会报 front=0/rear=0
+        # 而灯还亮着，操作者会以为已经关掉。
         return {"state": "idle"}
 
     def dispatch(self, action, args):

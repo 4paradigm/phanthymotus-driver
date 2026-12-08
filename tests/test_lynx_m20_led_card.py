@@ -25,14 +25,25 @@ m20 = load("lynx_m20_led_device", DRIVER / "device.py")
 
 
 class FakeNative:
-    def __init__(self): self.calls = []
+    """按 BasicServerClient.request() 的真实返回形状给回执：整包 PatrolDevice 信封。"""
+
+    def __init__(self, error_code=0):
+        self.calls = []
+        self.error_code = error_code
+
     def request(self, message_type, command, items=None):
         self.calls.append((message_type, command, dict(items or {})))
-        return {"ErrorCode": 0, "type": message_type, "command": command}
+        return {
+            "PatrolDevice": {
+                "Type": message_type,
+                "Command": command,
+                "Items": {"ErrorCode": self.error_code},
+            }
+        }
 
 
 class FakeNodes:
-    def __init__(self): self.native = FakeNative()
+    def __init__(self, error_code=0): self.native = FakeNative(error_code)
 
 
 class LedSpecTests(unittest.TestCase):
@@ -59,6 +70,40 @@ class LedSpecTests(unittest.TestCase):
         bad = led_spec.build_led_payload({"Front": 1, "Back": 0}, {"ErrorCode": 42})
         self.assertFalse(bad["ok"])
         self.assertIn("42", bad["error"])
+
+    def _envelope(self, error_code, *, where="Items"):
+        body = {"Type": 1101, "Command": 2}
+        if where == "Items":
+            body["Items"] = {"ErrorCode": error_code}
+        elif where == "body":
+            body["ErrorCode"] = error_code
+        return {"PatrolDevice": body}
+
+    def test_nested_error_code_inside_the_envelope_is_honoured(self):
+        # request() 返回的是整包 {"PatrolDevice": {"Items": {"ErrorCode": n}}}。
+        # 只看顶层的话，设备明确拒绝也会被报成 ok=true，画布上就是「灯已打开」。
+        for where in ("Items", "body"):
+            for code in (5, "5", -1):
+                payload = led_spec.build_led_payload(
+                    {"Front": 1, "Back": 1}, self._envelope(code, where=where))
+                self.assertFalse(payload["ok"], f"{where} {code} should be a failure")
+                self.assertEqual(str(code), payload["native_error_code"])
+                self.assertIn(str(code), payload["error"])
+                self.assertEqual(1, payload["front"], "失败时要保留下发值，不能报成 0")
+
+    def test_zero_and_absent_error_code_are_both_success(self):
+        zero = led_spec.build_led_payload({"Front": 1, "Back": 0}, self._envelope(0))
+        self.assertTrue(zero["ok"])
+        self.assertEqual("0", zero["native_error_code"])
+        silent = led_spec.build_led_payload(
+            {"Front": 1, "Back": 0}, self._envelope(0, where="none"))
+        self.assertTrue(silent["ok"], "回执没声明错误就是成功，不能凭空判失败")
+        self.assertIsNone(silent["native_error_code"])
+
+    def test_payload_stays_flat_for_the_renderer(self):
+        payload = led_spec.build_led_payload({"Front": 1, "Back": 0}, self._envelope(9))
+        self.assertTrue(all(not isinstance(v, (dict, list)) for v in payload.values()),
+                        "整包回执不能塞进 payload：topic_out 是 data/json，要全标量")
 
     def test_input_schema_declares_actuator_resource_and_actions(self):
         schema = led_spec.input_schema()
@@ -89,14 +134,24 @@ class LedPluginTests(unittest.TestCase):
             plugin.dispatch("set", {"front": True, "rear": 9})
         self.assertEqual([], nodes.native.calls)
 
-    def test_stop_clears_state(self):
+    def test_stop_does_not_claim_the_lights_went_off(self):
+        # stop 只结束卡的生命周期，不发原生命令。以前这里把 _items 重置成 0，
+        # 于是 info 报 front=0/rear=0 而灯还亮着——正是操作者最容易被骗的那种状态。
         nodes = FakeNodes()
         plugin = m20.M20LedPlugin(nodes)
         plugin.dispatch("set", {"front": True, "rear": True})
-        plugin.dispatch("stop", {})
+        self.assertEqual({"state": "idle"}, plugin.dispatch("stop", {}))
         info = plugin.dispatch("info", {})
-        self.assertEqual(0, info["front"])
-        self.assertEqual(0, info["rear"])
+        self.assertEqual(1, info["front"])
+        self.assertEqual(1, info["rear"])
+        self.assertEqual([(1101, 2, {"Front": 1, "Back": 1})], nodes.native.calls,
+                         "stop 不该发原生命令，灯的状态只能由 set 改变")
+
+    def test_rejected_native_reply_surfaces_as_not_ok(self):
+        nodes = FakeNodes(error_code=7)
+        result = m20.M20LedPlugin(nodes).dispatch("set", {"front": True, "rear": False})
+        self.assertFalse(result["ok"])
+        self.assertEqual("7", result["native_error_code"])
 
     def test_get_tool_is_actuator_with_resource(self):
         definition = m20.M20LedPlugin(FakeNodes()).get_tool()

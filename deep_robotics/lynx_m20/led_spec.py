@@ -10,6 +10,40 @@ from __future__ import annotations
 
 LIGHT_COMMAND = (1101, 2)
 CHANNELS = ("front", "rear")
+# 原生回执里可能出现的错误字段名。设备没有统一的错误 schema，逐层按名字找。
+ERROR_KEYS = ("ErrorCode", "ErrCode", "Error", "Code", "Result", "Ret")
+OK_VALUES = (None, 0, "0", "ok", "OK")
+
+
+def native_body(response):
+    """剥掉 basic_server 的信封，拿到真正承载结果的载荷。
+
+    ``BasicServerClient.request()`` 返回的是整包 ``{"PatrolDevice": {..., "Items": {...}}}``，
+    错误码藏在 ``PatrolDevice.Items`` 里——只看顶层永远读不到。
+    """
+    if not isinstance(response, dict):
+        return None
+    body = response.get("PatrolDevice")
+    return body if isinstance(body, dict) else response
+
+
+def native_error(response):
+    """按 Items → 载荷 → 整包 的顺序找错误码，取第一个出现的。"""
+    body = native_body(response)
+    if body is None:
+        return None
+    scopes = []
+    items = body.get("Items")
+    if isinstance(items, dict):
+        scopes.append(items)
+    scopes.append(body)
+    if isinstance(response, dict) and response is not body:
+        scopes.append(response)
+    for scope in scopes:
+        for key in ERROR_KEYS:
+            if key in scope:
+                return scope[key]
+    return None
 
 
 def validate_switch(value, *, channel: str = "light") -> int:
@@ -31,20 +65,25 @@ def build_light_items(front, rear) -> dict:
 
 
 def build_led_payload(items: dict, response=None) -> dict:
-    """把原生响应收敛成扁平标量；失败时保留下发值，不假装成功。"""
+    """把原生响应收敛成扁平标量；失败时保留下发值，不假装成功。
+
+    只输出错误码这一个标量，不把整包回执塞进 payload：这张卡的 ``topic_out`` 是
+    ``data/json``，嵌套对象过不了渲染器的标量契约。
+    """
     payload = {
         "state": "ready",
         "front": items["Front"],
         "rear": items["Back"],
     }
     if isinstance(response, dict):
-        payload["native_response"] = response
-        error = response.get("ErrorCode", response.get("error"))
-        payload["ok"] = error in (None, 0, "0", "ok")
+        error = native_error(response)
+        payload["ok"] = error in OK_VALUES
+        payload["native_error_code"] = None if error is None else str(error)[:60]
         if not payload["ok"]:
             payload["error"] = str(error)[:180]
     else:
         payload["ok"] = None
+        payload["native_error_code"] = None
     return payload
 
 
@@ -61,7 +100,7 @@ def input_schema() -> dict:
         "x-resource": "lights",
         "x-action-params": {
             "start": {"params": [], "description": "灯光卡就绪"},
-            "stop": {"params": [], "description": "关闭前后灯并回到 idle"},
+            "stop": {"params": [], "description": "停卡回到 idle；不改灯的状态，关灯请 set front=false rear=false"},
             "set": {"params": ["front", "rear"], "description": "独立设置前后照明灯"},
             "info": {"params": [], "description": "查询当前下发状态"},
         },
