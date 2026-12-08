@@ -3,6 +3,11 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+microphone:
+  # No M20 audio endpoint has been verified. Opt in with a verified device.
+  enabled: false
+  device: null
+
 ros:
   robot_domain_id: 0
   core_domain_id: 42
