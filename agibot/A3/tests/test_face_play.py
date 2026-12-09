@@ -455,6 +455,34 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertIn(SHOW_ERROR, screen.calls)
             self.assertIn(screen.calls[1:], ([SHOW_ERROR], [CLEAR, SHOW_ERROR]))
 
+    def test_delayed_standing_check_cannot_land_after_turn_end(self):
+        # PR #716 评审：思考钩子卡在站立 RPC 上时，后到的 on_idle 不能先把屏幕交回，
+        # 否则思考表情会在回合结束后才放上去、一直循环到下一轮。
+        screen = MemoryFaceScreen()
+        entered, release = threading.Event(), threading.Event()
+        calls = {"n": 0}
+
+        def slow_standing():
+            calls["n"] += 1
+            if calls["n"] == 2:           # 第 1 次给唤醒，第 2 次是思考：卡住
+                entered.set()
+                release.wait(5)
+            return True
+
+        arbiter = FaceArbiter(screen, EFFECTS, standing=slow_standing)
+        arbiter.on_hook("on_kws_wakeup")
+        thinking = threading.Thread(target=arbiter.on_hook, args=("on_thinking",))
+        thinking.start()
+        self.assertTrue(entered.wait(5))
+        idle = threading.Thread(target=arbiter.on_hook, args=("on_idle",))
+        idle.start()
+        time.sleep(0.1)                   # 让 on_idle 去抢锁
+        release.set()
+        thinking.join(5)
+        idle.join(5)
+        self.assertEqual(screen.calls, [SHOW_WAKE, SHOW_THINK, CLEAR])
+        self.assertFalse(arbiter.info()["screen_owned"])
+
     def test_skip_counter_is_thread_safe(self):
         arbiter = FaceArbiter(MemoryFaceScreen(), None)
         threads = [threading.Thread(target=lambda: [arbiter.on_hook("on_thinking") for _ in range(200)])

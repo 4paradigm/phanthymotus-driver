@@ -96,6 +96,7 @@ class FaceArbiter:
       - 报错表情至少保留 ``error_hold_sec``：窗口内的 ``on_idle`` 跳过。
         agent-core 并发发出同一轮的 ``on_error`` 和 ``on_idle``，到达顺序不定；
         在锁的保护下两种顺序都能把报错表情完整显示出来。
+        站立判断也在锁内做，事件按拿到锁的先后整体生效（决定、站立检查、屏幕调用）。
       - 同一状态钩子 500 ms 内重复只处理一次。
       - ``on_hearing``（perception 的 VAD 在有人开口时触发）只在屏幕没被思考 /
         说话表情占着时生效：机器人自己说话的声音、思考中用户的补充都不打断它。
@@ -184,26 +185,41 @@ class FaceArbiter:
             with self._lock:
                 return self._turn_end()
         effect = self._effects.get(hook_id)
-        # 站立判断是一次机器人 RPC，放在锁外，只对已绑定的钩子做。
-        if effect is None or not self._standing():
+        if effect is None:  # 未绑定：不查站立、不碰屏幕
             return self._skip()
         e_path, repeat = effect
         with self._lock:
             if hook_id == "on_hearing" and self._showing in self.BUSY_STATES:
                 self._skipped += 1
                 return {"state": "skipped"}
+            if not self._standing_locked():
+                return {"state": "skipped"}
             return self._play_state(hook_id, e_path, repeat)
 
     def speaking_started(self) -> dict:
         """TTS 开始播报：播 ``on_speaking`` 表情（循环为宜）。"""
         effect = self._effects.get("on_speaking")
-        if effect is None or not self._standing():
+        if effect is None:
             return self._skip()
         e_path, repeat = effect
         with self._lock:
             if self._showing == "on_speaking":
                 return {"state": "skipped"}   # 连续几句话：已经在说话表情上
+            if not self._standing_locked():
+                return {"state": "skipped"}
             return self._play_state("on_speaking", e_path, repeat)
+
+    def _standing_locked(self) -> bool:
+        """锁内查站立状态（一次机器人 RPC）；不站立时计一次跳过。
+
+        必须在锁内：放在锁外时，一个卡在这次 RPC 上的早到钩子会在后到的
+        ``on_idle`` 之后才拿到锁，回合结束了还把思考表情放上去（PR #716 评审）。
+        代价是 MDU 不通时锁多占一个 RPC 超时，那时屏幕指令本来也都会失败。
+        """
+        if self._standing():
+            return True
+        self._skipped += 1
+        return False
 
     def speaking_ended(self) -> dict:
         """TTS 播报结束：屏幕还是说话表情就交回原厂。"""
