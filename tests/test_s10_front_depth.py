@@ -1548,3 +1548,109 @@ def test_device_imu_roll_pitch_and_body_pose_sample(s10_ros, monkeypatch):
     assert device._imu_roll_pitch({
         "orientation_x": 1.0, "orientation_y": 0.0, "orientation_z": 0.0, "orientation_w": 0.0
     }) is None
+
+
+def test_lidar_clock_map_re_anchors_after_a_source_clock_reset():
+    """A restarted LiDAR publisher must not end the depth stream for good.
+
+    The source clock goes backwards and stays there, so with the anchored
+    offset kept every later cloud raises the same way: depth stops being
+    published until somebody restarts the card, and the source watchdog stays
+    quiet because clouds are still arriving.
+    """
+    depth = module()
+    cmap = depth._LidarClockMap()
+    t0_src, t0_rx = 10_000_000_000, 1_796_788_000_000_000_000
+    assert cmap.map_ns(t0_src, t0_rx) == t0_rx
+
+    # The publisher restarts: source time falls back to near zero and keeps going.
+    for index in range(cmap._MAX_CONSECUTIVE_FAULTS):
+        with pytest.raises(ValueError):
+            cmap.map_ns(100_000_000 * (index + 1), t0_rx + 100_000_000 * (index + 1))
+    assert cmap.re_anchors == 1
+    assert cmap.faults == cmap._MAX_CONSECUTIVE_FAULTS
+
+    # Re-anchored on the restarted clock, and monotonic from there.
+    resumed_rx = t0_rx + 2_000_000_000
+    assert cmap.map_ns(1_100_000_000, resumed_rx) == resumed_rx
+    assert cmap.map_ns(1_200_000_000, resumed_rx + 100_000_000) == resumed_rx + 100_000_000
+
+
+def test_lidar_clock_map_drops_one_late_cloud_without_re_anchoring():
+    """Re-anchoring on a single late cloud would bake its delay into every stamp."""
+    depth = module()
+    cmap = depth._LidarClockMap()
+    t0_src, t0_rx = 10_000_000_000, 1_796_788_000_000_000_000
+    assert cmap.map_ns(t0_src, t0_rx) == t0_rx
+
+    with pytest.raises(ValueError):
+        cmap.map_ns(t0_src + 100_000_000, t0_rx + 5_000_000_000)
+    assert cmap.re_anchors == 0 and cmap.consecutive_faults == 1
+    # The offset is untouched, so the next on-time cloud maps against it.
+    assert cmap.map_ns(t0_src + 200_000_000, t0_rx + 205_000_000) == t0_rx + 200_000_000
+    assert cmap.consecutive_faults == 0
+
+
+def test_front_depth_info_reports_clock_faults_and_re_anchors(rig):
+    deployment_calibration(rig)
+    rig.plugin.dispatch("start", {})
+    stats = rig.plugin.dispatch("info", {})["stats"]
+    assert stats["clock_faults"] == 0 and stats["clock_re_anchors"] == 0
+
+    rig.receive(cloud(sec=10, nanosec=123, frame="lidar_link"))
+    rig.plugin._worker.complete()
+    # A repeated source stamp is dropped and counted where an operator can see it.
+    rig.plugin._last_submit = float("-inf")
+    rig.receive(cloud(sec=10, nanosec=123, frame="lidar_link"))
+    stats = rig.plugin.dispatch("info", {})["stats"]
+    assert stats["clock_re_anchors"] == 0 and stats["dropped"] == 1
+    assert rig.plugin.dispatch("info", {})["error_code"] == "INVALID_CLOUD"
+
+    # A publisher that restarted keeps sending from behind the last stamp. The
+    # card re-anchors instead of rejecting every cloud until someone restarts it.
+    for second in range(2, 2 + 10):
+        rig.plugin._last_submit = float("-inf")
+        rig.receive(cloud(sec=second, nanosec=0, frame="lidar_link"))
+    assert rig.plugin.dispatch("info", {})["stats"]["clock_re_anchors"] == 1
+    rig.plugin._last_submit = float("-inf")
+    rig.receive(cloud(sec=13, nanosec=0, frame="lidar_link"))
+    rig.plugin._worker.complete()
+    assert len(rig.publications) == 2
+
+
+def test_ground_body_from_camera_pins_the_attitude_convention_off_level():
+    """Pin the roll/pitch convention where it is actually distinguishable.
+
+    `test_ground_body_from_camera_matches_standing_floor_and_is_rigid` checks a
+    near-level standing pose (roll 2.44 deg, pitch -0.16 deg), and so does the
+    on-robot LiDAR ground-plane check behind this transform -- at that attitude
+    flipping both signs moves the floor ray by 13 mm, inside any tolerance a
+    standing measurement can set, so neither pins the convention. At a walking
+    attitude it is the whole story: the same ray moves +-0.24 m, and Navi drops
+    ground pixels at `body_z > 0.20 m`, so a flipped sign turns the floor two
+    metres ahead into an obstacle exactly while the robot walks.
+
+    This locks in the convention the implementation uses (IMU roll/pitch are
+    the body's attitude, and the transform rotates the camera ray back onto the
+    level ground frame). It does not prove the sign matches this robot's IMU --
+    that needs a non-level on-robot check, which is why the declaration still
+    carries `accuracy_validated: false`.
+    """
+    import math
+    import numpy as np
+    depth = module()
+    record = json.loads((DRIVER / "resource/calibration/s10_pro_standard_front.json").read_text())
+    floor_ray = np.array([0.0, 0.4427, 2.0, 1.0])     # the standing floor ray, 2 m ahead
+
+    def floor_height(roll_deg, pitch_deg):
+        mat = np.asarray(depth._ground_body_from_camera(
+            record["camera_optical_from_cloud"], height_m=0.3944,
+            roll_rad=math.radians(roll_deg), pitch_rad=math.radians(pitch_deg)), dtype=float)
+        assert np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-6)
+        return (mat @ floor_ray)[2]
+
+    # Rolled left and pitched down by this much, the ray leaves the ground
+    # plane by more than Navi's 0.20 m filter -- with this sign, and with the
+    # opposite sign it leaves it the other way.
+    assert floor_height(8.0, -6.0) == pytest.approx(0.2418, abs=0.002)
+    assert floor_height(-8.0, 6.0) == pytest.approx(-0.2329, abs=0.002)

@@ -63,19 +63,62 @@ class DepthError(ValueError):
 
 
 class _LidarClockMap:
-    """Map monotonic LiDAR source stamps onto host_realtime without resetting on bad frames."""
+    """Map monotonic LiDAR source stamps onto host_realtime without resetting on bad frames.
+
+    One bad cloud must not move the mapping, and a fault that invalidates the
+    mapping itself must not end the stream. The LiDAR publisher can restart
+    (its source clock then goes backwards for good) and the anchored offset can
+    drift out of the transport window after hours; with the offset kept, every
+    later cloud raises the same way and depth stops being published until
+    somebody restarts the card -- `info()` shows the reason, but the watchdog
+    stays quiet because clouds are still arriving.
+
+    So a mapping-level fault re-anchors, but only after
+    `_MAX_CONSECUTIVE_FAULTS` clouds in a row, so one late or duplicated cloud
+    is dropped rather than used to re-estimate the offset (which would bake its
+    transport delay into every stamp after it). `visual_inputs.py` does the same
+    for Bumi's camera clock, and the counts are reported in `info().stats`.
+    """
+
+    #: Faults that invalidate the mapping, not just the cloud that hit them.
+    _MAPPING_FAULTS = ("backward lidar stamp", "drift or transport delay", "not monotonic")
+    #: ~1 s at 10 Hz: long enough that a single late cloud never re-anchors.
+    _MAX_CONSECUTIVE_FAULTS = 10
 
     def __init__(self):
         self.offset_ns = None
         self.last_source_ns = None
         self.last_mapped_ns = None
+        self.faults = 0
+        self.consecutive_faults = 0
+        self.re_anchors = 0
 
     def map_ns(self, source_ns, received_ns):
+        try:
+            mapped = self._map_ns(source_ns, received_ns)
+        except ValueError as exc:
+            self.faults += 1
+            self.consecutive_faults += 1
+            if (self.consecutive_faults >= self._MAX_CONSECUTIVE_FAULTS
+                    and any(fault in str(exc) for fault in self._MAPPING_FAULTS)):
+                self.re_anchor()
+            raise
+        self.consecutive_faults = 0
+        return mapped
+
+    def re_anchor(self):
+        """Forget the anchored offset so the next cloud establishes a new one."""
+        self.offset_ns = self.last_source_ns = self.last_mapped_ns = None
+        self.consecutive_faults = 0
+        self.re_anchors += 1
+
+    def _map_ns(self, source_ns, received_ns):
         if (type(source_ns) is not int or type(received_ns) is not int
                 or source_ns <= 0 or received_ns <= 0):
             raise ValueError("invalid lidar source or host receipt timestamp")
         if self.last_source_ns is not None and source_ns <= self.last_source_ns:
-            raise ValueError("missing, repeated or backward lidar stamp; restart after a source clock reset")
+            raise ValueError("missing, repeated or backward lidar stamp; "
+                             "re-anchoring if the source clock stays reset")
         offset = received_ns - source_ns if self.offset_ns is None else self.offset_ns
         mapped = source_ns + offset
         skew = received_ns - mapped
@@ -376,6 +419,7 @@ class FrontDepthPlugin:
         self._publisher_count = None
         self._last_stamp = None
         self._clock_map = _LidarClockMap()
+        self._backward_stamps = 0
         self._last_body_mount_status = "idle"
         self._last_submit = float("-inf")
         self._last_error = None
@@ -774,8 +818,21 @@ class FrontDepthPlugin:
                 if type(sec) is not int or type(nsec) is not int or sec < 0 or not 0 <= nsec < 1_000_000_000:
                     raise ValueError("invalid lidar source stamp")
                 stamp = sec * 1_000_000_000 + nsec
-                if stamp <= 0 or (self._last_stamp is not None and stamp <= self._last_stamp):
-                    raise ValueError("missing, repeated or backward lidar stamp; restart after a source clock reset")
+                if stamp <= 0:
+                    raise ValueError("invalid lidar source stamp")
+                if self._last_stamp is not None and stamp <= self._last_stamp:
+                    # This gate runs before the clock map, so it is the one a
+                    # restarted publisher hits: its source clock is behind for
+                    # good, and keeping the old stamp would reject every cloud
+                    # from here on while the source watchdog stayed quiet,
+                    # because clouds are still arriving.
+                    self._backward_stamps += 1
+                    if self._backward_stamps >= _LidarClockMap._MAX_CONSECUTIVE_FAULTS:
+                        self._last_stamp = None
+                        self._backward_stamps = 0
+                        self._clock_map.re_anchor()
+                    raise ValueError("missing, repeated or backward lidar stamp; "
+                                     "re-anchoring if the source clock stays reset")
                 view = memoryview(message.data)
                 if view.nbytes > MAX_DATA_BYTES:
                     raise ValueError("point cloud exceeds 64 MiB")
@@ -792,6 +849,7 @@ class FrontDepthPlugin:
             self._using_ssh = relay is not None
             try:
                 self._last_stamp = stamp
+                self._backward_stamps = 0
                 now = time.monotonic()
                 self._last_cloud_at = now
                 self._source_state = "live"
@@ -932,7 +990,10 @@ class FrontDepthPlugin:
             if error:
                 state = "error"
             result = {"state": state, "config": copy.deepcopy(self._active_config or self._config),
-                      "stats": copy.deepcopy(self._stats), "last_error": error,
+                      "stats": {**copy.deepcopy(self._stats),
+                                "clock_faults": self._clock_map.faults,
+                                "clock_re_anchors": self._clock_map.re_anchors},
+                      "last_error": error,
                       "error_code": code,
                       "body_mount_status": self._last_body_mount_status,
                       "topic_out": self._topic_outputs()}

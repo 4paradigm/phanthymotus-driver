@@ -418,8 +418,13 @@ The depth header maps the monotonic LiDAR source capture stamp onto the driver
 host's `host_realtime` clock domain (`clock_reference` with
 `timestamp_semantics="source_capture_mapped"` and
 `timestamp_source="lidar_source_mapped"`), dropping unmappable, duplicate,
-backward, or drifted frames without resetting the clock map. The original LiDAR
-stamp is reported in `stats.last_source_stamp`. Each published depth frame is
+backward, or drifted frames without resetting the clock map on a single bad
+cloud. Ten consecutive mapping faults — which is what a restarted LiDAR
+publisher or an offset drifted out of the transport window produces, and which
+would otherwise reject every later cloud while clouds keep arriving and the
+source watchdog stays quiet — re-anchor the mapping on the next cloud instead.
+`stats.clock_faults` and `stats.clock_re_anchors` report both counts; the
+original LiDAR stamp is reported in `stats.last_source_stamp`. Each published depth frame is
 paired with a dynamic ground-projected `motus.camera_mount/1` transform on
 `/{namespace}/camera_front/depth/body_mount` (`parent_frame="base_link"`,
 `origin="ground_projected"`, `accuracy_validated=false`) derived from the
@@ -438,7 +443,8 @@ Mismatched frames, zero/invalid/repeated/backward source stamps, malformed
 clouds, and results older than three seconds since local receipt are rejected.
 The selected front JPEG must have the same rectification generation and arrive
 within 350ms of cloud receipt. This is receipt matching, not exposure sync.
-Restart the card after a source clock reset. Projection, inference, fusion and compression run in
+A source clock reset re-anchors itself after ten consecutive rejected clouds;
+no card restart is needed. Projection, inference, fusion and compression run in
 one bounded worker process, with one pending input and one pending result;
 each cloud samples at most 200,000 points uniformly. Source data is limited to
 64 MiB and two million points. Effective output rate can be below `rate_hz`.
