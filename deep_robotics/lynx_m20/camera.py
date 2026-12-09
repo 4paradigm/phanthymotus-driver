@@ -114,7 +114,7 @@ class M20CameraPlugin:
                         "0:v:0",
                         "-an",
                         "-vf",
-                        "scale='min(640,iw)':-2",
+                        "scale='min(480,iw)':-2:flags=fast_bilinear",
                         "-vsync",
                         "vfr",
                         "-fpsmax",
