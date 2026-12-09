@@ -2375,11 +2375,9 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
 
         result = bundle.dispatch("face_play", {"action": "list"})
-        self.assertEqual(list(result), ["expressions", "options", "resources"])
+        self.assertEqual(list(result), ["expressions", "resources"])
         self.assertEqual(result["expressions"], ["16 · 微笑", "17 · 眨眼"])
         self.assertEqual(result["resources"], resources)
-        self.assertEqual(result["options"], [{"const": path, "title": "16 · 微笑"},
-                                             {"const": "/emoticons/blink.mp4", "title": "17 · 眨眼"}])
 
         def discover():
             definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "face_play")
@@ -2392,7 +2390,11 @@ class RpcDispatchTests(unittest.TestCase):
         properties = schema["properties"]
         field = properties["expression"]
         self.assertEqual(field["enum"], ["", path, "/emoticons/blink.mp4"])
-        self.assertEqual(field["oneOf"], [{"const": "", "title": "请选择表情"}, *result["options"]])
+        self.assertEqual(field["oneOf"], [
+            {"const": "", "title": "请选择表情"},
+            {"const": path, "title": "16 · 微笑"},
+            {"const": "/emoticons/blink.mp4", "title": "17 · 眨眼"},
+        ])
         self.assertNotIn("enum", properties["e_path"])
 
         self.transport.calls.clear()

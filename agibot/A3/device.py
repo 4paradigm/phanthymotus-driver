@@ -4592,7 +4592,7 @@ class FacePlayPlugin:
 
     def get_tool(self):
         schema = action_schema(
-            {"list": ([], "先列出所有可用表情的资源 ID 和显示名，再返回选项和原始资源信息"),
+            {"list": ([], "先列出所有可用表情的资源 ID 和显示名，再返回原始资源信息"),
              "play": (["expression", "repeat", "e_path", "e_id"],
                       "选择表情，默认持续播放，直到 cancel 或新的 play"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
@@ -4617,12 +4617,16 @@ class FacePlayPlugin:
 
         definition = self.get_tool()
         try:
-            options = self._list_expressions(timeout=1.5)["options"]
+            resources = self._expression_resources(timeout=1.5)
+            options = {}
+            for path, label in self._expression_labels(resources):
+                options.setdefault(path, label)
             placeholder = "请选择表情" if options else "资源库没有可播放表情"
         except (RpcError, RequestException, OSError, ValueError):
-            options = []
+            options = {}
             placeholder = "表情资源库暂不可用"
-        choices = [{"const": "", "title": placeholder}, *options]
+        choices = [{"const": "", "title": placeholder}]
+        choices.extend({"const": path, "title": label} for path, label in options.items())
         field = definition["inputSchema"]["properties"]["expression"]
         field["enum"] = [option["const"] for option in choices]
         field["oneOf"] = choices
@@ -4640,10 +4644,8 @@ class FacePlayPlugin:
             raise RpcError("GetResourceList: resources 必须为列表")
         return resources
 
-    def _list_expressions(self, *, timeout=None):
-        resources = self._expression_resources(timeout=timeout)
-        expressions = []
-        options = {}
+    @staticmethod
+    def _expression_labels(resources):
         for resource in resources:
             if not isinstance(resource, dict):
                 continue
@@ -4656,17 +4658,11 @@ class FacePlayPlugin:
             name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
             resource_id = resource.get("resource_id")
             label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
-            expressions.append(label)
-            options.setdefault(path, label)
-        return {"expressions": expressions,
-                "options": [{"const": path, "title": name} for path, name in options.items()],
-                "resources": resources}
+            yield path, label
 
     def _play_duration_ms(self, path, resource_id, repeat):
         from requests.exceptions import RequestException
 
-        if repeat <= 0:
-            return None
         try:
             resources = self._expression_resources(timeout=1.5)
         except (RpcError, RequestException, OSError, ValueError):
@@ -4749,16 +4745,16 @@ class FacePlayPlugin:
             try:
                 rejected = self._publish({**loop.payload, "header": create_header()})
             except Exception as exc:
-                print(f"[face_play] loop publish failed: {exc}", flush=True)
-                rejected = True
+                self._active_play = None
+                print(f"[face_play] loop stopped: {exc}", flush=True)
+                return
             self._schedule_loop(loop, 1.0 if rejected else loop.interval_s)
 
     def _retire_playback(self, reason):
         """After the stop was published, retire the active playback under the lock."""
         active, self._active_play = self._active_play, None
         if isinstance(active, _FaceLoop):
-            if active.timer is not None:
-                active.timer.cancel()
+            active.timer.cancel()
         elif active is not None:
             active.cancel_reason = reason
             self._schedule_play_report(active)
@@ -4813,7 +4809,9 @@ class FacePlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            return self._list_expressions()
+            resources = self._expression_resources()
+            return {"expressions": [label for _, label in self._expression_labels(resources)],
+                    "resources": resources}
         if action == "play":
             e_id = args.get("e_id")
             e_path = args.get("e_path") or ""
@@ -4851,19 +4849,20 @@ class FacePlayPlugin:
                     # commands and keep the display session outside the ACP barrier.
                     interval_s = max(0.1, duration_ms / 1000.0)
                     loop = _FaceLoop(payload, interval_s)
-                    self._active_play = loop
                     self._schedule_loop(loop, interval_s)
-                    return {**payload, "state": "looping", "repeat": 0, "duration_ms": duration_ms}
+                    self._active_play = loop
+                    return {"state": "looping", "duration_ms": duration_ms, **payload, "repeat": 0}
                 if duration_ms is None:
                     return {"state": "published", "completion_source": "unavailable", **payload}
                 action_id = f"face_play_{uuid4().hex[:8]}"
-                detail = {"e_path": e_path, "e_id": payload["e_id"], "repeat": repeat,
-                          "duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
+                timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
+                detail = {key: payload[key] for key in ("e_path", "e_id", "repeat")}
+                detail.update(timing)
                 playback = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
                 self._pending_plays[action_id] = playback
                 self._active_play = playback
             return {"state": "playing", "action_id": _FacePlayActionId(action_id),
-                    "expected_duration_s": duration_ms / 1000.0, **detail, **payload}
+                    "expected_duration_s": duration_ms / 1000.0, **timing, **payload}
         if action == "cancel":
             return self._cancel("cancelled_by_request")
         raise ValueError(f"face_play: unknown action {action!r}")
