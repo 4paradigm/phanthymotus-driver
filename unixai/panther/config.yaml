@@ -131,6 +131,26 @@ plugins:
       joint_ra5: 0.0
       joint_ra6: 0.0
       joint_ra7: 0.0
+  arm_point:
+    enabled: true
+    # Enable only after clearance geometry and lift position/hold are verified.
+    allow_motion: false
+    planner_python: /opt/panther-pink/bin/python
+    # Configured gripper-centre box in base_link; not a measured reach envelope.
+    # The forward x cap is approximately 10% below the 982 mm nominal reach.
+    workspace_min_m: [-0.20, -0.45, 0.0]
+    workspace_max_m: [0.88, 0.45, 1.20]
+    max_joint_step_deg: 15.0
+    segment_duration_s: 1.0
+    home_lifting_m: 0.6
+    approach_m: 0.06
+    # Downward connector, closing axis parallel to base X.
+    home_joints_deg:
+      left: [0, 0, 0, 0, 0, 90, 0, 0]
+      right: [0, 0, 0, 0, 0, -90, 0, 0]
+    collision:
+      floor_z_m: 0.0
+      clearance_m: 0.02
   gripper:
     enabled: true
     open_position: 0.0
