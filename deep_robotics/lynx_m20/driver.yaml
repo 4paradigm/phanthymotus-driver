@@ -10,8 +10,8 @@ description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces,
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Matches the default Pro read-only service in deploy/service.yml.
-# Standard omits odometry and exposes its separate rear lidar.
+# Matches the default Pro service in deploy/service.yml.
+# Standard omits odometry and navigation and exposes its separate rear lidar.
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
@@ -31,3 +31,7 @@ cards:
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
+  - { name: motion,                type: actuator }
+  - { name: charging,              type: actuator }
+  - { name: device,                type: actuator }
+  - { name: navigation,            type: actuator }
