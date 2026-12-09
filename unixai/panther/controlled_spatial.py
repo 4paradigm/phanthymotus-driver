@@ -2534,9 +2534,12 @@ class ControlledSpatialPlugin:
                 'yaw': normalize_angle(float(target['yaw'])),
             }
             self.last_error = ''
+        subscriber_timeout = float(
+            self.config.get('localization_ready_timeout_s', 30.0)
+        )
         if not self._wait_until(
                 lambda: self.initial_pose_pub.get_subscription_count() > 0,
-                timeout=8):
+                timeout=subscriber_timeout):
             raise RuntimeError('No localization subscriber on /initialpose')
         message = self.initial_pose_type()
         stamp = self.node.get_clock().now()

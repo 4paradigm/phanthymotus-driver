@@ -202,6 +202,7 @@ plugins:
     # scans of test. Ray frame and time stay intact for SLAM's own TF lookup.
     self_filter_box_m: [-0.15, 0.15, -0.14, 0.14]
     require_origin_localization: true
+    localization_ready_timeout_s: 30.0
     localization_settle_timeout_s: 10.0
     navigator_state_service: "/bt_navigator/get_state"
     native_slam_pcd_dir: "/opt/phanthy-motus/data/maps"
