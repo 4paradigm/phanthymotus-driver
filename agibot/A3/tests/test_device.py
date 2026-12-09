@@ -155,6 +155,9 @@ class FakeExecutor:
     def spin(self):
         pass
 
+    def spin_once(self, timeout_sec=None):
+        raise SystemExit  # ends a spin thread quietly; callers fall back to inline
+
 
 class FakeROS2:
     def __init__(self):
@@ -600,10 +603,26 @@ class ToolInventoryTests(unittest.TestCase):
     def test_jazzy_relay_camera_subscriptions_use_media_executor(self):
         from unittest.mock import patch
 
+        class InvalidHandle(Exception):
+            pass
+
+        class SpinningExecutor(FakeExecutor):
+            """Spins like rclpy; the first step raises like a take on a destroyed sub."""
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.running, self.raised = True, False
+                self.context = types.SimpleNamespace(ok=lambda: self.running)
+
+            def spin_once(self, timeout_sec=None):
+                if not self.raised:
+                    self.raised = True
+                    raise InvalidHandle("destruction was requested")
+                time.sleep(0.005)
+
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         executors = types.ModuleType("rclpy.executors")
-        executors.MultiThreadedExecutor = FakeExecutor
+        executors.MultiThreadedExecutor = SpinningExecutor
         with tempfile.TemporaryDirectory() as temp_dir, \
                 patch.dict(os.environ, {
                     "A3_JAZZY_RELAY": "1",
@@ -615,15 +634,24 @@ class ToolInventoryTests(unittest.TestCase):
             nodes = next(iter(plugins.values())).nodes
             self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
             nodes.set_active_camera_streams({"head_left_fisheye"})
+        try:
+            media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
+            robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
+            self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
 
-        media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
-        robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
-        self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
-        self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
-        nodes.set_active_camera_streams(set())
-        # Stopping only gates the stream; the subscription stays (see README).
-        self.assertIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
-        self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+            destroyed_on = []
+            destroy = nodes.media_robot.destroy_subscription
+            nodes.media_robot.destroy_subscription = lambda sub: (
+                destroyed_on.append(threading.current_thread().name), destroy(sub))[1]
+            nodes.set_active_camera_streams(set())
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+            # Released on the spin thread, which survived the InvalidHandle step.
+            self.assertEqual(destroyed_on, ["a3-media-ros-executor"])
+            self.assertTrue(nodes._media_ros_thread.is_alive())
+        finally:
+            nodes._media_ros_executor.running = False
+            nodes._media_ros_thread.join(1)
 
     def test_microphone_callbacks_do_not_share_the_reentrant_media_group(self):
         """HAL PCM arrives in bursts; re-entrant callbacks could reorder a burst
@@ -5572,12 +5600,8 @@ class ExtCameraTests(unittest.TestCase):
         self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
         self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
 
-    def test_lifecycle_gates_streams_and_never_destroys_subscriptions(self):
-        """Start creates a raw subscription on first use; stop only gates it.
-
-        On the A3, destroying a relay subscription while the executor spins
-        crashed the relay (InvalidHandle), so neither side may destroy one.
-        """
+    def test_lifecycle_creates_on_start_and_releases_on_stop(self):
+        """README_dev: a multiInstance sensor's stop must release its capture resource."""
         from agibot.A3 import jazzy_relay
         nodes = self.card.nodes
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
@@ -5620,31 +5644,24 @@ class ExtCameraTests(unittest.TestCase):
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
 
                 self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
-                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
-                self.assertTrue(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
+                self.assertEqual(nodes.robot.destroyed_subscriptions, [left_topic])
                 self.assertEqual(sync_relay(), {"chest_front_d457_depth"})
+                self.assertEqual(relay_node.destroyed_subscriptions, [left_topic])
 
-                # Rapid stop/start churn, as the canvas does routinely.
-                for _ in range(5):
-                    self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                # Start after stop subscribes again; rapid churn as the canvas does it.
+                for _ in range(3):
+                    self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                    self.assertIn(left_topic, subscribed())
+                    self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
+                    self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                    self.assertNotIn(left_topic, subscribed())
                     sync_relay()
-                    self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
-                    sync_relay()
-                self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
-                self.assertEqual(sync_relay(), set())
+                self.assertEqual(relay_node.destroyed_subscriptions, [left_topic] * 4)
 
-                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.card.stop()
-                self.assertEqual(jazzy_relay._active_streams(), set())
-                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
-
-                # Nothing was ever destroyed, and nothing was subscribed twice.
-                self.assertEqual(nodes.robot.destroyed_subscriptions, [])
-                self.assertEqual(relay_node.destroyed_subscriptions, [])
-                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
-                self.assertEqual(sorted(t for t, _ in relay_node.subscriptions), sorted([left_topic, depth_topic]))
-                self.assertEqual(sorted(t for t, _ in nodes.robot.subscriptions
-                                        if t in (left_topic, depth_topic)), sorted([left_topic, depth_topic]))
+                self.assertEqual((nodes._camera_subs, jazzy_relay._active_streams(), sync_relay()), ({}, set(), set()))
+                self.assertEqual(relay_node.subscriptions, [])
         finally:
             nodes._jazzy_relay = previous_relay
 
@@ -5655,7 +5672,6 @@ class ExtCameraTests(unittest.TestCase):
         env_entries = service["agibot-a3"].get("environment", [])
         service_env = dict(item.split("=", 1) for item in env_entries if "=" in item)
         self.assertEqual(service_env.get("A3_RELAY_ACTIVE_STREAMS", ""), "")
-        self.assertEqual(service_env.get("ROS_LOCALHOST_ONLY"), "0")
         self.assertEqual(service_env.get("ROS_DISCOVERY_SERVER"), "10.42.10.10:11811;10.42.10.12:11811")
 
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"

@@ -24,12 +24,13 @@ saved in `/opt/phanthy-motus/data/a3-ext-camera.json`; on driver restart the
 cards that were running resume without a new `start` from the canvas. A
 resumed card gives its stream up if another card starts the same stream.
 
-A raw camera subscription (relay and driver) is created the first time its
-stream is started and kept for the process lifetime. Stopping a card only
-gates the stream: no frames are queued, encoded or published. Subscriptions
-are never destroyed at runtime — on the A3, destroying one while the
-executor spins crashed the relay (`InvalidHandle: cannot use Destroyable
-because destruction was requested`).
+A card's raw camera subscription (relay and driver) is created on `start` and
+destroyed on `stop`, so stopped cards use no bandwidth. Both processes change
+subscriptions only on the thread that spins their executor, between
+`spin_once` steps, and tolerate a callback of a just-destroyed subscription.
+Destroying one from another thread crashed the relay and permanently stopped
+the driver's media executor on the A3 (`InvalidHandle: cannot use
+Destroyable because destruction was requested`).
 
 Notes on health, counters, and preview settings:
 

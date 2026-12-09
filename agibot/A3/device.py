@@ -606,6 +606,10 @@ class A3Nodes:
         self.media_robot = None
         self._media_ros_executor = None
         self._media_ros_thread = None
+        # Requested vs applied generation of the active camera set; see
+        # set_active_camera_streams / _apply_camera_subscriptions.
+        self._camera_sub_lock = threading.Condition(threading.RLock())
+        self._camera_sub_gen = self._camera_sub_done = 0
         try:
             # Keep large Image/PointCloud2 and audio deserialization out of the
             # state/command executor.  A separate node is required: a node
@@ -624,7 +628,7 @@ class A3Nodes:
                 context=ros2.ctx_robot, num_threads=media_threads)
             self._media_ros_executor.add_node(self.media_robot)
             self._media_ros_thread = threading.Thread(
-                target=self._media_ros_executor.spin, daemon=True,
+                target=self._spin_media, daemon=True,
                 name="a3-media-ros-executor")
             self._media_ros_thread.start()
         except Exception as exc:
@@ -758,9 +762,8 @@ class A3Nodes:
         self.camera_frame_sizes = {}
         # Native size of each raw frame when this process sees it (local mode).
         self.camera_source_sizes = {}
-        # Camera subscriptions are created on first use and kept for the
-        # process lifetime; `_active_camera_streams` gates which ones publish.
-        self._camera_sub_lock = threading.RLock()
+        # Camera subscriptions exist only while their stream is active. They
+        # are created/destroyed on the media spin thread (`_spin_media`).
         self._camera_sub_specs = {}
         self._camera_subs = {}
         defer_cameras = bool(config.get("plugins", {}).get("ext_camera", {}).get("enabled", False))
@@ -1476,20 +1479,50 @@ class A3Nodes:
         return self.camera_source_sizes.get(key)
 
     def set_active_camera_streams(self, stream_names):
-        """Gate camera streams to `stream_names` (None = all).
+        """Subscribe exactly `stream_names` (None = all); stopped streams are released.
 
-        A subscription is created the first time its stream is wanted and is
-        then kept for the process lifetime: destroying subscriptions on a node
-        an executor is spinning crashed the A3 relay and has stalled callbacks
-        permanently on other robots. Inactive streams are dropped in the
-        callback by `is_camera_stream_active`.
+        The change is applied on the media spin thread and this call waits for
+        it (≤2 s). Destroying a subscription from any other thread races the
+        executor: on the A3 it killed the spin thread with InvalidHandle and no
+        camera callback ran again. Without a spin thread (tests, fallback node)
+        it is applied inline.
         """
         with self._camera_sub_lock:
             self._active_camera_streams = None if stream_names is None else set(stream_names)
-            wanted = (set(self._camera_sub_specs) if stream_names is None
-                      else set(stream_names) & set(self._camera_sub_specs))
-            for name in set(self._camera_subs) - wanted:
+            self._camera_sub_gen += 1
+            gen, spinner = self._camera_sub_gen, self._media_ros_thread
+            if spinner is None or not spinner.is_alive() or spinner is threading.current_thread():
+                self._apply_camera_subscriptions()
+            elif not self._camera_sub_lock.wait_for(lambda: self._camera_sub_done >= gen, timeout=2.0):
+                print("[media] camera subscription change still pending after 2 s", flush=True)
+
+    def _spin_media(self):
+        """Media executor loop; the only place camera subscriptions change."""
+        executor = self._media_ros_executor
+        ok = getattr(getattr(executor, "context", None), "ok", lambda: True)
+        while ok():
+            try:
+                executor.spin_once(timeout_sec=0.05)
+            except Exception as exc:
+                # A take on a subscription destroyed after dispatch; harmless.
+                if type(exc).__name__ != "InvalidHandle":
+                    raise
+                print(f"[media] dropped callback of a destroyed subscription: {exc}", flush=True)
+            self._apply_camera_subscriptions()
+
+    def _apply_camera_subscriptions(self):
+        with self._camera_sub_lock:
+            if self._camera_sub_done == self._camera_sub_gen:
+                return
+            names = self._active_camera_streams
+            wanted = set(self._camera_sub_specs) if names is None else set(names) & set(self._camera_sub_specs)
+            for name in sorted(set(self._camera_subs) - wanted):
+                sub_node, sub = self._camera_subs.pop(name)
                 self._media_errors.pop(f"camera_{name}", None)
+                try:
+                    sub_node.destroy_subscription(sub)
+                except Exception as exc:
+                    print(f"[media] failed to destroy camera subscription key=camera_{name}: {exc}", flush=True)
             for name in sorted(wanted - set(self._camera_subs)):
                 sub_node, msg_type, robot_topic, callback, sub_qos, kwargs = self._camera_sub_specs[name]
                 try:
@@ -1503,6 +1536,8 @@ class A3Nodes:
                     continue
                 self._media_errors.pop(f"camera_{name}", None)
                 self._camera_subs[name] = (sub_node, sub)
+            self._camera_sub_done = self._camera_sub_gen
+            self._camera_sub_lock.notify_all()
 
     def is_camera_stream_active(self, key):
         """Return whether `key` (e.g. `camera_head_left_fisheye`) should encode/publish."""
@@ -2610,7 +2645,7 @@ EXT_CAMERA_DEPTH_SCALE_M = 0.001
 
 
 class ExtCameraPlugin:
-    """Multi-instance A3 camera sensor card: one stream per card, demand-gated streams.
+    """Multi-instance A3 camera sensor card: one stream per card, demand-driven subscriptions.
 
     Only running instances reserve their stream; stopped instances release it so
     deleted cards cannot block a stream. Which instances are running is saved

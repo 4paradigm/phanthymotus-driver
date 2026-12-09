@@ -84,11 +84,10 @@ PROFILE_LIMITS = {
 def _active_streams():
     """Return the camera streams currently enabled via the control file.
 
-    A raw DDS subscription is created the first time its stream becomes active
-    and then kept for the process lifetime; inactive streams are only gated
-    (no pending frame, no encoding, no publish). An empty control file means no
-    camera card is running. Before the driver creates the file, fall back to
-    `A3_RELAY_ACTIVE_STREAMS` (default empty).
+    A raw DDS subscription exists only while its stream is active: the spin
+    loop in `_media_all` creates it on start and destroys it on stop. An empty
+    control file means no camera card is running. Before the driver creates the
+    file, fall back to `A3_RELAY_ACTIVE_STREAMS` (default empty).
     """
     try:
         with open(_control_file, encoding="utf-8") as handle:
@@ -99,19 +98,32 @@ def _active_streams():
 
 
 def _sync_camera_subscriptions(node, subscriptions, wanted, make_subscription):
-    """Create raw ROS subscriptions for newly wanted stream keys; never destroy.
+    """Reconcile raw ROS subscriptions with `wanted` stream keys.
 
-    Destroying a subscription from a worker thread while the
-    MultiThreadedExecutor is building its wait set crashed the relay on the
-    A3 (`InvalidHandle: cannot use Destroyable because destruction was
-    requested`), and repeated destroy/create cycles have permanently stalled
-    callbacks on other robots. Stopped streams are gated by `active_state`
-    in `_media_all` instead. `node` is unused and kept for call compatibility.
+    Call only from the thread that spins `node`'s executor: destroying a
+    subscription from any other thread races the wait-set build and crashed the
+    relay on the A3 (`InvalidHandle: ... destruction was requested`).
     """
     target = set(wanted) & set(CAMERAS)
+    for key in sorted(set(subscriptions) - target):
+        try:
+            node.destroy_subscription(subscriptions.pop(key))
+        except Exception as exc:
+            print(f"[relay] failed to destroy subscription key={key}: {exc}", flush=True)
+        print(f"[relay] raw subscription stopped key={key}", flush=True)
     for key in sorted(target - set(subscriptions)):
         subscriptions[key] = make_subscription(key)
         print(f"[relay] raw subscription enabled key={key}", flush=True)
+
+
+def _spin_once_tolerant(executor, timeout_sec=0.05):
+    """One executor step that survives a take on a just-destroyed subscription."""
+    try:
+        executor.spin_once(timeout_sec=timeout_sec)
+    except Exception as exc:
+        if type(exc).__name__ != "InvalidHandle":
+            raise
+        print(f"[relay] dropped callback of a destroyed subscription: {exc}", flush=True)
 
 
 # README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 uint16
@@ -508,6 +520,7 @@ def _media_all():
     failure_lock = threading.Lock()
     pending = {key: None for key in CAMERAS}
     subscriptions = {}
+    sync_request = [None]
     subscriptions_lock = threading.Lock()
     pending_lock = threading.Lock()
     wake = threading.Condition(pending_lock)
@@ -554,9 +567,9 @@ def _media_all():
         return node.create_subscription(Image, topic, push, qos, callback_group=group)
 
     def sync_subscriptions(active):
-        """Create subscriptions for newly active streams; existing ones stay alive."""
+        """Hand the wanted set to the spin loop, the only thread that may apply it."""
         with subscriptions_lock:
-            _sync_camera_subscriptions(node, subscriptions, active, _make_subscription)
+            sync_request[0] = set(active)
 
     def worker(worker_index):
         keys = [key for index, key in enumerate(CAMERAS) if index % worker_count == worker_index]
@@ -657,7 +670,14 @@ def _media_all():
     print("[relay] Jazzy input ready key=lidar_cloud topic=/agibot_a3/lidar_cloud domain=232", flush=True)
     executor = MultiThreadedExecutor(num_threads=8)
     executor.add_node(node)
-    executor.spin()
+    # Not executor.spin(): subscriptions are created/destroyed here, between
+    # steps, so no other thread touches them while the wait set is built.
+    while rclpy.ok():
+        _spin_once_tolerant(executor)
+        with subscriptions_lock:
+            target, sync_request[0] = sync_request[0], None
+        if target is not None:
+            _sync_camera_subscriptions(node, subscriptions, target, _make_subscription)
 
 
 def _output_one(key, messages):

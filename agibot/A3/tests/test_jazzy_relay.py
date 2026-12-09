@@ -17,6 +17,19 @@ from agibot.A3 import jazzy_relay
 
 
 class JazzyRelayPreflightTests(unittest.TestCase):
+    def test_spin_step_survives_a_take_on_a_destroyed_subscription(self):
+        class InvalidHandle(Exception):
+            pass
+
+        def raising(error):
+            return SimpleNamespace(spin_once=lambda timeout_sec: (_ for _ in ()).throw(error))
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            jazzy_relay._spin_once_tolerant(raising(InvalidHandle("destruction was requested")))
+        self.assertIn("destroyed subscription", out.getvalue())
+        with self.assertRaises(RuntimeError):
+            jazzy_relay._spin_once_tolerant(raising(RuntimeError("other")))
+
     def test_localization_relay_preserves_vendor_frame_and_timestamp(self):
         msg = SimpleNamespace(
             child_frame_id="base", header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=17, nanosec=4)),
