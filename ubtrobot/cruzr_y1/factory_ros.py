@@ -220,23 +220,57 @@ def _feed_converter(kind, topic):
 
 
 class FactorySensors:
+    _DEFAULT_OWNER = 'default'
+
     def __init__(self, url='ws://192.168.1.112:9090'):
-        self.url, self.lock, self.readers = url, threading.RLock(), {}
+        self.url, self.lock, self.readers, self._owners = url, threading.RLock(), {}, {}
+
+    def _ensure_reader_locked(self, key, camera_id, stream):
+        if key not in self.readers:
+            if camera_id:
+                name = CAMERAS[camera_id]
+                base = f'/sensor/camera/{name}/{stream}'
+                reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
+                                                   (base+'/info', 'sensor_msgs/CameraInfo')],
+                                      lambda msg: image_frame(msg, stream), throttle_ms=167)
+            else:
+                reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
+            self.readers[key] = reader.start()
+        return self.readers[key]
 
     def start(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
-            if key not in self.readers:
-                if camera_id:
-                    name = CAMERAS[camera_id]
-                    base = f'/sensor/camera/{name}/{stream}'
-                    reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
-                                                       (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
-                else:
-                    reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
-                self.readers[key] = reader.start()
+            self._ensure_reader_locked(key, camera_id, stream)
+            self._owners.setdefault(key, set()).add(self._DEFAULT_OWNER)
         return {'streams': [stream], 'read_only': True}
+
+    def acquire(self, camera_id=None, stream='color'):
+        """Atomically acquire a reference-counted lease on a factory reader."""
+        key = (camera_id, stream) if camera_id else ('joints', '')
+        token = object()
+        with self.lock:
+            if key in self.readers and key not in self._owners:
+                self._owners[key] = {self._DEFAULT_OWNER}
+            self._ensure_reader_locked(key, camera_id, stream)
+            self._owners.setdefault(key, set()).add(token)
+        return (key, token)
+
+    def release(self, lease):
+        """Release a previously acquired lease; closes the reader only when no owners remain."""
+        key, token = lease
+        reader = None
+        with self.lock:
+            owners = self._owners.get(key)
+            if owners is None or token not in owners:
+                return {'state': 'idle', 'read_only': True}
+            owners.discard(token)
+            if not owners:
+                self._owners.pop(key, None)
+                reader = self.readers.pop(key, None)
+        if reader:
+            reader.close()
+        return {'state': 'idle', 'read_only': True}
 
     def read(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
@@ -248,16 +282,19 @@ class FactorySensors:
 
     def stop(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
+        reader = None
         with self.lock:
-            reader = self.readers.pop(key, None)
+            owners = self._owners.get(key)
+            if owners is not None:
+                owners.discard(self._DEFAULT_OWNER)
+                if not owners:
+                    self._owners.pop(key, None)
+                    reader = self.readers.pop(key, None)
+            else:
+                reader = self.readers.pop(key, None)
         if reader:
             reader.close()
         return {'state': 'idle', 'read_only': True}
-
-    def has_reader(self, camera_id=None, stream='color'):
-        key = (camera_id, stream) if camera_id else ('joints', '')
-        with self.lock:
-            return key in self.readers
 
     def start_feed(self, name):
         if name not in MANIP_FEEDS:
@@ -289,6 +326,6 @@ class FactorySensors:
 
     def close(self):
         with self.lock:
-            readers, self.readers = list(self.readers.values()), {}
+            readers, self.readers, self._owners = list(self.readers.values()), {}, {}
         for reader in readers:
             reader.close()

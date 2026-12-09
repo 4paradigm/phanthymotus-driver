@@ -6,7 +6,7 @@ import struct
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cards import FactoryMotionPlugin, MotionGate
 from factory_ros import FactorySensors, pose_sample, string_sample, wrench_sample
@@ -191,60 +191,171 @@ class FactoryFeedTests(unittest.TestCase):
             string_sample({'data': 123}, '/mc/manipulation/payload_state')
 
     def test_native_backend_grasp_telemetry_and_depth_capture_ownership(self):
-        class StubFactory:
-            def __init__(self):
-                self.feeds = {}
-                self.cam_open = set()
-                self.cam_stopped = []
+        created = []
 
-            def start_feed(self, name):
-                self.feeds[name] = True
-                return {'feed': name, 'topic': '/t/' + name, 'read_only': True}
+        class FakeSubscription:
+            def __init__(self, url, topics, convert, max_age=5.0, throttle_ms=100):
+                self.topics = topics
+                self.closed = False
+                self.frame = _make_depth_frame(depth_mm=650)
+                created.append(self)
 
-            def read_feed(self, name):
-                if name == 'payload':
+            def start(self):
+                return self
+
+            def snapshot(self):
+                topic = self.topics[0][0]
+                if topic.endswith('/payload_state'):
                     raise RuntimeError('factory_source_loading')
-                return {'source': '/t/' + name}
+                if '/depth/' in topic:
+                    return self.frame
+                return {'source': topic}
 
-            def stop_feed(self, name):
-                self.feeds.pop(name, None)
-                return {'state': 'idle', 'feed': name}
+            def close(self):
+                self.closed = True
 
-            def has_reader(self, camera_id=None, stream='color'):
-                return (camera_id, stream) in self.cam_open
+        with patch('factory_ros.Subscription', FakeSubscription):
+            factory = FactorySensors()
+            backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
+            self.assertEqual(5, len(backend.call('grasp.telemetry_start', {})['started']))
+            tel = backend.call('grasp.telemetry_latest', {})
+            # Optional payload missing must not mark telemetry unavailable.
+            self.assertTrue(tel['available'])
+            self.assertFalse(tel['feeds']['payload']['available'])
 
-            def start(self, camera_id=None, stream='color'):
-                self.cam_open.add((camera_id, stream))
-                return {'streams': [stream]}
+            # When depth wasn't open, depth_capture acquires and closes its temporary reader.
+            frame = backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
+            self.assertEqual(640, frame['width'])
+            self.assertNotIn(('camera-head-rgbd', 'depth'), factory.readers)
+            self.assertTrue(created[-1].closed)
 
-            def read(self, camera_id=None, stream='color'):
-                return _make_depth_frame(depth_mm=650)
+            # When CameraCard already owns depth, depth_capture must NOT close it.
+            backend.call('camera.start', {'camera_id': 'camera-head-rgbd', 'stream_type': 'depth'})
+            cam_reader = factory.readers[('camera-head-rgbd', 'depth')]
+            backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
+            self.assertIs(cam_reader, factory.readers.get(('camera-head-rgbd', 'depth')))
+            self.assertFalse(cam_reader.closed)
+            backend.call('camera.stop_streams', {'camera_id': 'camera-head-rgbd', 'streams': ['depth']})
+            self.assertTrue(cam_reader.closed)
 
-            def stop(self, camera_id=None, stream='color'):
-                self.cam_open.discard((camera_id, stream))
-                self.cam_stopped.append((camera_id, stream))
+            backend.call('grasp.telemetry_stop', {})
+            self.assertEqual({}, factory.readers)
 
-        factory = StubFactory()
-        backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
-        self.assertEqual(5, len(backend.call('grasp.telemetry_start', {})['started']))
-        tel = backend.call('grasp.telemetry_latest', {})
-        # Optional payload missing must not mark telemetry unavailable.
-        self.assertTrue(tel['available'])
-        self.assertFalse(tel['feeds']['payload']['available'])
+    def test_concurrent_depth_capture_and_camera_stream_ownership(self):
+        # Verify atomic lease refcounting when:
+        # 1) CameraCard opens depth while depth_capture is in-flight;
+        # 2) Two simultaneous depth_capture calls overlap;
+        # 3) CameraCard closes depth while depth_capture is still in-flight.
+        class GatedDepthSubscription:
+            def __init__(self, url, topics, convert, max_age=5.0, throttle_ms=100):
+                self.topics = topics
+                self.closed = False
+                self.close_count = 0
+                self.read_entered = threading.Event()
+                self.release_read = threading.Event()
+                self.frame = _make_depth_frame(depth_mm=680)
 
-        # When depth wasn't open, depth_capture opens and closes it.
-        frame = backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
-        self.assertEqual(640, frame['width'])
-        self.assertEqual([('camera-head-rgbd', 'depth')], factory.cam_stopped)
+            def start(self):
+                return self
 
-        # When CameraCard already owns depth, depth_capture must NOT close it.
-        factory.cam_stopped.clear()
-        factory.cam_open.add(('camera-head-rgbd', 'depth'))
-        backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
-        self.assertEqual([], factory.cam_stopped)
+            def snapshot(self):
+                self.read_entered.set()
+                self.release_read.wait(2.0)
+                return self.frame
 
-        backend.call('grasp.telemetry_stop', {})
-        self.assertEqual({}, factory.feeds)
+            def close(self):
+                self.closed = True
+                self.close_count += 1
+
+        with patch('factory_ros.Subscription', GatedDepthSubscription):
+            factory = FactorySensors()
+            backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
+
+            # Scenario 1: depth_capture opens stream first, CameraCard opens mid-flight,
+            # depth_capture finishes -> reader MUST remain open for CameraCard.
+            results = []
+            t1 = threading.Thread(
+                target=lambda: results.append(
+                    backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 2.0})
+                )
+            )
+            t1.start()
+            deadline = time.monotonic() + 2.0
+            while ('camera-head-rgbd', 'depth') not in factory.readers and time.monotonic() < deadline:
+                time.sleep(0.005)
+            reader1 = factory.readers[('camera-head-rgbd', 'depth')]
+            self.assertTrue(reader1.read_entered.wait(2.0))
+
+            # Interleave CameraCard open before depth_capture exits.
+            backend.call('camera.start', {'camera_id': 'camera-head-rgbd', 'stream_type': 'depth'})
+            reader1.release_read.set()
+            t1.join(timeout=2.0)
+            self.assertEqual(1, len(results))
+            self.assertFalse(reader1.closed)
+            self.assertIs(reader1, factory.readers.get(('camera-head-rgbd', 'depth')))
+
+            # Scenario 3: CameraCard stops while another depth_capture holds a lease ->
+            # close is deferred until the in-flight capture finishes.
+            reader1.read_entered.clear()
+            reader1.release_read.clear()
+            t2 = threading.Thread(
+                target=lambda: results.append(
+                    backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 2.0})
+                )
+            )
+            t2.start()
+            self.assertTrue(reader1.read_entered.wait(2.0))
+            backend.call('camera.stop_streams', {'camera_id': 'camera-head-rgbd', 'streams': ['depth']})
+            self.assertFalse(reader1.closed)
+            reader1.release_read.set()
+            t2.join(timeout=2.0)
+            self.assertTrue(reader1.closed)
+            self.assertEqual(1, reader1.close_count)
+            self.assertNotIn(('camera-head-rgbd', 'depth'), factory.readers)
+
+            # Scenario 2: Two simultaneous depth_capture calls overlap ->
+            # first finishing must NOT close the reader while second is still polling.
+            first_done = threading.Event()
+            second_entered = threading.Event()
+            release_second = threading.Event()
+            call_lock = threading.Lock()
+            call_count = {'n': 0}
+
+            class TwoShotSub(GatedDepthSubscription):
+                def snapshot(self):
+                    with call_lock:
+                        call_count['n'] += 1
+                        idx = call_count['n']
+                    if idx == 1:
+                        # Wait until second capture has acquired its lease too.
+                        second_entered.wait(2.0)
+                        return self.frame
+                    second_entered.set()
+                    release_second.wait(2.0)
+                    return self.frame
+
+            with patch('factory_ros.Subscription', TwoShotSub):
+                pair = []
+                def _run_capture():
+                    pair.append(backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 2.0}))
+                    first_done.set()
+
+                ta = threading.Thread(target=_run_capture)
+                tb = threading.Thread(target=_run_capture)
+                ta.start()
+                tb.start()
+                self.assertTrue(second_entered.wait(2.0))
+                self.assertTrue(first_done.wait(2.0))
+                # First capture finished and released its lease, but second is still blocked in snapshot.
+                reader2 = factory.readers[('camera-head-rgbd', 'depth')]
+                self.assertFalse(reader2.closed)
+                release_second.set()
+                ta.join(timeout=2.0)
+                tb.join(timeout=2.0)
+                self.assertEqual(2, len(pair))
+                self.assertTrue(reader2.closed)
+                self.assertEqual(1, reader2.close_count)
+                self.assertNotIn(('camera-head-rgbd', 'depth'), factory.readers)
 
 
 class VisionDeprojectionTests(unittest.TestCase):
@@ -786,9 +897,12 @@ class DualArmGraspCardTests(unittest.TestCase):
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 
-    def test_direct_start_returns_ready(self):
+    def test_plugin_contract_prefix_start_and_unknown_action_returns_none(self):
         card, _, _ = self._make_card()
+        self.assertEqual('dual_arm_grasp', DualArmGraspPlugin.PREFIX)
+        self.assertEqual(DualArmGraspPlugin.PREFIX, DualArmGraspPlugin.NAME)
         self.assertEqual({'state': 'ready'}, card.start())
+        self.assertIsNone(card.dispatch('unknown_action', {}))
 
 
 if __name__ == '__main__':

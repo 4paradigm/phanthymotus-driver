@@ -583,7 +583,8 @@ BACKENDS = {
 class DualArmGraspPlugin:
     """Cruzr Y1 dual-arm passive-clamp grasping card (`dual_arm_grasp`)."""
 
-    NAME = 'dual_arm_grasp'
+    PREFIX = 'dual_arm_grasp'
+    NAME = PREFIX
     MOTION_ACTIONS = ('prepare', 'pick', 'place', 'release')
     DESCRIPTION = (
         'Y1 双臂被动夹爪轻力抓取卡（方案 1：复用原厂 Motion 预置原语 + 躯干升降同步抬升，零改动运控板）。'
@@ -932,7 +933,7 @@ class DualArmGraspPlugin:
                 return {'state': 'error', 'error': str(exc)}
 
         if action not in self.MOTION_ACTIONS:
-            return {'state': 'error', 'error': 'unknown_action: ' + str(action)}
+            return None
 
         # Admission: confirm_motion and parameter validation BEFORE any I/O,
         # gate ownership claim, or worker thread creation.

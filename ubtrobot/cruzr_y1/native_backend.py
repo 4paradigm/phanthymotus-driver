@@ -185,9 +185,7 @@ class NativeBackend:
             timeout_s = float(params.get('timeout_s', 3.0))
             if not math.isfinite(timeout_s) or not 0.1 <= timeout_s <= 10.0:
                 raise ValueError('invalid_depth_capture_timeout')
-            already_open = hasattr(self.factory, 'has_reader') and self.factory.has_reader(camera_id, 'depth')
-            if not already_open:
-                self.factory.start(camera_id, 'depth')
+            lease = self.factory.acquire(camera_id, 'depth')
             try:
                 deadline = time.monotonic() + timeout_s
                 last_err = None
@@ -199,11 +197,10 @@ class NativeBackend:
                         time.sleep(0.05)
                 raise RuntimeError('grasp_depth_capture_timeout: ' + str(last_err))
             finally:
-                if not already_open:
-                    try:
-                        self.factory.stop(camera_id, 'depth')
-                    except Exception:
-                        pass
+                try:
+                    self.factory.release(lease)
+                except Exception:
+                    pass
         raise RuntimeError('native_method_not_yet_available: ' + method)
 
     def _chest_panel(self, method, params=None):
