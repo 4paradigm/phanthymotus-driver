@@ -2413,7 +2413,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual((by_id["state"], by_id["expression"]["index"]), ("looping", 1))
         play_msgs = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
         self.assertEqual([(msg["e_path"], msg["repeat"], msg["is_stop"]) for msg in play_msgs],
-                         [(path, 2, False), ("", 0, True), (path, 1, False)])
+                         [(path, 2, False), ("", 0, True), (path, 600, False)])
 
     def test_face_play_rejects_unresolvable_selection(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2452,7 +2452,7 @@ class RpcDispatchTests(unittest.TestCase):
     def test_face_play_loops_until_replaced_or_cancelled(self):
         face = find_plugin(self.plugins, "face_play")
         self._face_library(
-            {"resource_id": 16, "resource_path": self.FACE_SMILE, "duration": 800},
+            {"resource_id": 16, "resource_path": self.FACE_SMILE, "duration": 700},
             {"resource_id": 17, "resource_path": self.FACE_BLINK, "duration": 1250},
         )
         first_path, second_path = self.FACE_SMILE, self.FACE_BLINK
@@ -2461,17 +2461,19 @@ class RpcDispatchTests(unittest.TestCase):
                 patch.object(device, "_acp_notify") as notify:
             started = face.dispatch("play", {"index": 1})
             self.assertEqual((started["state"], started["repeat"]), ("looping", 0))
+            # One command covers ~LOOP_BATCH_S so the device repeats without gaps.
+            self.assertEqual(started["batch_repeat"], 858)  # ceil(600 s / 0.7 s)
             self.assertNotIn("action_id", started)
             delay, repeat = timer_class.call_args.args
-            self.assertEqual(delay, 0.8)
+            self.assertAlmostEqual(delay, 600.6)
             old_loop, = timer_class.call_args.kwargs["args"]
             repeat(old_loop)
 
             changed = face.dispatch("play", {"e_id": 17, "repeat": 0})
-            self.assertEqual(changed["state"], "looping")
+            self.assertEqual((changed["state"], changed["batch_repeat"]), ("looping", 480))
             timers[1].cancel.assert_called_once_with()
             delay, repeat = timer_class.call_args.args
-            self.assertEqual(delay, 1.25)
+            self.assertAlmostEqual(delay, 600.0)
             new_loop, = timer_class.call_args.kwargs["args"]
             repeat(old_loop)
             self.assertEqual(face.dispatch("cancel", {})["state"], "published")
@@ -2482,8 +2484,8 @@ class RpcDispatchTests(unittest.TestCase):
 
         published = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
         self.assertEqual([(msg["e_path"], msg["is_stop"], msg["repeat"]) for msg in published],
-                         [(first_path, False, 1), (first_path, False, 1), ("", True, 0),
-                          (second_path, False, 1), ("", True, 0)])
+                         [(first_path, False, 858), (first_path, False, 858), ("", True, 0),
+                          (second_path, False, 480), ("", True, 0)])
 
     def test_face_play_cancel_stops_loop_renewal_even_if_dds_disconnected(self):
         face = find_plugin(self.plugins, "face_play")

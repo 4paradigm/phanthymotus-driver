@@ -4520,6 +4520,9 @@ class FacePlayPlugin:
     """
 
     PLAY_TIMEOUT_S = 600
+    # Each loop command covers about this long. Longer batches mean fewer visible
+    # restarts, but the resource duration's error accumulates across a batch.
+    LOOP_BATCH_S = 600
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -4776,11 +4779,13 @@ class FacePlayPlugin:
                 return _rejected("DURATION_TOO_LONG",
                                  f"总时长 {duration_ms} ms 超过上限 {max_duration_ms} ms",
                                  "减少 repeat，或省略 repeat 持续播放", expression=selected)
+            # A loop sends about LOOP_BATCH_S of repeats per command (see above).
+            batch = max(1, math.ceil(self.LOOP_BATCH_S * 1000 / duration_ms))
             payload = {
                 "header": create_header(),
                 "e_path": expression["e_path"],
                 "e_id": 0,
-                "repeat": repeat or 1,
+                "repeat": repeat or batch,
                 "priority": 440,
                 "is_stop": False,
             }
@@ -4794,14 +4799,16 @@ class FacePlayPlugin:
                 if rejected:
                     return rejected
                 if repeat == 0:
-                    # The documented wire field is a finite count. Use one-shot
-                    # commands and keep the display session outside the ACP barrier.
-                    interval_s = max(0.1, duration_ms / 1000.0)
+                    # The wire field is a finite count, so loop in batches: the device
+                    # repeats seamlessly within a batch, and only the batch boundary
+                    # costs a restart. No action_id keeps the loop outside the ACP
+                    # barrier, so the agent can keep using other tools meanwhile.
+                    interval_s = max(0.1, payload["repeat"] * duration_ms / 1000.0)
                     loop = _FaceLoop(payload, interval_s)
                     self._schedule_loop(loop, interval_s)
                     self._active_play = loop
                     return {"state": "looping", "duration_ms": duration_ms, "expression": selected,
-                            **payload, "repeat": 0}
+                            "batch_repeat": payload["repeat"], **payload, "repeat": 0}
                 action_id = f"face_play_{uuid4().hex[:8]}"
                 timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
                 detail = {"expression": selected, "e_path": payload["e_path"],
