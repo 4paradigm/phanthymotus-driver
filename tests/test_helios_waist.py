@@ -334,3 +334,37 @@ def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
         assert received[0][1] == "completed"
     finally:
         plugin.stop()
+
+
+def test_async_completion_waits_for_response_hook(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True})
+    delivered = []
+    finished = threading.Event()
+    plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), finished.set())
+    try:
+        plugin.start()
+        reply = plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        assert reply["state"] == "running"
+        assert not finished.is_set()
+        plugin.response_sent(str(reply["action_id"]))
+        assert finished.wait(3)
+        assert delivered[0][1] == "completed"
+    finally:
+        plugin.stop()
+
+
+def test_power_job_is_not_cancellable():
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True})
+    cancellation = threading.Event()
+    plugin._active = True
+    plugin._job = {"action": "power_on", "cancel": cancellation,
+                   "action_id": "rokae_waist_power_on_x", "response_sent": threading.Event()}
+    reply = plugin.dispatch("stop_motion", {})
+    assert reply["state"] == "running"
+    assert reply["reason"] == "power action is not cancellable"
+    assert not cancellation.is_set()

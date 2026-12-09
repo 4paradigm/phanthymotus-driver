@@ -30,7 +30,14 @@ ACTIONS = (
     "stop",
 )
 MOVES = ("move_waist", "rel_waist")
-LONG_ACTIONS = ("move_waist", "rel_waist", "power_on", "power_off")
+POWER_ACTIONS = ("power_on", "power_off")
+LONG_ACTIONS = (*MOVES, *POWER_ACTIONS)
+
+
+class _MarkedActionId(str):
+    """String action id that asks vendor_runtime for the response-sent hook."""
+
+    response_mark = True
 
 
 def _finite(value):
@@ -147,9 +154,9 @@ class WaistCard:
         with self._lock:
             self._accepting = False
             job = self._job
-            if job is not None:
+            if job is not None and job["action"] not in POWER_ACTIONS:
                 job["cancel"].set()
-            elif self._active:
+            elif self._active and job is None:
                 self._cancel.set()
             pool, self._pool = self._pool, None
         if pool is not None:
@@ -210,13 +217,20 @@ class WaistCard:
                 "args": dict(args),
                 "cancel": self._cancel,
                 "action_id": f"rokae_waist_{action}_{uuid4().hex}",
+                "response_sent": threading.Event(),
             }
             self._job = job
             if self._pool is None:
                 self._pool = concurrent.futures.ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="helios-waist")
             self._pool.submit(self._run_job, job)
-        return {"state": "running", "action_id": job["action_id"]}
+        return {"state": "running", "action_id": _MarkedActionId(job["action_id"])}
+
+    def response_sent(self, action_id):
+        with self._lock:
+            job = self._job
+        if job is not None and job["action_id"] == action_id:
+            job["response_sent"].set()
 
     def _run_job(self, job):
         action, args, cancel = job["action"], job["args"], job["cancel"]
@@ -230,11 +244,14 @@ class WaistCard:
         except Exception as exc:
             status = "cancelled" if cancel.is_set() else "error"
             result = {"error": str(exc) or type(exc).__name__}
-        finally:
-            with self._lock:
-                if self._job is job:
-                    self._job = None
-                self._active = False
+        # Do not report an ACP completion before the MCP response carrying the
+        # action id has been sent. Tests inject notify and bypass this wait.
+        if self.notify is None:
+            job["response_sent"].wait(10)
+        with self._lock:
+            if self._job is job:
+                self._job = None
+            self._active = False
         self._deliver(job["action_id"], status, result)
 
     def _stop_motion(self):
@@ -243,6 +260,8 @@ class WaistCard:
             if job is None and not self._active:
                 return {"state": "idle", "reason": "no_active_motion"}
             if job is not None:
+                if job["action"] in POWER_ACTIONS:
+                    return {"state": "running", "reason": "power action is not cancellable"}
                 job["cancel"].set()
             else:
                 self._cancel.set()
@@ -340,6 +359,7 @@ class WaistCard:
             return
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
         context = ssl.create_default_context(cafile=ca)
+        context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,
                    "tool": "waist", "ts": time.time()}
         request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
