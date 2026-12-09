@@ -9,8 +9,8 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-# Cards exposed by the default Pro read-only service in deploy/service.yml.
-# Set M20_MODEL_VARIANT=standard for a Standard unit, which omits odometry.
+# Cards exposed by the default Pro service in deploy/service.yml.
+# Set M20_MODEL_VARIANT=standard to omit odometry and navigation on Standard units.
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
@@ -31,3 +31,7 @@ cards:
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
+  - { name: motion,                type: actuator }
+  - { name: charging,              type: actuator }
+  - { name: device,                type: actuator }
+  - { name: navigation,            type: actuator }

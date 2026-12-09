@@ -34,6 +34,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="lynx-m20-") as scratch:
         if os.environ.get("M20_CORE_FASTDDS_PROFILE"):
             configure_body_dds(Path(scratch) / "robot-dds.xml")
-        listen_host = "127.0.0.1" if os.environ.get("M20_READ_ONLY") == "1" else ""
-        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle",
-                   build_plugins, listen_host=listen_host)
+        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins)
