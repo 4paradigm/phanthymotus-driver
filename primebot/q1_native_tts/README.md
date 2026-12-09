@@ -8,9 +8,8 @@ or a ROS context in the HTTP parent. Only an explicit tool action launches
 the isolated manufacturer's SDK worker.
 
 The SDK worker, transport and network modules reuse the earlier field-tested
-candidate. The card additionally accepts the canvas enum value `"0"` and
-normalizes it to integer 0 before calling the SDK. Other voice IDs, booleans
-and malformed values are rejected.
+candidate. `speak` takes `text`. The Q1 `PlayTts` request has no voice selector
+and uses the manufacturer's default voice.
 
 The MCP endpoint is `http://127.0.0.1:15795/mcp`, with a separate Driver ID,
 service name and container `embodied-primebot-q1-native-tts`. Confirm this
@@ -29,7 +28,7 @@ for the physical link and Core's loopback access. Host IPC, privileged mode,
 devices and model mounts are not required by this TTS-only service.
 
 A successful `speak` means manufacturer acceptance, not playback completion.
-Only voice 0 is supported. There is no verified completion event. Discovery,
+There is no verified completion event. Discovery,
 response and whole-worker limits remain 5, 8 and 20 seconds respectively.
 Uncertain speech/volume requests are not retried. Stopping the client cannot
 guarantee cancellation of speech the manufacturer has already accepted.
@@ -81,7 +80,7 @@ was built on ARM64. A separately mounted, one-phrase manual test adapter
 verified Core/canvas routing and audible manufacturer speech. Previous Q1
 integration tests also verified a new sentence and volume 33→34→33 restoration.
 Those results apply to their recorded images and adapters. This source
-revision incorporates the enum fix and explicit notification policy and has
+revision uses text-only speech and explicit notification settings and has
 local MCP/parameter tests. The historical results do not establish field
 acceptance for this revision. The one-phrase adapter and its budget are test
 tools, not runtime dependencies of this driver. No playback-completion or

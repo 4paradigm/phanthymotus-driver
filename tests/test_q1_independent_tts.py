@@ -99,7 +99,7 @@ class IndependentTtsTests(unittest.TestCase):
         self.assertNotIn("ipc", service)
         self.assertIs(config["enable_notifications"], True)
 
-    def test_canvas_string_voice_reaches_sdk_as_integer_for_new_text(self):
+    def test_canvas_speak_accepts_text_without_voice(self):
         service, backend = self.service()
         backend.call.return_value = {"ret": 0, "accepted": True}
         thread = threading.Thread(target=service.server.serve_forever, daemon=True)
@@ -108,13 +108,13 @@ class IndependentTtsTests(unittest.TestCase):
             request = urllib.request.Request(
                 "http://127.0.0.1:%d/mcp" % service.port,
                 data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "tts", "arguments": {"action": "speak", "text": "A new sentence.", "voice": "0"}
+                    "name": "tts", "arguments": {"action": "speak", "text": "A new sentence."}
                 }}).encode(), headers={"Content-Type": "application/json"})
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=3) as response:
                 result = json.load(response)["result"]
             self.assertTrue(json.loads(result["content"][0]["text"])["accepted"])
-            backend.call.assert_called_once_with("speak", {"text": "A new sentence.", "voice": 0})
+            backend.call.assert_called_once_with("speak", {"text": "A new sentence."})
         finally:
             service.server.shutdown()
             thread.join(timeout=3)
@@ -147,16 +147,24 @@ class IndependentTtsTests(unittest.TestCase):
             self.assertEqual(actual_schema[key], reference_schema[key])
         self.assertEqual(actual_schema["properties"]["action"]["enum"],
                          reference_schema["properties"]["action"]["enum"])
+        expected_params = {key: value["params"] for key, value in reference_schema["x-action-params"].items()}
+        expected_params["speak"] = ["text"]  # Q1 PlayTts uses the manufacturer's default voice.
         self.assertEqual({key: value["params"] for key, value in actual_schema["x-action-params"].items()},
-                         {key: value["params"] for key, value in reference_schema["x-action-params"].items()})
+                         expected_params)
+        self.assertNotIn("voice", actual_schema["properties"])
         self.assertNotIn("x-completion", reference_schema)
         self.assertNotIn("x-completion", actual_schema)
 
-    def test_invalid_voice_and_volume_never_reach_sdk(self):
+    def test_legacy_canvas_voice_is_not_forwarded_to_worker(self):
         service, backend = self.service()
-        for voice in (True, False, 0.0, "00", "1", " 0", None, 1):
-            with self.subTest(voice=voice), self.assertRaises(ValueError):
-                service.card.dispatch("speak", {"text": "test", "voice": voice})
+        service.card.dispatch("speak", {"text": "test", "voice": "0"})
+        backend.call.assert_called_once_with("speak", {"text": "test"})
+
+    def test_invalid_text_and_volume_never_reach_sdk(self):
+        service, backend = self.service()
+        for text in (None, 1, "", "  "):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                service.card.dispatch("speak", {"text": text})
         for volume in (-1, 101, "33", True):
             with self.subTest(volume=volume), self.assertRaises(ValueError):
                 service.card.dispatch("set_volume", {"volume": volume})
@@ -176,11 +184,11 @@ class WorkerTransportTests(unittest.TestCase):
         proc.poll.return_value = 0
         proc.communicate.return_value = ('starting SDK\nQ1_TTS_RESULT:{"ret":7}\ncleanup log\n', '')
         with patch.object(transport.subprocess, "Popen", return_value=proc) as launch:
-            result = transport.TtsTransport(0).call("speak", {"text": "测试", "voice": 0})
+            result = transport.TtsTransport(0).call("speak", {"text": "测试"})
         self.assertEqual(result, {"ret": 7})
         launch.assert_called_once()
         (request,), kwargs = proc.communicate.call_args
-        self.assertEqual(json.loads(request), {"action": "speak", "arguments": {"text": "测试", "voice": 0}})
+        self.assertEqual(json.loads(request), {"action": "speak", "arguments": {"text": "测试"}})
         self.assertEqual(kwargs["timeout"], 20)
 
     def test_missing_invalid_and_unparseable_results_are_never_retried(self):

@@ -25,15 +25,13 @@ class NativeTtsCard:
                 "properties": {
                     "action": {"type": "string", "enum": ["speak", "get_volume", "set_volume"]},
                     "text": {"type": "string", "description": "Non-empty text to speak"},
-                    "voice": {"type": "integer", "enum": [0], "default": 0,
-                              "description": "0 uses the Q1 native voice; other IDs are unsupported"},
                     "volume": {"type": "integer", "minimum": 0, "maximum": 100,
                                "description": "Speaker volume 0-100"},
                 },
                 "required": ["action"],
                 "x-resource": "mouth",
                 "x-action-params": {
-                    "speak": {"params": ["text", "voice"], "description": "Speak using the Q1 native service"},
+                    "speak": {"params": ["text"], "description": "Speak using the Q1 native service"},
                     "get_volume": {"params": [], "description": "Read speaker volume"},
                     "set_volume": {"params": ["volume"], "description": "Set speaker volume (0-100)"},
                 },
@@ -66,12 +64,7 @@ class NativeTtsCard:
             text = args.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("text must be a non-empty string")
-            voice = args.get("voice", 0)
-            if type(voice) is str and voice == "0":
-                voice = 0  # Canvas enum controls may serialize their value as a string.
-            if type(voice) is not int or voice != 0:
-                raise ValueError("Q1 supports only voice=0 (native voice)")
-            return self.transport.call(action, {"text": text, "voice": voice})
+            return self.transport.call(action, {"text": text})
         if action == "get_volume":
             return self.transport.call(action, {})
         if action == "set_volume":
