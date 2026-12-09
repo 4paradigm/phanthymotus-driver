@@ -132,6 +132,11 @@ def _get_default_cmd():
 # The same two commands the vendor App sends ("walk" / "run").
 _WALKING_MODELS = {"lower_body": ("WALK", 2), "whole_body": ("RUN", 3)}
 _WALKING_WORKMODES = {2, 3}
+# A gait switch waits for the legs to settle after the last move: every joint
+# below this speed for this long, or the switch is refused without an edge.
+_GAIT_SWITCH_STILL_RAD_S = 0.5
+_GAIT_SWITCH_STILL_S = 0.3
+_GAIT_SWITCH_SETTLE_TIMEOUT_S = 3.0
 
 
 def _velocity_cmd(workmode):
@@ -518,7 +523,7 @@ class LocoPlugin:
                         "type": "number",
                         "description": "Forward velocity [-1, 1] (>0 forward). "
                                        "Single-axis start reference is 0.45 in lower_body "
-                                       "and 0.7 in whole_body (1 s whole_body trial).",
+                                       "and 0.9 in whole_body (0.8 starts intermittently).",
                         "minimum": -1, "maximum": 1,
                     },
                     "vy": {
@@ -547,7 +552,7 @@ class LocoPlugin:
                     },
                     "walking_mode": {
                         "params": ["walking_model"],
-                        "description": "切换仅腿部/全身行走。只在两种行走模式之间切换；先停止移动，确认机器人平稳站立且周围无人无障碍。",
+                        "description": "切换仅腿部/全身行走。只在两种行走模式之间切换；会先停止移动并等腿部静止（3 秒内不静止则不切换），确认周围无人无障碍。",
                     },
                     "stop_move": {
                         "params": [],
@@ -1511,6 +1516,11 @@ class LocoPlugin:
             return {"state": "error", "command_sent": False, **result,
                     "error": "walking_mode only switches between the two walking modes; "
                              "stand the robot up first."}
+        if not self._wait_until_still():
+            return {"state": "error", "command_sent": False, **result,
+                    "error": "the legs did not settle within "
+                             f"{_GAIT_SWITCH_SETTLE_TIMEOUT_S:g} s after stopping; "
+                             "walking mode was not switched."}
         observed = self._send_edge_and_wait(
             _get_control_cmd(command_name), {target, 26}, timeout_s=3.0)
         if observed == 26:
@@ -1520,6 +1530,27 @@ class LocoPlugin:
                 "workmode_name": _WORKMODE_NAMES.get(observed, "unknown"),
                 **({} if observed == target else {
                     "error": f"{command_name} was sent but workmode {target} was not observed within 3 s"})}
+
+    def _wait_until_still(self) -> bool:
+        """True once every joint has stayed below the still speed for a while.
+
+        `_stop_move` only ends this driver's velocity frames; the legs can
+        still be finishing a step, and that is no moment to change gait.
+        """
+        deadline = time.monotonic() + _GAIT_SWITCH_SETTLE_TIMEOUT_S
+        still_since = None
+        while True:
+            now = time.monotonic()
+            joints = self._high_ctrl.get_joint_state()
+            if joints and max(abs(float(j.vel)) for j in joints) <= _GAIT_SWITCH_STILL_RAD_S:
+                still_since = now if still_since is None else still_since
+                if now - still_since >= _GAIT_SWITCH_STILL_S:
+                    return True
+            else:
+                still_since = None
+            if now >= deadline:
+                return False
+            time.sleep(0.05)
 
     def _do_semantic_reset(self, safety: str) -> dict:
         self._move_stop_event.set()

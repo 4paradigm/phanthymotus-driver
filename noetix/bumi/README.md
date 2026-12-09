@@ -455,7 +455,9 @@ vendor-deprecated `ENDTEACH` command remains unexposed.
 `walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
 `whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
 sends. It switches only between the two walking modes, stops any running move
-first, and reports the workmode observed within 3 s. A preset or teaching
+first, waits for every joint to stay below 0.5 rad/s for 0.3 s (refusing without
+sending anything if the legs have not settled within 3 s), and reports the
+workmode observed within 3 s. A preset or teaching
 action started from whole-body walking returns to workmode 2 first.
 
 `loco.move`, `loco_relative_move` and the rotation accept either walking mode.
