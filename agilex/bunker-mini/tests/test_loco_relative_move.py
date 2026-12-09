@@ -279,6 +279,17 @@ def run(controller: BunkerRelativeController, sim: Sim,
     raise AssertionError("controller did not converge")
 
 
+def align_controller(controller: BunkerRelativeController, sim: Sim) -> None:
+    """Run the explicit aim phase until the controller starts translation."""
+    for _ in range(1000):
+        if controller.phase != "align":
+            return
+        vx, vyaw, done = controller.step(sim.pose(), sim.stamp)
+        assert not done
+        sim.apply(vx, vyaw)
+    raise AssertionError("controller did not finish the initial align phase")
+
+
 def make_controller(sim: Sim, x: float, angle_deg: float,
                     *, sign: int = 1, y: float = 0.0,
                     **kwargs) -> BunkerRelativeController:
@@ -374,7 +385,8 @@ class ControllerTests(unittest.TestCase):
     def test_reverse_then_signed_turn(self):
         sim = Sim()
         controller = make_controller(sim, -0.5, -32.5)
-        self.assertLess(controller.step(sim.pose(), 0.0)[0], 0)
+        align_controller(controller, sim)
+        self.assertLess(controller.step(sim.pose(), sim.stamp)[0], 0)
         run(controller, sim)
         self.assertLessEqual(abs(sim.x + 0.5), 0.02)
         self.assertAlmostEqual(math.degrees(sim.yaw), -32.5, delta=1.5)
@@ -388,13 +400,31 @@ class ControllerTests(unittest.TestCase):
                 self.assertLessEqual(math.hypot(sim.x - x, sim.y - y), 0.02)
                 self.assertAlmostEqual(math.degrees(sim.yaw), angle, delta=2.0)
 
+    def test_diagonal_motion_has_distinct_align_translate_rotate_phases(self):
+        sim = Sim()
+        controller = make_controller(sim, 0.6, 25.0, y=0.3)
+        vx, vyaw, done = controller.step(sim.pose(), sim.stamp)
+        self.assertEqual(controller.phase, "align")
+        self.assertEqual(vx, 0.0)
+        self.assertNotEqual(vyaw, 0.0)
+        self.assertFalse(done)
+        align_controller(controller, sim)
+        self.assertEqual(controller.phase, "translate")
+        vx, vyaw, done = controller.step(sim.pose(), sim.stamp)
+        self.assertGreater(vx, 0.0)
+        self.assertAlmostEqual(vyaw, 0.0, delta=1e-6)
+        self.assertFalse(done)
+        run(controller, sim)
+        self.assertLessEqual(math.hypot(sim.x - 0.6, sim.y - 0.3), 0.02)
+        self.assertAlmostEqual(math.degrees(sim.yaw), 25.0, delta=2.0)
+
     def test_negative_x_faces_rear_to_target_then_reverses(self):
         sim = Sim()
         # Target behind and to the left: rear must face it (heading near
         # -26.6 deg) and the first nonzero linear command must be reverse.
         controller = make_controller(sim, -0.8, 0.0, y=0.4)
-        first = controller.step(sim.pose(), 0.0)
-        self.assertLess(first[0], 0)
+        align_controller(controller, sim)
+        self.assertLess(controller.step(sim.pose(), sim.stamp)[0], 0)
         run(controller, sim)
         self.assertLessEqual(math.hypot(sim.x + 0.8, sim.y - 0.4), 0.02)
         self.assertAlmostEqual(math.degrees(sim.yaw), 0.0, delta=2.0)
@@ -403,6 +433,9 @@ class ControllerTests(unittest.TestCase):
         controller = make_controller(Sim(), -0.5, 0)
         stopped = pose(-0.55, 0, 0)
         assert controller.reopen(stopped, 0.1)
+        sim = Sim()
+        sim.x = -0.55
+        align_controller(controller, sim)
         vx, yaw, done = controller.step(stopped, 0.1)
         self.assertGreater(vx, 0)
         self.assertAlmostEqual(yaw, 0)
@@ -420,6 +453,8 @@ class ControllerTests(unittest.TestCase):
         sim = Sim()
         for x, angle, axis in [(0.01, 0, 0), (-0.01, 0, 0), (0, 0.5, 1)]:
             controller = make_controller(sim, x, angle)
+            if x:
+                align_controller(controller, sim)
             command = controller.step(sim.pose(), 0)
             self.assertNotEqual(command[axis], 0)
             self.assertFalse(command[2])
@@ -436,7 +471,7 @@ class ControllerTests(unittest.TestCase):
                          ("rotate", 1, False))
         # Position drifted: back to translate.
         self.assertTrue(controller.reopen(pose(0.2, 0.0, math.radians(90)), 3.0))
-        self.assertEqual(controller.phase, "translate")
+        self.assertEqual(controller.phase, "align")
         # Budget (2) exhausted: report the residual instead of claiming success.
         with self.assertRaises(PositionResidual):
             controller.reopen(pose(0.2, 0.0, math.radians(90)), 4.0)
@@ -513,6 +548,7 @@ class ConvergenceTests(unittest.TestCase):
         # creep_s the controller holds, settles and moves on to rotate.
         sim = Sim()
         controller = make_controller(sim, 1.0, 90.0, aim_position=0.01)
+        align_controller(controller, sim)
         stuck = pose(0.985, 0.0, 0.0)
         t = 0.0
         while controller.phase == "translate":
@@ -526,6 +562,7 @@ class ConvergenceTests(unittest.TestCase):
     def test_hold_is_released_if_error_leaves_tolerance(self):
         sim = Sim()
         controller = make_controller(sim, 1.0, 0.0)
+        align_controller(controller, sim)
         near = pose(0.99, 0.0, 0.0, stamp=1.0)
         controller.step(near, 1.0)
         self.assertTrue(controller.holding)
@@ -538,6 +575,7 @@ class ConvergenceTests(unittest.TestCase):
     def test_creep_floor_inside_tolerance(self):
         sim = Sim()
         controller = make_controller(sim, 1.0, 0.0)
+        align_controller(controller, sim)
         # 5 cm short: proportional term alone (0.04 m/s) would sit in the dead
         # band; the command is floored at the creep speed.
         vx, _, _ = controller.step(pose(0.95, 0.0, 0.0, stamp=1.0), 1.0)

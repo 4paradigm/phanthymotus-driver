@@ -419,6 +419,10 @@ class BunkerRelativeController:
         # chassis' rear at the target and reverses along the same line.
         self.travel_bearing = (math.atan2(self.y_req, self.x_req)
                                if self.distance_req else 0.0)
+        # Direction is selected once from x. For x < 0 the rear, rather than
+        # the nose, points at the target and the translation command is reverse.
+        self.translation_heading = self.yaw0 + self.travel_bearing + (
+            math.pi if self.x_req < 0 else 0.0)
         self.requested_turn = _finite(angle_rad, "angle_rad")
         self.speed = _finite(speed, "speed")
         self.min_speed = _finite(min_speed, "min_speed")
@@ -486,7 +490,7 @@ class BunkerRelativeController:
         self.target_y = self.y0 + self.x_req * math.sin(self.yaw0) + self.y_req * math.cos(self.yaw0)
         self.target_yaw = self.yaw0 + self.requested_turn
 
-        self.phase = "translate" if self.distance_req != 0 else "rotate"
+        self.phase = "align" if self.distance_req != 0 else "rotate"
         self.done = self.distance_req == 0 and self.requested_turn == 0
         if self.done:
             self.phase = "done"
@@ -528,9 +532,10 @@ class BunkerRelativeController:
         distance = math.hypot(e_fwd, e_lat)
         psi = wrap(pose["yaw"] - self.yaw0)
 
-        if self.phase == "translate":
-            aim, _reverse = self._travel_aim(e_fwd, e_lat, psi)
-            heading_error = wrap(aim - psi)
+        if self.phase == "align":
+            heading_error = wrap(self.translation_heading - pose["yaw"])
+        elif self.phase == "translate":
+            heading_error = wrap(self.translation_heading - pose["yaw"])
         else:
             heading_error = 0.0
 
@@ -554,6 +559,16 @@ class BunkerRelativeController:
             raise ControllerError("timeout", "relative move deadline expired")
 
         e_fwd, e_lat, heading_error, ea, distance = self.update_error(pose)
+
+        if self.phase == "align":
+            self._progress(abs(heading_error), now)
+            if self._goal_reached(abs(heading_error) <= self.angle_tolerance,
+                                  abs(heading_error) <= self.aim_angle, now):
+                if self._settled(pose, now):
+                    self._transition("translate", now)
+                return 0.0, 0.0, False
+            self.settle_since = None
+            return 0.0, self._rotate_command(heading_error), False
 
         if self.phase == "translate":
             self._progress(distance, now)
@@ -627,54 +642,42 @@ class BunkerRelativeController:
                 {**self.error, "corrections": self.corrections})
         self.corrections += 1
         self.done = False
-        self._transition("rotate" if position_ok else "translate", now)
+        self._transition("rotate" if position_ok else "align", now)
         return True
 
     # -- internal -------------------------------------------------------
-
-    @staticmethod
-    def _travel_aim(e_fwd: float, e_lat: float, psi: float) -> tuple[float, bool]:
-        """Pick the body heading that reaches the remaining goal vector.
-
-        If the point is more than 90 degrees off the nose, sprinting around
-        would be slower than reversing, so the body keeps the closer of the
-        two headings and the command sign is flipped. The rule is continuous
-        except exactly behind, where both choices are a 90-degree turn and
-        the linear command is near zero.
-        """
-        bearing = math.atan2(e_lat, e_fwd)
-        reverse = abs(wrap(bearing - psi)) > math.pi / 2
-        return wrap(bearing + (math.pi if reverse else 0.0)), reverse
 
     def _translate_command(self, e_fwd: float, e_lat: float,
                            heading_error: float, distance: float,
                            pose: dict) -> tuple[float, float]:
         psi = wrap(pose["yaw"] - self.yaw0)
-        aim, reverse = self._travel_aim(e_fwd, e_lat, psi)
-        body_error = wrap(aim - psi)
-        sign = -1.0 if reverse else 1.0
-        # Requested reverse travel uses its own cap; a forward correction of a
-        # reverse overshoot (and the opposite case) uses the slow correction
-        # cap so the manoeuvre cannot run away.
-        if self.travel_sign < 0:
-            floor = self.creep_speed if reverse else self.reverse_creep_speed
-            cap = self.travel_speed if reverse else self.reverse_speed
-        else:
-            floor = self.reverse_creep_speed if reverse else self.creep_speed
-            cap = self.reverse_speed if reverse else self.travel_speed
+        body_error = wrap(self.translation_heading - (self.yaw0 + psi))
+        tb = self.travel_bearing
+        along = e_fwd * math.cos(tb) + e_lat * math.sin(tb)
+        cross = -e_fwd * math.sin(tb) + e_lat * math.cos(tb)
+        # Small cross-track correction around the selected diagonal. Unlike
+        # re-choosing the target bearing every tick, this cannot flip the
+        # chassis direction after a small overshoot.
+        cross_heading = clamp(math.atan2(cross, max(abs(along), 0.3)), -0.35, 0.35)
+        aim_heading = self.translation_heading + self.travel_sign * cross_heading
+        body_error = wrap(aim_heading - pose["yaw"])
+        vx_sign = self.travel_sign if along >= 0 else -self.travel_sign
+        requested_direction = vx_sign == self.travel_sign
+        floor = self.creep_speed if requested_direction else self.reverse_creep_speed
+        cap = self.travel_speed if requested_direction else self.reverse_speed
 
         if distance > self.position_tolerance:
-            if abs(body_error) > math.radians(60):
+            if abs(body_error) > math.radians(5):
                 vx = 0.0
             else:
-                vx = sign * self._creep(distance, floor, cap) * max(
+                vx = vx_sign * self._creep(distance, floor, cap) * max(
                     0.0, math.cos(body_error))
             return vx, self._steer(body_error)
 
         if distance <= self.aim_position:
             vx = 0.0
         else:
-            vx = sign * self._creep(distance, floor, floor)
+            vx = vx_sign * self._creep(distance, floor, floor)
         return vx, clamp(1.2 * body_error, -self.yaw_speed, self.yaw_speed)
 
     @staticmethod

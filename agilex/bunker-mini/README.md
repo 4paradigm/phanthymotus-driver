@@ -153,17 +153,20 @@ includes `wheel_pulse_age_ms` per side and the raw `wheel_odometry_can311`.
 
 `loco_relative_move` drives a short relative goal using only absolute
 left/right wheel travel (see `odometry_source` above). The goal is a point
-`(x, y)` in the starting body frame plus a signed final heading `angle`:
-the chassis turns toward the point, translates along that diagonal, settles,
-then turns to `angle` measured from the **initial** heading, not from the
-translation bearing. It is an atomic motion card, not navigation: no map, no
-absolute coordinates, no obstacle avoidance, and no sideways strafe (motion is
-always along the body heading). The target chassis is **Bunker Mini 2.0**
-(24 V system).
+`(x, y)` in the starting body frame plus a signed final heading `angle`.
+The sequence is fixed: rotate in place to face the point, translate along the
+straight line to it, settle, then rotate to `angle` measured from the
+**initial** heading, not from the translation bearing. The translation phase
+holds the heading and does not steer while driving. It is an atomic motion
+card, not navigation: no map, no absolute coordinates, no obstacle avoidance,
+and no sideways strafe. The target chassis is **Bunker Mini 2.0** (24 V
+system).
 
-If the remaining point lies more than 90 degrees from the nose, the controller
-reverses toward it instead of spinning around; that also covers the `x<0` case,
-where the rear faces `(x,y)` before the reverse leg.
+The sign of `x` chooses the translation direction once, at the start: `x >= 0`
+points the nose at the point and drives forward; `x < 0` points the **rear**
+at the point and reverses, so the target is still reached with `x` metres of
+travel. There is no in-flight reversal: overshoot is corrected by a short
+opposite move inside the same phase.
 
 Actions:
 
