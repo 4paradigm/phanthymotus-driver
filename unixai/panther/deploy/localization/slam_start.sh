@@ -1,8 +1,5 @@
 #!/bin/bash
 
-echo "slam Run: `date`" >> /tmp/log.txt
-#todo.....
-
 LOG_DIR="/home/unix_ai/slam"
 LOG_KEEP_COUNT=5
 

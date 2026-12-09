@@ -2484,6 +2484,38 @@ class ControlledSpatialPlugin:
             self.grid = None
             self.active_map = None
 
+    def _restore_after_mapping_failure(self, previous_map):
+        """Return the host to its pre-mapping localization mode."""
+        rollback_error = ''
+        if self.static_map_mode:
+            try:
+                if previous_map:
+                    self._localization_mode('static', previous_map)
+                    self.static_map_name = previous_map
+                else:
+                    self._localization_mode('idle')
+            except Exception as exc:
+                rollback_error = str(exc)
+                try:
+                    self._localization_mode('idle')
+                except Exception:
+                    pass
+        with self.lock:
+            self.mapping = False
+            self.active_map = previous_map
+            self.localization_verified = False
+            self.localization_target = None
+            self.mapping_start_pose = None
+            self.pose = None
+            self.pose_source = None
+            self.pose_received = 0.0
+            self.grid = None
+            self.localized_after = time.monotonic()
+        if rollback_error:
+            self.last_error = (
+                'Mapping start failed and host localization rollback also '
+                f'failed: {rollback_error}')
+
     def _requires_localization(self):
         return self.config.get('require_origin_localization') or self.config.get('require_tag_localization')
 
@@ -2578,8 +2610,73 @@ class ControlledSpatialPlugin:
         if grid is not None:
             from spatial_map import save_grid
             save_grid(target / 'occupancy.npz', grid)
+            self._ensure_map_server_artifacts(target, name)
         self.store.save_map(name, target, self.mapping_start_pose)
         return target
+
+    def _ensure_map_server_artifacts(self, target, name):
+        """Create map_server PGM/YAML files when the vendor omits them."""
+        yaml_path = target / f'{name}.yaml'
+        image_path = target / f'{name}.pgm'
+        if yaml_path.is_file() and image_path.is_file():
+            return
+
+        with self.lock:
+            grid = self.grid
+        if grid is None:
+            raise RuntimeError(
+                'Cannot create map_server artifacts without an occupancy grid')
+        width = int(grid.info.width)
+        height = int(grid.info.height)
+        resolution = float(grid.info.resolution)
+        values = [int(value) for value in grid.data]
+        if width <= 0 or height <= 0 or resolution <= 0:
+            raise RuntimeError('Occupancy grid metadata is invalid')
+        if len(values) != width * height:
+            raise RuntimeError('Occupancy grid data does not match its dimensions')
+
+        # map_server's PGM row 0 is the top of the image, while
+        # OccupancyGrid row 0 is the bottom of the map.
+        pixels = bytearray()
+        for row in range(height - 1, -1, -1):
+            start = row * width
+            for value in values[start:start + width]:
+                if value < 0:
+                    pixels.append(205)
+                elif value >= 50:
+                    pixels.append(0)
+                else:
+                    pixels.append(254)
+
+        image_tmp = Path(str(image_path) + '.tmp')
+        image_tmp.write_bytes(
+            f'P5\n{width} {height}\n255\n'.encode('ascii') + bytes(pixels))
+        image_tmp.replace(image_path)
+
+        origin = grid.info.origin
+        q = origin.orientation
+        yaw = math.atan2(
+            2 * (q.w * q.z + q.x * q.y),
+            1 - 2 * (q.y * q.y + q.z * q.z),
+        )
+        yaml_tmp = Path(str(yaml_path) + '.tmp')
+        yaml_tmp.write_text(
+            '\n'.join([
+                f'image: {name}.pgm',
+                f'resolution: {resolution:.12g}',
+                'origin: [{:.12g}, {:.12g}, {:.12g}]'.format(
+                    float(origin.position.x),
+                    float(origin.position.y),
+                    float(yaw),
+                ),
+                'negate: 0',
+                'occupied_thresh: 0.65',
+                'free_thresh: 0.196',
+                '',
+            ]),
+            encoding='ascii',
+        )
+        yaml_tmp.replace(yaml_path)
 
     def dispatch(self, action, args):
         try:
@@ -2623,15 +2720,23 @@ class ControlledSpatialPlugin:
             name = safe_name(args.get('map_name', ''))
             if any(m['name'] == name for m in self.store.maps()):
                 raise ValueError('Map already exists; use a new map name')
-            if self.static_map_mode:
-                self._localization_mode('mapping')
-            names = self._call('get_map_list').map_names
-            if name in names or any(m['name'] == name for m in self.store.maps()):
-                raise ValueError('Map already exists; use a new map name')
             self._require_scan()
-            self._transition()
-            self._call('reset')
-            self._call('set_localization_mode', data=False)
+            with self.lock:
+                previous_map = self.active_map
+            try:
+                if self.static_map_mode:
+                    self._localization_mode('mapping')
+                names = self._call('get_map_list').map_names
+                if name in names or any(
+                        m['name'] == name for m in self.store.maps()):
+                    raise ValueError('Map already exists; use a new map name')
+                self._transition()
+                self._call('reset')
+                self._call('set_localization_mode', data=False)
+            except Exception:
+                if self.static_map_mode:
+                    self._restore_after_mapping_failure(previous_map)
+                raise
             with self.lock:
                 self.active_map = name
                 self.mapping = True

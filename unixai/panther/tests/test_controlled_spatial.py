@@ -770,6 +770,96 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
+    def test_archive_generates_map_server_yaml_and_pgm(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+                "vendor_map_dir": str(root_path / "vendor"),
+            }, namespace="", executor=None)
+            plugin.vendor_dir.mkdir()
+            (plugin.vendor_dir / "room.data").write_bytes(b"native")
+            plugin.mapping_start_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            plugin.grid = SimpleNamespace(
+                info=SimpleNamespace(
+                    width=2,
+                    height=2,
+                    resolution=0.05,
+                    origin=SimpleNamespace(
+                        position=SimpleNamespace(x=1.0, y=2.0),
+                        orientation=SimpleNamespace(
+                            x=0.0, y=0.0, z=0.0, w=1.0
+                        ),
+                    ),
+                ),
+                data=[0, -1, 100, 0],
+            )
+            try:
+                target = plugin._archive("room")
+                self.assertTrue((target / "room.pgm").is_file())
+                self.assertTrue((target / "room.yaml").is_file())
+                image = (target / "room.pgm").read_bytes()
+                self.assertTrue(image.startswith(b"P5\n2 2\n255\n"))
+                self.assertEqual(len(image.rsplit(b"\n", 1)[1]), 4)
+                manifest = (target / "room.yaml").read_text()
+                self.assertIn("image: room.pgm", manifest)
+                self.assertIn("resolution: 0.05", manifest)
+                self.assertIn("origin: [1, 2, 0]", manifest)
+            finally:
+                plugin.store.close()
+
+    def test_start_mapping_rejects_stale_scan_before_mode_switch(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.scan_received = 0.0
+            plugin._localization_mode = Mock()
+            plugin._call = Mock()
+            plugin.node = object()
+            try:
+                result = plugin.dispatch("start_mapping", {"map_name": "new"})
+                self.assertEqual(result["state"], "error")
+                plugin._localization_mode.assert_not_called()
+                plugin._call.assert_not_called()
+            finally:
+                plugin.store.close()
+
+    def test_start_mapping_rolls_back_when_vendor_name_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.scan_received = time.monotonic()
+            plugin.active_map = "old"
+            plugin._localization_mode = Mock()
+            plugin._call = Mock(return_value=SimpleNamespace(map_names=["new"]))
+            plugin.node = object()
+            try:
+                result = plugin.dispatch("start_mapping", {"map_name": "new"})
+                self.assertEqual(result["state"], "error")
+                self.assertEqual(plugin.active_map, "old")
+                self.assertFalse(plugin.mapping)
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[0].args,
+                    ("mapping",),
+                )
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[1].args,
+                    ("static", "old"),
+                )
+            finally:
+                plugin.store.close()
+
     def test_host_localization_assets_are_packaged(self):
         deploy_dir = MODULE_PATH.parent / "deploy" / "localization"
         expected = {

@@ -194,8 +194,7 @@ class SpatialTest(unittest.TestCase):
         result = p.dispatch('start_mapping', {'map_name': 'room'})
         self.assertEqual(result['state'], 'error')
         self.assertIn('/scan', result['error'])
-        self.assertEqual(p._call.call_count, 1)
-        self.assertEqual(p._call.call_args.args, ('get_map_list',))
+        self.assertEqual(p._call.call_count, 0)
         self.assertFalse(p.mapping)
 
     def test_single_lidar_preserves_message_and_yields_to_merged_scan(self):
@@ -365,6 +364,7 @@ class SpatialTest(unittest.TestCase):
     def test_rejects_overwrite_and_delete_of_active_map(self):
         p = self.plugin
         p._call.return_value.map_names = ['room']
+        p.scan_received = time.monotonic()
         self.assertEqual(p.dispatch('start_mapping', {'map_name': 'room'})['state'], 'error')
         self.assertEqual(p._call.call_count, 1)
         p.active_map = 'room'

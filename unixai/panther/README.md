@@ -213,12 +213,15 @@ between on-demand SLAM and the fixed `map_server` + AMCL chain. The card does
 not launch Nav2 or change controller parameters.
 
 - `start_mapping(map_name)`: require fresh `/scan` input, reject existing
-  names, stop AMCL, start on-demand SLAM and enable mapping. Drive manually
-  using the remote control.
+  names, stop AMCL, start on-demand SLAM and enable mapping. Scan and local
+  name validation happen before the host mode switch, and a later transition
+  failure restores the previous static localization mode. Drive manually using
+  the remote control.
 - `tag_place(name, description)`, `list_tags`, `untag_place(name)`: store
   map-specific semantic tags with fresh map-frame position and yaw (radians).
 - `stop_mapping`: save the native pose graph and map, archive native files and
-  a display occupancy grid, then switch back to the fixed map and AMCL.
+  a display occupancy grid, generate map-server PGM/YAML when the vendor omits
+  them, then switch back to the fixed map and AMCL.
   Failed operations retain an error rather than report a successful save.
 - `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`:
   preserve map-scoped tags, reject deletion of the active map, and delete the
