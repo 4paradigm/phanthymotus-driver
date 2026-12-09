@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import selectors
 import subprocess
 import threading
 import time
@@ -13,6 +14,7 @@ class M20CameraPlugin:
     """Convert one vendor H.265 RTSP stream to a bounded JPEG ROS stream."""
 
     STALE_SECONDS = 5.0
+    STARTUP_SECONDS = 10.0
 
     def __init__(self, core_node, namespace: str, name: str, url: str):
         from sensor_msgs.msg import CompressedImage
@@ -97,15 +99,25 @@ class M20CameraPlugin:
                         "tcp",
                         "-stimeout",
                         "5000000",
+                        "-threads",
+                        "2",
                         "-fflags",
-                        "nobuffer",
-                        "-flags",
-                        "low_delay",
+                        "+discardcorrupt",
+                        "-err_detect",
+                        "explode",
+                        "-filter_threads",
+                        "1",
                         "-i",
                         self.url,
+                        "-map",
+                        "0:v:0",
                         "-an",
                         "-vf",
-                        "fps=15,scale='min(640,iw)':-2",
+                        "scale='min(640,iw)':-2",
+                        "-vsync",
+                        "vfr",
+                        "-threads",
+                        "1",
                         "-q:v",
                         "5",
                         "-f",
@@ -123,7 +135,7 @@ class M20CameraPlugin:
                     self._last_frame_at = None
                     if self._stop.is_set() and process.poll() is None:
                         process.terminate()
-                self._read_frames(process.stdout)
+                self._read_frames(self._read_pipe(process.stdout))
             except (OSError, ValueError) as exc:
                 with self._lock:
                     self._last_error = str(exc)
@@ -145,11 +157,24 @@ class M20CameraPlugin:
                         self._last_error = f"ffmpeg exited with {process.returncode}"
             self._stop.wait(1.0)
 
-    def _read_frames(self, stream):
+    def _read_pipe(self, stream):
+        startup_deadline = time.monotonic() + self.STARTUP_SECONDS
+        with selectors.DefaultSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            while not self._stop.is_set():
+                with self._lock:
+                    last_frame_at = self._last_frame_at
+                deadline = startup_deadline if last_frame_at is None else last_frame_at + self.STALE_SECONDS
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("RTSP stream stopped delivering frames")
+                if selector.select(min(remaining, 0.25)):
+                    yield stream.read(65536)
+
+    def _read_frames(self, chunks):
         buffer = bytearray()
-        while not self._stop.is_set():
-            chunk = stream.read(65536)
-            if not chunk:
+        for chunk in chunks:
+            if not chunk or self._stop.is_set():
                 return
             buffer.extend(chunk)
             while True:
@@ -158,6 +183,10 @@ class M20CameraPlugin:
                     buffer[:] = buffer[-1:]
                     break
                 end = buffer.find(b"\xff\xd9", start + 2)
+                next_start = buffer.find(b"\xff\xd8", start + 2)
+                if next_start >= 0 and (end < 0 or next_start < end):
+                    del buffer[:next_start]
+                    continue
                 if end < 0:
                     if start:
                         del buffer[:start]
