@@ -220,6 +220,7 @@ class PantherDevice:
         self._arm_lock = threading.RLock()
         self._arm_active = None
         self._teleop_active = False
+        self._teleop_grippers_owned = False
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -1589,7 +1590,7 @@ class PantherDevice:
             return None
         return [by_name[name] for name in ordered]
 
-    def teleop_prepare(self, live: bool = True) -> dict:
+    def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         with self._arm_lock:
             if self._arm_active is not None:
                 raise RuntimeError("teleop_control cannot start while arm_control motion is active")
@@ -1620,11 +1621,17 @@ class PantherDevice:
                     if states.get(forward) != "active":
                         raise RuntimeError(f"{forward} failed to activate")
             self._teleop_active = True
+            self._teleop_grippers_owned = live and enable_gripper
         return {"controllers": states}
+
+    def teleop_set_gripper_enabled(self, enabled: bool) -> None:
+        with self._arm_lock:
+            self._teleop_grippers_owned = self._teleop_active and enabled
 
     def teleop_release(self) -> None:
         with self._arm_lock:
             self._teleop_active = False
+            self._teleop_grippers_owned = False
 
     def teleop_publish_arms(self, positions_16: list[float]) -> None:
         if len(positions_16) != 16:
@@ -1635,14 +1642,19 @@ class PantherDevice:
         self._dual_arm_pub.publish(msg)
 
     def teleop_publish_gripper(self, side: str, position: float) -> None:
+        with self._arm_lock:
+            if not self._teleop_grippers_owned:
+                raise RuntimeError("teleop_control does not own the Panther grippers")
+            self._publish_gripper_position(side, min(1.0, max(0.0, float(position))))
+
+    def _publish_gripper_position(self, side: str, position: float) -> None:
         from sensor_msgs.msg import JointState
         from unix_msgs.msg import GripperCommand
-        pos = float(min(1.0, max(0.0, position)))
         msg = GripperCommand()
         msg.mode = "parallel"
         cmd = JointState()
         cmd.name = [""]
-        cmd.position = [pos]
+        cmd.position = [position]
         msg.command = cmd
         (self._left_gripper_pub if side == "left" else self._right_gripper_pub).publish(msg)
 
@@ -1667,8 +1679,6 @@ class PantherDevice:
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
         self._ensure_motion_ready()
-        from sensor_msgs.msg import JointState
-        from unix_msgs.msg import GripperCommand
         side = args.get("side", "both")
         if side not in ("left", "right", "both"):
             raise ValueError("side must be left, right, or both")
@@ -1684,13 +1694,12 @@ class PantherDevice:
                     finite_number(args.get("position"), "position"))
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
-        mode = "parallel"
-        for item in sides:
-            message = GripperCommand(); message.mode = mode
-            command = JointState(); command.name = [""]; command.position = [position]
-            message.command = command
-            (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
-        return {"state": "commanded", "side": side, "mode": mode, "position": position}
+        with self._arm_lock:
+            if getattr(self, "_teleop_grippers_owned", False):
+                raise RuntimeError("Panther grippers are reserved by teleop_control")
+            for item in sides:
+                self._publish_gripper_position(item, position)
+        return {"state": "commanded", "side": side, "mode": "parallel", "position": position}
 
     def lifting(self, args: dict) -> dict:
         action = args.get("action", "set_position")

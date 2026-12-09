@@ -8,6 +8,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -72,13 +73,14 @@ class _FakePantherDevice:
         self.prepared_live: list[bool] = []
         self.released = 0
         self.teleop_active = False
+        self.grippers_owned = False
         self.arm_cmds: list[list[float]] = []
         self.gripper_cmds: list[tuple[str, float]] = []
 
     def arm_joint_positions(self) -> list[float]:
         return list(self.q16)
 
-    def teleop_prepare(self, live: bool = True) -> dict:
+    def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
         if not self._joint_limits:
             raise RuntimeError("live /robot_description limits are required for teleop_control")
@@ -89,11 +91,16 @@ class _FakePantherDevice:
             )
         self.prepared_live.append(live)
         self.teleop_active = True
+        self.grippers_owned = live and enable_gripper
         return {"controllers": {"dual_arm_forward_position_controller": "active"}}
+
+    def teleop_set_gripper_enabled(self, enabled: bool) -> None:
+        self.grippers_owned = self.teleop_active and enabled
 
     def teleop_release(self) -> None:
         self.released += 1
         self.teleop_active = False
+        self.grippers_owned = False
 
     def teleop_publish_arms(self, positions_16: list[float]) -> None:
         assert len(positions_16) == 16
@@ -420,6 +427,106 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertEqual(len(dev.arm_cmds), 0)
         self.assertEqual(len(dev.gripper_cmds), 0)
 
+    def test_repeated_start_keeps_the_first_bus_and_worker(self):
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, use_bus=True)
+        entered = threading.Event()
+
+        def worker():
+            entered.set()
+            plugin._stop_event.wait()
+
+        with mock.patch.object(plugin, "_start_bus") as open_bus, mock.patch.object(
+            plugin, "_run_loop", side_effect=worker,
+        ) as loop:
+            try:
+                first = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+                self.assertEqual(first["state"], "ready")
+                self.assertTrue(entered.wait(timeout=1))
+                thread = plugin._thread
+                duplicate = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+                self.assertEqual(duplicate["code"], "teleop_already_started")
+                self.assertIs(plugin._thread, thread)
+                self.assertEqual(dev.prepared_live, [False])
+                open_bus.assert_called_once()
+                loop.assert_called_once()
+            finally:
+                self.assertEqual(plugin.stop()["state"], "idle")
+
+    def test_stop_timeout_keeps_ownership_until_original_worker_exits(self):
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, use_bus=False)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        plugin._thread = worker
+        with mock.patch.object(plugin, "_stop_bus") as close_bus:
+            result = plugin.stop()
+            self.assertEqual(result["code"], "teleop_stop_timeout")
+            self.assertTrue(dev.teleop_active)
+            self.assertIs(plugin._thread, worker)
+            self.assertTrue(plugin._stop_event.is_set())
+            duplicate = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+            self.assertEqual(duplicate["code"], "teleop_already_started")
+            close_bus.assert_not_called()
+            worker.is_alive.return_value = False
+            self.assertEqual(plugin.stop()["state"], "idle")
+            close_bus.assert_called_once()
+        self.assertFalse(dev.teleop_active)
+        self.assertIsNone(plugin._thread)
+
+    def test_gripper_configuration_updates_live_ownership(self):
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, {"mode": "live", "enable_gripper": False}, use_bus=False)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+        self.addCleanup(plugin.stop)
+        self.assertFalse(dev.grippers_owned)
+        plugin.dispatch("config", {"enable_gripper": True})
+        self.assertTrue(dev.grippers_owned)
+        plugin._last_gripper_cmd["left"] = (0.5, 1.0)
+        plugin.dispatch("config", {"enable_gripper": False})
+        self.assertFalse(dev.grippers_owned)
+        self.assertFalse(plugin._last_gripper_cmd)
+
+    def test_device_gripper_commands_respect_the_teleop_lease(self):
+        from device import PantherDevice
+
+        dev = PantherDevice.__new__(PantherDevice)
+        dev._arm_lock = threading.RLock()
+        dev._arm_active = None
+        dev._teleop_active = False
+        dev._teleop_grippers_owned = False
+        dev._joint_limits = _default_live_limits()
+        dev._cfg = {"plugins": {"gripper": {}}}
+        dev.arm_joint_positions = lambda: [0.0] * 16
+        dev._ensure_motion_ready = mock.Mock()
+        dev.controller_states = lambda: {
+            "dual_arm_forward_position_controller": "active",
+            "left_unix_gripper3_controller": "active",
+            "right_unix_gripper3_controller": "active",
+        }
+        dev._publish_gripper_position = mock.Mock()
+
+        dev.teleop_prepare(live=False)
+        self.assertEqual(dev.gripper({"action": "open", "side": "left"})["state"], "commanded")
+        dev.teleop_release()
+        dev.teleop_prepare(live=True, enable_gripper=False)
+        self.assertEqual(dev.gripper({"action": "close", "side": "right"})["state"], "commanded")
+        dev.teleop_set_gripper_enabled(True)
+        dev._publish_gripper_position.reset_mock()
+        for action in ("set", "open", "close"):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(RuntimeError, "grippers are reserved by teleop_control"):
+                    dev.gripper({"action": action, "side": "both", "position": 0.5})
+        dev._publish_gripper_position.assert_not_called()
+        dev.teleop_publish_gripper("left", 0.5)
+        dev._publish_gripper_position.assert_called_once_with("left", 0.5)
+
+        dev.teleop_release()
+        with self.assertRaisesRegex(RuntimeError, "does not own the Panther grippers"):
+            dev.teleop_publish_gripper("left", 0.5)
+        self.assertEqual(dev.gripper({"action": "open", "side": "left"})["state"], "commanded")
+
 
     def test_start_rejected_when_live_joint_limits_unavailable(self):
         clock = _FakeClock()
@@ -574,7 +681,7 @@ class TestPantherTeleopControl(unittest.TestCase):
 
         def _run_arm_call():
             try:
-                dev.arm({"action": "move", "side": "left", "target_deg": [0.0] * 8, "duration_s": 2.0})
+                dev.arm({"action": "move", "side": "left", "j0_deg": 0.0, "duration_s": 2.0})
             except BaseException as exc:
                 arm_exc.append(exc)
 

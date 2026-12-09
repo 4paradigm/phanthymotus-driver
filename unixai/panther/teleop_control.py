@@ -330,9 +330,17 @@ class TeleopControlPlugin:
         with self._lifecycle_lock:
             self._stop_event.set()
             thread = self._thread
+            if thread is not None:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=2.0)
+                if thread.is_alive():
+                    return {
+                        "state": "error",
+                        "code": "teleop_stop_timeout",
+                        "error": "teleop_control is still stopping; retry stop before restarting",
+                        "authority_released": False,
+                    }
             self._thread = None
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=2.0)
             self._stop_bus()
             with self._lock:
                 self._binding = None
@@ -376,6 +384,10 @@ class TeleopControlPlugin:
                     raise RuntimeError(
                         "cannot switch teleop mode while session is running; stop teleop_control first"
                     )
+                if gripper != self._enable_gripper:
+                    if self._authority_reserved:
+                        self.device.teleop_set_gripper_enabled(mode == "live" and gripper)
+                    self._last_gripper_cmd.clear()
                 self._mode = mode
                 self._position_scale = scale
                 self._enable_gripper = gripper
@@ -384,6 +396,13 @@ class TeleopControlPlugin:
 
     def _start_session(self, args: dict) -> dict:
         with self._lifecycle_lock:
+            with self._lock:
+                if self._state != "idle" or self._thread is not None:
+                    return {
+                        "state": "error",
+                        "code": "teleop_already_started",
+                        "error": "teleop_control already has a session; stop it before restarting",
+                    }
             input_topic = args.get("input_topic")
             if not input_topic:
                 return {
@@ -398,7 +417,7 @@ class TeleopControlPlugin:
 
             # Verify hardware readiness (including live /robot_description limits), then build IK
             if hasattr(self.device, "teleop_prepare"):
-                self.device.teleop_prepare(live=self.live)
+                self.device.teleop_prepare(live=self.live, enable_gripper=self._enable_gripper)
                 self._authority_reserved = True
             try:
                 self._kinematics = self._build_kinematics()
@@ -432,15 +451,16 @@ class TeleopControlPlugin:
             if self._use_bus:
                 try:
                     self._start_bus()
+                    thread = threading.Thread(
+                        target=self._run_loop,
+                        name="panther_teleop_control",
+                        daemon=True,
+                    )
+                    thread.start()
+                    self._thread = thread
                 except Exception:
                     self.stop()
                     raise
-                self._thread = threading.Thread(
-                    target=self._run_loop,
-                    name="panther_teleop_control",
-                    daemon=True,
-                )
-                self._thread.start()
             return self.info()
 
     def _start_bus(self) -> None:
@@ -596,7 +616,7 @@ class TeleopControlPlugin:
             return
         if not self._authority_reserved and hasattr(self.device, "teleop_prepare"):
             try:
-                self.device.teleop_prepare(live=self.live)
+                self.device.teleop_prepare(live=self.live, enable_gripper=self._enable_gripper)
                 self._authority_reserved = True
             except (ValueError, RuntimeError, OSError) as exc:
                 self._state = "hold"
@@ -628,6 +648,7 @@ class TeleopControlPlugin:
         self._cmd_q = None
         self._nominal_q = None
         self._last_step_ns = None
+        self._last_gripper_cmd.clear()
         self._state = "ready"
         self._reason = "waiting_baseline_confirmation"
         if self._authority_reserved and hasattr(self.device, "teleop_release"):
