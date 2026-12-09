@@ -10,19 +10,15 @@ from types import SimpleNamespace
 
 
 class CoreBridge:
-    def __init__(self, profile, domain, clock):
+    def __init__(self, profile, domain):
         if not Path(profile).is_file():
             raise RuntimeError(f"Missing Agent Core FastDDS profile: {profile}")
         self._profile = profile
         self._domain = domain
-        self._clock = clock
         self._context = multiprocessing.get_context("spawn")
         self._stop = self._context.Event()
         self._lanes = []
         self._worker = None
-
-    def get_clock(self):
-        return self._clock
 
     def create_publisher(self, msg_type, topic, depth):
         from rclpy.serialization import serialize_message

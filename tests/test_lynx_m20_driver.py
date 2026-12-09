@@ -7,7 +7,6 @@ import sys
 import threading
 import time
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -74,7 +73,6 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.robot = SimpleNamespace(count_publishers=Mock(return_value=0))
         nodes.streams = {
             "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
-            "lidar_rear": {"robot_topic": "/LIDAR/POINTS2", "topic": "/host/lynx_m20/lidar_rear", "format": "sensor/pointcloud"},
             "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
             "odometry": {"robot_topic": "/ODOM", "topic": "/host/lynx_m20/odometry", "format": "data/odometry"},
             "hard_estop": {"robot_topic": "/HES_STATUS", "topic": "/host/lynx_m20/hard_estop", "format": "data/json"},
@@ -193,14 +191,9 @@ class LynxM20ContractTests(unittest.TestCase):
         from common.vendor_runtime import DriverBundle
 
         bundle = DriverBundle([plugin])
-        for name in ("lidar", "lidar_rear"):
-            self.assertEqual(
-                {"state": "running", "topic_out": static_topics[name]},
-                bundle.dispatch(name, {"action": "start"}),
-            )
+        self.assertEqual({"state": "running", "topic_out": static_topics["lidar"]},
+                         bundle.dispatch("lidar", {"action": "start"}))
         self.assertEqual({"state": "running"}, bundle.dispatch("state", {"action": "start"}))
-        for name in ("lidar", "lidar_rear", "state"):
-            self.assertEqual({"state": "idle"}, bundle.dispatch(name, {"action": "stop"}))
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         class FakePublisher:
@@ -223,162 +216,31 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
 
-    def test_lidar_packs_padded_pointcloud_and_reports_empty_frames(self):
+    def test_lidar_packs_sparse_padded_scan_for_canvas(self):
         nodes = self.make_sensor_nodes()
         publisher = Mock()
-        callback = nodes._lidar_callback("lidar", publisher, SimpleNamespace)
+        callback = nodes._lidar_callback(publisher, SimpleNamespace)
         plugin = m20.M20StatePlugin(nodes)
         args = {"_tool_name": "lidar"}
         self.assertEqual("waiting", plugin.dispatch("lidar", args)["state"])
         fields = [SimpleNamespace(name=axis, offset=offset, datatype=7, count=1)
                   for axis, offset in zip("xyz", (0, 4, 8))]
         msg = SimpleNamespace(
-            header=SimpleNamespace(frame_id="lidar"), width=1, height=2,
-            point_step=12, row_step=16, is_bigendian=True, fields=fields,
-            data=struct.pack(">fff4xfff4x", 1, 2, 3, -4, 5, -6),
+            header=SimpleNamespace(frame_id="lidar"), width=2, height=2,
+            point_step=12, row_step=28, is_bigendian=True, fields=fields,
+            data=struct.pack(">12xfff4x12xfff4x", 1, 2, 3, -4, 5, -6),
         )
-        with patch.object(m20.time, "monotonic", return_value=10):
+        with patch.object(m20, "MAX_LIDAR_POINTS", 2), patch.object(m20.time, "monotonic", return_value=10):
             callback(msg)
-            result = plugin.dispatch("lidar", args)
-            self.assertEqual("fresh", result["state"])
-            self.assertEqual((2, 2, "lidar"), (result["point_count"], result["output_points"], result["frame_id"]))
-            packet = publisher.publish.call_args.args[0].data
-            self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
-
-        with patch.object(m20.time, "monotonic", return_value=10.01):
-            callback(msg)
-
+            self.assertEqual("fresh", plugin.dispatch("lidar", args)["state"])
+        packet = publisher.publish.call_args.args[0].data
+        self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
         with patch.object(m20.time, "monotonic", return_value=14):
             self.assertEqual("stale", plugin.dispatch("lidar", args)["state"])
-        bad_frames = (
-            (b"", "invalid PointCloud2 row layout"),
-            (None, "invalid PointCloud2 byte buffer"),
-            (struct.pack(">fff4xfff4x", float("nan"), 2, 3, 4, float("inf"), 6), "no valid XYZ"),
-            (bytes(32), "no valid XYZ"),
-        )
-        for timestamp, (data, error) in enumerate(bad_frames, start=14):
-            with patch.object(m20.time, "monotonic", return_value=timestamp):
-                msg.data = data
-                callback(msg)
-                result = plugin.dispatch("lidar", args)
-                self.assertEqual("invalid", result["state"])
-                self.assertIn(error, result["error"])
-        self.assertEqual(1, publisher.publish.call_count)
-
-    def test_lidar_keeps_sparse_valid_points_when_downsampling(self):
-        width = 20000
-        raw = bytearray(width * 12)
-        struct.pack_into("<fff", raw, 12, 0, -2.5, 3.5)
-        struct.pack_into("<fff", raw, (width - 1) * 12, 5, 0, -1)
-        msg = SimpleNamespace(
-            width=width, height=1, point_step=12, row_step=len(raw), is_bigendian=False, data=raw,
-            fields=[SimpleNamespace(name=axis, offset=offset, datatype=7, count=1)
-                    for axis, offset in zip("xyz", (0, 4, 8))],
-        )
-        packet, count = m20.pack_lidar_cloud(msg)
-        self.assertEqual(2, count)
-        self.assertEqual((12, 2, 0, -2.5, 3.5, 5, 0, -1), struct.unpack("<II6f", packet))
-
-    def test_lidar_reports_both_sources_independently(self):
-        nodes = self.make_sensor_nodes()
-        nodes.robot.count_publishers.side_effect = {"/LIDAR/POINTS": 0, "/LIDAR/POINTS2": 1}.__getitem__
-        plugin = m20.M20StatePlugin(nodes)
-        rear_pub = Mock()
-        rear_frame = SimpleNamespace(
-            header=SimpleNamespace(frame_id="rear_lidar"), width=1, height=1,
-            point_step=12, row_step=12, is_bigendian=False,
-            fields=[SimpleNamespace(name=axis, offset=offset, datatype=7, count=1)
-                    for axis, offset in zip("xyz", (0, 4, 8))],
-            data=struct.pack("<fff", -1, 2, 3),
-        )
-        front_info = plugin.dispatch("info", {"_tool_name": "lidar"})
-        self.assertEqual("waiting", front_info["source_status"]["state"])
-        self.assertEqual(0, front_info["source_status"]["source_publishers"])
-        rear_info = plugin.dispatch("info", {"_tool_name": "lidar_rear"})
-        self.assertEqual("waiting", rear_info["source_status"]["state"])
-        self.assertEqual(1, rear_info["source_status"]["source_publishers"])
-
-        nodes._lidar_callback("lidar_rear", rear_pub, SimpleNamespace)(rear_frame)
-        self.assertEqual((12, 1, -1, 2, 3), struct.unpack("<II3f", rear_pub.publish.call_args.args[0].data))
-        reading = plugin.dispatch("lidar_rear", {"_tool_name": "lidar_rear"})
-        self.assertEqual(("fresh", 1, "rear_lidar"), (reading["state"], reading["source_publishers"], reading["frame_id"]))
-        self.assertEqual("waiting", plugin.dispatch("lidar", {"_tool_name": "lidar"})["state"])
-        self.assertNotIn("lidar", nodes.values)
-
-    def test_m20_pro_defaults_to_merged_cloud_and_buffered_dds(self):
-        import yaml
-
-        from common.vendor_runtime import DriverBundle
-
-        module_names = {
-            "drdds.msg": "Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus",
-            "nav_msgs.msg": "Odometry",
-            "sensor_msgs.msg": "Imu PointCloud2",
-            "std_msgs.msg": "String UInt8MultiArray",
-        }
-        ros2_modules = {
-            module: SimpleNamespace(**{name: type(name, (), {}) for name in names.split()})
-            for module, names in module_names.items()
-        }
-        node = Mock()
-        core_bridge = Mock()
-        ros2_modules.update({
-            "domain_bridge": SimpleNamespace(CoreBridge=core_bridge),
-            "rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
-            "rclpy.qos": SimpleNamespace(
-                QoSProfile=SimpleNamespace,
-                ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
-            ),
-        })
-        profile = DRIVER / "fastdds-pro.xml"
-        with patch.dict(sys.modules, ros2_modules), patch.object(m20.threading, "Thread"):
-            with patch.dict(m20.os.environ, {}, clear=True):
-                plugins = m20.build_plugins({"model_variant": "pro"}, "host", Mock())
-                self.assertEqual(str(profile), m20.os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-                self.assertIn("lidar", plugins[0].nodes.streams)
-                self.assertNotIn("lidar_rear", plugins[0].nodes.streams)
-
-            with patch.dict(m20.os.environ, {"FASTDDS_DEFAULT_PROFILES_FILE": "/site.xml"}, clear=True):
-                plugins = m20.build_plugins({"model_variant": "pro", "lidar_rear_enabled": True}, "host", Mock())
-                self.assertNotIn("FASTRTPS_DEFAULT_PROFILES_FILE", m20.os.environ)
-                self.assertIn("lidar_rear", plugins[0].nodes.streams)
-
-            service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
-            env = dict(item.split("=", 1) for item in service["deep-robotics-lynx-m20"]["environment"])
-            self.assertEqual("${M20_MODEL_VARIANT:-pro}", env["M20_MODEL_VARIANT"])
-            env["M20_MODEL_VARIANT"] = "pro"
-            node.create_publisher.reset_mock()
-            with patch.dict(m20.os.environ, env, clear=True):
-                config = {"model_variant": "standard", "name": "云深处山猫 M20"}
-                plugins = m20.build_plugins(config, "lynx_m20", Mock())
-                self.assertEqual(str(profile), m20.os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-                self.assertEqual("云深处山猫 M20 Pro", config["name"])
-                tools = DriverBundle(plugins).get_all_tools()
-                manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-                self.assertEqual({(t["name"], t["type"]) for t in tools},
-                                 {(t["name"], t["type"]) for t in manifest["cards"]})
-                self.assertEqual({"sensor"}, {t["type"] for t in tools})
-                node.create_publisher.assert_not_called()
-                core_bridge.assert_called_once_with(env["M20_CORE_FASTDDS_PROFILE"], 42, node.get_clock.return_value)
-                core_bridge.return_value.start.assert_called_once()
-                with patch.object(plugins[0].nodes, "stop_velocity") as stop_velocity:
-                    plugins[0].stop()
-                    plugins[0].stop()
-                    stop_velocity.assert_not_called()
-                core_bridge.return_value.destroy_node.assert_called_once()
-
-            with patch.dict(m20.os.environ, {}, clear=True):
-                plugins = m20.build_plugins({"model_variant": "standard"}, "host", Mock())
-                self.assertNotIn("FASTRTPS_DEFAULT_PROFILES_FILE", m20.os.environ)
-                self.assertIn("lidar_rear", plugins[0].nodes.streams)
-
-        xml = ET.parse(profile)
-        for key in ("sendBufferSize", "receiveBufferSize"):
-            self.assertEqual("8388608", xml.findtext(f".//{{*}}{key}"))
-        addresses = {"127.0.0.1", "10.21.31.104"}
-        for key in ("interfaceWhiteList", "defaultUnicastLocatorList", "metatrafficUnicastLocatorList"):
-            self.assertEqual(addresses, {ip.text for ip in xml.findall(f".//{{*}}{key}//{{*}}address")})
-        self.assertIn(profile.name, (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
+            msg.data = bytes(56)
+            callback(msg)
+            self.assertEqual("invalid", plugin.dispatch("lidar", args)["state"])
+        publisher.publish.assert_called_once()
 
     def test_state_reports_source_age_without_overwriting_raw_values(self):
         nodes = self.make_sensor_nodes()

@@ -34,8 +34,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 雷达与聚合状态
 
-- `lidar` 订阅 `topics.lidar`（默认 `/LIDAR/POINTS`）。M20 Pro 的 `rsdriver` 默认合并前后雷达，因此这一路包含两颗雷达的数据。固件已配置独立发布后雷达时，在 Driver 配置中设置 `lidar_rear_enabled: true`，其点云话题由 `topics.lidar_rear` 指定（默认 `/LIDAR/POINTS2`）。两张卡使用 Best Effort 接收 PointCloud2，按最高 20 Hz 输出 `sensor/pointcloud` 供画布查看。
-- 点云卡返回原始点数、输出点数、坐标帧和机器人域发现的发布者数量 `source_publishers`。等待首帧为 `waiting`，断流为 `stale`，最近一帧无有效坐标为 `invalid`。`info` 同时返回 `topic_out` 和 `source_status`。
+- M20 Pro 的 `lidar` 从 `/LIDAR/POINTS` 读取固件合并的前后雷达点云，以 `sensor/pointcloud` 输出到画布。卡片查询返回点数、数据时效和机器人域的发布者数量。
 - M20 Pro 机身 DDS 使用镜像内的 `fastdds-pro.xml`，以 8 MiB UDP 收发缓冲接收大点云，并在 loopback 和 GOS 机内地址 `10.21.31.104` 显式声明发现及数据地址。其他部署地址可通过 `FASTRTPS_DEFAULT_PROFILES_FILE` 或 `FASTDDS_DEFAULT_PROFILES_FILE` 指定对应配置。
 - 雷达开关表示设备使能。M20 Pro 的原始点云还依赖 NOS 的 DDS 点云中继和部署环境的 Fast DDS 配置。若雷达已开启但 `source_publishers` 仍为零，核对 NOS 上的 `multicast-relay.service` 与运行驱动的 DDS 配置。现场连接方式见[厂商 M20 Pro 点云准备说明](https://github.com/DeepRoboticsLab/lightning-lm-deep-robotics#61-m20-pro)。
 

@@ -154,25 +154,23 @@ class BasicServerClient:
         self._thread.start()
 
     def snapshot(self) -> dict:
+        expected = ("1002:3", "1002:4", "1002:5", "1002:6", "1002:7")
         with self._state_lock:
             latest = dict(self.latest)
-            received_at = dict(self._received_at)
-        now = time.monotonic()
+            now = time.monotonic()
+            ages = {key: now - received_at for key, received_at in self._received_at.items()}
         report_status = {}
-        expected = ("1002:3", "1002:4", "1002:5", "1002:6", "1002:7")
         for key in dict.fromkeys((*expected, *latest)):
-            age = now - received_at[key] if key in received_at else None
+            age = ages.get(key)
             items = latest.get(key, {}).get("PatrolDevice", {}).get("Items", {})
             code = items.get("ErrorCode") if isinstance(items, dict) else None
-            if not self.enabled:
-                state = "disabled"
-            elif age is None:
+            if age is None:
                 state = "waiting"
             elif age > REPORT_STALE_AFTER_S:
                 state = "stale"
             else:
                 state = "error" if code else "fresh"
-            entry = {"state": state, "age_s": None if age is None else round(age, 3)}
+            entry = {"state": state if self.enabled else "disabled", "age_s": None if age is None else round(age, 3)}
             if code:
                 entry.update(error_code=code, error_message=items.get("ErrorMessage"))
             report_status[key] = entry

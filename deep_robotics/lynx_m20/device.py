@@ -22,10 +22,6 @@ STREAM_STALE_AFTER_S = 3.0
 STREAMS_WITH_UNVERIFIED_CADENCE = {"hard_estop", "charge_status", "gps"}
 MAX_LIDAR_POINTS = 10000
 LIDAR_FRAME_INTERVAL_S = 0.05
-LIDAR_DESCRIPTIONS = {
-    "lidar": "山猫 M20 激光雷达 3D 点云（支持固件发布的双雷达合并点云）",
-    "lidar_rear": "山猫 M20 后向激光雷达 3D 点云",
-}
 
 
 def pack_lidar_cloud(msg):
@@ -99,7 +95,7 @@ class M20Nodes:
             from domain_bridge import CoreBridge
 
             domain = int(config.get("ros", {}).get("core_domain_id", 42))
-            self.core_bridge = CoreBridge(core_profile, domain, self.robot.get_clock())
+            self.core_bridge = CoreBridge(core_profile, domain)
             self.core = self.core_bridge
         else:
             self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
@@ -149,18 +145,18 @@ class M20Nodes:
             ("gps", NavSat, "/GPS", "data/json", 10),
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
-        if config.get("lidar_rear_enabled", not self.is_pro):
-            streams.append(("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "sensor/pointcloud", 1))
         if self.is_pro:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
+        else:
+            streams.append(("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "pointcloud/ros2", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
             as_json = fmt == "data/json"
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
-            if key in LIDAR_DESCRIPTIONS:
+            if key == "lidar":
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, depth)
-                callback = self._lidar_callback(key, pub, UInt8MultiArray)
+                callback = self._lidar_callback(pub, UInt8MultiArray)
                 qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
             else:
                 core_msg_type = String if as_json else msg_type
@@ -174,7 +170,7 @@ class M20Nodes:
             self.values[key] = value
             self._received_at[key] = received_at
 
-    def _lidar_callback(self, key, publisher, array_type):
+    def _lidar_callback(self, publisher, array_type):
         next_frame_at = 0.0
 
         def callback(msg):
@@ -199,13 +195,16 @@ class M20Nodes:
                 output.data = array("B", packet)
                 publisher.publish(output)
                 value["output_points"] = output_points
-            self._record_stream(key, value, received_at)
+            self._record_stream("lidar", value, received_at)
         return callback
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             received_at = time.monotonic()
-            value = jsonable(msg)
+            if key == "lidar_rear":
+                value = {"received": True, "frame_id": msg.header.frame_id, "timestamp": time.time()}
+            else:
+                value = jsonable(msg)
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
@@ -428,12 +427,11 @@ class M20Nodes:
             status = {key: self._stream_status(key, now) for key in self.streams}
         native = self.native.snapshot()
         if "odometry" in status:
-            report = native["reports"].get("1002:7", {}).get("PatrolDevice", {})
-            location = report.get("Items", {}).get("LocationStatus", {})
             location_state = native["report_status"]["1002:7"]["state"]
-            confidence = location.get("Confidence") if location_state == "fresh" else None
+            report = native["reports"].get("1002:7", {}).get("PatrolDevice", {})
+            confidence = report.get("Items", {}).get("LocationStatus", {}).get("Confidence")
             status["odometry"].update(
-                pose_validity="invalid" if confidence == 0 else "unverified",
+                pose_validity="invalid" if location_state == "fresh" and confidence == 0 else "unverified",
                 localization_report_state=location_state,
             )
         values["basic_server"] = native
@@ -447,7 +445,7 @@ class M20Nodes:
             state = "waiting"
         elif age > STREAM_STALE_AFTER_S:
             state = "last_known" if key in STREAMS_WITH_UNVERIFIED_CADENCE else "stale"
-        elif key in LIDAR_DESCRIPTIONS and not self.values[key]["output_points"]:
+        elif key == "lidar" and not self.values[key]["output_points"]:
             state = "invalid"
         else:
             state = "fresh"
@@ -457,9 +455,9 @@ class M20Nodes:
             "age_s": None if age is None else round(age, 3),
         }
 
-    def lidar_status(self, key):
+    def lidar_status(self):
         with self.lock:
-            status = {**self.values.get(key, {}), **self._stream_status(key, time.monotonic())}
+            status = {**self.values.get("lidar", {}), **self._stream_status("lidar", time.monotonic())}
         status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
         return status
 
@@ -488,7 +486,7 @@ class M20StatePlugin:
     def get_tools(self):
         result = [tool("state", "sensor", "查询山猫 M20 当前状态和各数据源的时效")]
         result.extend(
-            tool(key, "sensor", LIDAR_DESCRIPTIONS.get(key, f"山猫 M20 {key} 数据流"),
+            tool(key, "sensor", "山猫 M20 激光雷达 3D 点云" if key == "lidar" else f"山猫 M20 {key} 数据流",
                  topic_out=self._stream_output(key))
             for key in self.nodes.streams
         )
@@ -507,10 +505,7 @@ class M20StatePlugin:
         name = args.get("_tool_name")
         if action == "info":
             if name in self.nodes.streams:
-                result = {"state": "ready", "topic_out": self._stream_output(name)}
-                if name in LIDAR_DESCRIPTIONS:
-                    result["source_status"] = self.nodes.lidar_status(name)
-                return result
+                return {"state": "ready", "topic_out": self._stream_output(name)}
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
@@ -518,13 +513,14 @@ class M20StatePlugin:
                     "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
                 }
             return {"state": "ready"}
-        if action == "start":
-            if name in LIDAR_DESCRIPTIONS:
+        if action in ("start", "stop"):
+            if action == "stop":
+                return {"state": "idle"}
+            if name == "lidar":
                 return {"state": "running", "topic_out": self._stream_output(name)}
             return {"state": "running" if name == "state" else "ready"}
-        if action == "stop": return {"state": "idle"}
         if name == "state": return self.nodes.snapshot()
-        if name in LIDAR_DESCRIPTIONS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
+        if name == "lidar": return {**self.nodes.streams[name], **self.nodes.lidar_status()}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
