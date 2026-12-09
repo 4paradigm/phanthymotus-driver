@@ -193,8 +193,11 @@ class DriverBundle:
     def get_all_tools(self) -> list[dict]:
         """Build tools/list. Single-tool plugins may opt in to live discovery.
 
-        get_tool_for_discovery must bound external calls and return a usable
-        declaration when discovery fails. Dispatch always uses get_tool.
+        Canvas dropdowns are built from the schema returned by tools/list.
+        This hook lets a driver populate live choices there without querying
+        hardware during dispatch, which uses the ordinary tool definitions.
+        The hook must bound external calls and return a usable declaration
+        when discovery fails.
         """
         definitions: list[dict] = []
         for plugin in self.plugins:

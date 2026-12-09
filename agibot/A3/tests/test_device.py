@@ -2537,6 +2537,26 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(skill["enum"], [""])
         self.assertEqual(skill["oneOf"], [{"const": "", "title": "动作资源库暂不可用"}])
 
+    def test_motion_play_discovery_caps_transport_timeout_and_falls_back(self):
+        from requests.exceptions import Timeout
+
+        bundle = DriverBundle(self.plugins)
+        for configured_timeout, expected_timeout in ((5, 1.5), (0.75, 0.75)):
+            with (
+                self.subTest(configured_timeout=configured_timeout),
+                patch.object(self.nodes.rpc, "timeout", configured_timeout),
+                patch.object(self.nodes.rpc, "transport", side_effect=Timeout) as transport,
+            ):
+                definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "motion_play")
+                transport.assert_called_once()
+                url, payload, timeout = transport.call_args.args
+                self.assertTrue(url.endswith("/rpc/aimdk.protocol.ResourceService/GetResourceList"))
+                self.assertEqual(payload["resource_type"], device.RESOURCE_TYPE_NAMES["motion"])
+                self.assertEqual(timeout, expected_timeout)
+                skill = definition["inputSchema"]["properties"]["skill"]
+                self.assertEqual(skill["enum"], [""])
+                self.assertEqual(skill["oneOf"], [{"const": "", "title": "动作资源库暂不可用"}])
+
     def test_motion_play_lists_and_executes_live_motion_resources(self):
         path = "/agibot/data/resources/default/motion/finger_heart/heart.mcap"
         resources = [

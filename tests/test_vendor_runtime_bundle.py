@@ -6,6 +6,7 @@ import sys
 import unittest
 from collections import OrderedDict
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,6 +25,23 @@ class DriverBundleCollectionTests(unittest.TestCase):
         plugin = object()
         bundle = DriverBundle([plugin])
         self.assertEqual(bundle.plugins, [plugin])
+
+    def test_live_discovery_hook_is_used_only_for_tools_list(self):
+        plugin = Mock(spec=["get_tool", "get_tool_for_discovery", "dispatch"])
+        plugin.get_tool.return_value = {"name": "motion", "type": "actuator"}
+        plugin.get_tool_for_discovery.return_value = {
+            **plugin.get_tool.return_value,
+            "inputSchema": {"properties": {"skill": {"enum": ["wave"]}}},
+        }
+        bundle = DriverBundle([plugin])
+
+        self.assertEqual(bundle.get_all_tools(), [plugin.get_tool_for_discovery.return_value])
+        plugin.get_tool.assert_not_called()
+        self.assertIs(bundle.dispatch("motion", {"action": "execute", "skill": "wave"}),
+                      plugin.dispatch.return_value)
+        plugin.get_tool.assert_called_once_with()
+        plugin.get_tool_for_discovery.assert_called_once_with()
+        plugin.dispatch.assert_called_once_with("execute", {"skill": "wave", "_tool_name": "motion"})
 
 
 if __name__ == "__main__":
