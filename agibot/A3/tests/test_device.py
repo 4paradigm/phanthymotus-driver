@@ -5860,11 +5860,14 @@ class FacePlayWiringTests(unittest.TestCase):
     def test_schema_declares_state_hooks(self):
         face, _ = self._face()
         schema = face.get_tool()["inputSchema"]
-        self.assertEqual(sorted(schema["properties"]), ["action", "e_id", "e_path", "repeat"])
+        self.assertEqual(sorted(schema["properties"]), ["action", "e_id", "e_path", "expression", "repeat"])
         self.assertEqual(schema["x-resource"], "head")
         # Agent Core 按 x-action-params 拆子工具，只暴露列出的参数：
-        # ID-only 播放和循环播放都要靠 e_id / repeat 出现在 play 的参数里。
-        self.assertEqual(schema["x-action-params"]["play"]["params"], ["e_path", "e_id", "repeat"])
+        # 下拉选表情、ID-only 播放和循环播放都要靠这些参数出现在 play 里。
+        self.assertEqual(schema["x-action-params"]["play"]["params"],
+                         ["expression", "repeat", "e_path", "e_id"])
+        # 还没读到表情库时不给下拉选项（get_tool 不能自己查机器人）。
+        self.assertNotIn("oneOf", schema["properties"]["expression"])
         self.assertEqual(schema["x-action-params"]["list"]["params"], [])
         self.assertEqual(schema["x-action-params"]["cancel"]["params"], [])
         self.assertEqual(schema["x-hooks"], {
@@ -5983,6 +5986,72 @@ class FacePlayWiringTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(self._emoticon_calls(transport), [])
         tts.stop()
+
+    CATALOG = {"ResourceService": {"header": {"code": "0"}, "resources": [
+        {"id": 144, "resource_id": 3, "resource_name": "wake_up", "duration": 8000,
+         "resource_path": "/agibot/data/resources/default/emoticon/style_anthropomorphic/wake_up/emoticon.mp4",
+         "emoticon_extra_info": {"display_name": {"zh_CN": "wake_up"}}},
+        {"id": 3, "resource_id": 3, "resource_name": "wake_up", "duration": 8567,
+         "resource_path": "/agibot/data/resources/default/emoticon/style_tech/wake_up/emoticon.mp4"},
+        {"id": 1, "resource_id": 10001, "resource_name": "error_dizzy", "duration": 3000,
+         "resource_path": "/agibot/data/resources/custom/emoticon/error_dizzy/emoticon.mp4",
+         "emoticon_extra_info": {"display_name": {"zh_CN": "error_dizzy"}}},
+        {"id": 9, "resource_id": 9, "resource_name": "broken", "resource_path": "relative/path.mp4"},
+        {"resource_id": 7, "resource_name": "no_row_id", "resource_path": "/x/emoticon.mp4"},
+    ]}}
+
+    def test_list_returns_catalog_with_styles(self):
+        # 拟人风、科技风同名表情的 resource_id 相同，所以用每条唯一的 id 当选项值，
+        # 名字后面带风格；没有 id 或路径不是绝对路径的条目不进下拉。
+        face, _ = self._face(None, self.CATALOG)
+        out = face.dispatch("list", {})
+        self.assertEqual([(e["id"], e["name"], e["style"]) for e in out["emoticons"]],
+                         [("144", "wake_up（拟人风）", "拟人风"), ("3", "wake_up（科技风）", "科技风"),
+                          ("1", "error_dizzy（自建）", "自建")])
+        self.assertEqual(out["emoticons"][0]["duration_ms"], 8000)
+        self.assertEqual(len(out["resources"]), 5)  # 原始资源照旧返回
+        options = face.get_tool()["inputSchema"]["properties"]["expression"]["oneOf"]
+        self.assertEqual(options[0], {"const": "144", "title": "wake_up（拟人风）"})
+        self.assertEqual(len(options), 3)
+
+    def test_list_accepts_nested_data_shape(self):
+        nested = {"ResourceService": {"header": {"code": "0"},
+                                      "data": {"resources": self.CATALOG["ResourceService"]["resources"]}}}
+        face, _ = self._face(None, nested)
+        self.assertEqual(len(face.dispatch("list", {})["emoticons"]), 3)
+
+    def test_play_by_expression_uses_catalog_path(self):
+        face, transport = self._face(None, self.CATALOG)
+        out = face.dispatch("play", {"expression": "144"})
+        self.assertEqual(out["mode"], "manual")
+        ((_, play),) = self._emoticon_calls(transport)
+        self.assertEqual(play["e_path"],
+                         "/agibot/data/resources/default/emoticon/style_anthropomorphic/wake_up/emoticon.mp4")
+        self.assertEqual((play["e_id"], play["repeat"]), (3, 1))
+
+    def test_play_by_expression_takes_precedence_over_path(self):
+        face, transport = self._face(None, self.CATALOG)
+        face.dispatch("play", {"expression": "1", "e_path": "/emo/other", "repeat": 0})
+        ((_, play),) = self._emoticon_calls(transport)
+        self.assertEqual((play["e_path"], play["e_id"], play["repeat"]),
+                         ("/agibot/data/resources/custom/emoticon/error_dizzy/emoticon.mp4", 10001, -1))
+
+    def test_play_unknown_expression_rejected_before_robot(self):
+        face, transport = self._face(None, self.CATALOG)
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {"expression": "999"})
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {"expression": "9"})  # 相对路径条目不可播
+        self.assertEqual(self._emoticon_calls(transport), [])
+
+    def test_start_loads_catalog_in_background(self):
+        face, _ = self._face(None, self.CATALOG)
+        face.start()
+        deadline = time.monotonic() + 3.0
+        while not face._emoticons and time.monotonic() < deadline:
+            time.sleep(0.02)
+        options = face.get_tool()["inputSchema"]["properties"]["expression"].get("oneOf")
+        self.assertEqual([o["const"] for o in options], ["144", "3", "1"])
 
     def test_bad_idle_e_path_fails_startup(self):
         with self.assertRaises(ValueError):

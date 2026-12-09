@@ -5144,6 +5144,8 @@ class FacePlayPlugin:
         self.speech_end_grace_sec = max(
             float(config.get("speech_end_grace_sec", self.SPEECH_END_GRACE_SEC)), 0.0)
         self.screen = SkillPilotFaceScreen(nodes.rpc, idle_e_path=idle_e_path)
+        # 表情库缓存，给画布下拉框用。get_tool() 每次分派都会调，不能自己查机器人。
+        self._emoticons = []
         self.arbiter = FaceArbiter.from_config(
             self.screen, config,
             standing=lambda: _motion_gate(nodes.rpc, "face_play") is None)
@@ -5178,16 +5180,23 @@ class FacePlayPlugin:
         except Exception as exc:  # 机器人拒绝或网络失败：记日志，不影响 TTS
             print(f"[face_play] speech face update failed: {exc}", flush=True)
 
+    # 资源路径里的风格目录 → 下拉显示名后缀（拟人风、科技风同名表情的 resource_id 相同）。
+    _STYLE_LABELS = {"style_anthropomorphic": "拟人风", "style_tech": "科技风"}
+
     def get_tool(self):
+        expression = {"type": "string", "description": "表情 ID（list 返回的 id）"}
+        if self._emoticons:
+            expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in self._emoticons]
         schema = action_schema(
-            {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path", "e_id", "repeat"],
-                      "播放表情动画（e_path 与 e_id 至少给一个；repeat 为重播次数，0 循环；"
-                      "手动播放期间 agent 状态表情让路）"),
-             "cancel": ([], "停止本卡播放的表情（循环表情播完当前一遍后结束）；也退出手动模式")},
+            {"list": ([], "列出机器人表情库里可播放的表情（ID、名称、风格、时长）"),
+             "play": (["expression", "repeat", "e_path", "e_id"],
+                      "播放所选表情（expression 为 list 返回的 ID；也可直接给 e_path / e_id；"
+                      "repeat 为重播次数，0 循环；手动播放期间 agent 状态表情让路）"),
+             "cancel": ([], "停止本卡播放的表情；也退出手动模式")},
             {
-                "e_path": {"type": "string", "description": "表情文件绝对路径（list → emoticon）"},
-                "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
+                "expression": expression,
+                "e_path": {"type": "string", "description": "可选：表情文件绝对路径（不经表情库）"},
+                "e_id": {"type": "integer", "description": "可选：表情资源 id（不经表情库，与 e_path 二选一）"},
                 "repeat": {"type": "integer", "default": 1,
                            "description": "重播次数：1 播一次，0 循环播放"},
             },
@@ -5205,10 +5214,52 @@ class FacePlayPlugin:
                     schema)
 
     def start(self):
-        pass
+        # 赶在 Agent Core 列工具前填好下拉框；机器人可能还在启动，后台重试
+        # （motion_play 同款：get_tool 只读缓存，不在 tools/list 里查机器人）。
+        def load():
+            while True:
+                try:
+                    self._list_emoticons()
+                    return
+                except Exception:
+                    time.sleep(5)
+        threading.Thread(target=load, daemon=True, name="face-catalog").start()
 
     def stop(self):
         pass
+
+    def _emoticon_resources(self):
+        response = self.nodes.rpc.resource_list("emoticon")
+        # 量产固件把 resources 放在顶层；旧格式嵌在 data 里，两种都认。
+        resources = response.get("resources")
+        if not isinstance(resources, list):
+            resources = (response.get("data") or {}).get("resources") or []
+        return resources
+
+    def _list_emoticons(self, resources=None):
+        """可播放的表情：要有唯一 id 和绝对路径。刷新下拉框缓存并返回。"""
+        resources = self._emoticon_resources() if resources is None else resources
+        emoticons = []
+        for r in resources:
+            if not isinstance(r, dict):
+                continue
+            path = str(r.get("resource_path") or r.get("path") or "")
+            if r.get("id") in (None, "") or not path.startswith("/"):
+                continue
+            names = (r.get("emoticon_extra_info") or {}).get("display_name") or {}
+            name = names.get("zh_CN") or r.get("resource_name") or names.get("en_US") or str(r["id"])
+            if "/resources/custom/" in path:
+                style = "自建"
+            else:
+                style = self._STYLE_LABELS.get(path.split("/emoticon/", 1)[-1].split("/")[0], "")
+            duration = r.get("duration")
+            emoticons.append({
+                "id": str(r["id"]), "name": f"{name}（{style}）" if style else name,
+                "style": style, "path": path, "resource_id": r.get("resource_id"),
+                "duration_ms": duration if isinstance(duration, (int, float))
+                and not isinstance(duration, bool) else None})
+        self._emoticons = emoticons
+        return emoticons
 
     def dispatch(self, action, args):
         if action == "start":
@@ -5221,22 +5272,31 @@ class FacePlayPlugin:
         if action == "effect":
             return self.arbiter.on_hook(args.get("hook_id"))
         if action == "list":
-            response = self.nodes.rpc.resource_list("emoticon")
-            # 量产固件把 resources 放在顶层；旧格式嵌在 data 里，两种都认。
-            resources = response.get("resources")
-            if not isinstance(resources, list):
-                resources = (response.get("data") or {}).get("resources", [])
-            return {"resources": resources}
+            resources = self._emoticon_resources()
+            emoticons = self._list_emoticons(resources)
+            return {"emoticons": [{k: e[k] for k in ("id", "name", "style", "duration_ms")}
+                                  for e in emoticons],
+                    "resources": resources}
         if action == "play":
-            e_path = args.get("e_path", "")
-            _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")
             repeat = int(args.get("repeat", 1))
             _require(repeat >= 0, "repeat 必须是非负整数")
+            expression = str(args.get("expression") or "").strip()
+            if expression:
+                # 下拉选的 ID：现查表情库（顺便刷新下拉缓存），查不到就拒绝。
+                chosen = next((e for e in self._list_emoticons() if e["id"] == expression), None)
+                _require(chosen, f"表情库中没有 {expression!r}，请先执行 list")
+                e_path = chosen["path"]
+                resource_id = chosen["resource_id"]
+                e_id = int(resource_id) if str(resource_id).isdigit() else None
+            else:
+                e_path = args.get("e_path", "")
+                e_id = args.get("e_id")
+                _require(e_path or e_id is not None, "需要 expression，或 e_path / e_id")
+                e_id = None if e_id is None else int(e_id)
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
-            e_id = args.get("e_id")
-            return self.arbiter.manual_play(e_path, None if e_id is None else int(e_id), repeat)
+            return self.arbiter.manual_play(e_path, e_id, repeat)
         if action == "cancel":
             return self.arbiter.cancel()
         raise ValueError(f"face_play: unknown action {action!r}")
