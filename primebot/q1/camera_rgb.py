@@ -3,10 +3,12 @@
 import os
 import re
 import select
+import socket
 import stat
 import subprocess
 import time
 from array import array
+from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Event, Lock, Thread
 
@@ -24,7 +26,74 @@ ISP_WIDTH = 960
 ISP_HEIGHT = 696
 ISP_CAPS = f"video/x-raw,format=NV12,width={ISP_WIDTH},height={ISP_HEIGHT}"
 CONVERT_THREADS = 4
-DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE to the onboard rkisp_selfpath device."
+DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE for local capture or Q1_CAMERA_ISP_TCP for the onboard relay."
+
+
+def isp_command(device, fps, quality, max_width):
+    width = min(max_width, ISP_WIDTH)
+    height = ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
+    return [
+        "gst-launch-1.0", "-q", "v4l2src", f"device={device}", "io-mode=mmap",
+        "!", f"{ISP_CAPS},framerate=30/1",
+        "!", "queue", "leaky=downstream", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0",
+        "!", "videorate", "drop-only=true", f"max-rate={fps}",
+        "!", f"video/x-raw,framerate={fps}/1",
+        "!", "videoscale", f"n-threads={CONVERT_THREADS}",
+        "!", f"video/x-raw,width={width},height={height}",
+        "!", "videoconvert", f"n-threads={CONVERT_THREADS}",
+        "!", "jpegenc", f"quality={quality}",
+        "!", "fdsink", "fd=1", "sync=false",
+    ]
+
+
+def check_isp_device(path):
+    device = Path(path).stat()
+    if not stat.S_ISCHR(device.st_mode):
+        raise ValueError("板载采集需要 V4L2 字符设备")
+    # Compose can rename the node, so verify its kernel device identity.
+    device_id = f"{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}"
+    sysfs_name = Path("/sys/dev/char") / device_id / "name"
+    if sysfs_name.read_text(encoding="ascii").strip() != "rkisp_selfpath":
+        raise ValueError("板载采集只允许打开 rkisp_selfpath")
+
+
+def stop_capture(source):
+    if source.poll() is None:
+        source.terminate()
+        try:
+            source.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            source.kill()
+            source.wait(timeout=1)
+
+
+def isp_tcp_address(endpoint):
+    host, _, port = endpoint.partition(":")
+    try:
+        ip = IPv4Address(host)
+        number = int(port)
+        if not (ip.is_unspecified or ip.is_multicast) and 1 <= number <= 65535:
+            return str(ip), number
+    except ValueError:
+        pass
+    raise ValueError("Q1_CAMERA_ISP_TCP must be a specific IPv4 address and port")
+
+
+def isp_settings(config, *, connected, captures):
+    fps = config["isp_fps"]
+    quality = config["isp_jpeg_quality"]
+    width = config["max_width"]
+    if connected and (override := os.environ.get("Q1_CAMERA_ISP_FPS")):
+        fps = int(override)
+    if captures and (override := os.environ.get("Q1_CAMERA_ISP_JPEG_QUALITY")):
+        quality = int(override)
+    if type(fps) is not int or not 1 <= fps <= 30:
+        raise ValueError("camera_rgb.isp_fps 必须是 1–30 的整数")
+    if captures and (type(quality) is not int or not 1 <= quality <= 100):
+        raise ValueError("camera_rgb.isp_jpeg_quality 必须是 1–100 的整数")
+    if type(width) is not int or not 320 <= width <= 1920 or width % 2:
+        raise ValueError("camera_rgb.max_width 必须是 320–1920 的偶数")
+    return fps, quality, width
 
 
 def jpeg_size(frame):
@@ -103,27 +172,19 @@ class CameraRgbCard:
         from sensor_msgs.msg import CompressedImage
 
         self.isp_device = os.environ.get("Q1_CAMERA_ISP_DEVICE")
-        self.fps = config["isp_fps"]
-        self.isp_jpeg_quality = config["isp_jpeg_quality"]
-        self.max_width = config["max_width"]
+        endpoint = os.environ.get("Q1_CAMERA_ISP_TCP")
+        self.isp_tcp = isp_tcp_address(endpoint) if endpoint else None
+        if self.isp_device and self.isp_tcp:
+            raise ValueError("Choose one Q1 camera source")
+        self.has_source = bool(self.isp_device or self.isp_tcp)
+        self.fps, self.isp_jpeg_quality, self.max_width = isp_settings(
+            config, connected=self.has_source, captures=bool(self.isp_device)
+        )
         self.autostart = config["autostart"]
-        if self.isp_device:
-            if isp_fps := os.environ.get("Q1_CAMERA_ISP_FPS"):
-                self.fps = int(isp_fps)
-            if quality := os.environ.get("Q1_CAMERA_ISP_JPEG_QUALITY"):
-                self.isp_jpeg_quality = int(quality)
-        if type(self.fps) is not int or not 1 <= self.fps <= 30:
-            raise ValueError("camera_rgb.isp_fps 必须是 1–30 的整数")
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
-        if self.isp_device and (type(self.isp_jpeg_quality) is not int or not 1 <= self.isp_jpeg_quality <= 100):
-            raise ValueError("camera_rgb.isp_jpeg_quality 必须是 1–100 的整数")
-        if type(self.max_width) is not int or not 320 <= self.max_width <= 1920 or self.max_width % 2:
-            raise ValueError("camera_rgb.max_width 必须是 320–1920 的偶数")
         if type(self.autostart) is not bool:
             raise ValueError("camera_rgb.autostart 必须为 true 或 false")
-        width = min(self.max_width, ISP_WIDTH)
-        self.isp_output_size = (width, ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2)
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.outputs = [{"topic": self.topic, "format": JPEG}]
         self.node = Node("primebot_q1_camera_rgb", context=ros.ctx_core)
@@ -143,21 +204,6 @@ class CameraRgbCard:
         self.dimensions = (None, None)
         self.error = None
 
-    def _isp_command(self):
-        width, height = self.isp_output_size
-        return [
-            "gst-launch-1.0", "-q", "v4l2src", f"device={self.isp_device}", "io-mode=mmap",
-            "!", f"{ISP_CAPS},framerate=30/1",
-            "!", "queue", "leaky=downstream", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0",
-            "!", "videorate", "drop-only=true", f"max-rate={self.fps}",
-            "!", f"video/x-raw,framerate={self.fps}/1",
-            "!", "videoscale", f"n-threads={CONVERT_THREADS}",
-            "!", f"video/x-raw,width={width},height={height}",
-            "!", "videoconvert", f"n-threads={CONVERT_THREADS}",
-            "!", "jpegenc", f"quality={self.isp_jpeg_quality}",
-            "!", "fdsink", "fd=1", "sync=false",
-        ]
-
     def get_tool(self):
         return tool(
             self.PREFIX, "sensor",
@@ -168,7 +214,7 @@ class CameraRgbCard:
         )
 
     def start(self):
-        if self.autostart and self.isp_device:
+        if self.autostart and self.has_source:
             self._resume()
 
     def stop(self):
@@ -183,7 +229,7 @@ class CameraRgbCard:
         with self.lifecycle_lock:
             if self.closed:
                 raise RuntimeError("相机已关闭")
-            if not self.isp_device:
+            if not self.has_source:
                 raise ValueError(DEVICE_REQUIRED)
             if self.thread is not None and self.thread.is_alive():
                 if self.stopping.is_set():
@@ -227,33 +273,25 @@ class CameraRgbCard:
             self.dimensions = dimensions
             self.error = None
 
-    def _check_isp_device(self):
-        device = Path(self.isp_device).stat()
-        if not stat.S_ISCHR(device.st_mode):
-            raise ValueError("板载采集需要 V4L2 字符设备")
-        # Use the kernel device identity even when Compose remaps its path.
-        device_id = f"{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}"
-        sysfs_name = Path("/sys/dev/char") / device_id / "name"
-        if sysfs_name.read_text(encoding="ascii").strip() != "rkisp_selfpath":
-            raise ValueError("板载采集只允许打开 rkisp_selfpath")
+    def _read_frames(self, fd):
+        pipe = JpegPipe(fd, self.stopping)
+        timeout = FIRST_FRAME_TIMEOUT
+        while not self.stopping.is_set():
+            self._publish_frame(pipe.next_frame(timeout))
+            timeout = FRAME_TIMEOUT
 
     def _read_stream(self):
-        self._check_isp_device()
-        with subprocess.Popen(self._isp_command(), stdout=subprocess.PIPE, bufsize=0) as source:
+        if self.isp_tcp:
+            with socket.create_connection(self.isp_tcp, timeout=2) as source:
+                self._read_frames(source.fileno())
+            return
+        check_isp_device(self.isp_device)
+        command = isp_command(self.isp_device, self.fps, self.isp_jpeg_quality, self.max_width)
+        with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0) as source:
             try:
-                pipe = JpegPipe(source.stdout.fileno(), self.stopping)
-                timeout = FIRST_FRAME_TIMEOUT
-                while not self.stopping.is_set():
-                    self._publish_frame(pipe.next_frame(timeout))
-                    timeout = FRAME_TIMEOUT
+                self._read_frames(source.stdout.fileno())
             finally:
-                if source.poll() is None:
-                    source.terminate()
-                    try:
-                        source.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        source.kill()
-                        source.wait(timeout=1)
+                stop_capture(source)
 
     def _stream(self):
         while not self.stopping.is_set():
@@ -279,7 +317,7 @@ class CameraRgbCard:
                 "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
                 "frame_id": FRAME_ID, "stamp_source": "received",
-                "error": self.error if self.isp_device else DEVICE_REQUIRED,
+                "error": self.error if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=width, height=height, source="unknown",

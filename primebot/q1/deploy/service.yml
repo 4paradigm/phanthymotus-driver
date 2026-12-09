@@ -13,6 +13,7 @@ primebot-q1:
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_CAMERA_ISP_DEVICE: ${Q1_CAMERA_ISP_DEVICE:+/dev/q1-camera}
+    Q1_CAMERA_ISP_TCP: ${Q1_CAMERA_ISP_TCP:-}
     Q1_CAMERA_ISP_FPS: ${Q1_CAMERA_ISP_FPS:-}
     Q1_CAMERA_ISP_JPEG_QUALITY: ${Q1_CAMERA_ISP_JPEG_QUALITY:-}
   restart: always

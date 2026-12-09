@@ -1,0 +1,67 @@
+"""Serve the onboard ISP JPEG stream to the Orin on the robot's wired link."""
+
+import argparse
+import select
+import signal
+import socket
+import subprocess
+import sys
+from ipaddress import IPv4Address
+from pathlib import Path
+
+import yaml
+
+from common import logsafe
+
+from .camera_rgb import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
+
+
+def serve(address, peer_ip, command):
+    with socket.create_server(address, backlog=1) as listener:
+        while True:
+            stream, client = listener.accept()
+            with stream:
+                if client[0] != peer_ip:
+                    continue
+                try:
+                    # An idle camera must still release a client whose wired link disappears.
+                    stream.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 4)
+                    stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
+                    stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+                    stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 4000)
+                    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream) as capture:
+                        try:
+                            while capture.poll() is None:
+                                readable, _, _ = select.select([stream], [], [], 0.2)
+                                if readable:
+                                    # The receiver only reads. An incoming event ends this capture.
+                                    break
+                        finally:
+                            stop_capture(capture)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"Camera relay: {exc}", file=sys.stderr)
+
+
+def stop_relay(_signum, _frame):
+    raise SystemExit(0)
+
+
+def main():
+    logsafe.install()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--listen", required=True, type=isp_tcp_address)
+    parser.add_argument("--peer", required=True, type=IPv4Address)
+    parser.add_argument("--device", required=True)
+    args = parser.parse_args()
+
+    check_isp_device(args.device)
+    config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text(encoding="utf-8"))["camera_rgb"]
+    fps, quality, width = isp_settings(config, connected=True, captures=True)
+    command = isp_command(args.device, fps, quality, width)
+    signal.signal(signal.SIGTERM, stop_relay)
+    serve(args.listen, str(args.peer), command)
+
+
+if __name__ == "__main__":
+    main()

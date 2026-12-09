@@ -34,7 +34,8 @@ class CameraLifecycleTest(unittest.TestCase):
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
             "std_msgs.msg": SimpleNamespace(String=Mock()),
         }
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera"}):
+        source = {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": ""}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, source):
             import battery
             from primebot.q1.main import build_plugins
 
@@ -101,7 +102,8 @@ class CameraLifecycleTest(unittest.TestCase):
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
         }
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": ""}):
+        source = {"Q1_CAMERA_ISP_DEVICE": "", "Q1_CAMERA_ISP_TCP": ""}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, source):
             card = CameraRgbCard("test_q1", SimpleNamespace(ctx_core=None, executor_core=Mock()), config["camera_rgb"])
 
         with patch.object(camera_rgb, "Thread") as worker:
@@ -137,6 +139,26 @@ class CameraLifecycleTest(unittest.TestCase):
         backoff.assert_called_once_with(1)
         self.assertTrue(card.stopping.is_set())
         self.assertEqual(card.error, "camera read timed out")
+
+    def test_read_stream_uses_wired_relay(self):
+        card = CameraRgbCard.__new__(CameraRgbCard)
+        card.isp_tcp = camera_rgb.isp_tcp_address("10.1.1.100:15749")
+        connection = Mock()
+        connection.fileno.return_value = 17
+        with patch.object(camera_rgb.socket, "create_connection") as connect, patch.object(card, "_read_frames") as read:
+            connect.return_value.__enter__.return_value = connection
+            card._read_stream()
+        connect.assert_called_once_with(("10.1.1.100", 15749), timeout=2)
+        read.assert_called_once_with(17)
+        connect.return_value.__exit__.assert_called_once()
+
+    def test_relay_uses_validated_capture_overrides(self):
+        config = {"isp_fps": 15, "isp_jpeg_quality": 80, "max_width": 640}
+        with patch.dict(os.environ, {"Q1_CAMERA_ISP_FPS": "20", "Q1_CAMERA_ISP_JPEG_QUALITY": "75"}):
+            self.assertEqual(camera_rgb.isp_settings(config, connected=True, captures=True), (20, 75, 640))
+            self.assertEqual(camera_rgb.isp_settings(config, connected=True, captures=False), (20, 80, 640))
+        with self.assertRaises(ValueError):
+            camera_rgb.isp_tcp_address("0.0.0.0:15749")
 
     def test_stop_uses_one_worker_deadline(self):
         card = CameraRgbCard.__new__(CameraRgbCard)

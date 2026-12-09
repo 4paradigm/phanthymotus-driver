@@ -30,13 +30,21 @@ when the driver receives each frame. This is a single-instance card. `start` sch
 `info` also reports the dimensions, target frame rate and total published frames.
 Set `camera_rgb.autostart: false` to start manually.
 
-Deploy the RGB card on the Q1 itself. Set `Q1_CAMERA_ISP_DEVICE` in the Compose project `.env` to the robot's V4L2 node
+For a single-board deployment, set `Q1_CAMERA_ISP_DEVICE` in the Compose project `.env` to the robot's V4L2 node
 for `rkisp_selfpath`. Check `/sys/class/video4linux/videoN/name` and `dev` for the selected
 node's name and device number before deployment. The [Compose service](deploy/service.yml)
 grants read/write access to exactly that character device as `/dev/q1-camera`. Privileged mode
-is disabled. The driver verifies the mapped device's kernel name before opening it. Leaving the
-setting empty allows battery-only operation. The service maps a `/dev/null` placeholder, and the
-camera card reports that a board device is required.
+is disabled. The driver verifies the mapped device's kernel name before opening it. With both
+`Q1_CAMERA_ISP_DEVICE` and `Q1_CAMERA_ISP_TCP` empty, the service maps a `/dev/null` placeholder
+and runs in battery-only mode.
+
+For a separate Orin running Core, run [the camera relay](deploy/camera-relay.yml) on the Q1.
+Set `Q1_CAMERA_RELAY_IMAGE`, `Q1_CAMERA_ISP_DEVICE`, `Q1_CAMERA_ISP_TCP` (Q1 wired IPv4
+address and port), and `Q1_CAMERA_RELAY_PEER` (Orin wired IPv4 address) in the relay Compose
+environment. On Orin set the same `Q1_CAMERA_ISP_TCP` in the driver's Compose environment
+and leave `Q1_CAMERA_ISP_DEVICE` empty. The relay captures while the driver is connected.
+The Orin driver publishes JPEG to its local DDS bus. To override the frame rate, set the same
+`Q1_CAMERA_ISP_FPS` on both boards. Set `Q1_CAMERA_ISP_JPEG_QUALITY` on the Q1 relay.
 
 Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
 frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
