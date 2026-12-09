@@ -548,6 +548,39 @@ def test_active_expiry_uses_reported_lease_without_extending_future_stamps(obser
     assert sink.stats()["watchdog_strikes"] == 0
 
 
+def test_command_expiry_at_watchdog_boundary_holds_without_watchdog_strike():
+    wall, mono, apply = FakeClock(1000), FakeClock(4000), Recorder()
+    raw = _twist_descriptor()
+    raw["rate"].update(watchdog_ms=1000, max_command_ttl_ms=1000, max_obs_age_ms=1000)
+    holds = []
+    sink = ControlSink(raw, apply, clock=mono, wall_clock=wall, max_ttl_ms=1000,
+                       hold_on_command_expiry=True,
+                       on_watchdog=lambda: holds.append(mono.now))
+    outcome = sink.submit(message(wall, [0.1, 0.0], mode="twist", ttl_ms=1000,
+                                  stamp_ms=wall.now, obs_stamp_ms=wall.now))
+    assert outcome.applied
+    assert outcome.expires_at_ms == 5000
+
+    mono.advance(999)
+    assert sink.tick() is None
+
+    # Exact equality with watchdog_ms holds as command expiry, not a watchdog strike.
+    mono.advance(1)
+    expired = sink.tick()
+    assert expired is not None and expired.verdict is Verdict.DROPPED
+    assert "expired" in expired.reason
+    assert sink.tick() is None
+    assert holds == [5000]
+    assert sink.stats()["watchdog_strikes"] == 0
+
+    # A full additional watchdog period of silence still raises a watchdog strike.
+    mono.advance(1000)
+    strike = sink.tick()
+    assert strike is not None and strike.verdict is Verdict.DROPPED
+    assert "watchdog" in strike.reason
+    assert sink.stats()["watchdog_strikes"] == 1
+
+
 @pytest.mark.parametrize(
     "changes, verdict, reason",
     [

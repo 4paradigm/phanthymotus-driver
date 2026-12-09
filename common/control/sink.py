@@ -330,13 +330,20 @@ class ControlSink:
 
         now = self._clock()
         since = now - (self._last_apply_ms or now)
-        if since < self.descriptor.watchdog_ms:
-            if self._command_expires_ms is not None and now >= self._command_expires_ms:
+        if self._command_expires_ms is not None and now >= self._command_expires_ms:
+            expires_before_or_at_watchdog = (
+                self._last_apply_ms is None
+                or self._command_expires_ms - self._last_apply_ms <= self.descriptor.watchdog_ms
+            )
+            if expires_before_or_at_watchdog:
                 self._command_expires_ms = None
                 self._holding = True
+                if since >= self.descriptor.watchdog_ms:
+                    self._last_watchdog_ms = now
                 if self._on_watchdog is not None:
                     self._on_watchdog()
                 return self._count(Outcome(Verdict.DROPPED, "applied command or observation expired; holding"))
+        if since < self.descriptor.watchdog_ms:
             return None
         self._command_expires_ms = None
 

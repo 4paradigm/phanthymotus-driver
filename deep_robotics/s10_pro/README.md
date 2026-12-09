@@ -473,8 +473,8 @@ The final image is larger than the base image because this driver needs the
 Fast DDS RMW package, ALSA command-line tools (`alsa-utils`), PyYAML,
 `openssh-client`, and `sshpass`. FFmpeg is also required for RTSP camera input.
 The CPU depth card adds ONNX Runtime, Pillow, NumPy, a native projection library,
-and the prepared YOLO26n-depth model (about 20 MB). The build extracts the
-checksum-verified source model from the pinned S10 Pro release image. Only the
+and the prepared YOLO26n-depth model (about 20 MB). The build downloads the
+checksum-verified source model from the project COS mirror (`S10_DEPTH_MODEL_URL`). Only the
 prepared model and runtime dependencies enter the final stage.
 The SSH client supports NOS depth and map access. Password-based deployments
 also use `sshpass`. The image
