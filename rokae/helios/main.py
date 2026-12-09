@@ -16,6 +16,8 @@ from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .depth import create_depth_card
 from .imu import HeliosImu
+from .odometry import HeliosOdometry, chassis_feedback
+from .relative_move import HeliosRelativeMove
 
 
 def main():
@@ -30,11 +32,14 @@ def main():
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
+    chassis = chassis_feedback(config)
     plugins = [HeliosJoints(config, namespace, ros2),
-               HeliosBattery(config, namespace, ros2),
+               HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
                depth_card,
-               HeliosImu(config, namespace, ros2)]
+               HeliosImu(config, namespace, ros2),
+               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosRelativeMove(config)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -53,7 +58,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/camera/imu MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         bundle.stop_all()

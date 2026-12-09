@@ -8,9 +8,12 @@ packet used by Phanthy Motus.
 """
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
+from pathlib import Path
 import queue
+import signal
 import struct
 import threading
 import time
@@ -57,6 +60,23 @@ _default_active = {item.strip() for item in os.environ.get(
     "",
 ).split(",") if item.strip()}
 
+# Recording-quality profile requested by the driver card. The card writes a
+# small JSON file before a take / photo and removes it afterwards; the relay
+# polls it with the same 0.25 s cadence as the control file. Values are clamped
+# here, so a malformed file can never push a stream above the panel's native
+# resolution or at absurd rates.
+_hq_file = os.environ.get(
+    "A3_RELAY_HQ_FILE", "/opt/phanthy-motus/data/a3-relay/hq_request.json"
+)
+DEFAULT_MAX_DIMENSION = 384
+DEFAULT_QUALITY = 30
+DEFAULT_FPS = 6.0
+PROFILE_LIMITS = {
+    "max_dimension": (256, 1280),
+    "quality": (10, 90),
+    "fps": (1.0, 20.0),
+}
+
 
 def _active_streams():
     """Return every configured stream.
@@ -68,8 +88,71 @@ def _active_streams():
     return set(CAMERAS)
 
 
-def _encode_image(msg, key):
+def _map_cloud_active():
+    """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            return any(line.strip() == "map_cloud" for line in handle)
+    except OSError:
+        return False
+
+
+def _read_profiles(now=None):
+    """Return the requested per-stream encoding profiles.
+
+    Missing, stale or malformed requests mean "use the preview defaults": the
+    recorder already falls back to preview when the first frame is not wide
+    enough, and a crashed card must never leave the relay in a heavy profile.
+    """
+    try:
+        with open(_hq_file, "r", encoding="utf-8") as handle:
+            request = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(request, dict):
+        return {}
+    try:
+        expires = float(request.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if expires <= (time.time() if now is None else now):
+        return {}
+    streams = request.get("streams")
+    if not isinstance(streams, dict):
+        return {}
+    profiles = {}
+    for key, spec in streams.items():
+        if key not in CAMERAS or not isinstance(spec, dict):
+            continue
+        profile = {}
+        for field, (low, high) in PROFILE_LIMITS.items():
+            value = spec.get(field)
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not low <= number <= high:
+                continue
+            profile[field] = int(number) if field != "fps" else number
+        if profile:
+            profiles[key] = profile
+    return profiles
+
+
+def _profile_or_default(profiles, key):
+    profile = profiles.get(key) or {}
+    return {
+        "max_dimension": profile.get("max_dimension", DEFAULT_MAX_DIMENSION),
+        "quality": profile.get("quality", DEFAULT_QUALITY),
+        "fps": profile.get("fps", DEFAULT_FPS),
+    }
+
+
+def _encode_image(msg, key, profile=None):
     from sensor_msgs.msg import CompressedImage
+    profile = profile or {}
     out = CompressedImage()
     if key.endswith("_depth"):
         import numpy as np
@@ -91,14 +174,17 @@ def _encode_image(msg, key):
         # Full-resolution JPEG encoding for twelve cameras saturates the ADU
         # CPU and makes every callback arrive in bursts.  The dashboard only
         # needs a preview stream; bound the largest dimension before encoding.
-        max_dimension = 384
+        # A live recording can request a wider/higher-quality profile for one
+        # stream; everything else stays on the preview defaults.
+        max_dimension = profile.get("max_dimension", DEFAULT_MAX_DIMENSION)
+        quality = profile.get("quality", DEFAULT_QUALITY)
         largest = max(image.shape[:2])
         if largest > max_dimension:
             scale = max_dimension / float(largest)
             image = cv2.resize(image, (max(1, int(image.shape[1] * scale)),
                                        max(1, int(image.shape[0] * scale))),
                                interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 30])
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return None
         out.format = "jpeg"
@@ -241,6 +327,26 @@ def _media_all():
     group = ReentrantCallbackGroup()
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
+    projector = None
+    try:
+        from spatial_cloud import MapCloudProjector, SOURCES
+        cloud_pubs = {s: node.create_publisher(UInt8MultiArray, f"/agibot_a3/map_cloud/{s}", qos)
+                      for s in SOURCES}
+
+        def emit_cloud(source, packet):
+            from array import array
+            out = UInt8MultiArray()
+            out.data = array("B", packet)
+            cloud_pubs[source].publish(out)
+
+        def odometry():
+            path = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+        projector = MapCloudProjector(node, emit_cloud, qos, os.environ.get(
+            "A3_DEPTH_INFO_TOPIC"), odometry)
+    except ImportError as exc:
+        print(f"[relay] map cloud unavailable: {exc}", flush=True)
     last_emit = {key: 0.0 for key in CAMERAS}
     received = {key: 0 for key in CAMERAS}
     emitted = {key: 0 for key in CAMERAS}
@@ -256,8 +362,12 @@ def _media_all():
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
     # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
-    min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0}
+    # A recording profile may raise one stream's rate for the duration of a take.
+    profiles = {}
+    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False}
+
+    def min_interval(key):
+        return 1.0 / float((profiles.get(key) or {}).get("fps", DEFAULT_FPS))
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -304,10 +414,14 @@ def _media_all():
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
                         active_state["keys"] = _active_streams()
+                        active_state["map_cloud"] = _map_cloud_active()
                         active_state["checked"] = now
+                        profiles.clear()
+                        profiles.update(_read_profiles(now=time.time()))
                         sync_subscriptions(active_state["keys"])
                     for key in keys:
-                        if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
+                        if (key in active_state["keys"] and pending[key] is not None
+                                and now - last_emit[key] >= min_interval(key)):
                             stream_key, msg = key, pending[key]
                             pending[key] = None
                             break
@@ -317,7 +431,10 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                output = _encode_image(msg, stream_key)
+                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
+                    projector.observe("depth", msg)
+                output = _encode_image(msg, stream_key,
+                                       _profile_or_default(profiles, stream_key))
                 if output is not None:
                     emitted[stream_key] += 1
                     if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
@@ -348,6 +465,8 @@ def _media_all():
     lidar_pub = node.create_publisher(UInt8MultiArray, "/agibot_a3/lidar_cloud", qos)
     def push_lidar(msg):
         try:
+            if projector and active_state["map_cloud"]:
+                projector.observe("lidar", msg)
             output = _encode_cloud(msg)
             if output is not None:
                 lidar_pub.publish(output)
@@ -399,9 +518,73 @@ def _output_one(key, messages):
         rclpy.spin_once(node, timeout_sec=0.0)
 
 
+def _relay_localization(profile, servers, output_path):
+    # The SLAM discovery network is separate from the media relay's DDS setup.
+    os.environ["ROS_DOMAIN_ID"] = "232"
+    os.environ["ROS_DISCOVERY_SERVER"] = servers
+    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["FASTDDS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+
+    path = Path(output_path)
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    last_write = 0.0
+
+    def publish_sample(msg):
+        nonlocal last_write
+        received_at = time.monotonic()
+        if received_at - last_write < 0.1:
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        sample = [received_at, msg.header.frame_id, msg.header.stamp.sec,
+                  msg.header.stamp.nanosec, p.x, p.y, q.x, q.y, q.z, q.w, msg.child_frame_id, p.z]
+        temporary.write_text(json.dumps(sample), encoding="utf-8")
+        temporary.replace(path)
+        last_write = received_at
+
+    rclpy.init()
+    node = rclpy.create_node("a3_jazzy_localization_relay")
+    node.create_subscription(Odometry, "/slam/localization/odometry",
+                             publish_sample, qos_profile_sensor_data)
+    print("[relay] Jazzy localization subscriber ready", flush=True)
+    try:
+        rclpy.spin(node)
+    finally:
+        temporary.unlink(missing_ok=True)
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
 def main():
     _check_image_dependencies()
-    _media_all()
+    profile = os.environ.get("A3_SLAM_DDS_PROFILE")
+    servers = os.environ.get("A3_SLAM_DISCOVERY_SERVERS")
+    localization = None
+    if profile and servers and os.path.isfile(profile):
+        output = "/opt/phanthy-motus/data/a3-relay/localization.json"
+        Path(output).unlink(missing_ok=True)
+        localization = mp.get_context("spawn").Process(
+            target=_relay_localization, args=(profile, servers, output),
+            name="a3-jazzy-localization-relay", daemon=True)
+        localization.start()
+    elif profile:
+        print(f"[relay] localization DDS profile or discovery servers unavailable: {profile}", flush=True)
+    if localization is None:
+        _media_all()
+        return
+
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        _media_all()
+    finally:
+        localization.terminate()
+        localization.join(timeout=2)
 
 
 if __name__ == "__main__":
