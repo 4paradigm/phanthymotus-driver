@@ -348,6 +348,7 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    ca_cert: str | None = None,
 ) -> None:
     import ssl
     import time
@@ -361,9 +362,13 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert:
+        context = ssl.create_default_context(cafile=ca_cert)
+        context.check_hostname = False
+    else:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False

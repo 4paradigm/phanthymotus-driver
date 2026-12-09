@@ -30,7 +30,8 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     try:
         bundle.start_all()
-        start_registration(port, config, "rokae-helios-waist-driver")
+        start_registration(port, config, "rokae-helios-waist-driver",
+                           ca_cert=os.environ.get("AGENT_CORE_CA_CERT"))
         print(f"[waist] MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
