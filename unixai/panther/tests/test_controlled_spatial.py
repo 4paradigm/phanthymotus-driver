@@ -882,6 +882,9 @@ class StraightPlanTests(unittest.TestCase):
         installer = (deploy_dir / "install_host_localization.sh").read_text()
         self.assertIn("panther-localization-mode-manager.service", installer)
         self.assertIn("static_map.path", installer)
+        amcl = (deploy_dir / "amcl_formal.yaml").read_text()
+        self.assertIn("set_initial_pose: false", amcl)
+        self.assertNotIn("\n    initial_pose:", amcl)
 
     def test_live_tf_only_verifies_localization_after_seed_match(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(

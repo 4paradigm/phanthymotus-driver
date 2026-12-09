@@ -28,7 +28,7 @@ amcl:
     resample_interval: 1
     robot_model_type: nav2_amcl::OmniMotionModel
     save_pose_rate: -1.0
-    set_initial_pose: true
+    set_initial_pose: false
     sigma_hit: 0.20
     tf_broadcast: true
     transform_tolerance: 0.5
@@ -39,8 +39,3 @@ amcl:
     z_rand: 0.5
     z_short: 0.05
     scan_topic: /scan
-    initial_pose:
-      x: -10.712840629057398
-      y: 0.7582105778339612
-      z: 0.0
-      yaw: 3.0875297975252503
