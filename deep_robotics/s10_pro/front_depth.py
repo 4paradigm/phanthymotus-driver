@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
 import re
+import socket
 import tempfile
 import threading
 import time
+import uuid
 
 from common.camera_info import build as build_camera_info
 from common.vendor_runtime import action_schema, tool
@@ -39,6 +42,12 @@ SOURCE_TIMEOUT_S = 3.0
 RELAY_ERRORS = ("CLOUD_RELAY_FAILED", "CLOUD_RELAY_STALE", "CLOUD_RELAY_DATA_TIMEOUT")
 CAMERA_ID = "deeprobotics/s10_pro/camera_front"
 FRONT_STREAM = "rtsp://10.21.33.103:8554/video4"
+CLOCK_ID = "s10_pro_lidar_mapped_host_realtime"
+BODY_MOUNT_SCHEMA = "motus.camera_mount/1"
+BODY_MOUNT_VERSION = "1"
+BODY_MOUNT_SOURCE = "motion_info_height_imu_lidar_extrinsics"
+MAX_CLOCK_BACKWARD_NS = 50_000_000
+MAX_CLOCK_TRANSPORT_NS = 1_000_000_000
 BUNDLED_CALIBRATIONS = Path(__file__).with_name("resource") / "calibration"
 DEFAULTS = {
     "cloud_topic": "/LIDAR/POINTS", "cloud_frame_id": "",
@@ -51,6 +60,64 @@ class DepthError(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+class _LidarClockMap:
+    """Map monotonic LiDAR source stamps onto host_realtime without resetting on bad frames."""
+
+    def __init__(self):
+        self.offset_ns = None
+        self.last_source_ns = None
+        self.last_mapped_ns = None
+
+    def map_ns(self, source_ns, received_ns):
+        if (type(source_ns) is not int or type(received_ns) is not int
+                or source_ns <= 0 or received_ns <= 0):
+            raise ValueError("invalid lidar source or host receipt timestamp")
+        if self.last_source_ns is not None and source_ns <= self.last_source_ns:
+            raise ValueError("missing, repeated or backward lidar stamp; restart after a source clock reset")
+        offset = received_ns - source_ns if self.offset_ns is None else self.offset_ns
+        mapped = source_ns + offset
+        skew = received_ns - mapped
+        if not -MAX_CLOCK_BACKWARD_NS <= skew <= MAX_CLOCK_TRANSPORT_NS:
+            raise ValueError("lidar clock mapping drift or transport delay")
+        if self.last_mapped_ns is not None and mapped <= self.last_mapped_ns:
+            raise ValueError("mapped lidar timestamp is not monotonic")
+        self.offset_ns = offset
+        self.last_source_ns = source_ns
+        self.last_mapped_ns = mapped
+        return mapped
+
+
+def _ground_body_from_camera(camera_optical_from_cloud, height_m, roll_rad, pitch_rad):
+    """Return rigid 4x4 ground-projected body_from_camera matrix from LiDAR extrinsics and body pose."""
+    r_cb = [[float(camera_optical_from_cloud[i][j]) for j in range(3)] for i in range(3)]
+    t_cb = [float(camera_optical_from_cloud[i][3]) for i in range(3)]
+    # Rigid inverse: T_body_from_cam = [R^T, -R^T t; 0, 1]
+    r_bc = [[r_cb[j][i] for j in range(3)] for i in range(3)]
+    t_bc = [-(r_bc[i][0] * t_cb[0] + r_bc[i][1] * t_cb[1] + r_bc[i][2] * t_cb[2]) for i in range(3)]
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    # R_level_from_body = R_y(pitch) @ R_x(roll) levels body gravity onto +Z.
+    r_lv = [
+        [cp, sp * sr, sp * cr],
+        [0.0, cr, -sr],
+        [-sp, cp * sr, cp * cr],
+    ]
+    r_gc = [
+        [sum(r_lv[i][k] * r_bc[k][j] for k in range(3)) for j in range(3)]
+        for i in range(3)
+    ]
+    t_gc = [
+        sum(r_lv[i][k] * t_bc[k] for k in range(3)) + (float(height_m) if i == 2 else 0.0)
+        for i in range(3)
+    ]
+    return [
+        [r_gc[0][0], r_gc[0][1], r_gc[0][2], t_gc[0]],
+        [r_gc[1][0], r_gc[1][1], r_gc[1][2], t_gc[1]],
+        [r_gc[2][0], r_gc[2][1], r_gc[2][2], t_gc[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 
 
 def _settings(values):
@@ -108,6 +175,8 @@ def _project_worker(jobs, results):
         # Do not send the source point buffer back through the result queue.
         context = {key: job[key] for key in
                    ("generation", "camera_generation", "stamp", "source_stamp", "received_monotonic")}
+        if "body_mount" in job:
+            context["body_mount"] = job["body_mount"]
         try:
             started = time.monotonic()
             raw, stats = project_depth_mm(
@@ -270,6 +339,9 @@ class FrontDepthPlugin:
         self._deployment_settings = config.get("camera_front_depth", {})
         prefix = f"/{str(namespace).strip('/')}" if namespace else ""
         self.topic = prefix + "/camera_front/depth"
+        self.body_mount_topic = self.topic + "/body_mount"
+        self._clock_domain_id = socket.gethostname() or "s10_pro_host"
+        self._mount_epoch = f"s10-front-depth-{uuid.uuid4().hex[:12]}"
         self.controller = getattr(nodes, "camera_undistortion", None)
         if self.controller is None:
             self.controller = CameraUndistortion(("camera_front",))
@@ -286,13 +358,15 @@ class FrontDepthPlugin:
         self._lifecycle = threading.Lock()
         self._running = False
         self._generation = 0
-        self._worker = self._publisher = None
+        self._worker = self._publisher = self._mount_publisher = None
         self._watchdog = None
         self._source_state = "idle"
         self._last_invalid_cloud_at = None
         self._started_at = self._last_cloud_at = self._observed_frame = None
         self._publisher_count = None
         self._last_stamp = None
+        self._clock_map = _LidarClockMap()
+        self._last_body_mount_status = "idle"
         self._last_submit = float("-inf")
         self._last_error = None
         self._error_code = None
@@ -379,6 +453,7 @@ class FrontDepthPlugin:
         with self._lock:
             config = copy.deepcopy(self._active_config or self._config)
             optical_frame, extrinsics_source = self._optical_frame, self._extrinsics_source
+            mount_epoch = self._mount_epoch
         return build_camera_info(
             topic=self.topic,
             id="deeprobotics/s10_pro/camera_front", format=FORMAT,
@@ -406,10 +481,30 @@ class FrontDepthPlugin:
                 "rgb_resolution": [640, 360],
                 "rgb_pixel_mapping": {"scale": [1., 4 / 3], "offset": [0., 1 / 6],
                                       "convention": "pixel_centres"},
-                "timestamp_source": "driver_receive",
-                "source_stamp_preserved": False, "hardware_capture_timestamp_available": False,
+                "clock_id": CLOCK_ID,
+                "clock_reference": {
+                    "domain_id": self._clock_domain_id,
+                    "clock_id": "host_realtime",
+                    "timestamp_basis": "host_realtime",
+                },
+                "timestamp_semantics": "source_capture_mapped",
+                "timestamp_source": "lidar_source_mapped",
+                "source_stamp_preserved": True, "hardware_capture_timestamp_available": True,
                 "temporal_synchronization": False, "rgb_depth_capture_skew_ms": None,
                 "rgb_timestamp_source": "publication_clock", "scan_deskewed": None,
+                "body_mount": {
+                    "schema": BODY_MOUNT_SCHEMA,
+                    "mode": "dynamic",
+                    "topic": self.body_mount_topic,
+                    "length_unit": "m",
+                    "transform_direction": "body_from_camera",
+                    "parent_frame": "base_link",
+                    "origin": "ground_projected",
+                    "child_frame": optical_frame,
+                    "epoch": mount_epoch,
+                    "version": BODY_MOUNT_VERSION,
+                    "accuracy_validated": False,
+                },
             })
 
     def _topic_outputs(self):
@@ -454,10 +549,15 @@ class FrontDepthPlugin:
 
     def _stop_locked(self):
         with self._lock:
+            was_running = self._running
             if self._running:
                 self.nodes.front_depth_input = None
             self._running = False
             self._generation += 1
+            if was_running:
+                self._mount_epoch = f"s10-front-depth-{uuid.uuid4().hex[:12]}"
+            self._clock_map = _LidarClockMap()
+            self._last_body_mount_status = "idle"
             relay, self._relay = self._relay, None
             self._using_ssh = False
             worker, self._worker = self._worker, None
@@ -507,15 +607,21 @@ class FrontDepthPlugin:
             if self.nodes is None:
                 raise ValueError("ROS 2 runtime is unavailable")
             from sensor_msgs.msg import CompressedImage
+            from std_msgs.msg import String
             try:
                 if hasattr(self.nodes, "acquire_camera"):
                     self.nodes.acquire_camera("camera_front", NAME)
                 if self._publisher is None:
                     self._publisher = self.nodes.bridge.create_publisher(NAME, self.topic, CompressedImage)
+                if self._mount_publisher is None:
+                    self._mount_publisher = self.nodes.bridge.create_publisher(
+                        f"{NAME}_body_mount", self.body_mount_topic, String)
                 with self._lock:
                     self._generation += 1
                     generation = self._generation
                     self._last_stamp, self._last_submit = None, float("-inf")
+                    self._clock_map = _LidarClockMap()
+                    self._last_body_mount_status = "waiting"
                     self._last_error = None
                     self._error_code = None
                     self._active_config = settings
@@ -606,8 +712,38 @@ class FrontDepthPlugin:
         self._last_error = reason
         self._error_code = code
 
+    def _build_body_mount(self, *, mapped_ns, source_stamp_ns, camera_optical_from_cloud):
+        payload = {
+            "schema": BODY_MOUNT_SCHEMA,
+            "mode": "dynamic",
+            "length_unit": "m",
+            "transform_direction": "body_from_camera",
+            "parent_frame": "base_link",
+            "origin": "ground_projected",
+            "child_frame": self._optical_frame,
+            "epoch": self._mount_epoch,
+            "version": BODY_MOUNT_VERSION,
+            "clock_id": CLOCK_ID,
+            "stamp_ns": mapped_ns,
+            "stamp_source": "measurement",
+        }
+        pose = (self.nodes.body_pose_sample(source_stamp_ns=source_stamp_ns)
+                if self.nodes is not None and hasattr(self.nodes, "body_pose_sample") else None)
+        if pose is None:
+            payload["status"] = "unavailable"
+            payload["reason"] = "missing or stale body height or IMU attitude"
+            return payload
+        payload.update(
+            status="available",
+            source=BODY_MOUNT_SOURCE,
+            accuracy_validated=False,
+            matrix=_ground_body_from_camera(
+                camera_optical_from_cloud, pose["height_m"], pose["roll_rad"], pose["pitch_rad"]),
+        )
+        return payload
+
     def _receive_cloud(self, generation, message, relay=None):
-        receipt_stamp = divmod(time.time_ns(), 10**9)
+        received_ns = time.time_ns()
         received_monotonic = time.monotonic()
         with self._lock:
             if not self._running or generation != self._generation:
@@ -637,6 +773,7 @@ class FrontDepthPlugin:
                           "is_bigendian": message.is_bigendian, "width": message.width, "height": message.height,
                           "point_step": message.point_step, "row_step": message.row_step, "data": view}
                 validate_cloud_layout(source)
+                mapped_ns = self._clock_map.map_ns(stamp, received_ns)
             except (ValueError, TypeError, AttributeError) as exc:
                 self._last_invalid_cloud_at = received_monotonic
                 self._drop(str(exc)[:300], getattr(exc, "code", "INVALID_CLOUD"))
@@ -664,9 +801,14 @@ class FrontDepthPlugin:
                         or frame[1] is None or abs(now - frame[1]) > MAX_RGB_RECEIPT_AGE_S):
                     raise DepthError('FRONT_RGB_UNAVAILABLE', 'Waiting for a fresh rectified front-camera image')
                 source["data"] = bytes(view)
+                body_mount = self._build_body_mount(
+                    mapped_ns=mapped_ns, source_stamp_ns=stamp,
+                    camera_optical_from_cloud=config["camera_optical_from_cloud"])
                 job = {
                     "generation": generation, "camera_generation": camera_generation,
-                    "stamp": receipt_stamp, "source_stamp": (sec, nsec), "received_monotonic": received_monotonic,
+                    "stamp": divmod(mapped_ns, 10**9), "source_stamp": (sec, nsec),
+                    "received_monotonic": received_monotonic,
+                    "body_mount": body_mount,
                     "jpeg": frame[2], "rgb_received_monotonic": frame[1],
                     "cloud": source,
                     "K": depth_intrinsics(calibration), "transform": config["camera_optical_from_cloud"],
@@ -703,6 +845,13 @@ class FrontDepthPlugin:
             def publish():
                 nonlocal published
                 from sensor_msgs.msg import CompressedImage
+                body_mount = context.get("body_mount")
+                if self._mount_publisher is not None and body_mount is not None:
+                    from std_msgs.msg import String
+                    mount_msg = String()
+                    mount_msg.data = json.dumps(body_mount, separators=(",", ":"), allow_nan=False)
+                    self._mount_publisher.publish(mount_msg)
+                    self._last_body_mount_status = body_mount.get("status", "unknown")
                 output = CompressedImage()
                 output.header.frame_id = self._optical_frame
                 output.header.stamp.sec, output.header.stamp.nanosec = context["stamp"]
@@ -751,6 +900,7 @@ class FrontDepthPlugin:
                 self._active_config = None
                 self._extrinsics_source = "unknown"
                 self._optical_frame = FRAME
+                self._mount_epoch = f"s10-front-depth-{uuid.uuid4().hex[:12]}"
                 self._last_error = None
                 self._error_code = None
 
@@ -774,6 +924,7 @@ class FrontDepthPlugin:
             result = {"state": state, "config": copy.deepcopy(self._active_config or self._config),
                       "stats": copy.deepcopy(self._stats), "last_error": error,
                       "error_code": code,
+                      "body_mount_status": self._last_body_mount_status,
                       "topic_out": self._topic_outputs()}
             result["input"] = {"state": self._source_state,
                 "executor": executor,

@@ -61,29 +61,51 @@ class FakeWorker:
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     depth = module()
-    monkeypatch.setattr(depth.time, "time_ns", lambda: RECEIPT_STAMP[0] * 10**9 + RECEIPT_STAMP[1])
+    wall_ns = [RECEIPT_STAMP[0] * 10**9 + RECEIPT_STAMP[1]]
+    monkeypatch.setattr(depth.time, "time_ns", lambda: wall_ns[0])
     from deep_robotics.s10_pro.undistortion import CameraUndistortion
     controller = CameraUndistortion(("camera_front",), config_path=tmp_path / "rgb.json",
                                    map_dir=tmp_path / "maps")
     publications, publishers = [], []
     timers, destroyed_timers, publisher_infos = [], [], []
 
+    def sync_wall(msg, plugin_ref=None):
+        stamp = getattr(getattr(msg, "header", None), "stamp", None)
+        if (plugin_ref is not None and plugin_ref._last_stamp is not None
+                and stamp is not None and type(getattr(stamp, "sec", None)) is int
+                and type(getattr(stamp, "nanosec", None)) is int
+                and stamp.sec >= 0 and 0 <= stamp.nanosec < 1_000_000_000):
+            s_ns = stamp.sec * 10**9 + stamp.nanosec
+            if s_ns > plugin_ref._last_stamp:
+                wall_ns[0] += s_ns - plugin_ref._last_stamp
+
     class CompressedImage:
         def __init__(self):
             self.header = SimpleNamespace(frame_id="", stamp=SimpleNamespace(sec=0, nanosec=0))
             self.format, self.data = "", b""
 
+    class String:
+        def __init__(self):
+            self.data = ""
+
     sensor = ModuleType("sensor_msgs.msg")
     sensor.CompressedImage = CompressedImage
+    std_msgs = ModuleType("std_msgs.msg")
+    std_msgs.String = String
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msgs)
     monkeypatch.setattr(depth, "DepthWorker", FakeWorker)
 
+    plugin_box = []
     relays = []
     class FakeRelay:
         def __init__(self, config, topic, rate_hz, on_message, on_error):
-            self.topic, self.on_message, self.on_error = topic, on_message, on_error
+            self.topic, self._raw_on_message, self.on_error = topic, on_message, on_error
             self.alive = False
             relays.append(self)
+        def on_message(self, msg):
+            sync_wall(msg, plugin_box[0] if plugin_box else None)
+            return self._raw_on_message(msg)
         def start(self):
             self.alive = True
         def is_alive(self):
@@ -94,10 +116,12 @@ def rig(tmp_path, monkeypatch):
             return {'state': 'streaming' if self.alive else 'stopped'}
     monkeypatch.setattr(depth, "CloudRelay", FakeRelay)
 
+    mount_publications = []
     publisher = SimpleNamespace(publish=publications.append)
+    mount_publisher = SimpleNamespace(publish=mount_publications.append)
     def create_publisher(lane, topic, message_type):
         publishers.append((lane, topic, message_type))
-        return publisher
+        return mount_publisher if message_type is String else publisher
     def create_timer(period, callback, **kwargs):
         timer = SimpleNamespace(period=period, callback=callback)
         timers.append(timer)
@@ -109,12 +133,19 @@ def rig(tmp_path, monkeypatch):
         bridge=SimpleNamespace(create_publisher=create_publisher),
         robot_executor_status=lambda: {"state": "running", "error": None, "thread_alive": True},
         camera_undistortion=controller, front_depth_input=None,
-        front_camera_frame=lambda: (controller.generation('camera_front'), time.monotonic(), b'front-jpeg'))
+        front_camera_frame=lambda: (controller.generation('camera_front'), time.monotonic(), b'front-jpeg'),
+        body_pose_sample=lambda source_stamp_ns=None, max_age_s=1.0: {
+            "height_m": 0.395, "roll_rad": 0.0, "pitch_rad": 0.0})
     extrinsics_path = tmp_path / "extrinsics.json"
     monkeypatch.setenv("S10_FRONT_CAMERA_EXTRINSICS", str(extrinsics_path))
     plugin = depth.FrontDepthPlugin({}, "robot", nodes, config_path=tmp_path / "depth.json")
+    plugin_box.append(plugin)
+    def receive(msg):
+        sync_wall(msg, plugin)
+        return nodes.front_depth_input[1](msg)
     return SimpleNamespace(plugin=plugin, nodes=nodes, controller=controller, relays=relays,
-                           publications=publications, receive=lambda msg: nodes.front_depth_input[1](msg),
+                           publications=publications, mount_publications=mount_publications,
+                           receive=receive, wall_ns=wall_ns,
                            path=tmp_path / "depth.json",
                            extrinsics_path=extrinsics_path, timers=timers,
                            destroyed_timers=destroyed_timers, publisher_infos=publisher_infos,
@@ -758,8 +789,22 @@ def test_card_wire_contract_geometry_and_time_provenance(rig):
     assert vendor["interpolated_pixels_are_measured"] is False
     assert not vendor.get("raw_depth_topic")
     assert vendor["depth_aligned_to_rgb"] is False
-    assert vendor["timestamp_source"] == "driver_receive"
-    assert vendor["source_stamp_preserved"] is False
+    assert vendor["timestamp_source"] == "lidar_source_mapped"
+    assert vendor["timestamp_semantics"] == "source_capture_mapped"
+    assert vendor["source_stamp_preserved"] is True
+    assert vendor["hardware_capture_timestamp_available"] is True
+    assert vendor["clock_reference"]["clock_id"] == "host_realtime"
+    assert vendor["clock_reference"]["timestamp_basis"] == "host_realtime"
+    assert vendor["clock_reference"]["domain_id"]
+    mount = vendor["body_mount"]
+    assert mount["schema"] == "motus.camera_mount/1"
+    assert mount["mode"] == "dynamic"
+    assert mount["topic"] == "/robot/camera_front/depth/body_mount"
+    assert mount["parent_frame"] == "base_link"
+    assert mount["origin"] == "ground_projected"
+    assert mount["transform_direction"] == "body_from_camera"
+    assert mount["child_frame"] == vendor["frame_id"]
+    assert mount["accuracy_validated"] is False
     assert vendor["temporal_synchronization"] is False
     assert vendor["rgb_depth_capture_skew_ms"] is None
 
@@ -1210,8 +1255,9 @@ def test_only_filled_stream_uses_original_topic_receipt_stamp_and_estimated_prov
     info = rig.plugin.dispatch("info", {})
     assert info["stats"]["filled_pixels"] > 0
     assert [entry["topic"] for entry in info["topic_out"]] == ["/robot/camera_front/depth"]
-    assert len(rig.publishers) == len(info["camera_info"]) == 1
-    assert rig.publishers[0][1] == "/robot/camera_front/depth"
+    assert len(info["camera_info"]) == 1
+    assert [entry[1] for entry in rig.publishers] == [
+        "/robot/camera_front/depth", "/robot/camera_front/depth/body_mount"]
     filled_info = info["camera_info"][0]
     assert filled_info["topic"] == "/robot/camera_front/depth"
     assert filled_info["vendor"]["hole_filling"] is True
@@ -1301,6 +1347,7 @@ def test_depth_and_display_share_robot_dds_subscription_through_outage(rig, s10_
     info = depth.dispatch("info", {})
     assert info["state"] == "error" and info["error_code"] == "CLOUD_PUBLISHER_UNAVAILABLE"
     assert len(frames) == 1 and len(rendered) == 2
+    rig.wall_ns[0] += 2 * 10**9
     raw(cloud(sec=12, frame="lidar_link"))
     depth._worker.complete()
     info = depth.dispatch("info", {})
@@ -1367,3 +1414,129 @@ def test_worker_coalesces_full_result_queue_without_dying(monkeypatch):
     finally:
         release_first.set()
         worker.close()
+
+
+def test_lidar_clock_map_preserves_source_cadence_and_drops_bad_frames_without_reset():
+    depth = module()
+    cmap = depth._LidarClockMap()
+    t0_src = 1_796_792_700_000_000_000
+    t0_rx = 1_796_792_568_750_000_000
+    m0 = cmap.map_ns(t0_src, t0_rx)
+    assert m0 == t0_rx
+    m1 = cmap.map_ns(t0_src + 200_000_000, t0_rx + 212_000_000)
+    assert m1 == t0_rx + 200_000_000
+    for bad_src, bad_rx in (
+        (t0_src + 200_000_000, t0_rx + 400_000_000),
+        (t0_src + 100_000_000, t0_rx + 400_000_000),
+        (t0_src + 5_000_000_000, t0_rx + 400_000_000),
+        (t0_src + 400_000_000, t0_rx + 5_000_000_000),
+    ):
+        with pytest.raises(ValueError):
+            cmap.map_ns(bad_src, bad_rx)
+    m2 = cmap.map_ns(t0_src + 400_000_000, t0_rx + 405_000_000)
+    assert m2 == t0_rx + 400_000_000
+
+
+def test_ground_body_from_camera_matches_standing_floor_and_is_rigid():
+    import math
+    import numpy as np
+    depth = module()
+    record = json.loads((DRIVER / "resource/calibration/s10_pro_standard_front.json").read_text())
+    mat = np.asarray(depth._ground_body_from_camera(
+        record["camera_optical_from_cloud"],
+        height_m=0.3944,
+        roll_rad=math.radians(2.443),
+        pitch_rad=math.radians(-0.164),
+    ), dtype=float)
+    assert mat.shape == (4, 4)
+    assert np.allclose(mat[3], [0, 0, 0, 1], atol=1e-9)
+    assert np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-6)
+    assert math.isclose(np.linalg.det(mat[:3, :3]), 1.0, abs_tol=1e-6)
+    assert mat[0, 3] == pytest.approx(0.27065, abs=0.005)
+    assert mat[2, 3] == pytest.approx(0.4411, abs=0.005)
+    p_opt = np.array([0.0, 0.4427, 2.0, 1.0])
+    p_ground = mat @ p_opt
+    assert abs(p_ground[2]) < 0.02
+
+
+def test_dynamic_body_mount_publishes_paired_available_unavailable_and_rotates_epoch(rig):
+    deployment_calibration(rig)
+    start_info = rig.plugin.dispatch("start", {})
+    vendor = start_info["camera_info"][0]["vendor"]
+    mount_decl = vendor["body_mount"]
+    epoch_1 = mount_decl["epoch"]
+    assert epoch_1
+    assert mount_decl["origin"] == "ground_projected"
+    assert mount_decl["parent_frame"] == "base_link"
+
+    rig.receive(cloud(sec=10, nanosec=123, frame="lidar_link"))
+    rig.plugin._worker.complete()
+    assert len(rig.publications) == 1 and len(rig.mount_publications) == 1
+    depth_msg = rig.publications[0]
+    depth_stamp_ns = depth_msg.header.stamp.sec * 10**9 + depth_msg.header.stamp.nanosec
+    mount_payload = json.loads(rig.mount_publications[0].data)
+    assert mount_payload["status"] == "available"
+    assert mount_payload["stamp_ns"] == depth_stamp_ns
+    assert mount_payload["stamp_source"] == "measurement"
+    assert mount_payload["clock_id"] == vendor["clock_id"]
+    for key in ("schema", "mode", "length_unit", "transform_direction",
+                "parent_frame", "origin", "child_frame", "epoch", "version"):
+        assert mount_payload[key] == mount_decl[key]
+    assert mount_payload["accuracy_validated"] is False
+    assert rig.plugin.dispatch("info", {})["body_mount_status"] == "available"
+
+    rig.nodes.body_pose_sample = lambda source_stamp_ns=None, max_age_s=1.0: None
+    rig.plugin._last_submit = float("-inf")
+    rig.receive(cloud(sec=11, nanosec=123, frame="lidar_link"))
+    assert len(rig.plugin._worker.jobs) == 2
+    rig.plugin._worker.complete()
+    assert len(rig.mount_publications) == 2
+    unavail = json.loads(rig.mount_publications[1].data)
+    assert unavail["status"] == "unavailable"
+    assert "matrix" not in unavail
+    assert unavail["stamp_ns"] == depth_stamp_ns + 10**9
+    assert rig.plugin.dispatch("info", {})["body_mount_status"] == "unavailable"
+
+    rig.plugin.dispatch("stop", {})
+    epoch_2 = rig.plugin.dispatch("start", {})["camera_info"][0]["vendor"]["body_mount"]["epoch"]
+    assert epoch_2 != epoch_1
+
+
+def test_device_imu_roll_pitch_and_body_pose_sample(s10_ros, monkeypatch):
+    import math
+    device, ros2 = s10_ros
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    nodes = device.S10Nodes(config, "robot", ros2)
+    now = [100.0]
+    monkeypatch.setattr(device.time, "monotonic", lambda: now[0])
+
+    assert nodes.body_pose_sample() is None
+
+    imu_msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1000, nanosec=0)),
+        orientation=SimpleNamespace(x=0.0147057, y=-0.0155029, z=-0.6776717, w=0.7350541),
+        angular_velocity=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        linear_acceleration=SimpleNamespace(x=0.02, y=0.445, z=9.82),
+    )
+    nodes._forward_imu(imu_msg)
+    loco_msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1000, nanosec=0)),
+        data=SimpleNamespace(
+            vel_x=0.0, vel_y=0.0, vel_yaw=0.0, height=0.3944,
+            motion_state=SimpleNamespace(state=17), gait_state=SimpleNamespace(gait=4097),
+        ),
+    )
+    nodes._forward_loco_state(loco_msg)
+
+    pose = nodes.body_pose_sample(source_stamp_ns=1000 * 10**9)
+    assert pose is not None
+    assert pose["height_m"] == pytest.approx(0.3944, abs=1e-4)
+    assert math.degrees(pose["roll_rad"]) == pytest.approx(2.443, abs=0.05)
+    assert math.degrees(pose["pitch_rad"]) == pytest.approx(-0.164, abs=0.05)
+
+    now[0] += 1.5
+    assert nodes.body_pose_sample(source_stamp_ns=1000 * 10**9, max_age_s=1.0) is None
+
+    assert device._imu_roll_pitch({
+        "orientation_x": 1.0, "orientation_y": 0.0, "orientation_z": 0.0, "orientation_w": 0.0
+    }) is None

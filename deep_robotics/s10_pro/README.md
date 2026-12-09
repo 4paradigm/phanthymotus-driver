@@ -414,14 +414,23 @@ The depth declaration supplies its own K using pixel-centre scaling:
 `camera_info.vendor` declares this mapping, optical-Z units, sparsity, invalid
 values, the configured extrinsics, and `depth_aligned_to_rgb: false`.
 
-The depth header uses the driver host time when the LiDAR message arrives, before
-projection and depth completion. The original LiDAR stamp is used for ordering
-and reported in `stats.last_source_stamp`. The frame ID comes from the calibration's
+The depth header maps the monotonic LiDAR source capture stamp onto the driver
+host's `host_realtime` clock domain (`clock_reference` with
+`timestamp_semantics="source_capture_mapped"` and
+`timestamp_source="lidar_source_mapped"`), dropping unmappable, duplicate,
+backward, or drifted frames without resetting the clock map. The original LiDAR
+stamp is reported in `stats.last_source_stamp`. Each published depth frame is
+paired with a dynamic ground-projected `motus.camera_mount/1` transform on
+`/{namespace}/camera_front/depth/body_mount` (`parent_frame="base_link"`,
+`origin="ground_projected"`, `accuracy_validated=false`) derived from the
+configured LiDAR-to-camera extrinsics, live `/MOTION_INFO` body height, and
+live `/IMU` roll/pitch; missing or stale pose telemetry emits
+`status="unavailable"`. The frame ID comes from the calibration's
 `camera_optical_frame_id` (the historical driver label `s10_pro_camera_front_optical`
 for maintenance-only configurations). RTSP JPEG timestamps are publication times.
-Metadata declares `timestamp_source="driver_receive"`,
-`temporal_synchronization: false`, unknown RGB/depth capture skew and unknown
-source scan deskew. This output alone is not synchronized RGB-D input for VO.
+Metadata still declares `temporal_synchronization: false`, unknown RGB/depth
+capture skew and unknown source scan deskew. This output alone is not
+synchronized RGB-D input for VO.
 
 Only the explicitly configured raw topic is subscribed. There is no automatic
 source switching, and the display LiDAR's coordinate changes are not reused.

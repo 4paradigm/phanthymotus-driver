@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import array
+from collections import deque
 import threading
 import time
 import math
@@ -117,6 +118,31 @@ def _notify_acp_async(action_id, status, result, tool_name):
     threading.Thread(target=worker, daemon=True, name=f"s10-acp-{tool_name}").start()
 
 
+def _imu_roll_pitch(payload):
+    """Extract body (roll, pitch) in radians via full-quadrant atan2."""
+    if not isinstance(payload, dict):
+        return None
+    q_vals = [payload.get(f"orientation_{axis}") for axis in ("x", "y", "z", "w")]
+    if all(isinstance(v, (int, float)) and type(v) is not bool and math.isfinite(v) for v in q_vals):
+        qx, qy, qz, qw = (float(v) for v in q_vals)
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if norm >= 0.5:
+            qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+            ux = 2.0 * (qx * qz - qw * qy)
+            uy = 2.0 * (qy * qz + qw * qx)
+            uz = 1.0 - 2.0 * (qx * qx + qy * qy)
+            if uz > 0.5:
+                return math.atan2(uy, uz), math.atan2(-ux, math.hypot(uy, uz))
+            return None
+    a_vals = [payload.get(f"linear_acceleration_{axis}") for axis in ("x", "y", "z")]
+    if all(isinstance(v, (int, float)) and type(v) is not bool and math.isfinite(v) for v in a_vals):
+        ax, ay, az = (float(v) for v in a_vals)
+        norm = math.sqrt(ax * ax + ay * ay + az * az)
+        if 6.0 <= norm <= 13.5 and az > 0.5 * norm:
+            return math.atan2(ay, az), math.atan2(-ax, math.hypot(ay, az))
+    return None
+
+
 class S10Nodes:
     """Forward robot-domain ROS samples and native TCP state into Agent Core DDS."""
     def __init__(self, config, namespace, ros2):
@@ -201,6 +227,9 @@ class S10Nodes:
         self.motion_state = None
         self.motion_received_at = None
         self.gait_state = None
+        self.body_height_m = None
+        self.body_height_received_at = None
+        self._imu_samples = deque(maxlen=250)
         self._source_topics = {
             "imu": topics.get("imu", "/IMU"),
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
@@ -442,14 +471,50 @@ class S10Nodes:
                         payload[f"{group}_{axis}"] = value[axis]
         header = values.get("header", {}) if isinstance(values, dict) else {}
         stamp = header.get("stamp", {}) if isinstance(header, dict) else {}
+        source_stamp_ns = None
         if isinstance(stamp, dict):
             sec, nanosec = stamp.get("sec"), stamp.get("nanosec")
             if type(sec) is int and type(nanosec) is int and 0 <= nanosec < 1_000_000_000:
                 payload.update(sec=sec, nanosec=nanosec)
+                if sec > 0 or nanosec > 0:
+                    source_stamp_ns = sec * 1_000_000_000 + nanosec
         for key, value in (values.items() if isinstance(values, dict) else ()):
             if key not in {"header", "orientation", "angular_velocity", "linear_acceleration"}:
                 payload[key] = value
+        attitude = _imu_roll_pitch(payload)
+        if attitude is not None:
+            with self._motion_lock:
+                self._imu_samples.append((source_stamp_ns, time.monotonic(), attitude[0], attitude[1]))
         self._publish_json("imu", payload)
+
+    def body_pose_sample(self, source_stamp_ns=None, max_age_s=1.0):
+        """Return latest ground-relative body height and IMU roll/pitch, or None if stale."""
+        now = time.monotonic()
+        with self._motion_lock:
+            if (self.body_height_m is None or self.body_height_received_at is None
+                    or now - self.body_height_received_at > max_age_s
+                    or not self._imu_samples):
+                return None
+            height_m = self.body_height_m
+            samples = tuple(self._imu_samples)
+        chosen = None
+        if type(source_stamp_ns) is int and source_stamp_ns > 0:
+            best_diff = 500_000_000
+            for item in samples:
+                imu_src = item[0]
+                if imu_src is not None:
+                    diff = abs(imu_src - source_stamp_ns)
+                    if diff <= best_diff:
+                        best_diff = diff
+                        chosen = item
+        if chosen is None:
+            latest = samples[-1]
+            if now - latest[1] > max_age_s:
+                return None
+            chosen = latest
+        elif now - chosen[1] > max_age_s:
+            return None
+        return {"height_m": height_m, "roll_rad": chosen[2], "pitch_rad": chosen[3]}
 
     def _forward_joints(self, msg):
         self._record_stream("joints", "received")
@@ -535,6 +600,11 @@ class S10Nodes:
                     except (TypeError, ValueError):
                         return None
             return None
+        height_m = number("height", "Height")
+        if height_m is not None and 0.02 <= height_m <= 1.2:
+            with self._motion_lock:
+                self.body_height_m = height_m
+                self.body_height_received_at = time.monotonic()
         twist = [number("vel_x", "VelX"), number("vel_y", "VelY"), None,
                  None, None, number("vel_yaw", "VelYaw")]
         stamp = values.get("header", {}).get("stamp") if isinstance(values, dict) else None
