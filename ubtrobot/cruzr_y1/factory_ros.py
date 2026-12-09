@@ -170,14 +170,25 @@ def _finite_vec(container, keys, error):
     return out
 
 
+def _normalize_header(message):
+    raw = message.get('header') if isinstance(message, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    header = dict(raw)
+    if 'frame_id' in header and header['frame_id'] is not None:
+        header['frame_id'] = text_field(header['frame_id'])
+    return header
+
+
 def pose_sample(message, source):
     pose = message.get('pose') if isinstance(message, dict) else None
     if not isinstance(pose, dict):
         raise ValueError('factory_pose_invalid')
     position = _finite_vec(pose.get('position'), ('x', 'y', 'z'), 'factory_pose_position_invalid')
     orientation = _finite_vec(pose.get('orientation'), ('x', 'y', 'z', 'w'), 'factory_pose_orientation_invalid')
+    header = _normalize_header(message)
     return {'position': position, 'orientation': orientation, 'source': source,
-            'header': message.get('header'), 'timing': source_timing(message)}
+            'header': header, 'timing': source_timing({'header': header})}
 
 
 def wrench_sample(message, source):
@@ -186,8 +197,9 @@ def wrench_sample(message, source):
         raise ValueError('factory_wrench_invalid')
     force = _finite_vec(wrench.get('force'), ('x', 'y', 'z'), 'factory_wrench_force_invalid')
     torque = _finite_vec(wrench.get('torque'), ('x', 'y', 'z'), 'factory_wrench_torque_invalid')
+    header = _normalize_header(message)
     return {'force': force, 'torque': torque, 'source': source,
-            'header': message.get('header'), 'timing': source_timing(message)}
+            'header': header, 'timing': source_timing({'header': header})}
 
 
 def string_sample(message, source):

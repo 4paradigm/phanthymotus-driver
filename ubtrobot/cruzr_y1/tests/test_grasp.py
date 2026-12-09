@@ -48,21 +48,37 @@ class SimulatedGraspWorker:
     """In-memory mock of NativeBackend RPCs for DualArmGraspPlugin."""
 
     def __init__(self, *, lift_pos=0.10, force_per_squeeze_step=5.0, lift_load_fz=7.5,
-                 depth_frame=None, block_skill_event=None, payload_text='loaded'):
+                 depth_frame=None, block_skill_event=None, payload_text='loaded',
+                 left_frame_id='torso', right_frame_id='torso',
+                 in_flight_squeeze_force_on_poll=None):
         self.calls = []
         self.lift_pos = lift_pos
         self.left_xyz = [0.50, 0.25, -0.05]
         self.right_xyz = [0.50, -0.25, -0.05]
         self.left_ft = [0.0, 0.0, 0.0]
         self.right_ft = [0.0, 0.0, 0.0]
+        self.left_frame_id = left_frame_id
+        self.right_frame_id = right_frame_id
         self.force_per_squeeze_step = force_per_squeeze_step
         self.lift_load_fz = lift_load_fz
         self.depth_frame = depth_frame or _make_depth_frame(depth_mm=700)
         self.block_skill_event = block_skill_event
         self.payload_text = payload_text
+        self.in_flight_squeeze_force_on_poll = in_flight_squeeze_force_on_poll
         self.skills = {}
+        self.skill_polls = {}
         self.telemetry_active = False
         self.lock = threading.RLock()
+
+    def _eef_feed(self, xyz, frame_id):
+        feed = {
+            'available': True,
+            'position': {'x': xyz[0], 'y': xyz[1], 'z': xyz[2]},
+            'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1},
+        }
+        if frame_id is not None:
+            feed['header'] = {'frame_id': frame_id}
+        return feed
 
     def call(self, method, **params):
         with self.lock:
@@ -77,8 +93,8 @@ class SimulatedGraspWorker:
                 return {
                     'available': True,
                     'feeds': {
-                        'left_eef': {'available': True, 'position': {'x': self.left_xyz[0], 'y': self.left_xyz[1], 'z': self.left_xyz[2]}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}},
-                        'right_eef': {'available': True, 'position': {'x': self.right_xyz[0], 'y': self.right_xyz[1], 'z': self.right_xyz[2]}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}},
+                        'left_eef': self._eef_feed(self.left_xyz, self.left_frame_id),
+                        'right_eef': self._eef_feed(self.right_xyz, self.right_frame_id),
                         'left_ft': {'available': True, 'force': {'x': self.left_ft[0], 'y': self.left_ft[1], 'z': self.left_ft[2]}, 'torque': {'x': 0, 'y': 0, 'z': 0}},
                         'right_ft': {'available': True, 'force': {'x': self.right_ft[0], 'y': self.right_ft[1], 'z': self.right_ft[2]}, 'torque': {'x': 0, 'y': 0, 'z': 0}},
                         'payload': {'available': True, 'data': self.payload_text},
@@ -102,6 +118,8 @@ class SimulatedGraspWorker:
                 instr = params['instruction']
                 act = instr['actionId']
                 self.skills[aid] = {'action_id': aid, 'state': 'running', 'instruction': instr}
+                self.skill_polls[aid] = 0
+                is_squeeze = False
                 # Apply simulated hand displacement & squeeze force.
                 if act in ('avatar/grip_left_down_json', 'avatar/grip_right_down_json'):
                     rel = instr.get('args', {}).get('trajPoint', {}).get('RELATIVE', {})
@@ -111,15 +129,20 @@ class SimulatedGraspWorker:
                         self.left_xyz[1] += dy
                         self.left_xyz[2] += dz
                         if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy < 0:
-                            self.left_ft[1] += self.force_per_squeeze_step
+                            is_squeeze = True
+                            if self.in_flight_squeeze_force_on_poll is None:
+                                self.left_ft[1] += self.force_per_squeeze_step
                     if 'right_hand' in rel:
                         dx, dy, dz = rel['right_hand'][0]['xyz']
                         self.right_xyz[0] += dx
                         self.right_xyz[1] += dy
                         self.right_xyz[2] += dz
                         if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy > 0:
-                            self.right_ft[1] -= self.force_per_squeeze_step
-                if self.block_skill_event is None:
+                            is_squeeze = True
+                            if self.in_flight_squeeze_force_on_poll is None:
+                                self.right_ft[1] -= self.force_per_squeeze_step
+                self.skills[aid]['is_squeeze'] = is_squeeze
+                if self.block_skill_event is None and not (is_squeeze and self.in_flight_squeeze_force_on_poll is not None):
                     self.skills[aid]['state'] = 'succeeded'
                 return {'action_id': aid, 'state': 'running'}
             if method == 'skills.stop':
@@ -129,6 +152,14 @@ class SimulatedGraspWorker:
                 return {'action_id': aid, 'state': 'stopped', 'accepted': True}
             if method == 'skills.status':
                 aid = params['action_id']
+                self.skill_polls[aid] = self.skill_polls.get(aid, 0) + 1
+                if self.skills[aid].get('is_squeeze') and self.in_flight_squeeze_force_on_poll is not None:
+                    trigger_poll, force_val, max_polls = self.in_flight_squeeze_force_on_poll
+                    if self.skills[aid]['state'] == 'running':
+                        if self.skill_polls[aid] == trigger_poll:
+                            self.left_ft[1] += force_val
+                        elif self.skill_polls[aid] >= max_polls:
+                            self.skills[aid]['state'] = 'succeeded'
                 if self.block_skill_event is not None and self.block_skill_event.is_set():
                     self.skills[aid]['state'] = 'succeeded'
                 return dict(self.skills[aid])
@@ -553,6 +584,92 @@ class DualArmGraspCardTests(unittest.TestCase):
 
         # After lift.hold recovers, explicit cancel releases the gate.
         worker.call = orig_call
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
+    def test_non_torso_or_missing_eef_frame_rejected_before_motion(self):
+        for left_frame, right_frame in (
+            ('', 'torso'),
+            (None, 'torso'),
+            ('base_link', 'torso'),
+            ('torso', 'camera_link'),
+            ('torso', ''),
+        ):
+            with self.subTest(left_frame=left_frame, right_frame=right_frame):
+                worker = SimulatedGraspWorker(left_frame_id=left_frame, right_frame_id=right_frame)
+                gate = MotionGate()
+                card, events, done = self._make_card(worker, gate)
+                res = card.dispatch('pick', {
+                    'confirm_motion': True,
+                    'target_x_m': 0.55,
+                    'target_y_m': 0.0,
+                    'target_z_m': -0.05,
+                    'object_width_m': 0.30,
+                })
+                self.assertEqual('running', res['state'])
+                self.assertTrue(done.wait(3.0))
+                _, status, out, _ = events[-1]
+                self.assertEqual('error', status)
+                self.assertIn('eef_frame_mismatch', out['error'])
+                self.assertEqual('no_motion', out['physical_outcome'])
+                self.assertFalse(any(m in ('skills.start', 'lift.set_target') for m, _ in worker.calls))
+                self.assertIsNone(gate.owner)
+
+    def test_in_flight_light_force_threshold_sends_skills_stop_before_step_completes(self):
+        # Squeeze step stays running for 20 polls; wrench crosses 8 N on poll 2 while still running.
+        worker = SimulatedGraspWorker(
+            lift_pos=0.10,
+            in_flight_squeeze_force_on_poll=(2, 9.5, 20),
+        )
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        res = card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.05,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('completed', status)
+        self.assertTrue(out['squeeze_force_reached'])
+        self.assertEqual(1, out['squeeze_steps'])
+        # Confirm skills.stop was issued mid-flight for the squeeze action instead of waiting for succeeded.
+        stops = [p['action_id'] for m, p in worker.calls if m == 'skills.stop']
+        self.assertEqual(1, len(stops))
+        self.assertEqual('stopped', worker.skills[stops[0]]['state'])
+        self.assertLess(worker.skill_polls[stops[0]], 20)
+        self.assertIsNone(gate.owner)
+
+    def test_in_flight_collision_abort_sends_skills_stop_immediately(self):
+        # Wrench crosses 25 N collision abort threshold on poll 2 while squeeze step is still running.
+        worker = SimulatedGraspWorker(
+            lift_pos=0.10,
+            in_flight_squeeze_force_on_poll=(2, 28.0, 20),
+        )
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'max_force_n': 8.0,
+        })
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('grasp_force_protection_triggered', out['error'])
+        stops = [p['action_id'] for m, p in worker.calls if m == 'skills.stop']
+        self.assertTrue(stops)
+        self.assertEqual('stopped', worker.skills[stops[0]]['state'])
+        self.assertLess(worker.skill_polls[stops[0]], 20)
+        self.assertIsNotNone(gate.owner)
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 

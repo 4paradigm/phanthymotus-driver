@@ -197,10 +197,16 @@ def _force_delta(current, baseline):
     return {'x': dx, 'y': dy, 'z': dz, 'norm': math.sqrt(dx * dx + dy * dy + dz * dz)}
 
 
-def _extract_hand_xyz(telemetry, side):
+def _extract_hand_xyz(telemetry, side, expected_frame_id='torso'):
     feed = (telemetry.get('feeds') or {}).get(f'{side}_eef') or {}
     if not feed.get('available'):
         raise RuntimeError(f'{side}_eef_telemetry_unavailable: ' + str(feed.get('error', 'missing')))
+    header = feed.get('header')
+    frame_id = header.get('frame_id') if isinstance(header, dict) else None
+    if not isinstance(frame_id, str) or frame_id.strip() != expected_frame_id:
+        raise RuntimeError(
+            f'{side}_eef_frame_mismatch: expected {expected_frame_id!r}, got {frame_id!r}'
+        )
     pos = feed['position']
     return (float(pos['x']), float(pos['y']), float(pos['z']))
 
@@ -343,7 +349,7 @@ class GraspBackend:
     def prepare(self, prefix, cancel_event):
         raise NotImplementedError
 
-    def move_hand_relative(self, side, dxyz, drpy, prefix, cancel_event):
+    def move_hand_relative(self, side, dxyz, drpy, prefix, cancel_event, *, on_poll=None):
         raise NotImplementedError
 
     def lift_torso_by(self, delta_m, cancel_event):
@@ -396,7 +402,7 @@ class FactoryPrimitiveBackend(GraspBackend):
             self._step_counter += 1
             return f'{prefix}_{tag}_{self._step_counter}'
 
-    def _run_motion_skill(self, sub_id, action_id, args, cancel_event, timeout_s=None):
+    def _run_motion_skill(self, sub_id, action_id, args, cancel_event, timeout_s=None, on_poll=None):
         if cancel_event.is_set():
             return {'state': 'stopped', 'cancelled_before_start': True}
         instruction = {
@@ -410,9 +416,11 @@ class FactoryPrimitiveBackend(GraspBackend):
             self.worker.call('skills.start', action_id=sub_id, skill='Motion', instruction=instruction)
             deadline = time.monotonic() + (timeout_s or self.skill_timeout_s) + 5.0
             stop_sent = False
+            stop_reason = None
             while True:
                 if cancel_event.is_set() and not stop_sent:
                     stop_sent = True
+                    stop_reason = 'cancelled'
                     try:
                         self.worker.call('skills.stop', action_id=sub_id)
                     except Exception:
@@ -420,9 +428,16 @@ class FactoryPrimitiveBackend(GraspBackend):
                 status = self.worker.call('skills.status', action_id=sub_id)
                 state = status.get('state')
                 if state in TERMINAL_SKILL_STATES:
-                    if state == 'failed' and not cancel_event.is_set():
+                    if state == 'failed' and not cancel_event.is_set() and stop_reason is None:
                         raise RuntimeError(f'motion_skill_failed({action_id}): {status.get("result") or status}')
-                    return status
+                    return {**status, 'stop_reason': stop_reason}
+                if on_poll is not None and not stop_sent:
+                    reason = on_poll()
+                    if reason:
+                        stop_sent = True
+                        stop_reason = reason
+                        self.worker.call('skills.stop', action_id=sub_id)
+                        continue
                 if time.monotonic() >= deadline:
                     try:
                         self.worker.call('skills.stop', action_id=sub_id)
@@ -438,7 +453,7 @@ class FactoryPrimitiveBackend(GraspBackend):
     def prepare(self, prefix, cancel_event):
         return self._run_motion_skill(self._next_id(prefix, 'prepare'), self.READY_ACTION, {}, cancel_event)
 
-    def move_hand_relative(self, side, dxyz, drpy, prefix, cancel_event):
+    def move_hand_relative(self, side, dxyz, drpy, prefix, cancel_event, *, on_poll=None):
         if side not in ('left', 'right'):
             raise ValueError('invalid_hand_side: ' + str(side))
         dx, dy, dz = [float(v) for v in dxyz]
@@ -456,7 +471,9 @@ class FactoryPrimitiveBackend(GraspBackend):
                 }
             }
         }
-        return self._run_motion_skill(self._next_id(prefix, f'move_{side}'), action, args, cancel_event)
+        return self._run_motion_skill(
+            self._next_id(prefix, f'move_{side}'), action, args, cancel_event, on_poll=on_poll
+        )
 
     def lift_torso_by(self, delta_m, cancel_event):
         if abs(delta_m) < 1e-4:
@@ -538,8 +555,9 @@ class DualArmGraspPlugin:
     MOTION_ACTIONS = ('prepare', 'pick', 'place', 'release')
     DESCRIPTION = (
         'Y1 双臂被动夹爪轻力抓取卡（方案 1：复用原厂 Motion 预置原语 + 躯干升降同步抬升，零改动运控板）。'
-        '适用于带防滑垫与支撑间隙的合盖笔记本/书本/箱体等规则物体；支持头部深度反投影或直接躯干坐标，'
-        '通过 50 Hz 腕部估计力矩实现轻力停机（默认 8 N），并使用原厂接触检测 + 外翻脱舌释放。'
+        '适用于带防滑垫与支撑间隙的合盖笔记本/书本/箱体等规则物体；要求末端位姿话题显式声明 torso 坐标系，'
+        '支持头部深度反投影或直接躯干坐标，运动中经 rosbridge 轮询腕部估计力并在触发阈值时立即下发 skills.stop'
+        '（属软件轮询监测而非板端 500 Hz 硬件限力），并使用原厂接触检测 + 外翻脱舌释放。'
     )
 
     def __init__(self, config, worker, gate, urdf=None, notify=_acp_notify):
@@ -549,10 +567,15 @@ class DualArmGraspPlugin:
         self.notify = notify
         self.limits = GraspSafetyLimits(self.config, urdf=urdf)
         self.extrinsics = parse_extrinsics(self.config.get('head_camera_extrinsics'))
+        self.expected_eef_frame_id = str(self.config.get('expected_eef_frame_id', 'torso')).strip()
+        if not self.expected_eef_frame_id:
+            raise ValueError('expected_eef_frame_id_must_be_non_empty')
         backend_name = str(self.config.get('backend', FactoryPrimitiveBackend.NAME))
         if backend_name not in BACKENDS:
             raise ValueError('unknown_grasp_backend: ' + backend_name)
-        poll_s = float(self.config.get('poll_s', 0.08))
+        poll_s = _require_finite(self.config.get('poll_s', 0.05), 'poll_s')
+        if not 0.001 <= poll_s <= 1.0:
+            raise ValueError('poll_s_out_of_range')
         self.backend = BACKENDS[backend_name](worker, self.limits, poll_s=poll_s)
         self.lock = threading.RLock()
         self.active = None
@@ -604,7 +627,7 @@ class DualArmGraspPlugin:
                 'minimum': 2.0,
                 'maximum': self.limits.max_force_cap_n,
                 'default': self.limits.default_force_n,
-                'description': '轻力夹紧停机阈值（牛顿），默认 8 N，硬上限 15 N；任一手 Y 向估计力增量达到该值即停止内收。',
+                'description': '软件轮询轻力夹紧触发阈值（牛顿），默认 8 N，上限 15 N；运动中监测到任一手 Y 向估计力增量达到该值即下发 skills.stop（非板端实时硬限力）。',
             },
             'lift_height_m': {
                 'type': 'number',
@@ -928,13 +951,15 @@ class DualArmGraspPlugin:
                 task['last_completed_stage'] = completed
             task['stage'] = stage
 
-    def _move_hand_to_torso_xyz(self, side, target_xyz, prefix, cancel_event):
+    def _move_hand_to_torso_xyz(self, side, target_xyz, prefix, cancel_event, *, on_poll=None):
         telemetry = self.worker.call('grasp.telemetry_latest')
-        cur = _extract_hand_xyz(telemetry, side)
+        cur = _extract_hand_xyz(telemetry, side, self.expected_eef_frame_id)
         delta = (target_xyz[0] - cur[0], target_xyz[1] - cur[1], target_xyz[2] - cur[2])
         if math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2) < 0.002:
             return {'skipped_within_tolerance': True, 'current_xyz': list(cur)}
-        return self.backend.move_hand_relative(side, delta, (0.0, 0.0, 0.0), prefix, cancel_event)
+        return self.backend.move_hand_relative(
+            side, delta, (0.0, 0.0, 0.0), prefix, cancel_event, on_poll=on_poll
+        )
 
     def _execute_pick(self, task):
         cancel = task['cancelled']
@@ -961,24 +986,41 @@ class DualArmGraspPlugin:
         )
         self._set_stage(task, 'pre_grasp_approach', completed='resolve_target')
 
-        # 2. Read telemetry baseline & verify lift headroom before moving.
+        # 2. Validate stamped torso-frame hand poses, F/T baseline & lift headroom before moving.
         telemetry = self.worker.call('grasp.telemetry_latest')
-        _extract_hand_xyz(telemetry, 'left')
-        _extract_hand_xyz(telemetry, 'right')
+        _extract_hand_xyz(telemetry, 'left', self.expected_eef_frame_id)
+        _extract_hand_xyz(telemetry, 'right', self.expected_eef_frame_id)
         left_ft_base = _extract_hand_ft(telemetry, 'left')
         right_ft_base = _extract_hand_ft(telemetry, 'right')
         if params['lift_height_m'] > 0:
             cur_lift = float(self.worker.call('lift.status')['position'])
             self.limits.validate_lift_target(cur_lift, params['lift_height_m'])
 
-        # 3. Approach pre-grasp positions on either side of the object.
+        # 3. Approach pre-grasp positions on either side of the object with in-flight collision watch.
         clearance = params['clearance_m']
+        approach_abort = {'error': None}
+
+        def _watch_approach_collision():
+            cur_tel = self.worker.call('grasp.telemetry_latest')
+            dl = _force_delta(_extract_hand_ft(cur_tel, 'left'), left_ft_base)
+            dr = _force_delta(_extract_hand_ft(cur_tel, 'right'), right_ft_base)
+            if max(dl['norm'], dr['norm']) >= self.limits.collision_abort_n:
+                approach_abort['error'] = (
+                    f'grasp_force_protection_triggered: left={dl["norm"]:.1f}N right={dr["norm"]:.1f}N'
+                )
+                return 'collision_abort'
+            return None
+
         with self.lock:
             task['motion_started'] = True
-        self._move_hand_to_torso_xyz('left', left_pre, task['id'], cancel)
+        self._move_hand_to_torso_xyz('left', left_pre, task['id'], cancel, on_poll=_watch_approach_collision)
+        if approach_abort['error']:
+            raise RuntimeError(approach_abort['error'])
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'pre_grasp_approach'}
-        self._move_hand_to_torso_xyz('right', right_pre, task['id'], cancel)
+        self._move_hand_to_torso_xyz('right', right_pre, task['id'], cancel, on_poll=_watch_approach_collision)
+        if approach_abort['error']:
+            raise RuntimeError(approach_abort['error'])
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'pre_grasp_approach'}
 
@@ -989,14 +1031,30 @@ class DualArmGraspPlugin:
         right_ft_base = _extract_hand_ft(telemetry, 'right')
         self._set_stage(task, 'light_force_squeeze', completed='pre_grasp_approach')
 
-        # 4. Incremental alternating inward squeeze with real-time light-force stop.
+        # 4. Incremental alternating inward squeeze with in-flight polled wrench monitoring
+        #    (issues skills.stop as soon as max_force_n or collision_abort_n is observed).
         step = params['squeeze_step_m']
         max_force = params['max_force_n']
         max_travel = clearance + 0.025  # clearance + up to 2.5 cm gentle preload
         travelled = {'left': 0.0, 'right': 0.0}
-        force_reached = False
-        peak_fy = 0.0
+        monitor = {'force_reached': False, 'peak_fy': 0.0, 'collision_error': None}
         squeeze_steps = 0
+
+        def _watch_squeeze_wrench():
+            cur_tel = self.worker.call('grasp.telemetry_latest')
+            dl = _force_delta(_extract_hand_ft(cur_tel, 'left'), left_ft_base)
+            dr = _force_delta(_extract_hand_ft(cur_tel, 'right'), right_ft_base)
+            if max(dl['norm'], dr['norm']) >= self.limits.collision_abort_n:
+                monitor['collision_error'] = (
+                    f'grasp_force_protection_triggered: left={dl["norm"]:.1f}N right={dr["norm"]:.1f}N'
+                )
+                return 'collision_abort'
+            cur_fy = max(abs(dl['y']), abs(dr['y']))
+            monitor['peak_fy'] = max(monitor['peak_fy'], cur_fy)
+            if cur_fy >= max_force:
+                monitor['force_reached'] = True
+                return 'force_reached'
+            return None
 
         while not cancel.is_set() and (travelled['left'] < max_travel or travelled['right'] < max_travel):
             for side, sign in (('left', -1.0), ('right', 1.0)):
@@ -1008,24 +1066,23 @@ class DualArmGraspPlugin:
                 delta_y = min(step, remaining) * sign
                 with self.lock:
                     task['holding_object_possible'] = True
-                self.backend.move_hand_relative(side, (0.0, delta_y, 0.0), (0.0, 0.0, 0.0), task['id'], cancel)
+                self.backend.move_hand_relative(
+                    side, (0.0, delta_y, 0.0), (0.0, 0.0, 0.0), task['id'], cancel, on_poll=_watch_squeeze_wrench
+                )
                 travelled[side] += abs(delta_y)
                 squeeze_steps += 1
 
-                cur_tel = self.worker.call('grasp.telemetry_latest')
-                dl = _force_delta(_extract_hand_ft(cur_tel, 'left'), left_ft_base)
-                dr = _force_delta(_extract_hand_ft(cur_tel, 'right'), right_ft_base)
-                if max(dl['norm'], dr['norm']) >= self.limits.collision_abort_n:
-                    raise RuntimeError(
-                        f'grasp_force_protection_triggered: left={dl["norm"]:.1f}N right={dr["norm"]:.1f}N'
-                    )
-                cur_fy = max(abs(dl['y']), abs(dr['y']))
-                peak_fy = max(peak_fy, cur_fy)
-                if cur_fy >= max_force:
-                    force_reached = True
+                if not monitor['collision_error'] and not monitor['force_reached']:
+                    _watch_squeeze_wrench()
+                if monitor['collision_error']:
+                    raise RuntimeError(monitor['collision_error'])
+                if monitor['force_reached']:
                     break
-            if force_reached:
+            if monitor['force_reached']:
                 break
+
+        force_reached = monitor['force_reached']
+        peak_fy = monitor['peak_fy']
 
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'light_force_squeeze', 'peak_squeeze_force_n': round(peak_fy, 2)}
