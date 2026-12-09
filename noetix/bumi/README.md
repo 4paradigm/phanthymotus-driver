@@ -539,3 +539,122 @@ media cards and motion cards keep running.
 
 The output contract, quality states, assumed body-axis calibration, validation
 status and the ROS probe live in [VISUAL_ODOMETRY.md](VISUAL_ODOMETRY.md).
+
+## Upper-body mimic (`upper_body_mimic`)
+
+One card, one closed loop: it watches a person's upper body through the RGB
+camera (plus the registered depth stream when wired), runs YOLO11-pose,
+retargets the pose to six Bumi arm angles, and drives the arms from those
+angles. Perception and actuation live in the **same** card; the six angles are
+handed from the perception worker to the 50 Hz control loop in-process. There
+is no intermediate angles topic and no second read-only card — the former
+`upper_body_track` card has been folded in.
+
+Two workers, deliberately separate. `YOLO.predict()` is a blocking call that
+can take seconds on CPU, especially the first model load; inlining it into the
+50 Hz loop would break the workmode/ownership re-check cadence and the rate
+limiter's fixed-step integration. The perception worker keeps only the newest
+frame, retargets it, and writes the six angles into a lock-protected state.
+The control loop snapshots that state each tick and drives the motors. Both
+workers share one run token and one stop event, so a stopped run cannot act
+after `stop()` returns.
+
+### It is a whole-body takeover, not an arm card
+
+`LowController.set_joint` accepts exactly 21 motor commands — any other length
+raises — so every tick this card sends all 21: the thirteen leg/waist joints
+and the two shoulder-yaw joints (humeral rotation is invisible to a monocular
+camera) hold their measured position, and the six observable arm joints follow
+the operator. Sending 21 commands means taking the motors from whatever drove
+them before, so the card says plainly what it is: a whole-body takeover that
+keeps the legs still and implements no balance controller. Arm swings still
+move the centre of mass; the first runs belong on a supported robot.
+
+The six angles come from **bone directions**, not copied hand positions — the
+robot's shoulder-to-wrist reach is ~312 mm against a human's ~550-600 mm. The
+person's right arm maps to the robot's left and vice versa, because they face
+each other. Each angle is clamped to the robot's mechanical limits and smoothed
+with a 1€ filter. Humeral rotation (palm orientation) is not observable from
+2D keypoints and is reported as zero. `info.last` reports `tracked`,
+`target_id`, per-axis `*_clamped` flags, `degraded` reasons and `-999` for
+"not measured".
+
+### What keeps it inside that envelope
+
+- mechanical stops are read from the shipped `resource/bumi_model.urdf` (all
+  eight arm joints, yaw included). Moving targets keep a 10° inward margin so
+  the elbow never straightens under command; the measured pose the card starts
+  from is held as-is, never rewritten to the margin on the first tick;
+- motion follows PR #485's preview bounds: **2 rad/s velocity and 6 rad/s²
+  acceleration** per joint, applied to the commanded pose with a trapezoidal
+  profile that brakes before the stop instead of reversing instantly;
+- the first command starts from the measured pose at zero velocity, so
+  enabling the card never snaps the arms to zero;
+- `tracked: false`, a missing or non-finite axis, a stalled/degraded camera,
+  or a stream older than `lost_timeout_s` returns the arms to the **safe pose**
+  (arms down, elbow slightly bent). The last human command is never held. A
+  card armed before the first tracked frame is the one exception: it holds the
+  measured pose, because "no operator seen yet" is not "the operator walked
+  away";
+- only workmode 2 (`walking`) is allowed, checked on every tick. Any exit —
+  protection (26), disabled (30), unreadable mode — stops commanding and needs
+  a fresh `start`;
+- `dds_contention_verified: true` is mandatory before `start`. The operator
+  must first confirm on the real robot that `LowController` and
+  `HighController` do not fight over DDS; software cannot prove this, so the
+  switch is deliberately manual and defaults to false;
+- the card is marked `x-is-dangerous` and `start` requires an explicit
+  `confirm: true` — a missing, false or non-boolean value is refused before
+  any motor is touched;
+- it shares the same in-process arbitration as `loco` and `loco_servo`: `start`
+  is refused while a `loco` motion or a `loco_servo` velocity stream owns the
+  chassis, the ownership check repeats every tick, and any explicit action on
+  `loco` preempts it through the same `_preempt_servo` path. `x-resource` alone
+  cannot do this — it orders Agent Core's scheduling, not two writers reaching
+  the DDS bus by different routes. The card declares every channel it occupies
+  (`base`, `arm_l`, `arm_r`, `leg`, `waist`), not just the arms;
+- `x-hooks` map `on_interrupt_motion` and `on_interrupt_all` to `stop`, so an
+  interrupt cannot leave a 21-motor loop writing;
+- the pose weights are pinned to SHA-256
+  `869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0` and the
+  digest is checked **before** YOLO opens a downloaded or pre-downloaded file;
+  offline robots can point `model_path` at their own weight and set the
+  matching digest, or set it to `''` to opt out;
+- a missing controller and an SDK failure refuse to command rather than
+  retrying into a robot that has said no.
+
+### Enabling it
+
+The card is **disabled by default** (`plugins.upper_body_mimic.enabled: false`)
+because inference needs an ultralytics/torch runtime and continuous CPU load.
+That runtime is **not in the default image**: Docker layers cannot be switched
+at runtime, so building an image that can run this card requires the build-time
+flag `--build-arg INSTALL_POSE_DEPS=1` (the dependency is pinned in
+`pose-requirements.txt`). With the repository's build script:
+`./build.sh --build-arg INSTALL_POSE_DEPS=1 noetix/bumi`. A default build stays
+free of torch. Enable the plugin, then wire the camera's RGB topic into the
+card's `start` action as `input_topic` via the canvas; depth (`depth_topic`) is
+optional — without it the card falls back to a flat-plane assumption and says
+so in `info.last.degraded`. The sign of each axis and the focal length can be
+corrected per robot in `config.yaml` or overridden at `start` without
+rebuilding.
+
+Speed, acceleration, timeout, margin, the four gains and every perception
+setting live in `config.yaml`. `send_commands: false` runs the whole pipeline
+and skips only `set_joint`: record a camera frame sequence as a **DryRun
+replay** to check mapping, limits and trajectories without moving the robot.
+
+The [pose-dependency size record](review-evidence/image-size-upper-body-track.md)
+documents the pinned ARM64 wheels behind the enabled image's growth (about
+101 MiB across torch, torchvision and ultralytics; the default image gains
+only the small actuator modules plus `lowcontrol_py*.so`, all unmeasured), why
+the ARM64 torch wheel is already the smallest official build,
+and the commands to measure the full-image delta on an ARM64 builder. **That
+whole-image delta has not been measured yet: do not publish a
+`INSTALL_POSE_DEPS=1` image until the ARM64 `docker inspect` numbers are
+recorded in that file.** The same release gate applies to the default image:
+before publishing it, record its ARM64 `docker inspect` delta too (the
+`lowcontrol_py*.so` binding plus the three actuator modules). It never gains
+torch, but its growth is real and is still unmeasured here. Neither image
+variant should be published until its own delta is recorded.
+
