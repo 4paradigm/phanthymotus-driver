@@ -178,11 +178,12 @@ Actions:
   time already exceeds the motion budget is refused. `x=y=angle=0` is a no-op.
   `move` returns `{"state": "moving", "action_id": ...}` and reports the
   outcome through ACP with `tool: "loco_relative_move"` (timeout 300 s). The
-  ACP terminal waits until the MCP response carrying `action_id` has been
-  sent, so an action that fails immediately cannot complete before Agent Core
-  has registered it. If the server has no `action_response_sent` hook, the
-  gate is skipped; a 5 s fallback still delivers the terminal if the reply
-  never goes out.
+  returned id is a marked string, so `common/vendor_runtime.py` calls
+  `response_sent()` once the MCP reply carrying that id has been written; the
+  ACP terminal waits for that, and an action that fails immediately cannot
+  complete before Agent Core has registered it. On runtime versions without
+  the mark/hook, the gate is skipped; a 5 s fallback still delivers the
+  terminal if the reply never goes out.
 - `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
   ACP. If no move is running and a fault is latched, `stop_move` confirms
   standstill from fresh feedback and then clears the fault. Interrupt hooks

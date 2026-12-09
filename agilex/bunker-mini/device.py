@@ -27,6 +27,18 @@ MOVE_MAX_DURATION_S = 10.0
 MOVE_COMPLETION_TIMEOUT_S = 20
 
 RELATIVE_TOOL = "loco_relative_move"
+
+
+class RelativeActionId(str):
+    """An action_id that asks the MCP runtime to call response_sent() later.
+
+    ``common/vendor_runtime.py`` only forwards strings whose *type* carries
+    ``response_mark``; a plain str would never release the ACP gate. The mark
+    is a class attribute so the value still serializes as the plain id.
+    """
+
+    __slots__ = ()
+    response_mark = "relative_move_admitted"
 RELATIVE_COMPLETION_TIMEOUT_S = 300
 RELATIVE_BASELINE_TIMEOUT_S = 1.0
 RELATIVE_JOIN_TIMEOUT_S = 4.0
@@ -588,7 +600,8 @@ class BunkerMiniDevice:
                 if self._relative_worker is not None and not self._relative_worker.is_alive():
                     self._relative_worker = None
             raise
-        return {"state": "moving", "action_id": action_id, "control": "closed_loop",
+        return {"state": "moving", "action_id": RelativeActionId(action_id),
+                "control": "closed_loop",
                  "target": {"x": plan["x"], "y": plan["y"],
                             "angle_deg": plan["angle_deg"]}}
 

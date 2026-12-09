@@ -716,6 +716,61 @@ class DeferredThread:
         return False
 
 
+def test_move_reply_action_id_is_response_marked():
+    device = make_device()
+    with patch("device.threading.Thread", DeferredThread):
+        started = move(device, x=0.3)
+    action_id = started["action_id"]
+    assert type(action_id).response_mark == "relative_move_admitted"
+    # The mark is a class attribute: the reply still carries the bare id.
+    assert "response_mark" not in json.dumps(started)
+    assert json.loads(json.dumps(started))["action_id"] == str(action_id)
+
+
+def test_mcp_handler_releases_gate_after_the_reply():
+    vr = pytest.importorskip("common.vendor_runtime")
+    if not hasattr(vr, "marked_strings") \
+            or not hasattr(vr.DriverBundle, "action_response_sent"):
+        pytest.skip("this checkout's common/vendor_runtime.py predates response marks")
+    import urllib.request
+    from http.server import HTTPServer
+
+    released = []
+
+    class Bundle:
+        def get_all_tools(self):
+            return [{"name": "loco_relative_move", "type": "actuator",
+                     "inputSchema": {"type": "object"}}]
+
+        def dispatch(self, name, arguments):
+            return {"state": "moving",
+                    "action_id": device_module.RelativeActionId("bunker_relative_aid")}
+
+        def action_response_sent(self, action_id):
+            released.append(action_id)
+
+    server = HTTPServer(("127.0.0.1", 0),
+                        vr.make_handler(lambda: Bundle(), "test", "test-driver"))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "loco_relative_move",
+                                      "arguments": {"x": 0.3}}})
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/mcp", data=body.encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read())
+        text = payload["result"]["content"][0]["text"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert json.loads(text)["action_id"] == "bunker_relative_aid"
+    assert "response_mark" not in text
+    assert released == ["bunker_relative_aid"]
+
+
 def test_card_schema_contract():
     card = next(c for c in make_device().get_tools() if c["name"] == "loco_relative_move")
     schema = card["inputSchema"]
