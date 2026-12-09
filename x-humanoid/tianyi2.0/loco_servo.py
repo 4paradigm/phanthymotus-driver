@@ -18,13 +18,16 @@ from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
 
 INPUT_TOPIC = "/actucore/navi/cmd"
 WATCHDOG_MS = 500
-MAX_OBS_AGE_MS = 600
+MAX_OBS_AGE_MS = 1000
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
-FOOTPRINT_HALF_WIDTH_M = 0.39  # Conservative envelope; measured width is 0.55 m.
+FOOTPRINT_HALF_WIDTH_M = 0.275  # Measured 0.55 m full width (Navi adds planning clearance).
+# Measured standstill yaw deadband: |wz| < 0.08 rad/s produces zero chassis rotation;
+# >= 0.15 rad/s turns reliably while min_magnitude_moving keeps walking yaw smooth.
+DEFAULT_MIN_WZ = 0.15
 TOGGLES = {"dry_run": True, "rotate_only": False, "require_standing": False}
-CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx",
+CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx", "min_wz",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
 
 
@@ -159,6 +162,16 @@ def _validated_wz_limit(value, max_wz):
     return float(value)
 
 
+def _start_input_topic(args):
+    topic = args.get("input_topic")
+    if not topic:
+        topics = args.get("input_topics")
+        topic = topics[0] if isinstance(topics, list) and topics else INPUT_TOPIC
+    if not isinstance(topic, str) or not topic.strip().startswith("/"):
+        raise ValueError("input_topic must be an absolute ROS topic")
+    return topic.strip()
+
+
 def _validated_speed_preset(value, max_vx):
     choices = ", ".join(SPEED_PRESETS)
     if not isinstance(value, str) or value not in SPEED_PRESETS:
@@ -186,10 +199,24 @@ def _step_limits(hz, linear_acceleration, angular_acceleration):
     return [linear_step, 1e-6, 1e-6, 1e-6, 1e-6, angular_step]
 
 
+def _validated_min_wz(value, max_wz):
+    message = f"loco_servo.min_wz must be finite and between 0 and max_wz ({max_wz:g})"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    try:
+        valid = math.isfinite(value) and 0 <= value <= max_wz
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(message)
+    return float(value)
+
+
 def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                      linear_acceleration=0.3, angular_acceleration=2.0,
-                     response=None):
+                     response=None, min_wz=DEFAULT_MIN_WZ):
     min_vx = _validated_min_vx(min_vx, max_vx)
+    min_wz = _validated_min_wz(min_wz, max_wz)
     descriptor = {
         "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
         "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
@@ -197,7 +224,8 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {"lower": [-max_vx, 0, 0, 0, 0, -max_wz],
                    "upper": [max_vx, 0, 0, 0, 0, max_wz],
-                   "min_magnitude": [min_vx, 0, 0, 0, 0, 0],
+                   "min_magnitude": [min_vx, 0, 0, 0, 0, min_wz],
+                   "min_magnitude_moving": [min_vx, 0, 0, 0, 0, 0],
                    "max_delta_per_step": _step_limits(hz, linear_acceleration, angular_acceleration),
                    "zero_immediate": True},
         "groups": [{"name": "base", "offset": 0, "count": 6,
@@ -206,8 +234,7 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                  "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
                  "cancel_after_ms": CANCEL_AFTER_MS},
         "force_torque": None,
-        # Conservative static envelope for the normal navigation posture.
-        # Navi adds its own separate dynamic clearance margin.
+        # Conservative width in the normal navigation posture. Navi adds clearance.
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH_M,
                       "source": "estimate"},
     }
@@ -238,8 +265,10 @@ class LocoServoPlugin:
         self._descriptor = build_descriptor(
             self._hz, self._vx_limit,
             self._positive(config, "max_wz", 1.0), config.get("min_vx", 0.0),
-            *self._accel, response=config.get("response"))
+            *self._accel, response=config.get("response"),
+            min_wz=config.get("min_wz", DEFAULT_MIN_WZ))
         self._min_vx = self._descriptor["limits"]["min_magnitude"][0]
+        self._min_wz = self._descriptor["limits"]["min_magnitude"][5]
         self._parsed_descriptor = parse_descriptor(self._descriptor)
         # Apply the configured yaw cap before the shared clamp; the descriptor
         # navi reads still declares the chassis's original operating limits.
@@ -340,6 +369,9 @@ class LocoServoPlugin:
                 "min_vx": {"type": "number", "default": self._min_vx, "minimum": 0.0,
                            "maximum": self._descriptor["limits"]["upper"][0],
                            "description": "实测最小稳定直行速度（m/s），仅向规划器声明，不在执行端强行抬高速度；0 不声明。修改后需重新启动 navi 读取。"},
+                "min_wz": {"type": "number", "default": self._min_wz, "minimum": 0.0,
+                           "maximum": self._max_wz,
+                           "description": "实测原地转向死区下限（rad/s），默认 0.15，仅向规划器声明（移动中转向死区保持 0）；0 不声明。修改后需重新启动 navi 读取。"},
                 "dry_run": {"type": "boolean", "default": self._settings["dry_run"],
                             "description": "空跑：照常接收、检查、计数，但不创建 SDK 运动动作。第一次上机先保持开启，检查它想发什么。"},
                 "rotate_only": {"type": "boolean", "default": self._settings["rotate_only"],
@@ -436,14 +468,12 @@ class LocoServoPlugin:
     def _start(self, args):
         if self._closing:
             return {"state": "error", "error": "previous control worker is stopping; retry stop before restart"}
-        topic = args.get("input_topic")
-        if not topic:
-            topics = args.get("input_topics")
-            topic = topics[0] if isinstance(topics, list) and topics else INPUT_TOPIC
-        if not isinstance(topic, str) or not topic.strip().startswith("/"):
-            return {"state": "error", "error": "input_topic must be an absolute ROS topic"}
+        try:
+            topic = _start_input_topic(args)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
         if self._running:
-            if self._input_topic != topic.strip():
+            if self._input_topic != topic:
                 return {"state": "error", "error": "stop before changing input_topic"}
             if any(key in args for key in CONFIG_KEYS):
                 result = self._configure(args)
@@ -463,7 +493,7 @@ class LocoServoPlugin:
         self._generation += 1
         generation = self._generation
         self._yielded = False
-        self._input_topic = topic.strip()
+        self._input_topic = topic
         self._barrier_ms = int(time.time() * 1000)
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
                                  on_watchdog=self._soft_hold, on_abort=self._soft_hold)
@@ -971,11 +1001,14 @@ class LocoServoPlugin:
                 args.get("speed_preset", self._speed_preset), self._max_vx)
             min_vx = _validated_min_vx(args.get("min_vx", self._min_vx),
                                        vx_limit)
+            min_wz = _validated_min_wz(args.get("min_wz", self._min_wz), self._max_wz)
             wz_limit = _validated_wz_limit(args.get("wz_limit", self._wz_limit), self._max_wz)
             descriptor = copy.deepcopy(self._descriptor)
             descriptor["limits"]["lower"][0] = -vx_limit
             descriptor["limits"]["upper"][0] = vx_limit
             descriptor["limits"]["min_magnitude"][0] = min_vx
+            descriptor["limits"]["min_magnitude"][5] = min_wz
+            descriptor["limits"]["min_magnitude_moving"][0] = min_vx
             descriptor["limits"]["max_delta_per_step"] = _step_limits(self._hz, *acceleration)
             parsed_descriptor = parse_descriptor(descriptor)
         except ValueError as exc:
@@ -985,7 +1018,7 @@ class LocoServoPlugin:
         # constructor, start or config path can re-enable compensation.
         self._wz_limit = wz_limit
         if (speed_preset != self._speed_preset or min_vx != self._min_vx or
-                acceleration != self._accel or
+                min_wz != self._min_wz or acceleration != self._accel or
                 any(self._settings[key] != value for key, value in updates.items())):
             self._inbox.activate(self._generation, False)
             # Stop under the OLD mode, especially before enabling dry_run.
@@ -1009,6 +1042,7 @@ class LocoServoPlugin:
             # Keep the existing sink and its source/sequence arbitration;
             # reconfigure only the declared limits and their shared clamp.
             self._min_vx = min_vx
+            self._min_wz = min_wz
             self._descriptor = descriptor
             self._parsed_descriptor = parsed_descriptor
             self._barrier_ms = int(time.time() * 1000)
@@ -1042,7 +1076,7 @@ class LocoServoPlugin:
         return {
             "state": "stopping" if self._closing else "paused" if self._running and self._paused else "running" if self._running else "idle",
             "input": self._input_topic, "speed_preset": self._speed_preset,
-            "vx_limit": self._vx_limit, "min_vx": self._min_vx, **self._settings,
+            "vx_limit": self._vx_limit, "min_vx": self._min_vx, "min_wz": self._min_wz, **self._settings,
             "linear_acceleration": self._accel[0], "angular_acceleration": self._accel[1],
             "wz_limit": self._wz_limit,
             "yielded_to_explicit_command": self._yielded,

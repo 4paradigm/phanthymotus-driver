@@ -6,66 +6,40 @@ exposes the capabilities as MCP tools.
 
 ## Hardware depth for visual navigation
 
-`camera_depth` forwards the newest Orbbec frame from
-`/ob_camera_head/depth/image_raw` on domain 0 to
-`/{namespace}/camera/head/depth/visual_depth` on domain 42. The `/visual_depth`
-suffix lets older Navi versions identify depth before ROS topic discovery;
-it does not mean a monocular model is involved. Following upstream driver
-PR #419, its output is `image/depth-zlib` on `sensor_msgs/CompressedImage`,
-with `format = "16UC1; compressedDepth zlib"`. The payload is a plain zlib
-stream containing exactly 640x480 little-endian uint16 millimetres; zero
-remains invalid depth. Compression preserves every original depth value and the
-source header. This replaces the previous raw `image/depth-z16` output and
-requires a consumer/bridge that supports `image/depth-zlib`.
+`camera_head` and `camera_depth` share one calibrated RGB-D source. The sole
+hardware depth output is `/{namespace}/camera/head/depth` on domain 42,
+with format `image/depth-zlib` on `sensor_msgs/CompressedImage`. Its payload
+is zlib-compressed 640x480 little-endian uint16 millimetres; zero is invalid
+depth. Consumers must support `image/depth-zlib`.
 
-The default rate is 15Hz (previously 8Hz), configurable with
-`plugins.camera_depth.hz` up to 30Hz. The source camera and available CPU/network
-still determine the actual rate. Both source and output retain only the newest
-frame; a frame waiting locally for 500ms is discarded. A single ROS timer
-has been replaced by one latest-only worker: the ROS callback only swaps the
-pending frame, while crop, zlib compression, and the synchronous bridge write
-run outside both executors. The worker never replays old frames or catches up
-in a burst. Compression uses libdeflate level 1 (still a standard zlib stream)
-instead of CPython's stock encoder on ARM. The compressed bytes are assigned
-to the ROS `uint8[]` using `array('B')`, which uses Humble's bulk buffer setter
-instead of validating every byte in Python. This preserves the exact compressed
-payload, source header and decoded depth pixels. `info` reports the
-active compression backend, target/average Hz,
-coalesced/stale/error counts, worker health, payload size, and
-transform/compress/message-pack/bridge/total processing and interval timings so
-compression and ROS message packing can be measured separately on the robot.
-The existing 500ms local stale-frame checks still apply.
+Both RGB and depth follow `plugins.camera_depth.hz` (default 8 Hz). The source
+keeps the newest frame from each active stream and limits its publication by
+capture time. The source camera and available CPU/network determine the actual rate. The shared
+source rectifies RGB and depth into a common valid centered 4:3 field with
+updated pinhole intrinsics. It preserves capture timing and requires the
+camera's global time mode. See [RGB-D input for generic visual odometry](#rgb-d-input-for-generic-visual-odometry)
+for calibration, startup diagnostics and input contracts.
 
 On the canvas, connect head RGB to `vop`, `vop` to `navi`, `camera_depth` to
 `navi`'s depth input, `loco_state` to its odometry input, and `navi` to
-`loco_servo`. Disconnect the `visual_depth` depth input when selecting hardware
-depth. After redeploying, refresh the card's port metadata and reconnect the
-depth wire to the new `/depth/visual_depth` topic with `image/depth-zlib`.
-No `lidar_depth` or `visual_depth` processing card is needed in this path.
+`loco_servo`. After redeploying, refresh the cards' port metadata and reconnect
+any old `/camera/head/depth/visual_depth` binding to
+`/{namespace}/camera/head/depth` with `image/depth-zlib`. The old suffixed topic
+has no publisher. No `lidar_depth` or `visual_depth` processing card is needed
+for this hardware-depth path. Restart the connected camera/VOP/Navi chain so
+its startup snapshots use the current dimensions and calibration.
 
-`camera_head.info.camera_info` now declares the actual RGB dimensions after the
-first successfully published JPEG, preserving the source header. The camera
-start call waits up to 10 seconds for this frame before reporting success, so
-downstream VOP/Navi can snapshot the correct dimensions for bounding boxes.
-Unknown intrinsics and field of view remain null. After redeploying, restart
-the connected camera/VOP/Navi chain to refresh those startup snapshots.
-`camera_depth.info.source_geometry` reports the source frame size, frame ID and
-crop; `registration_to_color` remains `unknown` until verified on hardware.
-Host camera setup now preserves existing vendor launch arguments while changing
-only the three point-cloud/IMU enable flags.
-
-This conversion does not register raw depth to RGB or change the existing
-centre-crop/nearest-neighbour resize to 640x480. RGB/depth correspondence,
-camera intrinsics, and the vendor's millimetre scale still require hardware
-verification. Keep the servo paused while checking reported target distance
-against lens-to-target tape measurements at 1, 1.5, and 2 metres, both centrally
-and off-centre, before testing approach/stop behaviour. The software tests
-verify the wire payload, not distance accuracy or navigation safety on hardware.
+The image cards report their calibrated geometry through `camera_info` and
+wait for both native camera calibrations and their own first published image
+before reporting startup success. Software calibration and payload tests do not establish physical
+distance accuracy. Keep the servo paused while checking reported target
+distance against lens-to-target tape measurements at 1, 1.5, and 2 metres,
+both centrally and off-centre, before testing approach/stop behaviour.
 
 ## Locomotion state card
 
 `loco_state` starts with the driver and publishes JSON on
-`/{namespace}/loco/state` and the same poll as `motus.odom/1` on
+`/{namespace}/loco/state` and source-timestamped `motus.odom/1` on
 `/{namespace}/state/odom` (format `state/odom`). Its input schema is an empty
 object. The namespace comes from `ros_namespace` or the hostname.
 `nav_state` remains available with its existing map-localized pose output.
@@ -107,42 +81,95 @@ to null and reports `errors.length`, while valid pose and twist remain usable.
 request. HTTP latency can lower a lane's actual rate, but slow IMU or mileage
 requests cannot block pose/speed publication. MCP `stop` returns the canvas
 lifecycle marker `{"state": "idle"}` while leaving this always-active observer
-running, matching R1; driver shutdown stops both workers and their connections.
+running, matching R1; driver shutdown stops all telemetry and diagnostic workers and their connections.
 
-The standard output uses `common.odom` from the official driver repository:
-`twist = [vx, vy, null, null, null, omega]`, `frame = "body"`, SI units,
-and a host receive timestamp for the speed response. Partial speed responses
-retain each valid axis, including measured zero. Invalid or absent axes are
-null. There is one speed observation per publish, with no faster stream being
-discarded. The IMU boot-relative timestamp is never used as `stamp_ms`.
+The same standard port publishes REST measured body `twist` at every fast poll,
+with top-level `stamp_ms` equal to that speed reply's receive time. The declared
+`timing.stamp_source` is `received`; acquisition latency remains unknown and no
+`max_measurement_delay_ms` is claimed. Diagnostic callbacks retain that original
+REST stamp and clear cached twist after 250 ms or a future timestamp; a failed
+REST reading produces null axes. Diagnostic timing loss does not erase healthy
+REST motion feedback. No second odometry port is added.
 
-`info()` includes a validated `odom_interface` with `provides = ["vx", "vy", "wz"]`,
-the fast target rate, and `pose_drift = "unbounded"`: the source is uncorrected
-wheel odometry, not map localization. Its optional timing declaration is
-`{"stamp_source": "received"}` because the REST replies do not carry a usable
-measurement clock. It deliberately omits `max_measurement_delay_ms`: the HTTP
-timeout is a failure bound, not a measured sensor delay. Standard `pose` now
-contains measured position and an orientation quaternion derived from the same
-endpoint's roll/pitch/yaw:
+A separate read-only TCP connection on port 1445 subscribes to
+`base/deadreckon_with_gyro_yaw` and integrates every diagnostic displacement
+(metres) and yaw increment (radians), then publishes the latest source sample at
+`plugins.loco_state.hz`. The diagnostic queue is drained at least 20 Hz even
+when publication is slower. Planar integration treats XY as body-frame increments;
+this convention still requires a measured moving-robot acceptance test. The
+first timestamp group establishes a fresh origin. Pose position is `[x, y, 0]`,
+quaternion is XYZW, and covariance is null. The diagnostic integration remains
+independent of the REST feedback: `pose.stamp_ms` is mapped diagnostic source
+time, and `vendor.motus_slam.stamp_ns` preserves its exact nanoseconds. REST
+pose is telemetry only and never replaces this pose.
 
-```json
-{
-  "stamp_ms": 1792052530000,
-  "frame_id": "odom",
-  "child_frame_id": "base_link",
-  "position": {"x": 1.2, "y": -2.0, "z": 0.1},
-  "orientation": {"x": 0.0, "y": 0.0, "z": 0.70710678, "w": 0.70710678}
-}
-```
+The diagnostic event's uptime timestamp is mapped to host realtime using five
+bounded `/api/platform/v1/timestamp` request intervals. The offset is checked
+every 0.5 seconds and follows accepted observations with a continuous ramp in
+source time, limited to 1% rate correction and at least 250 ms per ramp. This
+keeps normal clock drift from expiring a fixed segment offset. Each ramp begins
+no earlier than the latest mapped source timestamp, so published timestamps and
+pending equal-timestamp groups are not rewritten. Integrated pose is unchanged. High-latency or inconclusive
+probes do not refresh the mapping and are retried on the next diagnostic drain;
+two seconds without an accepted clock probe invalidates it. An interval proving
+the mapping is outside its budget invalidates the segment immediately.
+Mapping evidence uses `chassis_clock_request_interval_slew`, version `2`, with
+the actual integer `offset_ns` for each capture. The arithmetic remains
+`source_ms * 1e6 + offset_ns == stamp_ns`; the declared bound stays 50 ms, and
+accepted probe intervals must remain inside the existing 25 ms verification
+envelope. Invalid probes do not alter the ramp or refresh its two-second TTL.
 
-This is the `pose` member of the existing JSON `motus.odom/1` message, not a
-ROS `nav_msgs/Odometry` message. Its frame is explicit: standard `frame = body`
-still describes the twist, whereas `pose.frame_id = odom` describes position.
-Quaternion components are named to avoid XYZW/WXYZ ambiguity. `pose.stamp_ms`
-is the host receive time of the pose reply; the message's top-level stamp is
-the independently received speed reply. Missing or malformed position or RPY
-produces `pose = null`, never a fabricated identity pose. No pose covariance,
-ground contact, or unmeasured velocity axes are invented.
+`info().slam_odometry.timing` separates request/header/body time, total probe
+time, increment-read time and publication time. `last_loss` preserves the
+pre-failure timings across recovery. This instrumentation is not an accuracy
+claim or permission to reuse an expired clock mapping.
+Each sample retains the original
+source milliseconds and the mapping in `vendor.motus_slam.measurement`;
+`pose.stamp_ms` is mapped source time, never TCP or HTTP receipt time. The user-selected 50 ms
+uncertainty is a software clock-mapping budget, not a bound on sensor acquisition
+latency or hardware synchronization. REST pose and speed receive times remain
+separate observations and are never used as a SLAM pose fallback.
+
+`info().odom_interface` declares `slam_pose = {"available": true,
+"profile": "motus_slam/1"}`, `provides = ["vx", "vy", "wz"]`,
+`pose_drift = "unbounded"` and `timing.stamp_source = "received"` for control feedback.
+`info().slam_odometry` reports the current tracking/lost state and reason,
+`synchronization = "bounded_software"` and `clock_mapping_budget_ms = 50`.
+The message uses the existing `motus.odom/1` JSON format, not ROS
+`nav_msgs/Odometry`. `pose.frame_id` identifies a unique odometry segment and
+`child_frame_id` is `base_link`; `frame = "body"` describes the twist.
+
+Connect `state/odom` to the SLAM card's odometry input. Tianyi supplies the full
+`motus_slam/1` capability declaration and source-time diagnostics. The pose
+decoder reads `pose.stamp_ms`, falling back to top-level `stamp_ms` when the
+pose has no independent timestamp. Repeated REST updates retain the diagnostic
+pose timestamp.
+
+For static input without a mount, the consumer assumes the cloud coordinates
+already match the pose child. Check the physical clock relationship and camera
+mount before using a raw Orbbec cloud with chassis odometry. An explicitly
+dynamic mount needs a numeric transform for the cloud.
+
+Timestamp rollback, reordered increments, gaps over 100 ms, data older
+than 250 ms, disconnects, or failed clock checks publish `lost` with null pose
+and strict `vendor.motus_slam` loss metadata; independently healthy REST twist
+remains available for control. Recovery creates a new segment and origin, preventing interpolation
+across a reset. Moving-robot mapping and production deployment still require
+hardware acceptance.
+The diagnostic source has emitted distinct events with identical millisecond
+timestamps, including different IMU payloads. These are source event timestamps,
+not proven unique hardware acquisition times. In bounded software mode, equal
+source timestamps form a group; every increment is composed in subscription
+order, including equal timestamps split across reads. The newest group is held
+until a later timestamp closes it, then one final pose is emitted with the
+original group timestamp. No intermediate timestamps are invented and identical
+increments are not deduplicated. This adds one group of buffering and relies on
+the requested `exact_once` subscription delivering ordered increment records;
+the SDK does not expose a per-message sequence to independently detect replay.
+`vendor.motus_slam` includes `timestamp_semantics = "diagnostic_event_group"`
+and `source_events_in_group`. The 50 ms clock-mapping budget does not bound
+hardware acquisition latency or this buffering delay. Reconnect still starts a
+new trajectory segment.
 
 `displacement` is calculated from the first valid odometry pose during this
 driver instance. It contains `origin`, XYZ `translation` in the odom frame,
@@ -188,18 +215,23 @@ ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
 source priority. Rejected/stale messages never feed the watchdog.
 
-The control descriptor declares a conservative navigation-posture footprint as
-`half_width: 0.39` m (`0.78` m overall envelope, source `estimate`), enlarged from the
-measured `0.55` m width. Navi owns the
-separate dynamic clearance margin; with its default 0.15 m on each side the
-displayed avoidance corridor is therefore 1.08 m wide. The fallback used when
-a chassis declares no footprint is 1.00 m wide.
+The control descriptor declares a conservative `half_width: 0.30` m
+(`source: estimate`) for the measured 0.55 m navigation-posture width.
+With 0.10 m of clearance on each side, Navi requires a 0.80 m corridor.
 
 The domain-42 input uses the existing socket subscription bridge. Output now
 uses the official Slamware C++ SDK, **not ROS `/cmd_vel`**: the Tianyi hardware
 check found zero subscribers on that topic. `nav.move_to` and `chassis_raw`
 use REST actions; their existence does not establish a `/cmd_vel` receiver.
 Discrete REST direction actions cannot preserve arbitrary simultaneous vx/wz.
+
+Live velocity takeover checks the chassis map-localization setting. If it is on,
+the driver verifies the chassis is idle, disables localization and reads back the
+setting before admitting velocity commands. A failed takeover restores the
+previously enabled setting. When worker release or restoration is unconfirmed,
+`info` reports `localization_rollback_pending` and `stop` retries the rollback.
+After a successful takeover, a normal pause, stop or handover leaves localization
+off.
 
 A private `tianyi-loco-sdk` worker connects to `sdk_host:sdk_port` (defaults
 `192.168.11.1:1445`, distinct from HTTP port 1448). It calls
@@ -262,7 +294,15 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-Input TTL and observation age (600ms) are admission checks: an already-stale
+Tianyi admits observations up to and including 1000 ms old. At DDS publication,
+1120 of 1162 nonzero commands in the November 24 afternoon recording and 769
+of 800 in the evening recording were within 1000 ms. At 800 ms those counts
+were 985 and 692. Age is the DDS publication timestamp minus `obs_stamp_ms`;
+delivery and processing can increase the age before the driver checks it.
+These recordings characterize input delay. Physical stopping distance requires
+a separate measurement.
+
+Input TTL and observation age (1000ms) are admission checks: an already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
@@ -276,9 +316,10 @@ without cancelling the held SDK action or its firmware heartbeat. A fresh
 accepted frame can then update the same action directly. If no new valid frame
 arrives for 1000ms, the action is cancelled and its heartbeat stops.
 IPC, local queue and SDK reply time consume the original receive budgets,
-never renew them. A detection older than 600ms is never admitted, however
+never renew them. A detection older than 1000ms is never admitted, however
 many new packets reuse it. `control_interface.rate.watchdog_ms` reports 500 and
-`max_obs_age_ms` reports 600 (admission). Deploy Python and the native
+`max_obs_age_ms` reports 1000 (admission). Navi sets its velocity-feedback gap
+from its own configuration, which defaults to 300ms. Deploy Python and the native
 worker together; staged stopping requires the worker's advertised capability.
 Python uses the original monotonic receipt time for its silence watchdog; the
 native layer receives the remaining bounded execution deadline and independently
@@ -441,7 +482,7 @@ live lease updates the held SDK action to zero without cancelling it, so a
 following fresh command can update the same action. A zero received while idle
 is a no-op. Lifecycle stop/pause/handover still cancels immediately; the 500ms
 receive watchdog first commands zero and the one-second cancellation deadline
-then cancels a silent stream. The 600ms observation admission limit still
+then cancels a silent stream. The 1000ms observation admission limit still
 rejects stale commands.
 
 Configure loco_servo exposes live settings via `action: config`:
@@ -913,3 +954,44 @@ It uses pyalsaaudio when a working one is installed and otherwise captures
 through `arecord`, so PC1 needs no pip install and no internet. If its capture
 fails, the process exits rather than keep an empty port open, and the next
 health check restarts it.
+
+## RGB-D input for generic visual odometry
+
+The existing `camera_head`, `camera_depth` and `imu` cards share one calibrated
+`RgbdCameraPlugin` source (the standalone `camera_rgbd` card is retired):
+
+- **`camera_head`** (`/<ns>/camera/head`): calibrated 640×480 RGB (common valid
+  4:3 field, updated pinhole `K`, original capture header) for display, VOP, and
+  computation. Also feeds the existing RGB watchdog; `vision_capture` keeps the
+  raw photo/video stream.
+- **`camera_depth`** (`/<ns>/camera/head/depth`): 640×480 little-endian `uint16`
+  millimetre `image/depth-zlib` (`0` = invalid) shared by display,
+  `rgbd_odometry`, and Point Cloud (`metric_cloud=true`). Both image streams
+  follow `plugins.camera_depth.hz` (default 8 Hz) and fail closed on invalid
+  depth geometry or clock gates rather than falling back to uncalibrated pixels.
+- **`imu`** (`/<ns>/state/imu` display + `/<ns>/camera/rgbd/imu` `sensor/imu`):
+  reuses `/ob_camera_head/{gyro,accel}/sample` with per-sensor TF rotations
+  (and translations when available), 500 ms freshness, and 20 ms gyro/accel
+  pairing. Missing IMU or TF withholds only IMU without affecting RGB-D.
+- **`body_mount` sidecar** (`/<ns>/camera/rgbd/body_mount`, `motus.camera_mount/1`):
+  declared automatically in `camera_info.vendor.body_mount`. Queries
+  `base_link <- camera_optical` TF at each capture timestamp (150 ms bounded
+  wait; `CAMERA_BODY_FRAME` overrides the body frame) and falls back to the
+  orthonormalized nominal static mount (`source: "static_fallback"`,
+  `accuracy_validated: false`) when host `/tf` is unavailable.
+- **Orbbec host clock patch**: hosts running Orbbec ROS 2.5.4 require the
+  [capture-clock patch](patches/README.md) so gyro/accel timestamps honor
+  `time_domain=global`.
+
+### Startup, lifecycle & native point cloud
+
+- Each image card waits up to 10 s for registration/clock parameters, both
+  `CameraInfo` messages, and its first calibrated frame, reporting stage-level
+  diagnostics in `info.source_status` (`reason`, `streams`, `output_stale`).
+  Card `start` is idempotent; `stop` suppresses only that card's outputs, and
+  per-card queue epochs prevent stale frames from crossing a restart.
+- `PointCloudPlugin` keeps packed `sensor/pointcloud` for display and adds
+  native `sensor/pointcloud2` on `/<ns>/camera/head/points_native` (20 MB
+  budget) plus diagnostic `/points_native/metadata` sidecars.
+- Consumers combining RGB pixels with shared depth (e.g. VOP / Measure) should
+  use `/<ns>/camera/head`.

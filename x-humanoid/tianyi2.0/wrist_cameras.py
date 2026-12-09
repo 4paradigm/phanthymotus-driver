@@ -1,6 +1,7 @@
 """Repeatable wrist RGB/depth cards, with one isolated capture owner per device."""
 from __future__ import annotations
 
+from array import array
 import json
 import logging
 import multiprocessing as mp
@@ -11,6 +12,11 @@ import re
 import threading
 import time
 import zlib
+
+try:
+    from deflate import zlib_compress as _zlib_compress
+except ImportError:
+    _zlib_compress = zlib.compress
 
 from wrist_camera_devices import discover_devices, select_profiles
 
@@ -38,9 +44,12 @@ def encode_depth_mm(depth, scale_m):
     if (depth.shape != (HEIGHT, WIDTH) or depth.dtype != np.uint16
             or not np.isfinite(scale_m) or scale_m <= 0):
         raise ValueError('Invalid Z16 layout or depth scale')
-    mm = np.rint(depth.astype(np.float64) * float(scale_m) * 1000.)
+    scale = float(scale_m)
+    if abs(scale * 1000.0 - 1.0) <= 1e-12:
+        return _zlib_compress(depth.astype('<u2', copy=False).tobytes(), 1)
+    mm = np.rint(depth.astype(np.float64) * scale * 1000.)
     mm[(mm < 1) | (mm > 65535)] = 0
-    return zlib.compress(mm.astype('<u2').tobytes(), 1)
+    return _zlib_compress(mm.astype('<u2').tobytes(), 1)
 
 
 def _frame_intrinsics(frame):
@@ -171,30 +180,48 @@ def _capture_worker(namespace, device, profiles, quality, routes, control, stop_
                 shape = (p['height'], p['width'], 3) if channel == 'rgb' else (p['height'], p['width'])
                 if raw.shape != shape or raw.dtype != (np.uint8 if channel == 'rgb' else np.uint16):
                     raise RuntimeError(f'Unexpected {channel} frame layout')
-                if channel == 'rgb':
-                    bgr = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR) if pipe is not None and p['format'] == 'rgb8' else raw
-                    ok, encoded = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
-                    if not ok:
-                        raise RuntimeError('Camera JPEG encoding failed')
-                    payload, fmt = encoded.tobytes(), 'jpeg'
-                else:
-                    payload, fmt = encode_depth_mm(raw, scale), '16UC1; compressedDepth zlib'
                 with route_lock:
                     if stop_event.is_set():
                         break
+                    active_pubs = []
                     for instance_id, side in routes.items():
                         key = (instance_id, side, channel)
                         if key not in pubs:
                             pubs[key] = node.create_publisher(CompressedImage,
                                 camera_topic(namespace, instance_id, channel, side), qos_profile_sensor_data)
-                        msg = CompressedImage()
-                        msg.header.stamp = node.get_clock().now().to_msg()
-                        msg.header.frame_id = f"{namespace}_wrist_{instance_id.replace('-', '_')}_{side}_{channel}_optical_frame"
-                        msg.format, msg.data = fmt, payload
-                        pubs[key].publish(msg)
+                        active_pubs.append(pubs[key])
                     for key in list(pubs):
                         if routes.get(key[0]) != key[1]:
                             node.destroy_publisher(pubs.pop(key))
+                    has_consumer = any(
+                        getattr(pub, 'get_subscription_count', None) is None or pub.get_subscription_count() > 0
+                        for pub in active_pubs
+                    )
+                if active_pubs and has_consumer:
+                    if channel == 'rgb':
+                        bgr = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR) if pipe is not None and p['format'] == 'rgb8' else raw
+                        ok, encoded = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+                        if not ok:
+                            raise RuntimeError('Camera JPEG encoding failed')
+                        payload, fmt = array('B', encoded.tobytes()), 'jpeg'
+                    else:
+                        payload, fmt = array('B', encode_depth_mm(raw, scale)), '16UC1; compressedDepth zlib'
+                    with route_lock:
+                        if stop_event.is_set():
+                            break
+                        for instance_id, side in routes.items():
+                            key = (instance_id, side, channel)
+                            if key not in pubs:
+                                pubs[key] = node.create_publisher(CompressedImage,
+                                    camera_topic(namespace, instance_id, channel, side), qos_profile_sensor_data)
+                            msg = CompressedImage()
+                            msg.header.stamp = node.get_clock().now().to_msg()
+                            msg.header.frame_id = f"{namespace}_wrist_{instance_id.replace('-', '_')}_{side}_{channel}_optical_frame"
+                            msg.format, msg.data = fmt, payload
+                            pubs[key].publish(msg)
+                        for key in list(pubs):
+                            if routes.get(key[0]) != key[1]:
+                                node.destroy_publisher(pubs.pop(key))
                 status['last_frame'][channel] = time.monotonic()
                 status['frames'][channel] = status['frames'].get(channel, 0) + 1
             now = time.monotonic()
@@ -372,7 +399,7 @@ class WristCameraPlugin:
         self._state_file = str(plugin_cfg.get('state_file', '/opt/phanthy-motus/data/wrist-camera.json'))
         self._configs, self._sessions, self._bindings, self._errors = {}, {}, {}, {}
         self._devices, self._discovery_errors = [], []
-        self._lock, self._quit, self._thread = threading.RLock(), threading.Event(), None
+        self._lock, self._quit, self._wake, self._thread = threading.RLock(), threading.Event(), threading.Event(), None
         try:
             saved = json.loads(Path(self._state_file).read_text())
             for key, value in saved.items():
@@ -455,8 +482,12 @@ class WristCameraPlugin:
                                    'description': 'Native RGB sizes across detected cameras; selected device/FPS is validated on save. Depth stays 640x480.'}}},
                 'topic_in': [], 'topic_out': [{'format': FORMATS[c], 'desc': c.upper()} for c in CHANNELS]}]
 
+    def _has_active_work(self):
+        return bool(self._sessions) or any(cfg['enabled'] for cfg in self._configs.values())
+
     def start(self):
         with self._lock:
+            self._wake.set()
             if self._thread is not None and self._thread.is_alive():
                 return
             self._quit.clear()
@@ -465,6 +496,7 @@ class WristCameraPlugin:
 
     def stop(self):
         self._quit.set()
+        self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=10)
         with self._lock:
@@ -475,29 +507,47 @@ class WristCameraPlugin:
 
     def _monitor(self):
         while not self._quit.is_set():
+            with self._lock:
+                active = self._has_active_work()
+            if not active:
+                self._wake.wait()
+                self._wake.clear()
+                continue
             try:
                 self._refresh()
             except Exception:
                 log.exception('Wrist camera discovery/reconnect failed')
             self._quit.wait(3)
 
+    def _apply_discovery_locked(self, result):
+        self._discovery_errors = result['errors']
+        # An SDK scan failure is not proof that a running device vanished.
+        failed_backends = {'realsense' for error in result['errors'] if error.startswith('RealSense discovery:')}
+        if any(error.startswith('UVC discovery') for error in result['errors']):
+            failed_backends.add('uvc')
+        if result['errors'] and not result['devices'] and not failed_backends:
+            # Preserve cached identities on an inconclusive scan, but still
+            # service crashed/stalled captures below.
+            devices = self._devices
+        else:
+            devices = result['devices'] + [d for d in self._devices if d['backend'] in failed_backends]
+        self._devices = list({d['id']: d for d in devices}.values())
+
+    def _ensure_devices_discovered(self):
+        with self._lock:
+            if self._devices:
+                return
+        result = discover_devices()
+        with self._lock:
+            if not self._devices:
+                self._apply_discovery_locked(result)
+
     def _refresh(self):
         result = discover_devices()
         with self._lock:
             if self._quit.is_set():
                 return
-            self._discovery_errors = result['errors']
-            # An SDK scan failure is not proof that a running device vanished.
-            failed_backends = {'realsense' for error in result['errors'] if error.startswith('RealSense discovery:')}
-            if any(error.startswith('UVC discovery') for error in result['errors']):
-                failed_backends.add('uvc')
-            if result['errors'] and not result['devices'] and not failed_backends:
-                # Preserve cached identities on an inconclusive scan, but still
-                # service crashed/stalled captures below.
-                devices = self._devices
-            else:
-                devices = result['devices'] + [d for d in self._devices if d['backend'] in failed_backends]
-            self._devices = list({d['id']: d for d in devices}.values())
+            self._apply_discovery_locked(result)
             present = {d['id'] for d in self._devices}
             for device_id in list(self._sessions):
                 session = self._sessions[device_id]
@@ -565,6 +615,8 @@ class WristCameraPlugin:
         return result
 
     def dispatch(self, action, args):
+        if action in ('config', 'start'):
+            self._ensure_devices_discovered()
         with self._lock:
             instance_id = args.get('instance_id', '')
             try:
@@ -592,6 +644,7 @@ class WristCameraPlugin:
                     self._configs[instance_id] = cfg
                     self._save()
                     self._activate(instance_id)
+                    self._wake.set()
                     return self._info(instance_id)
                 if action == 'start':
                     if instance_id not in self._configs:
@@ -599,6 +652,7 @@ class WristCameraPlugin:
                     self._configs[instance_id]['enabled'] = True
                     self._save()
                     self._activate(instance_id)
+                    self._wake.set()
                     return self._info(instance_id)
                 raise ValueError(f'Unknown action: {action}')
             except (ValueError, RuntimeError, OSError) as exc:

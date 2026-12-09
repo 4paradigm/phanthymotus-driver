@@ -643,8 +643,11 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/pose2d` | 2D human skeleton | `hint === 'sensor/pose2d'` |
 | `sensor/lidar*` | Lidar scan | `hint.startsWith('sensor/lidar')` |
 | `sensor/pointcloud` | 3D Point cloud | `hint === 'sensor/pointcloud'` |
+| `sensor/pointcloud2` | Computation port (no dashboard renderer) | Native `sensor_msgs/msg/PointCloud2` for Perception `pointcloud_slam` |
+| `sensor/imu` | Computation port (no dashboard renderer) | `std_msgs/msg/String`, `motus.imu/1` JSON for Perception `rgbd_odometry` |
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
+| `state/extrinsic` | Computation sidecar (no dashboard renderer) | JSON transform sidecar (`motus.camera_mount/1`) |
 | `control/velocity` | Text / KV panel | `motus.control/1` `twist` — see "Continuous Control" |
 | `control/joint` | Text / KV panel | `motus.control/1` joint modes |
 | (no hint) | Activity stream | Fallback when no format specified |
@@ -2484,3 +2487,8 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+### RGB-D camera IMU attitude input
+
+The optional computation IMU port retains JSON `sensor/imu`. Its capture-time,
+axis and unit contract is documented in [Camera IMU input](docs/rgbd_imu_input.md).

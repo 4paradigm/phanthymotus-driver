@@ -200,7 +200,13 @@ def setup(monkeypatch):
         plugins.append(plugin)
         return plugin
 
-    yield types.SimpleNamespace(module=module, clock=clock, ros=ros, create=create,
+    def bundle_servo(*args, slamtec_client, **kwargs):
+        assert slamtec_client is None
+        return module.LocoServoPlugin(*args, **kwargs)
+
+    bundle_module = types.SimpleNamespace(LocoServoPlugin=bundle_servo)
+    yield types.SimpleNamespace(module=module, bundle_module=bundle_module,
+                                clock=clock, ros=ros, create=create,
                                 launch_controller=lambda plugin: launch_controller(plugin, plugin._generation))
     for plugin in plugins:
         plugin.stop()
@@ -253,7 +259,7 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
 
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
-    assert descriptor["footprint"] == {"half_width": 0.39,
+    assert descriptor["footprint"] == {"half_width": 0.30,
                                        "source": "estimate"}
 
     plugin = start(setup)
@@ -723,6 +729,17 @@ def test_timing_separates_input_ttl_age_from_receipt_watchdog_budget(setup):
     assert timing["execution_deadline_basis"] == "receive_watchdog"
     assert timing["receive_watchdog_ms"] == 500
     assert plugin._backend.deadlines[-1] == pytest.approx(original["stamp_ms"] + 90 + 500, abs=1)
+
+
+@pytest.mark.parametrize("age_ms,accepted", [(800, True), (850, True), (1000, True), (1001, False)])
+def test_tianyi_navigation_enforces_observation_age_limit(setup, age_ms, accepted):
+    plugin = start(setup)
+    now = int(setup.clock.time() * 1000)
+    send(plugin, command(setup, obs_stamp_ms=now - age_ms))
+    assert bool(plugin._counts["accepted"]) is accepted
+    rate = plugin._info()["control_interface"]["rate"]
+    assert rate["max_obs_age_ms"] == 1000
+    assert "max_feedback_gap_ms" not in rate
 
 
 def test_zero_is_prioritized_and_cannot_be_overwritten_by_a_later_motion(setup):
@@ -1287,7 +1304,7 @@ def load_bundle():
 
 
 def test_bundle_requires_manual_pause_before_explicit_motion_and_cancel_before_resume(setup, monkeypatch):
-    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.bundle_module)
     bundle = load_bundle()({"plugins": {"loco_servo": {"enabled": True, "dry_run": False}}}, "ubuntu", setup.ros, None)
     class Nav:
         def start(self):
@@ -1362,7 +1379,7 @@ def test_custom_input_and_idempotent_start_keep_one_subscription(setup):
 
 
 def test_unknown_tool_cannot_steal_base_ownership(setup, monkeypatch):
-    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.bundle_module)
     bundle = load_bundle()({"plugins": {"loco_servo": {"enabled": True, "dry_run": False}}}, "ubuntu", setup.ros, None)
     bundle.start_all()
     try:
@@ -1386,7 +1403,8 @@ def test_min_vx_declares_only_the_measured_forward_floor(setup, min_vx):
     plugin = setup.create(min_vx=min_vx)
     info = plugin.dispatch("info", {})
     assert info["min_vx"] == min_vx
-    assert info["control_interface"]["limits"]["min_magnitude"] == [min_vx, 0, 0, 0, 0, 0]
+    assert info["control_interface"]["limits"]["min_magnitude"] == [min_vx, 0, 0, 0, 0, 0.15]
+    assert info["control_interface"]["limits"]["min_magnitude_moving"] == [min_vx, 0, 0, 0, 0, 0]
     assert info["control_interface"]["limits"]["upper"] == [0.3, 0, 0, 0, 0, 1.0]
     assert not setup.ros.executor_core.nodes
     assert plugin._backend is None
@@ -1395,12 +1413,24 @@ def test_min_vx_declares_only_the_measured_forward_floor(setup, min_vx):
 def test_min_vx_defaults_to_no_declared_floor_and_schema_uses_actual_max_vx(setup):
     plugin = setup.create(max_vx=0.2)
     assert plugin._info()["min_vx"] == 0
-    assert plugin._info()["control_interface"]["limits"]["min_magnitude"] == [0] * 6
+    assert plugin._info()["control_interface"]["limits"]["min_magnitude"] == [0, 0, 0, 0, 0, 0.15]
+    assert plugin._info()["control_interface"]["limits"]["min_magnitude_moving"] == [0] * 6
     schema = plugin.get_tool()["configSchema"]["properties"]["min_vx"]
     assert schema["type"] == "number" and schema["default"] == schema["minimum"] == 0
     assert schema["maximum"] == 0.2
     assert "实测" in schema["description"] and "仅向规划器声明" in schema["description"]
     assert "不在执行端强行抬高速度" in schema["description"]
+
+
+def test_min_wz_declares_standstill_yaw_deadband_and_validates_bounds(setup):
+    plugin = setup.create(min_wz=0.2)
+    limits = plugin.dispatch("info", {})["control_interface"]["limits"]
+    assert limits["min_magnitude"] == [0.0, 0, 0, 0, 0, 0.2]
+    assert limits["min_magnitude_moving"] == [0.0, 0, 0, 0, 0, 0]
+    with pytest.raises(ValueError):
+        setup.create(min_wz=-0.1)
+    with pytest.raises(ValueError):
+        setup.create(min_wz=1.5)
 
 
 @pytest.mark.parametrize(("preset", "limit"),
@@ -1490,7 +1520,8 @@ def test_live_min_vx_change_confirms_stop_clears_input_and_preserves_sink_arbitr
     sink = plugin._sink
     result = plugin.dispatch("config", {"min_vx": 0.025})
     assert result["ok"] and result["min_vx"] == 0.025
-    assert result["control_interface"]["limits"]["min_magnitude"] == [0.025, 0, 0, 0, 0, 0]
+    assert result["control_interface"]["limits"]["min_magnitude"] == [0.025, 0, 0, 0, 0, 0.15]
+    assert result["control_interface"]["limits"]["min_magnitude_moving"] == [0.025, 0, 0, 0, 0, 0]
     assert plugin._backend.messages[-1] == [0] * 6
     assert plugin._sink is sink
     assert plugin._inbox.info()["pending"] == 0 and plugin._inbox.info()["active"]
@@ -1602,7 +1633,7 @@ def test_unconfirmed_stop_refuses_stop_resume_config_and_handover(setup):
 
 
 def test_bundle_does_not_start_other_motion_when_sdk_stop_fails(setup, monkeypatch):
-    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.module)
+    monkeypatch.setitem(sys.modules, "loco_servo_process", setup.bundle_module)
     bundle = load_bundle()({"plugins": {"loco_servo": {"enabled": True, "dry_run": False}}}, "ubuntu", setup.ros, None)
     calls = []
     class Home:
@@ -2160,3 +2191,22 @@ def test_follow_shaping_config_applies_without_stopping(setup):
     assert "wz_limit" in schema["x-action-params"]["config"]["params"]
     assert "yaw_latency_gain" not in schema["properties"]
     assert "yaw_latency_gain" not in schema["x-action-params"]["config"]["params"]
+
+
+def test_min_wz_config_reconfigures_and_validates(setup):
+    plugin = start(setup)
+    tool = plugin.get_tool()
+    assert "min_wz" in tool["configSchema"]["properties"]
+    assert "min_wz" in tool["inputSchema"]["properties"]
+    assert "min_wz" in tool["inputSchema"]["x-action-params"]["config"]["params"]
+    assert "min_wz" in tool["inputSchema"]["x-action-params"]["start"]["params"]
+
+    for bad in (-0.1, 1.5, True):
+        assert plugin.dispatch("config", {"min_wz": bad})["state"] == "error"
+        assert plugin._min_wz == pytest.approx(0.15)
+
+    updated = plugin.dispatch("config", {"min_wz": 0.2})
+    assert updated["ok"] and updated["min_wz"] == pytest.approx(0.2)
+    assert updated["control_interface"]["limits"]["min_magnitude"][5] == pytest.approx(0.2)
+    assert updated["control_interface"]["limits"]["min_magnitude_moving"][5] == 0
+    assert plugin.dispatch("info", {})["min_wz"] == pytest.approx(0.2)

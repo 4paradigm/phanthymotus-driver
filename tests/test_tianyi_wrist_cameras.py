@@ -400,3 +400,48 @@ def test_failed_side_save_is_visible_until_a_successful_config(plugin, monkeypat
     assert configure(plugin, side='right')['state'] == 'running'
     assert session.routes == {'card-a': 'right'}
     assert len(Session.created) == 1
+
+
+def test_monitor_idles_without_discovery_when_no_instances_active(monkeypatch, tmp_path):
+    import time
+    Session.created = []
+    monkeypatch.setattr(wrist, 'WristCameraSession', Session)
+    scans = []
+    def fake_discover():
+        scans.append(time.monotonic())
+        return {'devices': [device()], 'errors': []}
+    monkeypatch.setattr(wrist, 'discover_devices', fake_discover)
+    p = wrist.WristCameraPlugin({'state_file': str(tmp_path / 'wrist.json')}, 'robot')
+    try:
+        p.start()
+        time.sleep(0.15)
+        assert scans == [], 'idle monitor must not poll discover_devices'
+        assert not Session.created
+        result = configure(p)
+        assert result['state'] == 'running'
+        assert len(Session.created) == 1
+        assert len(scans) >= 1
+        p.dispatch('stop', {'instance_id': 'card-a'})
+        assert Session.created[0].closed
+    finally:
+        p.stop()
+
+
+def test_bundle_always_start_excludes_wrist_and_snapshot_plugins():
+    source = ROOT / 'x-humanoid/tianyi2.0/main.py'
+    tree = ast.parse(source.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TianyiDeviceBundle')
+    assign = next(n for n in cls.body if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == '_ALWAYS_START' for t in n.targets))
+    always_start = ast.literal_eval(assign.value)
+    assert 'WristCameraPlugin' not in always_start
+    assert 'CameraSnapshotPlugin' not in always_start
+
+
+def test_encode_depth_mm_1mm_fast_path_matches_input():
+    import numpy as np
+    import zlib
+    raw = np.arange(480 * 640, dtype=np.uint32).reshape(480, 640) % 65536
+    z16 = raw.astype(np.uint16)
+    decoded = np.frombuffer(zlib.decompress(wrist.encode_depth_mm(z16, 0.001)), '<u2').reshape(480, 640)
+    assert np.array_equal(decoded, z16)

@@ -133,15 +133,12 @@ def test_outbound_publish_reports_when_bridge_is_unavailable(sock_dir, monkeypat
     assert publisher.publish(b"frame") is False
 
 
-def test_outbound_publish_reports_an_accepted_frame():
+def test_outbound_publish_reports_an_accepted_frame(sock_dir, monkeypatch):
     writes = []
-    publisher = object.__new__(bp.BridgedPublisher)
+    monkeypatch.setattr(bp.BridgedPublisher, "SOCKET_DIR", str(sock_dir))
+    publisher = bp.BridgedPublisher(None, FakeMsg, "/depth", QOS.QoSProfile())
     publisher._connected = True
     publisher._socket = types.SimpleNamespace(sendall=writes.append)
-    publisher._send_lock = threading.Lock()
-    publisher._connect_lock = threading.Lock()
-    publisher._msg_count = 0
-    publisher.topic = "/depth"
     assert publisher.publish(b"frame") is True
     assert b"frame" in writes
 
@@ -227,7 +224,7 @@ def test_outbound_metadata_preserves_the_requested_queue_depth(bridge):
     state, thread = bridge
     publisher = bp.BridgedPublisher(
         node=types.SimpleNamespace(), msg_type=FakeMsg,
-        topic="/nvidia_desktop/camera/head/depth/visual_depth",
+        topic="/nvidia_desktop/camera/head/depth",
         qos=QOS.QoSProfile(
             reliability=QOS.ReliabilityPolicy.BEST_EFFORT, depth=1),
     )
@@ -357,23 +354,34 @@ class _Executor:
         self.node = node
 
 
-def test_hardware_depth_is_raw_relayed_with_depth_one_qos(monkeypatch):
+@pytest.mark.parametrize("topic", [
+    "/nvidia_desktop/camera/head/depth",
+    "/nvidia_desktop/camera/head/depth/visual_depth",
+    "/custom_namespace/camera/head/points_native",
+    "/custom_namespace/camera/head/points_native/metadata",
+])
+def test_depth_and_native_pointcloud_preserve_newest_only_qos(bridge, monkeypatch, topic):
     server = _server_module()
     monkeypatch.setattr(server, "Node", _ServerNode)
     monkeypatch.setattr(
         server, "QoSProfile", lambda **kwargs: types.SimpleNamespace(**kwargs))
+    state, thread = bridge
+    publisher = bp.BridgedPublisher(None, FakeMsg, topic, QOS.QoSProfile(depth=1))
+    thread.join(timeout=5)
+    try:
+        metadata = state["metadata"]
+        handler = server.TopicHandler(
+            metadata["topic"], metadata["msg_type"], object(), _Executor(), metadata["qos"])
+    finally:
+        publisher.destroy()
     payload = bytes(range(256)) * 1200
-    handler = server.TopicHandler(
-        "/nvidia_desktop/camera/head/depth/visual_depth",
-        "std_msgs/msg/FakeMsg", object(), _Executor(),
-        {"reliability": "best_effort", "depth": 1},
-    )
 
     handler.publish(payload)
 
     assert handler.node.published == [payload]
     assert handler.node.published[0] is payload
     assert handler.node.created_qos.depth == 1
+    assert handler.node.created_qos.history == server.HistoryPolicy.KEEP_LAST
     assert handler.msg_count == 1
     assert handler.max_publish_ms >= 0
 
@@ -596,3 +604,129 @@ def test_a_missing_bridge_is_survivable(sock_dir, monkeypatch):
 
     assert subscription._thread.is_alive()      # retrying, not dead
     subscription.destroy()
+
+
+def test_full_mount_socket_returns_backpressure_without_waiting_for_reader(bridge, monkeypatch):
+    state, server = bridge
+    # The socket really connects and sends its metadata before the peer stalls.
+    publisher = bp.BridgedPublisher(types.SimpleNamespace(), FakeMsg,
+        "/nvidia_desktop/camera/rgbd/body_mount", QOS.QoSProfile())
+    server.join(2)
+    sock = publisher._socket
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    previous_timeout = sock.gettimeout()
+    sock.setblocking(False)
+    while True:
+        try:
+            sock.send(bytes(4096))
+        except BlockingIOError:
+            break
+    sock.settimeout(previous_timeout)
+    monkeypatch.setattr(bp, "serialize_message", lambda data: data)
+    done, results = threading.Event(), []
+    def send():
+        results.append(publisher.publish(b"measured mount"))
+        done.set()
+    sender = threading.Thread(target=send)
+    sender.start()
+    try:
+        assert done.wait(.2)
+        assert results == [False]
+        assert publisher._connected
+    finally:
+        state["conn"].close()
+        sender.join(3)
+        publisher.destroy()
+
+
+def test_mount_handshake_has_timeout_until_metadata_is_sent(bridge, monkeypatch):
+    state, server = bridge
+    connect, sendall = socket.socket.connect, socket.socket.sendall
+    timeouts = []
+
+    def record_connect(sock, path):
+        timeouts.append(sock.gettimeout())
+        return connect(sock, path)
+
+    def record_sendall(sock, data):
+        timeouts.append(sock.gettimeout())
+        return sendall(sock, data)
+
+    monkeypatch.setattr(socket.socket, "connect", record_connect)
+    monkeypatch.setattr(socket.socket, "sendall", record_sendall)
+    topic = "/nvidia_desktop/camera/rgbd/body_mount"
+    publisher = bp.BridgedPublisher(None, FakeMsg, topic, QOS.QoSProfile())
+    try:
+        server.join(2)
+        assert state["metadata"]["topic"] == topic
+        assert len(timeouts) >= 2 and all(0 < t <= 0.5 for t in timeouts)
+        assert publisher._socket.gettimeout() == 0
+    finally:
+        publisher.destroy()
+
+
+@pytest.mark.parametrize("reader_stalls", [False, True])
+def test_mount_short_write_uses_one_deadline(bridge, monkeypatch, reader_stalls):
+    import select
+
+    state, server = bridge
+    publisher = bp.BridgedPublisher(None, FakeMsg, "/camera/rgbd/body_mount", 1)
+    server.join(2)
+    peer = state["conn"]
+    peer.settimeout(1)
+    send, select_ready = socket.socket.send, select.select
+    writes = []
+    waits = []
+
+    def short_send(sock, data, flags=0):
+        if len(writes) == 1:
+            writes.append(0)
+            raise BlockingIOError
+        count = send(sock, data[:2], flags)
+        writes.append(count)
+        return count
+
+    def wait(read, write, error, timeout):
+        assert write == [publisher._socket]
+        assert 0 < timeout <= 0.5
+        waits.append(timeout)
+        if reader_stalls and len(waits) == 2:
+            return select_ready([], [], [], timeout)
+        return select_ready(read, write, error, timeout)
+
+    monkeypatch.setattr(socket.socket, "send", short_send)
+    monkeypatch.setattr(select, "select", wait)
+    monkeypatch.setattr(bp, "serialize_message", lambda data: data)
+    frame = struct.pack("<I", 5) + b"mount"
+    try:
+        assert publisher.publish(b"mount") is (not reader_stalls)
+        assert publisher._connected is (not reader_stalls)
+        assert len(waits) >= 2 and waits[-1] < waits[0]
+        expected = frame[:2] if reader_stalls else frame
+        assert peer.recv(len(expected), socket.MSG_WAITALL) == expected
+        if reader_stalls:
+            assert peer.recv(1) == b""
+    finally:
+        publisher.destroy()
+
+
+@pytest.mark.parametrize("topic", ["/test/camera/head", "/test/camera/head/depth",
+                                   "/test/camera/head/points_native", "/test/camera/head/points_native/metadata",
+                                   "/test/camera/head/points", "/test/state/imu", "/test/camera/rgbd/imu"])
+def test_stalled_sensor_write_finishes_or_disconnects(bridge, topic):
+    state, server = bridge
+    publisher = bp.BridgedPublisher(types.SimpleNamespace(), FakeMsg, topic, QOS.QoSProfile())
+    server.join(2)
+    publisher._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    result = []
+    sender = threading.Thread(target=lambda: result.append(publisher.publish(bytes(1024 * 1024))))
+    sender.start()
+    try:
+        sender.join(1.5)
+        assert not sender.is_alive()
+        assert result == [False]
+        assert not publisher._connected  # A partial old frame cannot prefix the next frame.
+    finally:
+        state["conn"].close()
+        sender.join(2)
+        publisher.destroy()
