@@ -1000,3 +1000,265 @@ def test_distorted_motion_does_not_apply_phase_correlation_in_the_wrong_pixel_co
     frame = np.roll(scene(), 8, axis=1)
     assert st.process(frame, None, 1/30) is frame
     assert st.status["motion_model"] == "none"
+
+
+@pytest.mark.parametrize("model", ["brown_conrady", "modified_brown_conrady", "inverse_brown_conrady"])
+@pytest.mark.parametrize("shape", [(480, 640), (360, 640), (241, 319)])
+def test_fixed_crop_map_is_exact_and_samples_every_new_frame(model, shape, monkeypatch):
+    h, w = shape
+    intr = dict(brown_intrinsics(), width=w, height=h, fx=w*.94, fy=w*.93,
+                ppx=w*.51, ppy=h*.47, model=model)
+    st = CameraStabilizer(intr)
+    st.process(np.zeros((h, w, 3), np.uint8), None, 0)
+    matrix, _, _ = st._bounded_transform(np.eye(3), np.array([5., 0.]))
+    crop = np.diag([st._zoom, st._zoom, 1.])
+    crop[:2, 2] = (1-st._zoom)*st._center[:2]
+    calls, remap = [], cv2.remap
+    def sampled(color, source, unused, interpolation):
+        calls.append(source)
+        return remap(color, source, unused, interpolation)
+    monkeypatch.setattr(cv2, "remap", sampled)
+    first = st._render(np.full((h, w, 3), 30, np.uint8), crop)
+    second = st._render(np.full((h, w, 3), 190, np.uint8), crop)
+    y, x = np.indices((h, w))
+    expected = np.stack((x, y), axis=-1)
+    expected = (expected-st._center[:2])/st._zoom+st._center[:2]
+    np.testing.assert_allclose(calls[0], expected, atol=4e-5)
+    assert calls[0] is calls[1] and st._map_cached
+    assert np.all(first == 30) and np.all(second == 190)
+    assert st._render_path == "crop"
+    st._render(np.full((h, w, 3), 60, np.uint8), matrix)
+    assert st._render_path == "lens_remap" and not st._map_cached
+    assert calls[2] is not calls[1]  # Resume compensation on the first motion frame.
+
+
+def test_lens_map_cache_invalidates_transform_zoom_and_intrinsics(monkeypatch):
+    st = CameraStabilizer(brown_intrinsics())
+    image = scene()
+    st.process(image, None, 0)
+    project, calls = st._distort_render, []
+    def counted(points):
+        calls.append(len(points))
+        return project(points)
+    monkeypatch.setattr(st, "_distort_render", counted)
+    first, _, _ = st._bounded_transform(np.eye(3), np.array([3., 0.]))
+    st._render(image, first)
+    changed = np.clip(image.astype(int)+15, 0, 255).astype(np.uint8)
+    output = st._render(changed, first)
+    assert st._map_cached and len(calls) == 1
+    assert np.mean(output.astype(float)-st._render(image, first)) > 14
+    second, _, _ = st._bounded_transform(np.eye(3), np.array([4., 0.]))
+    st._render(image, second)
+    assert not st._map_cached and len(calls) == 2
+    st._zoom = 1.2
+    st._render(image, second)
+    assert not st._map_cached and len(calls) == 3
+    st._intrinsics = dict(brown_intrinsics(), ppx=163.)
+    st._prepare_camera((240, 320))
+    st._render(image, second)
+    assert not st._map_cached and len(calls) == 4
+
+
+def test_rest_uses_cached_crop_without_changing_fov_and_exits_on_first_motion():
+    st = CameraStabilizer(brown_intrinsics())
+    base = scene()
+    for i in range(160):
+        frame = np.roll(base, min(i, 6), axis=1)
+        st.process(frame, None, i/30)
+    assert st.status["render_path"] == "crop"
+    assert st.status["render_map_cached"]
+    zoom = st.status["zoom"]
+    st.process(np.roll(base, 10, axis=1), None, 160/30)
+    assert st.status["render_path"] == "lens_remap"
+    assert st.status["zoom"] == zoom
+
+
+@pytest.mark.parametrize("reason", ["tracking_lost", "gyro_moving"])
+def test_tracking_loss_and_nonzero_gyro_cannot_enter_stationary_fast_path(reason, monkeypatch):
+    st = CameraStabilizer(brown_intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    base = scene()
+    st.process(base, None, 0)
+    st.process(np.roll(base, 4, axis=1), None, 1/30)
+    st._quiet_s = 1.
+    st.gyro.rotation = lambda *args: cv2.Rodrigues(np.array([0., .01, 0.]))[0]
+    monkeypatch.setattr(st, "_motion", lambda *args: None if reason == "tracking_lost" else np.zeros(3))
+    monkeypatch.setattr(st, "_translation", lambda *args: None)
+    st.process(base, None, 2/30)
+    assert st._quiet_s == 0
+    assert st.status["render_path"] != "crop"
+
+
+@pytest.mark.parametrize("model", ["brown_conrady", "modified_brown_conrady", "inverse_brown_conrady"])
+def test_stationary_display_snap_is_below_a_tenth_source_pixel_and_keeps_internal_state(model):
+    st = CameraStabilizer(dict(brown_intrinsics(), model=model))
+    st.process(scene(), None, 0)
+    st._quiet_s = 1.
+    matrix, state, rotation = st._bounded_transform(np.eye(3), np.array([3., 0.]))
+    matrix, state, rotation = st._bounded_transform(
+        cv2.Rodrigues(np.array([.00001, -.00002, .00001]))[0], np.array([.01, -.01]))
+    st._correction, st._rotation = state.copy(), rotation.copy()
+    snapped = st._rest_matrix(matrix)
+    assert not np.array_equal(snapped, matrix)
+    y, x = np.indices((240, 320))
+    pixels = np.column_stack((x.ravel(), y.ravel()))
+    crop_source = st._project(np.linalg.inv(snapped), pixels)
+    full_source = st._distort(st._project(
+        np.linalg.inv(matrix) @ snapped, st._undistort(crop_source)))
+    assert np.max(np.linalg.norm(full_source-crop_source, axis=1)) < .1
+    np.testing.assert_array_equal(st._correction, state)
+    np.testing.assert_array_equal(st._rotation, rotation)
+
+
+def mock_correspondences(st, old, new, monkeypatch, depths=None):
+    points = np.asarray(old, np.float32).reshape(-1, 1, 2)
+    current = np.asarray(new, np.float32).reshape(-1, 1, 2)
+    monkeypatch.setattr(st, "_features", lambda: points)
+    calls = []
+    def tracked(*args, **kwargs):
+        calls.append(1)
+        return (current if len(calls) % 2 else points, np.ones((len(points), 1), np.uint8), None)
+    monkeypatch.setattr(cv2, "calcOpticalFlowPyrLK", tracked)
+    if depths is not None:
+        st._previous_depth = np.zeros(st._previous.shape, np.uint16)
+        xy = np.rint(old).astype(int)
+        st._previous_depth[xy[:, 1], xy[:, 0]] = depths
+
+
+@pytest.mark.parametrize("fps", [15, 20, 30])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("wrong_sign", [False, True])
+def test_gyro_direction_is_checked_when_translation_cancels_mean_rotation(fps, axis, wrong_sign, monkeypatch):
+    st = CameraStabilizer(intrinsics())
+    st.process(scene(), None, 0)
+    y, x = np.meshgrid(np.linspace(20, 220, 7), np.linspace(20, 300, 9))
+    old = np.column_stack((x.ravel(), y.ravel()))
+    angle = np.zeros(3)
+    angle[axis] = .035*30/fps
+    rotation = cv2.Rodrigues(angle)[0]
+    projected = st._project(st._k @ rotation @ st._ki, old)
+    offset = -.85*np.median(projected-old, axis=0)
+    new = projected+offset
+    assert np.median(np.linalg.norm(new-old, axis=1)) < np.linalg.norm(offset)
+    mock_correspondences(st, old, new, monkeypatch)
+    st._gyro_step = rotation.T if wrong_sign else rotation
+    motion = st._motion(st._previous.copy(), 1., 100.)
+    assert motion is not None
+    if wrong_sign:
+        assert st._accepted_gyro is None and st._last_gyro_support == -math.inf
+    else:
+        np.testing.assert_array_equal(st._accepted_gyro, rotation)
+        np.testing.assert_allclose(motion[:2], offset, atol=1e-4)
+        assert st._last_gyro_support == 100.
+
+
+def test_translation_only_does_not_grant_new_directional_gyro_evidence(monkeypatch):
+    st = CameraStabilizer(intrinsics())
+    st.process(scene(), None, 0)
+    y, x = np.meshgrid(np.linspace(20, 220, 7), np.linspace(20, 300, 9))
+    old = np.column_stack((x.ravel(), y.ravel()))
+    mock_correspondences(st, old, old+[1., 0.], monkeypatch)
+    st._gyro_step = cv2.Rodrigues(np.array([0., .035, 0.]))[0]
+    assert st._motion(st._previous.copy(), 1., 100.) is not None
+    assert st._accepted_gyro is None and st._last_gyro_support == -math.inf
+
+
+@pytest.mark.parametrize("wrong_sign", [False, True])
+def test_layered_depth_validates_rotation_during_translation_parallax(wrong_sign, monkeypatch):
+    st = CameraStabilizer(dict(intrinsics(), fx=285., fy=284.))
+    st.process(scene(), None, 0)
+    rng = np.random.default_rng(812)
+    old = rng.uniform([20, 18], [300, 222], (140, 2)).astype(np.float32)
+    depth = np.rint(1000*rng.uniform(.8, 4.5, len(old))).astype(np.uint16)
+    rotation = cv2.Rodrigues(np.array([0., .023, 0.]))[0]
+    points = np.c_[old, np.ones(len(old))] @ st._ki.T * depth[:, None]
+    moved = (points @ rotation.T+[-50., 0., 0.]) @ st._k.T
+    new = moved[:, :2]/moved[:, 2:]
+    mock_correspondences(st, old, new, monkeypatch, depth)
+    st._gyro_step = rotation.T if wrong_sign else rotation
+    motion = st._motion(st._previous.copy(), 1., 100.)
+    assert motion is not None
+    if wrong_sign:
+        assert not st._depth_motion and st._accepted_gyro is None
+    else:
+        assert st._depth_motion
+        np.testing.assert_array_equal(st._accepted_gyro, rotation)
+        assert st._last_gyro_support == 100.
+
+
+@pytest.mark.parametrize("rate", [.05, .1, .2])
+def test_real_lk_pure_translation_rejects_gyro_with_matching_mean_flow(rate):
+    st = CameraStabilizer(dict(intrinsics(), fx=285., fy=284.),
+                          camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    base = scene()
+    for index in range(20):
+        stamp = index/30
+        st.gyro.add(100.+stamp, [0., -rate, 0.])
+        st.process(np.roll(base, 3*index, axis=1), None, stamp, capture_stamp=100.+stamp)
+        assert st._accepted_gyro is None
+        assert st._last_gyro_support == -math.inf
+
+
+@pytest.mark.parametrize("model", ["brown_conrady", "modified_brown_conrady", "inverse_brown_conrady"])
+@pytest.mark.parametrize("shape", [(480, 640), (360, 640), (241, 319)])
+def test_sparse_lens_coordinates_match_dense_geometry_with_one_image_sample(model, shape, monkeypatch):
+    h, w = shape
+    st = CameraStabilizer(dict(brown_intrinsics(), width=w, height=h,
+        fx=.86156*w, fy=1.20854*h, ppx=.43484*w, ppy=.54417*h, model=model))
+    frame = np.full((h, w, 3), 100, np.uint8)
+    st.process(frame, None, 0)
+    y, x = np.indices((h, w))
+    pixels = np.column_stack((x.ravel(), y.ravel()))
+    captured, remap = [], cv2.remap
+    def sampled(color, source, unused, interpolation):
+        captured.append(source.copy())
+        assert color is frame  # Coordinates can be interpolated, BGR only once.
+        return remap(color, source, unused, interpolation)
+    monkeypatch.setattr(cv2, "remap", sampled)
+    rng = np.random.default_rng(904)
+    for _ in range(12):
+        rotation = cv2.Rodrigues(rng.uniform(-.2, .2, 3))[0]
+        matrix, _, _ = st._bounded_transform(rotation, rng.uniform(-120, 120, 2))
+        crop = np.diag([st._zoom, st._zoom, 1.])
+        crop[:2, 2] = (1-st._zoom)*st._center[:2]
+        crop_pixels = st._center[:2]+(pixels-st._center[:2])/st._zoom
+        dense = st._distort(st._project(np.linalg.inv(matrix) @ crop, st._undistort(crop_pixels)))
+        output = st._render(frame, matrix)
+        assert output.min() == 100
+        sampled_map = captured[-1].reshape(-1, 2)
+        assert np.max(np.abs(sampled_map-dense)) < .02
+        assert sampled_map.min() >= 2
+        assert np.all(sampled_map <= [w-3, h-3])
+    assert len(captured) == 12
+
+
+@pytest.mark.parametrize("roll", [-.01, .01])
+def test_vertical_crop_saturation_preserves_a_rotation_that_fits(roll):
+    st = CameraStabilizer(intrinsics())
+    st.process(scene(), None, 0)
+    rotation = cv2.Rodrigues(np.array([0., 0., roll]))[0]
+    center = st._center[None, :2]
+    for y in [0., 10., 20., 40., 100., 20., 0., -20., -100.]:
+        matrix, _, _ = st._bounded_transform(rotation, np.array([3., y]))
+        crop = np.diag([st._zoom, st._zoom, 1.])
+        crop[:2, 2] = (1-st._zoom)*st._center[:2]
+        display = np.linalg.inv(crop) @ matrix
+        np.testing.assert_allclose(display[:2, :2], (st._k @ rotation @ st._ki)[:2, :2], atol=1e-10)
+        expected = st._project(st._matrix(rotation, np.array([3., 0.])), center)[0, 0]
+        assert st._project(display, center)[0, 0] == pytest.approx(expected, abs=1e-3)
+        source = st._project(np.linalg.inv(matrix), st._corners[:, :2])
+        assert source.min() >= 2-1e-7 and np.all(source <= [317+1e-7, 237+1e-7])
+
+
+def test_weak_directional_continuation_does_not_refresh_the_bridge_deadline(monkeypatch):
+    st = CameraStabilizer(intrinsics())
+    st.process(scene(), None, 0)
+    y, x = np.meshgrid(np.linspace(20, 220, 7), np.linspace(20, 300, 9))
+    old = np.column_stack((x.ravel(), y.ravel()))
+    for stamp, angle, expected in [(100., .01, True), (100.1, .0001, True), (100.2, .0001, False)]:
+        rotation = cv2.Rodrigues(np.array([0., 0., angle]))[0]
+        new = st._project(st._k @ rotation @ st._ki, old)
+        mock_correspondences(st, old, new, monkeypatch)
+        st._gyro_step, st._accepted_gyro = rotation, None
+        assert st._motion(st._previous.copy(), 1., stamp) is not None
+        assert (st._accepted_gyro is not None) is expected
+        assert st._last_gyro_support == 100.

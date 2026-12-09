@@ -42,7 +42,7 @@ def capture(monkeypatch):
                aligned=False, streams=[], alignment=[], spin_calls=0,
                starts=0, stops=0, motion_samples=[], motion_reset=False,
                imu_reset=False, exposure_known=True, exposure_offset_s=0.,
-               wait_preview=True)
+               wait_preview=True, ros_lifecycle=[])
     raw = state.raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
 
     class PreviewWorker(device._CameraPreviewWorker):
@@ -192,10 +192,22 @@ def capture(monkeypatch):
         def __init__(self, name):
             state.node = self
             self.subscriptions = {}
+            self.destroyed = False
 
         def create_publisher(self, cls, topic, qos):
             state.published[topic] = []
-            return NS(publish=state.published[topic].append)
+
+            def publish(message):
+                assert not self.destroyed, 'published after ROS node destruction'
+                state.published[topic].append(message)
+                if getattr(state, 'on_publish', None):
+                    state.on_publish(topic, message)
+            return NS(publish=publish)
+
+        def destroy_node(self):
+            assert not self.destroyed, 'ROS node destroyed twice'
+            self.destroyed = True
+            state.ros_lifecycle.append('destroy_node')
 
         def create_subscription(self, cls, topic, callback, qos):
             self.subscriptions[topic] = callback
@@ -213,6 +225,7 @@ def capture(monkeypatch):
     monkeypatch.setattr(sys.modules['rclpy.node'], 'Node', Node)
     rclpy = sys.modules['rclpy']
     rclpy.init = lambda: None
+    rclpy.shutdown = lambda: state.ros_lifecycle.append('shutdown')
 
     def spin_once(node, timeout_sec=0):
         state.spin_calls += 1
@@ -458,6 +471,122 @@ def test_slow_preview_does_not_block_later_rgb_depth_or_odometry_frames(capture,
     assert not capture_thread.is_alive()
     assert errors == []
     assert state.starts == state.stops == 1
+
+
+def test_completed_preview_publishes_while_next_capture_is_blocked(capture, monkeypatch):
+    device, state = capture
+    state.wait_preview = False
+    processing, release_processing, capture_waiting, release_capture, published = (
+        Event() for _ in range(5))
+    errors = []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        def __init__(self, *args, **kwargs):
+            self.status = {'mode': 'rgbd'}
+
+        def process(self, color, *args, **kwargs):
+            processing.set()
+            assert release_processing.wait(3), 'test did not release processing'
+            return color
+
+    def before_frame():
+        if state.iterations == 2:
+            capture_waiting.set()
+            assert release_capture.wait(3), 'test did not release capture'
+
+    def on_publish(topic, message):
+        if topic.endswith('/camera/preview'):
+            published.set()
+
+    def run_capture():
+        try:
+            device._camera_subprocess('robot', True)
+        except BaseException as exc:
+            errors.append(exc)
+
+    state.before_frame, state.on_publish = before_frame, on_publish
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    thread = Thread(target=run_capture, daemon=True)
+    thread.start()
+    try:
+        assert processing.wait(1) and capture_waiting.wait(1)
+        assert state.published['/robot/camera/preview'] == []
+        release_processing.set()
+        assert published.wait(1), 'completed preview waited for another capture'
+        assert not release_capture.is_set()
+        assert len(state.published['/robot/camera/color']) == 1
+        assert len(state.published['/robot/camera/depth']) == 1
+    finally:
+        release_processing.set()
+        release_capture.set()
+        thread.join(2)
+    assert not thread.is_alive() and errors == []
+    assert state.ros_lifecycle == ['destroy_node', 'shutdown']
+
+
+@pytest.mark.parametrize('stabilize', [False, True])
+def test_slow_preview_publish_does_not_block_raw_rgbd_or_odometry(capture, monkeypatch, stabilize):
+    device, state = capture
+    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
+    state.frame_limit, state.wait_preview = 3, False
+    entered, release, later_frames = Event(), Event(), Event()
+    raw_seen, errors = [], []
+    node_class = sys.modules['rclpy.node'].Node
+    create_publisher = node_class.create_publisher
+
+    def publisher(self, cls, topic, qos):
+        result = create_publisher(self, cls, topic, qos)
+        if topic.endswith('/camera/preview'):
+            def slow_publish(message):
+                entered.set()
+                assert release.wait(3), 'test did not release publication'
+                result.publish(message)
+            return NS(publish=slow_publish)
+        return result
+
+    class CameraStabilizer(_PreviewStabilizer):
+        def __init__(self, *args, **kwargs):
+            self.status = {'mode': 'rgbd'}
+
+        def process(self, color, *args, **kwargs):
+            return color
+
+    def raw_publish(*frames):
+        raw_seen.append(frames)
+        if len(raw_seen) == 3:
+            later_frames.set()
+
+    def before_frame():
+        if state.iterations == 2:
+            assert entered.wait(1), 'preview publish never began'
+        if state.iterations == 4:
+            assert release.wait(3), 'test did not release capture'
+
+    def run_capture():
+        try:
+            device._camera_subprocess('robot', stabilize)
+        except BaseException as exc:
+            errors.append(exc)
+
+    state.before_frame = before_frame
+    monkeypatch.setattr(node_class, 'create_publisher', publisher)
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    monkeypatch.setitem(sys.modules, 'visual_inputs', NS(RawCameraPublisher=lambda *a, **kw:
+                        NS(enabled=True, publish=raw_publish)))
+    thread = Thread(target=run_capture, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert later_frames.wait(1), 'preview DDS publish blocked raw RGB-D/VOP'
+        assert not release.is_set()
+        assert len(state.published['/robot/camera/color']) == 3
+        assert len(state.published['/robot/camera/depth']) == 3
+        assert not state.node.destroyed
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive() and errors == []
+    assert state.ros_lifecycle == ['destroy_node', 'shutdown']
 
 
 @pytest.mark.parametrize('stabilize', [False, True])
@@ -1120,3 +1249,141 @@ def test_preview_worker_close_is_bounded_and_discards_running_and_pending_result
         if closer is not None:
             closer.join(1)
         worker.close()
+
+
+def test_preview_worker_publishes_current_generation_after_switch_and_visual_reset(capture):
+    device, state = capture
+    state.wait_preview = False
+    entered, release, published = Event(), Event(), Event()
+    seen, diagnostics = [], []
+
+    def process(frame, *args):
+        if frame == 'old':
+            entered.set()
+            assert release.wait(2)
+        return frame
+
+    def publish(result, stats):
+        seen.append(result)
+        diagnostics.append(stats)
+        published.set()
+
+    worker = device._CameraPreviewWorker(process, publish=publish)
+    try:
+        worker.submit('old', [])
+        assert entered.wait(1)
+        worker.submit('old_pending', [])
+        worker.set_enabled(False)
+        worker.set_enabled(True)
+        worker.submit('replaced', [])
+        worker.submit('new', [], reset_visual=True)
+        release.set()
+        assert published.wait(1)
+        with worker._condition:
+            assert worker._condition.wait_for(
+                lambda: not worker._busy and worker._pending is None, timeout=1)
+        assert seen == ['new']
+        assert diagnostics[0]['preview_submitted_frames'] == 4
+        assert diagnostics[0]['preview_processed_frames'] == 2
+        assert diagnostics[0]['preview_dropped_frames'] == 2
+        assert diagnostics[0]['preview_stale_results'] == 1
+        assert worker.take_result() is None
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_preview_worker_publish_releases_queue_lock_and_defers_close_cleanup(capture):
+    device, state = capture
+    state.wait_preview = False
+    entered, release, controls_done, closed, cleaned = (Event() for _ in range(5))
+    published = []
+
+    def publish(result, stats):
+        entered.set()
+        assert release.wait(3), 'test did not release publisher'
+        assert not cleaned.is_set(), 'ROS cleanup raced an active publish'
+        published.append(result)
+
+    worker = device._CameraPreviewWorker(
+        lambda frame, *args: frame, publish=publish, on_close=cleaned.set)
+    control_thread = close_thread = None
+    try:
+        worker.submit('active', [])
+        assert entered.wait(1)
+
+        def controls():
+            worker.submit('pending', [])
+            worker.set_enabled(False)
+            worker.set_enabled(True)
+            worker.submit('latest', [])
+            controls_done.set()
+
+        control_thread = Thread(target=controls, daemon=True)
+        control_thread.start()
+        assert controls_done.wait(1), 'publisher held the queue lock'
+
+        def close_worker():
+            worker.close(timeout=.01)
+            closed.set()
+
+        close_thread = Thread(target=close_worker, daemon=True)
+        close_thread.start()
+        assert closed.wait(1), 'close waited for a blocked DDS publish'
+        assert not cleaned.is_set()
+        release.set()
+        worker._thread.join(1)
+        assert not worker._thread.is_alive()
+        assert cleaned.is_set()
+        assert published == ['active']  # Already admitted DDS calls cannot be cancelled.
+    finally:
+        release.set()
+        if control_thread is not None:
+            control_thread.join(1)
+        if close_thread is not None:
+            close_thread.join(1)
+        worker.close()
+
+
+def test_preview_diagnostics_measure_host_age_and_keep_algorithm_status(capture, monkeypatch, capsys):
+    device, state = capture
+    state.frame_limit, state.source_ms = 2, 10**12
+    clock = NS(value=10.)
+    monkeypatch.setattr(device.time, 'monotonic', lambda: clock.value)
+
+    class CameraStabilizer(_PreviewStabilizer):
+        def __init__(self, *args, **kwargs):
+            self.status = {'mode': 'rgbd_imu', 'imu_frame': 'used', 'crop': .06}
+
+        def process(self, color, *args, **kwargs):
+            clock.value += .020
+            return color
+
+    def before_frame():
+        clock.value += 1.
+
+    def on_publish(topic, message):
+        if topic.endswith('/camera/preview'):
+            clock.value += .005
+
+    state.before_frame, state.on_publish = before_frame, on_publish
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True)
+    prefix = '[camera_subprocess] STABILIZATION '
+    statuses = [json.loads(line[len(prefix):]) for line in capsys.readouterr().out.splitlines()
+                if line.startswith(prefix)]
+    assert len(statuses) == 2
+    first, last = statuses
+    assert first['preview_publish_interval_ms'] is None
+    assert last['mode'] == 'rgbd_imu' and last['imu_frame'] == 'used' and last['crop'] == .06
+    assert last['preview_frame_age_source'] == 'host_receive'
+    assert last['preview_process_ms'] == 20.
+    assert last['preview_publish_ms'] == 5.
+    assert last['preview_frame_age_ms'] == 25.
+    assert last['preview_queue_ms'] == 0.
+    assert last['preview_publish_interval_ms'] == 1025.
+    assert last['preview_submitted_frames'] == last['preview_processed_frames'] == 2
+    assert last['preview_published_frames'] == 2
+    assert last['preview_dropped_frames'] == last['preview_stale_results'] == 0
+    assert last['preview_fps'] > 0
+    assert 'preview_received_at' not in last
