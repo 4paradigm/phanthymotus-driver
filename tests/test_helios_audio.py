@@ -678,17 +678,29 @@ def _pipe_speaker(stderr=b"", config=None):
     """Speaker whose aplay stdin is a real pipe that nobody reads: aplay blocked on a full
     ALSA buffer, which is where it sits whenever its buffer is fed."""
     import os
-    read_fd, write_fd = os.pipe()
-    processes = []
+    reads = []  # read end of each aplay's pipe, newest last
 
     def popen(cmd, **kwargs):
+        read_fd, write_fd = os.pipe()
+        reads.append(read_fd)
         process = FakePlayback()
         process.stdin = os.fdopen(write_fd, "wb", buffering=0)
         process.stderr = io.BytesIO(stderr)
-        processes.append(process)
         return process
     spk = HeliosSpeaker(config or {}, ros=FakeRos(), popen=popen, mixer=FakeMixer())
-    return spk, read_fd
+    return spk, reads
+
+
+def _release(spk, reads):
+    import os
+    for fd in reads:
+        try:
+            os.read(fd, 1 << 20)  # let a writer blocked on a full pipe (old code) finish
+        except OSError:
+            pass
+    spk.dispatch("stop", {})
+    for fd in reads:
+        os.close(fd)
 
 
 def _unread(fd):
@@ -703,46 +715,84 @@ def test_keep_alive_silence_does_not_fill_the_aplay_pipe():
     # the 64 KiB stdin pipe filled with ~1 s of silence and every word waited behind it (the
     # remote_mic -> speaker delay measured on the robot was ~2 s). The queue showed none of it.
     import os
-    spk, read_fd = _pipe_speaker()
+    spk, reads = _pipe_speaker()
     spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    read_fd = reads[-1]
     try:
         time.sleep(0.5)
         frame = FRAME_SAMPLES * 2 * 2  # one 32 ms stereo frame
         assert _unread(read_fd) <= frame
         assert spk.dispatch("info", {})["pipe_ms"] <= FRAME_MS
     finally:
-        os.read(read_fd, 1 << 20)  # let a writer blocked on a full pipe (old code) finish
-        spk.dispatch("stop", {})
-        os.close(read_fd)
+        _release(spk, reads)
 
 
-def test_aplay_pipe_is_shrunk_and_counted_in_the_standing_backlog():
+def test_aplay_pipe_is_shrunk_and_audio_waits_in_the_queue_not_the_pipe():
+    # While aplay has not read the last frame, new audio stays in the queue, where the live cap
+    # and the backlog trimming can act on it.
     import fcntl
     import os
-    spk, read_fd = _pipe_speaker()
+    spk, reads = _pipe_speaker()
     spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    read_fd = reads[-1]
     try:
+        assert wait_for(lambda: _unread(read_fd) > 0)  # keep-alive frame waiting for aplay
         f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
         assert fcntl.fcntl(read_fd, f_getpipe_sz) <= 4 * FRAME_SAMPLES * 2 * 2
         frames = [array.array("h", [1000 + i] * FRAME_SAMPLES).tobytes() for i in range(3)]
         for f in frames:
             spk._ros.subscriptions["/remote_control/mic"](AUDIO_FORMAT, f)
-        assert wait_for(lambda: spk.dispatch("info", {})["pipe_ms"] >= 3 * FRAME_MS)
+        time.sleep(0.2)
+        info = spk.dispatch("info", {})
+        assert info["queue_ms"] == 3 * FRAME_MS and info["pipe_ms"] <= FRAME_MS
+        os.read(read_fd, 1 << 20)  # aplay reads: the next frame follows
+        assert wait_for(lambda: spk.dispatch("info", {})["queue_ms"] == 2 * FRAME_MS)
     finally:
-        os.read(read_fd, 1 << 20)
+        _release(spk, reads)
+
+
+def test_latency_can_be_switched_at_run_time_like_the_q1_speaker():
+    import os
+    spk, reads = _pipe_speaker()
+    tool_def = spk.get_tools()[0]
+    assert tool_def["inputSchema"]["x-action-params"]["set_latency"]["params"] == ["live_queue_ms", "buffer_ms"]
+    assert spk.dispatch("info", {})["live_queue_ms"] == 288
+    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    try:
+        assert wait_for(lambda: _unread(reads[-1]) > 0)
+        cb = spk._ros.subscriptions["/remote_control/mic"]
+        for i in range(8):  # one browser burst while aplay has not read the keep-alive frame
+            cb(AUDIO_FORMAT, array.array("h", [1000 + i] * FRAME_SAMPLES).tobytes())
+        assert wait_for(lambda: spk.dispatch("info", {})["queue_ms"] == 8 * FRAME_MS)
+        info = spk.dispatch("set_latency", {"live_queue_ms": 96})
+        assert info["queue_limit_ms"] == 96 and info["queue_ms"] == 96 and info["dropped"] == 5
+        assert info["live_queue_ms"] == 96
+        for bad in ({"live_queue_ms": 10}, {"live_queue_ms": 1000}, {"live_queue_ms": "96"},
+                    {"live_queue_ms": 96.0}, {"live_queue_ms": True}, {}, {"buffer_ms": 20},
+                    {"buffer_ms": "64"}):
+            with pytest.raises(ValueError):
+                spk.dispatch("set_latency", bad)
         spk.dispatch("stop", {})
-        os.close(read_fd)
+        spk.dispatch("start", {"input_topic": "/remote_control/mic"})  # the setting stays
+        assert spk.dispatch("info", {})["queue_limit_ms"] == 96
+        # A new ALSA buffer restarts aplay on the same input; the live cap is kept.
+        info = spk.dispatch("set_latency", {"buffer_ms": 64})
+        assert len(reads) == 3 and info["playing"] and info["alsa_buffer_ms"] == 64
+        assert info["topic_in"][0]["topic"] == "/remote_control/mic" and info["queue_limit_ms"] == 96
+        assert "--buffer-time=64000" in spk._command()
+        spk.dispatch("set_latency", {"buffer_ms": 64})  # unchanged: no restart
+        assert len(reads) == 3
+    finally:
+        _release(spk, reads)
 
 
 def test_aplay_stderr_is_drained_and_underruns_are_counted():
     # aplay prints every underrun on stderr; never read, that pipe fills and aplay blocks.
     import os
-    spk, read_fd = _pipe_speaker(stderr=b"underrun!!! (at least 1.234 ms long)\n" * 3)
+    spk, reads = _pipe_speaker(stderr=b"underrun!!! (at least 1.234 ms long)\n" * 3)
     info = spk.dispatch("start", {"input_topic": "/a"})
     try:
         assert "max_wake_late_ms" in info
         assert wait_for(lambda: spk.dispatch("info", {})["underruns"] == 3)
     finally:
-        os.read(read_fd, 1 << 20)
-        spk.dispatch("stop", {})
-        os.close(read_fd)
+        _release(spk, reads)

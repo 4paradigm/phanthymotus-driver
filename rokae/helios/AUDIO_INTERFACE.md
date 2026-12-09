@@ -62,17 +62,32 @@ aplay's stdin pipe is a buffer the queue does not show: Linux gives it 64 KiB, a
 stereo. The keep-alive used to write a silence frame on every empty 32 ms wait whether or not aplay had
 read the previous one; aplay only reads as fast as it plays, so the silence filled the pipe and every
 word then waited behind ~1 s of it (browser mic → speaker measured ~2 s on the robot, while `queue_ms`
-showed almost nothing). Now silence is written only when the pipe holds less than one frame, the pipe
-is shrunk to four frames (128 ms), and the standing backlog counts queue plus pipe. `info` reports
-`pipe_ms` (audio waiting in the pipe), `underruns` (aplay's underrun reports, read from its stderr so
-that pipe never fills and blocks aplay) and `max_wake_late_ms` (worst lateness of the writer thread
-waking from a 16 ms wait: a GIL or scheduler stall shows up here; it should stay well below
-`speaker_buffer_ms`).
+showed almost nothing). Now the writer hands aplay the next frame, audio or silence, only once the pipe
+holds less than one frame, so whatever waits stays in the queue where the live cap and the trimming act;
+the pipe is also shrunk to four frames (128 ms) as a backstop. `info` reports `pipe_ms` (audio waiting
+in the pipe), `underruns` (aplay's underrun reports, read from its stderr so that pipe never fills and
+blocks aplay) and `max_wake_late_ms` (worst lateness of the writer thread waking from a 16 ms wait: a
+GIL or scheduler stall shows up here; it should stay well below `speaker_buffer_ms`).
 
-On the speaker card itself a live frame now waits about: the rest of its 256 ms browser burst
-(up to 224 ms), the 64 ms jitter cushion and the 96 ms ALSA buffer, ~0.4 s (simulated with an aplay
-stand-in that reads in real time; the old code measured ~1.4 s the same way). The browser adds its own
-capture time; the 256 ms batching is Core's `mic-stream.js` (`bufferSize = 4096`).
+`set_latency` changes the delay settings at run time, so both can be compared by ear on one image:
+`live_queue_ms` (live cap, applied at once) and `buffer_ms` (ALSA buffer; restarts aplay on the same
+input if it is playing). Simulated with an aplay stand-in that reads in real time and Core's 256 ms
+browser bursts, delay counted from browser capture:
+
+| Setting | Audio played | Delay |
+|---|---|---|
+| 8976a85 (before the pipe fix) | all | ~1.4 s |
+| `live_queue_ms` 288, `buffer_ms` 96 (default) | all | ~390 ms |
+| `live_queue_ms` 288, `buffer_ms` 64 | all | ~320 ms |
+| `live_queue_ms` 96, `buffer_ms` 64 | newest ~37% of each burst | ~160 ms |
+| PrimeBot Q1 speaker (PR #637), same input | newest ~37% of each burst | ~100 ms |
+
+Playing every frame costs up to 224 ms because the browser sends 256 ms at once (Core's
+`mic-stream.js`, `bufferSize = 4096`); keeping only the newest audio, as the Q1 speaker does, is the
+only way around that on the driver side. The Q1 speaker is still lower because it has no keep-alive: its
+Pulse buffer is empty when speech starts, while the keep-alive keeps the ALSA buffer full of silence
+(needed here for the amplifier, see below). These numbers leave out the browser's own capture time
+and the network.
 
 ## Amplifier start-up
 

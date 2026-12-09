@@ -65,6 +65,7 @@ SPEAKER_IDLE_GAP_S = 0.25  # longer than the amplifier's off delay: treat as a n
 # aplay's stdin pipe is a buffer of its own (64 KiB by default: ~1 s of 16 kHz stereo) that the
 # queue depth never shows. Shrink it to four output frames so at most 128 ms can wait there.
 SPEAKER_PIPE_FRAMES = 4
+PIPE_POLL_S = 0.004  # how often the writer checks whether aplay has read the last frame
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)  # Linux
 
 
@@ -416,6 +417,7 @@ class HeliosSpeaker:
         self._trimmed = 0
         self._max_queue_ms = 0
         self._pipe_fd = None
+        self._writer_stop = None
         self._underruns = 0
         self._max_wake_late_ms = 0.0
         self._last_error = None
@@ -428,9 +430,23 @@ class HeliosSpeaker:
                                     "stop": ([], "Stop playback"),
                                     "info": ([], "Playback state, queue delay and counters"),
                                     "get_volume": ([], "Read the speaker volume (0-100)"),
-                                    "set_volume": (["volume"], "Set the speaker volume (0-100)")},
+                                    "set_volume": (["volume"], "Set the speaker volume (0-100)"),
+                                    "set_latency": (["live_queue_ms", "buffer_ms"],
+                                                    "Tune delay (either or both): live_queue_ms 288 + "
+                                                    "buffer_ms 96 plays every frame (default); 96 + 64 "
+                                                    "keeps only the newest audio of each browser burst, "
+                                                    "like the PrimeBot Q1 speaker (lower delay, choppier)")},
                                    {"volume": {"type": "integer", "minimum": 0, "maximum": 100,
-                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"}}),
+                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"},
+                                    "live_queue_ms": {"type": "integer", "minimum": FRAME_MS,
+                                                      "maximum": self._queue_frames * FRAME_MS,
+                                                      "description": "Most live (remote_mic) audio allowed to "
+                                                                     "wait, ms (288 default: no loss; 96: like "
+                                                                     "the PrimeBot Q1 speaker)"},
+                                    "buffer_ms": {"type": "integer", "minimum": 40, "maximum": 2000,
+                                                  "description": "aplay (ALSA) buffer, ms (96 default; 64 "
+                                                                 "for less delay; raise if underruns grows). "
+                                                                 "Restarts playback if it is running"}}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
         # Speaker actions hold only the "mouth" channel, not every physical resource
         # (same as unitree/g1 and deep_robotics/s10_pro).
@@ -490,8 +506,9 @@ class HeliosSpeaker:
                 live = topic in self._live_topics
                 self._queue = queue.Queue(maxsize=self._live_frames if live else self._queue_frames)
                 self._last_write = None  # new aplay process: the first audio gets the preroll
+                self._writer_stop = threading.Event()
                 self._writer = threading.Thread(target=self._write_loop,
-                                                args=(self._process, self._queue),
+                                                args=(self._process, self._queue, self._writer_stop),
                                                 daemon=True, name="helios-speaker")
                 self._writer.start()
                 self._unsubscribe = self._ros.subscribe(topic, self._on_chunk)
@@ -551,13 +568,20 @@ class HeliosSpeaker:
             except queue.Full:
                 self._dropped += 1
 
-    def _write_loop(self, process, q):
+    def _write_loop(self, process, q, stop):
         silence = bytes(FRAME_SAMPLES * SAMPLE_BYTES)
         fd = self._pipe_fd
-        # With the pipe measurable, check twice per frame and top it up only when it is empty.
+        out_frame = self._out_frame_bytes()
         timeout = FRAME_MS / 2000 if fd is not None else FRAME_MS / 1000
         window_start = window_min = None
         while True:
+            # aplay reads only as fast as it plays. Hand it the next frame (audio or keep-alive
+            # silence) only once it has read the last, so whatever waits stays in the queue, where
+            # the caps and the backlog trimming apply. Unpaced, the keep-alive filled the pipe and
+            # every word waited behind ~1 s of silence.
+            while fd is not None and _pipe_bytes(fd) >= out_frame:
+                if stop.wait(PIPE_POLL_S):
+                    return
             try:
                 waited = time.monotonic()
                 data = q.get(timeout=timeout) if self._keep_alive else q.get()
@@ -565,12 +589,7 @@ class HeliosSpeaker:
                 # Thread wake-up lateness: GIL or scheduler stalls show up here.
                 late_ms = (time.monotonic() - waited - timeout) * 1000
                 self._max_wake_late_ms = max(self._max_wake_late_ms, late_ms)
-                # Nothing to play: keep the PCM (and amplifier) running, but only once aplay has
-                # read what it was given. Writing silence on every timeout filled the pipe, and
-                # every word after that waited behind ~1 s of silence.
-                if fd is not None and _pipe_bytes(fd) >= self._out_frame_bytes():
-                    continue
-                data, filler = silence, True
+                data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
             else:
                 filler = False
             if data is None:
@@ -632,6 +651,8 @@ class HeliosSpeaker:
             self._cleanup_locked()  # keeps last_error ("aplay stopped" or a line-out restore error)
 
     def _cleanup_locked(self):
+        if self._writer_stop is not None:
+            self._writer_stop.set()
         if self._unsubscribe is not None:
             try:
                 self._unsubscribe()
@@ -671,6 +692,36 @@ class HeliosSpeaker:
         self._topic = None
         self._live = False
 
+    def _set_latency(self, live_queue_ms=None, buffer_ms=None):
+        limit = self._queue_frames * FRAME_MS
+        if live_queue_ms is None and buffer_ms is None:
+            raise ValueError("give live_queue_ms and/or buffer_ms")
+        if live_queue_ms is not None and (type(live_queue_ms) is not int
+                                          or not FRAME_MS <= live_queue_ms <= limit):
+            raise ValueError(f"live_queue_ms must be an integer {FRAME_MS}-{limit}")
+        if buffer_ms is not None and (type(buffer_ms) is not int or not 40 <= buffer_ms <= 2000):
+            raise ValueError("buffer_ms must be an integer 40-2000")
+        restart = None
+        with self._lock:
+            if live_queue_ms is not None:
+                self._live_frames = max(1, live_queue_ms // FRAME_MS)
+                q = self._queue
+                if q is not None and self._live:
+                    # Applies at once to a running live input: the oldest frames beyond the cap go.
+                    with q.mutex:
+                        q.maxsize = self._live_frames
+                        while len(q.queue) > q.maxsize:
+                            q.queue.popleft()
+                            self._dropped += 1
+            if buffer_ms is not None and buffer_ms != self._buffer_ms:
+                self._buffer_ms = buffer_ms
+                if self._process is not None and self._process.poll() is None:
+                    restart = self._topic  # aplay takes its buffer size only when it opens the device
+        if restart:
+            self._stop_playback()
+            return self._start_playback(restart)
+        return self._status()
+
     def _stop_playback(self):
         with self._lock:
             self._cleanup_locked()
@@ -688,6 +739,7 @@ class HeliosSpeaker:
                   "max_wake_late_ms": round(self._max_wake_late_ms, 1),
                   "live": self._live,
                   "queue_limit_ms": q.maxsize * FRAME_MS if q is not None else None,
+                  "live_queue_ms": self._live_frames * FRAME_MS,
                   "keep_alive": self._keep_alive, "device": self._device, "last_error": self._last_error}
         if self._topic:
             status["topic_in"] = [{"topic": self._topic, "format": AUDIO_FORMAT}]
@@ -701,6 +753,8 @@ class HeliosSpeaker:
             return {**self._status(), "state": "idle"}
         if action == "info":
             return self._status()
+        if action == "set_latency":
+            return self._set_latency(args.get("live_queue_ms"), args.get("buffer_ms"))
         if action in ("get_volume", "set_volume"):
             if self._mixer is None or not hasattr(self._mixer, "set_volume"):
                 raise ValueError("no speaker volume control is configured (speaker_line_out_control)")
