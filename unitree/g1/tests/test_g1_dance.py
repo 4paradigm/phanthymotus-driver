@@ -7,6 +7,24 @@ from dance import DanceCard, build_dance
 from playback_speed import PlaybackSpeedCard, ReplayTempo, recording_speed_bounds
 
 
+@pytest.mark.parametrize('confirmation', [
+    {}, {'workspace_clear': True}, {'take_control': True},
+    {'workspace_clear': False, 'take_control': True},
+    {'workspace_clear': True, 'take_control': 'true'},
+    {'workspace_clear': 1, 'take_control': True},
+])
+def test_dance_rejects_unconfirmed_play_before_contacting_trajectory(confirmation):
+    from types import SimpleNamespace
+    called = []
+    trajectory = SimpleNamespace(play=lambda *a, **k: called.append(a))
+    card = DanceCard(SimpleNamespace(trajectory=trajectory), None)
+    assert card.get_tool()['inputSchema']['x-is-dangerous'] is True
+    result = card.dispatch('play', confirmation)
+    assert result['code'].startswith('user_confirmation_required')
+    assert not called
+    assert card._action_id is None
+
+
 @pytest.mark.parametrize('cancel', [False, True])
 def test_dance_finishes_or_stops_and_releases_arms(tmp_path, monkeypatch, cancel):
     control, arm, sample, channel, teleop_events, done, ticker, _ = clocked_api_rig(tmp_path, monkeypatch)
@@ -21,11 +39,11 @@ def test_dance_finishes_or_stops_and_releases_arms(tmp_path, monkeypatch, cancel
         assert speed_card.stop() == speed_card.dispatch('stop', {}) == {'state': 'idle'}
         assert card.stop()['state'] == card.dispatch('stop', {})['state'] == 'idle'
         assert not dance_events and card._action_id is None
-        assert card.dispatch('play', {})['code'] == 'stop_teleop_before_replay'
+        assert card.dispatch('play', {'workspace_clear': True, 'take_control': True})['code'] == 'stop_teleop_before_replay'
         control.stop()
         channel.positions.clear()
         arm._fsm['fsm_mode'] = 1
-        assert card.dispatch('play', {})['code'] == 'dance_requires_stable_standing'
+        assert card.dispatch('play', {'workspace_clear': True, 'take_control': True})['code'] == 'dance_requires_stable_standing'
         assert not channel.positions
         arm._fsm['fsm_mode'] = 0
         preset = build_dance(arm)
@@ -47,7 +65,7 @@ def test_dance_finishes_or_stops_and_releases_arms(tmp_path, monkeypatch, cancel
                 assert card.dispatch('stop', {})['status'] == 'stopping'
 
         monkeypatch.setattr(arm, 'write_replay', write)
-        started = card.dispatch('play', {})
+        started = card.dispatch('play', {'workspace_clear': True, 'take_control': True})
         assert started['status'] == 'running', started
         control.trajectory.thread.join(5)
         action_id = started['action_id']
@@ -107,7 +125,7 @@ def test_adjust_live_dance_without_restarting_or_changing_joint_targets(tmp_path
                 assert 1 < reply['speed_scale'] == reply['max_speed_scale'] < 1.5
 
         monkeypatch.setattr(arm, 'write_replay', write)
-        started = dancer.dispatch('play', {})
+        started = dancer.dispatch('play', {'workspace_clear': True, 'take_control': True})
         assert started['status'] == 'running', started
         control.trajectory.thread.join(5)
         result = dancer.dispatch('action_status', {'action_id': started['action_id']})

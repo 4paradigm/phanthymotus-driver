@@ -134,9 +134,16 @@ class DanceCard:
                 'description': '舞动。宇树 G1_23 原地执行约 40 秒的快节奏双臂编舞，结束后交还控制权。',
                 'inputSchema': {
                     'type': 'object', 'required': ['action'],
+                    'x-is-dangerous': True,
                     'properties': {'action': {'type': 'string', 'enum': ['play', 'stop', 'action_status']},
+                                   'workspace_clear': {'type': 'boolean', 'default': False,
+                                       'description': '用户确认本次移向起点的路径及双臂活动空间已清空'},
+                                   'take_control': {'type': 'boolean', 'default': False,
+                                       'description': '用户确认本次接管双臂；每次执行均需确认'},
                                    'action_id': {'type': 'string'}},
-                    'x-action-params': {'play': {'params': [], 'description': '执行双臂波浪'},
+                    'x-action-params': {'play': {'params': ['workspace_clear', 'take_control'],
+                                                'required': ['workspace_clear', 'take_control'],
+                                                'description': '确认本次活动空间和接管双臂后执行'},
                                         'stop': {'params': [], 'description': '停止本卡动作'},
                                         'action_status': {'params': ['action_id'], 'required': ['action_id']}},
                     'x-completion': {'actions': ['play'], 'timeout': 160},
@@ -158,6 +165,8 @@ class DanceCard:
             return self.start()
         try:
             if action == 'play':
+                if args.get('workspace_clear') is not True or args.get('take_control') is not True:
+                    raise ValueError('user_confirmation_required: 请取得用户本次路径、活动空间及双臂接管确认')
                 with self._lock:
                     result = self.trajectory.play(args, load_recording=build_dance, notify=self.notify)
                     self._action_id = result['action_id']
