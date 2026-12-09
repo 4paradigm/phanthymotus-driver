@@ -15,7 +15,9 @@ audio.py, unitree): ALSA `arecord` / `aplay`, 16 kHz mono S16_LE, 32 ms frames
 Latency: capture uses 32 ms ALSA periods, so each frame is published as soon as
 it is recorded. Playback keeps the PCM running with silence while the card is
 started (the amplifier stays on, so no pre-roll silence is inserted in front of
-live audio), keeps a small ALSA buffer, and drops the standing backlog that network
+live audio), keeps a small ALSA buffer, writes that silence only when aplay's stdin
+pipe has run dry (unpaced, it filled the 64 KiB pipe: ~1 s of hidden delay in
+front of every word), and drops the standing backlog that network
 jitter leaves behind (the lowest queue depth over each second, minus a small
 jitter cushion; the quietest frames go first). Audio
 callbacks run on their own executor thread, not the one shared with the camera,
@@ -27,11 +29,14 @@ Nothing opens a device at Driver start; capture/playback start with the card.
 from __future__ import annotations
 
 import array
+import fcntl
 import math
 import queue
 import re
 import shutil
+import struct
 import subprocess
+import termios
 import threading
 import time
 
@@ -57,6 +62,28 @@ MIC_BUFFER_US = 8 * MIC_PERIOD_US
 # pause is preceded by this much silence to let the amplifier come up first.
 DEFAULT_SPEAKER_PREROLL_MS = 300
 SPEAKER_IDLE_GAP_S = 0.25  # longer than the amplifier's off delay: treat as a new utterance
+# aplay's stdin pipe is a buffer of its own (64 KiB by default: ~1 s of 16 kHz stereo) that the
+# queue depth never shows. Shrink it to four output frames so at most 128 ms can wait there.
+SPEAKER_PIPE_FRAMES = 4
+F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)  # Linux
+
+
+def _pipe_fd(stream):
+    """The descriptor of a pipe whose unread bytes FIONREAD can count, or None (not a pipe)."""
+    try:
+        fd = stream.fileno()
+        fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0")
+        return fd
+    except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both
+        return None
+
+
+def _pipe_bytes(fd):
+    """Bytes written to the pipe that aplay has not read yet."""
+    try:
+        return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    except OSError:
+        return 0
 
 
 def mono_to_stereo(data: bytes) -> bytes:
@@ -388,6 +415,9 @@ class HeliosSpeaker:
         self._filled = 0
         self._trimmed = 0
         self._max_queue_ms = 0
+        self._pipe_fd = None
+        self._underruns = 0
+        self._max_wake_late_ms = 0.0
         self._last_error = None
 
     def get_tools(self):
@@ -443,8 +473,20 @@ class HeliosSpeaker:
                         self._mixer.set(True)
                     if self._volume is not None:
                         self._mixer.set_volume(self._volume)
+                # Reset before the stderr reader and the writer start counting into them.
+                self._underruns, self._max_wake_late_ms = 0, 0.0
                 self._process = self._popen(self._command(), stdin=subprocess.PIPE,
                                             stderr=subprocess.PIPE, bufsize=0)
+                self._pipe_fd = _pipe_fd(self._process.stdin)
+                if self._pipe_fd is not None:
+                    try:
+                        fcntl.fcntl(self._pipe_fd, F_SETPIPE_SZ,
+                                    SPEAKER_PIPE_FRAMES * self._out_frame_bytes())
+                    except OSError:
+                        pass  # not Linux, or below the page size: paced silence still bounds it
+                # aplay reports every underrun on stderr; unread, that pipe fills and blocks aplay.
+                threading.Thread(target=self._drain_stderr, args=(self._process,), daemon=True,
+                                 name="helios-speaker-stderr").start()
                 live = topic in self._live_topics
                 self._queue = queue.Queue(maxsize=self._live_frames if live else self._queue_frames)
                 self._last_write = None  # new aplay process: the first audio gets the preroll
@@ -460,6 +502,25 @@ class HeliosSpeaker:
             self._live = live
             self._filled = self._trimmed = self._max_queue_ms = 0
             return self._status()
+
+    def _out_frame_bytes(self):
+        return FRAME_SAMPLES * SAMPLE_BYTES * self._out_channels
+
+    def _pipe_ms(self, fd):
+        if fd is None:
+            return 0
+        return _pipe_bytes(fd) * 1000 // (SAMPLE_RATE * SAMPLE_BYTES * self._out_channels)
+
+    def _drain_stderr(self, process):
+        stream = getattr(process, "stderr", None)
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, b""):
+                if b"underrun" in line:
+                    self._underruns += 1
+        except (OSError, ValueError):
+            pass
 
     def _on_chunk(self, fmt, data):
         q = self._queue
@@ -492,17 +553,30 @@ class HeliosSpeaker:
 
     def _write_loop(self, process, q):
         silence = bytes(FRAME_SAMPLES * SAMPLE_BYTES)
+        fd = self._pipe_fd
+        # With the pipe measurable, check twice per frame and top it up only when it is empty.
+        timeout = FRAME_MS / 2000 if fd is not None else FRAME_MS / 1000
         window_start = window_min = None
         while True:
             try:
-                data = q.get(timeout=FRAME_MS / 1000) if self._keep_alive else q.get()
+                waited = time.monotonic()
+                data = q.get(timeout=timeout) if self._keep_alive else q.get()
             except queue.Empty:
-                data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
+                # Thread wake-up lateness: GIL or scheduler stalls show up here.
+                late_ms = (time.monotonic() - waited - timeout) * 1000
+                self._max_wake_late_ms = max(self._max_wake_late_ms, late_ms)
+                # Nothing to play: keep the PCM (and amplifier) running, but only once aplay has
+                # read what it was given. Writing silence on every timeout filled the pipe, and
+                # every word after that waited behind ~1 s of silence.
+                if fd is not None and _pipe_bytes(fd) >= self._out_frame_bytes():
+                    continue
+                data, filler = silence, True
             else:
                 filler = False
             if data is None:
                 break
-            depth_ms = q.qsize() * FRAME_MS
+            # The standing delay is what waits in the queue and in aplay's pipe.
+            depth_ms = q.qsize() * FRAME_MS + self._pipe_ms(fd)
             self._max_queue_ms = max(self._max_queue_ms, depth_ms)
             # Bursty input (the browser mic sends 256 ms at once) makes the queue swing between
             # empty and one burst; that swing is not extra delay. But every burst that arrives late
@@ -577,6 +651,7 @@ class HeliosSpeaker:
             self._writer.join(timeout=2)
             self._writer = None
         self._queue = None
+        self._pipe_fd = None  # closed with stdin below; the descriptor number may be reused
         process, self._process = self._process, None
         if process is not None:
             try:
@@ -608,6 +683,9 @@ class HeliosSpeaker:
                   "dropped": self._dropped, "trimmed": self._trimmed, "silence_frames": self._filled,
                   "queue_ms": q.qsize() * FRAME_MS if q is not None else 0,
                   "max_queue_ms": self._max_queue_ms, "alsa_buffer_ms": self._buffer_ms,
+                  "pipe_ms": self._pipe_ms(self._pipe_fd) if playing else 0,
+                  "underruns": self._underruns,
+                  "max_wake_late_ms": round(self._max_wake_late_ms, 1),
                   "live": self._live,
                   "queue_limit_ms": q.maxsize * FRAME_MS if q is not None else None,
                   "keep_alive": self._keep_alive, "device": self._device, "last_error": self._last_error}

@@ -58,6 +58,22 @@ delay; `dropped` in `info` counts the frames, `live` and `queue_limit_ms` show t
 burst (96 ms keeps only the newest 3 of the 8 frames Core sends at once), so do that only once Core
 sends smaller frames.
 
+aplay's stdin pipe is a buffer the queue does not show: Linux gives it 64 KiB, about 1 s of 16 kHz
+stereo. The keep-alive used to write a silence frame on every empty 32 ms wait whether or not aplay had
+read the previous one; aplay only reads as fast as it plays, so the silence filled the pipe and every
+word then waited behind ~1 s of it (browser mic → speaker measured ~2 s on the robot, while `queue_ms`
+showed almost nothing). Now silence is written only when the pipe holds less than one frame, the pipe
+is shrunk to four frames (128 ms), and the standing backlog counts queue plus pipe. `info` reports
+`pipe_ms` (audio waiting in the pipe), `underruns` (aplay's underrun reports, read from its stderr so
+that pipe never fills and blocks aplay) and `max_wake_late_ms` (worst lateness of the writer thread
+waking from a 16 ms wait: a GIL or scheduler stall shows up here; it should stay well below
+`speaker_buffer_ms`).
+
+On the speaker card itself a live frame now waits about: the rest of its 256 ms browser burst
+(up to 224 ms), the 64 ms jitter cushion and the 96 ms ALSA buffer, ~0.4 s (simulated with an aplay
+stand-in that reads in real time; the old code measured ~1.4 s the same way). The browser adds its own
+capture time; the 256 ms batching is Core's `mic-stream.js` (`bufferSize = 4096`).
+
 ## Amplifier start-up
 
 The speaker amplifier is switched by the robot's `audio-amp.service`, which polls every 0.1 s for a running playback PCM and switches the amp off about 0.2 s after playback stops. On the robot the first word after a pause was lost (TTS "我是第四范式" played as "是第四范式"). With `speaker_keep_alive: true` (default) the card feeds silence whenever its queue is empty, so the playback PCM and the amplifier stay on while the card is started and no pre-roll is added. Only with `speaker_keep_alive: false` is playback that starts after a pause of more than 0.25 s preceded by `speaker_preroll_ms` (default 300 ms) of silence, so the amplifier is on before speech arrives; continuous audio gets no extra silence, and 0 disables it.

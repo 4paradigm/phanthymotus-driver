@@ -672,3 +672,77 @@ def test_speaker_live_queue_is_configurable_and_other_topics_keep_the_full_queue
         HeliosSpeaker({"speaker_live_queue_ms": 10}, ros=FakeRos(), mixer=FakeMixer())
     custom = HeliosSpeaker({"speaker_live_topics": "/my/mic"}, ros=FakeRos(), mixer=FakeMixer())
     assert custom._live_topics == {"/my/mic"}
+
+
+def _pipe_speaker(stderr=b"", config=None):
+    """Speaker whose aplay stdin is a real pipe that nobody reads: aplay blocked on a full
+    ALSA buffer, which is where it sits whenever its buffer is fed."""
+    import os
+    read_fd, write_fd = os.pipe()
+    processes = []
+
+    def popen(cmd, **kwargs):
+        process = FakePlayback()
+        process.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        process.stderr = io.BytesIO(stderr)
+        processes.append(process)
+        return process
+    spk = HeliosSpeaker(config or {}, ros=FakeRos(), popen=popen, mixer=FakeMixer())
+    return spk, read_fd
+
+
+def _unread(fd):
+    import fcntl
+    import struct
+    import termios
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+
+
+def test_keep_alive_silence_does_not_fill_the_aplay_pipe():
+    # Silence was written on every 32 ms timeout whether or not aplay had read the last one, so
+    # the 64 KiB stdin pipe filled with ~1 s of silence and every word waited behind it (the
+    # remote_mic -> speaker delay measured on the robot was ~2 s). The queue showed none of it.
+    import os
+    spk, read_fd = _pipe_speaker()
+    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    try:
+        time.sleep(0.5)
+        frame = FRAME_SAMPLES * 2 * 2  # one 32 ms stereo frame
+        assert _unread(read_fd) <= frame
+        assert spk.dispatch("info", {})["pipe_ms"] <= FRAME_MS
+    finally:
+        os.read(read_fd, 1 << 20)  # let a writer blocked on a full pipe (old code) finish
+        spk.dispatch("stop", {})
+        os.close(read_fd)
+
+
+def test_aplay_pipe_is_shrunk_and_counted_in_the_standing_backlog():
+    import fcntl
+    import os
+    spk, read_fd = _pipe_speaker()
+    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    try:
+        f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
+        assert fcntl.fcntl(read_fd, f_getpipe_sz) <= 4 * FRAME_SAMPLES * 2 * 2
+        frames = [array.array("h", [1000 + i] * FRAME_SAMPLES).tobytes() for i in range(3)]
+        for f in frames:
+            spk._ros.subscriptions["/remote_control/mic"](AUDIO_FORMAT, f)
+        assert wait_for(lambda: spk.dispatch("info", {})["pipe_ms"] >= 3 * FRAME_MS)
+    finally:
+        os.read(read_fd, 1 << 20)
+        spk.dispatch("stop", {})
+        os.close(read_fd)
+
+
+def test_aplay_stderr_is_drained_and_underruns_are_counted():
+    # aplay prints every underrun on stderr; never read, that pipe fills and aplay blocks.
+    import os
+    spk, read_fd = _pipe_speaker(stderr=b"underrun!!! (at least 1.234 ms long)\n" * 3)
+    info = spk.dispatch("start", {"input_topic": "/a"})
+    try:
+        assert "max_wake_late_ms" in info
+        assert wait_for(lambda: spk.dispatch("info", {})["underruns"] == 3)
+    finally:
+        os.read(read_fd, 1 << 20)
+        spk.dispatch("stop", {})
+        os.close(read_fd)
