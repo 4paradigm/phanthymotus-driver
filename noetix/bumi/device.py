@@ -2492,11 +2492,10 @@ def _camera_subprocess(namespace: str):
             except Exception as _e:
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
-    from camera_specs import map_frame_stamp_ns
-    from visual_odometry_contract import ClockMap
+    from camera_specs import CaptureClock
     import zlib as _zlib
 
-    color_clock, depth_clock = ClockMap(), ClockMap()
+    color_clock, depth_clock = CaptureClock("color"), CaptureClock("depth")
     optical_frame_id = f"{namespace}_rgb_optical"
     frame_count = 0
     t_start = _time.monotonic()
@@ -2515,8 +2514,9 @@ def _camera_subprocess(namespace: str):
             t_enc = None
 
             color_frame = frames.get_color_frame()
+            color_reason = depth_reason = None
             if color_frame:
-                color_stamp_ns = map_frame_stamp_ns(color_frame, color_clock, received_ns)
+                color_stamp_ns, color_reason = color_clock.map(color_frame, received_ns)
                 if color_stamp_ns is not None:
                     color_image = _np.asanyarray(color_frame.get_data())
                     t1 = _time.monotonic()
@@ -2532,7 +2532,11 @@ def _camera_subprocess(namespace: str):
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
-                depth_stamp_ns = map_frame_stamp_ns(depth_frame, depth_clock, received_ns)
+                # Both streams come out of one frameset: anchoring depth on its
+                # own first frame would replace their real skew with a constant
+                # bias between the two published topics.
+                depth_clock.adopt_offset(color_clock)
+                depth_stamp_ns, depth_reason = depth_clock.map(depth_frame, received_ns)
                 if depth_stamp_ns is not None:
                     depth_image = _np.asanyarray(depth_frame.get_data())
                     compressed = _zlib.compress(depth_image.tobytes(), 1)
@@ -2556,13 +2560,26 @@ def _camera_subprocess(namespace: str):
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
+            # A dropped frame means that topic published nothing at all, so
+            # it has to be visible. Throttled like the raw branch above: the
+            # loop runs at 30 Hz and a persistent fault must not become 30
+            # log records a second.
+            for clock, reason in ((color_clock, color_reason), (depth_clock, depth_reason)):
+                if reason and (clock.dropped == 1 or clock.dropped % 100 == 0):
+                    print(f"[camera_subprocess] dropped {clock.name} frame "
+                          f"(drop #{clock.dropped}, {clock.re_anchors} clock re-anchors): "
+                          f"{reason}", flush=True)
+
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
                 elapsed = _time.monotonic() - t_start
                 fps = frame_count / elapsed
                 enc_text = f"{t_enc*1000:.1f}ms" if t_enc is not None else "skipped"
-                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, last: wait={t_wait*1000:.1f}ms enc={enc_text}", flush=True)
+                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, "
+                      f"last: wait={t_wait*1000:.1f}ms enc={enc_text}, "
+                      f"clock drops color={color_clock.dropped}/{color_clock.re_anchors} "
+                      f"depth={depth_clock.dropped}/{depth_clock.re_anchors}", flush=True)
 
             _time.sleep(0.001)  # yield CPU
     except Exception as e:

@@ -220,6 +220,15 @@ sudo systemctl start noetix-video-capture.service
 （离地 0.9 m、下倾 10°）供 Navi 3D 机身投影与地面滤除使用；可通过环境变量
 `CAMERA_BODY_FRAME` 覆盖 `parent_frame`（非 `base_link` 时不自动声明 `origin`）。
 
+`camera` / `depth` 的头部时间戳由 RealSense 采集时刻映射到 `host_realtime`
+（`camera_specs.CaptureClock`，复用 `visual_odometry_contract.ClockMap`）。映射不
+成立的帧**整帧丢掉**，不会退回到达时间冒充采集时间；连续丢 10 帧且故障属于「域变了
+／时钟重置／漂移超出传输窗口」这类使映射本身失效的，就重建 `ClockMap` 重新对齐
+（和 `visual_inputs.py` 的做法一致），否则一次抖动帧就会把它的传输延迟烙进之后所有
+时间戳。深度流沿用彩色流的 offset，这样同一帧组里两条流的真实时差不会被抹成常量偏置。
+丢帧在 `docker logs` 里按首次/每 100 次限流打印，300 帧一次的状态行也会带
+`clock drops color=<丢帧>/<重对齐> depth=…`。
+
 ## `vision_capture` card
 
 Persistent RGB photo/video capture, with the card/action names and file layout

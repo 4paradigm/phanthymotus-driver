@@ -213,6 +213,13 @@ DEFAULT_CAMERA_TO_BODY = {
 }
 
 
+def _convert_frame(frame, clock_map, received_ns: int) -> int:
+    """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns."""
+    source_ms = float(frame.get_timestamp())
+    domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+    return clock_map.convert(source_ms, domain, received_ns)
+
+
 def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int | None:
     """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns.
 
@@ -221,13 +228,83 @@ def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int | None:
     Returns `None` if the frame's source timestamp or domain is invalid,
     duplicated, out of order, or drifted (never resets the offset to relabel
     an offending frame with arrival time).
+
+    A loop publishing frames wants `CaptureClock` instead: a bare `ClockMap`
+    never recovers from a fault that invalidates the mapping itself.
     """
     try:
-        source_ms = float(frame.get_timestamp())
-        domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
-        return clock_map.convert(source_ms, domain, received_ns)
+        return _convert_frame(frame, clock_map, received_ns)
     except Exception:
         return None
+
+
+class CaptureClock:
+    """One stream's `ClockMap`, with the recovery and accounting a loop needs.
+
+    `ClockMap` keeps its domain and offset after a failed conversion, which is
+    right for one bad frame and wrong for a fault that invalidates the mapping:
+    a timestamp domain that changes (librealsense falls back to `system_time`
+    when frame metadata is unavailable, and a USB re-enumeration restarts the
+    device clock) or a hardware-clock offset that has drifted past the
+    transport window makes **every later frame** fail the same way. Dropping
+    those frames silently left the public `camera`/`depth` topics dead for good
+    while the capture loop still counted frames at full rate and `info()` still
+    said `running` -- no publisher, no error, nothing in any log.
+
+    `visual_inputs.py` already handles this for the odometry branch by building
+    a fresh `ClockMap` and rotating its epoch. This does the same for the public
+    streams, but only after `_MAX_CONSECUTIVE_DROPS` frames in a row, so a
+    single late frame is dropped (and not used to re-estimate the offset, which
+    would bake its transport delay into every stamp afterwards).
+    """
+
+    #: Faults that invalidate the mapping, not just the frame that hit them.
+    _MAPPING_FAULTS = ("domain changed", "clock reset", "drift", "transport delay")
+    #: ~1/3 s at 30 Hz: long enough that one jittered frame never re-anchors.
+    _MAX_CONSECUTIVE_DROPS = 10
+
+    def __init__(self, name: str):
+        from visual_odometry_contract import ClockMap
+
+        self._new_map = ClockMap
+        self.name = name
+        self._map = ClockMap()
+        self.dropped = 0
+        self.consecutive = 0
+        self.re_anchors = 0
+        self.last_reason: str | None = None
+
+    @property
+    def offset(self):
+        return self._map.offset
+
+    def adopt_offset(self, other: "CaptureClock") -> None:
+        """Anchor this stream on another's offset, as `visual_inputs` does.
+
+        Both streams come out of one frameset, so anchoring each on its own
+        first frame would erase their real relative skew and replace it with a
+        constant bias between the two published topics.
+        """
+        if self._map.offset is None and other.offset is not None:
+            self._map.offset = other.offset
+
+    def map(self, frame, received_ns: int):
+        """Return `(stamp_ns, None)`, or `(None, reason)` for a dropped frame."""
+        try:
+            stamp_ns = _convert_frame(frame, self._map, received_ns)
+        except Exception as exc:                              # noqa: BLE001
+            reason = " ".join(str(exc).split())[:200]
+            self.dropped += 1
+            self.consecutive += 1
+            self.last_reason = reason
+            if (self.consecutive >= self._MAX_CONSECUTIVE_DROPS
+                    and any(fault in reason for fault in self._MAPPING_FAULTS)):
+                self._map = self._new_map()
+                self.re_anchors += 1
+                self.consecutive = 0
+            return None, reason
+        self.consecutive = 0
+        return stamp_ns, None
 
 
 def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:

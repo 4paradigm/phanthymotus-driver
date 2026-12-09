@@ -140,3 +140,58 @@ def test_map_frame_stamp_ns_drops_duplicate_and_decreasing_source_stamps():
 
 
 
+def _frame(ts, domain="hardware_clock"):
+    import types
+
+    return types.SimpleNamespace(
+        get_timestamp=lambda: ts,
+        get_frame_timestamp_domain=lambda: f"timestamp_domain.{domain}",
+    )
+
+
+def test_capture_clock_re_anchors_after_a_timestamp_domain_change():
+    """A fault that invalidates the mapping must not silence the topic for good.
+
+    `ClockMap` keeps its domain, so every frame after a domain change fails the
+    same way; dropping them silently left `camera`/`depth` with no publisher
+    while the capture loop still counted frames at full rate.
+    """
+    clock = camera_specs.CaptureClock("color")
+    base = 1_796_788_000_000_000_000
+    assert clock.map(_frame(1000.0), base) == (base, None)
+
+    for index in range(clock._MAX_CONSECUTIVE_DROPS):
+        stamp, reason = clock.map(_frame(2000.0, "system_time"), base + 33_000_000 * (index + 1))
+        assert stamp is None and "domain changed" in reason
+    assert clock.re_anchors == 1
+    assert clock.dropped == clock._MAX_CONSECUTIVE_DROPS
+
+    # Re-anchored: the new domain maps cleanly from here on.
+    later = base + 1_000_000_000
+    stamp, reason = clock.map(_frame(later / 1e6, "system_time"), later)
+    assert reason is None and stamp == later
+
+
+def test_capture_clock_drops_a_single_late_frame_without_re_anchoring():
+    """Re-anchoring on one jittered frame would bake its delay into every stamp."""
+    clock = camera_specs.CaptureClock("color")
+    base = 1_796_788_000_000_000_000
+    assert clock.map(_frame(1000.0), base) == (base, None)
+
+    stamp, reason = clock.map(_frame(1033.333), base + 2_000_000_000)
+    assert stamp is None and reason and clock.re_anchors == 0
+    # The offset is untouched, so the next on-time frame still maps against it.
+    stamp, reason = clock.map(_frame(1066.666), base + 66_666_000)
+    assert reason is None and abs(stamp - (base + 66_666_000)) < 10
+
+
+def test_depth_capture_clock_adopts_the_colour_offset():
+    """One frameset, one offset: anchoring depth separately erases the real skew."""
+    color, depth = camera_specs.CaptureClock("color"), camera_specs.CaptureClock("depth")
+    base = 1_796_788_000_000_000_000
+    assert color.map(_frame(1000.0), base) == (base, None)
+
+    depth.adopt_offset(color)
+    assert depth.offset == color.offset
+    # The depth frame of the same frameset is 5 ms older; that must survive.
+    assert depth.map(_frame(995.0), base)[0] == base - 5_000_000
