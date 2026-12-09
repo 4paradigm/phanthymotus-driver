@@ -25,6 +25,12 @@ MCP 监听 `127.0.0.1:15796`，和 Motus Core 部署到同一台主机。发送�
 3. 核对飞书消息和 `status=sent`、`message_id`。重复调用同一编号应返回 `duplicate=true`，会话中只有一条消息。
    `unknown` 表示投递结果不明，可人工核对飞书会话，避免重复呼叫接待人员。
 
+## 镜像基础
+
+此卡片是独立 HTTP 服务，不创建 ROS/FastDDS participant；HTTP 接口、飞书通知和 SQLite 去重均使用 Python 标准库，无额外系统或 Python 包依赖。复用 PrimeBot Q1 的 ROS 镜像会额外带入 ROS、FastDDS 和机器人 SDK，因此仓库中没有适合复用的轻量服务镜像。
+
+镜像使用固定版本和 manifest digest 的 Python 3.12 官方 slim 多架构镜像，以避免浮动 tag 改变构建输入。Orin 对应的 ARM64 基础镜像压缩层约 43.5 MB；完整镜像还包含本卡片和 shared runtime 文件。
+
 在仓库根目录运行本地测试：
 
 ```bash
