@@ -441,7 +441,7 @@ class M20StatePlugin:
                     result["odom_interface"] = self.nodes.odom_interface
                 return result
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        if action in ("start", "stop"): return {"state": "running" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in NATIVE_REPORTS:
             report = self.nodes.native.report(NATIVE_REPORTS[name][0])

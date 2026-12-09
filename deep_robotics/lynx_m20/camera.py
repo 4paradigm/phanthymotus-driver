@@ -59,7 +59,9 @@ class M20CameraPlugin:
         elif action == "stop":
             self.stop()
         result = self._status()
-        if action == "info":
+        if action == "start":
+            result.update(state="running", stream_state=result["state"])
+        elif action == "info":
             result.update(state="ready", stream_state=result["state"])
         return result
 
