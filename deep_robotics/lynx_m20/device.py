@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 
 from basic_server import BasicServerClient
 from camera import M20CameraPlugin
+from domain_bridge import CoreBridge
 from common.odom import build_interface, build_sample
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -29,16 +31,26 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self.read_only = os.environ.get("M20_READ_ONLY") == "1"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        self.core_bridge = None
+        if core_profile:
+            self.core_bridge = CoreBridge(core_profile, int(config.get("ros", {}).get("core_domain_id", 42)),
+                                          self.robot.get_clock())
+            self.core = self.core_bridge
+        else:
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
-        self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
-        self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
-        self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
-        self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
+        if not self.read_only:
+            self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
+            self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
+            self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
+            self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
@@ -68,12 +80,14 @@ class M20Nodes:
                 "format": "state/odom",
             }
             self.robot.create_subscription(Odometry, topics.get("odometry", "/ODOM"), self._cache_raw_odometry, 10)
-        self._motion_thread = threading.Thread(
-            target=self._motion_stream_loop,
-            daemon=True,
-            name="m20-motion-stream",
-        )
-        self._motion_thread.start()
+        self._motion_thread = None
+        if not self.read_only:
+            self._motion_thread = threading.Thread(
+                target=self._motion_stream_loop,
+                daemon=True,
+                name="m20-motion-stream",
+            )
+            self._motion_thread.start()
 
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
@@ -358,13 +372,18 @@ class M20Nodes:
         return values
 
     def close(self):
-        self.stop_velocity(reason="driver_shutdown")
-        with self._motion_condition:
-            self._motion_shutdown = True
-            self._motion_condition.notify_all()
-        if self._motion_thread.is_alive():
+        if self._closed:
+            return
+        self._closed = True
+        if self._motion_thread is not None:
+            self.stop_velocity(reason="driver_shutdown")
+            with self._motion_condition:
+                self._motion_shutdown = True
+                self._motion_condition.notify_all()
             self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+        self.native.close()
+        self.robot.destroy_node()
+        self.core.destroy_node()
 
 
 class M20StatePlugin:
@@ -405,14 +424,19 @@ class M20StatePlugin:
             return report.get("PatrolDevice", {}).get("Items", report)
         if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
-        if name == "capabilities": return {
-            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-            "hardware_validated": False,
-        }
+        if name == "capabilities":
+            pro_features = ["odometry"] if self.nodes.is_pro else []
+            if self.nodes.is_pro and not self.nodes.read_only:
+                pro_features.extend(("localization", "navigation"))
+            return {
+                "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+                "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
+                "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+                "pro_only_enabled": pro_features,
+                "read_only": self.nodes.read_only,
+                "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
+                "hardware_validated": False,
+            }
 
 
 class M20MotionPlugin:
@@ -586,10 +610,22 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    variant = os.environ.get("M20_MODEL_VARIANT")
+    if variant is not None:
+        if variant not in ("standard", "pro"):
+            raise ValueError("M20_MODEL_VARIANT must be standard or pro")
+        config["model_variant"] = variant
+        if variant == "pro" and config.get("name") == "云深处山猫 M20":
+            config["name"] = "云深处山猫 M20 Pro"
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [M20StatePlugin(nodes), M20MotionEventsPlugin(nodes)]
+    if not nodes.read_only:
+        plugins.extend([M20MotionPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)])
+        if nodes.is_pro:
+            plugins.append(M20ProNavigationPlugin(nodes))
     for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
         url = f"rtsp://{nodes.native.host}:8554/{stream}"
         plugins.append(M20CameraPlugin(nodes.core, namespace, name, url))
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.core_bridge:
+        nodes.core_bridge.start()
     return plugins

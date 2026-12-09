@@ -37,6 +37,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
+镜像包含 `/deploy/service.yml`，用于 Motus Driver 部署和 PR 镜像验收。服务默认以 M20 Pro 只读模式注册 Sensor，标准版机器可设置 `M20_MODEL_VARIANT=standard`。机身 DDS 使用通向 `basic_server` 的本机网卡地址，Core DDS 由独立进程使用宿主机的 loopback 配置。
+
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
 ## 验证状态
