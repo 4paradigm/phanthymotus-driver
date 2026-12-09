@@ -7947,14 +7947,30 @@ class HealthCheckPlugin:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class LaserScanPlugin:
-    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (5Hz)"""
+    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)"""
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
+        self._cfg = dict(plugin_config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._slamtec = slamtec_client
         self._topic = f"/{namespace}/state/laser_scan"
         self._topic_viz = f"/{namespace}/state/laser_scan_viz"
+        raw_hz = float(self._cfg.get("poll_hz", 8.0))
+        self._poll_hz = max(0.5, min(20.0, raw_hz))
+        self._scan_interface = {
+            "schema": "motus.scan/1",
+            "topic": self._topic,
+            "frame_id": "base_link",
+            "mount_to_base": dict(self._cfg.get("mount_to_base") or {
+                "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis",
+            }),
+            "self_filter_box": dict(self._cfg.get("self_filter_box") or {
+                "front": 0.30, "rear": 0.30, "half_width": 0.28,
+            }),
+            "rate_hz": self._poll_hz,
+            "stamp_source": "received",
+        }
         self._running = False
         self._latest_raw = None
 
@@ -7973,7 +7989,7 @@ class LaserScanPlugin:
         return {
             "name": "laser_scan",
             "type": "sensor",
-            "description": "天轶2.0 激光雷达 — 5Hz 原始点云 + 1Hz 俯视点云图, 后台自动运行",
+            "description": f"天轶2.0 激光雷达 — {self._poll_hz:g}Hz 原始点云（含 motus.scan/1 元数据）+ 1Hz 俯视点云图, 后台自动运行",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -7991,15 +8007,24 @@ class LaserScanPlugin:
     def stop(self):
         self._running = False
 
+    def _enrich_scan(self, data: dict) -> dict:
+        payload = dict(data)
+        payload["stamp_ms"] = int(time.time() * 1000)
+        payload.setdefault("frame_id", "base_link")
+        payload["scan_interface"] = self._scan_interface
+        return payload
+
     def _poll_loop(self):
         tick = 0
+        period = 1.0 / self._poll_hz
+        viz_every = max(1, int(round(self._poll_hz)))
         while self._running:
             try:
                 data = self._slamtec.get_laser_scan()
                 if data and "error" not in data:
-                    # 始终发布完整原始数据到 topic
+                    # 始终发布完整原始数据 + motus.scan/1 元数据与接收时间戳
                     msg = String()
-                    msg.data = json.dumps(data)
+                    msg.data = json.dumps(self._enrich_scan(data))
                     self._pub.publish(msg)
 
                     # 缓存点云供可视化
@@ -8008,10 +8033,10 @@ class LaserScanPlugin:
             except Exception:
                 pass
             # 每 1 秒生成一张可视化图片发到 viz topic
-            if self._pub_viz and self._latest_raw and tick % 5 == 0:
+            if self._pub_viz and self._latest_raw and tick % viz_every == 0:
                 self._publish_viz()
             tick += 1
-            time.sleep(0.2)
+            time.sleep(period)
 
     def _publish_viz(self):
         """生成俯视图 JPEG 发到 viz topic."""
@@ -8064,6 +8089,7 @@ class LaserScanPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         return {"state": "running" if self._running else "idle",
+                "scan_interface": dict(self._scan_interface),
                 "topic_out": [{"topic": self._topic, "format": "data/json"},
                               {"topic": self._topic_viz, "format": "image/jpeg"}]}
 
