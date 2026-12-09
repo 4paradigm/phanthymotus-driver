@@ -86,7 +86,6 @@ def _publish_core(profile, domain, lanes, stop, ready):
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
-    from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
 
     rclpy.init(domain_id=domain)
@@ -95,15 +94,15 @@ def _publish_core(profile, domain, lanes, stop, ready):
         publishers = []
         for pending, topic, type_name in lanes:
             msg_type = get_message(type_name)
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, qos_profile_sensor_data)))
+            publishers.append((pending, node.create_publisher(msg_type, topic, qos_profile_sensor_data)))
         ready.set()
         while not stop.is_set():
-            for pending, msg_type, publisher in publishers:
+            for pending, publisher in publishers:
                 try:
                     data = pending.get_nowait()
                 except Empty:
                     continue
-                publisher.publish(deserialize_message(data, msg_type))
+                publisher.publish(data)
             stop.wait(0.005)
     finally:
         node.destroy_node()
