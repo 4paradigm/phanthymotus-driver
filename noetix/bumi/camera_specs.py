@@ -213,6 +213,29 @@ DEFAULT_CAMERA_TO_BODY = {
 }
 
 
+def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int:
+    """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns.
+
+    Reuses `visual_odometry_contract.ClockMap` so the public `camera`/`depth`
+    topics honestly satisfy `timestamp_semantics: "source_capture_mapped"`
+    instead of stamping post-encode publish time.
+    """
+    try:
+        source_ms = float(frame.get_timestamp())
+        domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+        return clock_map.convert(source_ms, domain, received_ns)
+    except Exception:
+        # Reset on clock/domain discontinuity once so a transient SDK reset
+        # does not stall media streaming; fall back to capture-arrival time.
+        clock_map.domain = clock_map.offset = clock_map.previous = None
+        try:
+            source_ms = float(frame.get_timestamp())
+            domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+            return clock_map.convert(source_ms, domain, received_ns)
+        except Exception:
+            return int(received_ns)
+
+
 def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:
     """Convert {translation: [x,y,z], quaternion: [x,y,z,w]} into a rigid 4x4."""
     if not isinstance(pose, dict):

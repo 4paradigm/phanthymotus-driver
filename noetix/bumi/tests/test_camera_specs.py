@@ -67,3 +67,27 @@ def test_invalid_mount_config_omits_body_mount_without_crashing():
     )
     assert len(decls) == 1
     assert "body_mount" not in decls[0]["vendor"]
+
+
+def test_map_frame_stamp_ns_maps_realsense_source_capture_time():
+    import types
+    from visual_odometry_contract import ClockMap
+
+    cmap = ClockMap()
+    base_ns = 1_796_788_000_000_000_000
+
+    f1 = types.SimpleNamespace(
+        get_timestamp=lambda: 1000.0,
+        get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+    )
+    f2 = types.SimpleNamespace(
+        get_timestamp=lambda: 1033.333,
+        get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+    )
+    # First frame establishes hardware_clock -> host_realtime offset; second frame
+    # advances strictly by source delta (33.333 ms), even if arrival is jittered.
+    s1 = camera_specs.map_frame_stamp_ns(f1, cmap, base_ns)
+    s2 = camera_specs.map_frame_stamp_ns(f2, cmap, base_ns + 45_000_000)
+    assert s1 == base_ns
+    assert s2 == base_ns + 33_333_000
+

@@ -2492,6 +2492,12 @@ def _camera_subprocess(namespace: str):
             except Exception as _e:
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
+    from camera_specs import map_frame_stamp_ns
+    from visual_odometry_contract import ClockMap
+    import zlib as _zlib
+
+    color_clock, depth_clock = ClockMap(), ClockMap()
+    optical_frame_id = f"{namespace}_rgb_optical"
     frame_count = 0
     t_start = _time.monotonic()
     try:
@@ -2502,29 +2508,35 @@ def _camera_subprocess(namespace: str):
             _rclpy.spin_once(node, timeout_sec=0)
             t0 = _time.monotonic()
             source_frames = pipeline.wait_for_frames(timeout_ms=1000)
+            received_ns = _time.time_ns()
             t_wait = _time.monotonic() - t0
 
             frames = align_to_color.process(source_frames)
 
             color_frame = frames.get_color_frame()
             if color_frame:
+                color_stamp_ns = map_frame_stamp_ns(color_frame, color_clock, received_ns)
                 color_image = _np.asanyarray(color_frame.get_data())
                 t1 = _time.monotonic()
                 jpeg_bytes = encode_jpeg(color_image)
                 t_enc = _time.monotonic() - t1
                 msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.stamp.sec = color_stamp_ns // 1_000_000_000
+                msg.header.stamp.nanosec = color_stamp_ns % 1_000_000_000
+                msg.header.frame_id = optical_frame_id
                 msg.format = "jpeg"
                 msg.data = array('B', jpeg_bytes)
                 color_pub.publish(msg)
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
+                depth_stamp_ns = map_frame_stamp_ns(depth_frame, depth_clock, received_ns)
                 depth_image = _np.asanyarray(depth_frame.get_data())
-                import zlib as _zlib
                 compressed = _zlib.compress(depth_image.tobytes(), 1)
                 msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.stamp.sec = depth_stamp_ns // 1_000_000_000
+                msg.header.stamp.nanosec = depth_stamp_ns % 1_000_000_000
+                msg.header.frame_id = optical_frame_id
                 msg.format = "16UC1; compressedDepth zlib"
                 msg.data = array('B', compressed)
                 depth_pub.publish(msg)
