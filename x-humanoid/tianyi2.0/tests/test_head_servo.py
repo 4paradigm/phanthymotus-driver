@@ -215,3 +215,54 @@ def test_config_validation_rejects_invalid_limits():
     assert res3["state"] == "idle"
     assert res3["dry_run"] is False
     assert res3["control_interface"]["limits"]["upper"][4] == pytest.approx(0.8)
+
+
+def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    assert HS.POWER_STATUS_TOPIC == "/power/board/key_status"
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+
+    # Trigger a transient safety block before /head/status arrives.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    info = plugin._info()
+    assert "error" not in info
+    assert "fresh /head/status" in info["last_error"]
+    assert info["last"]["verdict"] == "BLOCKED"
+
+    # Once fresh /head/status arrives, publishing succeeds and clears last_error.
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 1
+    info2 = plugin._info()
+    assert "error" not in info2
+    assert info2["last_error"] == ""
+    assert info2["last"]["verdict"] == "APPLIED"
+
+
+def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
+    destroyed = []
+
+    class FakeSub:
+        def destroy(self):
+            destroyed.append("sub")
+
+    class FakeNode:
+        def destroy_node(self):
+            destroyed.append("node")
+
+    plugin = _make_plugin()
+    plugin._running = True
+    plugin._pub_node = FakeNode()
+    plugin._sub_node = FakeNode()
+    plugin._cmd_sub = FakeSub()
+
+    res = plugin.stop()
+    assert res["state"] == "idle"
+    assert destroyed == ["sub"]
+    assert plugin._pub_node is not None
+    assert plugin._sub_node is not None

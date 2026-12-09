@@ -27,7 +27,7 @@ from common.control import ControlSink, parse_descriptor
 INPUT_TOPIC = "/actucore/navi/cmd"
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
-POWER_STATUS_TOPIC = "/power/status"
+POWER_STATUS_TOPIC = "/power/board/key_status"
 
 WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
@@ -175,8 +175,11 @@ class HeadServoPlugin:
         self._input_topic = ""
         self._sink = None
         self._sub_node = None
+        self._cmd_sub = None
         self._pub_node = None
         self._cmd_pub = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
         self._head_status: dict[int, dict] = {}
         self._head_status_at: float | None = None
@@ -186,6 +189,7 @@ class HeadServoPlugin:
         self._target_rad: dict[int, float] | None = None
         self._last_apply_at: float | None = None
         self._last_command: list[float] = [0.0] * 6
+        self._last: dict | None = None
         self._last_error = ""
         self._counts = {
             "received": 0,
@@ -411,7 +415,9 @@ class HeadServoPlugin:
             self._target_rad = None
             self._last_apply_at = None
             self._last_command = [0.0] * 6
+            self._last = None
             self._last_error = ""
+            self._start_watchdog()
         print(f"[head_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
         return self._info()
 
@@ -425,10 +431,15 @@ class HeadServoPlugin:
             self._sink = None
             topic = self._input_topic
             self._input_topic = ""
-            sub_node, self._sub_node = self._sub_node, None
-            pub_node, self._pub_node = self._pub_node, None
-            self._cmd_pub = None
-        self._destroy_nodes(sub_node, pub_node)
+            cmd_sub, self._cmd_sub = self._cmd_sub, None
+            self._watchdog_stop.set()
+            watchdog, self._watchdog_thread = self._watchdog_thread, None
+        # Tear down subscription and watchdog outside _lock; keep persistent
+        # domain-0/domain-42 nodes intact so executor_tianyi/executor_core spin
+        # threads are never disrupted by concurrent remove_node/destroy_node.
+        self._destroy_subscription(cmd_sub)
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join(timeout=1.0)
         print(f"[head_servo] stopped ({topic})", flush=True)
         return {"state": "idle"}
 
@@ -475,6 +486,11 @@ class HeadServoPlugin:
                 }
                 if self._target_rad is not None else None
             )
+            motor_errors = {
+                mid: self._head_status[mid]["error"]
+                for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
+                if mid in self._head_status and self._head_status[mid]["error"] != 0
+            }
             return {
                 "state": state,
                 "input_topic": self._input_topic,
@@ -488,9 +504,13 @@ class HeadServoPlugin:
                 "head_status_age_s": status_age,
                 "actual_deg": actual_deg,
                 "target_deg": target_deg,
+                "motor_errors": motor_errors,
                 "last_command": list(self._last_command),
+                "last": copy.deepcopy(self._last),
                 "counts": dict(self._counts),
-                "error": self._last_error,
+                # Never return top-level "error" from info(): main.py flags any
+                # truthy "error" field as MCP isError=True even when running.
+                "last_error": self._last_error,
             }
 
     # ── ROS 2 wiring ─────────────────────────────────────────────────────────
@@ -523,51 +543,58 @@ class HeadServoPlugin:
             durability=DurabilityPolicy.VOLATILE,
         )
 
-        # Commands arrive on domain 42 (ctx_core).
-        sub_node = Node("tianyi2_head_servo_sub", context=self._ros2.ctx_core)
-        sub_node.create_subscription(String, topic, self._on_message, cmd_qos)
-        sub_node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
-        self._ros2.executor_core.add_node(sub_node)
+        # Persistent domain-0 node (never removed/destroyed on stop) so
+        # executor_tianyi is never disturbed and /head/status stays warm.
+        if self._pub_node is None:
+            pub_node = Node("tianyi2_head_servo_pub", context=self._ros2.ctx_tianyi)
+            cmd_pub = pub_node.create_publisher(
+                CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
+            pub_node.create_subscription(
+                MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
+            pub_node.create_subscription(
+                PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
+            self._ros2.executor_tianyi.add_node(pub_node)
+            self._pub_node = pub_node
+            self._cmd_pub = cmd_pub
 
-        # Head actuators & feedback live on domain 0 (ctx_tianyi).
-        pub_node = Node("tianyi2_head_servo_pub", context=self._ros2.ctx_tianyi)
-        cmd_pub = pub_node.create_publisher(
-            CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
-        pub_node.create_subscription(
-            MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
-        pub_node.create_subscription(
-            PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
-        self._ros2.executor_tianyi.add_node(pub_node)
-
-        self._sub_node = sub_node
-        self._pub_node = pub_node
-        self._cmd_pub = cmd_pub
+        # Persistent domain-42 node; only the BridgedSubscription is created on
+        # start and destroyed on stop.
+        if self._sub_node is None:
+            self._sub_node = Node("tianyi2_head_servo_sub", context=self._ros2.ctx_core)
+        self._destroy_subscription(self._cmd_sub)
+        self._cmd_sub = self._sub_node.create_subscription(
+            String, topic, self._on_message, cmd_qos)
 
     def _close_ros(self):
-        sub_node, self._sub_node = self._sub_node, None
-        pub_node, self._pub_node = self._pub_node, None
-        self._cmd_pub = None
-        self._destroy_nodes(sub_node, pub_node)
+        cmd_sub, self._cmd_sub = self._cmd_sub, None
+        self._destroy_subscription(cmd_sub)
 
-    def _destroy_nodes(self, sub_node, pub_node):
-        if sub_node is not None:
+    def _destroy_subscription(self, sub):
+        if sub is None:
+            return
+        if hasattr(sub, "destroy"):
             try:
-                self._ros2.executor_core.remove_node(sub_node)
+                sub.destroy()
             except Exception:
                 pass
+        elif self._sub_node is not None:
             try:
-                sub_node.destroy_node()
+                self._sub_node.destroy_subscription(sub)
             except Exception:
                 pass
-        if pub_node is not None:
-            try:
-                self._ros2.executor_tianyi.remove_node(pub_node)
-            except Exception:
-                pass
-            try:
-                pub_node.destroy_node()
-            except Exception:
-                pass
+
+    def _start_watchdog(self):
+        self._watchdog_stop = threading.Event()
+        stop_ev = self._watchdog_stop
+
+        def _loop():
+            interval = WATCHDOG_MS / 2000.0
+            while not stop_ev.wait(interval):
+                self._tick()
+
+        thread = threading.Thread(target=_loop, name="tianyi-head-servo-wd", daemon=True)
+        self._watchdog_thread = thread
+        thread.start()
 
     # ── callbacks & control execution ────────────────────────────────────────
 
@@ -612,8 +639,10 @@ class HeadServoPlugin:
                 self._counts["accepted"] += 1
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
+                self._last = {"verdict": "DROPPED", "reason": outcome.reason or ""}
             else:
                 self._counts["rejected"] += 1
+                self._last = {"verdict": outcome.verdict.value.upper(), "reason": outcome.reason or ""}
                 if outcome.reason:
                     self._last_error = outcome.reason
 
@@ -650,11 +679,14 @@ class HeadServoPlugin:
         if self._dry_run:
             self._integrate_target(wy, wz, now, require_status=False)
             self._counts["dry_run_commands"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "DRY_RUN", "reason": ""}
             return
 
         err = self._safety_check(now)
         if err:
             self._last_error = err
+            self._last = {"verdict": "BLOCKED", "reason": err}
             self._counts["publish_errors"] += 1
             return
 
@@ -664,6 +696,8 @@ class HeadServoPlugin:
 
         # Zero velocity anchors target to actual angle; avoid spamming identical holds.
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
+            self._last_error = ""
+            self._last = {"verdict": "HOLD", "reason": "zero velocity"}
             return
 
         self._publish_head_pos(
@@ -744,9 +778,12 @@ class HeadServoPlugin:
             msg.cmds = cmds
             self._cmd_pub.publish(msg)
             self._counts["published"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "APPLIED", "reason": ""}
         except Exception as exc:
             self._counts["publish_errors"] += 1
             self._last_error = f"publish failed: {exc}"
+            self._last = {"verdict": "ERROR", "reason": self._last_error}
 
     def _hold(self):
         """Watchdog / pause / stop hold: anchor target to current head position."""
