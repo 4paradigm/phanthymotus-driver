@@ -101,6 +101,18 @@ plugins:
     enabled: true
   head_gesture:
     enabled: true
+  head_servo:
+    enabled: true
+    expected_hz: 15
+    max_wy: 0.6
+    max_wz: 1.0
+    angular_acceleration: 3.0
+    pitch_min_deg: -25.0
+    pitch_max_deg: 25.0
+    yaw_min_deg: -90.0
+    yaw_max_deg: 90.0
+    max_lead_deg: 8.0
+    dry_run: true  # First deployment inspects commands before enabling real head motion.
   arm:
     enabled: true
   arm_gesture:

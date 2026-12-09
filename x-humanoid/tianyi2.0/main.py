@@ -518,6 +518,14 @@ class TianyiDeviceBundle:
             self._plugins.append(self._loco_servo)
             print("[bundle] LocoServoPlugin loaded")
 
+        self._head_servo = None
+        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+            from head_servo import HeadServoPlugin
+            self._head_servo = HeadServoPlugin(
+                plugins_cfg["head_servo"], namespace, ros2)
+            self._plugins.append(self._head_servo)
+            print("[bundle] HeadServoPlugin loaded")
+
     # 核心插件始终自动启动，其余等 MCP action:start 触发（懒启动）
     _ALWAYS_START = {
         'StatePlugin', 'AsrPlugin', 'RemoteStatePlugin', 'TtsPlugin',
@@ -599,6 +607,22 @@ class TianyiDeviceBundle:
                             and isinstance(api, dict) and not api.get("error")):
                         self._base_owner = ""
                 return result
+        head_servo = self._head_servo
+        head_motions = {
+            "head": {"move_pos", "look_at"},
+            "head_gesture": {"nod", "shake", "scan", "tilt", "reset"},
+        }
+        if (head_servo is not None
+                and action in head_motions.get(tool_name, set())
+                and head_servo.reserves_head()):
+            return {
+                "state": "error",
+                "owner": "head_servo",
+                "error": (
+                    "head_servo reserves the head for velocity following; "
+                    f"pause/stop head_servo before {tool_name}.{action}"
+                ),
+            }
         return self._dispatch(tool_name, args)
 
     def _base_motion_problem(self) -> str:
