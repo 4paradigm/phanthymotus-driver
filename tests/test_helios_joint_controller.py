@@ -336,7 +336,7 @@ def test_native_load_without_confirmed_ownership_never_marks_a_queue_submitted(l
     asyncio.run(check())
 
 
-def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(monkeypatch):
+def test_controller_releases_nonpreemptive_session_before_switching_arms(monkeypatch):
     monkeypatch.delenv("HELIOS_INEX_NATIVE_MOTION", raising=False)
     assert InexJointController("ws://127.0.0.1:8888/ws").native
     monkeypatch.setenv("HELIOS_INEX_NATIVE_MOTION", "0")
@@ -344,18 +344,22 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(mo
     async def check():
         requests = []
         heartbeat = asyncio.Event()
+        owner = None
 
         async def handler(request):
+            nonlocal owner
             socket = web.WebSocketResponse()
             await socket.prepare(request)
 
             async def send_state():
                 while True:
                     for topic, payload in (
-                        (SYSTEM, {"state": 1, "powered_mask": 1}),
-                        (PLAN, {"global_active": 0, "left_arm": {"planner_state": 0, "plan_mode": 3}}),
+                        (SYSTEM, {"state": 1, "powered_mask": 3}),
+                        (PLAN, {"global_active": 0, "left_arm": {"planner_state": 0, "plan_mode": 3},
+                                "right_arm": {"planner_state": 0, "plan_mode": 3}}),
                         (ESTOP, {"estop_active": 0}),
-                        (JOINT, {"pos": {"left_arm": [0] * 7}, "vel": {"left_arm": [0] * 7}}),
+                        (JOINT, {"pos": {"left_arm": [0] * 7, "right_arm": [0] * 7},
+                                 "vel": {"left_arm": [0] * 7, "right_arm": [0] * 7}}),
                     ):
                         await socket.send_json({"method": topic, "params": payload})
                     await asyncio.sleep(0.05)
@@ -364,13 +368,26 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(mo
             try:
                 async for message in socket:
                     data = message.json()
-                    requests.append((data["method"], data["params"]))
-                    if "id" in data:
-                        result = {"ok": True} if data["method"] == "session/heartbeat" else {"mine": True}
-                        await socket.send_json({"id": data["id"], "result": result})
-                    if data["method"] == "session/status":
+                    method = data["method"]
+                    requests.append((method, data["params"]))
+                    if "id" not in data:
+                        continue
+                    if method == "session/acquire":
+                        if owner is not None:
+                            await socket.send_json({"id": data["id"], "error": {
+                                "code": -32000, "message": "iNex control is already owned"}})
+                            continue
+                        owner = socket
+                    if method == "session/release":
+                        assert owner is socket
+                        owner = None
+                        await socket.send_json({"method": "session/control", "params": {"mine": False}})
+                    reply = {"mine": owner is socket}
+                    await socket.send_json({"id": data["id"], "result": reply})
+                    if method == "session/status" and owner is socket:
                         heartbeat.set()
             finally:
+                # A disconnect alone leaves the global lease held until expiry.
                 publisher.cancel()
                 await asyncio.gather(publisher, return_exceptions=True)
             return socket
@@ -385,18 +402,26 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(mo
         control = InexJointController(f"ws://127.0.0.1:{port}/ws")
         assert not control.native
         try:
-            await asyncio.to_thread(control.acquire, "left")
-            try:
-                sample = await asyncio.to_thread(control.feedback, "left")
-                assert sample.state == "idle"
-                await asyncio.wait_for(heartbeat.wait(), 2)
-            finally:
-                await asyncio.to_thread(control.release, "left")
+            for side in ("right", "left"):
+                heartbeat.clear()
+                await asyncio.to_thread(control.acquire, side)
+                try:
+                    sample = await asyncio.to_thread(control.feedback, side)
+                    assert sample.state == "idle"
+                    await asyncio.wait_for(heartbeat.wait(), 2)
+                finally:
+                    await asyncio.to_thread(control.release, side)
         finally:
             await runner.cleanup()
-        assert requests[0][0] == "subscribe"
-        assert requests[1] == ("session/acquire", {"name": "Motus Helios Joint Move", "force": False})
-        assert {name for name, _ in requests} == {"subscribe", "session/acquire", "session/heartbeat", "session/status"}
+        acquire = ("session/acquire", {"name": "Motus Helios Joint Move", "force": False})
+        release = ("session/release", {})
+        assert [request for request in requests if request[0] in ("session/acquire", "session/release")] == [
+            acquire, release, acquire, release,
+        ]
+        for idx, request in enumerate(requests):
+            if request == release:
+                assert requests[idx + 1] == ("session/status", {})
+        assert owner is None
         assert control._session is None
 
     asyncio.run(check())

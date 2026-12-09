@@ -156,6 +156,21 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual([command[:2] for command in self.control.commands],
                          [("acquire", "right"), ("move", "right"), ("stop", "right"), ("release", "right")])
 
+    def test_reset_does_not_move_left_when_right_lease_release_is_unconfirmed(self):
+        release = self.control.release
+
+        def reject_release(side):
+            release(side)
+            raise RuntimeError("cannot confirm iNex control lease was released")
+
+        self.control.release = reject_release
+        self.control.arrive.set()
+        receipt = self.call("reset", confirm_move=True)
+        self.assertEqual(self.result(receipt, "error")["reason"], "cannot confirm iNex control lease was released")
+        self.assertEqual([command[:2] for command in self.control.commands],
+                         [("acquire", "right"), ("move", "right"), ("release", "right")])
+        self.assertIsNone(self.card._side)
+
     def test_reset_interrupt_hook_stops_left_arm_after_right_has_finished(self):
         move = self.control.move
         left_submitted = threading.Event()

@@ -57,6 +57,7 @@ class JointController(Protocol):
     pause/resume, and reject native operations the installed SDK cannot implement.
     All methods, including feedback and release, must have bounded I/O. Feedback
     must distinguish new samples and correlate them with the submitted task.
+    Release closes the local session even if relinquishing ownership fails.
     """
 
     def acquire(self, side: str) -> None: ...
@@ -319,10 +320,12 @@ class HeliosJointMove:
         raise TimeoutError("did not receive fresh feedback confirming the requested terminal state")
 
     def _release(self, side):
-        self.control.release(side)
-        with self._lock:
-            self._side = self._target = self._paused_id = self._motion_id = None
-            self._needs_stop = False
+        try:
+            self.control.release(side)
+        finally:
+            with self._lock:
+                self._side = self._target = self._paused_id = self._motion_id = None
+                self._needs_stop = False
 
     def _stop_owned(self, side, cancel):
         # Once stopping has been requested, never allow the old task to resume,

@@ -154,12 +154,23 @@ class InexSession:
             self.keepalive.cancel()
             await asyncio.gather(self.keepalive, return_exceptions=True)
         if self.client is not None:
-            if self.socket is not None:
+            try:
+                if self.owned:
+                    # The HMI can retain an orphaned lease after a disconnect.
+                    # A release notification can arrive before the RPC reply.
+                    self.owned = False
+                    await self.rpc("session/release", {}, lease=False)
+                    status = await self.rpc("session/status", {}, lease=False)
+                    if status.get("mine") is not False:
+                        raise RuntimeError("cannot confirm iNex control lease was released")
+            finally:
                 try:
-                    await asyncio.wait_for(self.socket.close(), 1)
+                    if self.socket is not None:
+                        await asyncio.wait_for(self.socket.close(), 1)
                 except asyncio.TimeoutError:
                     pass
-            await self.client.close()
+                finally:
+                    await self.client.close()
 
     async def heartbeat(self):
         try:
@@ -440,8 +451,11 @@ class InexJointController:
 
         try:
             self._wait(open_session(), 17)
-        except Exception:
-            self.release(side)
+        except Exception as exc:
+            try:
+                self.release(side)
+            except Exception as release_error:
+                raise exc from release_error
             raise
 
     def _wait(self, coroutine, timeout):
@@ -491,7 +505,7 @@ class InexJointController:
             raise RuntimeError("cannot release a different iNex arm session")
         try:
             if self._session is not None:
-                self._wait(self._session.close(), 4)
+                self._wait(self._session.close(), 10)
         finally:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=3)
