@@ -949,6 +949,27 @@ class StraightPlanTests(unittest.TestCase):
             self.assertTrue(plugin.localization_verified)
             self.assertIsNone(plugin.localization_target)
 
+    def test_static_localize_waits_for_initialpose_subscriber(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin
+        )
+        plugin.lock = threading.RLock()
+        plugin.mapping = False
+        plugin.active_map = "room"
+        plugin.grid = object()
+        plugin.static_map_mode = True
+        plugin.nav = None
+        plugin.config = {}
+        plugin._require_scan = lambda: None
+        plugin.initial_pose_pub = SimpleNamespace(
+            get_subscription_count=lambda: 0
+        )
+        plugin._wait_until = Mock(return_value=False)
+        with self.assertRaisesRegex(
+                RuntimeError, "localization subscriber"):
+            plugin._localize({"x": 0.0, "y": 0.0, "yaw": 0.0})
+        plugin._wait_until.assert_called_once()
+
     def test_static_load_reports_mapping_start_without_p0(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)

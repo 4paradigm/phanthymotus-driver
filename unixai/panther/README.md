@@ -258,7 +258,9 @@ manager units documented in [`deploy/localization/README.md`](deploy/localizatio
 Those units are packaged in the image for installation. The card sends mode
 switches to the host manager, but it does not install the units. Load the
 selected map through the card and wait for `localization_verified=true` before
-enabling navigation.
+enabling navigation. The localization seed is published only after
+`/initialpose` has an AMCL subscriber, so a fast map-server start cannot race
+ahead of the localization process.
 
 Navigation completion verifies Agent Core over HTTPS. For the default loopback
 endpoint, the driver trusts the self-signed certificate at
