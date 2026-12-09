@@ -1954,7 +1954,6 @@ class DepthCameraPlugin:
 
     def __init__(self, plugin_config, namespace, ros2):
         import os as _os
-        from uuid import uuid4 as _uuid4
 
         self._running = False
         self._namespace = namespace
@@ -1963,10 +1962,7 @@ class DepthCameraPlugin:
         self._topic = f"/{namespace}/camera/head/depth/visual_depth"
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
         self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
-        self._mount_epoch = _uuid4().hex
         self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
-        self._body_mount_matrix = plugin_config.get("body_mount_fixed_matrix")
-        self._body_mount_cache = (None, None)
         self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
@@ -2045,7 +2041,7 @@ class DepthCameraPlugin:
         from sensor_msgs.msg import CompressedImage as _CI
         if self._pub is None:
             self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
-        if self._body_mount is None and self._body_mount_matrix is None:
+        if self._body_mount is None:
             from head_body_mount import HeadBodyMountSource
             self._body_mount = HeadBodyMountSource(
                 self._sub_node, self._pub_node, self._body_mount_topic,
@@ -2288,11 +2284,7 @@ class DepthCameraPlugin:
             return None
         depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
         from common.camera_info import build
-        from head_depth_calibration import (
-            build_static_body_mount,
-            center_crop,
-            color_to_depth_map,
-        )
+        from head_depth_calibration import center_crop, color_to_depth_map
 
         frame_id = str(msg.header.frame_id)
         crop = center_crop(width, height)
@@ -2327,22 +2319,7 @@ class DepthCameraPlugin:
         declaration = None
         if output_camera is not None:
             target = "color" if registered else "depth"
-            if self._body_mount_matrix is not None:
-                if self._body_mount_cache[0] != frame_id:
-                    self._body_mount_cache = (
-                        frame_id,
-                        build_static_body_mount(
-                            self._namespace, frame_id,
-                            body_frame=self._body_frame,
-                            epoch=self._mount_epoch,
-                            matrix=self._body_mount_matrix,
-                        ),
-                    )
-                mount = self._body_mount_cache[1]
-            elif self._body_mount is not None:
-                mount = self._body_mount.declaration(frame_id)
-            else:
-                mount = None
+            mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
             vendor = {
                 "input_topic": "/ob_camera_head/depth/image_raw",
                 "frame_id": frame_id,
@@ -2397,6 +2374,7 @@ class DepthCameraPlugin:
                 "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
                 "source_geometry": dict(geometry) if geometry else None,
                 **({"camera_info": [declaration]} if declaration is not None else {}),
+                **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
                 "registration_to_color": "registered" if registered else "unknown",
                 "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
                                       if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),

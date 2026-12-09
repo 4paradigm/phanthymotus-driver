@@ -582,10 +582,10 @@ def test_calibrated_depth_declares_ground_projected_dynamic_body_mount(depth_plu
 
 
 def test_custom_body_frame_does_not_claim_ground_projected_origin():
-    import head_depth_calibration as cal
+    import head_body_mount as hbm
 
-    identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 1.3], [0., 0., 0., 1.]]
-    mount = cal.build_static_body_mount("tianyi", "depth_optical", body_frame="pelvis", matrix=identity)
+    src = hbm.HeadBodyMountSource(None, None, "/tianyi/camera/head/depth/body_mount", body_frame="pelvis")
+    mount = src.declaration("depth_optical")
     assert mount["parent_frame"] == "pelvis"
     assert "origin" not in mount
 
@@ -627,17 +627,7 @@ def test_start_returns_the_declaration_after_first_depth_only_publish(depth_plug
     assert result["registration_to_color"] == "unknown"
     assert result["camera_info"][0]["K"][0] == 370.
     assert result["camera_info"][0]["vendor"]["body_mount"]["origin"] == "ground_projected"
-
-
-def test_invalid_body_mount_fixed_matrix_omits_mount_declaration(depth_plugin):
-    plugin, _, _ = depth_plugin
-    plugin._body_mount_matrix = [[2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 1.5], [0., 0., 0., 1.]]
-    plugin._body_mount_cache = (None, None)
-    plugin._on_camera_info("depth", native_camera_info())
-    plugin._on_image(frame()[0])
-    plugin._publish_latest()
-    vendor = plugin.dispatch("info", {})["camera_info"][0]["vendor"]
-    assert "body_mount" not in vendor
+    assert result["body_mount_status"]["mode"] == "dynamic"
 
 
 def test_dynamic_body_mount_publishes_unavailable_then_available_before_depth(depth_plugin, monkeypatch):
