@@ -235,20 +235,23 @@ class _BridgeSubscription:
         self._thread.join(timeout=1)
 
 
+def _configure_core_dds(profile, domain):
+    for name in ("ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT",
+                 "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS"):
+        os.environ.pop(name, None)
+    os.environ["ROS_DOMAIN_ID"] = str(domain)
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    if os.path.isfile(profile):
+        os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+
+
 def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
     try:
         from common import logsafe
         logsafe.install()
     except ImportError:
         pass
-    # This worker publishes/subscribes on Agent Core's local domain. The
-    # parent driver needs the robot Discovery Server, but this child must use
-    # the loopback profile's default discovery to find Agent Core.
-    os.environ.pop("ROS_DISCOVERY_SERVER", None)
-    os.environ["ROS_DOMAIN_ID"] = str(domain)
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    if os.path.isfile(profile):
-        os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    _configure_core_dds(profile, domain)
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -289,12 +292,7 @@ def _run(messages, profile, domain, lane):
         logsafe.install()
     except ImportError:
         pass
-    # Do not inherit the robot-domain Discovery Server into domain 42.
-    os.environ.pop("ROS_DISCOVERY_SERVER", None)
-    os.environ["ROS_DOMAIN_ID"] = str(domain)
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    if os.path.isfile(profile):
-        os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    _configure_core_dds(profile, domain)
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy

@@ -156,6 +156,7 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
 MOTION_PLAY_MAX_DURATION_MS = 600_000
 
 # 14 fixed arm joints (docs §7.1.4) — order matters, matches arm_joint_state.name.
+ARM_STATE_TOPIC = "/motion/control/arm_joint_state"
 ARM_JOINTS = {
     side: [f"{side}_{part}_joint" for part in (
         "shoulder_pitch", "shoulder_roll", "shoulder_yaw",
@@ -478,7 +479,7 @@ class RpcClient:
         # callers from treating the rejection as success (e.g. motion_play must
         # not arm its completion worker and later report completed for a motion
         # the robot never started).
-        if not _header_ok(response):
+        if not _header_ok(response) and not _arm_compliance_reply_ok(service, method, response):
             header = response.get("header") or {}
             message = header.get("msg") or header.get("message") or ""
             raise RpcError(
@@ -490,6 +491,18 @@ class RpcClient:
 def _header_ok(response: dict) -> bool:
     header = response.get("header") or {}
     return str(header.get("code", "0")) == "0"
+
+
+def _arm_compliance_reply_ok(service: str, method: str, response: dict) -> bool:
+    if service != "MotionControlMotionService" or response.get("state") != "CommonState_SUCCESS":
+        return False
+    header = response.get("header") or {}
+    expected = {
+        "EnableArmCompliance": ("enabled",),
+        "DisableArmCompliance": ("disabled",),
+        "CheckArmCompliance": ("enabled", "disabled"),
+    }
+    return str(header.get("code")) == "1" and header.get("msg") in expected.get(method, ())
 
 
 def _strip_prefix(value: str, prefix: str) -> str:
@@ -706,6 +719,7 @@ class A3Nodes:
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
+        self._sensor_qos = sensor_qos
         self.loco_odometry = None
         if config.get("plugins", {}).get("loco", {}).get("enabled"):
             try:
@@ -728,6 +742,7 @@ class A3Nodes:
         # exclusive group so it cannot serialize IMU/BMS/estop callbacks on
         # the robot executor's default group.
         self._joint_callback_group = MutuallyExclusiveCallbackGroup()
+        self._teach_callback_group = MutuallyExclusiveCallbackGroup()
         self._joint_skeleton_pub = self.core.create_publisher(
             String, _core_topic(namespace, "state/joints"), 5)
         self._joint_state_pub = self.core.create_publisher(
@@ -920,7 +935,7 @@ class A3Nodes:
                     Odometry, "/slam/localization/odometry", self._on_localization, sensor_qos)
 
         # -- joint / state streams (plain sensor_msgs types) --
-        mirror("arm_state", JointState, "/motion/control/arm_joint_state", "data/json")
+        mirror("arm_state", JointState, ARM_STATE_TOPIC, "data/json")
         mirror("hand_state", JointState, "/motion/control/hand_joint_state", "data/json")
         mirror("neck_state", JointState, "/motion/control/neck_joint_state", "data/json")
         mirror("waist_state", JointState, "/motion/control/waist_joint_state", "data/json")
@@ -1588,7 +1603,10 @@ class A3Nodes:
                     except Exception:
                         break
 
-            threading.Thread(target=hold, daemon=True).start()
+            worker = threading.Thread(target=hold, daemon=True)
+            if pub_attr == "arm_command_pub" and getattr(self, "teach", None):
+                self.teach.arm_workers.append(worker)
+            worker.start()
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -6289,4 +6307,20 @@ def build_plugins(config, namespace, ros2):
         plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace, controlled_spatial)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
+    if enabled("teach"):
+        from agibot.A3.teaching import Teach
+        teach_config = plugins_cfg["teach"]
+        preview_control_file = None
+        if nodes._jazzy_relay and teach_config.get("pause_camera_previews", False):
+            preview_control_file = os.environ.get("A3_RELAY_CONTROL_FILE",
+                                                  "/opt/phanthy-motus/data/a3-relay/active_streams")
+        nodes.teach = Teach(nodes, teach_config, ARM_JOINTS, ARM_JOINT_LIMITS,
+                            _joint_limit, _motion_gate, tool, action_schema, _acp_notify,
+                            preview_control_file=preview_control_file)
+        nodes.robot.create_subscription(nodes._JointState, ARM_STATE_TOPIC, nodes.teach.feedback,
+                                        nodes._sensor_qos, callback_group=nodes._teach_callback_group)
+        plugins["teach"] = nodes.teach
+        for name in ("arm_control", "motion_play", "skill_play"):
+            if name in plugins:
+                nodes.teach.guard(plugins[name])
     return plugins

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agibot.A3 import jazzy_relay
+from agibot.A3 import preview_pause
 
 
 class JazzyRelayPreflightTests(unittest.TestCase):
@@ -82,6 +83,78 @@ class MapCloudGateTests(unittest.TestCase):
                 self.assertFalse(jazzy_relay._map_cloud_active())
                 control.write_text("head_color\nmap_cloud\n", encoding="utf-8")
                 self.assertTrue(jazzy_relay._map_cloud_active())
+
+    def test_preview_pause_keeps_map_depth_work(self):
+        self.assertEqual(jazzy_relay._camera_work("chest_front_d457_depth", True, True), (False, True))
+        self.assertEqual(jazzy_relay._camera_work("chest_front_d457_depth", True, False), (False, False))
+        self.assertEqual(jazzy_relay._camera_work("chest_front_d457_rgb", True, True), (False, False))
+        self.assertEqual(jazzy_relay._camera_work("chest_front_d457_rgb", False, True), (True, False))
+
+    def test_pause_detaches_preview_inputs_and_preserves_map_depth_reader(self):
+        depth = "chest_front_d457_depth"
+        rgb = "chest_front_d457_rgb"
+        inputs = {depth: f"/camera/{depth}", rgb: f"/camera/{rgb}"}
+        subscriptions = {}
+        detached = []
+
+        def subscribe(key):
+            return key, object()
+
+        def unsubscribe(handle):
+            detached.append(handle[0])
+            return True
+
+        with patch.object(jazzy_relay, "CAMERAS", inputs):
+            sync = jazzy_relay._sync_camera_subscriptions
+            sync(subscriptions, jazzy_relay._camera_inputs(False, True), subscribe, unsubscribe)
+            original_depth = subscriptions[depth]
+            sync(subscriptions, jazzy_relay._camera_inputs(True, True), subscribe, unsubscribe)
+            self.assertEqual(subscriptions, {depth: original_depth})
+            self.assertEqual(detached, [rgb])
+            sync(subscriptions, jazzy_relay._camera_inputs(False, True), subscribe, unsubscribe)
+            self.assertEqual(set(subscriptions), {depth, rgb})
+            self.assertIs(subscriptions[depth], original_depth)
+            sync(subscriptions, jazzy_relay._camera_inputs(True, False), subscribe, unsubscribe)
+            self.assertEqual(subscriptions, {})
+
+    def test_preview_pause_waits_for_encodes_then_expires_without_renewal(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(preview_pause.time, "monotonic_ns") as clock:
+            control = Path(folder) / "active_streams"
+            original = "head_left_fisheye\nmap_cloud\n"
+            control.write_text(original, encoding="utf-8")
+            pause = preview_pause.RecordingPreviewPause(control, "first")
+            relay = preview_pause.PreviewPauseRelay(control)
+            clock.return_value = 1_000_000_000
+            pause.renew()
+            token = relay.active_token()
+            self.assertEqual(token, "first")
+            relay.acknowledge(token, previews_in_flight=1)
+            self.assertFalse(pause.ack.exists())
+            relay.acknowledge(token, previews_in_flight=0)
+            self.assertEqual(pause.ack.read_text(encoding="utf-8").strip(), "first")
+            clock.return_value += preview_pause.RENEW_NS
+            pause.renew()
+            clock.return_value += preview_pause.LEASE_NS - 1
+            self.assertEqual(relay.active_token(), "first")
+            clock.return_value += 1
+            self.assertIsNone(relay.active_token())
+            self.assertEqual(control.read_text(encoding="utf-8"), original)
+
+    def test_releasing_an_older_token_preserves_current_pause(self):
+        with tempfile.TemporaryDirectory() as folder:
+            control = Path(folder) / "active_streams"
+            first = preview_pause.RecordingPreviewPause(control, "first")
+            current = preview_pause.RecordingPreviewPause(control, "current")
+            relay = preview_pause.PreviewPauseRelay(control)
+            first.renew()
+            current.renew()
+            first.release()
+            token = relay.active_token()
+            self.assertEqual(token, "current")
+            relay.acknowledge(token, previews_in_flight=0)
+            self.assertEqual(current.ack.read_text(encoding="utf-8").strip(), "current")
+            current.release()
+            self.assertIsNone(relay.active_token())
 
 
 def test_record_profiles_are_clamped_and_expire(tmp_path, monkeypatch):

@@ -223,6 +223,7 @@ FULL_PLUGINS = {
     "vision_capture": {"enabled": True},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "teach": {"enabled": True, "data_dir": "unused-teach-test-directory"},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
@@ -350,10 +351,10 @@ def run_concurrently(fn_a, fn_b):
 
 class ToolInventoryTests(unittest.TestCase):
     def test_robot_discovery_servers_in_deployed_service(self):
-        service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
+        service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text(encoding="utf-8"))
         settings = service["agibot-a3"]["environment"]
         self.assertEqual([s for s in settings if s.startswith("ROS_DISCOVERY_SERVER=")],
-                         ["ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811"])
+                         ["ROS_DISCOVERY_SERVER=${A3_ROBOT_DISCOVERY_SERVERS-10.42.10.10:11811;10.42.10.12:11811}"])
 
     def test_core_workers_clear_robot_discovery_before_ros_init(self):
         import domain_bridge
@@ -425,13 +426,40 @@ class ToolInventoryTests(unittest.TestCase):
         entry = next((item for item in env
                       if str(item).startswith("ROS_DISCOVERY_SERVER=")), None)
         self.assertEqual(entry,
-                         "ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811")
+                         "ROS_DISCOVERY_SERVER=${A3_ROBOT_DISCOVERY_SERVERS-10.42.10.10:11811;10.42.10.12:11811}")
 
     def test_host_relay_uses_materialized_constrained_profile(self):
         script = (DEVICE_DIR / "jazzy_relay.sh").read_text(encoding="utf-8")
         self.assertIn("HOST_PROFILE=$ROOT/dds-profile.xml", script)
         self.assertIn("cp /work/agibot/A3/dds-profile.xml \"$HOST_PROFILE\"", script)
         self.assertIn("export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/data/a3-relay/dds-profile.xml", script)
+
+    def test_deployment_configures_robot_discovery_servers(self):
+        fragment = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+        environment = dict(entry.split("=", 1) for entry in fragment["agibot-a3"]["environment"])
+        self.assertEqual(environment["ROS_DISCOVERY_SERVER"],
+                         "${A3_ROBOT_DISCOVERY_SERVERS-10.42.10.10:11811;10.42.10.12:11811}")
+        self.assertEqual(environment["ROS_SUPER_CLIENT"], "TRUE")
+        self.assertEqual(environment["ROS_AUTOMATIC_DISCOVERY_RANGE"], "SYSTEM_DEFAULT")
+
+    def test_core_bridge_keeps_discovery_on_its_local_profile(self):
+        from agibot.A3.domain_bridge import _configure_core_dds
+
+        robot_env = {
+            "ROS_DISCOVERY_SERVER": "10.42.10.10:11811;10.42.10.12:11811",
+            "ROS_SUPER_CLIENT": "TRUE",
+            "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT",
+            "ROS_STATIC_PEERS": "10.42.10.12",
+            "FASTRTPS_DEFAULT_PROFILES_FILE": "/work/agibot/A3/dds-profile.xml",
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, robot_env):
+            profile = Path(directory) / "dds-local.xml"
+            profile.touch()
+            _configure_core_dds(str(profile), 42)
+            self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
+            self.assertEqual(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"], str(profile))
+            for name in robot_env.keys() - {"FASTRTPS_DEFAULT_PROFILES_FILE"}:
+                self.assertNotIn(name, os.environ)
 
     def test_core_bridge_does_not_create_parent_domain_42_node(self):
         class FakeBridge:
@@ -825,6 +853,8 @@ class StartStopLifecycleTests(unittest.TestCase):
             result = plugin.dispatch(action, {"_tool_name": tool_name})
             self.assertIsInstance(result, dict, f"{tool_name}.dispatch({action!r}) must return a dict")
             self.assertIn("state", result, f"{tool_name}.dispatch({action!r}) must report a state")
+            if tool_name == "teach":
+                self.assertEqual(result, {"state": "ready" if action == "start" else "idle"})
 
         for topic, pub in nodes.robot.publishers.items():
             self.assertEqual(
@@ -3227,6 +3257,35 @@ class RpcDispatchTests(unittest.TestCase):
         (url, _), = self.transport.calls_to("MotionControlMotionService", "EnableArmCompliance")
         self.assertIn("10.42.10.12:56322", url)
 
+    def test_arm_compliance_accepts_vendor_success_with_code_one(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        service = "MotionControlMotionService"
+        for action, method, state in (
+            ("compliance_enable", "EnableArmCompliance", "enabled"),
+            ("compliance_disable", "DisableArmCompliance", "disabled"),
+            ("compliance_check", "CheckArmCompliance", "enabled"),
+            ("compliance_check", "CheckArmCompliance", "disabled"),
+        ):
+            with self.subTest(method=method, state=state):
+                reply = {"header": {"code": "1", "msg": state}, "state": "CommonState_SUCCESS"}
+                self.transport.responses[f"{service}/{method}"] = reply
+                self.assertEqual(arm.dispatch(action, {}), reply)
+
+    def test_arm_compliance_still_rejects_ambiguous_or_failed_code_one(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        service = "MotionControlMotionService"
+        for action, method, message, state in (
+            ("compliance_check", "CheckArmCompliance", "enabled", "CommonState_FAILURE"),
+            ("compliance_check", "CheckArmCompliance", "unknown", "CommonState_SUCCESS"),
+            ("compliance_disable", "DisableArmCompliance", "enabled", "CommonState_SUCCESS"),
+        ):
+            with self.subTest(method=method, message=message, state=state):
+                self.transport.responses[f"{service}/{method}"] = {
+                    "header": {"code": "1", "msg": message}, "state": state,
+                }
+                with self.assertRaises(device.RpcError):
+                    arm.dispatch(action, {})
+
     # -- ADU controlled_spatial (mapping + navigation + relocalization + map query) --
 
     def _localized_spatial(self, map_id):
@@ -4408,6 +4467,23 @@ class MirrorStreamTests(unittest.TestCase):
         payload = json.loads(out.data)
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
+
+    def test_teach_reads_arm_feedback_independently_of_mirror(self):
+        teach = find_plugin(self.plugins, "teach")
+        callbacks = [callback for topic, callback in self.nodes.robot.subscriptions
+                     if topic == "/motion/control/arm_joint_state"]
+        self.assertIn(teach.feedback, callbacks)
+        self.assertNotEqual(self._callback("/motion/control/arm_joint_state"), teach.feedback)
+        msg = FakeMsg()
+        msg.name = list(reversed(teach.names))
+        msg.position = [0.01 * index for index in reversed(range(len(teach.names)))]
+        msg.position[msg.name.index("right_shoulder_roll_joint")] = -0.1
+        msg.header.stamp.sec = 100
+        msg.header.stamp.nanosec = 0
+        teach_callback = callbacks[callbacks.index(teach.feedback)]
+        teach_callback(msg)
+        self.assertEqual(teach.fresh(), list(reversed(msg.position)))
+        self.assertEqual(self.nodes.core.publishers["/test_ns/arm_state"].published, [])
 
     def test_battery_and_estop_cached_state_republish_is_limited_to_1hz(self):
         timers = self.nodes.robot.timers

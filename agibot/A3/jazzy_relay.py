@@ -19,6 +19,11 @@ import threading
 import time
 import zlib
 
+if __package__:
+    from .preview_pause import PreviewPauseRelay
+else:
+    from preview_pause import PreviewPauseRelay
+
 try:
     from common import logsafe
 except ImportError:
@@ -78,16 +83,6 @@ PROFILE_LIMITS = {
 }
 
 
-def _active_streams():
-    """Return every configured stream.
-
-    Camera DDS subscriptions are intentionally process-lifetime resources.
-    Frontend card lifecycle events are not reliable across reconnects and
-    must never tear down a raw subscription or leave a camera with one frame.
-    """
-    return set(CAMERAS)
-
-
 def _map_cloud_active():
     """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
     try:
@@ -95,6 +90,23 @@ def _map_cloud_active():
             return any(line.strip() == "map_cloud" for line in handle)
     except OSError:
         return False
+
+
+def _camera_work(key, preview_paused, map_cloud):
+    return not preview_paused, map_cloud and key == "chest_front_d457_depth"
+
+
+def _camera_inputs(preview_paused, map_cloud):
+    return {key for key in CAMERAS if any(_camera_work(key, preview_paused, map_cloud))}
+
+
+def _sync_camera_subscriptions(subscriptions, wanted, subscribe, unsubscribe):
+    for key in subscriptions.keys() - wanted:
+        if not unsubscribe(subscriptions[key]):
+            raise RuntimeError(f"could not detach preview input {key}")
+        del subscriptions[key]
+    for key in wanted - subscriptions.keys():
+        subscriptions[key] = subscribe(key)
 
 
 def _read_profiles(now=None):
@@ -354,17 +366,17 @@ def _media_all():
     failure_lock = threading.Lock()
     pending = {key: None for key in CAMERAS}
     subscriptions = {}
-    subscriptions_lock = threading.Lock()
     pending_lock = threading.Lock()
     wake = threading.Condition(pending_lock)
     # The callback only replaces a pointer. JPEG work never runs in the DDS
     # callback, so a slow encoder cannot block discovery or state delivery.
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
-    # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
+    # ADU CPU. Keep a fresh latest-frame preview at a bounded default FPS per stream;
     # the one-slot pending map means this never accumulates latency.
-    # A recording profile may raise one stream's rate for the duration of a take.
     profiles = {}
-    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False}
+    active_state = {"keys": set(CAMERAS), "map_cloud": False, "preview_paused": False,
+                    "previews_in_flight": 0, "input_error": None}
+    preview_pause = PreviewPauseRelay(_control_file)
 
     def min_interval(key):
         return 1.0 / float((profiles.get(key) or {}).get("fps", DEFAULT_FPS))
@@ -379,27 +391,52 @@ def _media_all():
 
     worker_count = 3
 
-    def sync_subscriptions(active):
-        """Create the ten raw subscriptions once and keep them alive."""
-        with subscriptions_lock:
-            wanted = set(active)
-            for key in wanted - set(subscriptions):
-                topic = CAMERAS[key]
-                pub = publishers[key]
-                def push(msg, stream_key=key):
-                    try:
-                        received[stream_key] += 1
-                        if received[stream_key] == 1 or received[stream_key] % 300 == 0:
-                            print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
-                        with wake:
-                            if stream_key in active_state["keys"]:
-                                pending[stream_key] = msg
-                            wake.notify()
-                    except Exception as exc:
-                        log_frame_failure(stream_key, exc)
-                subscriptions[key] = node.create_subscription(Image, topic, push, qos,
-                                                               callback_group=group)
-                print(f"[relay] raw subscription enabled key={key}", flush=True)
+    def subscribe_camera(key):
+        def push(msg):
+            try:
+                received[key] += 1
+                if received[key] == 1 or received[key] % 300 == 0:
+                    print(f"[relay] input received key={key} count={received[key]}", flush=True)
+                with wake:
+                    if key in active_state["keys"]:
+                        pending[key] = msg
+                        wake.notify()
+            except Exception as exc:
+                log_frame_failure(key, exc)
+
+        subscription = node.create_subscription(Image, CAMERAS[key], push, qos, callback_group=group)
+        print(f"[relay] raw subscription enabled key={key}", flush=True)
+        return subscription
+
+    def refresh_camera_inputs():
+        nonlocal profiles
+        requested_profiles = _read_profiles()
+        token = preview_pause.active_token()
+        paused = token is not None
+        map_cloud = projector is not None and _map_cloud_active()
+        wanted = _camera_inputs(paused, map_cloud)
+        with wake:
+            profiles = requested_profiles
+            changed = paused != active_state["preview_paused"]
+            active_state.update(keys=wanted, map_cloud=map_cloud, preview_paused=paused)
+            for key in pending.keys() - wanted:
+                pending[key] = None
+            wake.notify_all()
+        try:
+            _sync_camera_subscriptions(subscriptions, wanted, subscribe_camera, node.destroy_subscription)
+        except Exception as exc:
+            if str(exc) != active_state["input_error"]:
+                active_state["input_error"] = str(exc)
+                print(f"[relay] camera input change failed: {exc}", flush=True)
+            return
+        active_state["input_error"] = None
+        if changed:
+            print(f"[relay] camera previews {'paused' if paused else 'resumed'} "
+                  f"raw_inputs={len(subscriptions)}", flush=True)
+        if paused:
+            with wake:
+                in_flight = active_state["previews_in_flight"]
+            preview_pause.acknowledge(token, in_flight)
 
     def worker(worker_index):
         keys = [key for index, key in enumerate(CAMERAS) if index % worker_count == worker_index]
@@ -409,21 +446,18 @@ def _media_all():
                 stream_key = None
                 while msg is None and rclpy.ok():
                     now = time.monotonic()
-                    if now - active_state["checked"] >= 0.25:
-                        # The control file is intentionally polled at low rate;
-                        # DDS callbacks stay non-blocking and frame freshness is
-                        # still bounded by one preview interval.
-                        active_state["keys"] = _active_streams()
-                        active_state["map_cloud"] = _map_cloud_active()
-                        active_state["checked"] = now
-                        profiles.clear()
-                        profiles.update(_read_profiles(now=time.time()))
-                        sync_subscriptions(active_state["keys"])
                     for key in keys:
                         if (key in active_state["keys"] and pending[key] is not None
                                 and now - last_emit[key] >= min_interval(key)):
+                            encode_preview, project_depth = _camera_work(
+                                key, active_state["preview_paused"], active_state["map_cloud"])
+                            if not encode_preview and not project_depth:
+                                continue
                             stream_key, msg = key, pending[key]
                             pending[key] = None
+                            if encode_preview:
+                                profile = _profile_or_default(profiles, key)
+                                active_state["previews_in_flight"] += 1
                             break
                     if msg is None:
                         wake.wait(timeout=0.02)
@@ -431,10 +465,11 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
+                if project_depth:
                     projector.observe("depth", msg)
-                output = _encode_image(msg, stream_key,
-                                       _profile_or_default(profiles, stream_key))
+                if not encode_preview:
+                    continue
+                output = _encode_image(msg, stream_key, profile)
                 if output is not None:
                     emitted[stream_key] += 1
                     if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
@@ -450,6 +485,11 @@ def _media_all():
                               f"bytes={len(output.data)}", flush=True)
             except Exception as exc:
                 log_frame_failure(stream_key, exc)
+            finally:
+                if encode_preview:
+                    with wake:
+                        active_state["previews_in_flight"] -= 1
+                        wake.notify_all()
 
     publishers = {}
     for key, topic in CAMERAS.items():
@@ -457,7 +497,8 @@ def _media_all():
         pub = node.create_publisher(CompressedImage, output_topic, qos)
         publishers[key] = pub
         print(f"[relay] Jazzy input available key={key} topic={output_topic} domain=232", flush=True)
-    sync_subscriptions(active_state["keys"])
+    refresh_camera_inputs()
+    node.create_timer(0.25, refresh_camera_inputs)
     for worker_index in range(worker_count):
         threading.Thread(target=worker, args=(worker_index,), daemon=True,
                          name=f"a3-camera-encoder-{worker_index}").start()
