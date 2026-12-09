@@ -11,6 +11,12 @@ CALLBACK_PREFIX = "/fanshi/callback/"
 MAX_CALLBACK_BYTES = 256 * 1024
 
 
+def parse_group_id(value):
+    if not re.fullmatch(r"[0-9]{1,20}", str(value)) or int(value) <= 0:
+        raise ValueError("群 ID 必须是正整数。")
+    return int(value)
+
+
 def _decode64(value):
     return base64.b64decode(value + b"=" * (-len(value) % 4), altchars=b"-_", validate=True)
 

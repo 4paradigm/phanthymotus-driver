@@ -19,8 +19,9 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import action_schema, resolve_namespace, tool
 from frontdesk import FrontDesk, FrontDeskError
+from fanshi_message_receive import FanshiMessageReceivePlugin
 from fanshi_message_send import FanshiMessageSendPlugin
 
 
@@ -37,10 +38,16 @@ _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
 
 
-def build_plugins(config: dict) -> list:
+def build_plugins(config: dict, node=None) -> list:
     plugins = config.get("plugins", {})
+    send_config = plugins.get("fanshi_message_send", {})
+    receive_config = plugins.get("fanshi_message_receive", {})
+    if not any(receive_config.values()):
+        # Read the old combined YAML binding when no sensor settings are supplied.
+        receive_config = send_config
     return [VisitorBadgePlugin(plugins.get("visitor_badge", {})),
-            FanshiMessageSendPlugin(plugins.get("fanshi_message_send", {}))]
+            FanshiMessageSendPlugin(send_config),
+            FanshiMessageReceivePlugin(receive_config, resolve_namespace(config), node)]
 
 
 class VisitorBadgePlugin:

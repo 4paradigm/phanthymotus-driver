@@ -12,3 +12,4 @@ build_context_extras:
 cards:
   - { name: visitor_badge, type: actuator }
   - { name: fanshi_message_send, type: actuator }
+  - { name: fanshi_message_receive, type: sensor }

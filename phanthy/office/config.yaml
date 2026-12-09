@@ -7,7 +7,9 @@ plugins:
     # These defaults do not enable sending; config + start are required.
     webhook_url: ""
     group_id: ""
-    # Optional inbound binding, unique to this robot's group bot.
+  fanshi_message_receive:
+    # Inbound binding, unique to this robot's group bot.
+    group_id: ""
     robot_account: ""
     callback_key: ""
     encoding_aes_key: ""

@@ -10,23 +10,29 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-CALLBACK_SPEC = importlib.util.spec_from_file_location("fanshi_callback", ROOT / "phanthy/office/fanshi_callback.py")
-callback = importlib.util.module_from_spec(CALLBACK_SPEC)
-CALLBACK_SPEC.loader.exec_module(callback)
-callback = sys.modules.setdefault("fanshi_callback", callback)
-SPEC = importlib.util.spec_from_file_location(
-    "office_fanshi_under_test",
-    ROOT / "phanthy/office/fanshi_message_send.py")
-card = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(card)
+DRIVER = ROOT / "phanthy" / "office"
+
+
+def load_module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, DRIVER / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+callback = sys.modules.setdefault("fanshi_callback", load_module("fanshi_callback", "fanshi_callback.py"))
+sys.modules.setdefault("fanshi_http", load_module("fanshi_http", "fanshi_http.py"))
+card = load_module("office_fanshi_under_test", "fanshi_message_send.py")
+sensor = load_module("office_fanshi_sensor_under_test", "fanshi_message_receive.py")
 GOOD = (200, b'{"errcode":0,"errmsg":"ok","data":{"fail":{}}}')
 BAD_GROUP = (200, b'{"errcode":0,"data":{"fail":{"123456":40000}}}')
 PNG = base64.b64decode(
@@ -298,11 +304,11 @@ class SplitSendTests(unittest.TestCase):
         tool = self.plugin.get_tool()
         self.assertEqual(tool["name"], "fanshi_message_send")
         self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"],
-                         ["send", "receive", "result", "config", "start", "stop", "info"])
+                         ["send", "result", "config", "start", "stop", "info"])
         self.assertEqual(tool["inputSchema"]["properties"]["image_path"]["uploadTo"], "mcp")
         self.assertEqual(tool["inputSchema"]["x-completion"]["actions"], ["send"])
         self.assertEqual(tool["inputSchema"]["x-action-params"]["config"]["params"],
-                         ["webhook_url", "group_id", "robot_account", "callback_key", "encoding_aes_key"])
+                         ["webhook_url", "group_id"])
 
     def test_yaml_configuration_still_requires_explicit_start(self):
         plugin = card.FanshiMessageSendPlugin(self.config)
@@ -361,24 +367,17 @@ class SplitSendTests(unittest.TestCase):
 
 def load_office():
     """Load the real Office entry point without affecting other device imports."""
-    driver = ROOT / "phanthy" / "office"
-
-    def load(name, filename):
-        spec = importlib.util.spec_from_file_location(name, driver / filename)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-    frontdesk = load("office_test_frontdesk", "frontdesk.py")
-    with patch.dict(sys.modules, {"frontdesk": frontdesk, "fanshi_message_send": card}):
-        device = load("office_test_device", "device.py")
+    frontdesk = load_module("office_test_frontdesk", "frontdesk.py")
+    with patch.dict(sys.modules, {"frontdesk": frontdesk, "fanshi_message_send": card,
+                                  "fanshi_message_receive": sensor}):
+        device = load_module("office_test_device", "device.py")
         with patch.dict(sys.modules, {"device": device}):
-            main = load("office_test_main", "main.py")
+            main = load_module("office_test_main", "main.py")
     return main, device, frontdesk
 
 
 class OfficeIntegrationTests(unittest.TestCase):
-    def test_real_office_mcp_routes_both_cards_and_uploads_to_sender(self):
+    def test_real_office_mcp_routes_three_cards_and_uploads_to_sender(self):
         from common import file_intake
         main, device, frontdesk = load_office()
         bundle = main.DriverBundle(device.build_plugins({}))
@@ -421,7 +420,7 @@ class OfficeIntegrationTests(unittest.TestCase):
 
             try:
                 tools = rpc("tools/list")["tools"]
-                self.assertEqual({t["name"] for t in tools}, {"visitor_badge", "fanshi_message_send"})
+                self.assertEqual({t["name"] for t in tools}, {"visitor_badge", "fanshi_message_send", "fanshi_message_receive"})
                 self.assertFalse(call("start")["ok"])
                 config = {"webhook_url": "https://example.invalid/hook?token=TEST_ONLY", "group_id": "123456"}
                 self.assertTrue(call("config", **config)["ok"])
@@ -484,7 +483,9 @@ class OfficeIntegrationTests(unittest.TestCase):
 
 
 class OfficeMCPTestCase(unittest.TestCase):
-    def setUp(self):
+    TOOL = "fanshi_message_send"
+
+    def setUp(self, node=None):
         # do_POST imports this module by name after load_office returns.
         module_name = "fanshi_message_send"
         if module_name in sys.modules:
@@ -493,7 +494,7 @@ class OfficeMCPTestCase(unittest.TestCase):
             self.addCleanup(sys.modules.pop, module_name)
         sys.modules[module_name] = card
         main, device, _ = load_office()
-        bundle = main.DriverBundle(device.build_plugins({}))
+        bundle = main.DriverBundle(device.build_plugins({"ros_namespace": "test_robot"}, node))
         self.bundle = bundle
         self.plugin = next(p for p in bundle.plugins if p.PREFIX == "fanshi_message_send")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
@@ -522,9 +523,9 @@ class OfficeMCPTestCase(unittest.TestCase):
         finally:
             conn.close()
 
-    def call(self, action, headers=None, *, tool="fanshi_message_send", **args):
+    def call(self, action, headers=None, *, tool=None, **args):
         rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-               "params": {"name": tool, "arguments": {"action": action, **args}}}
+               "params": {"name": tool or self.TOOL, "arguments": {"action": action, **args}}}
         status, raw = self.http("POST", "/mcp", json.dumps(rpc).encode(), "application/json", headers)
         self.assertEqual(status, 200)
         return json.loads(json.loads(raw)["result"]["content"][0]["text"])
@@ -607,8 +608,14 @@ class SendOnlyAccessTests(OfficeMCPTestCase):
 
 
 class GroupReceiveTests(OfficeMCPTestCase):
+    TOOL = "fanshi_message_receive"
+
     def setUp(self):
-        super().setUp()
+        self.node = Mock()
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            super().setUp(self.node)
+        self.receiver = next(p for p in self.bundle.plugins if p.PREFIX == self.TOOL)
+        self.publish = self.node.create_publisher.return_value.publish
         # Callbacks announce new messages to Agent Core; keep that offline here.
         self.notified = []
         self.notify_lock = threading.Condition()
@@ -618,7 +625,7 @@ class GroupReceiveTests(OfficeMCPTestCase):
                 self.notified.append(event)
                 self.notify_lock.notify_all()
 
-        patcher = patch.object(card, "_notify_agent", side_effect=notify)
+        patcher = patch.object(sensor, "_notify_agent", side_effect=notify)
         self.notify = patcher.start()
         self.addCleanup(patcher.stop)
         self.config = self.settings(1)
@@ -631,9 +638,9 @@ class GroupReceiveTests(OfficeMCPTestCase):
         return list(self.notified)
 
     def drain_notifier(self):
-        thread = self.plugin._notifier_thread
+        thread = self.receiver._notifier_thread
         deadline = time.monotonic() + 3
-        while not self.plugin._notices.empty() and time.monotonic() < deadline:
+        while not self.receiver._notices.empty() and time.monotonic() < deadline:
             time.sleep(0.01)
         # The last dequeued item may still be in flight.
         time.sleep(0.05)
@@ -684,6 +691,35 @@ class GroupReceiveTests(OfficeMCPTestCase):
         for field in ("encoding_aes_key", "callback_key", "webhook_url"):
             self.assertNotIn(self.config[field], diagnostics)
 
+    def test_sensor_declares_topic_and_runs_without_starting_sender(self):
+        topic = "/test_robot/office/fanshi_message_receive"
+        definition = self.receiver.get_tool()
+        self.assertEqual(definition["type"], "sensor")
+        self.assertEqual(definition["topic_out"], [{"topic": topic, "format": "data/json"}])
+        self.node.create_publisher.assert_called_once_with(SimpleNamespace, topic, 10)
+        self.assertFalse(self.call("info")["ros_publishing"])
+        self.assertEqual(self.call("start")["state"], "running")
+        self.assertTrue(self.call("info")["ros_publishing"])
+        self.assertEqual(self.call("info", tool=card.FanshiMessageSendPlugin.PREFIX)["state"], "idle")
+        self.assertFalse(self.call("receive", tool=card.FanshiMessageSendPlugin.PREFIX)["ok"])
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.assertFalse(self.call("info")["ros_publishing"])
+
+    def test_sensor_settings_take_precedence_over_legacy_yaml_binding(self):
+        _, device, _ = load_office()
+        legacy = {"fanshi_message_send": self.config}
+        for receive_config, expected in (({}, self.config), (self.settings(2), self.settings(2))):
+            with self.subTest(account=expected["robot_account"]):
+                config = {"plugins": {**legacy, "fanshi_message_receive": receive_config}}
+                receiver = next(p for p in device.build_plugins(config) if p.PREFIX == self.TOOL)
+                self.assertIsNotNone(receiver.callback_binding(self.path(expected)))
+                self.assertEqual(receiver.dispatch("start", {})["state"], "running")
+
+    def test_container_hostname_starting_with_digit_has_valid_ros_topic(self):
+        receiver = sensor.FanshiMessageReceivePlugin({}, "3container")
+        self.assertEqual(receiver.get_tool()["topic_out"][0]["topic"],
+                         "/robot_3container/office/fanshi_message_receive")
+
     def test_five_bindings_own_their_webhook_and_inbox(self):
         with patch.object(card, "_post_json", return_value=GOOD) as post, patch.object(card, "_complete"):
             prev = None
@@ -692,6 +728,8 @@ class GroupReceiveTests(OfficeMCPTestCase):
                 with self.subTest(robot=n):
                     self.assertTrue(self.call("config", **cfg)["ok"])
                     self.assertTrue(self.call("start")["ok"])
+                    self.assertTrue(self.call("config", tool=card.FanshiMessageSendPlugin.PREFIX, **cfg)["ok"])
+                    self.assertTrue(self.call("start", tool=card.FanshiMessageSendPlugin.PREFIX)["ok"])
                     self.assertEqual(self.call("receive")["messages"], [])
                     raw = self.encrypted(cfg, self.event())
                     if prev:
@@ -705,9 +743,9 @@ class GroupReceiveTests(OfficeMCPTestCase):
                                       "from_userid": "tester", "text": "收到吗？", "text_truncated": False,
                                       "types": ["AT", "TEXT"]}])
                     self.assertEqual(self.call("receive", after_id=page["next_after_id"])["messages"], [])
-                    queued = self.call("send", text="reply", robot_account="other", group_id=1)
+                    queued = self.call("send", tool=card.FanshiMessageSendPlugin.PREFIX, text="reply", group_id=1)
                     self.plugin._worker_thread.join(2)
-                    self.assertEqual(self.call("result", action_id=queued["action_id"])["status"], "accepted")
+                    self.assertEqual(self.call("result", tool=card.FanshiMessageSendPlugin.PREFIX, action_id=queued["action_id"])["status"], "accepted")
                     self.assertEqual(post.call_args.args[0], cfg["webhook_url"])
                     self.assertEqual(post.call_args.args[1]["message"]["header"]["toid"], [815])
                     prev = cfg
@@ -726,7 +764,7 @@ class GroupReceiveTests(OfficeMCPTestCase):
 
     def test_only_addressed_robot_accepts_a_callback_in_a_shared_group(self):
         configs = [self.settings(n) for n in range(1, 6)]
-        robots = [card.FanshiMessageSendPlugin(cfg) for cfg in configs]
+        robots = [sensor.FanshiMessageReceivePlugin(cfg, "test_robot") for cfg in configs]
         for plugin in robots:
             self.assertTrue(plugin.dispatch("start", {})["ok"])
         for index, cfg in enumerate(configs):
@@ -744,18 +782,21 @@ class GroupReceiveTests(OfficeMCPTestCase):
 
     def test_bounded_cursor_and_reconfigure_while_callback_in_flight(self):
         self.call("start")
-        _, generation = self.plugin.callback_binding(self.path(self.config))
-        for n in range(card.INBOX_SIZE + 1):
-            self.assertEqual(self.plugin.accept_callback(generation, self.event(n)), 200)
-        self.assertEqual(self.call("receive", after_id="0")["status"], "cursor_expired")
-        page = self.call("receive", limit=2)
+        _, generation = self.receiver.callback_binding(self.path(self.config))
+        self.assertEqual(self.receiver.accept_callback(generation, self.event(0)), 200)
+        self.assertEqual(self.call("receive")["next_after_id"], "0")
+        for n in range(1, sensor.INBOX_SIZE + 1):
+            self.assertEqual(self.receiver.accept_callback(generation, self.event(n)), 200)
+        self.assertEqual(self.call("receive")["status"], "cursor_expired")
+        page = self.call("receive", after_id="", limit=2)
         self.assertEqual([item["message_id"] for item in page["messages"]], ["1", "2"])
         self.assertTrue(page["has_more"])
+        self.assertEqual(self.call("receive", limit=1)["next_after_id"], "3")
         self.assertFalse(self.call("receive", limit=-1)["ok"])
         self.assertEqual(self.call("stop")["state"], "idle")
         self.assertTrue(self.call("config", **self.settings(2))["ok"])
         self.call("start")
-        self.assertEqual(self.plugin.accept_callback(generation, self.event()), 503)
+        self.assertEqual(self.receiver.accept_callback(generation, self.event()), 503)
         self.assertEqual(self.call("receive")["messages"], [])
 
     def test_receive_auto_advances_without_an_explicit_after_id(self):
@@ -771,13 +812,12 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.assertEqual([m["message_id"] for m in second["messages"]], ["103"])
         self.assertEqual(self.call("receive")["messages"], [])
         # An explicit after_id still overrides the stored cursor, e.g. to resync.
-        self.assertEqual([m["message_id"] for m in self.call("receive", after_id="101")["messages"]],
-                         ["102", "103"])
+        self.assertEqual([m["message_id"] for m in self.call("receive", after_id="101", limit=1)["messages"]],
+                         ["102"])
         self.assertEqual(self.call("receive")["messages"], [],
                          "an explicit after_id must not move the auto cursor backwards")
         # Reconfiguring clears the inbox, so the auto cursor must not outlive it.
-        with patch.object(card, "_post_json", return_value=GOOD), patch.object(card, "_complete"):
-            self.assertTrue(self.call("config", **self.settings(2))["ok"])
+        self.assertTrue(self.call("config", **self.settings(2))["ok"])
         self.call("start")
         raw = self.encrypted(self.settings(2), self.event(201))
         self.assertEqual(self.http("POST", self.path(self.settings(2)), raw)[0], 200)
@@ -813,9 +853,11 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.drain_notifier()
         self.assertEqual(len(self.notified), 2, "a repeated callback must not start a second turn")
         self.assertEqual([e["payload"]["message_id"] for e in events], ["11", "12"])
+        self.assertEqual([json.loads(call.args[0].data) for call in self.publish.call_args_list],
+                         [event["payload"] for event in events])
         event = events[1]
         # Agent Core sends sources containing "message" to the main agent.
-        self.assertEqual(event["source"], "mcp:fanshi_message_send")
+        self.assertEqual(event["source"], "mcp:fanshi_message_receive")
         self.assertIn("message", event["source"])
         self.assertIn("/拍一张现场照片\n", event["text"])
         self.assertIn('at_userid="tester"', event["text"])
@@ -839,16 +881,18 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.drain_notifier()
         self.notify.assert_not_called()
         self.assertEqual([m["message_id"] for m in self.call("receive")["messages"]], ["21"])
+        self.publish.assert_called_once()
+        self.assertEqual(json.loads(self.publish.call_args.args[0].data)["message_id"], "21")
 
     def test_stop_before_delivery_drops_pending_announcement(self):
         self.call("start")
-        _, generation = self.plugin.callback_binding(self.path(self.config))
+        _, generation = self.receiver.callback_binding(self.path(self.config))
         with patch.object(card.threading.Thread, "start"):
-            self.assertEqual(self.plugin.accept_callback(generation, self.event(31)), 200)
+            self.assertEqual(self.receiver.accept_callback(generation, self.event(31)), 200)
         self.assertEqual(self.call("stop")["state"], "idle")
-        self.plugin._notifier_thread = None
+        self.receiver._notifier_thread = None
         self.call("start")
-        self.assertEqual(self.plugin.accept_callback(self.plugin._generation, self.event(32)), 200)
+        self.assertEqual(self.receiver.accept_callback(self.receiver._generation, self.event(32)), 200)
         events = self.wait_notified(1)
         self.drain_notifier()
         self.assertEqual([e["payload"]["message_id"] for e in self.notified], ["32"])
@@ -895,7 +939,8 @@ class AgentCoreEventTests(unittest.TestCase):
         return f"http://127.0.0.1:{server.server_port}", received
 
     def event(self):
-        return card._message_event("test_robot_1", {
+        return sensor._message_event({
+            "type": "fanshi_group_message", "robot_account": "test_robot_1",
             "message_id": "51", "group_id": "815", "from_userid": "tester", "text": "你好",
             "text_truncated": False, "types": ["AT", "TEXT"]})
 
@@ -905,22 +950,22 @@ class AgentCoreEventTests(unittest.TestCase):
         for token, expected in (("core-token", "Bearer core-token"), ("", None)):
             with self.subTest(token=token), patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
                     patch.object(file_intake, "access_token", return_value=token):
-                card._notify_agent(self.event())
+                sensor._notify_agent(self.event())
                 path, auth, body = received.pop()
                 self.assertEqual((path, auth), ("/api/event", expected))
-                self.assertEqual(body["source"], "mcp:fanshi_message_send")
+                self.assertEqual(body["source"], "mcp:fanshi_message_receive")
                 self.assertEqual(body["payload"]["text"], "你好")
 
     def test_rejects_non_loopback_core_and_error_status(self):
         from common import file_intake
         with patch.dict("os.environ", {"AGENT_CORE_URL": "https://192.0.2.1:15678"}):
             with self.assertRaises(ValueError):
-                card._notify_agent(self.event())
+                sensor._notify_agent(self.event())
         url, _ = self.serve(status=401)
         with patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
                 patch.object(file_intake, "access_token", return_value=""):
             with self.assertRaises(ValueError):
-                card._notify_agent(self.event())
+                sensor._notify_agent(self.event())
 
 
 class OfficeUploadTests(unittest.TestCase):

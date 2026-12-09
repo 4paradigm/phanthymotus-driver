@@ -5,23 +5,20 @@ import copy
 import json
 import os
 from pathlib import Path
-import queue
 import re
-import ssl
 import threading
 import time
 from typing import NamedTuple
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener
 from uuid import uuid4
 
-from fanshi_callback import Binding, group_message
+from fanshi_callback import parse_group_id
+from fanshi_http import agent_core, post_json as _post_json
 
 
 # Base64 must be strictly below 1,000,000 bytes: 4 * ceil(n / 3).
 MAX_IMAGE_BYTES = 749_997
-INBOX_SIZE = 128
 
 
 class _AcceptedSend(str):
@@ -38,7 +35,6 @@ class _AcceptedSend(str):
 class Settings(NamedTuple):
     webhook_url: str
     group_id: int
-    binding: Binding | None
 
 
 def _validate_image_bytes(filename, raw):
@@ -65,31 +61,11 @@ def validate_image_upload(filename, stream):
 
 
 def _reply(status, message, **extra):
-    result = {"ok": status in ("accepted", "queued", "sending", "ready", "idle", "configured", "received"),
+    result = {"ok": status in ("accepted", "queued", "sending", "ready", "idle", "configured"),
               "status": status, "message": message, **extra}
     if not result["ok"]:
         result.update(state="error", error=message)
     return result
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _post_json(url, payload, timeout=15, context=None):
-    handlers = [_NoRedirect()]
-    if context is not None:
-        handlers.append(HTTPSHandler(context=context))
-    opener = build_opener(*handlers)
-    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                      headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read(65_537)
-    except HTTPError as exc:
-        with exc:
-            return exc.code, exc.read(65_537)
 
 
 def _interpret(status, raw):
@@ -170,68 +146,9 @@ def _combine_results(parts):
     return result
 
 
-def _agent_core():
-    """Return the loopback Agent Core endpoint and its TLS context.
-
-    Only this local Core may be relaxed; Webhook TLS checks are never relaxed.
-    """
-    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    parsed = urlsplit(endpoint)
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
-        raise ValueError("ACP requires the local Agent Core endpoint")
-    context = None
-    if parsed.scheme == "https":
-        # The repository's loopback ACP endpoint uses a self-signed certificate.
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-    return endpoint, context
-
-
-def _message_event(account, message):
-    """Describe one inbound group message for the agent as an Agent Core event."""
-    sender = message["from_userid"]
-    text = message["text"].strip()
-    if message["text_truncated"]:
-        text += "（内容过长，已截断）"
-    return {
-        # Agent Core routes event sources containing "message" to the main agent
-        # (priority 1), so a group request starts a turn instead of waiting in the
-        # background buffer until some other completion wakes the agent.
-        "source": f"mcp:{FanshiMessageSendPlugin.PREFIX}",
-        "text": (f"范式+群 {message['group_id']} 的成员 {sender} @了本机群机器人 {account}，"
-                 f"消息 ID {message['message_id']}：\n{text}\n"
-                 "请把这条消息当作该成员的请求立即处理。需要在群里答复时调用 fanshi_message_send 的 send，"
-                 f"可用 at_userid=\"{sender}\" @回对方。这条消息已在收件箱，无需为它再调用 receive。"),
-        "payload": {"type": "fanshi_group_message", "robot_account": account, **message},
-    }
-
-
-def _notify_agent(event):
-    """POST one inbound message to the local Agent Core event bus."""
-    endpoint, context = _agent_core()
-    request = Request(endpoint + "/api/event",
-                      data=json.dumps(event, ensure_ascii=False).encode("utf-8"),
-                      headers={"Content-Type": "application/json"}, method="POST")
-    from common.file_intake import access_token
-    token = access_token()
-    if token:
-        # Unlike /api/acp/complete, /api/event is not exempt from Core token auth.
-        request.add_header("Authorization", "Bearer " + token)
-    opener = build_opener(_NoRedirect(), *([HTTPSHandler(context=context)] if context else []))
-    try:
-        with opener.open(request, timeout=5) as response:
-            code = response.status
-    except HTTPError as exc:
-        with exc:
-            code = exc.code
-    if not 200 <= code < 300:
-        raise ValueError(f"Agent Core rejected the event with HTTP {code}")
-
-
 def _complete(action_id, result):
     """Report ACP completion to the local Core."""
-    endpoint, context = _agent_core()
+    endpoint, context = agent_core()
     status = "completed" if result["status"] == "accepted" else "error"
     if result["status"] == "cancelled":
         status = "cancelled"
@@ -254,14 +171,7 @@ class FanshiMessageSendPlugin:
         self._busy = False
         self._recent = deque()
         self._jobs = OrderedDict()
-        self._inbox = OrderedDict()
-        self._cursor = ""
         self._worker_thread = None
-        # Inbound messages are announced to Agent Core in arrival order by one
-        # thread, so the platform callback is answered without waiting on Core.
-        self._notices = queue.Queue(maxsize=INBOX_SIZE)
-        self._notifier_thread = None
-        self._notify_stats = {"sent": 0, "failed": 0, "dropped": 0}
         self._image_roots = (Path("/opt/phanthy-motus/data/images"),
                              Path(os.environ.get("FILE_INTAKE_DIR", "/work/uploads")))
         # YAML is an optional fallback for hand-run deployments. Invalid or
@@ -276,8 +186,6 @@ class FanshiMessageSendPlugin:
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": (
                 "向预先配置的范式+群发送文字和可选单张图片、@一个成员。"
-                "开通群机器人回调后，群内 @ 本机的文字消息会立即推送给智能体处理；"
-                "receive 可按游标补读群内发给本机的消息。"
                 "同时提供文字和图片时，依次发送两条消息，用同一 action_id 跟踪。"
                 "全部 accepted 才表示整组被接受；partial 表示部分成功，勿整组重发。"
                 "无需原消息 ID。send 返回 queued 只表示已排队；等待完成回执，"
@@ -287,25 +195,21 @@ class FanshiMessageSendPlugin:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["send", "receive", "result", "config", "start", "stop", "info"]},
+                    "action": {"type": "string", "enum": ["send", "result", "config", "start", "stop", "info"]},
                     "text": {"type": "string", "description": "文字；文字和图片至少提供一种"},
                     "image_path": {"type": "string", "format": "file", "uploadTo": "mcp",
                                    "accept": ".jpg,.jpeg,.png", "description": "驱动可读取的图片路径"},
                     "at_userid": {"type": "string", "description": "可选：群内 @ 一个真实成员 userid，不是私聊"},
                     "action_id": {"type": "string", "description": "result 查询使用 send 返回的 action_id"},
-                    "after_id": {"type": "string", "description": "可选：从指定消息 ID 之后重新读取；留空按本机自动游标继续，无需手动传入"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 10,
-                              "description": "一次读取的最大消息数"},
                 },
                 "required": ["action"],
                 "x-action-params": {
                     "send": {"params": ["text", "image_path", "at_userid"], "description": "发送群消息"},
-                    "receive": {"params": ["after_id", "limit"], "description": "读取投给本机群机器人的消息"},
                     "result": {"params": ["action_id"], "description": "查询本次发送结果"},
-                    "config": {"params": ["webhook_url", "group_id", "robot_account", "callback_key", "encoding_aes_key"],
-                               "description": "配置本机的发送 Webhook 和可选接收绑定"},
-                    "start": {"params": [], "description": "启用群消息收发"},
-                    "stop": {"params": [], "description": "停止群消息收发"},
+                    "config": {"params": ["webhook_url", "group_id"],
+                               "description": "配置本机的发送 Webhook 和群 ID"},
+                    "start": {"params": [], "description": "启用群消息发送"},
+                    "stop": {"params": [], "description": "停止群消息发送"},
                     "info": {"params": [], "description": "查看配置和运行状态，不返回密钥"},
                 },
                 "x-completion": {"actions": ["send"], "timeout": 45},
@@ -317,12 +221,6 @@ class FanshiMessageSendPlugin:
                                     "x-sensitive": True, "description": "完整 HTTPS Webhook"},
                     "group_id": {"type": "string", "scope": "shared", "pattern": "^[0-9]+$",
                                  "x-sensitive": True, "description": "目标群数字 ID，禁止留空"},
-                    "robot_account": {"type": "string", "scope": "shared", "x-sensitive": True,
-                                      "description": "开通接收时，填本机群机器人所属的范式+账号，用于路由回调"},
-                    "callback_key": {"type": "string", "scope": "shared", "format": "password", "x-sensitive": True,
-                                     "description": "本机专属的随机回调路径密钥，32–128 位 URL 安全字符"},
-                    "encoding_aes_key": {"type": "string", "scope": "shared", "format": "password", "x-sensitive": True,
-                                         "description": "复制本机对应群机器人的 EncodingAESKey"},
                 },
                 "required": ["webhook_url", "group_id"],
             },
@@ -358,101 +256,7 @@ class FanshiMessageSendPlugin:
         # Accessing port also validates malformed / out-of-range port strings.
         if parsed.port is not None and parsed.port == 0:
             raise ValueError()
-        if isinstance(group, bool) or not re.fullmatch(r"[0-9]{1,20}", str(group)) or int(group) <= 0:
-            raise ValueError()
-        return Settings(url, int(group), Binding.from_config(args))
-
-    def callback_binding(self, path):
-        with self._lock:
-            binding = self._settings.binding if self._settings else None
-            if binding and binding.matches(path):
-                return binding, self._generation
-            return None
-
-    def accept_callback(self, generation, event):
-        with self._lock:
-            if not self._active or generation != self._generation:
-                return 503
-            settings = self._settings
-            if not settings or not settings.binding:
-                return 404
-            message = group_message(event, settings.group_id)
-            if message and message["message_id"] not in self._inbox:
-                self._inbox[message["message_id"]] = message
-                if len(self._inbox) > INBOX_SIZE:
-                    self._inbox.popitem(last=False)
-                self._announce(generation, settings.binding.account, message)
-            return 200
-
-    def _announce(self, generation, account, message):
-        """Queue a new inbound message for Agent Core; caller holds the lock."""
-        if not message["text"].strip():
-            # A bare @ or an image-only message carries no request to act on.
-            # It stays readable through receive.
-            return
-        try:
-            self._notices.put_nowait((generation, _message_event(account, copy.deepcopy(message))))
-        except queue.Full:
-            self._notify_stats["dropped"] += 1
-            print(f"[fanshi_message_send] message_id={message['message_id']} "
-                  "agent_notify_dropped; use receive", flush=True)
-            return
-        if self._notifier_thread is None or not self._notifier_thread.is_alive():
-            self._notifier_thread = threading.Thread(target=self._notifier, daemon=True)
-            try:
-                self._notifier_thread.start()
-            except RuntimeError:
-                self._notifier_thread = None
-                print("[fanshi_message_send] agent_notify_thread_failed; use receive", flush=True)
-
-    def _notifier(self):
-        while True:
-            try:
-                generation, event = self._notices.get(timeout=30)
-            except queue.Empty:
-                with self._lock:
-                    if self._notices.empty():
-                        self._notifier_thread = None
-                        return
-                continue
-            message_id = event["payload"]["message_id"]
-            with self._lock:
-                current = self._active and generation == self._generation
-            if not current:
-                # Stopped or rebound since arrival: do not start a turn for it.
-                continue
-            try:
-                _notify_agent(event)
-                outcome = "sent"
-            except Exception as exc:
-                outcome = "failed"
-                print(f"[fanshi_message_send] message_id={message_id} agent_notify_failed "
-                      f"({type(exc).__name__}); use receive", flush=True)
-            with self._lock:
-                self._notify_stats[outcome] += 1
-
-    def _receive(self, args):
-        with self._lock:
-            if not self._active or not self._settings or not self._settings.binding:
-                return _reply("failed", "请先保存本机接收配置并启动卡片。")
-            after = args.get("after_id", "")
-            limit = args.get("limit", 10)
-            if not isinstance(after, str) or type(limit) is not int or not 1 <= limit <= 32:
-                return _reply("failed", "after_id 须为字符串，limit 须为 1–32 的整数。")
-            # Omitting after_id continues automatically from the last page this
-            # card delivered, so callers never have to copy next_after_id by hand.
-            # Passing after_id explicitly still works, e.g. to resync a cursor.
-            cursor = after or self._cursor
-            ids = list(self._inbox)
-            if cursor and cursor not in self._inbox:
-                return _reply("cursor_expired", "此游标已过期，清空 after_id 可从现存最早一条读取。")
-            start = ids.index(cursor) + 1 if cursor else 0
-            page = ids[start:start + limit]
-            if page:
-                self._cursor = page[-1]
-            return _reply("received", "已读取当前收件箱。", robot_account=self._settings.binding.account,
-                          messages=[copy.deepcopy(self._inbox[key]) for key in page],
-                          next_after_id=page[-1] if page else cursor, has_more=start + len(page) < len(ids))
+        return Settings(url, parse_group_id(group))
 
     def _image_base64(self, raw_path):
         if not isinstance(raw_path, str) or not raw_path.startswith("/"):
@@ -545,11 +349,9 @@ class FanshiMessageSendPlugin:
             print(f"[fanshi_message_send] action_id={action_id} ACP_callback_failed; use result", flush=True)
 
     def dispatch(self, action, args):
-        if action == "receive":
-            return self._receive(args)
         if action == "stop":
             self.stop()
-            return _reply("idle", "已停止收发新消息。", state="idle")
+            return _reply("idle", "已停止发送新消息。", state="idle")
         if action in ("config", "start", "info", "result"):
             with self._lock:
                 if action == "config":
@@ -557,15 +359,11 @@ class FanshiMessageSendPlugin:
                         settings = self._validate_config(args)
                     except (ValueError, TypeError):
                         self._settings = None
-                        self._inbox.clear()
-                        self._cursor = ""
                         self._active = False
                         self._generation += 1
-                        return _reply("failed", "请核对 HTTPS Webhook、群 ID。启用接收时须同时填写账号、回调路径密钥和 EncodingAESKey。", adapter_ok=False)
+                        return _reply("failed", "请核对 HTTPS Webhook 和群 ID。", adapter_ok=False)
                     if settings != self._settings:
                         self._settings = settings
-                        self._inbox.clear()
-                        self._cursor = ""
                         self._generation += 1
                         self._active = False
                     return _reply("configured", "本机配置已校验。", adapter_ok=True)
@@ -575,12 +373,8 @@ class FanshiMessageSendPlugin:
                     self._active = True
                     return _reply("ready", "已就绪，启动操作没有发送消息。", state="ready")
                 if action == "info":
-                    binding = self._settings.binding if self._settings else None
                     return {"state": "ready" if self._active else "idle", "busy": self._busy,
-                            "configured": self._settings is not None, "robot_account": binding.account if binding else "",
-                            "receive_enabled": bool(binding and self._active), "inbox_count": len(self._inbox),
-                            "agent_notify": dict(self._notify_stats),
-                            "topic_in": [], "topic_out": []}
+                            "configured": self._settings is not None, "topic_in": [], "topic_out": []}
                 action_id = args.get("action_id", "")
                 if not isinstance(action_id, str) or action_id not in self._jobs:
                     return _reply("unknown", "该发送记录不存在或已过期；先查看群聊，不要自动重发。")

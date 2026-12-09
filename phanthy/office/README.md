@@ -1,10 +1,9 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的通用 MCP 驱动，提供两张独立的 actuator 卡片：
-`visitor_badge`（访客贴打印）和 `fanshi_message_send`（范式+群消息）。
-两者共用端口 15750，不依赖某一机型的控制 SDK。
+办公室场景的通用 MCP 驱动，提供 `visitor_badge` 和 `fanshi_message_send` 两张 actuator 卡片，
+以及 `fanshi_message_receive` sensor 卡片。三张卡共用端口 15750，不依赖某一机型的控制 SDK。
 
-Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括两张卡的首次配置。
+Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括各卡的首次配置。
 本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
 要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
 
@@ -77,6 +76,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 |---|---|---|
 | `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
 | `fanshi_message_send.py` | 机器人 | 通用范式+群消息、图片校验、发送结果和 ACP 回报 |
+| `fanshi_message_receive.py` | 机器人 | 接收绑定、游标收件箱、ROS 2 发布和 Agent Core 通知 |
 | `fanshi_callback.py` | 机器人 | 范式+回调地址验证、消息解密和群消息解析 |
 | `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
 | `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
@@ -89,9 +89,10 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 范式+群消息
 
-Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG 图片、@ 一位成员，
-也能接收群成员 @ 本机群机器人或使用其斜杠命令时产生的消息。驱动使用 HTTPS Webhook
-发送，用平台的 EncodingAESKey 解密接收回调。群内显示的发言者是 Webhook 所属的群机器人。
+Office 的 `fanshi_message_send` 卡片通过 HTTPS Webhook 向指定群发送文字、PNG/JPEG 图片，
+也可以在群内 @ 一位成员。群内显示的发言者是 Webhook 所属的群机器人。
+`fanshi_message_receive` 位于画布的 sensor 模块，使用平台的 EncodingAESKey 解密群成员 @ 本机群机器人
+或使用其斜杠命令时产生的回调。
 账号密码用于在范式+客户端登录并管理这个群机器人，画布只保存部署所需的群机器人凭据。
 
 ### 首次部署和配置
@@ -118,27 +119,27 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 ### 一台实体机器人绑定一个范式+群机器人
 
 五台设备可以加入同一个群。每台各有一个 Office 实例、一个范式+账号和一个由该账号管理的群机器人。
-已有两个发送字段的设备可以继续使用 `send`。需要接收时，在同一张卡上完成以下配置。
+需要收发的设备在两张卡上使用同一个群机器人，并填写相同的群 ID。两张卡可以独立启动和停止。
 
 1. 用分配给这台设备的账号登录范式+客户端，打开目标群的「群机器人」，创建或选择一个由该账号管理的专属机器人。
    建议用能识别实体设备的群机器人名称，便于群成员准确 @。记录它的 Webhook、该群的数字 ID，以及「接收消息」里的 EncodingAESKey。
-2. 打开**这台设备**的 Agent Core，部署包含本功能的 Phanthy Office 镜像。在侧栏打开 `fanshi_message_send` 的配置，
-   填写下表五项并保存。每台设备可用 `openssl rand -hex 24` 独立生成一个回调路径密钥。
+2. 打开**这台设备**的 Agent Core，部署包含本功能的 Phanthy Office 镜像。在画布的 sensor 模块添加
+   `fanshi_message_receive`，填写下表四项并保存。发送 Webhook 仍填在发送卡。
+   每台设备可用 `openssl rand -hex 24` 独立生成一个回调路径密钥。
 3. 给范式+服务器准备一个可达的 HTTPS 地址，例如
    `https://<公司回调域名>/fanshi/callback/<本机账号>/<本机回调路径密钥>`。
    如果五台共用一个网关，按 `/fanshi/callback/<本机账号>/` 分别转发到对应机器人 Office 的
    `http://<机器人内网IP>:15750`，保留完整路径、查询参数和请求正文。网关只转发回调路径，并关闭该路径的访问日志以保护路径密钥。
    MCP 和图片上传保留在内网。Office 自身端口提供 HTTP，HTTPS 由网关终止。
 4. 回到对应的范式+群机器人设置，打开「接收消息」，粘贴上述完整地址并保存。卡片配置生效后即可原样回显平台的 `echostr`；
-   启动画布后才接收消息。平台配置页上的 Token 与本卡自设的回调路径密钥是独立设置。
-5. 在群内 @ 这个群机器人，发一段专属测试文字。智能控制运行时，Activity 中应出现来源为 `mcp:fanshi_message_send`
-   的 trigger，智能体随即处理；也可在它对应的画布执行 `receive`，核对 `robot_account`、`from_userid`、`text`。
-   再在同一张卡上执行 `send`，用 `result` 查发送结果，并在群中核对发言者。其余设备照此绑定。
+   接收卡启动后接收消息。平台配置页上的 Token 与本卡自设的回调路径密钥是独立设置。
+5. 在群内 @ 这个群机器人，发一段专属测试文字。智能控制运行时，Activity 中应出现来源为
+   `mcp:fanshi_message_receive` 的 trigger。可在接收卡查看 ROS 2 输出或执行 `receive` 核对消息。
+   要回复群消息，在发送卡上执行 `send`，用 `result` 查询结果。
 
 | 画布字段 | 每台设备填什么 |
 |---|---|
 | `robot_account` | 分配给本机的账号名，与回调 URL 中的账号一致 |
-| `webhook_url` | 该账号所管理的专属群机器人的发送 Webhook |
 | `group_id` | 该设备服务的群 ID；同群设备此项相同 |
 | `callback_key` | 本机专属随机路径密钥，32–128 位，仅用字母、数字、下划线或连字符 |
 | `encoding_aes_key` | 此群机器人「接收消息」页面对应的 EncodingAESKey |
@@ -148,13 +149,13 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 
 ### 调用
 
-| 动作 | 参数 | 含义 |
-|---|---|---|
-| `send` | `text`、`image_path` 至少一个；可选 `at_userid` | 发群消息，返回 `queued` 和 `action_id` |
-| `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序读取本机收到的群消息，返回 `messages` 和 `next_after_id`；不传 `after_id` 时自动从上次读到的位置继续 |
-| `result` | `action_id` | 查询进度及最终结果；仅保留当前进程最近 32 条记录 |
-| `config` | 上表两项发送配置，开通接收时加上三项绑定配置 | 校验本机设置 |
-| `start` / `stop` / `info` | 无 | 启用、停用、查询配置及运行状态 |
+| 卡片 | 动作 | 参数 | 含义 |
+|---|---|---|---|
+| 发送卡 | `send` | `text`、`image_path` 至少一个，可选 `at_userid` | 发群消息，返回 `queued` 和 `action_id` |
+| 发送卡 | `result` | `action_id` | 查询进度及最终结果，保留当前进程最近 32 条记录 |
+| 接收卡 | `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序补读收件箱，返回 `messages` 和 `next_after_id` |
+| 两张卡 | `config` | 各自的配置字段 | 校验本卡设置 |
+| 两张卡 | `start` / `stop` / `info` | 无 | 启用、停用或查询本卡状态 |
 
 文字示例：
 
@@ -172,23 +173,29 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 {"action": "result", "action_id": "替换为send返回的action_id"}
 ```
 
-不传 `after_id` 时用 `{"action":"receive"}`，本机会自动从上次这张卡读到的位置继续，不需要手动
-传入 `next_after_id`；每次调用后这个自动游标会原地前移。要从某条指定消息之后重新核对
+在接收卡调用 `{"action":"receive"}` 时，省略 `after_id` 会从自动游标继续。
+要从某条指定消息之后重新核对
 （例如怀疑漏读），显式传 `after_id` 即可临时覆盖一次，不影响下次省略 `after_id` 时的自动续读位置。
 重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
 图片和链接返回类型，文字最多保留 8192 字符。该卡不自动回复，技能可用 `send` 决定何时应答。
 收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空，自动游标随之重置。
 若得到 `cursor_expired`（游标指向的消息已被滚出收件箱），显式传 `after_id=""` 即可从现存最早一条重新开始。
 
-#### 收到消息立即唤醒智能体
+#### ROS 2 输出和智能体唤醒
+
+接收卡每收到一条通过群校验的新消息，就将 JSON 编码为 `std_msgs/msg/String`，
+发布到 `/<ROS_NAMESPACE>/office/fanshi_message_receive`。画布可按 `data/json` 格式订阅。
+`ROS_NAMESPACE` 默认取主机名，数字开头时加 `robot_` 前缀。部署使用 Office 现有的 ROS 2 Domain 42。
+`info` 返回 `topic_out` 和 `ros_publishing`。本机开发环境缺少 ROS 2 时，仍可测试回调和补读。
 
 每条带文字的新消息入收件箱后，Office 会立刻向本机 Agent Core 的 `POST /api/event` 推送一条事件，
-`source` 为 `mcp:fanshi_message_send`。Agent Core 把来源含 `message` 的事件交给主智能体，
+`source` 为 `mcp:fanshi_message_receive`。Agent Core 把来源含 `message` 的事件交给主智能体，
 所以不必等下一次 `send` 等动作的完成回执，也不必轮询 `receive`。事件文字写明群、发送者、消息 ID 和内容，
 `payload` 与 `receive` 返回的单条消息相同，另加 `type: fanshi_group_message` 和 `robot_account`。
 
 - 推送在后台线程按到达顺序进行，不拖慢对平台回调的应答；同一消息 ID 的重复回调只推送一次。
-- 只有 `@` 没有文字的消息不推送，仍可用 `receive` 读到。卡片停止或更换绑定后，尚未推出的事件会被丢弃。
+- 只有 `@` 没有文字的消息仍会发布到 ROS 2 并可补读。带文字的消息才会唤醒 Agent Core。
+  接收卡停止或更换绑定时，尚在队列中的 Agent Core 通知会被丢弃。
 - Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
   Office 读取同一个 `ACCESS_TOKEN`（环境变量或 `/opt/phanthy-motus/.env`）并自动携带。
 - 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
@@ -202,7 +209,7 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 2. **画布是否已点击「开始智能控制」。** 未运行时 Agent Core 会丢弃所有事件，包括这里推送的事件，
    这与 `send` 的完成回执走的是另一条不受此开关影响的通道，因此表现为"仅 `send` 能触发处理"。
 
-两点都满足后，执行 `info` 核对 `agent_notify.sent` 是否随 @ 消息增长；增长但仍无响应，
+两点都满足后，在接收卡执行 `info` 核对 `agent_notify.sent` 是否随 @ 消息增长。增长但仍无响应，
 请检查 Agent Core 侧日志；`failed` 增长则看 Office 容器日志中的 `agent_notify_failed` 一行，
 通常是 `AGENT_CORE_URL`、`ACCESS_TOKEN` 或容器网络模式的问题。
 
@@ -232,6 +239,11 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
   停止或改配置会取消尚未提交的部分，已提交消息不能撤回。
 
 ### 跨机型使用和迁移
+
+从旧版合并卡迁移时，在画布添加接收卡，把原有的群 ID、机器人账号、回调路径密钥和
+EncodingAESKey 保存到接收卡，并把技能里的 `receive` 调用改到 `fanshi_message_receive`。
+沿用同一组绑定值时，平台回调 URL 可继续使用。手动运行时可将四个字段移到
+`config.yaml` 的 `plugins.fanshi_message_receive`。该段配置为空时兼容旧版 YAML 的发送卡绑定。
 
 各机器人保留原有硬件驱动，同时部署同一份 Office 驱动即可调用该卡。
 代码不绑定天轶、A3 或 Q5，但镜像仍需匹配主机架构；仓库当前 Docker 构建目标为 ARM64。
