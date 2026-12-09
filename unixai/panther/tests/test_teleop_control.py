@@ -69,6 +69,7 @@ class _FakePantherDevice:
         ]
         self.prepared_live: list[bool] = []
         self.released = 0
+        self.teleop_active = False
         self.arm_cmds: list[list[float]] = []
         self.gripper_cmds: list[tuple[str, float]] = []
 
@@ -85,10 +86,12 @@ class _FakePantherDevice:
                 f"live /robot_description limits missing arm joints: {', '.join(missing)}"
             )
         self.prepared_live.append(live)
+        self.teleop_active = True
         return {"controllers": {"dual_arm_forward_position_controller": "active"}}
 
     def teleop_release(self) -> None:
         self.released += 1
+        self.teleop_active = False
 
     def teleop_publish_arms(self, positions_16: list[float]) -> None:
         assert len(positions_16) == 16
@@ -284,7 +287,8 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertEqual(plugin.info()["state"], "hold")
         self.assertEqual(plugin.info()["reason"], "input_stale")
 
-        # Y+B long press (1.2s) -> reset anchor
+        # Y+B long press (1.2s) -> reset anchor and relinquish teleop authority
+        self.assertTrue(dev.teleop_active)
         for _ in range(7):
             frame = _make_frame(seq=seq, received_ns=clock.now_ns, y_pressed=True, b_pressed=True)
             self.assertTrue(plugin.receive(frame))
@@ -293,11 +297,25 @@ class TestPantherTeleopControl(unittest.TestCase):
             clock.advance_ms(200)
         self.assertFalse(plugin.info()["mapped"])
         self.assertEqual(plugin.info()["reason"], "waiting_baseline_confirmation")
+        self.assertFalse(dev.teleop_active)
+        self.assertEqual(dev.released, 1)
+
+        # Re-calibrating with X+A re-acquires teleop authority for the next round
+        for _ in range(7):
+            frame = _make_frame(seq=seq, received_ns=clock.now_ns, x_pressed=True, a_pressed=True)
+            self.assertTrue(plugin.receive(frame))
+            plugin.step()
+            seq += 1
+            clock.advance_ms(200)
+        self.assertTrue(plugin.info()["mapped"])
+        self.assertTrue(dev.teleop_active)
+        self.assertEqual(dev.prepared_live, [True, True])
 
         # Stop cleanly releases device
         stop_res = plugin.dispatch("stop", {})
         self.assertEqual(stop_res["state"], "idle")
-        self.assertEqual(dev.released, 1)
+        self.assertFalse(dev.teleop_active)
+        self.assertEqual(dev.released, 2)
 
     def test_shadow_mode_computes_ik_without_publishing(self):
         clock = _FakeClock()

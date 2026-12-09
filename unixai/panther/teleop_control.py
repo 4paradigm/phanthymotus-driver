@@ -204,6 +204,7 @@ class TeleopControlPlugin:
         self._last_step_ns: int | None = None
         self._last_feedback_ns = 0
         self._last_gripper_cmd: dict[str, tuple[float, float]] = {}
+        self._authority_reserved = False
         self._last_ik_err_m = {"left": 0.0, "right": 0.0}
 
     @staticmethod
@@ -342,6 +343,7 @@ class TeleopControlPlugin:
                 self._reason = None
             if hasattr(self.device, "teleop_release"):
                 self.device.teleop_release()
+            self._authority_reserved = False
             return {"state": "idle", "authority_released": True}
 
     def dispatch(self, action: str, args: dict | None = None) -> dict:
@@ -393,11 +395,13 @@ class TeleopControlPlugin:
             # Verify hardware readiness (including live /robot_description limits), then build IK
             if hasattr(self.device, "teleop_prepare"):
                 self.device.teleop_prepare(live=self.live)
+                self._authority_reserved = True
             try:
                 self._kinematics = self._build_kinematics()
             except Exception:
                 if hasattr(self.device, "teleop_release"):
                     self.device.teleop_release()
+                self._authority_reserved = False
                 raise
 
             with self._lock:
@@ -586,6 +590,15 @@ class TeleopControlPlugin:
             self._state = "hold"
             self._reason = "joint_state_unavailable"
             return
+        if not self._authority_reserved and hasattr(self.device, "teleop_prepare"):
+            try:
+                self.device.teleop_prepare(live=self.live)
+                self._authority_reserved = True
+            except (ValueError, RuntimeError, OSError) as exc:
+                self._state = "hold"
+                self._reason = "device_unavailable"
+                self._last_error = str(exc)
+                return
         kin = self._get_kinematics()
         left_q, right_q = joints
         left_pose = kin.ee_pose_7("left", left_q)
@@ -613,6 +626,9 @@ class TeleopControlPlugin:
         self._last_step_ns = None
         self._state = "ready"
         self._reason = "waiting_baseline_confirmation"
+        if self._authority_reserved and hasattr(self.device, "teleop_release"):
+            self.device.teleop_release()
+        self._authority_reserved = False
 
     def _maybe_update_grippers(self, frame: dict) -> None:
         if not self._enable_gripper or not self.live:
