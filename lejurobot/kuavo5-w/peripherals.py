@@ -151,6 +151,7 @@ class Peripherals:
             packet = json.loads(message['data'])
             if (packet.get('schema') != 'motus.camera_mount/1' or
                     packet.get('parent_frame') != 'base_link' or
+                    packet.get('origin') not in (None, 'ground_projected') or
                     packet.get('child_frame') != 'camera_head_color_optical_frame' or
                     type(packet.get('stamp_ns')) is not int or packet['stamp_ns'] <= 0):
                 raise ValueError('invalid camera mount provenance')
@@ -240,7 +241,8 @@ class Peripherals:
             available = time.monotonic()-self._mount_at <= 1 and self._mount_status.get('status') == 'available'
             for entry in entries:
                 entry['vendor']['body_mount'] = dict(schema='motus.camera_mount/1', topic=self._mount_topic,
-                    parent_frame='base_link', child_frame='camera_head_color_optical_frame', mode='dynamic',
+                    parent_frame='base_link', origin='ground_projected',
+                    child_frame='camera_head_color_optical_frame', mode='dynamic',
                     length_unit='m', transform_direction='body_from_camera', accuracy_validated=False,
                     source='runtime_urdf_measured_joints_and_sdk_tf', version='kuavo_v63_model_v1',
                     epoch=self._mount_status.get('epoch', ''),
