@@ -223,10 +223,17 @@ class TeleopControlPlugin:
     def live(self) -> bool:
         return self._mode == "live"
 
+    def _build_kinematics(self) -> PantherArmKinematics:
+        live_limits = getattr(self.device, "_joint_limits", None) or None
+        return PantherArmKinematics(
+            self._urdf_path,
+            live_limits=live_limits,
+            require_live_limits=True,
+        )
+
     def _get_kinematics(self) -> PantherArmKinematics:
         if self._kinematics is None:
-            live_limits = getattr(self.device, "_joint_limits", None) or None
-            self._kinematics = PantherArmKinematics(self._urdf_path, live_limits=live_limits)
+            self._kinematics = self._build_kinematics()
         return self._kinematics
 
     def get_tool(self) -> dict:
@@ -378,10 +385,15 @@ class TeleopControlPlugin:
             if args.get("instance_id"):
                 self.instance_id = str(args["instance_id"])
 
-            # Prepare kinematics and verify hardware readiness
-            self._get_kinematics()
+            # Verify hardware readiness (including live /robot_description limits), then build IK
             if hasattr(self.device, "teleop_prepare"):
                 self.device.teleop_prepare(live=self.live)
+            try:
+                self._kinematics = self._build_kinematics()
+            except Exception:
+                if hasattr(self.device, "teleop_release"):
+                    self.device.teleop_release()
+                raise
 
             with self._lock:
                 self._binding = {

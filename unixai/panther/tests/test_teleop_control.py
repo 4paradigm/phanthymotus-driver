@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -23,7 +24,13 @@ from common.teleop_contract import (
     validate_feedback,
 )
 from teleop_control import TeleopControlPlugin
-from teleop_kinematics import PantherArmKinematics, RelativeMapping
+from teleop_kinematics import (
+    LEFT_ARM_JOINTS,
+    RIGHT_ARM_JOINTS,
+    PantherArmKinematics,
+    RelativeMapping,
+    load_arm_chains,
+)
 
 
 class _FakeClock:
@@ -38,9 +45,24 @@ class _FakeClock:
         return self.now_ns
 
 
+def _default_live_limits() -> dict[str, tuple[float, float]]:
+    chains = load_arm_chains()
+    return {
+        spec.name: (spec.lower, spec.upper)
+        for chain in chains.values()
+        for spec in chain
+    }
+
+
 class _FakePantherDevice:
-    def __init__(self, initial_q16: list[float] | None = None):
-        self._joint_limits = {}
+    def __init__(
+        self,
+        initial_q16: list[float] | None = None,
+        joint_limits: dict[str, tuple[float, float]] | None = None,
+    ):
+        self._joint_limits = (
+            _default_live_limits() if joint_limits is None else dict(joint_limits)
+        )
         self.q16 = list(initial_q16) if initial_q16 is not None else [
             0.0, -0.3, 0.3, 0.0, -0.8, 0.0, 0.0, 0.0,
             0.0, -0.3, -0.3, 0.0, -0.8, 0.0, 0.0, 0.0,
@@ -54,6 +76,14 @@ class _FakePantherDevice:
         return list(self.q16)
 
     def teleop_prepare(self, live: bool = True) -> dict:
+        ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+        if not self._joint_limits:
+            raise RuntimeError("live /robot_description limits are required for teleop_control")
+        missing = [name for name in ordered if name not in self._joint_limits]
+        if missing:
+            raise RuntimeError(
+                f"live /robot_description limits missing arm joints: {', '.join(missing)}"
+            )
         self.prepared_live.append(live)
         return {"controllers": {"dual_arm_forward_position_controller": "active"}}
 
@@ -292,6 +322,80 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertEqual(plugin.info()["applied_sequence"], 1)
         self.assertEqual(len(dev.arm_cmds), 0)
         self.assertEqual(len(dev.gripper_cmds), 0)
+
+
+    def test_start_rejected_when_live_joint_limits_unavailable(self):
+        clock = _FakeClock()
+        dev_empty = _FakePantherDevice(joint_limits={})
+        plugin = TeleopControlPlugin(
+            dev_empty, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False
+        )
+        res = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("live /robot_description limits", res["error"])
+        self.assertEqual(dev_empty.prepared_live, [])
+
+        # Partial limits (missing one arm joint) must also be rejected
+        partial = _default_live_limits()
+        partial.pop("joint_ra7")
+        dev_partial = _FakePantherDevice(joint_limits=partial)
+        plugin_partial = TeleopControlPlugin(
+            dev_partial, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False
+        )
+        res_partial = plugin_partial.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(res_partial["state"], "error")
+        self.assertIn("joint_ra7", res_partial["error"])
+        self.assertEqual(dev_partial.prepared_live, [])
+
+    def test_real_device_teleop_prepare_requires_live_limits(self):
+        from device import PantherDevice
+
+        dev = PantherDevice.__new__(PantherDevice)
+        dev._arm_lock = threading.Lock()
+        dev._arm_active = None
+        dev._teleop_active = False
+        dev._joint_limits = {}
+        dev.arm_joint_positions = lambda: [0.0] * 16
+        dev.controller_states = lambda: {"dual_arm_forward_position_controller": "active"}
+
+        with self.assertRaisesRegex(RuntimeError, "live /robot_description limits"):
+            dev.teleop_prepare(live=False)
+        self.assertFalse(dev._teleop_active)
+
+    def test_ik_limits_use_live_and_model_intersection(self):
+        model_limits = _default_live_limits()
+        lo_m, hi_m = model_limits["joint_la0"]
+        live_limits = dict(model_limits)
+        # Tighter lower bound than URDF, looser upper bound than URDF
+        tighter_lo = lo_m + 0.4
+        looser_hi = hi_m + 0.8
+        live_limits["joint_la0"] = (tighter_lo, looser_hi)
+
+        # Looser lower bound than URDF, tighter upper bound than URDF
+        lo_r, hi_r = model_limits["joint_ra1"]
+        looser_lo_r = lo_r - 0.8
+        tighter_hi_r = hi_r - 0.4
+        live_limits["joint_ra1"] = (looser_lo_r, tighter_hi_r)
+
+        kin = PantherArmKinematics(live_limits=live_limits, require_live_limits=True)
+        la0 = kin.chains["left"][0]
+        ra1 = kin.chains["right"][1]
+        self.assertAlmostEqual(la0.lower, tighter_lo, places=6)
+        self.assertAlmostEqual(la0.upper, hi_m, places=6)
+        self.assertAlmostEqual(ra1.lower, lo_r, places=6)
+        self.assertAlmostEqual(ra1.upper, tighter_hi_r, places=6)
+
+        # Clamping respects the intersection
+        clamped_l = kin.clamp("left", [lo_m, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertAlmostEqual(clamped_l[0], tighter_lo, places=6)
+        clamped_r = kin.clamp("right", [0.0, hi_r, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertAlmostEqual(clamped_r[1], tighter_hi_r, places=6)
+
+        # Disjoint live/model limits must raise ValueError
+        bad_limits = dict(model_limits)
+        bad_limits["joint_la0"] = (hi_m + 1.0, hi_m + 2.0)
+        with self.assertRaisesRegex(ValueError, "empty joint limit intersection"):
+            PantherArmKinematics(live_limits=bad_limits, require_live_limits=True)
 
 
 if __name__ == "__main__":

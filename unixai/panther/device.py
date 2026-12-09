@@ -1593,6 +1593,14 @@ class PantherDevice:
                 raise RuntimeError("teleop_control cannot start while arm_control motion is active")
             if self.arm_joint_positions() is None:
                 raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
+            ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+            if not self._joint_limits:
+                raise RuntimeError("live /robot_description limits are required for teleop_control")
+            missing_limits = [name for name in ordered if name not in self._joint_limits]
+            if missing_limits:
+                raise RuntimeError(
+                    f"live /robot_description limits missing arm joints: {', '.join(missing_limits)}"
+                )
             states = self.controller_states()
             if live:
                 self._ensure_motion_ready()

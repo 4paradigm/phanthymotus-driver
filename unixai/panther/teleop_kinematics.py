@@ -147,6 +147,7 @@ def _rot_error_vec(rot_target: np.ndarray, rot_current: np.ndarray) -> np.ndarra
 def load_arm_chains(
     urdf_path: Path | str = DEFAULT_URDF_PATH,
     live_limits: dict[str, tuple[float, float]] | None = None,
+    require_live_limits: bool = False,
 ) -> dict[str, tuple[JointSpec, ...]]:
     """Parse Panther left/right 8-DOF arm chains from URDF."""
     root = ET.parse(str(urdf_path)).getroot()
@@ -166,10 +167,19 @@ def load_arm_chains(
             lim = elem.find("limit")
             lower = float(lim.attrib["lower"]) if lim is not None and "lower" in lim.attrib else -math.pi
             upper = float(lim.attrib["upper"]) if lim is not None and "upper" in lim.attrib else math.pi
+            if require_live_limits:
+                if not live_limits or name not in live_limits:
+                    raise RuntimeError(
+                        f"live /robot_description limits are required for arm joint: {name}"
+                    )
             if live_limits and name in live_limits:
                 lo_live, hi_live = live_limits[name]
                 lower = max(lower, float(lo_live))
                 upper = min(upper, float(hi_live))
+            if lower > upper:
+                raise ValueError(
+                    f"empty joint limit intersection for {name}: [{lower}, {upper}]"
+                )
             specs.append(JointSpec(name=name, xyz=xyz, rpy=rpy, axis=axis, lower=lower, upper=upper))
         return tuple(specs)
 
@@ -183,8 +193,13 @@ class PantherArmKinematics:
         self,
         urdf_path: Path | str = DEFAULT_URDF_PATH,
         live_limits: dict[str, tuple[float, float]] | None = None,
+        require_live_limits: bool = False,
     ):
-        self.chains = load_arm_chains(urdf_path, live_limits=live_limits)
+        self.chains = load_arm_chains(
+            urdf_path,
+            live_limits=live_limits,
+            require_live_limits=require_live_limits,
+        )
         self._lower = {
             side: np.array([j.lower for j in chain], dtype=np.float64)
             for side, chain in self.chains.items()
