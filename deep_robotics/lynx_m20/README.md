@@ -44,4 +44,6 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## host_health
 
+Registered by default, including when an older configuration omits the `host_health` section. Set `host_health.enabled: false` to disable the card explicitly. Use the `query` action to read current metrics.
+
 Read Linux procfs CPU delta, memory, thermal zones and root filesystem capacity on demand. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.

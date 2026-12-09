@@ -29,4 +29,4 @@ topics:
   odometry: "/ODOM"
 
 host_health:
-  enabled: false
+  enabled: true

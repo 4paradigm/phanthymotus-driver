@@ -550,7 +550,8 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    if config.get("host_health", {}).get("enabled", False) is True:
+    host_health_cfg = {"enabled": True, **config.get("host_health", {})}
+    if host_health_cfg["enabled"] is True:
         from host_health import build as build_host_health
-        plugins.append(build_host_health(nodes, namespace, config.get("host_health", {})))
+        plugins.append(build_host_health(nodes, namespace, host_health_cfg))
     return plugins
