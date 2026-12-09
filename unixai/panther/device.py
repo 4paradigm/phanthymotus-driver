@@ -219,6 +219,7 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._teleop_active = False
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -305,6 +306,9 @@ class PantherDevice:
         self._drive_qos = reliable_qos
         self._head_pub = self._node.create_publisher(
             Float64MultiArray, "/head_forward_position_controller/commands", reliable_qos
+        )
+        self._dual_arm_pub = self._node.create_publisher(
+            Float64MultiArray, "/dual_arm_forward_position_controller/commands", reliable_qos
         )
         self._lifting_pub = self._node.create_publisher(
             JointState, "/lifting_controller/commands", reliable_qos
@@ -1349,6 +1353,8 @@ class PantherDevice:
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
         self._ensure_motion_ready()
+        if getattr(self, "_teleop_active", False):
+            raise RuntimeError("arm_control cannot run while teleop_control is active")
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
         side = "both" if action == "move_separate" else args.get(
@@ -1570,6 +1576,65 @@ class PantherDevice:
             thread.join(timeout=wait_s)
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
+
+    def arm_joint_positions(self) -> list[float] | None:
+        joint_msg, received = self._get("joints")
+        if not fresh(received):
+            return None
+        by_name = {name: float(val) for name, val in zip(joint_msg.name, joint_msg.position)}
+        ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+        if any(name not in by_name for name in ordered):
+            return None
+        return [by_name[name] for name in ordered]
+
+    def teleop_prepare(self, live: bool = True) -> dict:
+        with self._arm_lock:
+            if self._arm_active is not None:
+                raise RuntimeError("teleop_control cannot start while arm_control motion is active")
+            if self.arm_joint_positions() is None:
+                raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
+            states = self.controller_states()
+            if live:
+                self._ensure_motion_ready()
+                forward = "dual_arm_forward_position_controller"
+                if states.get(forward) != "active":
+                    deactivate = [
+                        name for name in (
+                            "left_arm_joint_trajectory_position_controller",
+                            "right_arm_joint_trajectory_position_controller",
+                        )
+                        if states.get(name) == "active"
+                    ]
+                    self._switch_controllers_exact([forward], deactivate)
+                    states = self.controller_states()
+                    if states.get(forward) != "active":
+                        raise RuntimeError(f"{forward} failed to activate")
+            self._teleop_active = True
+        return {"controllers": states}
+
+    def teleop_release(self) -> None:
+        with self._arm_lock:
+            self._teleop_active = False
+
+    def teleop_publish_arms(self, positions_16: list[float]) -> None:
+        if len(positions_16) != 16:
+            raise ValueError("dual_arm_forward_position_controller requires 16 joint positions")
+        from std_msgs.msg import Float64MultiArray
+        msg = Float64MultiArray()
+        msg.data = [float(v) for v in positions_16]
+        self._dual_arm_pub.publish(msg)
+
+    def teleop_publish_gripper(self, side: str, position: float) -> None:
+        from sensor_msgs.msg import JointState
+        from unix_msgs.msg import GripperCommand
+        pos = float(min(1.0, max(0.0, position)))
+        msg = GripperCommand()
+        msg.mode = "parallel"
+        cmd = JointState()
+        cmd.name = [""]
+        cmd.position = [pos]
+        msg.command = cmd
+        (self._left_gripper_pub if side == "left" else self._right_gripper_pub).publish(msg)
 
     def gripper(self, args: dict) -> dict:
         action = args.get("action", "set")

@@ -27,6 +27,7 @@ cards:
   - {name: base_drive, type: actuator}
   - {name: base_servo, type: actuator}
   - {name: arm_control, type: actuator}
+  - {name: teleop_control, type: actuator}
   - {name: gripper, type: actuator}
   - {name: lifting, type: actuator}
   - {name: head, type: actuator}
