@@ -25,11 +25,45 @@ def test_pixel_to_base_and_image_relative_displacement():
         pick.resolve_targets("grab_by", args, photo, {"xy_compensation_m": [0., 0.]})
 
 
-def test_motion_confirmation_and_uncommissioned_default_never_reserve_arm():
+def test_motion_confirmation_and_disabled_motion_never_reserves_arm():
     device = Mock()
     card = pick.VisionPickAndDrop(device, {"allow_motion": False})
     assert card.dispatch("observe", {})["code"] == "CONFIRMATION_REQUIRED"
     with pytest.raises(ValueError, match="not commissioned"):
+        card.dispatch("observe", {"confirm_motion": True})
+    device.reserve_pick.assert_not_called()
+    device.arm.assert_not_called()
+
+
+def test_start_binds_rgbd_and_reports_actuator_ready_without_claiming_camera_ready():
+    device = Mock()
+    device.topics = {"camera_color": {"topic": "/panther/rgb"},
+                     "camera_depth": {"topic": "/panther/depth"}}
+    device._camera.require_pick_camera.side_effect = RuntimeError("camera inactive")
+    card = pick.VisionPickAndDrop(device, {})
+    reply = card.dispatch("start", {"input_topic": ["/panther/depth", "/panther/rgb"]})
+    assert reply["state"] == "ready"
+    assert reply["inputs_ready"] is False
+    assert card.info()["state"] == "ready"
+
+
+def test_start_rejects_duplicate_or_missing_rgbd_topics():
+    device = Mock()
+    device.topics = {"camera_color": {"topic": "/panther/rgb"},
+                     "camera_depth": {"topic": "/panther/depth"}}
+    card = pick.VisionPickAndDrop(device, {})
+    for topics in (["/panther/rgb", "/panther/rgb"], ["/panther/rgb", "/other"]):
+        with pytest.raises(ValueError, match="invalid input topics"):
+            card.dispatch("start", {"input_topics": topics})
+
+
+def test_observe_refuses_inactive_camera_before_arm_reservation():
+    device = Mock()
+    device._camera.require_pick_camera.side_effect = RuntimeError("camera inactive")
+    card = pick.VisionPickAndDrop(device, {"allow_motion": True})
+    card._inputs_bound = True
+    card._checked_config = Mock()
+    with pytest.raises(RuntimeError, match="fresh registered RGB-D"):
         card.dispatch("observe", {"confirm_motion": True})
     device.reserve_pick.assert_not_called()
     device.arm.assert_not_called()

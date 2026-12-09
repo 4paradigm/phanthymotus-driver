@@ -26,7 +26,7 @@ VOP 必须订阅同一张 Panther RGB 卡，并发布其 `/rgb/objects` 子主�
 
 ## 装机配置与验证
 
-部署含此卡的新 Panther 驱动镜像后，画布会发现这张卡，默认 `allow_motion: false`。项目镜像包含隔离的 Pink/Pinocchio 环境。将实测参数写入 `/opt/phanthy-motus/data/panther/vision_pick_and_drop.json`，重启驱动后生效。参数如下：
+部署含此卡的新 Panther 驱动镜像后，画布会发现这张卡，默认 `allow_motion: true`。执行前仍须提供 `confirm_motion: true`，并配置实测的机械臂、TCP、观察位和工作空间参数；外置标定文件中的 `allow_motion` 会覆盖该默认值。项目镜像包含隔离的 Pink/Pinocchio 环境。将实测参数写入 `/opt/phanthy-motus/data/panther/vision_pick_and_drop.json`，重启驱动后生效。参数如下：
 
 | 参数 | 要填的值 |
 |---|---|

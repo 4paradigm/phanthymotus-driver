@@ -43,16 +43,30 @@ RUN . /etc/os-release && \
 # On x86_64 -> arm64 QEMU builds, libc-bin's post-install trigger has crashed
 # after the combined install; do not mask apt/dpkg failures.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3-numpy python3-opencv python3-venv && \
+      python3-numpy python3-opencv && \
     rm -rf /var/lib/apt/lists/*
 
-# Keep Pink/Pinocchio wheels isolated from system ROS/OpenCV NumPy.
-RUN python3 -m venv /opt/panther-pink && \
+# FFmpeg is only here for vision_capture.record_video (silent H.264 MP4);
+# python3-opencv cannot write H.264 on this base. It is Panther-only and
+# installed without recommends, with apt lists removed in the same layer.
+# Keep the known-good OpenCV transaction unchanged: adding FFmpeg to it
+# crashed the libc-bin trigger under ARM64 emulation. Check the encoder in
+# the final runtime environment so a build without H.264 support fails here.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
+    ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 \
+      -an -c:v libx264 -threads 1 -f mp4 -y /tmp/panther-encoder.mp4 && \
+    test -s /tmp/panther-encoder.mp4 && rm /tmp/panther-encoder.mp4 && \
+    rm -rf /var/lib/apt/lists/*
+
+# The IK subprocess uses its own NumPy ABI, leaving ROS/OpenCV on system packages.
+COPY requirements.pick.txt /tmp/requirements.pick.txt
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/panther-pink && \
     /opt/panther-pink/bin/pip install --no-cache-dir --quiet \
         --index-url https://mirrors.tencentyun.com/pypi/simple/ \
-        'pin-pink==4.0.0' 'daqp'
+        -r /tmp/requirements.pick.txt
 
-# ROS runtime dependencies deliberately come from Ubuntu/ROS apt packages.
 # nav-msgs is required for the /odom Odometry subscription; removing the
 # navigation card did not remove that message dependency. util-linux supplies
 # nsenter; systemd supplies the systemctl/systemd-run clients used to manage the
@@ -61,8 +75,7 @@ RUN python3 -m venv /opt/panther-pink && \
 COPY --from=interface-builder /panther_ws/install /panther_ws/install
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py config.yaml driver.yaml /work/
-COPY vision_pick_and_drop.py pick_ik.py /work/
+COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py vision_pick_and_drop.py pick_ik.py config.yaml driver.yaml /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh

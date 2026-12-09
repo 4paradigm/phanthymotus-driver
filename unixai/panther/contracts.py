@@ -11,6 +11,8 @@ from common.odom import build_interface
 
 ODOM_RATE_HZ = 10.0
 ODOM_MAX_MEASUREMENT_DELAY_MS = 200
+# Fastest arm joint speed when config.yaml does not set arm_control.max_speed_deg_s.
+ARM_MAX_SPEED_DEG_S = 30.0
 
 
 def odom_interface(topic: str) -> dict:
@@ -162,6 +164,54 @@ def intersect_joint_limits(
     return bounded
 
 
+def parse_fixed_mount(urdf: str, joint_name: str, parent: str,
+                      child: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Return ((x, y, z), (roll, pitch, yaw)) of a fixed joint ``parent`` -> ``child``.
+
+    A sensor mount used to move scan points into the body frame must be a rigid
+    transform between exactly these two links; anything else is rejected
+    instead of being treated as identity.
+    """
+    root = ET.fromstring(urdf)
+    for joint in root.findall("joint"):
+        if joint.get("name") != joint_name:
+            continue
+        link, end = joint.find("parent"), joint.find("child")
+        if joint.get("type") != "fixed":
+            raise ValueError(f"mount joint {joint_name} must be fixed")
+        if link is None or link.get("link") != parent:
+            raise ValueError(f"mount joint {joint_name} must be attached to {parent}")
+        if end is None or end.get("link") != child:
+            raise ValueError(f"mount joint {joint_name} must end at the scan frame {child}")
+        origin = joint.find("origin")
+        values = []
+        for key in ("xyz", "rpy"):
+            raw = origin.get(key, "0 0 0") if origin is not None else "0 0 0"
+            parts = tuple(float(v) for v in raw.split())
+            if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+                raise ValueError(f"mount joint {joint_name} has an invalid {key}")
+            values.append(parts)
+        return values[0], values[1]
+    raise ValueError(f"mount joint {joint_name} is not in the model")
+
+
+def parse_laser_mounts(urdf: str, mounts) -> tuple[dict, dict]:
+    """Resolve scan-frame mounts against a robot model.
+
+    ``mounts`` maps a scan ``frame_id`` to the fixed joint ``base_link`` ->
+    that frame. Returns ``(resolved, errors)``: a frame whose joint is missing
+    or is not such a rigid mount is reported in ``errors`` and left out of
+    ``resolved``, so its scans keep their own frame instead of being relabelled.
+    """
+    resolved, errors = {}, {}
+    for frame, joint in (mounts or {}).items():
+        try:
+            resolved[frame] = parse_fixed_mount(urdf, joint, "base_link", frame)
+        except (ValueError, ET.ParseError) as exc:
+            errors[frame] = str(exc)
+    return resolved, errors
+
+
 def parse_joint_indices(urdf: str) -> dict[str, int]:
     """Return stable kinematic-joint indices from the live URDF.
 
@@ -186,7 +236,7 @@ def validate_joint_target(
     positions,
     limits: dict[str, tuple[float, float]],
     current: dict[str, float],
-    max_delta_rad: Optional[float],
+    *,
     commanded_joint_names=None,
     hold_limit_tolerance_rad: float = 0.0,
 ) -> list[float]:
@@ -199,11 +249,6 @@ def validate_joint_target(
     missing_state = [name for name in joint_names if name not in current]
     if missing_state:
         raise ValueError("fresh joint state is missing: " + ", ".join(missing_state))
-    max_delta = None
-    if max_delta_rad is not None:
-        max_delta = finite_number(max_delta_rad, "max_delta_rad")
-        if max_delta <= 0:
-            raise ValueError("max_delta_rad must be positive")
     commanded = (set(joint_names) if commanded_joint_names is None
                  else set(commanded_joint_names))
     unknown_commanded = commanded.difference(joint_names)
@@ -213,6 +258,7 @@ def validate_joint_target(
     if hold_tolerance < 0:
         raise ValueError("hold_limit_tolerance_rad must not be negative")
     for index, (name, value) in enumerate(zip(joint_names, target)):
+        finite_number(current[name], f"current.{name}")
         lower, upper = limits[name]
         if name not in commanded and not lower <= value <= upper:
             distance = lower - value if value < lower else value - upper
@@ -234,12 +280,6 @@ def validate_joint_target(
             raise ValueError(
                 f"{name} target {math.degrees(value):.2f} deg is outside URDF limit "
                 f"[{math.degrees(lower):.2f}, {math.degrees(upper):.2f}] deg"
-            )
-        delta = abs(value - float(current[name]))
-        if max_delta is not None and delta > max_delta:
-            raise ValueError(
-                f"{name} target delta {math.degrees(delta):.2f} deg exceeds per-command limit "
-                f"{math.degrees(max_delta):.2f} deg"
             )
     return target
 

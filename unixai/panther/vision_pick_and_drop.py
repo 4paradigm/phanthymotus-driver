@@ -111,6 +111,7 @@ class VisionPickAndDrop:
         self._source = self._snapshot = self._last = self._worker = None
         self._blocked = False
         self._stop_requested = False
+        self._inputs_bound = False
         self._ctx = mp.get_context("spawn")
         self._has_vop = False
 
@@ -122,11 +123,14 @@ class VisionPickAndDrop:
                 "topic_in": [topics["camera_depth"], topics["camera_color"], {"format": "data/json", "desc": "VOP objects"}],
                 "inputSchema": {"type": "object", "required": ["action"], "additionalProperties": False,
                     "properties": {"action": {"type": "string", "enum": list(actions)},
+                        "input_topic": {"type": ["string", "array"], "items": {"type": "string"}},
+                        "input_topics": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 3},
                         **{key: {"type": "number", "minimum": -1, "maximum": 1} for key in (*START, *TARGET)},
                         **{key: {"type": "number", "description": "Horizontal displacement in mm, relative to observation image"} for key in DELTA},
                         "rotation_deg": {"type": "number", "minimum": -180, "maximum": 180},
                         "confirm_motion": {"type": "boolean", "const": True}},
-                    "x-action-params": {"observe": {"params": ["confirm_motion"]},
+                    "x-action-params": {"start": {"params": ["input_topic", "input_topics"]},
+                        "observe": {"params": ["confirm_motion"]},
                         "grab_to": {"params": [*START, *TARGET, "rotation_deg", "confirm_motion"]},
                         "grab_by": {"params": [*START, *DELTA, "rotation_deg", "confirm_motion"]}},
                     "x-resource": ["base", "waist", "head", "arm_l", "arm_r", "hand_l", "hand_r"],
@@ -139,22 +143,27 @@ class VisionPickAndDrop:
     def _start_input(self, args):
         rgb = self.device.topics["camera_color"]["topic"]
         depth = self.device.topics["camera_depth"]["topic"]
-        inputs = args.get("input_topics", [])
+        inputs = args.get("input_topics", args.get("input_topic", []))
+        if isinstance(inputs, str):
+            inputs = [inputs]
         if not isinstance(inputs, list) or len(inputs) < 2 or len(inputs) > 3:
             raise ValueError("connect at least Panther depth and RGB; optionally VOP objects")
         valid_topics = {depth, rgb}
-        if len(inputs) == 3:
-            valid_topics.add(rgb + "/objects")
-        if not all(isinstance(v, str) for v in inputs) or not set(inputs).issubset(valid_topics):
+        valid_topics.add(rgb + "/objects")
+        input_set = set(inputs) if all(isinstance(v, str) for v in inputs) else set()
+        valid_bindings = ({rgb, depth}, {rgb, depth, rgb + "/objects"})
+        if (not all(isinstance(v, str) for v in inputs) or len(set(inputs)) != len(inputs)
+                or not input_set.issubset(valid_topics) or input_set not in valid_bindings):
             raise ValueError("invalid input topics")
-        has_vop = len(inputs) == 3
+        has_vop = rgb + "/objects" in inputs
         if self._source and self._source[0].is_alive():
-            return self.info()
+            return {**self.info(), "state": "ready"}
         self._stop_requested = False
+        self._inputs_bound = True
         self._snapshot = None
         self._close_input()
-        inbox, closing, ready = self._ctx.Queue(maxsize=4), self._ctx.Event(), self._ctx.Event()
         if has_vop:
+            inbox, closing, ready = self._ctx.Queue(maxsize=4), self._ctx.Event(), self._ctx.Event()
             vop_topic = rgb + "/objects"
             process = self._ctx.Process(target=_receive, args=(vop_topic,
                 int(os.environ.get("AGENT_CORE_ROS_DOMAIN_ID", "42")),
@@ -166,7 +175,7 @@ class VisionPickAndDrop:
             # No VOP: just arm the camera subscription (no ROS subscription needed)
             self._source = None
             self._has_vop = False
-        return self.info()
+        return {**self.info(), "state": "ready"}
 
     def _close_input(self):
         if self._source:
@@ -184,6 +193,7 @@ class VisionPickAndDrop:
             self._stop_requested = True
             self._cancel.set()
             self._snapshot = None
+            self._inputs_bound = False
             worker = self._worker
         if worker:
             worker.join(timeout=12.)
@@ -197,10 +207,14 @@ class VisionPickAndDrop:
             observation = self._snapshot
             if observation and time.monotonic() > observation["expiry"]:
                 self._snapshot = observation = None
-            # inputs_ready is True when depth+RGB are connected (VOP is optional)
-            return {"state": "blocked" if self._blocked else "running" if self._worker else "idle",
+            try:
+                self.device._camera.require_pick_camera()
+                camera_ready = True
+            except (AttributeError, RuntimeError):
+                camera_ready = False
+            return {"state": "blocked" if self._blocked else "running" if self._worker else "ready" if self._inputs_bound else "idle",
                     "allow_motion": self.cfg.get("allow_motion") is True,
-                    "inputs_ready": True,
+                    "inputs_ready": self._inputs_bound and camera_ready,
                     "vop_connected": getattr(self, "_has_vop", False),
                     "config_error": self._config_error,
                     "observation_required": observation is None,
@@ -253,7 +267,11 @@ class VisionPickAndDrop:
             if self._worker or self._blocked:
                 raise RuntimeError("vision_pick_and_drop is busy or requires recovery")
             self._checked_config()
-            if not self.info()["inputs_ready"]:
+            try:
+                self.device._camera.require_pick_camera()
+            except (AttributeError, RuntimeError) as exc:
+                raise RuntimeError("fresh registered RGB-D frames are required before arm motion") from exc
+            if not self._inputs_bound:
                 raise RuntimeError("start the camera/VOP inputs before observing or transferring")
             if action != "observe" and not self._snapshot:
                 return {"state": "error", "code": "OBSERVATION_REQUIRED", "observation_required": True}
@@ -312,7 +330,7 @@ class VisionPickAndDrop:
         limits = intersect_joint_limits(names, self.device._model_joint_limits, self.device._joint_limits)
         request = {"action": action, "measured": measured, "names": names, "urdf": self.device._urdf,
                    "limits": limits, "config": self.cfg,
-                   "max_delta_deg": self.device._cfg["plugins"]["arm_control"]["max_target_delta_deg"]}
+                   "max_delta_deg": self.cfg.get("planner_max_step_deg", 20.0)}
         if target:
             request.update(targets=target[0], rotation_deg=target[1])
         result = subprocess.run([self.cfg["planner_python"], str(Path(__file__).with_name("pick_ik.py"))],
