@@ -196,6 +196,43 @@ def point_cloud_pub(cb, x=1):
         sensor.stop()
 
 
+def test_map_rpc_survives_localization_service_restart(vmr_sensor):
+    sensor = vmr_sensor
+    sdk = sensor._sdk
+    generation = sdk / "generation"
+    generation.write_text("1")
+    with (sdk / "py_client_common.py").open("a") as file:
+        file.write("""
+from pathlib import Path
+from types import SimpleNamespace
+generation = Path(__file__).with_name("generation")
+session = generation.read_text()
+def get_sub_server_details():
+    return SimpleNamespace(details=[SimpleNamespace(namespace_name="localization",
+        start_time=int(generation.read_text()))])
+""")
+    source = sdk / "localization.py"
+    source.write_text(source.read_text().replace("    cb(", "    from py_client_common import generation, session\n"
+                                                 "    if generation.read_text() != session: return\n    cb("))
+    bundle = DriverBundle([sensor])
+    def call(action, **params):
+        return bundle.dispatch("controlled_spatial", {"action": action, **params})
+    call("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    call("tag_place", name="desk")
+    first = sensor._process
+    generation.write_text("2")
+    wait_for(lambda: sensor.payload()["state"] == "partial", timeout=6)
+    assert call("list_maps")["maps"][0]["name"] == "lab"
+    assert "distance" not in call("list_tags")["tags"][0]
+    def recovered():
+        sensor._tick()
+        return sensor._process is not first and sensor.payload()["state"] == "online"
+    wait_for(recovered, timeout=16)
+    tag = call("list_tags")["tags"][0]
+    assert (tag["name"], tag["distance"], tag["bearing"]) == ("desk", 0, "front")
+
+
 def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])

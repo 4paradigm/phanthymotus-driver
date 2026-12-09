@@ -39,6 +39,7 @@ class HeliosSpatialMap:
         self._map_topic = f"/{namespace}/controlled_spatial/map"
         self.recording = None
         self._sample_count = 0
+        self._retried_localization_epoch = None
         chassis_url = os.getenv("HELIOS_BATTERY_STATE_URL") or config.get("battery_state_url", "ws://192.168.0.100/ws/AGVInfo")
         endpoint = urlsplit(chassis_url)
         self.cloud = SavedCloud(("https://" if endpoint.scheme == "wss" else "http://") + endpoint.netloc)
@@ -153,7 +154,20 @@ class HeliosSpatialMap:
                                 self.voxels.pop(next(iter(self.voxels)))
                     if not data:
                         continue
-                    self._sample_count += int(data.get("localization") is not None)
+                    epoch = data.pop("localization_epoch", None)
+                    if data.get("localization") is not None:
+                        self._sample_count += 1
+                        self._retried_localization_epoch = None
+                    elif (epoch and epoch != self._retried_localization_epoch and not self._navigation
+                          and not self._pending and self._operations.acquire(blocking=False)):
+                        try:
+                            # Rediscover the localization service without interrupting a card action.
+                            self._retried_localization_epoch = epoch
+                            self._end_process()
+                            self._data = {"state": "waiting"}
+                            return
+                        finally:
+                            self._operations.release()
                     if data["state"] == "unavailable" and self._data["state"] != "unavailable":
                         print(f"[helios] spatial VMR unavailable: {data['message'][:256]!r}", flush=True)
                     self._data = data

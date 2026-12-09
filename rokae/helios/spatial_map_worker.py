@@ -185,13 +185,22 @@ class VmrMaps:
 
     async def poll(self):
         import localization
+        import py_client_common as rpc
         listening = False
+        next_discovery = time.monotonic() + 5
         while True:
             try:
                 if not listening and localization.has_location_dev():
                     localization.loc_state(self.location.receive)
                     listening = True
                 data = self.snapshot()
+                now = time.monotonic()
+                if data["localization"] is not None:
+                    next_discovery = now + 5
+                elif now >= next_discovery:
+                    next_discovery = now + 5
+                    data["localization_epoch"] = next((dev.start_time for dev in rpc.get_sub_server_details().details
+                                                       if dev.namespace_name == "localization"), None)
             except Exception as exc:
                 data = {"state": "unavailable", "message": str(exc)}
             if self.scans.enabled:
