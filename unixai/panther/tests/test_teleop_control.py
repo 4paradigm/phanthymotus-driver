@@ -597,5 +597,27 @@ class TestPantherTeleopControl(unittest.TestCase):
         self.assertFalse(dev._teleop_active)
 
 
+    def test_init_rejects_invalid_speed_and_rate_config(self):
+        clock = _FakeClock()
+        dev = _FakePantherDevice()
+        for bad_val in (-10.0, 0.0, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaisesRegex(ValueError, "max_joint_speed_deg_s"):
+                TeleopControlPlugin(
+                    dev,
+                    {"max_joint_speed_deg_s": bad_val},
+                    clock=clock,
+                    clock_id="test-boot-id",
+                    use_bus=False,
+                )
+            with self.assertRaisesRegex(ValueError, "rate_hz"):
+                TeleopControlPlugin(
+                    dev,
+                    {"rate_hz": bad_val},
+                    clock=clock,
+                    clock_id="test-boot-id",
+                    use_bus=False,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

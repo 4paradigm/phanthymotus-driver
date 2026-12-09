@@ -161,10 +161,14 @@ class TeleopControlPlugin:
         self._mode = str(self._cfg.get("mode", "shadow"))
         self._position_scale = float(self._cfg.get("position_scale", 0.7))
         self._enable_gripper = bool(self._cfg.get("enable_gripper", True))
-        self._rate_hz = float(self._cfg.get("rate_hz", 50.0))
-        self._max_joint_speed_rad_s = math.radians(
-            float(self._cfg.get("max_joint_speed_deg_s", 45.0))
-        )
+        raw_rate_hz = self._cfg.get("rate_hz", 50.0)
+        if type(raw_rate_hz) not in (int, float) or not math.isfinite(raw_rate_hz) or float(raw_rate_hz) <= 0.0:
+            raise ValueError("rate_hz must be a finite positive number")
+        raw_max_speed = self._cfg.get("max_joint_speed_deg_s", 45.0)
+        if type(raw_max_speed) not in (int, float) or not math.isfinite(raw_max_speed) or float(raw_max_speed) <= 0.0:
+            raise ValueError("max_joint_speed_deg_s must be a finite positive number")
+        self._rate_hz = float(raw_rate_hz)
+        self._max_joint_speed_rad_s = math.radians(float(raw_max_speed))
         self._validate_settings(self._mode, self._position_scale, self._enable_gripper)
 
         self.mapping = RelativeMapping(scale=self._position_scale)
