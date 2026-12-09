@@ -45,6 +45,11 @@ POS_AIM = 0.01
 PROGRESS_LOG_S = 0.5
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
+# Keep asking for speed control this long before giving up, so one press still moves when the
+# base refuses it for a moment (2026-12-09 on 86abaa0: three refusals within ~1.5 s ended the
+# move). Each SDK call may itself take up to 3 s; the card's 40 s overhead covers the wait.
+ACQUIRE_WINDOW_S = 8.0
+ACQUIRE_RETRY_S = 0.5
 # A waking base briefly reports level 1 with these (module, code) pairs: motors resting,
 # not enabled, brake; 116/1 is the always-present scheduler heartbeat.
 WAKE_CODES = frozenset({(2, 1), (2, 2), (2, 7), (116, 1)})
@@ -428,6 +433,23 @@ def at_rest(feedback, clock=time.monotonic, sleep=time.sleep):
     return True
 
 
+def acquire_control(acquire, stop, describe=lambda: "", clock=time.monotonic, sleep=time.sleep):
+    """Ask for speed control until granted, stopped, or ACQUIRE_WINDOW_S has passed (at least
+    ACQUIRE_ATTEMPTS asks). Returns the number of refused asks, or None when granted."""
+    until, refused = clock() + ACQUIRE_WINDOW_S, 0
+    while not stop.is_set():
+        if acquire():
+            if refused:
+                log(f"speed control granted after {refused} refusal(s)")
+            return None
+        refused += 1
+        log(f"speed control refused ({refused}){describe()}")
+        if refused >= ACQUIRE_ATTEMPTS and clock() >= until:
+            return refused
+        sleep(ACQUIRE_RETRY_S)
+    return None
+
+
 def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
                       clock=time.monotonic, sleep=time.sleep):
     """Give healthy localization the existing 3 s setup window before falling back to odometry."""
@@ -572,21 +594,20 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
             log(f"set_third_speed_ctrl failed: {exc}")
             return False
 
-    for _ in range(ACQUIRE_ATTEMPTS):
-        if stop.is_set() or acquire():
-            break
-        time.sleep(0.5)
-    else:
+    refused = acquire_control(acquire, stop,
+                              lambda: f"; chassis exception {exceptions.state[0]} {sorted(exceptions.state[1])}")
+    if refused:
         # A timed-out or raising acquire may still have bound control: zero it and release. A
         # refused acquire leaves nothing to release, so the SDK rejects that too: then only a
         # still base confirms the stop.
         released = release()
         confirmed = released or still(feedback)
         return finish("error", {"stop_reason": "speed control not acquired",
+                                "acquire_refusals": refused,
                                 "stop_basis": "released" if released else "at_rest" if confirmed else None,
                                 "stop_confirmed": confirmed})
     if stop.is_set():  # cancelled while acquiring: never start the controller
-        if not release():
+        if not (release() or still(feedback)):
             return finish(*unconfirmed("cancelled", {"stop_reason": "cancelled"}))
         return finish("cancelled", {"stop_reason": "cancelled", "stop_confirmed": True})
     status, result = "error", {"stop_reason": "worker_exception"}

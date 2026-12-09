@@ -676,11 +676,11 @@ def test_failed_acquire_zeroes_and_releases_control(tmp_path, acquire):
     with os.fdopen(read_fd) as results:
         reply = json.loads(results.read())
     assert proc.returncode == 0, proc.stderr
+    lines = log.read_text().splitlines()
     assert (reply["status"], reply["result"]) == (
         "error", {"stop_reason": "speed control not acquired", "stop_basis": "released",
-                  "stop_confirmed": True})
-    lines = log.read_text().splitlines()
-    assert lines.count("acquire") == worker.ACQUIRE_ATTEMPTS
+                  "acquire_refusals": lines.count("acquire"), "stop_confirmed": True})
+    assert lines.count("acquire") >= worker.ACQUIRE_ATTEMPTS
     assert "speed 0.0 0.0 0.0" in lines and lines[-1] == "release"
     assert set(lines) <= {"acquire", "release", "speed 0.0 0.0 0.0"}
 
@@ -957,7 +957,8 @@ def test_recovery_without_held_control_is_confirmed_by_a_still_base(tmp_path, od
 @pytest.mark.parametrize("odom", ["still", "moving"])
 def test_refused_speed_control_does_not_latch_when_the_base_is_still(tmp_path, odom):
     reply, acquired = _rejecting_worker(tmp_path, "move", odom)
-    assert acquired == ["acquire"] * worker.ACQUIRE_ATTEMPTS
+    assert set(acquired) == {"acquire"} and len(acquired) >= worker.ACQUIRE_ATTEMPTS
+    assert reply["result"]["acquire_refusals"] == len(acquired)
     assert reply["status"] == "error"
     assert reply["result"]["stop_reason"] == "speed control not acquired"
     assert reply["result"]["stop_confirmed"] is (odom == "still")
@@ -973,6 +974,42 @@ def test_refused_speed_control_leaves_the_card_ready_for_the_next_move():
     assert calls[-1][-1] != "stop_only"
     procs[-1].done.set()
     assert wait_for(lambda: len(notified) == 2)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+    def __call__(self):
+        return self.now
+    def sleep(self, dt):
+        self.now += dt
+
+
+def test_acquire_keeps_asking_through_a_temporary_refusal():
+    # One press must still move when the base refuses speed control for a few seconds.
+    clock, asks = _Clock(), []
+    def acquire():
+        asks.append(clock.now)
+        return clock.now >= 5.0
+    assert worker.acquire_control(acquire, threading.Event(), clock=clock, sleep=clock.sleep) is None
+    assert len(asks) > worker.ACQUIRE_ATTEMPTS and asks[-1] >= 5.0
+
+
+def test_acquire_gives_up_after_the_window():
+    clock = _Clock()
+    refused = worker.acquire_control(lambda: False, threading.Event(), clock=clock, sleep=clock.sleep)
+    assert refused >= worker.ACQUIRE_ATTEMPTS
+    assert worker.ACQUIRE_WINDOW_S <= clock.now <= worker.ACQUIRE_WINDOW_S + worker.ACQUIRE_RETRY_S
+
+
+def test_acquire_stops_asking_when_cancelled():
+    clock, stop = _Clock(), threading.Event()
+    def acquire():
+        if clock.now >= 1.0:
+            stop.set()
+        return False
+    assert worker.acquire_control(acquire, stop, clock=clock, sleep=clock.sleep) is None
+    assert clock.now < 2.0
 
 
 def test_at_rest_needs_a_fresh_still_pose():
