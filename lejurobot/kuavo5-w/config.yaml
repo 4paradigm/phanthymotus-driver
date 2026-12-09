@@ -59,52 +59,6 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
-  # 双臂对夹视觉抓取卡（夹爪能力并入本卡：open/close/set 与 detect/grasp）。
-  # 每臂末端一片平面指，抓取=两臂把两片平面摆到箱子两侧，靠 /leju_claw_command
-  # close+effort 压紧（夹紧力来自爪执行器）。状态 /leju_claw_state 两侧 3=grabbed。
-  # 完整 grasp 需标定手眼与左右臂抓取朝向，缺一拒绝运动；open/close/set/detect 不需要。
-  grasp:
-    enabled: true
-    claw:                        # 原 gripper 卡，已并入
-      open_position: 0.0
-      closed_position: 1.0
-      settle_s: 0.8
-      cmd:
-        type: topic
-        msg_type: kuavo_msgs/lejuClawCommand
-        topic: /leju_claw_command
-        velocity: 50.0
-        effort: 1.0
-        name_map: {left: left_claw, right: right_claw}
-    source: depth              # depth | manual
-    frame: world               # arm set_pose frame：world | local
-    clamp_axis: y              # 仅 manual/回退用；depth 已自动用点云 OBB 短边（支持斜放）
-    approach_clearance_m: 0.02     # 夹持位：平面与箱面间距
-    pre_clearance_m: 0.10          # 预抓取位：在两臂再向外张开的额外间距
-    grasp_z_offset_m: 0.0          # 抓取高度相对箱心的偏移
-    lift_offset_z: 0.12            # 抬升高度
-    grasp_orientation_left_xyzw: null   # 标定：左臂末端朝内的抓取姿态 [x,y,z,w]
-    grasp_orientation_right_xyzw: null  # 标定：右臂末端朝内的抓取姿态 [x,y,z,w]
-    claw_effort: 1.2
-    claw_velocity: 50.0
-    claw_grabbed_timeout_s: 3.0
-    arm_timeout_s: 8.0
-    # 到位判据：优先用 /sensors_data_raw/ee_fk 实测收敛；不可用时回退厂商估时
-    arrival_tolerance_m: 0.03
-    arrival_tolerance_rad: 0.20
-    arrival_stable_s: 0.3
-    arm_arrival_timeout_s: 6.0
-    # 未夹住时缩小间隙重试（attempts 次，每次减 delta 米）
-    retry_attempts: 1
-    retry_close_delta_m: 0.01
-    grabbed_mode: both         # both=两侧都 3；any=任一侧 3（固件只报单侧时用）
-    lift_verify_s: 0.6
-    roi: null                  # [x0,y0,x1,y1] 像素；null=全图
-    near_min_m: 0.10
-    near_max_m: 1.50
-    table_z_m: null            # 相机系桌面深度(m)；给了才按“桌面上方”过滤
-    above_table_m: [0.01, 0.6]
-    post_lift_base_drive: {linear_x: 0.0, duration_s: 0.0}
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}
