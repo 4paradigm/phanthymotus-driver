@@ -101,13 +101,18 @@ def save_pcd(path, points):
     staging.replace(path)
 
 
+def load_native_cloud(origin, name, path):
+    if path.is_file():
+        with path.open("rb") as stream:
+            return read_pcd(stream)
+    return fetch_map(origin, name)[1]
+
+
 def load_cloud(origin, name, recorded_path, native_path):
-    for kind, path in (("cached_cloud", recorded_path), ("local_pcd", native_path)):
-        if path.is_file():
-            with path.open("rb") as stream:
-                return kind, read_pcd(stream)
-    _, points = fetch_map(origin, name)
-    return "local_pcd", points
+    if recorded_path.is_file():
+        with recorded_path.open("rb") as stream:
+            return "cached_cloud", read_pcd(stream)
+    return "local_pcd", load_native_cloud(origin, name, native_path)
 
 
 class SavedCloud:

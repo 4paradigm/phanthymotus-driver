@@ -18,8 +18,12 @@ import uuid
 from common.vendor_runtime import tool
 from .controlled_spatial import ControlledSpatial, NavigationCompletion, definition
 from .spatial_state import ChassisMapState
-from .spatial_cloud import MAX_POINTS, XYZ, SavedCloud, mapping_frame, save_pcd
+from .spatial_cloud import MAX_POINTS, XYZ, SavedCloud, load_native_cloud, mapping_frame, save_pcd
 from . import spatial_cloud
+
+
+WORKBENCH_PROTOCOL = "motus.workbench/1"
+RELOCALIZATION_UI = "open_relocalization"
 
 
 class NavigationId(str):
@@ -69,6 +73,7 @@ class HeliosSpatialMap:
             "start": {"params": [], "description": "Start the map preview"},
             "stop": {"params": [], "description": "Stop the map preview"},
             "info": {"params": [], "description": "Show preview and recording status"},
+            RELOCALIZATION_UI: {"params": [], "description": "Open the map relocalization workbench"},
             "refresh": {"params": [], "description": "Refresh the map catalog and preview"},
             "select_map": {"params": ["map_name"], "required": ["map_name"], "description": "Select a map to preview"},
             "list_maps": {"params": [], "description": "List available maps and their tags"},
@@ -78,10 +83,14 @@ class HeliosSpatialMap:
             "stop_record_cloud": {"params": [], "description": "Stop recording and save the preview cloud"},
         }
         schema = {"type": "object", "x-action-params": actions, "properties": {
-            "action": {"type": "string", "enum": list(actions), "description": "Optional map-view control action"},
+            "action": {"type": "string", "enum": list(actions), "description": "Optional map-view control action",
+                       "oneOf": [{"const": action, "title": "重定位" if action == RELOCALIZATION_UI else action}
+                                 for action in actions]},
             "map_name": {"type": "string", "description": "Map name for select_map or record_cloud"},
             "overwrite": {"type": "boolean", "description": "Whether record_cloud may overwrite an existing cached cloud"},
         }}
+        schema["x-workbench"] = {"protocol": WORKBENCH_PROTOCOL, "entry": RELOCALIZATION_UI,
+                                 "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
         return tool(self.PREFIX, "sensor", "Controlled spatial map view — saved maps, tags, live robot pose, "
                     "and SLAM point cloud when available.", schema,
                     topic_out=[{"topic": self._map_topic, "format": "sensor/mapping"}])
@@ -331,9 +340,7 @@ class HeliosSpatialMap:
         path = self.native_path(name) if name in self._map_names else self.cloud_path(name) if name else None
         frame = mapping_frame(points, pose, self.control.tags(name), name, maps=self.maps(tags=True),
                               point_source=source, map_status=status, native_pcd_path=str(path) if path else None,
-                              local_pcd_available=bool(path and path.is_file()),
-                              relocalize=bool(points and source == "local_pcd" and name == current["map_name"]
-                                              and not (self.control.building or self.recording)))
+                              local_pcd_available=bool(path and path.is_file()))
         message = self._cloud_message()
         message.data = array("B", frame)
         self._map_publisher.publish(message)
@@ -347,6 +354,19 @@ class HeliosSpatialMap:
                 "map_count": count, "recording": bool(self.recording)}
 
     def _preview(self, action, args):
+        if action == RELOCALIZATION_UI:
+            path = Path(__file__).with_name("resource") / "relocalization.html"
+            return {"protocol": WORKBENCH_PROTOCOL, "html": path.read_text(encoding="utf-8")}
+        if action == "inspect":
+            name = self.command("pose")["map_name"]
+            if not name:
+                raise ValueError("请先加载原厂地图")
+            points = load_native_cloud(self.cloud.origin, name, self.native_path(name))
+            if not points:
+                raise ValueError("当前原厂地图没有可显示的点")
+            return {"map_name": name, "xyz_f32le": base64.b64encode(points).decode("ascii")}
+        if action == "relocalize":
+            return self.control.execute(action, args, self)
         if action == "list_maps":
             maps = self.maps(refresh=True, tags=True)
             return {"maps": maps, **self._catalog_info(len(maps))}

@@ -1,6 +1,7 @@
 """G1 workflow contracts exercised through the Helios driver and a simulated VMR runtime."""
 
 import asyncio
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 import json
@@ -20,7 +21,7 @@ from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import spatial_map_worker as worker
 from rokae.helios.controlled_spatial import NavigationCompletion
 from rokae.helios.spatial_map import HeliosSpatialMap
-from rokae.helios.spatial_cloud import XYZ, read_pcd
+from rokae.helios.spatial_cloud import XYZ, read_pcd, save_pcd
 from test_helios_joints import wait_for
 
 
@@ -58,7 +59,14 @@ def test_g1_card_contracts(g1_spatial):
     view, control = DriverBundle([HeliosSpatialMap({}, namespace="robot")]).get_all_tools()
     ref_view = SimpleNamespace(PREFIX="controlled_spatial_map", _map_topic="/robot/controlled_spatial/map")
     expected_view = ControlledSpatialMapPlugin.get_tool(ref_view)
+    workbench = view["inputSchema"].pop("x-workbench")
+    assert workbench == {"protocol": "motus.workbench/1", "entry": "open_relocalization",
+                         "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
+    action_property = view["inputSchema"]["properties"]["action"]
+    assert {"const": "open_relocalization", "title": "重定位"} in action_property.pop("oneOf")
+    action_property["enum"].remove("open_relocalization")
     actions = view["inputSchema"].pop("x-action-params")
+    assert actions.pop("open_relocalization")["params"] == []
     assert list(actions) == expected_view["inputSchema"]["properties"]["action"]["enum"]
     for action, meta in actions.items():
         if action in ("select_map", "record_cloud"):
@@ -169,8 +177,9 @@ def relocate(seed):
     pose = seed.x, seed.y, seed.theta
 def has_location_dev(): return True
 def loc_state(cb):
-    x, y, theta = pose
-    cb(SimpleNamespace(status=0,confidence=1,x=x,y=y,theta=theta,timestamp_ns=time.monotonic_ns()))
+    if pose is not None:
+        x, y, theta = pose
+        cb(SimpleNamespace(status=0,confidence=1,x=x,y=y,theta=theta,timestamp_ns=time.monotonic_ns()))
     asyncio.get_running_loop().call_later(.025,loc_state,cb)
 """)
     (tmp_path / "point_cloud.py").write_text("""import asyncio, time
@@ -312,7 +321,6 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     meta = json.loads(frame[17 + 12*count + 4:])
     assert flags == 7 and meta["active_map"] == "lab" and meta["map_points"] == 1
     assert not meta["robot"]["pose_available"]
-    assert not meta["relocalize"]
     assert {row["name"] for row in meta["maps"]} == {"lab", "hall"}
     assert "current map" in control("delete_map", map_name="hall")["error"]
     assert control("list_tags")["map"] == "hall"
@@ -336,28 +344,35 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert sensor._process is None
 
 
-def test_relocalize_active_map_without_an_initial_pose(vmr_sensor, monkeypatch):
+def test_relocalization_workbench_uses_the_active_native_map_without_an_initial_pose(vmr_sensor, mcp_http, monkeypatch):
     sensor = vmr_sensor
-    bundle = DriverBundle([sensor])
-    def control(action, **args):
-        return bundle.dispatch("controlled_spatial", {"action": action, **args})
-    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", XYZ.pack(1, 2, 3)))
+    sdk = sensor._sdk / "localization.py"
+    sdk.write_text(sdk.read_text().replace("pose = (0, 0, 0)", "pose = None"))
+    control, _ = mcp_http
+
+    def view(action, **args):
+        return control(action, tool_name="controlled_spatial_map", **args)
+
+    points = XYZ.pack(1, 2, 3)
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", points))
     sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": False, "mapping": False}}
-    sensor._map_publisher, sensor._cloud_message = Mock(), SimpleNamespace
-    bundle.dispatch("controlled_spatial_map", {"action": "start"})
-    wait_for(lambda: sensor._points("lab")[1] == "local_pcd")
-    sensor._tick()
-    frame = bytes(sensor._map_publisher.publish.call_args.args[0].data)
-    assert json.loads(frame[17 + XYZ.size + 4:])["relocalize"] is True
+    save_pcd(sensor.cloud_path("lab"), XYZ.pack(8, 9, 0))
+    save_pcd(sensor.cloud_path("survey"), XYZ.pack(3, 4, 0))
+    assert view("select_map", map_name="survey")["active_map"] == "survey"
+    page = view("open_relocalization")
+    assert page["protocol"] == "motus.workbench/1" and "确认重定位" in page["html"]
+    assert sensor.payload()["localization"] is None
+    data = view("inspect")
+    assert data["map_name"] == "lab" and base64.b64decode(data["xyz_f32le"]) == points
 
     coords = {"x": 2.5, "y": -1.5, "yaw": 1.2}
-    assert "active chassis map" in control("relocalize", map_name="hall", **coords)["error"]
-    assert "finite" in control("relocalize", map_name="lab", x=2.5)["error"]
-    assert control("relocalize", map_name="lab", **coords) == {
+    assert "active chassis map" in view("relocalize", map_name="survey", **coords)["error"]
+    assert "finite" in view("relocalize", map_name="lab", x=2.5)["error"]
+    assert view("relocalize", map_name="lab", **coords) == {
         "status": "localized", "map_name": "lab", "pose": coords,
     }
     assert control("start_mapping", map_name="hall")["status"] == "mapping"
-    assert "Finish mapping" in control("relocalize", map_name="lab", **coords)["error"]
+    assert "Finish mapping" in view("relocalize", map_name="lab", **coords)["error"]
 
 
 @pytest.mark.parametrize("updates", [False, True])
@@ -450,9 +465,9 @@ def mcp_http(vmr_sensor):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        def call(action, **args):
+        def call(action, *, tool_name="controlled_spatial", **args):
             rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "controlled_spatial", "arguments": {"action": action, **args}}}
+                   "params": {"name": tool_name, "arguments": {"action": action, **args}}}
             request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps(rpc).encode())
             with urlopen(request, timeout=12) as response:
                 return json.loads(json.load(response)["result"]["content"][0]["text"])
