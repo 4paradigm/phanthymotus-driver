@@ -1,7 +1,7 @@
 """Bounded, timestamped JPEG/PCM recording for A3.
 
 A3 cameras are relayed (Jazzy→Humble) and publish to `/agibot_a3/camera_chest_front_d457_rgb`
-with ROS wall-clock stamps.  Audio is on `/agibot_a3/mic/audio` (pcm-16k, 16 kHz).
+with ROS wall-clock stamps.  Audio comes from HAL capture (mono PCM, 16 kHz).
 This module subscribes to both, spools them, and muxes with ffmpeg.
 """
 
@@ -200,14 +200,7 @@ class RecordingHost:
 
 
 def _pump_audio_tap(tap, buffer, stop):
-    """Feed the device's paced PCM frames into the recorder's InputBuffer.
-
-    A3 publishes mic audio through a separate bridge process; on the real robot
-    the recorder's own subscription on /agibot_a3/mic/audio never discovered
-    that publisher (the camera topic in the same bridge did). The device already
-    receives, decodes and paces the same 32 ms frames, so the recorder taps that
-    in-process stream instead of opening a second DDS subscription.
-    """
+    """Feed timestamped HAL capture samples into the recorder before ASR pacing."""
     while not stop.is_set():
         try:
             item = tap.get(timeout=0.05)
