@@ -8,6 +8,14 @@ import queue
 import threading
 
 
+_TYPE_NAMES = {
+    "String": "std_msgs/msg/String",
+    "UInt8MultiArray": "std_msgs/msg/UInt8MultiArray",
+    "CompressedImage": "sensor_msgs/msg/CompressedImage",
+    "AudioChunk": "audio_msgs/msg/AudioChunk",
+}
+
+
 def _should_log_failure(count: int) -> bool:
     return count == 1 or count % 100 == 0
 
@@ -22,11 +30,10 @@ def _safe_topic(topic, limit: int = 120) -> str:
 class CoreBridge:
     """Publish serialized robot-domain samples from loopback-only processes."""
 
-    def __init__(self, profile: str, domain: int = 42, *, reliable=False):
+    def __init__(self, profile: str, domain: int = 42):
         self._ctx = mp.get_context("spawn")
         self._profile = profile
         self._domain = int(domain)
-        self._reliable = reliable
         self._queues = {}
         self._processes = {}
         self._counts = {}
@@ -47,7 +54,7 @@ class CoreBridge:
             messages = self._ctx.Queue(maxsize=int(queue_depth))
             process = self._ctx.Process(
                 target=_run_publisher,
-                args=(messages, self._profile, self._domain, lane, int(queue_depth), self._reliable),
+                args=(messages, self._profile, self._domain, lane, int(queue_depth)),
                 name=f"s10-pro-domain42-{lane}", daemon=True,
             )
             process.start()
@@ -66,7 +73,7 @@ class CoreBridge:
 
     def publish(self, lane, topic, msg_type, serialize_message, message):
         try:
-            item = (topic, msg_type, serialize_message(message))
+            item = (topic, _TYPE_NAMES[msg_type.__name__], serialize_message(message))
             process = self._processes.get(lane)
             if process is None or not process.is_alive():
                 self._restart_lane(lane)
@@ -106,7 +113,7 @@ class CoreBridge:
             messages = self._ctx.Queue(maxsize=depth)
             process = self._ctx.Process(
                 target=_run_publisher,
-                args=(messages, self._profile, self._domain, lane, depth, self._reliable),
+                args=(messages, self._profile, self._domain, lane, depth),
                 name=f"s10-pro-domain42-{lane}", daemon=True,
             )
             process.start()
@@ -278,7 +285,7 @@ class _BridgePublisher:
                              self._serialize, message)
 
 
-def _run_publisher(messages, profile, domain, lane, queue_depth=1, reliable=False):
+def _run_publisher(messages, profile, domain, lane, queue_depth=1):
     try:
         from common import logsafe
         logsafe.install()
@@ -286,17 +293,23 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1, reliable=Fals
         pass
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ["ROS_DOMAIN_ID"] = str(domain)
-    os.environ.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
 
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import CompressedImage
+    from std_msgs.msg import String, UInt8MultiArray
+    from audio_msgs.msg import AudioChunk
+
+    types = {"std_msgs/msg/String": String,
+             "std_msgs/msg/UInt8MultiArray": UInt8MultiArray,
+             "sensor_msgs/msg/CompressedImage": CompressedImage,
+             "audio_msgs/msg/AudioChunk": AudioChunk}
     rclpy.init(domain_id=domain)
     node = Node(f"s10_pro_core_{lane}")
-    reliability = ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT
-    qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=reliability)
+    qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=ReliabilityPolicy.BEST_EFFORT)
     publishers = {}
     counts = {}
     failures = {}
@@ -311,12 +324,16 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1, reliable=Fals
                 continue
             if item is None:
                 break
-            topic, msg_type, payload = item
+            topic, type_name, payload = item
+            msg_type = types.get(type_name)
+            if msg_type is None:
+                print(f"[dds-bridge] unsupported type={type_name} topic={_safe_topic(topic)}", flush=True)
+                continue
             publisher = publishers.get(topic)
             if publisher is None:
                 publisher = node.create_publisher(msg_type, topic, qos)
                 publishers[topic] = publisher
-                print(f"[dds-bridge] publisher created domain={domain} topic={_safe_topic(topic)} type={msg_type.__name__}", flush=True)
+                print(f"[dds-bridge] publisher created domain={domain} topic={_safe_topic(topic)} type={type_name}", flush=True)
             try:
                 publisher.publish(deserialize_message(payload, msg_type))
                 failures[topic] = 0

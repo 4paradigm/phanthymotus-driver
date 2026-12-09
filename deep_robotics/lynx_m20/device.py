@@ -9,8 +9,8 @@ import struct
 import threading
 import time
 from array import array
+from contextlib import suppress
 from pathlib import Path
-from types import SimpleNamespace
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -47,20 +47,39 @@ def pack_lidar_cloud(msg):
         raise ValueError("invalid PointCloud2 row layout")
     fields = {field.name: field for field in msg.fields}
     endian = ">" if msg.is_bigendian else "<"
-    axes = []
-    for axis in "xyz":
-        field = fields.get(axis)
+
+    def read_field(name):
+        field = fields.get(name)
         if field is None or field.count != 1 or field.datatype not in (7, 8):
-            raise ValueError(f"invalid PointCloud2 {axis} field")
+            raise ValueError(f"invalid PointCloud2 {name} field")
         dtype = np.dtype(endian + {7: "f4", 8: "f8"}[field.datatype])
         if not 0 <= field.offset <= step - dtype.itemsize:
-            raise ValueError(f"invalid PointCloud2 {axis} offset")
-        axes.append(np.ndarray((height, width), dtype, msg.data, field.offset, (msg.row_step, step)).ravel())
-    xyz = np.column_stack(axes)
+            raise ValueError(f"invalid PointCloud2 {name} offset")
+        return np.ndarray((height, width), dtype, msg.data, field.offset, (msg.row_step, step)).ravel()
+
+    xyz = np.column_stack([read_field(axis) for axis in "xyz"])
     valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
+    if (field := fields.get("timestamp")) is not None and field.datatype == 8:
+        # The Pro sometimes puts two 100 ms sweeps in one cloud. Keep the newer one.
+        with suppress(ValueError):
+            captured = read_field("timestamp")
+            stamp = msg.header.stamp
+            start = stamp.sec + stamp.nanosec * 1e-9
+            if 0.15 < np.fmax.reduce(captured[valid], initial=start) - start < 0.25:
+                valid &= captured >= start + 0.1
     xyz = xyz[valid]
     if not len(xyz):
         raise ValueError("PointCloud2 has no valid XYZ points in the sample")
+    if len(xyz) > MAX_LIDAR_POINTS:
+        # Equalize the sampling density across frames without reusing old points.
+        cells = np.floor(xyz.astype(np.float64) / 0.12)
+        # Pack three cell indices into a sortable integer on the normal LiDAR range.
+        if np.max(np.abs(cells)) < 2**20:
+            x, y, z = cells.astype(np.int64).T
+            indices = np.unique((x << 42) + (y << 21) + z, return_index=True)[1]
+        else:
+            indices = np.unique(cells, axis=0, return_index=True)[1]
+        xyz = xyz[indices]
     if len(xyz) > MAX_LIDAR_POINTS:
         xyz = xyz[np.arange(MAX_LIDAR_POINTS) * len(xyz) // MAX_LIDAR_POINTS]
     return struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4").tobytes(), len(xyz)
@@ -86,14 +105,7 @@ class M20Nodes:
 
             if not Path(core_profile).is_file():
                 raise RuntimeError(f"Missing Agent Core DDS profile: {core_profile}")
-            bridge = CoreBridge(core_profile, int(config.get("ros", {}).get("core_domain_id", 42)), reliable=True)
-
-            def create_publisher(cls, topic, depth):
-                if cls is UInt8MultiArray:
-                    return bridge.create_publisher("m20_lidar", topic, cls)
-                return bridge.create_publisher("m20_telemetry", topic, cls, queue_depth=32)
-
-            self.core = SimpleNamespace(create_publisher=create_publisher, destroy_node=bridge.stop)
+            self.core = CoreBridge(core_profile, int(config.get("ros", {}).get("core_domain_id", 42)))
         else:
             self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
             ros2.executor_core.add_node(self.core)
@@ -128,7 +140,6 @@ class M20Nodes:
             daemon=True,
             name="m20-motion-stream",
         )
-        self._motion_thread.start()
 
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
@@ -158,6 +169,10 @@ class M20Nodes:
                 depth = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.robot.create_subscription(msg_type, robot_topic, callback, depth)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+
+        if core_profile:
+            self.core.start()
+        self._motion_thread.start()
 
     def _record_stream(self, key, value, received_at):
         with self.lock:

@@ -67,9 +67,7 @@ OWN_PROFILE = {
                               'robot-interface profile; core-domain publishers run in '
                               'separate spawned processes using a loopback-only profile '
                               'and bounded IPC queues (domain_bridge.py).',
-    'deep_robotics/lynx_m20': 'the robot participant loads the M20 Pro profile; '
-                              'domain_bridge.py publishes to Core in a separate '
-                              'process with the mounted loopback profile.',
+    'deep_robotics/lynx_m20': 'the bridge loads the mounted Core profile in a separate process.',
 }
 
 REQUIRED_ENV = {
