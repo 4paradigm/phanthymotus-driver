@@ -1,0 +1,13 @@
+id: primebot-q1-navigation-preflight
+name: PrimeBot Q1 Navigation Preflight
+category: driver
+hardware_provider: primebot
+hardware_model: q1
+image_name: primebot-q1-navigation-preflight
+port: 15785
+mcp_url: "http://localhost:15785/mcp"
+description: Check Q1 RGB, visual_depth, and odometry inputs for local navigation
+build_context_extras:
+  - ../../common
+cards:
+  - { name: q1_navigation_preflight, type: processor }

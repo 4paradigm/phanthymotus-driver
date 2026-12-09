@@ -1,0 +1,95 @@
+import json
+import unittest
+import zlib
+from types import SimpleNamespace
+
+from common import camera_info, odom
+from common.vendor_runtime import DriverBundle
+from primebot.q1_navigation_preflight.preflight import (
+    DEPTH_BYTES, DEPTH_FORMAT, NAME, NavigationPreflight, depth_coverage,
+)
+
+RGB = "/primebot_q1/camera_rgb"
+DEPTH = RGB + "/visual_depth"
+ODOM = "/primebot_q1/state/odom"
+
+
+def image(fmt, data, sec=0, frame=""):
+    return SimpleNamespace(format=fmt, data=data, header=SimpleNamespace(
+        frame_id=frame, stamp=SimpleNamespace(sec=sec, nanosec=0)))
+
+
+class PreflightTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 3.0
+        self.callbacks = {}
+        self.card = NavigationPreflight(self.subscribe, self.callbacks.pop,
+                                        lambda: self.now, lambda: 1000 + self.now)
+        self.bundle = DriverBundle([self.card])
+
+    def subscribe(self, kind, topic, callback):
+        self.callbacks[kind] = callback
+        return kind
+
+    def call(self, action, **kwargs):
+        return self.bundle.dispatch(NAME, {"action": action, **kwargs})
+
+    def start(self, **kwargs):
+        return self.call("start", input_topic=RGB, input_topics=[ODOM, RGB, DEPTH], **kwargs)
+
+    def feed(self, rgb_sec=1003, depth_sec=0):
+        self.callbacks["rgb"](image("image/jpeg", b"\xff\xd8", rgb_sec, "optical"))
+        self.callbacks["depth"](image(DEPTH_FORMAT, zlib.compress(b"\x00\x04" * (DEPTH_BYTES // 2)),
+                                      depth_sec, "optical" if depth_sec else ""))
+        self.callbacks["odom"](SimpleNamespace(data=json.dumps(odom.build_sample(
+            stamp_ms=int((1000 + self.now) * 1000), twist=[0, 0, None, None, None, 0]))))
+
+    def test_current_depth_has_no_rgb_header(self):
+        self.assertEqual(self.start()["state"], "running")
+        self.feed()
+        result = self.call("info")
+        self.assertTrue(all(x["state"] == "ok" for x in result["streams"].values()))
+        self.assertEqual(result["streams"]["depth"]["valid_fraction"], 1.0)
+        self.assertEqual(result["blockers"], ["rgb_depth_frame_unverified", "camera_intrinsics_missing"])
+
+    def test_only_exact_frame_matches_and_stale_streams_fall_out(self):
+        cam = camera_info.build(topic=RGB, id="primebot/q1/rgb", width=1280, height=720,
+                                K=[600, 0, 640, 0, 600, 360, 0, 0, 1], source="measured")
+        self.start(camera_info={RGB: cam})
+        self.feed(depth_sec=1002)
+        self.assertFalse(self.call("info")["rgb_depth_header_match"])
+        self.feed(depth_sec=1003)
+        self.assertTrue(self.call("info")["input_checks_passed"])
+        self.now += 2.01
+        self.assertEqual(self.call("info")["streams"]["depth"]["state"], "stale")
+        self.assertFalse(self.call("info")["input_checks_passed"])
+
+    def test_lifecycle_and_invalid_pair(self):
+        with self.assertRaises(ValueError):
+            self.call("start", input_topics=[RGB, "/other_camera/visual_depth", ODOM])
+        self.assertEqual(self.call("info")["state"], "idle")
+        self.start()
+        callback = self.callbacks["rgb"]
+        self.start()
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        self.assertFalse(self.callbacks)
+        self.start()
+        callback(image("image/jpeg", b"\xff\xd8", 1003, "optical"))
+        self.assertEqual(self.call("info")["streams"]["rgb"]["state"], "waiting")
+        self.bundle.stop_all()
+        self.assertFalse(self.callbacks)
+
+    def test_rejects_bad_depth_and_odometry(self):
+        self.start()
+        self.callbacks["depth"](image(DEPTH_FORMAT, zlib.compress(bytes(DEPTH_BYTES))))
+        self.assertEqual(self.call("info")["streams"]["depth"]["state"], "invalid")
+        self.callbacks["odom"](SimpleNamespace(data='{"schema":"motus.odom/1","twist":[]}'))
+        self.assertEqual(self.call("info")["streams"]["odom"]["state"], "invalid")
+
+    def test_depth_decompression_checks_output_and_trailing_data(self):
+        for data in (b"", b"bad", zlib.compress(bytes(DEPTH_BYTES + 1)),
+                     zlib.compress(bytes(DEPTH_BYTES - 1)), zlib.compress(bytes(DEPTH_BYTES)) + b"junk",
+                     zlib.compress(bytes(DEPTH_BYTES))[:-1]):
+            with self.subTest(length=len(data)), self.assertRaises(ValueError):
+                depth_coverage(data)
+        self.assertEqual(depth_coverage(zlib.compress(b"\x00\x01\x00\x00" * (DEPTH_BYTES // 4))), .5)

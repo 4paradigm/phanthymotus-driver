@@ -1,0 +1,15 @@
+primebot-q1-navigation-preflight:
+  image: __IMAGE__
+  container_name: embodied-primebot-q1-navigation-preflight
+  network_mode: host
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    ROS_DOMAIN_ID: "42"
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+  restart: always
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
