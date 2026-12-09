@@ -84,9 +84,10 @@ PROFILE_LIMITS = {
 def _active_streams():
     """Return the camera streams currently enabled via the control file.
 
-    Raw DDS subscriptions are created only for active streams and destroyed when
-    their last card stops. An empty control file means no camera card is
-    running. Before the driver creates the file, fall back to
+    A raw DDS subscription is created the first time its stream becomes active
+    and then kept for the process lifetime; inactive streams are only gated
+    (no pending frame, no encoding, no publish). An empty control file means no
+    camera card is running. Before the driver creates the file, fall back to
     `A3_RELAY_ACTIVE_STREAMS` (default empty).
     """
     try:
@@ -98,15 +99,16 @@ def _active_streams():
 
 
 def _sync_camera_subscriptions(node, subscriptions, wanted, make_subscription):
-    """Reconcile active raw ROS subscriptions with `wanted` stream keys."""
+    """Create raw ROS subscriptions for newly wanted stream keys; never destroy.
+
+    Destroying a subscription from a worker thread while the
+    MultiThreadedExecutor is building its wait set crashed the relay on the
+    A3 (`InvalidHandle: cannot use Destroyable because destruction was
+    requested`), and repeated destroy/create cycles have permanently stalled
+    callbacks on other robots. Stopped streams are gated by `active_state`
+    in `_media_all` instead. `node` is unused and kept for call compatibility.
+    """
     target = set(wanted) & set(CAMERAS)
-    for key in sorted(set(subscriptions) - target):
-        sub = subscriptions.pop(key)
-        try:
-            node.destroy_subscription(sub)
-        except Exception as exc:
-            print(f"[relay] failed to destroy subscription key={key}: {exc}", flush=True)
-        print(f"[relay] raw subscription stopped key={key}", flush=True)
     for key in sorted(target - set(subscriptions)):
         subscriptions[key] = make_subscription(key)
         print(f"[relay] raw subscription enabled key={key}", flush=True)
@@ -552,7 +554,7 @@ def _media_all():
         return node.create_subscription(Image, topic, push, qos, callback_group=group)
 
     def sync_subscriptions(active):
-        """Create subscriptions for active streams and destroy them when stopped."""
+        """Create subscriptions for newly active streams; existing ones stay alive."""
         with subscriptions_lock:
             _sync_camera_subscriptions(node, subscriptions, active, _make_subscription)
 
@@ -575,6 +577,8 @@ def _media_all():
                         active_state["map_cloud"] = _map_cloud_active()
                         profiles.clear()
                         profiles.update(_read_profiles(now=time.time()))
+                        if current != active_state["keys"]:
+                            print(f"[relay] camera streams active={sorted(current)}", flush=True)
                         active_state["keys"] = current
                         active_state["checked"] = now
                         for inactive in set(CAMERAS) - current:

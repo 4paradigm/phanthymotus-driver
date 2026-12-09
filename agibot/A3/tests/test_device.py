@@ -621,7 +621,9 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
         self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
         nodes.set_active_camera_streams(set())
-        self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+        # Stopping only gates the stream; the subscription stays (see README).
+        self.assertIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+        self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
 
     def test_microphone_callbacks_do_not_share_the_reentrant_media_group(self):
         """HAL PCM arrives in bursts; re-entrant callbacks could reorder a burst
@@ -5478,7 +5480,7 @@ class ExtCameraTests(unittest.TestCase):
     def test_state_file_persistence_and_error_fallback(self):
         self._configure("card-a", "waist_front_d415_rgb")
         saved = json.loads(self.state_file.read_text(encoding="utf-8"))
-        self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb"}})
+        self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb", "running": False}})
         restored = self._build()[0]["ext_camera"]
         info = restored.dispatch("info", {"instance_id": "card-a"})
         self.assertEqual((info["stream"], info["state"]), ("waist_front_d415_rgb", "idle"))
@@ -5489,6 +5491,58 @@ class ExtCameraTests(unittest.TestCase):
         unwritable = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
         self._configure("card-a", "head_left_fisheye", card=unwritable)
         self.assertEqual(unwritable.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
+
+    def test_driver_restart_resumes_running_instances_without_canvas_start(self):
+        # Review blocker: lifecycle callbacks are not reliably redelivered, so
+        # a driver restart must bring running cards back by itself.
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control_file),
+                                     "A3_RELAY_ACTIVE_STREAMS": ""}):
+            self._configure("card-a", "head_left_fisheye")
+            self._configure("card-b", "chest_front_d457_depth")
+            self._configure("card-c", "waist_front_d415_rgb")
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            self.card.dispatch("start", {"instance_id": "card-b"})
+            self.card.dispatch("start", {"instance_id": "card-c"})
+            self.card.dispatch("stop", {"instance_id": "card-c"})
+            # Driver shutdown (DriverBundle.stop_all) must not forget the running set.
+            self.card.stop()
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["instances"]
+            self.assertEqual({k: v["running"] for k, v in saved.items()},
+                             {"card-a": True, "card-b": True, "card-c": False})
+
+            plugins, _ = self._build()
+            restarted = plugins["ext_camera"]
+            nodes = restarted.nodes
+            nodes._jazzy_relay = True
+            restarted._sync_streams()
+            self.assertEqual(set(control_file.read_text(encoding="utf-8").split()),
+                             {"head_left_fisheye", "chest_front_d457_depth"})
+            self.assertTrue(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+            self.assertFalse(nodes.is_camera_stream_active("camera_waist_front_d415_rgb"))
+            nodes._jazzy_relay = False  # no relay heartbeat in unit tests
+            info = restarted.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(info["state"], "running")
+            self.assertEqual(restarted.dispatch("info", {"instance_id": "card-c"})["state"], "idle")
+
+    def test_resumed_instance_yields_its_stream_to_another_card(self):
+        # A card deleted while the driver was down must not block its stream.
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        self.card.stop()
+        restarted = self._build()[0]["ext_camera"]
+        self.assertEqual(restarted.dispatch("info", {"instance_id": "card-a"})["state"], "running")
+
+        self._configure("card-new", "head_left_fisheye", card=restarted)
+        started = restarted.dispatch("start", {"instance_id": "card-new"})
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(restarted.dispatch("info", {"instance_id": "card-a"})["state"], "idle")
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))["instances"]
+        self.assertEqual((saved["card-a"]["running"], saved["card-new"]["running"]), (False, True))
+
+        # A confirmed (re-started) instance blocks again as usual.
+        with self.assertRaisesRegex(ValueError, "card-new"):
+            self._configure("card-b", "head_left_fisheye", card=restarted)
 
     def test_frame_observation_relay_and_local(self):
         nodes = self.card.nodes
@@ -5518,8 +5572,12 @@ class ExtCameraTests(unittest.TestCase):
         self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
         self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
 
-    def test_lifecycle_controls_stream_activation_and_deactivation(self):
-        """Starting an instance creates its raw subscription; stopping destroys it."""
+    def test_lifecycle_gates_streams_and_never_destroys_subscriptions(self):
+        """Start creates a raw subscription on first use; stop only gates it.
+
+        On the A3, destroying a relay subscription while the executor spins
+        crashed the relay (InvalidHandle), so neither side may destroy one.
+        """
         from agibot.A3 import jazzy_relay
         nodes = self.card.nodes
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
@@ -5558,25 +5616,35 @@ class ExtCameraTests(unittest.TestCase):
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
 
                 self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
-                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
                 self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
 
                 self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
-                self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
-                self.assertIn(left_topic, nodes.robot.destroyed_subscriptions)
+                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                self.assertTrue(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
                 self.assertEqual(sync_relay(), {"chest_front_d457_depth"})
-                self.assertIn(left_topic, relay_node.destroyed_subscriptions)
 
+                # Rapid stop/start churn, as the canvas does routinely.
+                for _ in range(5):
+                    self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                    sync_relay()
+                    self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                    sync_relay()
                 self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
-                self.assertEqual(nodes._camera_subs, {})
-                self.assertIn(depth_topic, nodes.robot.destroyed_subscriptions)
                 self.assertEqual(sync_relay(), set())
-                self.assertEqual(relay_node.subscriptions, [])
 
                 self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.card.stop()
-                self.assertEqual((nodes._camera_subs, jazzy_relay._active_streams()), ({}, set()))
+                self.assertEqual(jazzy_relay._active_streams(), set())
+                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+
+                # Nothing was ever destroyed, and nothing was subscribed twice.
+                self.assertEqual(nodes.robot.destroyed_subscriptions, [])
+                self.assertEqual(relay_node.destroyed_subscriptions, [])
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
+                self.assertEqual(sorted(t for t, _ in relay_node.subscriptions), sorted([left_topic, depth_topic]))
+                self.assertEqual(sorted(t for t, _ in nodes.robot.subscriptions
+                                        if t in (left_topic, depth_topic)), sorted([left_topic, depth_topic]))
         finally:
             nodes._jazzy_relay = previous_relay
 

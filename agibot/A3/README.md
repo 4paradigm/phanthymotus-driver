@@ -19,10 +19,17 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 `ext_camera` is one multi-instance sensor card for all ten streams in
 `cameras.py` `STREAMS`. Each canvas card selects one stream in its settings
 (gear button, `stream`) and outputs that stream's topic. Two running cards
-cannot use the same stream. The selection is saved in
-`/opt/phanthy-motus/data/a3-ext-camera.json`. Raw camera subscriptions,
-encoding, and publishing are created when an `ext_camera` instance starts and
-destroyed when its instance stops.
+cannot use the same stream. The selection and whether each card is running are
+saved in `/opt/phanthy-motus/data/a3-ext-camera.json`; on driver restart the
+cards that were running resume without a new `start` from the canvas. A
+resumed card gives its stream up if another card starts the same stream.
+
+A raw camera subscription (relay and driver) is created the first time its
+stream is started and kept for the process lifetime. Stopping a card only
+gates the stream: no frames are queued, encoded or published. Subscriptions
+are never destroyed at runtime — on the A3, destroying one while the
+executor spins crashed the relay (`InvalidHandle: cannot use Destroyable
+because destruction was requested`).
 
 Notes on health, counters, and preview settings:
 

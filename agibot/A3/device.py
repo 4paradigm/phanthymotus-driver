@@ -758,8 +758,8 @@ class A3Nodes:
         self.camera_frame_sizes = {}
         # Native size of each raw frame when this process sees it (local mode).
         self.camera_source_sizes = {}
-        # Dynamically managed camera subscriptions: specs registered for every
-        # configured camera, live ROS subscriptions held only while active.
+        # Camera subscriptions are created on first use and kept for the
+        # process lifetime; `_active_camera_streams` gates which ones publish.
         self._camera_sub_lock = threading.RLock()
         self._camera_sub_specs = {}
         self._camera_subs = {}
@@ -1476,19 +1476,20 @@ class A3Nodes:
         return self.camera_source_sizes.get(key)
 
     def set_active_camera_streams(self, stream_names):
-        """Reconcile live camera subscriptions with `stream_names` (None = all)."""
+        """Gate camera streams to `stream_names` (None = all).
+
+        A subscription is created the first time its stream is wanted and is
+        then kept for the process lifetime: destroying subscriptions on a node
+        an executor is spinning crashed the A3 relay and has stalled callbacks
+        permanently on other robots. Inactive streams are dropped in the
+        callback by `is_camera_stream_active`.
+        """
         with self._camera_sub_lock:
             self._active_camera_streams = None if stream_names is None else set(stream_names)
             wanted = (set(self._camera_sub_specs) if stream_names is None
                       else set(stream_names) & set(self._camera_sub_specs))
-            for name in sorted(set(self._camera_subs) - wanted):
-                sub_node, sub = self._camera_subs.pop(name)
+            for name in set(self._camera_subs) - wanted:
                 self._media_errors.pop(f"camera_{name}", None)
-                if hasattr(sub_node, "destroy_subscription"):
-                    try:
-                        sub_node.destroy_subscription(sub)
-                    except Exception as exc:
-                        print(f"[media] failed to destroy camera subscription key=camera_{name}: {exc}", flush=True)
             for name in sorted(wanted - set(self._camera_subs)):
                 sub_node, msg_type, robot_topic, callback, sub_qos, kwargs = self._camera_sub_specs[name]
                 try:
@@ -2609,11 +2610,16 @@ EXT_CAMERA_DEPTH_SCALE_M = 0.001
 
 
 class ExtCameraPlugin:
-    """Multi-instance A3 camera sensor card: one stream per card, demand-driven subscriptions.
+    """Multi-instance A3 camera sensor card: one stream per card, demand-gated streams.
 
     Only running instances reserve their stream; stopped instances release it so
-    deleted cards cannot block a stream. In relay mode, `frames_received` counts
-    frames received from `jazzy_relay` rather than raw HAL frames.
+    deleted cards cannot block a stream. Which instances are running is saved
+    with their stream choice, so a driver restart resumes them without waiting
+    for the canvas to re-send `start` (lifecycle callbacks are not reliably
+    delivered). A resumed instance does not block another card that starts the
+    same stream: it yields, in case the card was deleted while the driver was
+    down. In relay mode, `frames_received` counts frames received from
+    `jazzy_relay` rather than raw HAL frames.
     """
 
     NAME = "ext_camera"
@@ -2631,6 +2637,9 @@ class ExtCameraPlugin:
         self._sync_lock = threading.Lock()
         self._configs = {}   # instance_id -> stream key
         self._active = set()
+        # Instances resumed from the state file and not yet confirmed by a
+        # `start`; they yield their stream to any other card that claims it.
+        self._resumed = set()
         self._started_at = {}
         self._errors = {}
         self._relay_error = None
@@ -2690,8 +2699,11 @@ class ExtCameraPlugin:
         pass
 
     def stop(self):
+        # Driver shutdown: release streams but keep the saved running set so
+        # the next driver start resumes the same cards.
         with self._lock:
             self._active.clear()
+            self._resumed.clear()
             self._started_at.clear()
         self._sync_streams()
 
@@ -2705,13 +2717,23 @@ class ExtCameraPlugin:
             return
         instances = data.get("instances") if isinstance(data, dict) else None
         streams = self._streams()
+        now = time.monotonic()
         for iid, saved in (instances or {}).items():
             stream = saved.get("stream") if isinstance(saved, dict) else None
             if self._INSTANCE_ID.fullmatch(str(iid)) and stream in streams:
-                self._configs[str(iid)] = stream
+                iid = str(iid)
+                self._configs[iid] = stream
+                if saved.get("running") is True and not any(
+                        self._configs.get(o) == stream for o in self._active):
+                    self._active.add(iid)
+                    self._resumed.add(iid)
+                    self._started_at[iid] = now
+        if self._resumed:
+            print(f"[ext_camera] resumed running instances: {sorted(self._resumed)}", flush=True)
 
     def _save(self):
-        payload = {"version": 1, "instances": {k: {"stream": s} for k, s in self._configs.items()}}
+        payload = {"version": 1, "instances": {k: {"stream": s, "running": k in self._active}
+                                               for k, s in self._configs.items()}}
         tmp = self.state_file.with_name(f"{self.state_file.name}.tmp.{os.getpid()}")
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -2737,7 +2759,18 @@ class ExtCameraPlugin:
 
     def _holder(self, instance_id, stream):
         return next((o for o in sorted(self._active)
-                     if o != instance_id and self._configs.get(o) == stream), None)
+                     if o != instance_id and o not in self._resumed
+                     and self._configs.get(o) == stream), None)
+
+    def _yield_resumed(self, instance_id, stream):
+        """Stop resumed instances holding `stream` for another card; True if any."""
+        yielded = [o for o in self._resumed if o != instance_id and self._configs.get(o) == stream]
+        for other in yielded:
+            self._resumed.discard(other)
+            self._active.discard(other)
+            self._started_at.pop(other, None)
+            print(f"[ext_camera] resumed instance {other} yields {stream} to {instance_id}", flush=True)
+        return bool(yielded)
 
     def _require_free(self, instance_id, stream):
         holder = self._holder(instance_id, stream)
@@ -2872,8 +2905,10 @@ class ExtCameraPlugin:
             with self._lock:
                 for key in ([instance_id] if instance_id else list(self._active)):
                     self._active.discard(key)
+                    self._resumed.discard(key)
                     self._started_at.pop(key, None)
                     self._errors.pop(key, None)
+                self._save()
             self._sync_streams()
             with self._lock:
                 return self._info(instance_id)
@@ -2889,19 +2924,23 @@ class ExtCameraPlugin:
                     self._require_free(instance_id, stream)
                     if self._configs.get(instance_id) != stream:
                         self._configs[instance_id] = stream
-                        self._save()
                         if instance_id in self._active:
+                            self._yield_resumed(instance_id, stream)
                             self._started_at[instance_id] = time.monotonic()
                             reconcile = True
+                        self._save()
                 else:
                     stream = self._configs.get(instance_id)
                     if not stream:
                         raise ValueError("请先在卡片设置中选择相机流")
                     self._require_stream(stream)
                     self._require_free(instance_id, stream)
+                    self._yield_resumed(instance_id, stream)
                     if instance_id not in self._active or self._stream_health(instance_id, stream)[0]["state"] == "error":
                         self._started_at[instance_id] = time.monotonic()
                     self._active.add(instance_id)
+                    self._resumed.discard(instance_id)
+                    self._save()
                     reconcile = True
             except ValueError as exc:
                 if instance_id:
