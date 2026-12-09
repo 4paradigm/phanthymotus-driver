@@ -95,6 +95,9 @@ class PlaybackSpeedCard:
         return {'name': self.PREFIX, 'title': 'Motion Speed Control', 'type': 'actuator', 'multiInstance': False,
                 'description': '实时调整 G1 正在进行的双臂动作速度，在限速范围内支持 0.5 到 1.5 倍速。',
                 'inputSchema': {'type': 'object', 'required': ['action'],
+                    # This card changes the owning replay's clock. It does not
+                    # acquire arm control; TrajectoryControl checks the active run.
+                    'x-resource': 'g1_replay_tempo',
                     'properties': {'action': {'type': 'string', 'enum': ['preset', 'set_speed', 'info']},
                                    'preset': {'type': 'string', 'enum': list(SPEED_PRESETS), 'default': '1x'},
                                    'speed_scale': {'type': 'number', 'minimum': ReplayTempo.MIN_SCALE,
@@ -104,7 +107,7 @@ class PlaybackSpeedCard:
                                         'info': {'params': []}}}}
 
     def start(self):
-        return {'state': 'running'}
+        return {'state': 'ready'}
 
     def stop(self):
         return {'state': 'idle'}
@@ -115,7 +118,7 @@ class PlaybackSpeedCard:
         if action == 'stop':
             return self.stop()
         if action == 'info':
-            return {'state': 'running', **self.trajectory.speed_status()}
+            return {'state': 'ready', **self.trajectory.speed_status()}
         if action in ('preset', 'set_speed'):
             try:
                 if action == 'preset':

@@ -144,15 +144,18 @@ class DanceCard:
                 }}
 
     def start(self):
-        pass
+        return {'state': 'ready'}
 
     def stop(self):
         with self._lock:
-            return self.trajectory.stop_action(self._action_id)
+            result = self.trajectory.stop_action(self._action_id)
+            if result['status'] in ('idle', 'completed', 'cancelled'):
+                return {**result, 'state': 'idle'}
+            return result
 
     def dispatch(self, action, args):
         if action in ('start', 'info'):
-            return {'state': 'running'}
+            return self.start()
         try:
             if action == 'play':
                 with self._lock:

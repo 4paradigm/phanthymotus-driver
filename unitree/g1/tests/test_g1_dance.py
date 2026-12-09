@@ -13,8 +13,13 @@ def test_dance_finishes_or_stops_and_releases_arms(tmp_path, monkeypatch, cancel
     try:
         dance_events = []
         card = DanceCard(control, lambda *event: dance_events.append(event))
+        speed_card = PlaybackSpeedCard(control)
+        assert card.start() == speed_card.start() == {'state': 'ready'}
         for verb in ('start', 'info'):
-            assert card.dispatch(verb, {}) == {'state': 'running'}
+            assert card.dispatch(verb, {}) == {'state': 'ready'}
+            assert speed_card.dispatch(verb, {})['state'] == 'ready'
+        assert speed_card.stop() == speed_card.dispatch('stop', {}) == {'state': 'idle'}
+        assert card.stop()['state'] == card.dispatch('stop', {})['state'] == 'idle'
         assert not dance_events and card._action_id is None
         assert card.dispatch('play', {})['code'] == 'stop_teleop_before_replay'
         control.stop()
@@ -56,7 +61,7 @@ def test_dance_finishes_or_stops_and_releases_arms(tmp_path, monkeypatch, cancel
 
         control.trajectory.last_action = {'action_id': 'other-run', 'status': 'running'}
         control.trajectory.cancel.clear()
-        assert card.dispatch('stop', {}) == {'status': 'idle'}
+        assert card.dispatch('stop', {}) == {'status': 'idle', 'state': 'idle'}
         assert not control.trajectory.cancel.is_set()
     finally:
         control.trajectory.stop()
