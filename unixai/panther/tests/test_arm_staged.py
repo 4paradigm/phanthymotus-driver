@@ -9,6 +9,7 @@ import pinocchio as pin
 DRIVER = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(DRIVER), str(DRIVER.parent.parent)]
 from arm_ik import CENTER_FRAMES, fk
+from arm_collision import PantherCollision
 from arm_staged import ARM_JOINTS, plan_staged
 from contracts import parse_joint_limits
 
@@ -17,6 +18,12 @@ class StagedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.urdf = (DRIVER / "resource/panther.urdf").read_text()
+        try:
+            PantherCollision(cls.urdf)
+        except ValueError as exc:
+            if not str(exc).startswith("Panther collision mesh missing:"):
+                raise
+            raise unittest.SkipTest(str(exc)) from exc
         cls.neutral = dict.fromkeys(ARM_JOINTS["left"] + ARM_JOINTS["right"], 0.)
 
     def request(self, side, **overrides):

@@ -14,3 +14,16 @@ pmm_urdf/urdf/pmm_urdf.urdf
 No links, joints, limits, origins, axes, visual elements, collision elements, or
 inertial data have been removed or rewritten. Mesh references intentionally
 remain the vendor's original `package://pmm_urdf/meshes/...` URIs.
+
+The `arm_point` planner loads `<collision>` geometry from this same URDF for
+the base, lift body, lidars and the 16 arm links. Install the matching vendor
+STL files into `/opt/phanthy-motus/data/pmm_urdf/meshes` (the deployment already
+mounts `/opt/phanthy-motus/data`), or set `PANTHER_COLLISION_MESH_DIR` in the
+driver environment to the in-container mesh directory. Missing geometry rejects
+planning; there is no fallback to prototype arm or torso geometry. Wheel,
+head and finger sweep envelopes remain because the planner does not track
+those joint positions.
+
+`plugins.arm_point.collision.enabled` defaults to `true`. Set it to `false`
+only for offline planner diagnostics without the mesh files; the driver and
+live collision monitor both reject motion in that mode.

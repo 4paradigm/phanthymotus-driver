@@ -118,9 +118,11 @@ def fk(request):
 
 
 def check_collision(request):
-    from arm_collision import PantherCollision
+    from arm_collision import PantherCollision, collision_enabled
 
     settings = request["collision"]
+    if not collision_enabled(settings):
+        return {"collision_check": "disabled"}
     checker = PantherCollision(request["urdf"], settings["clearance_m"], settings["floor_z_m"])
     checker.check_path(request["collision_joints_rad"], request["lifting_m"],
                        request["collision_waypoints"])

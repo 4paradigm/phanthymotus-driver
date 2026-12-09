@@ -9,12 +9,13 @@ import pinocchio as pin
 import pink
 from pink.tasks import FrameTask, PostureTask
 
-from arm_collision import ARM_JOINTS, PantherCollision
+from arm_collision import ARM_JOINTS, PantherCollision, collision_enabled
 from arm_ik import _build, _pose_at
 
 
 def _collision(request):
-    return PantherCollision(request["urdf"], **request["collision"])
+    settings = request["collision"]
+    return PantherCollision(request["urdf"], settings["clearance_m"], settings["floor_z_m"])
 
 
 def _target_joints(request, values):
@@ -96,14 +97,15 @@ def _cartesian(request, checker, height, start, target, yaw, step):
                 raise ValueError("incremental IK would change joint branch")
             new_state = {**current, **dict(zip(names, q[order]))}
             waypoint = {"joints_rad": new_state, "lifting_m": height}
-            checker.check_path(current, height, [waypoint])
+            if checker is not None:
+                checker.check_path(current, height, [waypoint])
             path.append(waypoint)
             current = new_state
     return path
 
 
 def plan_staged(request):
-    checker = _collision(request)
+    checker = _collision(request) if collision_enabled(request["collision"]) else None
     start = request["collision_joints_rad"]
     height = request["lifting_m"]
     names = ARM_JOINTS[request["side"]]
@@ -115,12 +117,14 @@ def plan_staged(request):
         lower, upper = request["limits"][name]
         if not lower - .001 <= start[name] <= upper + .001:
             raise ValueError(f"current feedback outside joint limits: {name}")
-    checker.check_state(start, height)
+    if checker is not None:
+        checker.check_state(start, height)
 
     def lift(joints, before, after):
         if abs(after - before) <= 1e-6:
             return []
-        checker.check_path(joints, before, [{"joints_rad": joints, "lifting_m": after}])
+        if checker is not None:
+            checker.check_path(joints, before, [{"joints_rad": joints, "lifting_m": after}])
         return [{"type": "lift", "lifting_m": after}]
 
     def arm(points, at_height):
@@ -138,7 +142,8 @@ def plan_staged(request):
                 at = goal_h if lift_first else height
                 points = _arm_path(start, target, at, names, step)
                 pre = lift(start, height, goal_h) if lift_first else []
-                checker.check_path(start, at, points)
+                if checker is not None:
+                    checker.check_path(start, at, points)
                 post = [] if lift_first else lift({**start, **target}, height, goal_h)
                 return {"stages": pre + arm(points, at) + post, "lifting_m": goal_h}
             except ValueError as exc:
@@ -170,7 +175,8 @@ def plan_staged(request):
             try:
                 bent = _target_joints(request, (0., .2, 0., 0., -.45, preferred_yaw, 0., .25))
                 transition = _arm_path(start, bent, candidate, names, step)
-                checker.check_path(start, candidate, transition)
+                if checker is not None:
+                    checker.check_path(start, candidate, transition)
             except (ValueError, pink.exceptions.PinkError) as exc:
                 failures.append(str(exc))
                 continue
@@ -188,7 +194,13 @@ def plan_staged(request):
 def main():
     request = json.loads(sys.stdin.readline())
     if request.get("mode") == "monitor":
-        checker = _collision(request)
+        try:
+            if not collision_enabled(request["collision"]):
+                raise ValueError("live motion requires collision.enabled: true")
+            checker = _collision(request)
+        except (ValueError, RuntimeError) as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+            return
         for line in sys.stdin:
             reply = {"clear": True}
             try:

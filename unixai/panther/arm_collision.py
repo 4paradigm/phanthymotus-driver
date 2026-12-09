@@ -1,11 +1,10 @@
-"""Mesh-free Panther collision checks in the bundled model's base_link frame.
-
-Prototype envelopes: dimensions/offsets must be checked against the installed
-Panther and grippers before enabling this model on hardware.
-"""
+"""Panther URDF collision geometry with envelopes for untracked assemblies."""
 
 from itertools import combinations
 import math
+import os
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import coal
 import numpy as np
@@ -14,6 +13,43 @@ import pinocchio as pin
 
 ARM_JOINTS = {side: tuple(f"joint_{prefix}{i}" for i in range(8))
               for side, prefix in (("left", "la"), ("right", "ra"))}
+DEFAULT_MESH_DIR = "/opt/phanthy-motus/data/pmm_urdf/meshes"
+ARM_LINKS = {side: tuple(f"link_{prefix}{i}" for i in range(8))
+             for side, prefix in (("left", "la"), ("right", "ra"))}
+
+
+def collision_enabled(settings):
+    enabled = settings.get("enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError("collision.enabled must be true or false")
+    return enabled
+
+
+def _collision_xml(urdf, links, mesh_dir):
+    """Keep the tracked links' collision elements, resolving vendor mesh URIs."""
+    root = ET.fromstring(urdf)
+    seen = set()
+    for link in root.findall("link"):
+        name = link.get("name")
+        for collision in link.findall("collision"):
+            if name not in links:
+                link.remove(collision)
+                continue
+            seen.add(name)
+            mesh = collision.find("geometry/mesh")
+            if mesh is None:
+                continue
+            uri = mesh.get("filename", "")
+            filename = uri.removeprefix("package://pmm_urdf/meshes/")
+            if filename == uri or filename in ("", ".", "..") or Path(filename).name != filename:
+                raise ValueError(f"unsupported Panther collision mesh URI: {uri}")
+            path = mesh_dir / filename
+            if not path.is_file():
+                raise ValueError(f"Panther collision mesh missing: {path}")
+            mesh.set("filename", str(path))
+    if missing := links - seen:
+        raise ValueError(f"Panther URDF collision geometry missing: {', '.join(sorted(missing))}")
+    return ET.tostring(root, encoding="unicode")
 
 
 class PantherCollision:
@@ -34,26 +70,40 @@ class PantherCollision:
             if joint.nq != 1:
                 raise ValueError(f"expected single-axis collision joint: {name}")
             self.indices[name] = joint.idx_q
+        link_keys = {"base_link": "base", "body_link": "body",
+                     "link_front_lidar": "front_lidar", "link_behind_lidar": "rear_lidar"}
+        for side, links in ARM_LINKS.items():
+            link_keys.update({link: f"{side}:{i}" for i, link in enumerate(links)})
+        mesh_dir = Path(os.environ.get("PANTHER_COLLISION_MESH_DIR", DEFAULT_MESH_DIR)).resolve()
+        xml = _collision_xml(urdf, set(link_keys), mesh_dir)
+        geometry = pin.buildGeomFromUrdfString(self.model, xml, pin.GeometryType.COLLISION)
         self.shapes = {}
-        self._box("base", "base_link", (0, 0, .15), (.65, .51, .30))
-        self._box("column", "base_link", (.14, 0, .37), (.24, .24, .40))
-        self._box("slider", "body_link", (-.035, 0, -.15), (.17, .17, .32))
-        self._box("chest", "body_link", (-.04, 0, .015), (.22, .34, .23))
-        # Fixed envelope for the head's sweep, rather than assuming head zero.
+        groups = {key: [] for key in link_keys.values()}
+        for obj in geometry.geometryObjects:
+            key = link_keys[self.model.frames[obj.parentFrame].name]
+            shape = obj.geometry
+            shape.computeLocalAABB()
+            local = self.model.frames[obj.parentFrame].placement.inverse() * obj.placement
+            name = obj.name
+            groups[key].append(name)
+            self.shapes[name] = (obj.parentFrame, shape, local,
+                                 shape.aabb_local.min_.copy(), shape.aabb_local.max_.copy())
+        if any(not names for names in groups.values()):
+            raise ValueError("Panther URDF collision geometry did not load for every tracked link")
+
+        # Wheel steering, head pose and finger pose are not in the planner snapshot.
+        self._box("wheel_sweep", "base_link", (0, 0, .15), (.65, .51, .30))
         self._box("head", "body_link", (.06, 0, .27), (.31, .28, .35))
-        self.arm_shapes = {}
-        for side, prefix in (("left", "la"), ("right", "ra")):
-            links = [f"link_{prefix}{i}" for i in range(8)] + [f"{side}_connector"]
-            names = []
-            for i, (frame, child, radius) in enumerate(zip(
-                    links, links[1:], (.063, .058, .051, .049, .048, .044, .039, .038))):
-                key = f"{side}:{i}"
-                self._segment(key, frame, child, radius)
-                names.append(key)
+        for side in ARM_LINKS:
             key = f"{side}:gripper"
-            # Envelope intended to contain both fingers across their travel.
-            self._box(key, links[-1], (0, 0, -.049), (.11, .15, .125))
-            self.arm_shapes[side] = names + [key]
+            self._box(key, f"{side}_connector", (0, 0, -.049), (.11, .15, .125))
+            groups[key] = [key]
+        for key in ("wheel_sweep", "head"):
+            groups[key] = [key]
+        self.arm_shapes = {side: [f"{side}:{i}" for i in range(8)] + [f"{side}:gripper"]
+                           for side in ARM_LINKS}
+        self.floor_shapes = {name for keys in self.arm_shapes.values()
+                             for key in keys for name in groups[key]}
 
         # These prototype exemptions cover overlapping shoulder/wrist housing
         # envelopes. Review them against CAD or measured geometry before use.
@@ -65,9 +115,11 @@ class PantherCollision:
                 if j - i > 1 and (i, j) not in ((0, 2), (5, 7), (5, 8), (6, 8)):
                     self.pairs.append((names[i], names[j]))
             for i, name in enumerate(names):
-                for body in ("base", "column", "slider", "chest", "head"):
-                    if not ((body == "chest" and i < 2) or (body == "slider" and i == 0)):
+                for body in ("base", "body", "front_lidar", "rear_lidar", "wheel_sweep", "head"):
+                    if not (body == "body" and i < 2):
                         self.pairs.append((name, body))
+        self.pairs = [(a, b) for first, second in self.pairs
+                      for a in groups[first] for b in groups[second]]
         self.distance_request = coal.DistanceRequest()
         self.distance_result = coal.DistanceResult()
 
@@ -78,24 +130,10 @@ class PantherCollision:
         return index
 
     def _box(self, key, frame, center, size):
+        extent = np.array(size) / 2
         self.shapes[key] = (self._frame(frame), coal.Box(*size),
                             pin.SE3(np.eye(3), np.array(center, dtype=float)),
-                            np.array(size) / 2)
-
-    def _segment(self, key, frame, child, radius):
-        index = self._frame(frame)
-        pin.framesForwardKinematics(self.model, self.data, self.neutral)
-        offset = (self.data.oMf[index].inverse() * self.data.oMf[self._frame(child)]).translation
-        length = float(np.linalg.norm(offset))
-        rotation = np.eye(3)
-        if length > 1e-9:
-            z = offset / length
-            ref = np.eye(3)[int(np.argmin(np.abs(z)))]
-            x = np.cross(ref, z)
-            x /= np.linalg.norm(x)
-            rotation = np.column_stack((x, np.cross(z, x), z))
-        shape = coal.Capsule(radius, length) if length > 1e-9 else coal.Sphere(radius)
-        self.shapes[key] = (index, shape, pin.SE3(rotation, offset / 2), (radius, length / 2))
+                            -extent, extent)
 
     def check_state(self, joints, lifting_m):
         """Raise on insufficient clearance, including the offending pair."""
@@ -111,14 +149,13 @@ class PantherCollision:
         pin.framesForwardKinematics(self.model, self.data, q)
         base_from_world = self.data.oMf[self.base_id].inverse()
         transforms = {}
-        for key, (index, _, local, extent) in self.shapes.items():
+        for key, (index, _, local, lower, upper) in self.shapes.items():
             pose = base_from_world * self.data.oMf[index] * local
             transforms[key] = coal.Transform3s(pose.rotation, pose.translation)
-            if ":" not in key:
-                continue  # fixed base is allowed to stand on the ground
-            z = abs(pose.rotation[2])
-            support = z @ extent if isinstance(extent, np.ndarray) else extent[0] + z[2] * extent[1]
-            self._require_clearance(key, "floor", pose.translation[2] - support - self.floor)
+            if key in self.floor_shapes:
+                z = pose.rotation[2]
+                bottom = pose.translation[2] + z @ np.where(z >= 0, lower, upper)
+                self._require_clearance(key, "floor", bottom - self.floor)
         for first, second in self.pairs:
             self.distance_result.clear()
             distance = coal.distance(self.shapes[first][1], transforms[first],

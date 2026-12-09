@@ -114,6 +114,8 @@ class ArmMovePointPlugin:
             return {"state": "error", "code": "CONFIRMATION_REQUIRED"}
         if self.cfg.get("allow_motion") is not True:
             raise RuntimeError("staged motion is not enabled")
+        if self.cfg["collision"].get("enabled", True) is not True:
+            raise RuntimeError("live motion requires collision.enabled: true")
         if action == "move":
             target = [_finite(args.get(axis), axis) for axis in "xyz"]
             if any(not lo <= value <= hi for lo, value, hi in zip(

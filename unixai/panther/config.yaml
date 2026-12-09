@@ -149,6 +149,8 @@ plugins:
       left: [0, 0, 0, 0, 0, 90, 0, 0]
       right: [0, 0, 0, 0, 0, -90, 0, 0]
     collision:
+      # false: offline planning only; robot motion still requires collision checks.
+      enabled: true
       floor_z_m: 0.0
       clearance_m: 0.02
   gripper:
