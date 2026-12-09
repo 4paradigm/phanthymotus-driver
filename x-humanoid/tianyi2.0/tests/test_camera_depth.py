@@ -689,4 +689,26 @@ def test_dynamic_body_mount_publishes_unavailable_then_available_before_depth(de
     assert abs(published_mounts[-1]["matrix"][2][3] - 1.368) < 0.005
 
 
+def test_restart_clears_cached_intrinsics_and_waits_for_fresh_camera_info(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["camera_info"][0]["K"][0] == 370.
+
+    # Restarting must clear cached intrinsics so stale K from the old session is not emitted.
+    plugin.stop()
+    plugin.start()
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert "camera_info" not in plugin.dispatch("info", {})
+
+    # Once fresh same-session CameraInfo arrives, the new K is declared cleanly.
+    plugin._on_camera_info("depth", native_camera_info(fx=395.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["camera_info"][0]["K"][0] == 395.
+
+
+
 

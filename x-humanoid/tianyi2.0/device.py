@@ -2065,6 +2065,8 @@ class DepthCameraPlugin:
             self._invalid_frames = self._stale_frames = self._coalesced_frames = 0
             self._publish_errors = 0
             self._source_geometry = self._latest_image = None
+            self._native_intrinsics.clear()
+            self._registration_map = None
             self._camera_declaration = None
             self._registered_to_color = False
             self._next_publish_due = 0.0
