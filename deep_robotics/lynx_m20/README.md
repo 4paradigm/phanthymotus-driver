@@ -41,3 +41,6 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## 自主充电控制
+原厂 Android SDK CommandId (2,24) 与 Charge 1/0/2/3/4；dock/exit/cancel/stop_exit/reset 显式动作，confirm=true，reset 单独禁用。移除旧错误 ROS topic 发布；生命周期 start/stop 不发运动。候选实现仅在统一底盘 charging_interlock 注入、经现场验证且配置启用后才可用；该 interlock 必须跨异步进/退桩保持占用，失败不擅自释放，协调 #748/#725/#752。当前独立分支无 guard，始终拒绝真实动作；不以回执判断完成。未真机控制，需验证识别、对接、急停、异常/失联及回滚。
