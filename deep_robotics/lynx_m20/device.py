@@ -180,13 +180,13 @@ class M20Nodes:
         return self._merged_lidar_callback(publish)
 
     def _merged_lidar_callback(self, publish):
-        # Hold the largest candidate for each scan long enough for both parts to arrive.
+        # On hardware, the fuller copy of a scan can arrive 180 ms after the partial one.
         pending = {}
         last_stamp, last_at = 0, float("-inf")
 
         def flush():
             nonlocal last_stamp, last_at
-            cutoff = time.monotonic() - 0.1
+            cutoff = time.monotonic() - 0.25
             ready = [stamp for stamp, (first, _, _) in pending.items() if first <= cutoff]
             if ready:
                 last_stamp = max(ready)
@@ -208,7 +208,7 @@ class M20Nodes:
             first, _, previous = pending.get(scan, (received_at, received_at, msg))
             if scan not in pending or msg.width * msg.height > previous.width * previous.height:
                 pending[scan] = (first, received_at, msg)
-            if len(pending) > 3:
+            if len(pending) > 4:
                 del pending[min(pending)]
 
         self.robot.create_timer(LIDAR_FRAME_INTERVAL_S, flush)
