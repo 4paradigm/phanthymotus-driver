@@ -87,7 +87,9 @@ class FaceArbiter:
     规则：
       - 手动 ``manual_play`` 优先：之后的状态钩子让路，直到 ``manual_hold_sec``
         （``repeat>1`` 乘遍数，``repeat=0`` 按一遍算）到期或 ``cancel``；
-        ``on_error`` 例外，打断手动模式。
+        ``on_error`` 例外，打断手动模式。窗口内的 ``on_idle`` 也不交回：
+        skill 在同一轮调了 ``play``，回合结束紧跟的 ``on_idle`` 不能把表情
+        立刻停掉。
       - ``on_thinking`` 等状态按 ``effects`` 配置播放；未配置的钩子只计跳过，
         不调用 ``standing``，也不碰屏幕。
       - 机器人不在站立状态时，三个状态钩子只计跳过；``on_idle`` 不受影响。
@@ -286,9 +288,13 @@ class FaceArbiter:
         return {"state": "skipped"}
 
     def _turn_end(self) -> dict:
+        now = self._clock()
         # 说话期间回合可能已经结束（TTS 是异步动作）：等 speaking_ended 再交回。
-        if (self._clock() < self._error_hold_until or not self._screen_owned
-                or self._showing == "on_speaking"):
+        # 手动窗口内也不交回：skill 在同一轮调 play 后，on_idle 不能把表情停掉。
+        in_manual = (self._showing == "manual" and self._manual_until is not None
+                     and now < self._manual_until)
+        if (now < self._error_hold_until or not self._screen_owned
+                or self._showing == "on_speaking" or in_manual):
             self._skipped += 1
             return {"state": "skipped"}
         return self._release()

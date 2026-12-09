@@ -312,6 +312,24 @@ class ManualPlayTests(ArbiterCase):
         arbiter.on_hook("on_thinking")
         self.assertEqual(self.screen.calls[1:], [CLEAR, SHOW_THINK])
 
+    def test_turn_end_keeps_manual_window(self):
+        # skill 在同一轮调 play 后，agent-core 的回合结束 on_idle 不能立刻停掉。
+        arbiter = self.make(manual_hold_sec=10)
+        arbiter.manual_play("/emo/manual", None, 1)
+        self.assertEqual(arbiter.on_hook("on_idle"), {"state": "skipped"})
+        self.assertEqual(self.screen.calls, [("show", "/emo/manual", None, 1)])
+        self.assertTrue(arbiter.info()["manual"])
+        self.assertTrue(arbiter.info()["screen_owned"])
+
+    def test_turn_end_releases_after_manual_window(self):
+        arbiter = self.make(manual_hold_sec=10)
+        arbiter.manual_play("/emo/manual", None, 2)
+        self.clock.advance(20)
+        self.assertTrue(arbiter.on_hook("on_idle")["is_stop"])
+        self.assertEqual(self.screen.calls,
+                         [("show", "/emo/manual", None, 2), CLEAR])
+        self.assertFalse(arbiter.info()["screen_owned"])
+
     def test_cancel_always_clears(self):
         # 上游语义：cancel 总会发停止，不看屏幕是否被本卡占用。
         arbiter = self.make(effects=None)
