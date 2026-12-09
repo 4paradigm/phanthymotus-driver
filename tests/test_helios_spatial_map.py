@@ -80,6 +80,10 @@ def test_g1_card_contracts(g1_spatial):
     assert control["inputSchema"]["properties"].pop("confirm_inactive")["type"] == "boolean"
     assert control["inputSchema"]["x-action-params"]["stop_nav"]["params"].pop() == "confirm_inactive"
     assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
+    schema = control["inputSchema"]
+    schema["properties"]["action"]["enum"].remove("relocalize")
+    assert schema["x-action-params"].pop("relocalize")["required"] == ["map_name", "x", "y", "yaw"]
+    expected["inputSchema"]["properties"]["map_name"]["description"] = schema["properties"]["map_name"]["description"]
     assert control == expected
 
 
@@ -157,9 +161,16 @@ def vmr_sensor(tmp_path):
         "class ClientConfig: pass\ndef init_client(c): return True\ndef close_client(): pass\n")
     (tmp_path / "localization.py").write_text("""import asyncio, time
 from types import SimpleNamespace
+class ReLocationInfo: pass
+pose = (0, 0, 0)
+def relocate(seed):
+    if seed.timestamp_ns <= 0: raise ValueError("missing seed timestamp")
+    global pose
+    pose = seed.x, seed.y, seed.theta
 def has_location_dev(): return True
 def loc_state(cb):
-    cb(SimpleNamespace(status=0,confidence=1,x=0,y=0,theta=0,timestamp_ns=time.monotonic_ns()))
+    x, y, theta = pose
+    cb(SimpleNamespace(status=0,confidence=1,x=x,y=y,theta=theta,timestamp_ns=time.monotonic_ns()))
     asyncio.get_running_loop().call_later(.025,loc_state,cb)
 """)
     (tmp_path / "point_cloud.py").write_text("""import asyncio, time
@@ -301,6 +312,7 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     meta = json.loads(frame[17 + 12*count + 4:])
     assert flags == 7 and meta["active_map"] == "lab" and meta["map_points"] == 1
     assert not meta["robot"]["pose_available"]
+    assert not meta["relocalize"]
     assert {row["name"] for row in meta["maps"]} == {"lab", "hall"}
     assert "current map" in control("delete_map", map_name="hall")["error"]
     assert control("list_tags")["map"] == "hall"
@@ -308,6 +320,7 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert control("delete_map", map_name="hall") == {"status": "deleted", "map_name": "hall"}
     assert [row["name"] for row in control("list_maps")["maps"]] == ["lab"]
     assert not sensor.control.tags("hall")
+
     assert view("record_cloud", map_name="survey")["status"] == "recording"
     wait_for(lambda: bool(sensor.voxels))
     assert view("save_cloud")["saved"]
@@ -321,6 +334,51 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert view("stop")["state"] == "idle"
     assert control("stop")["state"] == "idle"
     assert sensor._process is None
+
+
+def test_relocalize_active_map_without_an_initial_pose(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", XYZ.pack(1, 2, 3)))
+    sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": False, "mapping": False}}
+    sensor._map_publisher, sensor._cloud_message = Mock(), SimpleNamespace
+    bundle.dispatch("controlled_spatial_map", {"action": "start"})
+    wait_for(lambda: sensor._points("lab")[1] == "local_pcd")
+    sensor._tick()
+    frame = bytes(sensor._map_publisher.publish.call_args.args[0].data)
+    assert json.loads(frame[17 + XYZ.size + 4:])["relocalize"] is True
+
+    coords = {"x": 2.5, "y": -1.5, "yaw": 1.2}
+    assert "active chassis map" in control("relocalize", map_name="hall", **coords)["error"]
+    assert "finite" in control("relocalize", map_name="lab", x=2.5)["error"]
+    assert control("relocalize", map_name="lab", **coords) == {
+        "status": "localized", "map_name": "lab", "pose": coords,
+    }
+    assert control("start_mapping", map_name="hall")["status"] == "mapping"
+    assert "Finish mapping" in control("relocalize", map_name="lab", **coords)["error"]
+
+
+@pytest.mark.parametrize("updates", [False, True])
+def test_relocalize_rejects_stale_and_unrelated_sdk_poses(monkeypatch, updates):
+    location = worker.LocationFeedback()
+    sample = SimpleNamespace(timestamp_ns=1, status=0, confidence=1, x=0 if updates else 3, y=4, theta=0)
+    location.receive(sample)
+    sdk = SimpleNamespace(ReLocationInfo=SimpleNamespace, relocate=Mock())
+    monkeypatch.setitem(sys.modules, "localization", sdk)
+    manager = SimpleNamespace(get_current_map_name=lambda: "lab")
+    maps = worker.VmrMaps(None, manager, location, None)
+
+    async def unrelated_update(_):
+        if updates:
+            sample.timestamp_ns += 1
+        location.receive(sample)
+
+    monkeypatch.setattr(worker.asyncio, "sleep", unrelated_update)
+    with pytest.raises(ValueError, match="did not confirm localization"):
+        asyncio.run(maps.relocalize({"map_name": "lab", "x": 3, "y": 4, "yaw": 0}))
+    assert sdk.relocate.call_args.args[0].x == 3
 
 
 @pytest.mark.parametrize("stop_mapping_first", [True, False])

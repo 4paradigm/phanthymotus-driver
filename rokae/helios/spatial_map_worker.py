@@ -235,6 +235,35 @@ class VmrMaps:
             emit(self.stream, data)
             await asyncio.sleep(1)
 
+    async def relocalize(self, req):
+        import localization
+
+        name = req["map_name"]
+        if name != self.manager.get_current_map_name():
+            raise ValueError("Relocalization requires the active chassis map")
+        seed = localization.ReLocationInfo()
+        seed.x, seed.y, seed.theta = req["x"], req["y"], req["yaw"]
+        seed.timestamp_ns = time.time_ns()
+        before = self.location.latest
+        localization.relocate(seed)
+        for _ in range(50):
+            await asyncio.sleep(.2)
+            pose = self.location.fresh()
+            if (not pose or (before and int(pose["timestamp_ns"]) <= before[0])
+                    or pose["status_code"] != 0 or pose["confidence"] <= 0):
+                continue
+            # Reject unrelated updates from the previous localization.
+            if (math.hypot(pose["x"] - seed.x, pose["y"] - seed.y) > 1
+                    or abs(math.remainder(pose["theta"] - seed.theta, math.tau)) > math.pi / 4):
+                continue
+            data = self.snapshot()
+            if data["map_name"] != name:
+                raise ValueError("Active map changed during relocalization")
+            emit(self.stream, data)
+            return {"status": "localized", "map_name": name,
+                    "pose": {"x": pose["x"], "y": pose["y"], "yaw": pose["theta"]}}
+        raise ValueError("VMR did not confirm localization near the selected pose")
+
     async def command(self, req):
         manager, action, name = self.manager, req["action"], req.get("map_name")
         if action == "list_maps":
@@ -256,6 +285,8 @@ class VmrMaps:
             raise ValueError("Navigation outcome unknown; verify the old task in VMR")
         if self.navigation.goal:
             raise ValueError("Navigation active")
+        if action == "relocalize":
+            return await self.relocalize(req)
         if action == "load_map":
             if name not in manager.get_map_list():
                 raise ValueError("Unknown chassis map")

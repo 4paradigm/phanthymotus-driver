@@ -244,7 +244,7 @@ class HeliosSpatialMap:
         try:
             with self._lock:
                 if self._navigation_uncertain and action in ("navigate", "pause_nav", "resume_nav", "stop_nav",
-                                                             "load_map", "start_mapping", "delete_map"):
+                                                             "load_map", "relocalize", "start_mapping", "delete_map"):
                     if action != "stop_nav" or not args.get("confirm_inactive"):
                         raise ValueError("Navigation outcome unknown; confirm the stopped task in VMR, then use stop_nav with confirm_inactive")
                     self._end_process()
@@ -331,7 +331,9 @@ class HeliosSpatialMap:
         path = self.native_path(name) if name in self._map_names else self.cloud_path(name) if name else None
         frame = mapping_frame(points, pose, self.control.tags(name), name, maps=self.maps(tags=True),
                               point_source=source, map_status=status, native_pcd_path=str(path) if path else None,
-                              local_pcd_available=bool(path and path.is_file()))
+                              local_pcd_available=bool(path and path.is_file()),
+                              relocalize=bool(points and source == "local_pcd" and name == current["map_name"]
+                                              and not (self.control.building or self.recording)))
         message = self._cloud_message()
         message.data = array("B", frame)
         self._map_publisher.publish(message)

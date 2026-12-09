@@ -25,6 +25,7 @@ def definition():
         "list_maps": ([], "List all saved maps"),
         "delete_map": (["map_name"], "Delete a map and its associated data"),
         "load_map": (["map_name"], "Load a map (robot must be at map origin)"),
+        "relocalize": (["map_name", "x", "y", "yaw"], "Relocalize on the active map from a pose picked in the map view"),
         "navigate_to_tag": (["tag_name", "speed", "mode", "stall_timeout"], "Navigate to a tagged place. System automatically waits for arrival via ACP barrier."),
         "navigate_to_pose": (["x", "y", "yaw", "speed", "mode", "stall_timeout"], "Navigate to coordinates. System automatically waits for arrival via ACP barrier."),
         "pause_nav": ([], "Pause navigation"),
@@ -32,7 +33,7 @@ def definition():
         "stop_nav": (["confirm_inactive"], "Stop and cancel navigation"),
     }
     schema = action_schema(actions, {
-        "map_name": {"type": "string", "description": "Map name (for start_mapping, delete_map, load_map)"},
+        "map_name": {"type": "string", "description": "Map name (for start_mapping, delete_map, load_map, relocalize)"},
         "name": {"type": "string", "description": "POI tag name"},
         "description": {"type": "string", "description": "POI description"},
         "tag_name": {"type": "string", "description": "Target tag name for navigation"},
@@ -45,6 +46,7 @@ def definition():
         "stall_timeout": {"type": "number", "description": "Seconds without movement before declaring timeout (default 90)"},
     })
     schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
+    schema["x-action-params"]["relocalize"]["required"] = ["map_name", "x", "y", "yaw"]
     schema["x-resource"] = "base"
     schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": 180}
     return tool("controlled_spatial", "actuator",
@@ -128,6 +130,17 @@ class ControlledSpatial:
             return sensor.command(action)
         if action in ("start_mapping", "stop_mapping", "load_map", "delete_map"):
             return self.change_map(action, args, sensor)
+        if action == "relocalize":
+            chassis = sensor.chassis.snapshot()
+            if self.building or sensor.recording or (chassis["available"] and chassis["chassis"].get("mapping")):
+                raise ValueError("Finish mapping or recording before relocalizing")
+            name = args.get("map_name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("map_name is required")
+            coords = {key: args.get(key) for key in ("x", "y", "yaw")}
+            if not all(type(value) in (int, float) and math.isfinite(value) for value in coords.values()):
+                raise ValueError("Relocalization requires finite x, y and yaw")
+            return sensor.command(action, map_name=name, **coords)
         if action not in ("tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose"):
             raise ValueError(f"Unknown action: {action}")
         current = sensor.command("pose", map_name=self.building)
