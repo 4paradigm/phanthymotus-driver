@@ -8,6 +8,26 @@ DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics/lynx_m20"
 sys.path.insert(0,str(DRIVER))
 from common.vendor_runtime import DriverBundle, load_config
 from host_health import HostMetrics, memory
+from optional_query import QueryCard
+
+
+class QueryCardContractTest(unittest.TestCase):
+    def test_sensor_lifecycle_and_query_payload(self):
+        payload = {"cpu_usage_pct": 25.0, "available": True}
+        card = QueryCard("host_health", "Host health", {"enabled": True}, lambda: payload)
+        bundle = DriverBundle([card])
+        self.assertEqual({"state": "running"}, bundle.dispatch("host_health", {"action": "start"}))
+        result = bundle.dispatch("host_health", {"action": "query"})
+        self.assertIsInstance(result, dict)
+        self.assertEqual(25.0, result["cpu_usage_pct"])
+        self.assertIs(result["available"], True)
+        self.assertIn("received_at", result)
+        self.assertEqual({"state": "idle"}, bundle.dispatch("host_health", {"action": "stop"}))
+
+    def test_disabled_card_rejects_start_and_query(self):
+        card = QueryCard("host_health", "Host health", {"enabled": False}, lambda: {})
+        for action in ("start", "query"):
+            self.assertEqual({"state": "error", "error": "disabled"}, card.dispatch(action, {}))
 
 
 class RegistrationTest(unittest.TestCase):
