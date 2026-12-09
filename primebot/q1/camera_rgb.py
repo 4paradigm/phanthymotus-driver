@@ -79,6 +79,20 @@ def isp_tcp_address(endpoint):
     raise ValueError("Q1_CAMERA_ISP_TCP must be a specific IPv4 address and port")
 
 
+def routed_isp_relay(config):
+    address = isp_tcp_address(config["relay_endpoint"])
+    source_ip = str(IPv4Address(config["relay_source_ip"]))
+    # A UDP connect queries the route's selected source without sending a packet.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(address)
+            if probe.getsockname()[0] == source_ip:
+                return address, (source_ip, 0)
+        except OSError:
+            pass
+    return None, None
+
+
 def isp_settings(config, *, connected, captures):
     fps = config["isp_fps"]
     quality = config["isp_jpeg_quality"]
@@ -172,8 +186,13 @@ class CameraRgbCard:
         from sensor_msgs.msg import CompressedImage
 
         self.isp_device = os.environ.get("Q1_CAMERA_ISP_DEVICE")
-        endpoint = os.environ.get("Q1_CAMERA_ISP_TCP")
-        self.isp_tcp = isp_tcp_address(endpoint) if endpoint else None
+        endpoint = os.environ.get("Q1_CAMERA_ISP_TCP", "auto")
+        self.isp_tcp = self.isp_source_address = None
+        if endpoint == "auto":
+            if not self.isp_device:
+                self.isp_tcp, self.isp_source_address = routed_isp_relay(config)
+        elif endpoint:
+            self.isp_tcp = isp_tcp_address(endpoint)
         if self.isp_device and self.isp_tcp:
             raise ValueError("Choose one Q1 camera source")
         self.has_source = bool(self.isp_device or self.isp_tcp)
@@ -282,7 +301,7 @@ class CameraRgbCard:
 
     def _read_stream(self):
         if self.isp_tcp:
-            with socket.create_connection(self.isp_tcp, timeout=2) as source:
+            with socket.create_connection(self.isp_tcp, timeout=2, source_address=self.isp_source_address) as source:
                 self._read_frames(source.fileno())
             return
         check_isp_device(self.isp_device)

@@ -5,6 +5,8 @@ ros:
   robot_domain_id: 0
   core_domain_id: 42
 camera_rgb:
+  relay_endpoint: "10.1.1.100:15749"
+  relay_source_ip: "10.1.1.99"
   isp_fps: 15
   isp_jpeg_quality: 80
   max_width: 640

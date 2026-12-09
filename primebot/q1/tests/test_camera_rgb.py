@@ -34,7 +34,7 @@ class CameraLifecycleTest(unittest.TestCase):
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
             "std_msgs.msg": SimpleNamespace(String=Mock()),
         }
-        source = {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": ""}
+        source = {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": "auto"}
         with patch.dict(sys.modules, modules), patch.dict(os.environ, source):
             import battery
             from primebot.q1.main import build_plugins
@@ -143,14 +143,27 @@ class CameraLifecycleTest(unittest.TestCase):
     def test_read_stream_uses_wired_relay(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
         card.isp_tcp = camera_rgb.isp_tcp_address("10.1.1.100:15749")
+        card.isp_source_address = ("10.1.1.99", 0)
         connection = Mock()
         connection.fileno.return_value = 17
         with patch.object(camera_rgb.socket, "create_connection") as connect, patch.object(card, "_read_frames") as read:
             connect.return_value.__enter__.return_value = connection
             card._read_stream()
-        connect.assert_called_once_with(("10.1.1.100", 15749), timeout=2)
+        connect.assert_called_once_with(("10.1.1.100", 15749), timeout=2, source_address=("10.1.1.99", 0))
         read.assert_called_once_with(17)
         connect.return_value.__exit__.assert_called_once()
+
+    def test_auto_relay_requires_q1_wired_route(self):
+        config = {"relay_endpoint": "10.1.1.100:15749", "relay_source_ip": "10.1.1.99"}
+        with patch.object(camera_rgb.socket, "socket") as create_socket:
+            probe = create_socket.return_value.__enter__.return_value
+            probe.getsockname.return_value = ("10.1.1.99", 40000)
+            self.assertEqual(camera_rgb.routed_isp_relay(config), (("10.1.1.100", 15749), ("10.1.1.99", 0)))
+            probe.connect.assert_called_once_with(("10.1.1.100", 15749))
+            probe.getsockname.return_value = ("10.110.11.187", 40000)
+            self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
+            probe.connect.side_effect = OSError("No route")
+            self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
 
     def test_relay_uses_validated_capture_overrides(self):
         config = {"isp_fps": 15, "isp_jpeg_quality": 80, "max_width": 640}
