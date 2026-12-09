@@ -225,6 +225,7 @@ class ControlledSpatialPlugin:
         'navigate_to_pose': (['x', 'y', 'yaw', 'speed'], '导航到get_pose/list_tags返回的frame内位姿；有建图原点时以起点为零；按任务ID跟踪ACP'),
         'navigate_to_tag': (['tag_name', 'speed'], '导航到当前地图的语义点'),
         'stop_nav': ([], '原生取消当前导航并确认新鲜里程计停稳'),
+        'resume_control': ([], '软停后恢复遥控通路；不重放旧任务或发送移动目标；实体急停/硬件故障需先现场排除'),
         'mapping_console': ([], '≤0.15 m/s、0.3 rad/s；打开建图键盘面板，不使能、不移动'),
     }
 
@@ -867,6 +868,8 @@ class ControlledSpatialPlugin:
                     return self.get_pose()
                 if action == 'reconcile_mapping':
                     return self._reconcile_mapping(args)
+                if action == 'resume_control':
+                    return self.resume_control()
                 return self._map_action(action, args)
             finally:
                 self._operations.release()
@@ -1072,6 +1075,24 @@ class ControlledSpatialPlugin:
                 'frame': 'mapping_origin' if origin else 'map',
                 'linear_limit_m_s': speed, 'control_preparation': preparation,
                 'completion_basis': 'native_task_id_arrival_and_map_pose'}
+
+    def resume_control(self):
+        """Explicit recovery on this card; never replay a previous target."""
+        epoch = self.bundle._stop_epoch
+        self._restore()
+        if self.mapping_active() or self._map_pending is not None or self._keyboard_pending:
+            raise RuntimeError('finish_or_reconcile_mapping_before_resuming_control')
+        if self.unresolved():
+            raise RuntimeError('stop_nav_must_be_confirmed_before_resuming_control')
+        self.motion_chassis_mode()  # Reject hardware stops/faults before enabling.
+        self.bundle.sensors.require_profile()
+        self.bundle.upper_bridge.ensure()
+        lease = self.bundle.start_motion('base', 'remote_control', (3,), lambda: None,
+                                         request_epoch=epoch, notify=False)
+        self.bundle.tracker.finish('base', lease[0], 'remote_control', 'cancelled',
+                                   {'reason': 'explicit_remote_handoff_ready'})
+        return {'state': 'ready', 'control_preparation': lease[4],
+                'motion_target_sent': False, 'previous_task_replayed': False}
 
     def cancel_remote(self):
         """Called outside tracker.lock, while bundle pause owns preparation.
@@ -1820,8 +1841,17 @@ class ControlledSpatialPlugin:
         if mode not in ('MANUAL', 'AUTO'):
             raise RuntimeError('chassis_mode_unknown_before_map_operation')
         manual_hold = mode == 'MANUAL'
-        hold = self.client.native('manual_stop' if manual_hold else 'soft_stop')
-        if (hold.get('success') is not True or not confirmed_stop(dict(hold, state='stopped'))):
+        # Starting mapping changes ownership, not the map/localization runtime.
+        # Reuse a proven idle AUTO route; save/load recovery still holds output.
+        hot_start = action == 'start_mapping' and not manual_hold
+        operation = 'prepare' if hot_start else ('manual_stop' if manual_hold else 'soft_stop')
+        hold = self.client.native(operation)
+        if hot_start:
+            stopped = (hold.get('stationary') is True and hold.get('software_estop') is False
+                       and hold.get('old_task_cancelled') is True)
+        else:
+            stopped = confirmed_stop(dict(hold, state='stopped'))
+        if hold.get('success') is not True or not stopped:
             raise RuntimeError('map_operation_requires_confirmed_manual_stop' if manual_hold
                                else 'map_operation_requires_confirmed_software_stop')
         if cancelled.is_set():

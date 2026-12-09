@@ -1555,7 +1555,7 @@ class KuavoBundle:
                                 or handoff.get('velocity_source') != 'nav_mpc_move_base'):
                             stage = handoff.get('stage')
                             detail = '_at_' + stage if stage in {
-                                'read_fault_state', 'hold_software_stop', 'cancel_old_task',
+                                'read_fault_state', 'idle_handoff', 'hold_software_stop', 'cancel_old_task',
                                 'pause_old_tracker', 'confirm_cancel_stationary', 'release_software_stop',
                                 'confirm_release_state', 'confirm_release_stationary', 'validate_runtime'} else ''
                             raise RuntimeError('upper_chassis_velocity_handoff_unconfirmed' + detail)

@@ -1169,6 +1169,61 @@ class UpperTopicObservation:
             self.thread.join(timeout=.2)
 
 
+def try_idle_handoff(rospy, request):
+    """Reuse a healthy idle AUTO route without cycling the software stop.
+
+    Active tasks and an existing software stop still use the held recovery
+    path. Missing/stale feedback is an error, never evidence of an idle route.
+    """
+    from jaten_msgs.msg import RobotChassisState
+    from nav_msgs.msg import Odometry
+
+    def idle():
+        state = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=2.)
+        if state.estop or state.bumper or state.driver_error:
+            raise RuntimeError('chassis_hardware_stop_or_fault_active')
+        if state.soft_estop or state.manual_mode or state.mapping or not state.driver_enable:
+            return False
+        from jaten_msgs.msg import MotionState, PathTrackState
+        motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=2.)
+        path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=2.)
+        if not tracker_live_message(motion) or not tracker_live_message(path):
+            raise RuntimeError('chassis_idle_handoff_feedback_stale')
+        return motion.motion_type == 2 and path.num_edge_remain == 0 and not list(path.edges_remain)
+
+    if not idle():
+        return None
+    epoch = stop_epoch()
+    process = tracker_process_identity()
+    operation = request['operation']
+    guard, close = remote_idle_guard(rospy, request.get('args', {}).get('g12_owner'),
+        request.get('upper_master'), require_joy=operation == 'remote_ready', allow_disabled_output=True)
+    try:
+        def check():
+            guard()
+            if not idle() or tracker_process_identity() != process:
+                raise RuntimeError('chassis_idle_handoff_state_changed')
+            guard()
+        confirm_stationary(rospy, Odometry, guard=check)
+        check()
+        def select():
+            # Do not hold the stop-generation lock across blocking ROS reads.
+            guard()
+            if operation in ('remote_ready', 'upper_handoff'):
+                select_navigation_source(rospy, 'nav_mpc_move_base')
+            guard()
+        guarded_navigation_release(epoch, select)
+        check()
+        result = {'success': True, 'stationary': True, 'software_estop': False,
+                  'old_task_cancelled': True, 'released': False,
+                  'completion_basis': 'fresh_idle_tracker_zero_sources_and_stationary_odometry'}
+        if operation == 'upper_handoff':
+            result['velocity_source'] = 'nav_mpc_move_base'
+        return result
+    finally:
+        close()
+
+
 def remote_idle_guard(rospy, owner, upper_master=None, require_joy=True, allow_disabled_output=False):
     """Live guard retained through mux selection and software-stop release.
 
@@ -1454,6 +1509,19 @@ def main(request):
                     'older_release_fenced': operation == 'soft_stop'}
         request['_preparation_stage'] = 'read_fault_state'
         healthy(state())
+        request['_preparation_stage'] = 'idle_handoff'
+        try:
+            idle_result = try_idle_handoff(rospy, request)
+        except Exception:
+            # A failed hot handoff may already have changed the mux. Fence its
+            # output exactly as on failure of the held handoff below.
+            try:
+                command(0)
+            except Exception:
+                pass
+            raise
+        if idle_result is not None:
+            return idle_result
         request['_preparation_stage'] = 'hold_software_stop'
         command(0)
         confirm_software_stop(rospy, True)

@@ -256,6 +256,42 @@ class SpatialTests(unittest.TestCase):
     def navigate(self, **args):
         return self.call('navigate_to_pose', x=1., y=2., yaw=.3, **args)
 
+    def test_explicit_resume_uses_existing_card_without_replaying_targets(self):
+        self.bundle.sensors = types.SimpleNamespace(require_profile=unittest.mock.Mock())
+        self.bundle.upper_bridge = types.SimpleNamespace(ensure=unittest.mock.Mock())
+        def handoff(channel, tool, modes, publish, **kwargs):
+            self.assertEqual((channel, tool, modes), ('base', 'remote_control', (3,)))
+            self.assertEqual(kwargs, {'request_epoch': 0, 'notify': False})
+            self.assertIsNone(publish())
+            aid, event = self.bundle.tracker.begin(channel, tool, notify=False)
+            return aid, event, 1, time.monotonic(), {'resumed': True}
+        self.bundle.start_motion = unittest.mock.Mock(side_effect=handoff)
+        result = self.call('resume_control')
+        self.assertEqual(result['state'], 'ready')
+        self.assertFalse(result['motion_target_sent'])
+        self.assertFalse(result['previous_task_replayed'])
+        self.assertEqual(result['control_preparation'], {'resumed': True})
+        self.assertFalse(self.bundle.tracker._active)
+        self.assertFalse(self.client.commands)
+        self.assertFalse(any(op == 'navigate' for op, _ in self.client.calls))
+
+    def test_explicit_resume_rejects_hardware_fault_and_unresolved_map(self):
+        self.bundle.start_motion = unittest.mock.Mock()
+        self.client.feedback['agvState']['estopButtonEvent'] = True
+        self.assertEqual(self.call('resume_control')['state'], 'error')
+        self.client.feedback['agvState']['estopButtonEvent'] = False
+        self.plugin._map_pending = {'operation': 'load_map'}
+        self.assertEqual(self.call('resume_control')['state'], 'error')
+        self.bundle.start_motion.assert_not_called()
+
+    def test_explicit_resume_failure_is_not_reported_ready(self):
+        self.bundle.sensors = types.SimpleNamespace(require_profile=lambda:None)
+        self.bundle.upper_bridge = types.SimpleNamespace(ensure=lambda:None)
+        self.bundle.start_motion = unittest.mock.Mock(side_effect=RuntimeError('control request superseded by stop'))
+        result = self.call('resume_control')
+        self.assertEqual(result['state'], 'error')
+        self.assertIn('superseded', result['error'])
+
     def completed(self):
         wait(lambda: bool(self.bundle.tracker.events))
         return self.bundle.tracker.events[-1]
@@ -940,6 +976,8 @@ class SpatialTests(unittest.TestCase):
         self.assertEqual(self.client.feedback['agvState']['runningMode'], 'MANUAL')
         self.assertFalse(self.client.feedback['agvState']['softwareEstop'])
         self.assertIn(('manual_mapping_ready', {}), self.client.calls)
+        self.assertIn(('prepare', {}), self.client.calls)
+        self.assertNotIn(('soft_stop', {}), self.client.calls)
         self.assertFalse(reply['software_stop'])
         self.assertEqual(self.navigate()['state'], 'error')
         self.call('tag_place', name='entry')
@@ -1646,7 +1684,9 @@ class NativePreparationTests(unittest.TestCase):
         epoch_dir = tempfile.TemporaryDirectory()
         self.addCleanup(epoch_dir.cleanup)
         self.module.STOP_EPOCH_PATH = str(Path(epoch_dir.name)/'stop-epoch')
-        self.state = types.SimpleNamespace(estop=False, bumper=False, driver_error=False, soft_estop=True)
+        self.state = types.SimpleNamespace(estop=False, bumper=False, driver_error=False, soft_estop=True,
+                                          manual_mode=False, mapping=False, driver_enable=True,
+                                          motion_type=8, num_edge_remain=1, edges_remain=[object()])
         self.events, self.reject, self.fail_after_release = [], None, False
         classes = {name: type(name, (), {'_type': 'leju_mobile_base_msgs/' + name, '_md5sum': name})
                    for name in ('MoveToTarget', 'CheckArrived', 'SetDispatchMode')}
@@ -1689,6 +1729,8 @@ class NativePreparationTests(unittest.TestCase):
             'jaten_msgs.msg': types.SimpleNamespace(RobotChassisState=object)}
         self.module_patch = patch.dict(sys.modules, modules)
         self.module_patch.start(); self.addCleanup(self.module_patch.stop)
+        for name in ('MotionState', 'PathTrackState'):
+            setattr(modules['jaten_msgs.msg'], name, object)
         self.env_patch = patch.dict(self.module.os.environ)
         self.env_patch.start(); self.addCleanup(self.env_patch.stop)
         self.stationary_patch = patch.object(self.module, 'confirm_stationary',
@@ -1904,8 +1946,47 @@ class NativePreparationTests(unittest.TestCase):
 
     def test_clear_state_is_held_while_stale_tracker_is_paused(self):
         self.state.soft_estop = False
-        self.assertTrue(self.call()['released'])
+        with patch.object(self.module, 'tracker_live_message', return_value=True):
+            self.assertTrue(self.call()['released'])
         self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 1, 'stationary'])
+
+    def test_idle_handoff_never_cycles_stop_or_cancels_finished_task(self):
+        self.state.soft_estop = False
+        self.state.motion_type, self.state.num_edge_remain, self.state.edges_remain = 2, 0, []
+        for operation in ('prepare', 'upper_handoff', 'remote_ready'):
+            with self.subTest(operation=operation), \
+                    patch.object(self.module, 'tracker_live_message', return_value=True), \
+                    patch.object(self.module, 'remote_idle_guard', return_value=(lambda:None, lambda:None)), \
+                    patch.object(self.module, 'select_navigation_source') as mux:
+                self.events.clear()
+                result = self.call(operation)
+                self.assertEqual(self.events, ['stationary'])
+                self.assertFalse(result['software_estop'])
+                self.assertFalse(result['released'])
+                self.assertEqual(mux.call_count, int(operation != 'prepare'))
+
+    def test_hot_handoff_stale_feedback_stops_without_selecting_mux(self):
+        self.state.soft_estop = False
+        with patch.object(self.module, 'tracker_live_message', return_value=False), \
+                patch.object(self.module, 'select_navigation_source') as mux:
+            with self.assertRaisesRegex(RuntimeError, 'feedback_stale'):
+                self.call('upper_handoff')
+        self.assertEqual(self.events, [0])
+        mux.assert_not_called()
+
+    def test_hot_handoff_state_change_after_mux_stops_and_closes_guard(self):
+        self.state.soft_estop = False
+        self.state.motion_type, self.state.num_edge_remain, self.state.edges_remain = 2, 0, []
+        close = unittest.mock.Mock()
+        def change_mux(*args):
+            self.state.num_edge_remain = 1
+        with patch.object(self.module, 'tracker_live_message', return_value=True), \
+                patch.object(self.module, 'remote_idle_guard', return_value=(lambda:None, close)), \
+                patch.object(self.module, 'select_navigation_source', side_effect=change_mux):
+            with self.assertRaisesRegex(RuntimeError, 'state_changed'):
+                self.call('upper_handoff')
+        self.assertEqual(self.events, ['stationary', 0])
+        close.assert_called_once()
 
     def test_hardware_fault_is_not_bypassed(self):
         for flag in ('estop', 'bumper', 'driver_error'):
