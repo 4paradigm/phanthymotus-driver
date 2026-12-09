@@ -338,12 +338,12 @@ def test_topic_names_never_collide_and_are_valid_ros_names():
     assert set(chest.attached.values()).isdisjoint(head.attached.values())
 
 
-def test_service_cgroup_allows_only_rgb_and_imu_camera_nodes():
+def test_service_cgroup_allows_only_required_rgb_depth_and_imu_nodes():
     service = (Path(__file__).resolve().parents[1] / "rokae/helios/deploy/service.yml").read_text()
     rules = set(re.findall(r'"c (\d+:[\d*]+) rw"', service))
     video = {rule for rule in rules if rule.startswith("81:")}
-    imu_camera_nodes = {"81:29", "81:30", "81:31", "81:41", "81:42", "81:43"}
-    assert video == {source["dev"] for source in SOURCES.values()} | imu_camera_nodes
+    depth_imu_nodes = {"81:29", "81:30", "81:31", "81:41", "81:42", "81:43"}
+    assert video == {source["dev"] for source in SOURCES.values()} | depth_imu_nodes
     assert "504:*" in rules
     assert "81:*" not in rules
     assert not re.search(r"^\s*(devices|privileged):", service, re.M)
