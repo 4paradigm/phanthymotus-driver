@@ -236,6 +236,9 @@ not launch Nav2 or change controller parameters.
   obstacle probes may search a clear side and resume after a stable clear hold;
   otherwise Nav2 terminal results determine completion. Timeout requests
   cancellation and retains ownership until the selected executor terminates.
+  The straight executor resolves `/cmd_vel` or `/cmd_vel_teleop` through the
+  Panther base-device subscriber check and refuses to arm if neither route is
+  connected; it does not publish to `/cmd_vel_nav`.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
 - `stop`: release the card's ROS node and scan relay once the selected Nav2 or

@@ -162,6 +162,7 @@ plugins:
     static_map_name: panther_3f_corridorj_ekf_20261209
     # Single mode switch: false = Nav2, true = straight-line navigation.
     straight_nav_enabled: true
+    straight_nav_cmd_topic: "/cmd_vel"
     straight_nav_local_override_enabled: true
     straight_nav_obstacle_lookahead_m: 1.5
     # Short, bounded side-step only after a persistent block. Invisible glass

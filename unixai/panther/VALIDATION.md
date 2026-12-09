@@ -227,9 +227,9 @@ The Panther branch now carries the robot-tested implementation for:
 
 Local verification:
 
-- `82` focused mapping/route/deployment tests passed
+- `85` focused mapping/route/deployment tests passed
 - `35` existing spatial tests passed
-- `117` Panther spatial tests passed in total
+- `120` Panther spatial tests passed in total
 - Python compilation, YAML parsing, shell syntax and `git diff --check` passed
 - `scripts/check_service_yml.py unixai/panther` passed
 

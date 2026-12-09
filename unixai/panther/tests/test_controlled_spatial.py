@@ -624,9 +624,94 @@ class StraightPlanTests(unittest.TestCase):
 
     def test_straight_nav_defaults(self):
         settings = MODULE.straight_nav_settings({})
-        self.assertEqual(settings["cmd_topic"], "/cmd_vel_nav")
+        self.assertEqual(settings["cmd_topic"], "/cmd_vel")
         self.assertAlmostEqual(settings["linear_speed_mps"], 0.15)
         self.assertAlmostEqual(settings["angular_speed_radps"], 0.30)
+
+    def test_straight_topic_is_selected_from_confirmed_panther_drive_topics(self):
+        class FakePublisher:
+            def __init__(self, topic):
+                self.topic = topic
+                self.destroyed = False
+
+            def get_subscription_count(self):
+                return 1
+
+            def destroy(self):
+                self.destroyed = True
+
+        class FakeNode:
+            def __init__(self):
+                self.publishers = []
+
+            def create_publisher(self, message_type, topic, depth):
+                publisher = FakePublisher(topic)
+                self.publishers.append(publisher)
+                return publisher
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin
+        )
+        plugin.lock = threading.RLock()
+        plugin.node = FakeNode()
+        plugin.twist_type = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.straight_cmd_pub = FakePublisher("/cmd_vel")
+        plugin.straight_cmd_topic = "/cmd_vel"
+        plugin.base_device = SimpleNamespace(
+            _drive_candidates=lambda: ["/cmd_vel", "/cmd_vel_teleop"],
+            _select_drive_topic=lambda: (
+                "/cmd_vel_teleop",
+                {"/cmd_vel": 0, "/cmd_vel_teleop": 1},
+            ),
+        )
+
+        selected = plugin._prepare_straight_cmd_topic()
+        self.assertEqual(selected, "/cmd_vel_teleop")
+        self.assertEqual(plugin.straight_cmd_topic, "/cmd_vel_teleop")
+        self.assertEqual(plugin.straight_cmd_pub.topic, "/cmd_vel_teleop")
+
+    def test_straight_topic_rejects_unverified_topic(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin
+        )
+        plugin.lock = threading.RLock()
+        plugin.node = SimpleNamespace()
+        plugin.twist_type = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.straight_cmd_pub = None
+        plugin.straight_cmd_topic = "/cmd_vel"
+        plugin.base_device = SimpleNamespace(
+            _drive_candidates=lambda: ["/cmd_vel", "/cmd_vel_teleop"],
+            _select_drive_topic=lambda: (
+                "/cmd_vel_nav",
+                {"/cmd_vel_nav": 1},
+            ),
+        )
+        with self.assertRaises(RuntimeError):
+            plugin._prepare_straight_cmd_topic()
+
+    def test_straight_topic_rejects_unverified_configured_topic(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin
+        )
+        plugin.lock = threading.RLock()
+        plugin.node = SimpleNamespace()
+        plugin.twist_type = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_cmd_topic": "/cmd_vel_nav",
+        })
+        plugin.straight_cmd_pub = None
+        plugin.straight_cmd_topic = "/cmd_vel_nav"
+        plugin.base_device = SimpleNamespace(
+            _drive_candidates=lambda: ["/cmd_vel", "/cmd_vel_teleop"],
+            _select_drive_topic=lambda: (
+                "/cmd_vel",
+                {"/cmd_vel": 1, "/cmd_vel_teleop": 0},
+            ),
+        )
+        with self.assertRaises(RuntimeError):
+            plugin._prepare_straight_cmd_topic()
 
     def test_unsafe_straight_speed_is_rejected(self):
         with self.assertRaises(ValueError):

@@ -367,7 +367,7 @@ def straight_nav_settings(config):
     if float(raw_probe_limit) != probe_limit or not 1 <= probe_limit <= 2:
         raise ValueError("straight_nav_obstacle_probe_attempt_limit must be between 1 and 2")
 
-    topic = str(config.get("straight_nav_cmd_topic", "/cmd_vel_nav")).strip()
+    topic = str(config.get("straight_nav_cmd_topic", "/cmd_vel")).strip()
     if not topic.startswith("/") or any(char.isspace() for char in topic):
         raise ValueError("straight_nav_cmd_topic must be an absolute ROS topic without whitespace")
     result["cmd_topic"] = topic
@@ -1317,9 +1317,10 @@ class ControlledSpatialPlugin:
         self.global_costmap_received = 0.0
         self.local_costmap = None
         self.local_costmap_received = 0.0
-        self.straight_cmd_pub = None
-        self.twist_type = None
         self.straight_settings = straight_nav_settings(self.config)
+        self.straight_cmd_pub = None
+        self.straight_cmd_topic = self.straight_settings["cmd_topic"]
+        self.twist_type = None
         self.nav = None
         self.last_navigation = None
         self.last_error = ''
@@ -1416,7 +1417,7 @@ class ControlledSpatialPlugin:
         self.initial_pose_pub = self.node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.twist_type = Twist
         self.straight_cmd_pub = self.node.create_publisher(
-            Twist, straight_settings["cmd_topic"], 10)
+            Twist, self.straight_cmd_topic, 10)
         from rclpy.qos import qos_profile_sensor_data
         self.node.create_subscription(LaserScan, '/scan', while_active(self._scan), qos_profile_sensor_data, callback_group=group)
         self.scan_relay = None
@@ -1494,9 +1495,74 @@ class ControlledSpatialPlugin:
             node.destroy_node()
             self.client = self.scan_relay = self.initial_pose_pub = None
             self.straight_cmd_pub = self.twist_type = None
+            self.straight_cmd_topic = self.straight_settings["cmd_topic"]
             self.tf_listener = self.tf_buffer = None
             self.services = {}
         # The map display and later starts still share the persistent store.
+
+    def _replace_straight_cmd_publisher(self, topic):
+        """Create a publisher on a topic selected by the Panther base device."""
+        if self.node is None or self.twist_type is None:
+            raise RuntimeError('Straight command publisher is unavailable')
+        previous = self.straight_cmd_pub
+        publisher = self.node.create_publisher(self.twist_type, topic, 10)
+        with self.lock:
+            self.straight_cmd_pub = publisher
+            self.straight_cmd_topic = topic
+        if previous is not None and previous is not publisher:
+            destroy = getattr(previous, 'destroy', None)
+            if callable(destroy):
+                try:
+                    destroy()
+                except Exception:
+                    pass
+        return publisher
+
+    def _prepare_straight_cmd_topic(self):
+        """Select and verify a real Panther base command topic before motion."""
+        settings = getattr(self, 'straight_settings', None)
+        if settings is None:
+            settings = straight_nav_settings({})
+        configured = str(settings['cmd_topic'])
+        device = getattr(self, 'base_device', None)
+        current_topic = getattr(self, 'straight_cmd_topic', configured)
+        selected = current_topic
+        if device is not None:
+            selector = getattr(device, '_select_drive_topic', None)
+            if not callable(selector):
+                raise RuntimeError(
+                    'Panther base device cannot verify a straight command topic')
+            candidates = getattr(device, '_drive_candidates', None)
+            allowed = None
+            if callable(candidates):
+                allowed = {str(topic) for topic in candidates()}
+                if configured not in allowed:
+                    raise RuntimeError(
+                        f'straight_nav_cmd_topic {configured} is not '
+                        f'in Panther base topics {sorted(allowed)}')
+            selected, counts = selector()
+            selected = str(selected)
+            if allowed is not None and selected not in allowed:
+                raise RuntimeError(
+                    f'selected straight command topic {selected} is not '
+                    f'in Panther base topics {sorted(allowed)}')
+            if not isinstance(counts, dict) or counts.get(selected, 0) <= 0:
+                raise RuntimeError(
+                    f'no matched Panther base subscriber on {selected}')
+
+        if self.straight_cmd_pub is None or current_topic != selected:
+            self._replace_straight_cmd_publisher(selected)
+
+        count_fn = getattr(self.straight_cmd_pub, 'get_subscription_count', None)
+        if device is not None and callable(count_fn):
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if count_fn() > 0:
+                    return selected
+                time.sleep(0.05)
+            raise RuntimeError(
+                f'straight command publisher did not match a subscriber on {selected}')
+        return selected
 
     def _publish_straight_cmd(self, linear_x, angular_z):
         """Publish one straight-nav command without deciding whether it is safe."""
@@ -1537,6 +1603,7 @@ class ControlledSpatialPlugin:
         """Start the internal straight executor without exposing a new tool action."""
         if self.node is None:
             raise RuntimeError('Start controlled_spatial before straight navigation')
+        self._prepare_straight_cmd_topic()
         if self.straight_cmd_pub is None or self.twist_type is None:
             raise RuntimeError('Straight command publisher is unavailable')
         with self.lock:
@@ -1585,6 +1652,7 @@ class ControlledSpatialPlugin:
         """Start one route action without creating one action per segment."""
         if self.node is None:
             raise RuntimeError('Start controlled_spatial before route navigation')
+        self._prepare_straight_cmd_topic()
         if self.straight_cmd_pub is None or self.twist_type is None:
             raise RuntimeError('Straight command publisher is unavailable')
         route = normalize_route_points(route)
@@ -2372,7 +2440,9 @@ class ControlledSpatialPlugin:
                     'straight_nav': {
                         'enabled': self.straight_settings['enabled'],
                         'local_override_enabled': self.straight_settings['local_override_enabled'],
-                        'cmd_topic': self.straight_settings['cmd_topic'],
+                        'cmd_topic': getattr(
+                            self, 'straight_cmd_topic',
+                            self.straight_settings['cmd_topic']),
                         'publisher_ready': self.straight_cmd_pub is not None,
                         'max_cross_track_m': self.straight_settings['max_cross_track_m'],
                         'approach_decel_mps2': self.straight_settings[
