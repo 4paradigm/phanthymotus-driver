@@ -28,7 +28,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -2234,7 +2234,7 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_face_play_and_cancel(self):
         face = find_plugin(self.plugins, "face_play")
-        face.dispatch("play", {"e_path": "/agibot/data/resources/default/emoticon/smile"})
+        face.dispatch("play", {"e_path": "/agibot/data/resources/default/emoticon/smile", "repeat": 1})
         (play_msg,) = self.nodes.face_play_pub.published
         play_payload = json.loads(b"".join(play_msg.data))
         self.assertEqual(play_payload["e_path"], "/agibot/data/resources/default/emoticon/smile")
@@ -2248,7 +2248,7 @@ class RpcDispatchTests(unittest.TestCase):
         face = find_plugin(self.plugins, "face_play")
         publisher = self.nodes.face_play_pub
         publisher.matched_subscribers = 0
-        commands = [("play", {"expression": "/emoticons/smile.mp4"}), ("cancel", {})]
+        commands = [("play", {"expression": "/emoticons/smile.mp4", "repeat": 1}), ("cancel", {})]
         for action, args in commands:
             with self.subTest(action=action):
                 result = face.dispatch(action, args)
@@ -2275,7 +2275,6 @@ class RpcDispatchTests(unittest.TestCase):
             face.response_sent(accepted["action_id"])
             self.assertAlmostEqual(timer_class.call_args.args[0], 2.5, delta=0.25)
             timer_class.return_value.start.assert_called_once_with()
-            self.assertEqual(face.dispatch("play", {"e_id": 16})["code"], "BUSY")
             self.assertEqual(len(self.nodes.face_play_pub.published), 1)
             notify.assert_not_called()
             callback = timer_class.call_args.args[1]
@@ -2295,7 +2294,7 @@ class RpcDispatchTests(unittest.TestCase):
             {"resource_path": path, "duration": 2000},
         ]}
         with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
-            playing = face.dispatch("play", {"expression": path})
+            playing = face.dispatch("play", {"expression": path, "repeat": 1})
             face.response_sent(playing["action_id"])
             publisher = self.nodes.face_play_pub
             publisher.matched_subscribers = 0
@@ -2326,7 +2325,7 @@ class RpcDispatchTests(unittest.TestCase):
         handler_type = make_handler(lambda: bundle, "test", "test-driver")
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": "face_play", "arguments": {
-                               "action": "play", "expression": path}}}).encode()
+                               "action": "play", "expression": path, "repeat": 1}}}).encode()
         for fail in (False, True):
             with self.subTest(failed_response=fail), patch.object(device.threading, "Timer") as timer_class, \
                     patch.object(device, "_acp_notify") as notify:
@@ -2404,7 +2403,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(published["state"], "published")
         self.assertEqual(published["completion_source"], "unavailable")
         self.assertNotIn("action_id", published)
-        bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "e_id": 16})
+        bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "e_id": 16, "repeat": 1})
         selected, by_id = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
         self.assertEqual((selected["e_path"], selected["repeat"], selected["priority"]), (path, 2, 440))
         self.assertEqual((by_id["e_path"], by_id["e_id"], by_id["repeat"]), ("", 16, 1))
@@ -2430,6 +2429,87 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(field["enum"], [""])
                 self.assertEqual(field["oneOf"], [{"const": "", "title": "表情资源库暂不可用"}])
                 self.assertEqual(post.call_args.kwargs["timeout"], 1.5)
+
+    def test_face_play_loops_until_replaced_or_cancelled(self):
+        face = find_plugin(self.plugins, "face_play")
+        first_path, second_path = "/emoticons/smile.mp4", "/emoticons/blink.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": 16, "resource_path": first_path, "duration": 800},
+            {"resource_id": 17, "resource_path": second_path, "duration": 1250},
+        ]}
+        timers = [Mock() for _ in range(3)]
+        with patch.object(device.threading, "Timer", side_effect=timers) as timer_class, \
+                patch.object(device, "_acp_notify") as notify:
+            started = face.dispatch("play", {"expression": first_path})
+            self.assertEqual((started["state"], started["repeat"]), ("looping", 0))
+            self.assertNotIn("action_id", started)
+            delay, repeat = timer_class.call_args.args
+            self.assertEqual(delay, 0.8)
+            old_loop, = timer_class.call_args.kwargs["args"]
+            repeat(old_loop)
+
+            changed = face.dispatch("play", {"expression": second_path, "repeat": 0})
+            self.assertEqual(changed["state"], "looping")
+            timers[1].cancel.assert_called_once_with()
+            delay, repeat = timer_class.call_args.args
+            self.assertEqual(delay, 1.25)
+            new_loop, = timer_class.call_args.kwargs["args"]
+            repeat(old_loop)
+            self.assertEqual(face.dispatch("cancel", {})["state"], "published")
+            timers[2].cancel.assert_called_once_with()
+            repeat(new_loop)
+            self.assertEqual(timer_class.call_count, 3)
+            notify.assert_not_called()
+
+        published = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
+        self.assertEqual([(msg["e_path"], msg["is_stop"], msg["repeat"]) for msg in published],
+                         [(first_path, False, 1), (first_path, False, 1), ("", True, 0),
+                          (second_path, False, 1), ("", True, 0)])
+
+    def test_face_play_cancel_stops_loop_renewal_even_if_dds_disconnected(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/emoticons/smile.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_path": path, "duration": 1000},
+        ]}
+        with patch.object(device.threading, "Timer") as timer_class:
+            self.assertEqual(face.dispatch("play", {"expression": path})["state"], "looping")
+            self.nodes.face_play_pub.matched_subscribers = 0
+            result = face.dispatch("cancel", {})
+            self.assertEqual((result["code"], result["loop_stopped"]), ("NO_SUBSCRIBER", True))
+            timer_class.return_value.cancel.assert_called_once_with()
+            timer_class.call_args.args[1](*timer_class.call_args.kwargs["args"])
+            timer_class.assert_called_once()
+            self.assertEqual(len(self.nodes.face_play_pub.published), 1)
+
+    def test_face_play_replacement_keeps_pending_acp_for_original_action(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/emoticons/smile.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_path": path, "duration": 1000},
+        ]}
+        with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
+            first = face.dispatch("play", {"expression": path, "repeat": 5})
+            new_loop = face.dispatch("play", {"expression": path})
+            self.assertEqual(new_loop["state"], "looping")
+            self.assertEqual(timer_class.call_count, 1)
+            notify.assert_not_called()
+            face.response_sent(first["action_id"])
+            callback = timer_class.call_args.args[1]
+            callback(*timer_class.call_args.kwargs["args"])
+            notify.assert_called_once_with(first["action_id"], "cancelled",
+                                           {"reason": "replaced_by_play"}, "face_play")
+            self.assertIsInstance(face._active_play, device._FaceLoop)
+            face.stop()
+            self.assertIsNone(face._active_play)
+
+    def test_face_play_requires_duration_for_looping_but_retains_direct_finite_playback(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/emoticons/unlisted.mp4"
+        rejected = face.dispatch("play", {"e_path": path})
+        self.assertEqual(rejected["code"], "DURATION_UNAVAILABLE")
+        self.assertEqual(self.nodes.face_play_pub.published, [])
+        self.assertEqual(face.dispatch("play", {"e_path": path, "repeat": 2})["state"], "published")
 
     # -- arm / head / hand JointState publishers --
 

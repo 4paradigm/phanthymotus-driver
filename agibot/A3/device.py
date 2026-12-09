@@ -4566,6 +4566,13 @@ class _FacePlayback:
     timer: threading.Timer | None = None
 
 
+@dataclass
+class _FaceLoop:
+    payload: dict
+    interval_s: float
+    timer: threading.Timer | None = None
+
+
 class FacePlayPlugin:
     """face_play 卡片：表情播放 + 表情资源列表。
 
@@ -4580,19 +4587,21 @@ class FacePlayPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_lock = threading.Lock()
-        self._active_play = None
+        self._active_play: _FacePlayback | _FaceLoop | None = None
+        self._pending_plays: dict[str, _FacePlayback] = {}
 
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "先列出所有可用表情的资源 ID 和显示名，再返回选项和原始资源信息"),
              "play": (["expression", "repeat", "e_path", "e_id"],
-                      "选择并播放表情动画，也可直接传入 e_path 或 e_id"),
+                      "选择表情，默认持续播放，直到 cancel 或新的 play"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
                 "expression": {"type": "string", "description": "从 A3 表情库中选择表情"},
                 "e_path": {"type": "string", "description": "可选，直接指定表情文件绝对路径"},
                 "e_id": {"type": "integer", "description": "可选，直接指定表情资源 ID"},
-                "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
+                "repeat": {"type": "integer", "minimum": 0, "default": 0,
+                           "description": "省略或填 0 持续播放，正整数指定播放次数"},
             },
         )
         # AimDK publishes no per-play completion receipt for this interface.
@@ -4682,8 +4691,8 @@ class FacePlayPlugin:
         if not isinstance(action_id, _FacePlayActionId):
             return
         with self._play_lock:
-            playback = self._active_play
-            if playback is None or playback.action_id != action_id or playback.report_after is not None:
+            playback = self._pending_plays.get(action_id)
+            if playback is None or playback.report_after is not None:
                 return
             # The write precedes Agent Core's registration. Keep a short grace period
             # after it, including when cancel arrived while the reply was being written.
@@ -4694,9 +4703,11 @@ class FacePlayPlugin:
         if not isinstance(action_id, _FacePlayActionId):
             return
         with self._play_lock:
-            playback = self._active_play
-            if playback is not None and playback.action_id == action_id and playback.report_after is None:
-                self._active_play = None
+            playback = self._pending_plays.get(action_id)
+            if playback is not None and playback.report_after is None:
+                self._pending_plays.pop(action_id)
+                if self._active_play is playback:
+                    self._active_play = None
 
     def _schedule_play_report(self, playback):
         """Arm the terminal report after the admission response. Caller holds the lock."""
@@ -4714,14 +4725,45 @@ class FacePlayPlugin:
 
     def _finish_play(self, action_id):
         with self._play_lock:
-            playback = self._active_play
-            if playback is None or playback.action_id != action_id or playback.report_after is None:
+            playback = self._pending_plays.get(action_id)
+            if playback is None or playback.report_after is None:
                 return
-            self._active_play = None
+            self._pending_plays.pop(action_id)
+            if self._active_play is playback:
+                self._active_play = None
         if playback.cancel_reason is None:
             _acp_notify(action_id, "completed", playback.detail, "face_play")
         else:
             _acp_notify(action_id, "cancelled", {"reason": playback.cancel_reason}, "face_play")
+
+    def _schedule_loop(self, loop, delay):
+        # Caller holds the lock. A stale timer is harmless after cancel or replacement.
+        loop.timer = threading.Timer(delay, self._continue_loop, args=(loop,))
+        loop.timer.daemon = True
+        loop.timer.start()
+
+    def _continue_loop(self, loop):
+        with self._play_lock:
+            if self._active_play is not loop:
+                return
+            try:
+                rejected = self._publish({**loop.payload, "header": create_header()})
+            except Exception as exc:
+                print(f"[face_play] loop publish failed: {exc}", flush=True)
+                rejected = True
+            self._schedule_loop(loop, 1.0 if rejected else loop.interval_s)
+
+    def _retire_playback(self, reason):
+        """After the stop was published, retire the active playback under the lock."""
+        active, self._active_play = self._active_play, None
+        if isinstance(active, _FaceLoop):
+            if active.timer is not None:
+                active.timer.cancel()
+        elif active is not None:
+            active.cancel_reason = reason
+            self._schedule_play_report(active)
+            return active.action_id
+        return None
 
     def start(self):
         pass
@@ -4729,22 +4771,26 @@ class FacePlayPlugin:
     def stop(self):
         self._cancel("driver_stopped", only_if_active=True)
 
+    def _publish_stop(self):
+        return self._publish({"header": create_header(), "e_path": "", "e_id": 0,
+                              "repeat": 0, "priority": 440, "is_stop": True})
+
     def _cancel(self, reason, *, only_if_active=False):
-        payload = {"header": create_header(), "e_path": "", "e_id": 0,
-                   "repeat": 0, "priority": 440, "is_stop": True}
         with self._play_lock:
-            active = self._active_play
-            if active is None and only_if_active:
+            if self._active_play is None and only_if_active:
                 return {"state": "idle"}
-            rejected = self._publish(payload)
+            rejected = self._publish_stop()
             if rejected:
+                # A cancel still stops driver-side renewal if DDS disconnected.
+                if isinstance(self._active_play, _FaceLoop):
+                    self._retire_playback(reason)
+                    rejected["loop_stopped"] = True
                 return rejected
-            result = {"state": "published", "is_stop": True}
-            if active is not None and active.cancel_reason is None:
-                active.cancel_reason = reason
-                result["cancelled_action_id"] = active.action_id
-                self._schedule_play_report(active)
-            return result
+            action_id = self._retire_playback(reason)
+        result = {"state": "published", "is_stop": True}
+        if action_id is not None:
+            result["cancelled_action_id"] = action_id
+        return result
 
     def _publish(self, payload):
         publisher = self.nodes.face_play_pub
@@ -4777,27 +4823,45 @@ class FacePlayPlugin:
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
+            repeat = int(args.get("repeat", 0))
+            _require(repeat >= 0, "repeat 必须为 0 或正整数")
             payload = {
                 "header": create_header(),
                 "e_path": e_path,
                 "e_id": int(args.get("e_id", 0)),
-                "repeat": int(args.get("repeat", 1)),
+                "repeat": repeat or 1,
                 "priority": 440,
                 "is_stop": False,
             }
             duration_ms = self._play_duration_ms(e_path, payload["e_id"], payload["repeat"])
+            if repeat == 0 and duration_ms is None:
+                return _rejected("DURATION_UNAVAILABLE", "无法读取表情时长，不能自动续播",
+                                 "请从表情库重新选择，或用正整数 repeat 指定播放次数")
             with self._play_lock:
                 if self._active_play is not None:
-                    return _rejected("BUSY", "已有表情正在播放", "等待播放完成或先执行 cancel")
+                    rejected = self._publish_stop()
+                    if rejected:
+                        return rejected
+                    self._retire_playback("replaced_by_play")
                 rejected = self._publish(payload)
                 if rejected:
                     return rejected
+                if repeat == 0:
+                    # The documented wire field is a finite count. Use one-shot
+                    # commands and keep the display session outside the ACP barrier.
+                    interval_s = max(0.1, duration_ms / 1000.0)
+                    loop = _FaceLoop(payload, interval_s)
+                    self._active_play = loop
+                    self._schedule_loop(loop, interval_s)
+                    return {**payload, "state": "looping", "repeat": 0, "duration_ms": duration_ms}
                 if duration_ms is None:
                     return {"state": "published", "completion_source": "unavailable", **payload}
                 action_id = f"face_play_{uuid4().hex[:8]}"
-                detail = {"e_path": e_path, "e_id": payload["e_id"], "repeat": payload["repeat"],
+                detail = {"e_path": e_path, "e_id": payload["e_id"], "repeat": repeat,
                           "duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
-                self._active_play = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
+                playback = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
+                self._pending_plays[action_id] = playback
+                self._active_play = playback
             return {"state": "playing", "action_id": _FacePlayActionId(action_id),
                     "expected_duration_s": duration_ms / 1000.0, **detail, **payload}
         if action == "cancel":
