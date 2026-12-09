@@ -553,3 +553,38 @@ def test_start_returns_the_declaration_after_the_first_registered_publish(depth_
     result, = started
     assert result["registration_to_color"] == "registered"
     assert result["camera_info"][0]["K"][0] == 460.
+    assert result["camera_info"][0]["vendor"]["body_mount_required"] is True
+
+
+def test_calibrated_depth_declares_ground_projected_static_body_mount(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    vendor = plugin.dispatch("info", {})["camera_info"][0]["vendor"]
+    assert vendor["clock_id"] == "host_realtime"
+    assert vendor["timestamp_semantics"] == "source_capture_mapped"
+    assert vendor["clock_reference"] == {
+        "domain_id": "nvidia_desktop",
+        "clock_id": "host_realtime",
+        "timestamp_basis": "host_realtime",
+    }
+    mount = vendor["body_mount"]
+    assert mount["schema"] == "motus.camera_mount/1"
+    assert mount["mode"] == "static"
+    assert mount["parent_frame"] == "base_link"
+    assert mount["origin"] == "ground_projected"
+    assert mount["child_frame"] == vendor["frame_id"]
+    assert mount["length_unit"] == "m"
+    assert mount["transform_direction"] == "body_from_camera"
+    assert mount["status"] == "available"
+    assert abs(mount["matrix"][2][3] - 1.492072074195778) < 1e-9
+
+
+def test_custom_body_frame_does_not_claim_ground_projected_origin():
+    import head_depth_calibration as cal
+
+    mount = cal.build_static_body_mount("tianyi", "depth_optical", body_frame="pelvis")
+    assert mount["parent_frame"] == "pelvis"
+    assert "origin" not in mount
+

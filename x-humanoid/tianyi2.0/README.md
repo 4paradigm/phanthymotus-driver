@@ -43,6 +43,15 @@ depth. After redeploying, refresh the card's port metadata and reconnect the
 depth wire to the new `/depth/visual_depth` topic with `image/depth-zlib`.
 No `lidar_depth` or `visual_depth` processing card is needed in this path.
 
+Once camera intrinsics arrive, `camera_depth.info.camera_info` declares the
+calibrated output intrinsics and a static nominal `vendor.body_mount`
+(`motus.camera_mount/1`, `mode: "static"`, `parent_frame: "base_link"`,
+`origin: "ground_projected"`, `z ≈ 1.492 m` standing-walk forward head pose,
+`accuracy_validated: false`). This static mount assumes the nominal forward
+walking pose and does not track articulated head or waist motion; overriding
+`CAMERA_BODY_FRAME` to another frame omits `origin` unless configured as
+`base_footprint`.
+
 `camera_head.info.camera_info` now declares the actual RGB dimensions after the
 first successfully published JPEG, preserving the source header. The camera
 start call waits up to 10 seconds for this frame before reporting success, so

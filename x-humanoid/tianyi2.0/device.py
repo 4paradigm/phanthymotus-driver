@@ -1953,11 +1953,19 @@ class DepthCameraPlugin:
     _CALIBRATION_WAIT_S = 2.0
 
     def __init__(self, plugin_config, namespace, ros2):
+        import os as _os
+        from uuid import uuid4 as _uuid4
+
         self._running = False
+        self._namespace = namespace
         # Legacy Navi binds /visual_depth before consulting the ROS graph.
         # This is still hardware depth; the suffix is a wire-role convention.
         self._topic = f"/{namespace}/camera/head/depth/visual_depth"
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
+        self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._mount_epoch = _uuid4().hex
+        self._body_mount_matrix = plugin_config.get("body_mount_fixed_matrix")
+        self._body_mount_cache = (None, None)
         self._last_published_at = 0.0
         self._last_received_at = None
         self._first_published_at = None
@@ -2266,7 +2274,12 @@ class DepthCameraPlugin:
             return None
         depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
         from common.camera_info import build
-        from head_depth_calibration import center_crop, color_to_depth_map
+        from head_depth_calibration import (
+            TIANYI_NOMINAL_BODY_FROM_CAMERA,
+            build_static_body_mount,
+            center_crop,
+            color_to_depth_map,
+        )
 
         frame_id = str(msg.header.frame_id)
         crop = center_crop(width, height)
@@ -2301,14 +2314,41 @@ class DepthCameraPlugin:
         declaration = None
         if output_camera is not None:
             target = "color" if registered else "depth"
+            if self._body_mount_cache[0] != frame_id:
+                self._body_mount_cache = (
+                    frame_id,
+                    build_static_body_mount(
+                        self._namespace, frame_id,
+                        body_frame=self._body_frame,
+                        epoch=self._mount_epoch,
+                        matrix=(TIANYI_NOMINAL_BODY_FROM_CAMERA
+                                if self._body_mount_matrix is None
+                                else self._body_mount_matrix),
+                    ),
+                )
+            mount = self._body_mount_cache[1]
+            vendor = {
+                "input_topic": "/ob_camera_head/depth/image_raw",
+                "frame_id": frame_id,
+                "body_mount_required": True,
+                "registration_to_color": "registered" if registered else "unknown",
+                "clock_id": "host_realtime",
+                "timestamp_semantics": "source_capture_mapped",
+                "clock_reference": {
+                    "domain_id": self._namespace,
+                    "clock_id": "host_realtime",
+                    "timestamp_basis": "host_realtime",
+                },
+            }
+            if mount is not None:
+                vendor["body_mount"] = mount
             declaration = build(
                 topic=self._topic, id=f"x-humanoid/tianyi2.0/head/{target}",
                 format="image/depth-zlib", width=640, height=480, distortion_model="pinhole",
                 K=output_camera.k, D=output_camera.d, source="derived-from-K",
                 measured_on=f"/ob_camera_head/{target}/camera_info",
                 pipeline=["x-humanoid/tianyi2.0/camera_depth"],
-                vendor={"input_topic": "/ob_camera_head/depth/image_raw", "frame_id": frame_id,
-                        "registration_to_color": "registered" if registered else "unknown"},
+                vendor=vendor,
             )
         return depth, geometry, declaration, registered
 
