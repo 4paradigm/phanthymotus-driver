@@ -4528,7 +4528,8 @@ class FacePlayPlugin:
 
     def get_tool(self):
         schema = action_schema(
-            {"list": ([], "列出所有可用表情：序号 index、原始资源 ID e_id、名称 name、单次时长 duration_ms"),
+            {"list": ([], "列出所有可用表情 expressions：序号 index、原始资源 ID e_id、名称 name、"
+                             "单次时长 duration_ms；resources 为原始资源信息"),
              "play": (["index", "e_id", "repeat"],
                       "按 list 返回的序号 index 或原始资源 ID e_id 播放（二选一）；"
                       "默认持续播放，直到 cancel 或新的 play"),
@@ -4551,9 +4552,10 @@ class FacePlayPlugin:
                     schema)
 
     def _expressions(self):
-        """Playable emoticons in GetResourceList order, one entry per resource path.
+        """(expressions, raw resources) from one GetResourceList read.
 
-        ``index`` is the 1-based position in this list; play resolves both
+        ``expressions`` keeps playable emoticons in resource order, one entry per
+        path; ``index`` is the 1-based position in it. play resolves both
         ``index`` and ``e_id`` against a fresh read so the path and duration
         always come from the same resource record.
         """
@@ -4587,12 +4589,12 @@ class FacePlayPlugin:
                 "duration_ms": duration,
                 "e_path": path,
             })
-        return expressions
+        return expressions, resources
 
     def _resolve_expression(self, index, e_id):
         """(expression, None) on success, else (None, rejection)."""
         try:
-            expressions = self._expressions()
+            expressions, _ = self._expressions()
         except Exception as exc:
             return None, _rejected("NOT_READY", f"无法读取表情库: {exc}", "检查 HDU 连接后重试")
         hint = "先调用 list 查看可用表情的 index 和 e_id"
@@ -4725,7 +4727,9 @@ class FacePlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            return {"expressions": self._expressions()}
+            expressions, resources = self._expressions()
+            # resources keeps the original list contract for existing callers.
+            return {"expressions": expressions, "resources": resources}
         if action == "play":
             index = self._int_arg(args, "index")
             e_id = self._int_arg(args, "e_id")

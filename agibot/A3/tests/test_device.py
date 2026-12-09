@@ -2389,10 +2389,15 @@ class RpcDispatchTests(unittest.TestCase):
             {"resource_id": 17, "resource_name": "眨眼", "resource_path": self.FACE_BLINK},
         )
         self.transport.calls.clear()
-        self.assertEqual(bundle.dispatch("face_play", {"action": "list"}), {"expressions": [
+        listed = bundle.dispatch("face_play", {"action": "list"})
+        self.assertEqual(list(listed), ["expressions", "resources"])
+        self.assertEqual(listed["expressions"], [
             {"index": 1, "e_id": 16, "name": "微笑", "duration_ms": 1000, "e_path": path},
             {"index": 2, "e_id": 17, "name": "眨眼", "duration_ms": None, "e_path": self.FACE_BLINK},
-        ]})
+        ])
+        # The raw resources keep the original list contract, invalid entries included.
+        self.assertEqual(listed["resources"],
+                         self.transport.responses["ResourceService"]["resources"])
         (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
         self.assertIn("10.42.10.10:51049", url)
         self.assertEqual(body["resource_type"], "RESOURCE_TYPE_EMOTICON")
@@ -3003,6 +3008,7 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
+            (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
             (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
             (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
             (find_plugin(self.plugins, "skill_play"), "list_offring_work", "RESOURCE_TYPE_OFFRING_WORK"),
