@@ -176,6 +176,12 @@ class InexWaistSession:
         return (await self._native_reply())["result"]
 
     async def close(self):
+        if self.owned and self.socket is not None:
+            try:
+                await self.rpc("session/release", {}, lease=False)
+            except Exception:
+                pass
+            self.owned = False
         if self.native is not None:
             if self.native_writer is not None:
                 self.native_writer.close()

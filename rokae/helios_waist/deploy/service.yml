@@ -12,6 +12,7 @@ rokae-helios-waist:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
     - /opt/inex/config/machine_id:/opt/helios-machine-id:ro
+    - /opt/phanthy-motus/data/certs/cert.pem:/run/helios-core-ca/cert.pem:ro
   environment:
     - PYTHONPATH=/driver
     - PYTHONDONTWRITEBYTECODE=1
@@ -23,6 +24,7 @@ rokae-helios-waist:
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
     - HELIOS_MACHINE_ID_FILE=/opt/helios-machine-id
+    - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem
   logging:
     driver: local
     options:

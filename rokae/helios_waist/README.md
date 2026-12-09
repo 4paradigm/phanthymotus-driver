@@ -28,6 +28,8 @@ action at a time.
 
 The image expects the iNex client SDK at `/opt/helios-inex-sdk` and the machine
 ID at `/opt/helios-machine-id`; `deploy/service.yml` mounts them from the robot.
+The image installs `aiohttp` and `PyYAML` explicitly because the base runtime
+does not guarantee those Python packages for this standalone module.
 MCP listens on loopback port `15752`. The deployment includes the standard
 domain-42 loopback DDS profile wiring for the repository deployment contract.
 The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden with

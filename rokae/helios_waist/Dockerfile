@@ -8,5 +8,5 @@ RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /driver/rokae/hel
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py /driver/common/
 COPY __init__.py main.py card.py controller.py rpc.py worker.py config.yaml driver.yaml /driver/rokae/helios_waist/
 COPY deploy/ /deploy/
-ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 RCUTILS_COLORIZED_OUTPUT=0
 CMD ["python3", "-m", "rokae.helios_waist.main"]

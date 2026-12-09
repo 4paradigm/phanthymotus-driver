@@ -26,7 +26,8 @@ def waist(monkeypatch):
         powered=on, angles_deg=(1.0, 2.0, 3.0, 4.0),
     )
     monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
-    return card.WaistCard({"state_url": "ws://localhost:8888/ws"}), backend
+    return card.WaistCard({"state_url": "ws://localhost:8888/ws",
+                           "async_actions": False}), backend
 
 
 @pytest.mark.parametrize("action", ["move_waist", "rel_waist", "power_on", "power_off"])
@@ -312,3 +313,24 @@ def test_soft_limits_can_use_the_read_only_rpc_path(waist):
         assert session.rpc.await_args.kwargs["lease"] is True
 
     asyncio.run(run())
+
+
+def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+    backend.move.return_value = {"state": "completed", "max_error_deg": 0.1}
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    received = []
+    done = threading.Event()
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws", "async_actions": True},
+                            notify=lambda aid, status, result: (received.append((aid, status, result)), done.set()))
+    try:
+        plugin.start()
+        reply = plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        assert reply["state"] == "running" and reply["action_id"].startswith("rokae_waist_")
+        assert done.wait(3)
+        assert received[0][0] == reply["action_id"]
+        assert received[0][1] == "completed"
+    finally:
+        plugin.stop()

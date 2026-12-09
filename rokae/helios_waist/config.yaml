@@ -8,3 +8,4 @@ max_speed_percent: 10
 default_speed_percent: 5
 max_delta_deg: 20
 auto_power_on: false
+async_actions: true

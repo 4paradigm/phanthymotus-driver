@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import math
+import os
+import ssl
 import threading
+import time
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
@@ -23,6 +30,7 @@ ACTIONS = (
     "stop",
 )
 MOVES = ("move_waist", "rel_waist")
+LONG_ACTIONS = ("move_waist", "rel_waist", "power_on", "power_off")
 
 
 def _finite(value):
@@ -30,37 +38,38 @@ def _finite(value):
 
 
 class WaistCard:
-    def __init__(self, config):
+    def __init__(self, config, notify=None):
         self.config = config
         self.control = InexWaistController(config)
+        self.notify = notify
         self.default_speed = int(config.get("default_speed_percent", 5))
         self.max_speed = int(config.get("max_speed_percent", 10))
         self.min_speed = 5
         self.max_delta = float(config.get("max_delta_deg", 20))
         self.auto_power_on = bool(config.get("auto_power_on", False))
+        self.async_actions = bool(config.get("async_actions", True))
+        self.motion_timeout = float(config.get("motion_timeout_s", 60))
         self._lock = threading.Lock()
         self._accepting = True
         self._active = False
         self._cancel = threading.Event()
+        self._pool = None
+        self._job = None
 
     def get_tool(self):
         properties = {
             field: {
                 "type": "number",
-                "description": f"body_joint_{index} 角度（度），留空保持当前角度",
+                "description": f"body_joint_{index} 目标角度（度）；"
+                               f"move_waist 为绝对值，rel_waist 为相对偏移",
             }
             for index, field in enumerate(ANGLES, 1)
         }
-        for index, field in enumerate(ANGLES, 1):
-            properties[field]["description"] = (
-                f"body_joint_{index} 目标角度（度）；"
-                f"move_waist 为绝对值，rel_waist 为相对偏移"
-            )
         properties.update(
             {
                 "speed": {
                     "type": "integer",
-                    "minimum": 5,
+                    "minimum": self.min_speed,
                     "maximum": self.max_speed,
                     "default": self.default_speed,
                     "description": f"速度百分比 {self.min_speed}–{self.max_speed}%，默认 {self.default_speed}%",
@@ -93,6 +102,10 @@ class WaistCard:
         )
         schema["x-resource"] = "waist"
         schema["x-is-dangerous"] = True
+        schema["x-completion"] = {
+            "actions": list(LONG_ACTIONS),
+            "timeout": self.motion_timeout + 45,
+        }
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion", "params": {}}
         }
@@ -125,13 +138,22 @@ class WaistCard:
     def start(self):
         with self._lock:
             self._accepting = True
+            if self.async_actions and self._pool is None:
+                self._pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="helios-waist")
         return {"state": "ready"}
 
     def stop(self):
         with self._lock:
             self._accepting = False
-            if self._active:
+            job = self._job
+            if job is not None:
+                job["cancel"].set()
+            elif self._active:
                 self._cancel.set()
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
         return {"state": "idle"}
 
     def dispatch(self, action, args):
@@ -146,27 +168,100 @@ class WaistCard:
         if action == "stop_motion":
             return self._stop_motion()
         if action in MOVES:
+            self._validate_move_args(action, args)
+            if self.async_actions:
+                return self._start_job(action, args)
             return self._move(action, args)
         if action in ("power_on", "power_off"):
+            self._validate_power_args(args)
+            if self.async_actions:
+                return self._start_job(action, args)
             return self._power(action == "power_on", args)
         raise ValueError(f"unsupported waist action: {action}")
 
+    def _validate_move_args(self, action, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for each motion request")
+        speed = args.get("speed", self.default_speed)
+        if type(speed) is not int or not self.min_speed <= speed <= self.max_speed:
+            raise ValueError(
+                f"speed must be an integer between {self.min_speed} and {self.max_speed}")
+        requested = [field for field in ANGLES if args.get(field) is not None]
+        if not requested:
+            raise ValueError("at least one of j1..j4 is required")
+        for field in requested:
+            if not _finite(args[field]):
+                raise ValueError(f"{field} must be a finite number of degrees")
+
+    def _validate_power_args(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for power changes")
+
+    def _start_job(self, action, args):
+        with self._lock:
+            if not self._accepting:
+                raise RuntimeError("waist card is stopped")
+            if self._active:
+                raise RuntimeError("another waist action is active")
+            self._active = True
+            self._cancel = threading.Event()
+            job = {
+                "action": action,
+                "args": dict(args),
+                "cancel": self._cancel,
+                "action_id": f"rokae_waist_{action}_{uuid4().hex}",
+            }
+            self._job = job
+            if self._pool is None:
+                self._pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="helios-waist")
+            self._pool.submit(self._run_job, job)
+        return {"state": "running", "action_id": job["action_id"]}
+
+    def _run_job(self, job):
+        action, args, cancel = job["action"], job["args"], job["cancel"]
+        status, result = "error", {}
+        try:
+            if action in MOVES:
+                result = self._execute_move(action, args, cancel)
+            else:
+                result = self._execute_power(action == "power_on")
+            status = "completed"
+        except Exception as exc:
+            status = "cancelled" if cancel.is_set() else "error"
+            result = {"error": str(exc) or type(exc).__name__}
+        finally:
+            with self._lock:
+                if self._job is job:
+                    self._job = None
+                self._active = False
+        self._deliver(job["action_id"], status, result)
+
     def _stop_motion(self):
         with self._lock:
-            if not self._active:
+            job = self._job
+            if job is None and not self._active:
                 return {"state": "idle", "reason": "no_active_motion"}
-            self._cancel.set()
+            if job is not None:
+                job["cancel"].set()
+            else:
+                self._cancel.set()
             return {"state": "stopping"}
 
     def _power(self, on, args):
-        if args.get("confirm_move") is not True:
-            raise ValueError("confirm_move=true is required for power changes")
         with self._lock:
             if not self._accepting:
                 raise RuntimeError("waist card is stopped")
             if self._active:
                 raise RuntimeError("a waist motion is active")
             self._active = True
+        try:
+            return self._execute_power(on)
+        finally:
+            with self._lock:
+                self._active = False
+
+    def _execute_power(self, on):
         try:
             self.control.acquire()
             sample = self.control.power(on)
@@ -177,23 +272,8 @@ class WaistCard:
             }
         finally:
             self.control.release()
-            with self._lock:
-                self._active = False
 
     def _move(self, action, args):
-        if args.get("confirm_move") is not True:
-            raise ValueError("confirm_move=true is required for each motion request")
-        speed = args.get("speed", self.default_speed)
-        if type(speed) is not int or not self.min_speed <= speed <= self.max_speed:
-            raise ValueError(
-                f"speed must be an integer between {self.min_speed} and {self.max_speed}"
-            )
-        requested = [field for field in ANGLES if args.get(field) is not None]
-        if not requested:
-            raise ValueError("at least one of j1..j4 is required")
-        for field in requested:
-            if not _finite(args[field]):
-                raise ValueError(f"{field} must be a finite number of degrees")
         with self._lock:
             if not self._accepting:
                 raise RuntimeError("waist card is stopped")
@@ -202,6 +282,14 @@ class WaistCard:
             self._active = True
             self._cancel = threading.Event()
             cancel = self._cancel
+        try:
+            return self._execute_move(action, args, cancel)
+        finally:
+            with self._lock:
+                self._active = False
+
+    def _execute_move(self, action, args, cancel):
+        speed = args.get("speed", self.default_speed)
         try:
             self.control.acquire()
             sample = self.control.feedback()
@@ -220,15 +308,13 @@ class WaistCard:
                 if not low <= goal <= high:
                     raise ValueError(
                         f"{field} target {goal:.3f} deg is outside soft limits "
-                        f"[{low:.3f}, {high:.3f}]"
-                    )
+                        f"[{low:.3f}, {high:.3f}]")
                 target.append(goal)
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
             if delta > self.max_delta:
                 raise ValueError(
                     f"requested move {delta:.2f} deg exceeds the {self.max_delta:.0f} deg "
-                    "single-request limit"
-                )
+                    "single-request limit")
             if delta <= float(self.config.get("target_tolerance_deg", 1.0)):
                 return {
                     "state": "completed",
@@ -236,14 +322,34 @@ class WaistCard:
                     "angles_deg": [round(v, 4) for v in sample.angles_deg],
                 }
             result = self.control.move(target, speed, cancel)
-            result.update(
-                {
-                    "target_deg": [round(v, 4) for v in target],
-                    "speed_percent": speed,
-                }
-            )
+            result.update({
+                "target_deg": [round(v, 4) for v in target],
+                "speed_percent": speed,
+            })
             return result
         finally:
             self.control.release()
-            with self._lock:
-                self._active = False
+
+    def _deliver(self, action_id, status, result):
+        if self.notify is not None:
+            self.notify(action_id, status, result)
+            return
+        ca = os.environ.get("AGENT_CORE_CA_CERT")
+        if not ca:
+            print(f"[waist] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
+            return
+        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        context = ssl.create_default_context(cafile=ca)
+        payload = {"action_id": action_id, "status": status, "result": result,
+                   "tool": "waist", "ts": time.time()}
+        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json"}, method="POST")
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=5, context=context) as response:
+                    if 200 <= response.status < 300:
+                        return
+            except Exception:
+                if attempt == 2:
+                    print(f"[waist] ACP report failed for {action_id}", flush=True)
+                time.sleep(0.3)
