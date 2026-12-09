@@ -201,6 +201,28 @@ print(json.dumps({'state':'held'}),flush=True)
                     self.assertEqual(bundle.spatial._preparation['stage'],'upper_bridge_stop_unconfirmed')
                     bundle.spatial._persist.assert_called_once()
 
+    def test_close_failure_cannot_skip_persisting_unconfirmed_stop_fence(self):
+        bundle=types.SimpleNamespace(tracker=types.SimpleNamespace(lock=threading.RLock()),
+            state=types.SimpleNamespace(motion_blocked=False),
+            spatial=types.SimpleNamespace(client=object(),_preparation=None,_persist=Mock()),
+            _upper_route_key=None)
+        bridge=UpperVelocityBridge(bundle)
+        replies=iter([{'state':'held','nonce':'n'}, {'state':'ready','nonce':'next','seq':0},
+                      {'state':'stopped','stationary':False,'bridge_zero_sent':True}])
+        def read(timeout):
+            reply=next(replies)
+            if reply.get('state')=='ready':bridge.stop_event.set()
+            return reply
+        stream=types.SimpleNamespace(read=read,send=lambda value:None,stop=lambda:None,
+                                     close=Mock(side_effect=OSError('ssh pipe closed')))
+        with patch('mapping_keyboard.FactoryKeyboardStream',return_value=stream), \
+                patch.object(bridge,'allowed',return_value=False), patch.object(bridge,'owner',return_value='hold'):
+            with self.assertRaisesRegex(OSError,'ssh pipe closed'):
+                bridge._run()
+        self.assertTrue(bundle.state.motion_blocked)
+        self.assertEqual(bundle.spatial._preparation['stage'],'upper_bridge_stop_unconfirmed')
+        bundle.spatial._persist.assert_called_once()
+
     def remote_bundle(self):
         p=patch.object(UpperVelocityBridge,'ensure');p.start();self.addCleanup(p.stop)
         enabled=[True]
@@ -312,6 +334,15 @@ print(json.dumps({'state':'held'}),flush=True)
         with patch('mapping_keyboard.time.monotonic',return_value=200.):
             bridge.defer_return()
         self.assertEqual(bridge.return_after,210.)
+
+    def test_idle_monitor_does_not_race_first_boot_handoff(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle.spatial.boot_remote_pending=Mock(return_value=True)
+        bundle._upper_route_key=None
+        bundle.start_motion=Mock()
+        bridge.consider_return()
+        bundle.start_motion.assert_not_called()
+        self.assertIsNone(bridge.return_thread)
 
     def test_reconnect_rebuilds_only_existing_unblocked_enable_without_enable_call(self):
         bundle,enabled=self.remote_bundle();bridge=UpperVelocityBridge(bundle)

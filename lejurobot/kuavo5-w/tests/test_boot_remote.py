@@ -403,6 +403,14 @@ class BootRemoteTests(fixtures.unittest.TestCase):
         self.assertEqual(self.remote.info()['reason'], 'control_connection_changed_no_automatic_retry')
         self.assertEqual(self.ros.sent_services, [])
 
+    def test_internal_cancel_records_which_action_superseded_boot_owner(self):
+        with self.bundle.tracker.lock:
+            token = self.bundle._new_transition('boot_remote_ready')
+            self.remote.token = token
+        self.remote.cancel('motion_requested')
+        self.assertTrue(token['cancelled'].is_set())
+        self.assertEqual(token.get('cancel_reason'), 'motion_requested')
+
     def test_lifecycle_starts_preserve_ready_g12_and_servo_attaches_paused(self):
         self.remote.attempt()
         before = list(self.client.calls), list(self.ros.sent_services)

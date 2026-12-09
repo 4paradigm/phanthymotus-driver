@@ -51,6 +51,7 @@ class BootRemote:
         self.cancelled = True
         token = self.token
         if token is not None:
+            token.setdefault('cancel_reason', reason)
             token['cancelled'].set()
         if self.enabled and self.status['state'] not in ('ready', 'error', 'skipped'):
             self.status = {'state': 'skipped', 'reason': reason}
@@ -343,6 +344,8 @@ class BootRemote:
                     b.state.motion_blocked = token['was_blocked']
                 self.status = {'state': 'error', 'stage': self.stage, 'control_writes_attempted': writes_attempted,
                                'error': str(exc)[:200], 'automatic_retry': False}
+                if token.get('cancel_reason'):
+                    self.status['cancel_reason'] = token['cancel_reason']
                 if detail is not None:
                     self.status['native_failure'] = detail
         finally:

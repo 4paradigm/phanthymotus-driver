@@ -358,6 +358,9 @@ class UpperVelocityBridge:
     def consider_return(self):
         b=self.bundle
         with b.tracker.lock:
+            boot_pending = getattr(b.spatial, 'boot_remote_pending', lambda: False)
+            if boot_pending():
+                return
             try:enabled=b.state.confirmed_enable()
             except RuntimeError:return
             if self.last_epoch!=b._stop_epoch:
@@ -542,7 +545,6 @@ class UpperVelocityBridge:
                 except Exception:
                     self.error = self.error or 'upper_bridge_stop_unconfirmed'
                 finally:
-                    stream.close()
                     if not stop_confirmed:
                         with self.bundle.tracker.lock:
                             self.bundle.state.motion_blocked = True
@@ -550,6 +552,7 @@ class UpperVelocityBridge:
                                 self.bundle.spatial._preparation = {'delivery_uncertain':False,
                                     'stage':'upper_bridge_stop_unconfirmed'}
                                 self.bundle.spatial._persist()
+                    stream.close()
 
     def info(self):
         return {'state':'error' if self.error else 'ready' if self.ready.is_set() else 'idle',
