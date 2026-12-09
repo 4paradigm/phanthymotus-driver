@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import xml.etree.ElementTree as ET
 import sys
 import threading
 import unittest
@@ -25,6 +26,7 @@ from common.teleop_contract import (
 )
 from teleop_control import TeleopControlPlugin
 from teleop_kinematics import (
+    DEFAULT_URDF_PATH,
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
     PantherArmKinematics,
@@ -168,23 +170,100 @@ def _make_frame(
     }
 
 
+def _independent_urdf_fk(side: str, q: list[float], include_tool: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Independent 4x4 homogeneous transform FK directly from panther.urdf."""
+    root = ET.parse(str(DEFAULT_URDF_PATH)).getroot()
+    joints = {j.attrib["name"]: j for j in root.findall("joint") if "name" in j.attrib}
+
+    def _rpy_mat(r: float, p: float, y: float) -> np.ndarray:
+        cr, sr = math.cos(r), math.sin(r)
+        cp, sp = math.cos(p), math.sin(p)
+        cy, sy = math.cos(y), math.sin(y)
+        rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+        return rz @ ry @ rx
+
+    def _tf(xyz: tuple[float, ...], rpy: tuple[float, ...]) -> np.ndarray:
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = _rpy_mat(*rpy)
+        mat[:3, 3] = xyz
+        return mat
+
+    def _axis_angle_tf(axis: tuple[float, ...], angle: float) -> np.ndarray:
+        ax = np.asarray(axis, dtype=np.float64)
+        ax = ax / np.linalg.norm(ax)
+        ux, uy, uz = ax
+        c, s = math.cos(angle), math.sin(angle)
+        k = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]])
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = c * np.eye(3) + s * k + (1.0 - c) * np.outer(ax, ax)
+        return mat
+
+    actuated = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+    fixed_tail = (
+        ("left_connector_joint", "joint_lf_motor")
+        if side == "left"
+        else ("right_connector_joint", "joint_rf_motor")
+    )
+    t_total = np.eye(4, dtype=np.float64)
+    for jname, angle in zip(actuated, q):
+        el = joints[jname]
+        orig = el.find("origin")
+        xyz = tuple(float(v) for v in (orig.attrib.get("xyz", "0 0 0") if orig is not None else "0 0 0").split())
+        rpy = tuple(float(v) for v in (orig.attrib.get("rpy", "0 0 0") if orig is not None else "0 0 0").split())
+        ax_el = el.find("axis")
+        axis = tuple(float(v) for v in (ax_el.attrib.get("xyz", "0 0 1") if ax_el is not None else "0 0 1").split())
+        t_total = t_total @ _tf(xyz, rpy) @ _axis_angle_tf(axis, angle)
+
+    if include_tool:
+        for jname in fixed_tail:
+            el = joints[jname]
+            orig = el.find("origin")
+            xyz = tuple(float(v) for v in (orig.attrib.get("xyz", "0 0 0") if orig is not None else "0 0 0").split())
+            rpy = tuple(float(v) for v in (orig.attrib.get("rpy", "0 0 0") if orig is not None else "0 0 0").split())
+            t_total = t_total @ _tf(xyz, rpy)
+
+    return t_total[:3, 3], t_total[:3, :3]
+
+
 class TestPantherTeleopKinematics(unittest.TestCase):
     def test_urdf_chains_and_ik_accuracy(self):
         kin = PantherArmKinematics()
         self.assertEqual(len(kin.chains["left"]), 8)
         self.assertEqual(len(kin.chains["right"]), 8)
+        self.assertEqual(len(kin.tool_transforms["left"]), 2)
+        self.assertEqual(len(kin.tool_transforms["right"]), 2)
 
         for side, q0 in (
             ("left", [0.0, -0.3, 0.3, 0.0, -0.8, 0.0, 0.0, 0.0]),
             ("right", [0.0, -0.3, -0.3, 0.0, -0.8, 0.0, 0.0, 0.0]),
         ):
-            pose0 = kin.ee_pose_7(side, q0)
-            target = list(pose0)
-            target[0] += 0.05  # +5 cm forward
-            target[2] += 0.04  # +4 cm up
-            q_sol, pos_err, rot_err = kin.solve_ik(side, q0, target, max_iters=20)
+            # FK must match independent 4x4 URDF tool-frame transform (link_lf / link_rf),
+            # and must differ from the upstream link_la7 / link_ra7 wrist origin by ~8.8 cm.
+            pos_fk, rot_fk, _ = kin.fk_and_jacobian(side, q0)
+            pos_ref, rot_ref = _independent_urdf_fk(side, q0, include_tool=True)
+            pos_wrist, _ = _independent_urdf_fk(side, q0, include_tool=False)
+            self.assertLess(float(np.linalg.norm(pos_fk - pos_ref)), 1e-6)
+            self.assertLess(float(np.linalg.norm(rot_fk - rot_ref)), 1e-6)
+            self.assertGreater(float(np.linalg.norm(pos_fk - pos_wrist)), 0.08)
+
+            # Build a wrist-rotation target at the actual physical tool frame via independent FK:
+            # rotating joint_la6/ra6 by +0.35 rad shifts link_lf/rf by the post-wrist lever arm.
+            q_goal = list(q0)
+            q_goal[6] += 0.35
+            q_goal[4] -= 0.15
+            pos_goal, rot_goal = _independent_urdf_fk(side, q_goal, include_tool=True)
+            from teleop_kinematics import rot_to_quat_xyzw
+            target = [float(pos_goal[0]), float(pos_goal[1]), float(pos_goal[2]), *rot_to_quat_xyzw(rot_goal)]
+
+            q_sol, pos_err, rot_err = kin.solve_ik(side, q0, target, max_iters=25)
             self.assertLess(pos_err, 0.002, f"{side} pos_err={pos_err}")
             self.assertLess(rot_err, 0.05, f"{side} rot_err={rot_err}")
+
+            # Verify solved joint angles against the independent 4x4 URDF tool FK
+            pos_sol_ref, _ = _independent_urdf_fk(side, list(q_sol), include_tool=True)
+            self.assertLess(float(np.linalg.norm(pos_sol_ref - pos_goal)), 0.002)
             # Strictly within URDF limits
             for idx, spec in enumerate(kin.chains[side]):
                 self.assertGreaterEqual(q_sol[idx], spec.lower - 1e-9)

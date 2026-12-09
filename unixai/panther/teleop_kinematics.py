@@ -14,6 +14,16 @@ from contracts import LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS
 
 
 DEFAULT_URDF_PATH = Path(__file__).resolve().parent / "resource" / "panther.urdf"
+TOOL_LINK_TARGETS: dict[str, tuple[str, str]] = {
+    "left": ("link_la7", "link_lf"),
+    "right": ("link_ra7", "link_rf"),
+}
+
+
+@dataclass(frozen=True)
+class FixedTransform:
+    xyz: tuple[float, float, float]
+    rpy: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -186,6 +196,53 @@ def load_arm_chains(
     return {"left": _parse_side(LEFT_ARM_JOINTS), "right": _parse_side(RIGHT_ARM_JOINTS)}
 
 
+def load_tool_transforms(
+    urdf_path: Path | str = DEFAULT_URDF_PATH,
+) -> dict[str, tuple[FixedTransform, ...]]:
+    """Parse fixed post-wrist tool transforms (link_la7->link_lf, link_ra7->link_rf) from URDF."""
+    root = ET.parse(str(urdf_path)).getroot()
+    by_parent: dict[str, list[ET.Element]] = {}
+    for joint in root.findall("joint"):
+        parent_el = joint.find("parent")
+        if parent_el is not None and "link" in parent_el.attrib:
+            by_parent.setdefault(parent_el.attrib["link"], []).append(joint)
+
+    def _find_fixed_path(start_link: str, target_link: str) -> tuple[FixedTransform, ...]:
+        if start_link == target_link:
+            return ()
+        for joint in by_parent.get(start_link, []):
+            if joint.attrib.get("type") != "fixed":
+                continue
+            child_el = joint.find("child")
+            if child_el is None or "link" not in child_el.attrib:
+                continue
+            child_link = child_el.attrib["link"]
+            origin = joint.find("origin")
+            xyz = tuple(
+                float(v)
+                for v in (origin.attrib.get("xyz", "0 0 0") if origin is not None else "0 0 0").split()
+            )
+            rpy = tuple(
+                float(v)
+                for v in (origin.attrib.get("rpy", "0 0 0") if origin is not None else "0 0 0").split()
+            )
+            step = FixedTransform(xyz=xyz, rpy=rpy)
+            if child_link == target_link:
+                return (step,)
+            tail = _find_fixed_path(child_link, target_link)
+            if tail:
+                return (step, *tail)
+        return ()
+
+    transforms: dict[str, tuple[FixedTransform, ...]] = {}
+    for side, (wrist_link, tool_link) in TOOL_LINK_TARGETS.items():
+        path = _find_fixed_path(wrist_link, tool_link)
+        if not path:
+            raise ValueError(f"missing fixed tool transform path in URDF: {wrist_link} -> {tool_link}")
+        transforms[side] = path
+    return transforms
+
+
 class PantherArmKinematics:
     """8-DOF FK + Damped Least Squares IK for Panther left/right arms in body_link frame."""
 
@@ -200,6 +257,7 @@ class PantherArmKinematics:
             live_limits=live_limits,
             require_live_limits=require_live_limits,
         )
+        self.tool_transforms = load_tool_transforms(urdf_path)
         self._lower = {
             side: np.array([j.lower for j in chain], dtype=np.float64)
             for side, chain in self.chains.items()
@@ -228,6 +286,11 @@ class PantherArmKinematics:
             origins[idx] = pos
             axes[idx] = rot @ np.array(spec.axis, dtype=np.float64)
             rot = rot @ _rot_axis(spec.axis, float(q_arr[idx]))
+
+        for tf in self.tool_transforms[side]:
+            pos = pos + rot @ np.array(tf.xyz, dtype=np.float64)
+            if tf.rpy != (0.0, 0.0, 0.0):
+                rot = rot @ _rot_rpy(*tf.rpy)
 
         jac = np.zeros((6, len(chain)), dtype=np.float64)
         for idx in range(len(chain)):
