@@ -61,12 +61,18 @@ def test_custom_body_frame_does_not_claim_ground_projected_origin():
 
 
 def test_invalid_mount_config_omits_body_mount_without_crashing():
-    decls = camera_specs.declare(
-        "depth", "/bumi/camera/depth", "image/depth-zlib",
-        namespace="bumi", mount_config={"translation": [0.0, 0.0], "quaternion": [0, 0, 0, 1]},
-    )
-    assert len(decls) == 1
-    assert "body_mount" not in decls[0]["vendor"]
+    for bad_pose in (
+        {"translation": [0.0, 0.0], "quaternion": [0, 0, 0, 1]},
+        {"translation": [0.0, 0.0, 0.9], "quaternion": [0.0, 0.0, 0.0, 2.0]},
+        {"translation": [0.0, 0.0, 0.9], "quaternion": [float("nan"), 0.0, 0.0, 1.0]},
+        {"translation": [0.0, float("inf"), 0.9], "quaternion": [0.0, 0.0, 0.0, 1.0]},
+    ):
+        decls = camera_specs.declare(
+            "depth", "/bumi/camera/depth", "image/depth-zlib",
+            namespace="bumi", mount_config=bad_pose,
+        )
+        assert len(decls) == 1
+        assert "body_mount" not in decls[0]["vendor"]
 
 
 def test_map_frame_stamp_ns_maps_realsense_source_capture_time():
@@ -90,4 +96,24 @@ def test_map_frame_stamp_ns_maps_realsense_source_capture_time():
     s2 = camera_specs.map_frame_stamp_ns(f2, cmap, base_ns + 45_000_000)
     assert s1 == base_ns
     assert s2 == base_ns + 33_333_000
+
+
+def test_map_frame_stamp_ns_rejects_unmappable_frames_instead_of_substituting_arrival():
+    import types
+    from visual_odometry_contract import ClockMap
+
+    cmap = ClockMap()
+    base_ns = 1_796_788_000_000_000_000
+
+    bad_domain = types.SimpleNamespace(
+        get_timestamp=lambda: 1000.0,
+        get_frame_timestamp_domain=lambda: "timestamp_domain.unknown_clock",
+    )
+    bad_nan = types.SimpleNamespace(
+        get_timestamp=lambda: float("nan"),
+        get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+    )
+    assert camera_specs.map_frame_stamp_ns(bad_domain, cmap, base_ns) is None
+    assert camera_specs.map_frame_stamp_ns(bad_nan, cmap, base_ns) is None
+
 

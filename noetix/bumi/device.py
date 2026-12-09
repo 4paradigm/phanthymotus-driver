@@ -2516,30 +2516,32 @@ def _camera_subprocess(namespace: str):
             color_frame = frames.get_color_frame()
             if color_frame:
                 color_stamp_ns = map_frame_stamp_ns(color_frame, color_clock, received_ns)
-                color_image = _np.asanyarray(color_frame.get_data())
-                t1 = _time.monotonic()
-                jpeg_bytes = encode_jpeg(color_image)
-                t_enc = _time.monotonic() - t1
-                msg = _CompressedImage()
-                msg.header.stamp.sec = color_stamp_ns // 1_000_000_000
-                msg.header.stamp.nanosec = color_stamp_ns % 1_000_000_000
-                msg.header.frame_id = optical_frame_id
-                msg.format = "jpeg"
-                msg.data = array('B', jpeg_bytes)
-                color_pub.publish(msg)
+                if color_stamp_ns is not None:
+                    color_image = _np.asanyarray(color_frame.get_data())
+                    t1 = _time.monotonic()
+                    jpeg_bytes = encode_jpeg(color_image)
+                    t_enc = _time.monotonic() - t1
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = color_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = color_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "jpeg"
+                    msg.data = array('B', jpeg_bytes)
+                    color_pub.publish(msg)
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
                 depth_stamp_ns = map_frame_stamp_ns(depth_frame, depth_clock, received_ns)
-                depth_image = _np.asanyarray(depth_frame.get_data())
-                compressed = _zlib.compress(depth_image.tobytes(), 1)
-                msg = _CompressedImage()
-                msg.header.stamp.sec = depth_stamp_ns // 1_000_000_000
-                msg.header.stamp.nanosec = depth_stamp_ns % 1_000_000_000
-                msg.header.frame_id = optical_frame_id
-                msg.format = "16UC1; compressedDepth zlib"
-                msg.data = array('B', compressed)
-                depth_pub.publish(msg)
+                if depth_stamp_ns is not None:
+                    depth_image = _np.asanyarray(depth_frame.get_data())
+                    compressed = _zlib.compress(depth_image.tobytes(), 1)
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = depth_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = depth_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "16UC1; compressedDepth zlib"
+                    msg.data = array('B', compressed)
+                    depth_pub.publish(msg)
 
             if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
                 try:

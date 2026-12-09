@@ -213,27 +213,29 @@ DEFAULT_CAMERA_TO_BODY = {
 }
 
 
-def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int:
+def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int | None:
     """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns.
 
     Reuses `visual_odometry_contract.ClockMap` so the public `camera`/`depth`
-    topics honestly satisfy `timestamp_semantics: "source_capture_mapped"`
-    instead of stamping post-encode publish time.
+    topics honestly satisfy `timestamp_semantics: "source_capture_mapped"`.
+    Returns `None` if the frame's source timestamp or domain cannot be mapped
+    (never silently substitutes arrival time).
     """
     try:
         source_ms = float(frame.get_timestamp())
         domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
         return clock_map.convert(source_ms, domain, received_ns)
     except Exception:
-        # Reset on clock/domain discontinuity once so a transient SDK reset
-        # does not stall media streaming; fall back to capture-arrival time.
+        # Reset once on clock/domain discontinuity so a transient SDK reset
+        # can re-lock; if mapping still fails, reject the frame rather than
+        # mislabeling arrival time as source_capture_mapped.
         clock_map.domain = clock_map.offset = clock_map.previous = None
         try:
             source_ms = float(frame.get_timestamp())
             domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
             return clock_map.convert(source_ms, domain, received_ns)
         except Exception:
-            return int(received_ns)
+            return None
 
 
 def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:
