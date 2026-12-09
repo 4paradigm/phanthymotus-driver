@@ -188,8 +188,11 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
     assert card.dispatch("config", {**chest_args, "position": "chest"})["topic_out"] == [chest.topic]
     assert head.thread is chest.thread is None
     assert not active_nodes
-    assert card.dispatch("start", head_args)["topic_out"] == [head.topic]
-    assert card.dispatch("start", chest_args)["topic_out"] == [chest.topic]
+    for args, stream in ((head_args, head), (chest_args, chest)):
+        started = card.dispatch("start", args)
+        assert started["state"] == "running"
+        assert started["topic_out"] == [stream.topic]
+        assert card.dispatch("info", args)["state"] == "waiting"
     assert active_nodes == [head.node, chest.node]
     assert card.dispatch("config", {**head_args, "position": "chest"})["state"] == "configured"
     with pytest.raises(ValueError, match="already in use"):
@@ -208,6 +211,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
 
     for args, stream, focal in ((head_args, head, 450.0), (chest_args, chest, 420.0)):
         info = card.dispatch("info", args)
+        assert info["state"] == "online"
         assert info["topic_out"] == [stream.topic]
         assert len(info["camera_info"]) == 1
         assert info["camera_info"][0]["id"] == stream.camera_id

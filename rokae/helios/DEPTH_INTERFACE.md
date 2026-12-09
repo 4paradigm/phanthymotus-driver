@@ -11,12 +11,15 @@ Each instance publishes one camera; add two instances to see both.
 Both Gemini 335Lg cameras run at 640x480, 30 Hz. The driver targets 13 fps per camera by
 default and skips excess frames before compression. Each published frame contains
 zlib-compressed little-endian 16UC1 millimetres at 640x480. Zero means no valid depth.
-Compression uses libdeflate level 4. DDS uses best-effort delivery with a one-frame history.
+Compression uses libdeflate level 4 to reduce per-frame encode time when both streams run.
+The payload can be decoded with standard zlib. DDS uses best-effort delivery with a one-frame history.
 Each camera keeps its own optical frame and intrinsics. `info` leaves the intrinsics empty
 when the SDK does not report them.
 
-Capture starts when the card starts and the camera is released when it stops. A position
-saved while running takes effect on the next start. One camera serves one instance at a time.
+Capture starts when the card starts and the camera is released when it stops. A successful
+`start` returns `state: running` as soon as the capture worker starts. Use `info` to check
+frame availability and stream health. A position saved while running takes effect on the
+next start. One camera serves one instance at a time.
 
 ## Deployment
 

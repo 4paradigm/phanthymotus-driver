@@ -255,6 +255,8 @@ class DepthSensorCard:
                 if previous is not None and previous != position:
                     self.streams[previous].stop()
             result, geometry = stream.snapshot(self.active_positions.get(instance_id) == position)
+            if action == "start":
+                result["state"] = "running"
             return {**result, "position": position, "camera_info": [geometry]}
 
 
