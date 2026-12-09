@@ -2468,7 +2468,6 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
-            (find_plugin(self.plugins, "motion_play"), "list", "RESOURCE_TYPE_MOTION"),
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
             (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
             (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
@@ -2484,151 +2483,90 @@ class RpcDispatchTests(unittest.TestCase):
 
     # -- MDU motion_play / arm_compliance --
 
-    def test_motion_play_list_puts_every_compact_option_before_resource_metadata(self):
-        resources = [
-            {"resource_id": index, "resource_name": f"动作{index}", "description": "详细备注" * 300,
-             "resource_path": f"/agibot/motions/{index}.mcap", "duration": 1000}
-            for index in range(1, 151)
-        ]
-        resources[0]["motion_extra_info"] = {"display_name": {"zh_CN": "手指比心"}}
-        resources[-1]["resource_name"] = "讲解告别"
-        self.transport.responses["ResourceService"] = {"data": {"resources": resources}}
-        result = DriverBundle(self.plugins).dispatch("motion_play", {"action": "list"})
-        self.assertEqual(list(result), ["motions", "resources"])
-        names = ["1 · 手指比心", *(f"{index} · 动作{index}" for index in range(2, 150)), "150 · 讲解告别"]
-        self.assertEqual(result["motions"], names)
-        self.assertEqual(result["resources"], resources)
+    # -- MDU motion_play: catalog-driven playback --
 
-    def test_motion_play_list_keeps_legacy_strings_out_of_selectable_motions(self):
-        self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
-        bundle = DriverBundle(self.plugins)
-        self.assertEqual(bundle.dispatch("motion_play", {"action": "list"}),
-                         {"motions": [], "resources": ["握手"]})
-        with self.assertRaisesRegex(ValueError, "找不到"):
-            bundle.dispatch("motion_play", {"action": "execute", "skill": "握手"})
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
-
-    def test_motion_play_discovery_publishes_live_dropdown_without_default_motion(self):
-        self._motion_with_test_catalog()
-        bundle = DriverBundle(self.plugins)
-
-        def discover_skill():
-            definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "motion_play")
-            return definition["inputSchema"]["properties"]["skill"]
-
-        skill = discover_skill()
-        self.assertEqual(skill["enum"], ["", "a", "b", "dance", "long", "wave"])
-        self.assertEqual(skill["oneOf"][0], {"const": "", "title": "请选择动作"})
+    def test_motion_play_lists_only_playable_motions(self):
         self.transport.responses["ResourceService"] = {"resources": [
-            {"resource_id": 21, "resource_name": "招手", "resource_path": "/agibot/motions/wave.mcap",
-             "duration": 800},
-            {"resource_id": 22, "resource_name": "缺少时长", "resource_path": "/agibot/motions/unknown.mcap"},
-        ]}
-        skill = discover_skill()
-        self.assertEqual(skill["enum"], ["", "21 · 招手"])
-        self.assertEqual(skill["oneOf"][1], {"const": "21 · 招手", "title": "21 · 招手"})
-        self.assertEqual(bundle.dispatch("motion_play", {"action": "pause"}), {"state": "idle"})
-        self.assertEqual(len(self.transport.calls_to("ResourceService", "GetResourceList")), 2)
-        with self.assertRaises(ValueError):
-            bundle.dispatch("motion_play", {"action": "execute", "skill": ""})
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
-        self.transport.responses["ResourceService"] = {"header": {"code": "1"}}
-        skill = discover_skill()
-        self.assertEqual(skill["enum"], [""])
-        self.assertEqual(skill["oneOf"], [{"const": "", "title": "动作资源库暂不可用"}])
-
-    def test_motion_play_discovery_caps_transport_timeout_and_falls_back(self):
-        from requests.exceptions import Timeout
-
-        bundle = DriverBundle(self.plugins)
-        for configured_timeout, expected_timeout in ((5, 1.5), (0.75, 0.75)):
-            with (
-                self.subTest(configured_timeout=configured_timeout),
-                patch.object(self.nodes.rpc, "timeout", configured_timeout),
-                patch.object(self.nodes.rpc, "transport", side_effect=Timeout) as transport,
-            ):
-                definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "motion_play")
-                transport.assert_called_once()
-                url, payload, timeout = transport.call_args.args
-                self.assertTrue(url.endswith("/rpc/aimdk.protocol.ResourceService/GetResourceList"))
-                self.assertEqual(payload["resource_type"], device.RESOURCE_TYPE_NAMES["motion"])
-                self.assertEqual(timeout, expected_timeout)
-                skill = definition["inputSchema"]["properties"]["skill"]
-                self.assertEqual(skill["enum"], [""])
-                self.assertEqual(skill["oneOf"], [{"const": "", "title": "动作资源库暂不可用"}])
-
-    def test_motion_play_lists_and_executes_live_motion_resources(self):
-        path = "/agibot/data/resources/default/motion/finger_heart/heart.mcap"
-        resources = [
-            {"resource_id": 12, "resource_name": "finger_heart", "resource_path": path,
-             "resource_type": "RESOURCE_TYPE_MOTION", "duration": 1800.5,
+            {"resource_id": 12, "resource_name": "finger_heart", "duration": 1800.5,
+             "resource_path": "/agibot/motions/heart.mcap",
              "motion_extra_info": {"display_name": {"zh_CN": "手指比心"}}},
-            {"resource_id": 27, "resource_name": "讲解告别", "source": "custom",
-             "resource_path": "/agibot/data/resources/custom/motion/farewell.mcap", "duration": 2500},
-        ]
-        self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
-        bundle = DriverBundle(self.plugins)
-        result = bundle.dispatch("motion_play", {"action": "list"})
-        self.assertEqual(result["motions"], ["12 · 手指比心", "27 · 讲解告别"])
-        self.assertEqual(result["resources"], resources)
-        for skill in ("12", "手指比心", "finger_heart", result["motions"][0]):
-            with self.subTest(skill=skill), patch.object(device, "_acp_notify") as notify:
-                self.transport.calls.clear()
-                started = bundle.dispatch("motion_play", {"action": "execute", "skill": skill})
-                self.assertEqual(started["state"], "playing")
-                self.assertEqual(started["duration_ms"], 1801)
-                busy = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
-                self.assertEqual(busy["reason"], "motion_busy")
-                (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-                self.assertIn("10.42.10.12:56444", url)
-                self.assertEqual(body, {"motion_id": path, "duration_ms": 1801, "cmd_end": True,
-                                        "cmd_pause": False, "cmd_reset": False, "cmd_repeat": False})
-                bundle.dispatch("motion_play", {"action": "stop"})
-                self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
-
-        self.transport.responses["ResourceService"] = {"data": {"resources": resources[1:]}}
-        with patch.object(device, "_acp_notify"):
-            started = bundle.dispatch("motion_play", {"action": "execute", "skill": "27", "duration_ms": 100})
-            self.assertEqual(started["motion_id"], resources[1]["resource_path"])
-            self.assertEqual(started["duration_ms"], 2500)
-            bundle.dispatch("motion_play", {"action": "stop"})
-
-    def test_motion_play_execute_rejects_invalid_selection_and_rpc_failure(self):
-        first = {"resource_id": 12, "resource_name": "讲解告别", "duration": 500,
-                 "resource_path": "/agibot/data/resources/default/motion/farewell.mcap"}
-        second = {**first, "resource_id": 27, "resource_path": "/agibot/data/resources/custom/motion/farewell.mcap"}
-        self.transport.responses["ResourceService"] = {"resources": [first, second]}
+            {"resource_id": 13, "resource_name": "无时长", "resource_path": "/agibot/motions/x.mcap"},
+            {"resource_id": 14, "resource_name": "相对路径", "resource_path": "x.mcap", "duration": 100},
+            {"resource_id": 15, "resource_name": "超长", "resource_path": "/agibot/motions/y.mcap",
+             "duration": device.MOTION_PLAY_MAX_DURATION_MS + 1},
+            {"resource_name": "无 ID", "resource_path": "/agibot/motions/z.mcap", "duration": 100},
+        ]}
         motion = find_plugin(self.plugins, "motion_play")
-        for invalid, error in ((["12", "27"], "单个资源"), ("12 · 握手", "找不到"), ("讲解告别", "多条资源")):
-            with self.subTest(skill=invalid), self.assertRaisesRegex(ValueError, error):
-                motion.dispatch("execute", {"skill": invalid})
-        self.transport.responses["MotionControlActionService/GetAction"] = {
-            "info": {"current_action": "MotionControlAction_DAMPING"}}
-        self.assertEqual(motion.dispatch("execute", {"skill": "12"})["state"], "rejected")
+        self.assertEqual(motion.dispatch("list", {}),
+                         {"motions": [{"id": "12", "name": "手指比心", "duration_ms": 1801}]})
+        (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
+        self.assertIn("10.42.10.10:51049", url)
+        self.assertEqual(body["resource_type"], "RESOURCE_TYPE_MOTION")
+
+    def test_motion_play_accepts_the_legacy_data_envelope(self):
+        self.transport.responses["ResourceService"] = {"data": {"resources": [
+            {"resource_id": 7, "resource_name": "wave", "resource_path": "/m/wave.mcap", "duration": 50}]}}
+        motion = find_plugin(self.plugins, "motion_play")
+        self.assertEqual(motion.dispatch("list", {})["motions"][0]["id"], "7")
+
+    def test_motion_play_dropdown_comes_from_the_last_catalog_read(self):
+        motion = self._motion_with_test_catalog()
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertNotIn("oneOf", skill)  # nothing read yet: free-form ID
+        self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
+        motion.dispatch("list", {})
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertEqual(skill["oneOf"][0], {"const": "a", "title": "a"})
+        self.assertEqual([o["const"] for o in skill["oneOf"]], ["a", "b", "dance", "long", "wave"])
+
+    def test_motion_play_start_loads_the_catalog_in_the_background(self):
+        motion = self._motion_with_test_catalog()
+        motion.start()
+        self._wait_until(lambda: len(motion._motions) == 5)
+
+    def test_motion_play_executes_by_resource_id(self):
+        motion = self._motion_with_test_catalog(wave=1800.5)
+        with patch.object(device, "_acp_notify") as notify:
+            started = motion.dispatch("execute", {"skill": "wave"})
+            self.assertEqual(started["state"], "playing")
+            self.assertEqual(started["duration_ms"], 1801)
+            (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertIn("10.42.10.12:56444", url)
+            self.assertEqual(body, {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 1801,
+                                    "cmd_end": True, "cmd_pause": False, "cmd_reset": False,
+                                    "cmd_repeat": False})
+            busy = motion.dispatch("execute", {"skill": "dance"})
+            self.assertEqual(busy["reason"], "motion_busy")
+            motion.dispatch("stop", {})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+
+    def test_motion_play_rejects_unknown_or_unplayable_skills(self):
+        motion = self._motion_with_test_catalog(wave=0)
+        for skill in ("", "nope", "wave"):
+            with self.subTest(skill=skill), self.assertRaises(ValueError):
+                motion.dispatch("execute", {"skill": skill})
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-        del self.transport.responses["MotionControlActionService/GetAction"]
+    def test_motion_play_robot_refusal_raises_without_arming(self):
+        motion = self._motion_with_test_catalog()
         self.transport.responses["MotionCommandService"] = {
             "header": {"code": "0"}, "state": "CommonState_FAILURE"}
         with self.assertRaises(device.RpcError):
-            motion.dispatch("execute", {"skill": "12"})
+            motion.dispatch("execute", {"skill": "wave"})
         self.assertIsNone(motion._play_action_id)
 
-    def test_motion_play_rejects_removed_playback_actions(self):
+    def test_motion_play_schema_has_no_pause_or_raw_path_actions(self):
         motion = find_plugin(self.plugins, "motion_play")
         schema = motion.get_tool()["inputSchema"]
-        self.assertEqual(schema["properties"]["action"]["enum"], ["list", "execute", "pause", "reset", "resume"])
-        self.assertNotIn("motion_id", schema["properties"])
-        self.assertNotIn("duration_ms", schema["properties"])
-        self.assertEqual(schema["x-action-params"]["execute"]["params"], ["skill"])
-        for action in ("play", "stop_play"):
+        self.assertEqual(schema["properties"]["action"]["enum"], ["list", "execute", "reset"])
+        self.assertEqual(set(schema["properties"]) - {"action"}, {"skill"})
+        for action in ("play", "stop_play", "pause", "resume"):
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "unknown action"):
                 motion.dispatch(action, {})
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
     def _motion_with_test_catalog(self, **durations):
         self.transport.responses["ResourceService"] = {"resources": [
-            {"resource_name": name, "resource_path": f"/agibot/motions/{name}.mcap",
+            {"resource_id": name, "resource_name": name, "resource_path": f"/agibot/motions/{name}.mcap",
              "duration": durations.get(name, 5000)}
             for name in ("a", "b", "dance", "long", "wave")
         ]}
@@ -2695,255 +2633,6 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(schema["x-completion"], {"actions": ["execute"], "timeout": 600})
         self.assertEqual(schema["x-action-params"]["execute"]["required"], ["skill"])
 
-    def test_motion_play_rejects_out_of_bounds_duration(self):
-        max_duration = device.MOTION_PLAY_MAX_DURATION_MS
-        self.assertLess(max_duration, 600_000)
-        motion = self._motion_with_test_catalog(wave=max_duration)
-        self.assertIn("wave", motion.dispatch("list", {})["motions"])
-        for bad in (None, 0, -1, max_duration + 1, 600_000):
-            motion = self._motion_with_test_catalog(wave=bad)
-            with self.subTest(duration=bad), self.assertRaisesRegex(ValueError, "有效资源时长"):
-                motion.dispatch("execute", {"skill": "wave", "duration_ms": 100})
-            self.assertNotIn("wave", motion.dispatch("list", {})["motions"])
-        # Nothing was sent to the robot for the rejected calls.
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
-
-    def test_motion_play_expired_pause_resets_and_cannot_resume(self):
-        self.assertEqual(device.MotionPlayPlugin._PAUSE_LIMIT_S, 15)
-        for window, pause_limit, reason in (
-            (1.0, 0.05, "pause_timeout"),
-            (0.15, 15, "playback_timeout"),
-        ):
-            with self.subTest(reason=reason):
-                motion = self._motion_with_test_catalog(wave=80)
-                motion._PLAY_WINDOW_S = window
-                motion._PAUSE_LIMIT_S = pause_limit
-                motion._PLAY_WORKER_TICK_S = 0.01
-                reset_sent = threading.Event()
-                self.transport.calls.clear()
-                with patch.object(device, "_acp_notify", side_effect=lambda *_: reset_sent.set()) as notify:
-                    try:
-                        started = motion.dispatch("execute", {"skill": "wave"})
-                        motion.dispatch("pause", {})
-                        pause_deadline = motion._pause_deadline
-                        self.assertEqual(motion.dispatch("pause", {}), {"state": "paused"})
-                        self.assertEqual(motion._pause_deadline, pause_deadline)
-                        self.assertTrue(reset_sent.wait(2))
-                        notify.assert_called_once_with(
-                            started["action_id"], "cancelled", {"reason": reason}, "motion_play",
-                        )
-                        self.assertEqual(motion.dispatch("resume", {}), {"state": "idle"})
-                        payloads = [body for _, body in self.transport.calls_to(
-                            "MotionCommandService", "SendMotionCommand")]
-                        self.assertEqual(len(payloads), 3)
-                        self.assertTrue(payloads[1]["cmd_pause"])
-                        self.assertTrue(payloads[2]["cmd_reset"])
-                    finally:
-                        motion.dispatch("stop", {})
-
-    def test_motion_play_expired_pause_cannot_resume_if_reset_fails(self):
-        motion = self._motion_with_test_catalog()
-        motion._PAUSE_LIMIT_S = 0.05
-        motion._PLAY_WORKER_TICK_S = 0.01
-        reset_attempted = threading.Event()
-
-        def fail_timeout_reset(_reason):
-            reset_attempted.set()
-            raise device.RpcError("reset rejected")
-
-        with patch.object(motion, "_reset_motion", side_effect=fail_timeout_reset):
-            motion.dispatch("execute", {"skill": "wave"})
-            motion.dispatch("pause", {})
-            self.assertTrue(reset_attempted.wait(2))
-            self.assertEqual(motion.dispatch("resume", {}), {"state": "rejected", "reason": "motion_expired"})
-            self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
-            self.assertEqual(len(self.transport.calls_to("MotionCommandService", "SendMotionCommand")), 2)
-        with patch.object(device, "_acp_notify"):
-            motion.dispatch("reset", {})
-
-    def test_motion_play_pause_suspends_completion_countdown(self):
-        # cmd_pause freezes the robot-side player, so wall-clock time no longer
-        # maps to playback progress: the completion countdown must freeze too,
-        # otherwise Agent Core is told "completed" while the motion is paused,
-        # and after resume the robot keeps moving with no waiter armed.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog(wave=100)
-            motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("execute", {"skill": "wave"})
-            self.assertEqual(result["state"], "playing")
-            motion.dispatch("pause", {})
-            # the original 100 ms deadline passes while paused
-            time.sleep(0.4)
-            self.assertEqual(captured, [])  # countdown frozen, no completed post
-            motion.dispatch("resume", {})
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-            # pause/resume reached the robot-side player
-            pause_calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual([c[1]["cmd_pause"] for c in pause_calls[1:]], [True, False])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_while_idle_then_play_completes(self):
-        # 11th PR review: pause with no active play must not latch the pause flag —
-        # a stale _paused with no armed worker would freeze the NEXT play's
-        # countdown forever and hang Agent Core's barrier to the 600 s timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog(wave=100)
-            motion._PLAY_WORKER_TICK_S = 0.02
-            # pause while idle → no-op, no cmd_pause RPC leaves the driver
-            self.assertEqual(motion.dispatch("pause", {}), {"state": "idle"})
-            self.assertFalse(motion._paused.is_set())
-            result = motion.dispatch("execute", {"skill": "wave"})
-            self.assertEqual(result["state"], "playing")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_then_reset_clears_flag_for_next_play(self):
-        # 11th PR review companion: pause an ACTIVE play, reset it, then a fresh
-        # play must complete even though nobody ever sent resume — the settle
-        # path clears the flag that belonged to the cancelled action.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog(b=100)
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("execute", {"skill": "a"})
-            motion.dispatch("pause", {})
-            self.assertTrue(motion._paused.is_set())
-            motion.dispatch("reset", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            second = motion.dispatch("execute", {"skill": "b"})
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(captured[-1][:2], (second["action_id"], "completed"))
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_paused_worker_does_not_busy_spin(self):
-        # 12th PR review: Event.wait(timeout) returns IMMEDIATELY while set, so the
-        # old paused loop (`self._paused.wait(tick); if paused: continue`) ran a
-        # tight no-sleep spin for up to 600 s — pegging a CPU core for the whole
-        # pause. While paused the worker must sleep at the tick instead: during a
-        # paused window the worker calls time.sleep (the tick) and never calls
-        # Event.wait. NB: device.py does `import time`, so patching time.sleep
-        # patches the GLOBAL time module — the wrapper delegates to the real
-        # sleep so the test's own polling and other workers keep working.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        real_sleep = time.sleep
-        sleep_calls, wait_calls = [], []
-        motion = self._motion_with_test_catalog()
-        motion._PLAY_WORKER_TICK_S = 0.05
-        paused_event = motion._paused
-        real_wait = paused_event.wait
-        try:
-            def counting_wait(timeout=None):
-                if paused_event.is_set():
-                    wait_calls.append(timeout)
-                return real_wait(timeout)
-
-            def counting_sleep(seconds):
-                if paused_event.is_set():
-                    sleep_calls.append(seconds)
-                return real_sleep(seconds)
-
-            paused_event.wait = counting_wait
-            time.sleep = counting_sleep
-            motion.dispatch("execute", {"skill": "long"})
-            motion.dispatch("pause", {})
-            self.assertTrue(paused_event.is_set())
-            # hold the pause ~0.4 s: the buggy worker would spin thousands of
-            # instant wait() returns, the fixed one sleeps ~8 single ticks.
-            real_sleep(0.4)
-            self.assertGreaterEqual(len(sleep_calls), 4)
-            self.assertEqual(wait_calls, [])  # Event.wait is never the paused wait
-            # the worker's own paused sleeps are exactly one tick each; other
-            # plugins' poll workers may also be sleeping during this window
-            # (e.g. 1.0 s alert polls), so exclude foreign intervals instead of
-            # pinning an exact multiset.
-            own = [s for s in sleep_calls
-                   if abs(s - motion._PLAY_WORKER_TICK_S) < 1e-9]
-            self.assertGreaterEqual(own, [motion._PLAY_WORKER_TICK_S] * 4)
-            self.assertLess(max(own), motion._PLAY_WORKER_TICK_S + 1e-9)
-        finally:
-            paused_event.wait = real_wait
-            time.sleep = real_sleep
-            motion.dispatch("reset", {})
-            device._acp_notify = original_notify
-        self.assertEqual([(c[0], c[1]) for c in captured],
-                         [(captured[0][0], "cancelled")])
-        self.assertEqual(captured[0][0], captured[0][0])
-
-    def test_motion_play_pause_wins_race_with_completion_until_resume(self):
-        motion = self._motion_with_test_catalog(wave=10)
-        motion._PLAY_WORKER_TICK_S = 0.02
-        timer_elapsed = threading.Event()
-        allow_finish = threading.Event()
-        finish_checked = threading.Event()
-        completed = threading.Event()
-        original_finish = motion._finish
-
-        def finish_after_pause(*args):
-            timer_elapsed.set()
-            if not allow_finish.wait(2):
-                return False
-            claimed = original_finish(*args)
-            finish_checked.set()
-            return claimed
-
-        with (
-            patch.object(motion, "_finish", side_effect=finish_after_pause),
-            patch.object(device, "_acp_notify", side_effect=lambda *_: completed.set()) as notify,
-        ):
-            try:
-                started = motion.dispatch("execute", {"skill": "wave"})
-                self.assertTrue(timer_elapsed.wait(2))
-                motion.dispatch("pause", {})
-                (_, pause_payload) = self.transport.calls_to("MotionCommandService", "SendMotionCommand")[-1]
-                self.assertTrue(pause_payload["cmd_pause"])
-
-                allow_finish.set()
-                self.assertTrue(finish_checked.wait(2))
-                notify.assert_not_called()
-                self.assertEqual(motion._play_action_id, started["action_id"])
-
-                motion.dispatch("resume", {})
-                self.assertTrue(completed.wait(2))
-                notify.assert_called_once_with(
-                    started["action_id"], "completed",
-                    {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 10}, "motion_play",
-                )
-            finally:
-                allow_finish.set()
-                motion.dispatch("stop", {})
-
     def test_motion_play_completion_vs_reset_race_posts_exactly_one_terminal(self):
         # 10th PR review: natural completion and a concurrent stop race for the
         # same action — whoever wins the lock claims the terminal, the loser
@@ -2989,36 +2678,6 @@ class RpcDispatchTests(unittest.TestCase):
             notify.assert_not_called()
             motion.dispatch("reset", {})
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
-
-    def test_motion_play_pause_reset_then_new_play_completes_without_resume(self):
-        # 10th PR review (pause-state leak): pause belongs to the settled
-        # action only. pause → reset → a fresh play with NO resume must
-        # complete — before the fix the stale _paused flag froze the second
-        # worker at _paused.wait() forever.
-        motion = self._motion_with_test_catalog(dance=100)
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            first = motion.dispatch("execute", {"skill": "wave"})
-            motion.dispatch("pause", {})
-            motion.dispatch("reset", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            self.assertEqual(captured[0][2]["reason"], "reset")
-            second = motion.dispatch("execute", {"skill": "dance"})
-            # no resume() — the fresh play must run to completion on its own
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled"),
-                              (second["action_id"], "completed")])
-            self.assertEqual(motion._play_action_id, None)
-        finally:
-            device._acp_notify = original_notify
 
     def test_motion_play_execute_rejected_outside_motion_state(self):
         # 7th PR review: motion_player is a MOTION-mode application (dev guide

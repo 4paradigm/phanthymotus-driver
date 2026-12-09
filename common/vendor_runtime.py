@@ -191,22 +191,9 @@ class DriverBundle:
                 print(f"[bundle] {type(plugin).__name__} stop failed: {exc}", flush=True)
 
     def get_all_tools(self) -> list[dict]:
-        """Build tools/list. Single-tool plugins may opt in to live discovery.
-
-        Canvas dropdowns are built from the schema returned by tools/list.
-        This hook lets a driver populate live choices there without querying
-        hardware during dispatch, which uses the ordinary tool definitions.
-        The hook must bound external calls and return a usable declaration
-        when discovery fails.
-        """
         definitions: list[dict] = []
         for plugin in self.plugins:
-            if hasattr(plugin, "get_tools"):
-                definitions.extend(plugin.get_tools())
-            else:
-                # Live choices are only needed for discovery, never for dispatch.
-                get_tool = getattr(plugin, "get_tool_for_discovery", plugin.get_tool)
-                definitions.append(get_tool())
+            definitions.extend(plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()])
         return definitions
 
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:
