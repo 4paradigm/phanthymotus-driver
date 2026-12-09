@@ -75,16 +75,11 @@ class M20Nodes:
         self.odom_publisher = None
         if self.is_pro:
             odom_topic = f"/{namespace}/lynx_m20/state/odom"
+            self.odom_output = {"topic": odom_topic, "format": "state/odom"}
             self.odom_interface = build_interface(
                 provides=["vx", "vy", "wz"], rate_hz=20, timing={"stamp_source": "received"},
             )
             self.odom_publisher = self.core.create_publisher(String, odom_topic, 10)
-            self.streams["odometry"] = {
-                "robot_topic": topics.get("motion_info", "/MOTION_INFO"),
-                "topic": odom_topic,
-                "format": "state/odom",
-            }
-            self.robot.create_subscription(Odometry, topics.get("odometry", "/ODOM"), self._cache_raw_odometry, 10)
         self._motion_thread = None
         if not self.read_only:
             self._motion_thread = threading.Thread(
@@ -104,6 +99,8 @@ class M20Nodes:
             ("gps", NavSat, "/GPS", "data/json", 10),
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
+        if self.is_pro:
+            streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
@@ -171,11 +168,6 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
-
-    def _cache_raw_odometry(self, message):
-        value = jsonable(message)
-        with self.lock:
-            self.values["odometry"] = value
 
     def _publish_odometry(self, motion, string_type):
         report = self.native.report(7)
@@ -414,11 +406,20 @@ class M20Nodes:
 
 class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self, name):
+        stream = self.nodes.streams[name]
+        outputs = [{"topic": stream["topic"], "format": stream["format"]}]
+        if name == "odometry":
+            # Existing canvas connections address the original ROS port by index.
+            outputs.append(self.nodes.odom_output)
+        return outputs
+
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
         result.extend(
             tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
-                 topic_out=[{"topic": item["topic"], "format": item["format"]}])
+                 topic_out=self._topic_out(key))
             for key, item in self.nodes.streams.items()
         )
         result.extend([
@@ -432,10 +433,9 @@ class M20StatePlugin:
         name = args.get("_tool_name")
         if action == "info":
             if name in self.nodes.streams:
-                stream = self.nodes.streams[name]
                 result = {
                     "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "topic_out": self._topic_out(name),
                 }
                 if name == "odometry":
                     result["odom_interface"] = self.nodes.odom_interface

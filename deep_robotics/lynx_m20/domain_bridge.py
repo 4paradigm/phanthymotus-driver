@@ -77,6 +77,9 @@ class CoreBridge:
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
+    from common import logsafe
+
+    logsafe.install(check_fd=False)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     os.environ["ROS_DOMAIN_ID"] = str(domain)
 

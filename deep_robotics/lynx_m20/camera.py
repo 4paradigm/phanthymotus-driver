@@ -63,6 +63,8 @@ class M20CameraPlugin:
             result.update(state="running", stream_state=result["state"])
         elif action == "info":
             result.update(state="ready", stream_state=result["state"])
+        elif action == self.name:
+            result.update(url=self.url, format="video/h265")
         return result
 
     def _start_stream(self):
