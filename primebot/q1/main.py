@@ -2,11 +2,17 @@
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
 from mic import MicCard
+from preset_postures import PresetPosturesCard
+from vendor_link import VendorLink
 
 
 def build_plugins(config, namespace, ros):
+    # One process on the Q1's vendor DDS network serves battery and postures.
+    # The microphone publishes straight to the core domain.
+    link = VendorLink(config["ros"]["robot_domain_id"])
     return [
-        BatteryCard(namespace, ros, config["ros"]["robot_domain_id"]),
+        BatteryCard(namespace, ros, link),
+        PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
     ]
 
