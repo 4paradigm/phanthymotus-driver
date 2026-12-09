@@ -4,7 +4,8 @@ import tempfile
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -38,6 +39,14 @@ class FrontDeskNotifyTest(unittest.TestCase):
         self.assertEqual(definition["type"], "actuator")
         self.assertEqual(definition["inputSchema"]["x-action-params"]["notify"]["params"], ["case_id"])
         self.assertEqual(self.bundle.dispatch("frontdesk_notify", {"action": "info"}), {"state": "ready"})
+        self.post.assert_not_called()
+
+    def test_stop_action_and_bundle_shutdown(self):
+        self.assertIsNone(self.card.stop())
+        self.assertEqual(self.bundle.dispatch("frontdesk_notify", {"action": "stop"}), {"state": "idle"})
+        with redirect_stdout(StringIO()) as log:
+            self.bundle.stop_all()
+        self.assertNotIn("stop failed", log.getvalue())
         self.post.assert_not_called()
 
     def test_sends_test_notice_and_deduplicates_after_restart(self):

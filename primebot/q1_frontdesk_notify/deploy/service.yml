@@ -4,7 +4,10 @@ primebot-q1-frontdesk-notify:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/data/q1-frontdesk-notify:/state
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+    ROS_DOMAIN_ID: "42"
     Q1_FRONTDESK_FEISHU_APP_ID: "${Q1_FRONTDESK_FEISHU_APP_ID:-}"
     Q1_FRONTDESK_FEISHU_APP_SECRET: "${Q1_FRONTDESK_FEISHU_APP_SECRET:-}"
     Q1_FRONTDESK_FEISHU_CHAT_ID: "${Q1_FRONTDESK_FEISHU_CHAT_ID:-}"

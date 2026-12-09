@@ -64,6 +64,10 @@ class FrontDeskNotify:
                 case_id TEXT PRIMARY KEY, status TEXT NOT NULL, message_id TEXT
             )""")
 
+    def stop(self):
+        """No persistent connections or background workers need cleanup."""
+        pass
+
     def get_tool(self):
         schema = action_schema(
             {"info": ([], "检查飞书通知配置"), "notify": (["case_id"], "发送人工协助通知")},
