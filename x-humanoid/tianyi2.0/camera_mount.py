@@ -76,9 +76,12 @@ def _matrix(transform, parent, child, stamp_ns):
 
 
 class BodyMountSource:
-    def __init__(self, node, root, *, body_frame, camera_frame, clock_id, fixed_matrix=None):
+    def __init__(self, node, root, *, body_frame, camera_frame, clock_id, fixed_matrix=None,
+                 origin=None, fallback_provider=None):
         self.node, self.topic = node, root + '/body_mount'
         self.body_frame, self.camera_frame, self.clock_id = body_frame, camera_frame, clock_id
+        self.origin = origin
+        self.fallback_provider = fallback_provider
         self.fixed_matrix = _validate_fixed_matrix(fixed_matrix) if fixed_matrix is not None else None
         self.publisher = self.buffer = self.listener = None
         self._lock = threading.RLock()
@@ -125,7 +128,7 @@ class BodyMountSource:
         except Exception as error:
             reason = 'body mount tf2_ros unavailable: ' + str(error)
             self._tf_setup_reason = reason
-            if self.fixed_matrix is None:
+            if self.fixed_matrix is None and self.fallback_provider is None:
                 self._setup_reason = (self._setup_reason + '; ' + reason) if self._setup_reason else reason
         if self._setup_reason:
             self._reason = self._setup_reason
@@ -135,12 +138,16 @@ class BodyMountSource:
         return value() if callable(value) else value
 
     def declaration(self):
-        return dict(schema='motus.camera_mount/1', topic=self.topic,
-                    parent_frame=self._value(self.body_frame), child_frame=self._value(self.camera_frame),
-                    source='tf', version='capture_tf_v1', epoch=self.epoch, mode='dynamic',
-                    length_unit='m', transform_direction='body_from_camera',
-                    status='unavailable' if self._reason else 'available', reason=self._reason,
-                    accuracy_validated=False)
+        result = dict(schema='motus.camera_mount/1', topic=self.topic,
+                      parent_frame=self._value(self.body_frame), child_frame=self._value(self.camera_frame),
+                      source='tf', version='capture_tf_v1', epoch=self.epoch, mode='dynamic',
+                      length_unit='m', transform_direction='body_from_camera',
+                      status='unavailable' if self._reason else 'available', reason=self._reason,
+                      accuracy_validated=False)
+        origin = self._value(self.origin)
+        if origin is not None:
+            result['origin'] = origin
+        return result
 
     def status(self):
         return dict(self.declaration(), stamp_ns=self._stamp_ns)
@@ -260,25 +267,34 @@ class BodyMountSource:
                 self._pending.clear()
             if self._setup_reason:
                 raise RuntimeError(self._setup_reason)
-            if self.buffer is not None:
-                try:
-                    packet['matrix'] = self._lookup(packet)
-                    self._using_static_fallback = False
-                except Exception as tf_error:
-                    if 'extrapolation into the future' in str(tf_error).lower() or self.fixed_matrix is None:
-                        raise
+            def _apply_fallback():
+                if self.fallback_provider is not None:
+                    fk = self.fallback_provider(stamp_ns, packet['child_frame'])
+                    if fk is not None:
+                        mat, src = fk
+                        self._last_measurement = None
+                        self._pending.clear()
+                        packet['matrix'] = deepcopy(mat)
+                        packet['source'] = src
+                        self._using_static_fallback = True
+                        return True
+                if self.fixed_matrix is not None:
                     self._last_measurement = None
                     self._pending.clear()
                     packet['matrix'] = deepcopy(self.fixed_matrix)
                     packet['source'] = 'static_fallback'
                     self._using_static_fallback = True
-            elif self.fixed_matrix is not None:
-                self._last_measurement = None
-                self._pending.clear()
-                packet['matrix'] = deepcopy(self.fixed_matrix)
-                packet['source'] = 'static_fallback'
-                self._using_static_fallback = True
-            else:
+                    return True
+                return False
+
+            if self.buffer is not None:
+                try:
+                    packet['matrix'] = self._lookup(packet)
+                    self._using_static_fallback = False
+                except Exception as tf_error:
+                    if 'extrapolation into the future' in str(tf_error).lower() or not _apply_fallback():
+                        raise
+            elif not _apply_fallback():
                 raise RuntimeError(self._tf_setup_reason or 'body mount tf2_ros unavailable')
         except Exception as error:
             if (packet is not None and self.buffer is not None and

@@ -179,10 +179,22 @@ class _TianyiBodyMount(BodyMountSource):
     """Release TF subscriptions only after their executor has finished taking messages."""
     def __init__(self, context, output, root, **kwargs):
         from rclpy.node import Node
+        from head_body_mount import HeadBodyMountSource
         with ExitStack() as rollback:
             source = Node('tianyi_body_mount_tf', context=context)
             rollback.callback(source.destroy_node)
+            fk_source = HeadBodyMountSource(
+                source, None, root + '/body_mount',
+                body_frame=kwargs.get('body_frame', 'base_link'),
+            )
+            def _fk_fallback(stamp_ns, child_frame):
+                pkt = fk_source.compute_packet(stamp_ns, child_frame)
+                if pkt.get('status') == 'available' and 'matrix' in pkt:
+                    return pkt['matrix'], 'calibrated_joint_fk'
+                return None
+            kwargs.setdefault('fallback_provider', _fk_fallback)
             super().__init__(_MountNode(source, output), root, **kwargs)
+            self._fk_source = fk_source
             rollback.callback(super().close)
             self._runner = _ExecutorRunner(
                 context, source, 'tianyi_body_mount_tf',
@@ -263,11 +275,7 @@ class RgbdCameraPlugin:
         self.parameter_values = {}
         self.imu_enabled = config.get('imu_enabled', True)
         self.capture_tf_wait_s = max(0., min(.15, float(config.get('capture_tf_wait_ms', 40)) / 1000))
-        self.body_mount_fixed_matrix = (
-            config['body_mount_fixed_matrix']
-            if 'body_mount_fixed_matrix' in config
-            else TIANYI_NOMINAL_BODY_FROM_CAMERA
-        )
+        self.body_mount_fixed_matrix = config.get('body_mount_fixed_matrix')
         self.imu_attached = False
         self.imu_reason = 'waiting for camera motion samples and TF'
         self.imu_samples = {kind: deque(maxlen=512) for kind in ('gyro', 'accel')}
@@ -487,11 +495,13 @@ class RgbdCameraPlugin:
                 self._attach_imu()
                 if self.body_mount is not None:
                     self.body_mount.close()
+                body_frame = os.environ.get('CAMERA_BODY_FRAME', 'base_link')
                 self.body_mount = _TianyiBodyMount(self._source_context, self.pub_node, self.root,
-                    body_frame=os.environ.get('CAMERA_BODY_FRAME', 'base_link'),
+                    body_frame=body_frame,
                     camera_frame=lambda: self.geometry['frame_id'] if self.geometry is not None else None,
                     clock_id=lambda: self.clock,
-                    fixed_matrix=self.body_mount_fixed_matrix)
+                    fixed_matrix=self.body_mount_fixed_matrix,
+                    origin='ground_projected' if body_frame == 'base_link' else None)
                 self.stop_event.clear()
                 worker = threading.Thread(target=self._work, name='tianyi_rgbd_source', daemon=True)
                 worker.start()

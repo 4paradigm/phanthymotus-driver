@@ -545,3 +545,19 @@ def test_static_fallback_skips_tf_wait_until_live_tf_arrives(source, monkeypatch
     assert waits == [.04]
 
 
+def test_dynamic_fk_fallback_provider_and_ground_projected_origin(source):
+    mount, node = source
+    fk_mat = [[0., 0., 1., .07], [-1., 0., 0., .0], [0., -1., 0., 1.37], [0., 0., 0., 1.]]
+    mount.origin = 'ground_projected'
+    mount.fallback_provider = lambda stamp_ns, child: (fk_mat, 'calibrated_joint_fk')
+    mount.buffer.failure = LookupError('no live tf')
+
+    assert mount.declaration()['origin'] == 'ground_projected'
+    assert mount.publish(12_345_678_903) is True
+    pkt = node.messages[-1]
+    assert pkt['origin'] == 'ground_projected'
+    assert pkt['source'] == 'calibrated_joint_fk'
+    assert pkt['matrix'] == fk_mat
+
+
+
