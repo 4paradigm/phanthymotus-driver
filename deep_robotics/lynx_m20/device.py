@@ -88,16 +88,28 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self.read_only = os.environ.get("M20_READ_ONLY") == "1"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        self.core_bridge = None
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        if core_profile:
+            from domain_bridge import CoreBridge
+
+            domain = int(config.get("ros", {}).get("core_domain_id", 42))
+            self.core_bridge = CoreBridge(core_profile, domain, self.robot.get_clock())
+            self.core = self.core_bridge
+        else:
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
-        self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
-        self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
-        self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
-        self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
+        if not self.read_only:
+            self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
+            self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
+            self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
+            self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
@@ -119,12 +131,14 @@ class M20Nodes:
             "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
             "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
         }
-        self._motion_thread = threading.Thread(
-            target=self._motion_stream_loop,
-            daemon=True,
-            name="m20-motion-stream",
-        )
-        self._motion_thread.start()
+        self._motion_thread = None
+        if not self.read_only:
+            self._motion_thread = threading.Thread(
+                target=self._motion_stream_loop,
+                daemon=True,
+                name="m20-motion-stream",
+            )
+            self._motion_thread.start()
 
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
@@ -450,13 +464,18 @@ class M20Nodes:
         return status
 
     def close(self):
-        self.stop_velocity(reason="driver_shutdown")
-        with self._motion_condition:
-            self._motion_shutdown = True
-            self._motion_condition.notify_all()
-        if self._motion_thread.is_alive():
+        if self._closed:
+            return
+        self._closed = True
+        if self._motion_thread is not None:
+            self.stop_velocity(reason="driver_shutdown")
+            with self._motion_condition:
+                self._motion_shutdown = True
+                self._motion_condition.notify_all()
             self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+        self.native.close()
+        self.robot.destroy_node()
+        self.core.destroy_node()
 
 
 class M20StatePlugin:
@@ -511,14 +530,19 @@ class M20StatePlugin:
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
-        if name == "capabilities": return {
-            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-            "hardware_validated": False,
-        }
+        if name == "capabilities":
+            pro_features = ["odometry"] if self.nodes.is_pro else []
+            if self.nodes.is_pro and not self.nodes.read_only:
+                pro_features.extend(("localization", "navigation"))
+            return {
+                "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+                "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
+                "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+                "pro_only_enabled": pro_features,
+                "read_only": self.nodes.read_only,
+                "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
+                "hardware_validated": False,
+            }
 
 
 class M20MotionPlugin:
@@ -692,6 +716,13 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    variant = os.environ.get("M20_MODEL_VARIANT")
+    if variant is not None:
+        if variant not in ("standard", "pro"):
+            raise ValueError("M20_MODEL_VARIANT must be standard or pro")
+        config["model_variant"] = variant
+        if variant == "pro" and config.get("name") == "云深处山猫 M20":
+            config["name"] = "云深处山猫 M20 Pro"
     if str(config.get("model_variant", "standard")).lower() == "pro" and not (
         os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE") or os.environ.get("FASTDDS_DEFAULT_PROFILES_FILE")
     ):
@@ -699,6 +730,11 @@ def build_plugins(config, namespace, ros2):
         profile = Path(__file__).with_name("fastdds-pro.xml")
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    plugins = [M20StatePlugin(nodes), M20MotionEventsPlugin(nodes)]
+    if not nodes.read_only:
+        plugins.extend([M20MotionPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)])
+        if nodes.is_pro:
+            plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.core_bridge:
+        nodes.core_bridge.start()
     return plugins
