@@ -1218,6 +1218,9 @@ class GripperPlugin(_KuavoPlugin):
             raise RuntimeError("motion disabled; gripper command refused")
         if not self.ros1.connection[0]:
             raise RuntimeError("ROS1 connection unavailable")
+        # Same runtime readiness gate as arm/base: require fresh enabled-control
+        # confirmation and a compatible mode (rejects paused / NoControl).
+        self.bundle.state.require_motion(self.ALLOWED_MODES)
         side = grip.validate_side(args.get("side", "both"))
         position = grip.resolve_position(action, args, self._open, self._closed)
         velocity = float(args.get("velocity", self._velocity))
@@ -1262,12 +1265,12 @@ class GraspPlugin(_KuavoPlugin):
     """
 
     PREFIX, CHANNEL = "grasp", "arms"
-    ACTIONS = {"detect": ("仅检测：拍 RGB-D、求 6D 位姿与抓取位姿，不运动", ["source", "box_center_base", "box_center_camera"]),
-               "grasp": ("执行完整抓取流程（异步，ACP）", ["source", "box_center_base", "box_center_camera"]),
-               "read_pose": ("读取左右末端位姿(position+quaternion)与夹爪状态（只读，标定用）", []),
-               "read_depth": ("读取深度统计（全幅+ROI 中值/min/max/有效点+粗网格，只读，标定 table_z/roi）", ["roi"]),
-               "move_pose": ("按末端位姿移动双臂（标定摆位，异步 ACP）",
-                             ["frame", "left_position", "left_quaternion", "right_position", "right_quaternion"])}
+    ACTIONS = {"detect": (["source", "box_center_base", "box_center_camera"], "仅检测：拍 RGB-D、求 6D 位姿与抓取位姿，不运动"),
+               "grasp": (["source", "box_center_base", "box_center_camera"], "执行完整抓取流程（异步，ACP）"),
+               "read_pose": ([], "读取左右末端位姿(position+quaternion)与夹爪状态（只读，标定用）"),
+               "read_depth": (["roi"], "读取深度统计（全幅+ROI 中值/min/max/有效点+粗网格，只读，标定 table_z/roi）"),
+               "move_pose": (["frame", "left_position", "left_quaternion", "right_position", "right_quaternion"],
+                             "按末端位姿移动双臂（标定摆位，异步 ACP）")}
 
     def __init__(self, bundle, config=None):
         super().__init__(bundle)
@@ -1345,8 +1348,11 @@ class GraspPlugin(_KuavoPlugin):
     # ---- lifecycle / feedback ----
     def dispatch(self, action, args):
         if action in ("stop", "stop_move"):
-            # Cancel the running grasp chain, then let the base pause it.
             self._cancel.set()
+        if action == "stop" and self._busy:
+            # A grasp/move_pose trajectory may be in flight: physically pause and
+            # never report idle. An idle lifecycle stop stays a no-op.
+            return self.bundle.pause('stopped_by_request')
         return super().dispatch(action, args)
 
     def _subscribe_claw(self):
@@ -1788,7 +1794,7 @@ class KuavoBundle:
                 plugin_config.setdefault('spatial_map', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "grasp", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}

@@ -6,7 +6,7 @@ hardware_model: "kuavo5-w"
 image_name: lejurobot-kuavo5-w
 port: 15749
 mcp_url: "http://localhost:15749/mcp"
-description: "乐聚 Kuavo 5-W — 轮式底盘、双臂、下肢/躯干、头部和软件暂停控制"
+description: "乐聚 Kuavo 5-W — 轮式底盘、双臂、下肢/躯干、头部，夹爪与视觉抓取，软件暂停控制"
 build_context_extras:
   - ../../common
 cards:

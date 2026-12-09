@@ -2067,6 +2067,93 @@ class DriverContractTests(unittest.TestCase):
         self.assertTrue(self.bundle._closing)
 
 
+class GraspCardReviewTests(unittest.TestCase):
+    """Regression tests for the grasp card safety findings.
+
+    Builds a control-enabled bundle like DriverContractTests.setUp, then
+    exercises only the dispatch/cancel/gating paths (no real ROS, no motion).
+    """
+
+    def setUp(self):
+        self.callbacks = []
+        self.callback_patch = patch.object(
+            driver, "_acp_complete", side_effect=lambda *a: self.callbacks.append(a))
+        self.callback_patch.start()
+        self.ros, self.node = FakeRos1(), FakeNode()
+        self.bundle = driver.KuavoBundle(
+            {'sensors': {'joint_limits': fixture_joint_limits(self.ros)}},
+            "test_robot", self.ros, self.node)
+        self.bundle.sensors.discover()
+        self.ros.raw()
+        self.ros.emit("/enable_control_state", True)
+        self.ros.emit("/mobile_manipulator/lb_mpc_control_mode", 3)
+        self.bundle.state.verify_enable()
+        self.ros.emit('/enable_vel_control_state', True)
+
+    def tearDown(self):
+        self.bundle.close()
+        self.callback_patch.stop()
+
+    def _grasp_plugin(self):
+        self.bundle._enabled.add('grasp')
+        return next(p for p in self.bundle.plugins if p.PREFIX == 'grasp')
+
+    def test_grasp_stop_in_flight_goes_through_physical_pause(self):
+        grasp = self._grasp_plugin()
+        grasp._busy = True  # simulate a grasp/move_pose trajectory in flight
+        with patch.object(self.bundle, 'pause',
+                          return_value={'state': 'paused', 'reason': 'stopped_by_request'}) as pause:
+            result = self.bundle.dispatch('grasp', {'action': 'stop'})
+        pause.assert_called_once_with('stopped_by_request')
+        self.assertEqual(result, {'state': 'paused', 'reason': 'stopped_by_request'})
+        self.assertNotEqual(result.get('state'), 'idle')
+        self.assertTrue(grasp._cancel.is_set())
+
+    def test_grasp_idle_stop_is_noop_without_pause(self):
+        self._grasp_plugin()
+        with patch.object(self.bundle, 'pause') as pause:
+            result = self.bundle.dispatch('grasp', {'action': 'stop'})
+        pause.assert_not_called()
+        self.assertEqual(result.get('state'), 'idle')
+
+    def test_gripper_refused_when_motion_not_ready(self):
+        self._grasp_plugin()
+        with patch.object(self.bundle.state, 'require_motion',
+                          side_effect=RuntimeError('motion not ready (NoControl)')):
+            result = self.bundle.dispatch('grasp', {'action': 'open', 'side': 'both'})
+        self.assertEqual(result.get('state'), 'error')
+        self.assertIn('NoControl', str(result.get('error')))
+
+    def test_move_pose_stop_cancels_and_pauses(self):
+        grasp = self._grasp_plugin()
+        started, release = threading.Event(), threading.Event()
+
+        def arm_move(pair, frame=None):
+            started.set()
+            release.wait(2)
+            raise RuntimeError('grasp_cancelled')
+
+        with patch.object(grasp, '_arm_move', side_effect=arm_move), \
+                patch.object(self.bundle, 'pause', return_value={'state': 'paused'}) as pause, \
+                patch.object(driver, '_acp_complete') as acp:
+            moving = grasp._dispatch('move_pose', {
+                'frame': 'world',
+                'left_position': [0.1, 0.2, 0.5], 'left_quaternion': [0, 0, 0, 1],
+                'right_position': [0.1, -0.2, 0.5], 'right_quaternion': [0, 0, 0, 1]})
+            self.assertEqual(moving['state'], 'moving')
+            self.assertTrue(started.wait(1))
+            stop = grasp.dispatch('stop', {})
+            release.set()
+            deadline = time.time() + 1
+            while grasp._busy and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(stop, {'state': 'paused'})
+        pause.assert_called_once_with('stopped_by_request')
+        acp.assert_called()
+        self.assertEqual(acp.call_args[0][2], 'cancelled')
+
+
+
 class CardRevisionTests(unittest.TestCase):
     setUp = DriverContractTests.setUp
     tearDown = DriverContractTests.tearDown
