@@ -523,3 +523,38 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
     assert [e["event"] for e in info["events"]] == events
     assert "error" not in info
     plugin.stop()
+
+
+def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch):
+    # expected_hz=15, angular_accel=3.0 => max_delta_per_step = 0.2 rad/s.
+    plugin = _make_plugin(dry_run=True, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running"
+    sink_before = plugin._sink
+
+    # 1) Submit seq=5 with wz=0.15 (within single step 0.2 from 0).
+    res1 = plugin._sink.submit(_twist_msg(0.0, 0.15, seq=5))
+    assert res1.applied
+    assert plugin._last_command[5] == pytest.approx(0.15)
+
+    # 2) Live-reconfigure max_wz from 1.0 -> 1.5 while running.
+    cfg_res = plugin.dispatch("config", {"max_wz": 1.5})
+    assert cfg_res["state"] == "running"
+    assert cfg_res["control_interface"]["limits"]["upper"][5] == pytest.approx(1.5)
+    # Same ControlSink instance preserved (reconfigured in place, not replaced).
+    assert plugin._sink is sink_before
+
+    # 3) Sequence arbitration must survive: replaying seq=5 (or lower) is dropped.
+    stale_seq = plugin._sink.submit(_twist_msg(0.0, 0.2, seq=5))
+    assert not stale_seq.applied
+    assert stale_seq.verdict is Verdict.DROPPED
+
+    # 4) Step-clamp baseline (0.15) must survive: jumping to wz=1.2 on seq=6 is
+    #    clamped to 0.15 + 0.20 = 0.35, not jumped straight to 1.2 or 0.20.
+    res2 = plugin._sink.submit(_twist_msg(0.0, 1.2, seq=6))
+    assert res2.applied
+    assert plugin._last_command[5] == pytest.approx(0.35, abs=1e-4)
+    plugin.stop()

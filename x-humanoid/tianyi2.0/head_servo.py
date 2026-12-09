@@ -382,9 +382,10 @@ class HeadServoPlugin:
             if err:
                 return {"state": "error", "error": err}
             if self._sink is not None:
-                self._sink = ControlSink(
-                    self._parsed_descriptor, self._apply,
-                    on_watchdog=self._hold, on_abort=self._hold)
+                try:
+                    self._sink.reconfigure(self._parsed_descriptor)
+                except ValueError as exc:
+                    return {"state": "error", "error": str(exc)}
         return self._info()
 
     def _start(self, args: dict) -> dict:

@@ -560,6 +560,33 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 [velocity action](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/2.8.2_rtm/VelocityControlMoveAction/),
 [SDK downloads](https://www.slamtec.com/en/support).
 
+## Head servo card
+
+`head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
+(`head_link`, domain-42 `control/velocity` input -> domain-0 `/head/cmd_pos`
+position increments). It accepts `motus.control/1` `twist` messages using `wy`
+(pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
+`vz`, and `wx` are pinned to `[0, 0]`.
+
+- **Default dry-run**: new cards default to `dry_run: true`, validating and
+  counting incoming commands without publishing to `/head/cmd_pos`. No real
+  head motion occurs until `dry_run: false` is explicitly set in `start` or
+  `config`.
+- **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
+  subscribes to the input topic (default `/actucore/navi/cmd`, or
+  `/actucore/navi/head_cmd` when wired to `navi` port 2). `head_servo` and
+  `head` / `head_gesture` share atomic bidirectional arbitration: active head
+  gestures block `head_servo` start/resume, and a running `head_servo` blocks
+  discrete head/gesture motions until paused or stopped.
+- **Safety & limits**: hardware caps are `pitch [-25°, +25°]`,
+  `yaw [-90°, +90°]`, with configurable soft limits, angular-velocity caps
+  (`max_wy` default `0.6 rad/s`, `max_wz` default `1.0 rad/s`), and position
+  lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
+  `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
+  emergency stop. A 500 ms watchdog anchors the target to actual head feedback
+  on stream silence, and live `config` updates call `ControlSink.reconfigure()`
+  in place so sequence arbitration and `max_delta_per_step` baselines survive.
+
 ## Head camera snapshot card
 
 The `vision_capture` card subscribes to `/ob_camera_head/color/image_raw` and
