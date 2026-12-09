@@ -13,6 +13,7 @@ cards:
   - { name: base_drive, type: actuator }
   - { name: base_servo, type: actuator }
   - { name: arm_gesture, type: actuator }
+  - { name: dual_arm_grasp, type: actuator }
   - { name: camera, type: sensor }
   - { name: camera_left, type: sensor }
   - { name: camera_right, type: sensor }

@@ -25,6 +25,17 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  dual_arm_grasp:
+    enabled: true
+    backend: factory_primitives_v1
+    table_z_min_m: -0.28
+    default_max_force_n: 8.0
+    max_force_cap_n: 15.0
+    collision_abort_n: 25.0
+    default_lift_height_m: 0.08
+    max_lift_height_m: 0.20
+    default_squeeze_step_m: 0.015
+    default_clearance_m: 0.04
   joints:
     enabled: true
     hz: 30

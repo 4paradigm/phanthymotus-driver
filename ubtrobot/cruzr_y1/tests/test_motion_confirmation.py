@@ -7,6 +7,7 @@ from canvas_lifecycle import CanvasCard
 from cards import BaseDrivePlugin, FactoryMotionPlugin, MotionGate
 from chest_panel import ChestPanelPlugin
 from controlled_spatial import ControlledSpatial
+from grasp import DualArmGraspPlugin
 from lift import LiftPlugin
 
 
@@ -17,6 +18,10 @@ class MotionConfirmationTests(unittest.TestCase):
             (BaseDrivePlugin, ('move_relative', {'x':1,'y':0,'yaw':0})),
             (LiftPlugin, ('set_position', {'position_m':.1})),
             (LiftPlugin, ('home', {})),
+            (DualArmGraspPlugin, ('prepare', {})),
+            (DualArmGraspPlugin, ('pick', {'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0, 'object_width_m': 0.30})),
+            (DualArmGraspPlugin, ('place', {})),
+            (DualArmGraspPlugin, ('release', {})),
             (ChestPanelPlugin, ('open', {})),
             (ChestPanelPlugin, ('close', {})),
             *[(FactoryMotionPlugin,(c['id'],{c['id']+'_preset':c['presets'][0]['id']}))
@@ -56,7 +61,7 @@ class MotionConfirmationTests(unittest.TestCase):
             self.assertIn('confirm_motion',schema['x-action-params'][action]['params'])
             self.assertIn('confirm_motion',schema['x-action-params'][action]['required'])
             for name,definition in schema['x-action-params'].items():
-                if name in ('start','stop','stop_move','stop_nav','stop_motion','cancel','info','status','action_status'):
+                if name in ('start','stop','stop_move','stop_nav','stop_motion','cancel','info','status','action_status','observe'):
                     self.assertNotIn('confirm_motion',definition['params'])
 
     def test_navigation_preserves_caller_acknowledgement_and_never_adds_map_confirm(self):

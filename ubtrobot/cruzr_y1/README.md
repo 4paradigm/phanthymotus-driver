@@ -43,6 +43,14 @@
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
+### dual_arm_grasp — 双臂被动夹爪轻力抓取（零改动运控板）
+
+面向 Y1 当前无源平行四连杆被动夹爪（`dual regular clamp`）的轻力抓取卡，运动动作（`prepare`、`pick`、`place`、`release`）须显式传 `confirm_motion=true`，并与 `arm_gesture`/`lifting`/`base_drive`/`controlled_spatial` 共用 `MotionGate`。
+
+- **方案 1 后端（`factory_primitives_v1`，默认）**：零改动运控板，组合原厂 `avatar/clamp_avatar_ready`、`avatar/grip_left_down_json`、`avatar/grip_right_down_json`（通过 `trajPoint.RELATIVE` 控制左右手相对位移）、躯干升降 `lifting` 同步抬升（避免单手交替抬升掀翻物体），以及 `avatar/put_bin_down_with_contact_detection`（10 N 接触检测落物 + 下压卸四连杆 + 外翻 30° 脱出 L 型托舌）。后端经 `GraspBackend` 解耦，后续可切换自定义 MetaClamp 模板而不变更卡片接口。
+- **遥测与视觉反投影**：`start` / `observe` 经原厂 rosbridge 只读订阅 `/mc/manipulation/{left,right}_eef_calibrated/PoseStamped`、`/mc/ft_states/{L,R}_hand_ft` 与 `/mc/manipulation/payload_state`；`pick` 支持直接传 `torso` 坐标或传头部相机归一化坐标 `(point_x, point_y)`（自动处理 640×480 预览补边、16UC1 中值滤波及标定 `head_camera -> torso` 外参）。
+- **轻力保护与验证边界**：默认夹紧停机阈值 `8 N`（硬上限 `15 N`）、异常碰撞中止 `25 N`、桌面防撞下限 `table_z_min_m=-0.28 m`。本卡当前仅完成离线回归，尚未在实机执行物理抓取验收；抓合盖笔记本等薄件需配合支架/垫高间隙与防滑软垫，并先用书本或空盒测试。
+
 ### lifting — 与 Panther 参数一致
 
 `set_position(position_m,confirm_motion)`、`home(confirm_motion)`、start/info/stop；运动请求必须显式传布尔值 `confirm_motion=true`。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。

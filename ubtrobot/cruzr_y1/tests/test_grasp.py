@@ -1,0 +1,450 @@
+"""Offline unit tests for Cruzr Y1 dual_arm_grasp card and manipulation telemetry."""
+from __future__ import annotations
+
+import math
+import struct
+import threading
+import time
+import unittest
+from unittest.mock import Mock
+
+from cards import FactoryMotionPlugin, MotionGate
+from factory_ros import FactorySensors, pose_sample, string_sample, wrench_sample
+from grasp import (
+    DEFAULT_HEAD_CAMERA_EXTRINSICS,
+    DualArmGraspPlugin,
+    FactoryPrimitiveBackend,
+    GraspSafetyLimits,
+    camera_to_torso,
+    deproject_depth_point,
+    parse_extrinsics,
+)
+from native_backend import NativeBackend
+
+
+def _make_depth_frame(width=640, height=360, depth_mm=800, *, overrides=None, big_endian=False):
+    fmt = '>H' if big_endian else '<H'
+    grid = [depth_mm] * (width * height)
+    for (u, v), val in (overrides or {}).items():
+        grid[v * width + u] = val
+    raw = struct.pack(f'{">" if big_endian else "<"}{width * height}H', *grid)
+    return {
+        'stream_id': 'depth',
+        'width': width,
+        'height': height,
+        'step': width * 2,
+        'encoding': '16UC1',
+        'is_big_endian': big_endian,
+        'data_bytes': raw,
+        'camera_info_raw': {
+            'width': width,
+            'height': height,
+            'k': [400.0, 0.0, width / 2.0, 0.0, 400.0, height / 2.0, 0.0, 0.0, 1.0],
+        },
+    }
+
+
+class SimulatedGraspWorker:
+    """In-memory mock of NativeBackend RPCs for DualArmGraspPlugin."""
+
+    def __init__(self, *, lift_pos=0.10, force_per_squeeze_step=5.0, lift_load_fz=7.5,
+                 depth_frame=None, block_skill_event=None, payload_text='loaded'):
+        self.calls = []
+        self.lift_pos = lift_pos
+        self.left_xyz = [0.50, 0.25, -0.05]
+        self.right_xyz = [0.50, -0.25, -0.05]
+        self.left_ft = [0.0, 0.0, 0.0]
+        self.right_ft = [0.0, 0.0, 0.0]
+        self.force_per_squeeze_step = force_per_squeeze_step
+        self.lift_load_fz = lift_load_fz
+        self.depth_frame = depth_frame or _make_depth_frame(depth_mm=700)
+        self.block_skill_event = block_skill_event
+        self.payload_text = payload_text
+        self.skills = {}
+        self.telemetry_active = False
+        self.lock = threading.RLock()
+
+    def call(self, method, **params):
+        with self.lock:
+            self.calls.append((method, params))
+            if method == 'grasp.telemetry_start':
+                self.telemetry_active = True
+                return {'started': ['left_eef', 'right_eef', 'left_ft', 'right_ft', 'payload'], 'read_only': True}
+            if method == 'grasp.telemetry_stop':
+                self.telemetry_active = False
+                return {'state': 'idle', 'read_only': True}
+            if method == 'grasp.telemetry_latest':
+                return {
+                    'available': True,
+                    'feeds': {
+                        'left_eef': {'available': True, 'position': {'x': self.left_xyz[0], 'y': self.left_xyz[1], 'z': self.left_xyz[2]}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}},
+                        'right_eef': {'available': True, 'position': {'x': self.right_xyz[0], 'y': self.right_xyz[1], 'z': self.right_xyz[2]}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}},
+                        'left_ft': {'available': True, 'force': {'x': self.left_ft[0], 'y': self.left_ft[1], 'z': self.left_ft[2]}, 'torque': {'x': 0, 'y': 0, 'z': 0}},
+                        'right_ft': {'available': True, 'force': {'x': self.right_ft[0], 'y': self.right_ft[1], 'z': self.right_ft[2]}, 'torque': {'x': 0, 'y': 0, 'z': 0}},
+                        'payload': {'available': True, 'data': self.payload_text},
+                    },
+                }
+            if method == 'grasp.depth_capture':
+                return self.depth_frame
+            if method == 'lift.status':
+                return {'position': self.lift_pos, 'limits_m': [-0.35, 0.40], 'within_limits': True}
+            if method == 'lift.set_target':
+                delta = float(params['target_height']) - self.lift_pos
+                self.lift_pos = float(params['target_height'])
+                if delta > 0:
+                    self.left_ft[2] += self.lift_load_fz * 0.5
+                    self.right_ft[2] += self.lift_load_fz * 0.5
+                return {'accepted': True}
+            if method == 'lift.hold':
+                return {'position': self.lift_pos}
+            if method == 'skills.start':
+                aid = params['action_id']
+                instr = params['instruction']
+                act = instr['actionId']
+                self.skills[aid] = {'action_id': aid, 'state': 'running', 'instruction': instr}
+                # Apply simulated hand displacement & squeeze force.
+                if act in ('avatar/grip_left_down_json', 'avatar/grip_right_down_json'):
+                    rel = instr.get('args', {}).get('trajPoint', {}).get('RELATIVE', {})
+                    if 'left_hand' in rel:
+                        dx, dy, dz = rel['left_hand'][0]['xyz']
+                        self.left_xyz[0] += dx
+                        self.left_xyz[1] += dy
+                        self.left_xyz[2] += dz
+                        if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy < 0:
+                            self.left_ft[1] += self.force_per_squeeze_step
+                    if 'right_hand' in rel:
+                        dx, dy, dz = rel['right_hand'][0]['xyz']
+                        self.right_xyz[0] += dx
+                        self.right_xyz[1] += dy
+                        self.right_xyz[2] += dz
+                        if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy > 0:
+                            self.right_ft[1] -= self.force_per_squeeze_step
+                if self.block_skill_event is None:
+                    self.skills[aid]['state'] = 'succeeded'
+                return {'action_id': aid, 'state': 'running'}
+            if method == 'skills.stop':
+                aid = params['action_id']
+                if aid in self.skills:
+                    self.skills[aid]['state'] = 'stopped'
+                return {'action_id': aid, 'state': 'stopped', 'accepted': True}
+            if method == 'skills.status':
+                aid = params['action_id']
+                if self.block_skill_event is not None and self.block_skill_event.is_set():
+                    self.skills[aid]['state'] = 'succeeded'
+                return dict(self.skills[aid])
+            raise RuntimeError('unexpected_worker_call: ' + method)
+
+
+class FactoryFeedTests(unittest.TestCase):
+    def test_pose_wrench_string_parsers_validate_values(self):
+        pose = pose_sample(
+            {'pose': {'position': {'x': 0.5, 'y': 0.2, 'z': -0.1}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}}},
+            '/mc/manipulation/left_eef_calibrated/PoseStamped',
+        )
+        self.assertEqual(0.5, pose['position']['x'])
+        with self.assertRaises(ValueError):
+            pose_sample({'pose': {'position': {'x': float('nan'), 'y': 0, 'z': 0}, 'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}}}, 's')
+
+        wrench = wrench_sample(
+            {'wrench': {'force': {'x': 1.0, 'y': -2.5, 'z': 3.0}, 'torque': {'x': 0.1, 'y': 0.2, 'z': 0.3}}},
+            '/mc/ft_states/L_hand_ft',
+        )
+        self.assertEqual(-2.5, wrench['force']['y'])
+        with self.assertRaises(ValueError):
+            wrench_sample({'wrench': {'force': {'x': True, 'y': 0, 'z': 0}, 'torque': {'x': 0, 'y': 0, 'z': 0}}}, 's')
+
+        s = string_sample({'data': 'loaded'}, '/mc/manipulation/payload_state')
+        self.assertEqual('loaded', s['data'])
+        with self.assertRaises(ValueError):
+            string_sample({'data': 123}, '/mc/manipulation/payload_state')
+
+    def test_native_backend_grasp_telemetry_and_depth_capture_ownership(self):
+        class StubFactory:
+            def __init__(self):
+                self.feeds = {}
+                self.cam_open = set()
+                self.cam_stopped = []
+
+            def start_feed(self, name):
+                self.feeds[name] = True
+                return {'feed': name, 'topic': '/t/' + name, 'read_only': True}
+
+            def read_feed(self, name):
+                if name == 'payload':
+                    raise RuntimeError('factory_source_loading')
+                return {'source': '/t/' + name}
+
+            def stop_feed(self, name):
+                self.feeds.pop(name, None)
+                return {'state': 'idle', 'feed': name}
+
+            def has_reader(self, camera_id=None, stream='color'):
+                return (camera_id, stream) in self.cam_open
+
+            def start(self, camera_id=None, stream='color'):
+                self.cam_open.add((camera_id, stream))
+                return {'streams': [stream]}
+
+            def read(self, camera_id=None, stream='color'):
+                return _make_depth_frame(depth_mm=650)
+
+            def stop(self, camera_id=None, stream='color'):
+                self.cam_open.discard((camera_id, stream))
+                self.cam_stopped.append((camera_id, stream))
+
+        factory = StubFactory()
+        backend = NativeBackend(Mock(), rpc=Mock(), factory=factory)
+        self.assertEqual(5, len(backend.call('grasp.telemetry_start', {})['started']))
+        tel = backend.call('grasp.telemetry_latest', {})
+        # Optional payload missing must not mark telemetry unavailable.
+        self.assertTrue(tel['available'])
+        self.assertFalse(tel['feeds']['payload']['available'])
+
+        # When depth wasn't open, depth_capture opens and closes it.
+        frame = backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
+        self.assertEqual(640, frame['width'])
+        self.assertEqual([('camera-head-rgbd', 'depth')], factory.cam_stopped)
+
+        # When CameraCard already owns depth, depth_capture must NOT close it.
+        factory.cam_stopped.clear()
+        factory.cam_open.add(('camera-head-rgbd', 'depth'))
+        backend.call('grasp.depth_capture', {'camera_id': 'camera-head-rgbd', 'timeout_s': 1.0})
+        self.assertEqual([], factory.cam_stopped)
+
+        backend.call('grasp.telemetry_stop', {})
+        self.assertEqual({}, factory.feeds)
+
+
+class VisionDeprojectionTests(unittest.TestCase):
+    def test_head_camera_extrinsics_orientation_matches_y1_frame(self):
+        ext = parse_extrinsics(DEFAULT_HEAD_CAMERA_EXTRINSICS)
+        # Optical +Z (1 m forward from head camera) -> torso forward (+X) and ~42 deg down (-Z).
+        p_fwd = camera_to_torso((0.0, 0.0, 1.0), ext)
+        self.assertGreater(p_fwd[0], 0.70)
+        self.assertAlmostEqual(0.01, p_fwd[1], delta=0.05)
+        self.assertLess(p_fwd[2], -0.25)
+        # Moving right (+X_cam) moves toward robot right (-Y_torso).
+        p_right = camera_to_torso((0.2, 0.0, 1.0), ext)
+        self.assertLess(p_right[1], p_fwd[1] - 0.15)
+
+    def test_deproject_preview_letterbox_median_and_padding_rejection(self):
+        ext = parse_extrinsics(DEFAULT_HEAD_CAMERA_EXTRINSICS)
+        # Center of 640x360 is (320, 180); inject zero holes & spikes in patch to verify median.
+        frame = _make_depth_frame(
+            depth_mm=700,
+            overrides={(320, 180): 0, (319, 180): 0, (321, 180): 9999, (320, 179): 710, (320, 181): 690},
+        )
+        proj = deproject_depth_point(frame, 0.0, 0.0, ext, coordinate_space='preview')
+        self.assertAlmostEqual(0.70, proj['depth_m'], places=3)
+        self.assertEqual([320.0, 180.0], proj['pixel_uv'])
+        self.assertGreaterEqual(proj['valid_samples'], 20)
+        # Top/bottom letterbox black bars (py < 60 or py >= 420 on 480px preview) must be rejected.
+        with self.assertRaisesRegex(ValueError, 'padding'):
+            deproject_depth_point(frame, 0.0, -0.95, ext, coordinate_space='preview')
+        with self.assertRaisesRegex(ValueError, 'padding'):
+            deproject_depth_point(frame, 0.0, 0.95, ext, coordinate_space='preview')
+        # Native coordinate space accepts edges directly.
+        proj_native = deproject_depth_point(frame, 0.0, -0.95, ext, coordinate_space='native')
+        self.assertAlmostEqual(0.70, proj_native['depth_m'], places=3)
+
+
+class DualArmGraspCardTests(unittest.TestCase):
+    def _make_card(self, worker=None, gate=None, config=None):
+        events = []
+        done = threading.Event()
+
+        def notify(ident, status, result, name):
+            events.append((ident, status, result, name))
+            done.set()
+
+        cfg = {'poll_s': 0.001, **(config or {})}
+        card = DualArmGraspPlugin(cfg, worker or SimulatedGraspWorker(), gate or MotionGate(), notify=notify)
+        return card, events, done
+
+    def test_safety_rejections_fail_before_io_or_gate_claim(self):
+        worker, gate = Mock(), MotionGate()
+        card, _, _ = self._make_card(worker, gate)
+        bad_cases = [
+            # Missing target
+            {'confirm_motion': True, 'object_width_m': 0.30},
+            # Both visual and direct
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0, 'point_y': 0,
+             'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
+            # Below table guard
+            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': -0.35},
+            # Exceeds custom tightened table_z_min_m
+            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': -0.10, 'table_z_min_m': -0.05},
+            # Outside X workspace
+            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.95, 'target_y_m': 0.0, 'target_z_m': 0.0},
+            # Force above light-grasp cap (15 N)
+            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0, 'max_force_n': 25.0},
+            # Width out of bounds
+            {'confirm_motion': True, 'object_width_m': 0.02, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
+            # Non-finite
+            {'confirm_motion': True, 'object_width_m': float('nan'), 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                res = card.dispatch('pick', args)
+                self.assertEqual('error', res['state'])
+        worker.call.assert_not_called()
+        self.assertIsNone(gate.owner)
+
+    def test_observe_with_and_without_visual_projection(self):
+        worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700))
+        card, _, _ = self._make_card(worker)
+        self.assertEqual('ready', card.dispatch('start', {})['state'])
+        obs1 = card.dispatch('observe', {})
+        self.assertTrue(obs1['ok'])
+        self.assertNotIn('projection', obs1)
+        obs2 = card.dispatch('observe', {'point_x': 0.0, 'point_y': 0.0})
+        self.assertTrue(obs2['ok'])
+        self.assertTrue(obs2['projection']['in_workspace'])
+        self.assertAlmostEqual(0.70, obs2['projection']['depth_m'], places=3)
+
+    def test_direct_pick_stops_at_light_force_and_lifts_synchronously_then_places(self):
+        worker = SimulatedGraspWorker(lift_pos=0.10, force_per_squeeze_step=4.5, lift_load_fz=8.0)
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        res = card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.32,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.08,
+            'squeeze_step_m': 0.015,
+            'clearance_m': 0.04,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, name = events[-1]
+        self.assertEqual('completed', status)
+        self.assertEqual('dual_arm_grasp', name)
+        self.assertTrue(out['ok'])
+        self.assertTrue(out['squeeze_force_reached'])
+        self.assertGreaterEqual(out['peak_squeeze_force_n'], 8.0)
+        self.assertAlmostEqual(0.18, worker.lift_pos, places=4)
+        self.assertAlmostEqual(8.0, out['lift_delta_fz_n'], places=1)
+        self.assertEqual('loaded', out['payload_state'])
+        self.assertIsNone(gate.owner)
+
+        # Verify nested trajPoint.RELATIVE schema sent to grip_left_down_json / grip_right_down_json.
+        skill_starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
+        left_moves = [i for i in skill_starts if i['actionId'] == 'avatar/grip_left_down_json']
+        right_moves = [i for i in skill_starts if i['actionId'] == 'avatar/grip_right_down_json']
+        self.assertTrue(left_moves and right_moves)
+        self.assertIn('RELATIVE', left_moves[0]['args']['trajPoint'])
+        self.assertIn('left_hand', left_moves[0]['args']['trajPoint']['RELATIVE'])
+        self.assertIn('right_hand', right_moves[0]['args']['trajPoint']['RELATIVE'])
+
+        # Now place back down: should lower torso by 0.08 m and run contact place action.
+        done.clear()
+        res_place = card.dispatch('place', {'confirm_motion': True})
+        self.assertEqual('running', res_place['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status_p, out_p, _ = events[-1]
+        self.assertEqual('completed', status_p)
+        self.assertTrue(out_p['release_completed'])
+        self.assertFalse(out_p['holding_object_possible'])
+        self.assertAlmostEqual(0.10, worker.lift_pos, places=4)
+        actions = [p['instruction']['actionId'] for m, p in worker.calls if m == 'skills.start']
+        self.assertIn('avatar/put_bin_down_with_contact_detection', actions)
+
+    def test_visual_pick_deprojects_depth_and_executes(self):
+        worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700), force_per_squeeze_step=8.5)
+        card, events, done = self._make_card(worker)
+        res = card.dispatch('pick', {
+            'confirm_motion': True,
+            'point_x': 0.0,
+            'point_y': 0.0,
+            'object_width_m': 0.30,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.05,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('completed', status)
+        self.assertIsNotNone(out['projection'])
+        self.assertAlmostEqual(0.70, out['projection']['depth_m'], places=3)
+
+    def test_collision_force_spike_aborts_and_retains_gate_until_explicit_stop(self):
+        # Single squeeze step spikes past 25 N collision abort threshold.
+        worker = SimulatedGraspWorker(force_per_squeeze_step=30.0)
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.52,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+        })
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('grasp_force_protection_triggered', out['error'])
+        self.assertTrue(out['holding_object_possible'])
+        self.assertTrue(out['recovery_required'])
+        # Gate stays claimed after unconfirmed error until explicit stop/cancel.
+        self.assertIsNotNone(gate.owner)
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
+    def test_mid_pick_cancel_stops_skill_and_marks_recovery(self):
+        unblock = threading.Event()
+        worker = SimulatedGraspWorker(block_skill_event=unblock)
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+        })
+        # Wait until first skill starts.
+        deadline = time.monotonic() + 2.0
+        while not worker.skills and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(worker.skills)
+        cancel_res = card.dispatch('cancel', {})
+        self.assertEqual('cancelling', cancel_res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('cancelled', status)
+        self.assertTrue(out['cancelled'])
+        self.assertIsNone(gate.owner)
+
+    def test_prepare_release_and_motion_gate_exclusivity(self):
+        worker = SimulatedGraspWorker()
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        arm_card = FactoryMotionPlugin({}, worker, gate)
+
+        # Claiming gate from arm_gesture must block dual_arm_grasp.
+        gate.claim('other_arm_task')
+        blocked = card.dispatch('prepare', {'confirm_motion': True})
+        self.assertEqual('error', blocked['state'])
+        gate.release('other_arm_task')
+
+        # Prepare works cleanly.
+        self.assertEqual('running', card.dispatch('prepare', {'confirm_motion': True})['state'])
+        self.assertTrue(done.wait(3.0))
+        self.assertEqual('completed', events[-1][1])
+
+        # Release executes 4 relative steps (unload + 30 deg outward roll + widen).
+        done.clear()
+        self.assertEqual('running', card.dispatch('release', {'confirm_motion': True})['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('completed', status)
+        self.assertTrue(out['release_completed'])
+        self.assertEqual(4, len(out['steps']))
+        self.assertIsNotNone(arm_card.get_tool())
+
+
+if __name__ == '__main__':
+    unittest.main()
