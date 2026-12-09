@@ -710,7 +710,7 @@ class DualArmGraspPlugin:
         return tool(self.NAME, 'actuator', self.DESCRIPTION, schema)
 
     def start(self):
-        return {'state': 'idle'}
+        return {'state': 'ready'}
 
     def stop(self):
         return self.dispatch('stop', {})
@@ -1014,11 +1014,15 @@ class DualArmGraspPlugin:
         with self.lock:
             task['motion_started'] = True
         self._move_hand_to_torso_xyz('left', left_pre, task['id'], cancel, on_poll=_watch_approach_collision)
+        if not approach_abort['error'] and not cancel.is_set():
+            _watch_approach_collision()
         if approach_abort['error']:
             raise RuntimeError(approach_abort['error'])
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'pre_grasp_approach'}
         self._move_hand_to_torso_xyz('right', right_pre, task['id'], cancel, on_poll=_watch_approach_collision)
+        if not approach_abort['error'] and not cancel.is_set():
+            _watch_approach_collision()
         if approach_abort['error']:
             raise RuntimeError(approach_abort['error'])
         if cancel.is_set():
@@ -1086,6 +1090,11 @@ class DualArmGraspPlugin:
 
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'light_force_squeeze', 'peak_squeeze_force_n': round(peak_fy, 2)}
+
+        if not force_reached:
+            raise RuntimeError(
+                f'grasp_force_not_reached: peak={peak_fy:.2f}N < target={max_force:.2f}N'
+            )
 
         # 5. Synchronous lift via torso prismatic joint.
         self._set_stage(task, 'synchronous_lift', completed='light_force_squeeze')

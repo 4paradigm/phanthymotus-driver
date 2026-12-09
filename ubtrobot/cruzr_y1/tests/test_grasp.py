@@ -673,6 +673,68 @@ class DualArmGraspCardTests(unittest.TestCase):
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 
+    def test_pick_fails_without_lift_when_squeeze_force_never_reached(self):
+        # Object absent or zero force reading: squeeze travel exhausts with peak_fy == 0 < 8 N.
+        worker = SimulatedGraspWorker(lift_pos=0.10, force_per_squeeze_step=0.0)
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.08,
+        })
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('grasp_force_not_reached', out['error'])
+        self.assertFalse(any(m == 'lift.set_target' for m, _ in worker.calls))
+        self.assertAlmostEqual(0.10, worker.lift_pos, places=4)
+        self.assertTrue(out['holding_object_possible'])
+        self.assertTrue(out['recovery_required'])
+        self.assertIsNotNone(gate.owner)
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
+    def test_immediate_completion_approach_collision_aborts_before_opposite_hand(self):
+        # Left approach completes immediately on first poll while causing a 30 N collision spike.
+        worker = SimulatedGraspWorker(lift_pos=0.10)
+        orig_call = worker.call
+
+        def spike_on_left_approach(method, **params):
+            res = orig_call(method, **params)
+            if method == 'skills.start' and params['instruction']['actionId'] == 'avatar/grip_left_down_json':
+                worker.left_ft[0] += 30.0
+            return res
+
+        worker.call = spike_on_left_approach
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+        })
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('grasp_force_protection_triggered', out['error'])
+        actions = [p['instruction']['actionId'] for m, p in worker.calls if m == 'skills.start']
+        self.assertIn('avatar/grip_left_down_json', actions)
+        self.assertNotIn('avatar/grip_right_down_json', actions)
+        self.assertIsNotNone(gate.owner)
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
+    def test_direct_start_returns_ready(self):
+        card, _, _ = self._make_card()
+        self.assertEqual({'state': 'ready'}, card.start())
+
 
 if __name__ == '__main__':
     unittest.main()
