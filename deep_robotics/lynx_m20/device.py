@@ -189,7 +189,9 @@ class M20Nodes:
                     "localization": localization},
         )
         message = string_type()
-        message.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
+        # The monitor shows the first 120 characters of a state/odom sample.
+        message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":"))
         self.odom_publisher.publish(message)
 
     def publish_motion_event(self, event: str, **data) -> dict:
