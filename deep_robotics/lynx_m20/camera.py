@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import selectors
 import subprocess
 import threading
@@ -205,7 +206,7 @@ class M20CameraPlugin:
         message = CompressedImage()
         message.header.stamp = self.core.get_clock().now().to_msg()
         message.format = "jpeg"
-        message.data = frame
+        message.data = array("B", frame)
         with self._lock:
             if self._stop.is_set():
                 return
