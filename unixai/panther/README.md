@@ -206,34 +206,53 @@ cards; external vendor/remote-control publishers remain separate authorities.
 ## Controlled mapping and navigation
 
 `controlled_spatial` is a new independent card; existing body, camera and lidar
-cards retain their behavior. It uses the already-running vendor ROS services:
-`/unix_slam/reset`, `set_localization_mode`, `save_map`, `load_map`,
-`get_map_list`, `delete_map`, and Nav2 `/navigate_to_pose`. It does not launch
-another navigation stack or change controller parameters.
+cards retain their behavior. Native map I/O uses `/unix_slam/reset`,
+`set_localization_mode`, `save_map`, `load_map`, `get_map_list` and
+`delete_map`. With `static_map_mode` enabled, a host mode manager switches
+between on-demand SLAM and the fixed `map_server` + AMCL chain. The card does
+not launch Nav2 or change controller parameters.
 
 - `start_mapping(map_name)`: require fresh `/scan` input, reject existing
-  names, reset SLAM and enable mapping. Drive manually using the remote control.
+  names, stop AMCL, start on-demand SLAM and enable mapping. Drive manually
+  using the remote control.
 - `tag_place(name, description)`, `list_tags`, `untag_place(name)`: store
   map-specific semantic tags with fresh map-frame position and yaw (radians).
 - `stop_mapping`: save the native pose graph and map, archive native files and
-  a display occupancy grid, then switch to localization. Failed operations
-  retain an error rather than report a successful save.
-- `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`: unload the active chassis map before deleting it, while preserving map-scoped
-  tags, wait for a fresh pose after loading, and reject deletion of the active
-  map or a map not managed by this card.
+  a display occupancy grid, then switch back to the fixed map and AMCL.
+  Failed operations retain an error rather than report a successful save.
+- `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`:
+  preserve map-scoped tags, reject deletion of the active map, and delete the
+  archived and native files directly when static localization is active.
+  `load_map` prefers the map's `p0` tag, otherwise uses the saved mapping-start
+  pose; it remains `localizing` until fresh TF agrees with that seed.
+- `save_route(route_name, points)`, `list_routes`, `delete_route`: store an
+  ordered bidirectional tag sequence. Only `is_corner` points are mandatory
+  turns; ordinary points are not forced stops. `pass_through` requests a
+  traversed intermediate point without a terminal stop.
+- `start_route(route_name, start_tag, target_tag)`: infer route direction and
+  execute corner segments in order. Reverse travel uses the same route.
 - `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. Tag names match exactly. Nav2 terminal
-  results determine completion; timeout requests cancellation and retains
-  ownership until Nav2 confirms termination.
+  map, fresh localization and live scans. With straight mode enabled, bounded
+  obstacle probes may search a clear side and resume after a stable clear hold;
+  otherwise Nav2 terminal results determine completion. Timeout requests
+  cancellation and retains ownership until the selected executor terminates.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
-- `stop`: release the card's ROS node and scan relay once Nav2 has confirmed
-  that any owned goal has ended. If cancellation is still pending, retry after
-  it finishes. During mapping, use `stop_mapping` to save the active session
-  before stopping the card. `start` recreates the node. Reload the map to
-  verify localization before navigating again.
+- `stop`: release the card's ROS node and scan relay once the selected Nav2 or
+  straight executor has confirmed that any owned goal has ended. If
+  cancellation is still pending, retry after it finishes. During mapping, use
+  `stop_mapping` to save the active session before stopping the card. `start`
+  recreates the node. Reload the map to verify localization before navigating
+  again.
 - `info` / `get_pose`: expose mapping, localization, scan freshness and
   navigation status. No stale pose is used for tagging or navigation.
+
+Static-map mode also requires the host-side EKF, AMCL, map-server and mode
+manager units documented in [`deploy/localization/README.md`](deploy/localization/README.md).
+Those units are packaged in the image for installation. The card sends mode
+switches to the host manager, but it does not install the units. Load the
+selected map through the card and wait for `localization_verified=true` before
+enabling navigation.
 
 Navigation completion verifies Agent Core over HTTPS. For the default loopback
 endpoint, the driver trusts the self-signed certificate at

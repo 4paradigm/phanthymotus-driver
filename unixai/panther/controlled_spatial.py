@@ -7,11 +7,13 @@ or controller configuration changed by the card.
 from __future__ import annotations
 
 from copy import copy
+from dataclasses import dataclass
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import threading
 import time
@@ -30,6 +32,1051 @@ def safe_name(value):
 
 def yaw_of(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+def normalize_angle(angle):
+    """Return an angle in [-pi, pi)."""
+    value = float(angle)
+    if not math.isfinite(value):
+        raise ValueError("angle must be finite")
+    return math.remainder(value, 2 * math.pi)
+
+
+LOCALIZATION_MAX_ERROR_M = 0.25
+LOCALIZATION_MAX_YAW_ERROR_RAD = math.radians(20.0)
+
+
+def pose_matches_localization_seed(pose, seed):
+    """Return whether a live pose is close enough to a requested seed."""
+    try:
+        distance = math.hypot(
+            float(pose["x"]) - float(seed["x"]),
+            float(pose["y"]) - float(seed["y"]),
+        )
+        yaw_error = abs(normalize_angle(
+            float(pose["yaw"]) - float(seed["yaw"])
+        ))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return (
+        math.isfinite(distance)
+        and math.isfinite(yaw_error)
+        and distance <= LOCALIZATION_MAX_ERROR_M
+        and yaw_error <= LOCALIZATION_MAX_YAW_ERROR_RAD
+    )
+
+
+@dataclass(frozen=True)
+class StraightPlan:
+    """Immutable geometry for one straight-line navigation attempt."""
+
+    start_x: float
+    start_y: float
+    target_x: float
+    target_y: float
+    target_yaw: float
+    travel_yaw: float
+    distance_m: float
+
+
+def build_straight_plan(start, target):
+    """Build a straight plan without commanding or mutating the robot."""
+    values = {}
+    for name, source in (("start", start), ("target", target)):
+        for key in ("x", "y", "yaw"):
+            try:
+                value = float(source[key])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name}.{key} must be a finite number") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name}.{key} must be a finite number")
+            values[f"{name}_{key}"] = value
+
+    dx = values["target_x"] - values["start_x"]
+    dy = values["target_y"] - values["start_y"]
+    distance = math.hypot(dx, dy)
+    travel_yaw = (values["start_yaw"] if distance <= 1e-6
+                  else math.atan2(dy, dx))
+    return StraightPlan(
+        start_x=float(values["start_x"]),
+        start_y=float(values["start_y"]),
+        target_x=float(values["target_x"]),
+        target_y=float(values["target_y"]),
+        target_yaw=normalize_angle(values["target_yaw"]),
+        travel_yaw=normalize_angle(travel_yaw),
+        distance_m=distance,
+    )
+
+
+def straight_plan_progress(plan, pose):
+    """Return current along-line progress and angular errors."""
+    pose_x = float(pose["x"])
+    pose_y = float(pose["y"])
+    pose_yaw = normalize_angle(pose["yaw"])
+    if not all(math.isfinite(value) for value in (pose_x, pose_y)):
+        raise ValueError("pose.x and pose.y must be finite")
+
+    dx = plan.target_x - pose_x
+    dy = plan.target_y - pose_y
+    along_track = (
+        math.cos(plan.travel_yaw) * (pose_x - plan.start_x)
+        + math.sin(plan.travel_yaw) * (pose_y - plan.start_y)
+    )
+    cross_track = (
+        -math.sin(plan.travel_yaw) * (pose_x - plan.start_x)
+        + math.cos(plan.travel_yaw) * (pose_y - plan.start_y)
+    )
+    return {
+        "along_track_m": along_track,
+        "remaining_m": math.hypot(dx, dy),
+        "cross_track_m": cross_track,
+        "travel_yaw_error_rad": normalize_angle(plan.travel_yaw - pose_yaw),
+        "final_yaw_error_rad": normalize_angle(plan.target_yaw - pose_yaw),
+    }
+
+
+@dataclass(frozen=True)
+class RoutePoint:
+    """One ordered route reference to a saved map tag."""
+
+    tag_name: str
+    is_corner: bool = False
+    pass_through: bool = False
+
+
+def normalize_route_points(points):
+    """Validate route points from a list or a JSON-encoded list."""
+    if isinstance(points, str):
+        try:
+            points = json.loads(points)
+        except json.JSONDecodeError as exc:
+            raise ValueError("points must be a JSON array") from exc
+    if not isinstance(points, (list, tuple)) or len(points) < 2:
+        raise ValueError("points must contain at least two route points")
+
+    normalized = []
+    seen = set()
+    for index, item in enumerate(points):
+        if isinstance(item, RoutePoint):
+            tag_name = safe_name(item.tag_name)
+            is_corner = item.is_corner
+            pass_through = item.pass_through
+        elif isinstance(item, dict):
+            tag_name = safe_name(item.get("tag_name", ""))
+            is_corner = item.get("is_corner", False)
+            pass_through = item.get("pass_through", False)
+        else:
+            raise ValueError(f"points[{index}] must be an object")
+        if type(is_corner) is not bool:
+            raise ValueError(f"points[{index}].is_corner must be a boolean")
+        if type(pass_through) is not bool:
+            raise ValueError(f"points[{index}].pass_through must be a boolean")
+        if is_corner and pass_through:
+            raise ValueError(
+                f"points[{index}] cannot be both corner and pass_through")
+        if tag_name in seen:
+            raise ValueError(f"duplicate route tag: {tag_name}")
+        seen.add(tag_name)
+        normalized.append(RoutePoint(
+            tag_name=tag_name,
+            is_corner=is_corner,
+            pass_through=pass_through,
+        ))
+    return tuple(normalized)
+
+
+def route_points_payload(points):
+    """Return the stable JSON payload used by the spatial store."""
+    payload = []
+    for point in normalize_route_points(points):
+        item = {
+            "tag_name": point.tag_name,
+            "is_corner": point.is_corner,
+        }
+        if point.pass_through:
+            item["pass_through"] = True
+        payload.append(item)
+    return payload
+
+
+def find_route_index(route, tag_name):
+    """Return the exact route index for a tag name."""
+    for index, point in enumerate(route):
+        if point.tag_name == tag_name:
+            return index
+    raise ValueError(f"tag {tag_name!r} is not part of the route")
+
+
+def plan_route_target_indices(route, start_tag, target_tag):
+    """Return every corner in travel order, followed by the destination.
+
+    The destination is excluded from the intermediate-corner scan. This keeps
+    a corner at the destination terminal instead of treating it as a detour.
+    """
+    route = normalize_route_points(route)
+    start_index = find_route_index(route, start_tag)
+    target_index = find_route_index(route, target_tag)
+    if start_index == target_index:
+        raise ValueError("start_tag and target_tag must be different")
+
+    step = 1 if target_index > start_index else -1
+    targets = [
+        index for index in range(start_index + step, target_index, step)
+        if route[index].is_corner or route[index].pass_through
+    ]
+    targets.append(target_index)
+    return tuple(targets)
+
+
+def route_direction(route, start_tag, target_tag):
+    """Return +1 for route order and -1 for reverse travel."""
+    route = normalize_route_points(route)
+    start_index = find_route_index(route, start_tag)
+    target_index = find_route_index(route, target_tag)
+    if start_index == target_index:
+        raise ValueError("start_tag and target_tag must be different")
+    return 1 if target_index > start_index else -1
+
+
+def build_route_segment_target(route, tags_by_name, target_index,
+                               final_index, direction):
+    """Build a segment target using corner departure or final tag heading."""
+    route = normalize_route_points(route)
+    if direction not in (-1, 1):
+        raise ValueError("route direction must be +1 or -1")
+    if not 0 <= target_index < len(route):
+        raise ValueError("route target index is out of range")
+    target_point = route[target_index]
+    try:
+        target = dict(tags_by_name[target_point.tag_name])
+    except KeyError as exc:
+        raise ValueError(
+            f"route tag {target_point.tag_name!r} is not available") from exc
+    if target_index == final_index:
+        return target
+
+    next_index = target_index + direction
+    if not 0 <= next_index < len(route):
+        raise ValueError("route has no point after an intermediate corner")
+    next_tag_name = route[next_index].tag_name
+    try:
+        next_tag = tags_by_name[next_tag_name]
+    except KeyError as exc:
+        raise ValueError(f"route tag {next_tag_name!r} is not available") from exc
+    dx = float(next_tag["x"]) - float(target["x"])
+    dy = float(next_tag["y"]) - float(target["y"])
+    if not math.isfinite(dx) or not math.isfinite(dy):
+        raise ValueError("route coordinates must be finite")
+    if math.hypot(dx, dy) > 1e-6:
+        target["yaw"] = normalize_angle(math.atan2(dy, dx))
+    return target
+
+
+def straight_nav_settings(config):
+    """Read and validate the low-speed straight-navigation settings."""
+    config = config or {}
+    enabled = config.get("straight_nav_enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError("straight_nav_enabled must be a boolean")
+    local_override_enabled = config.get("straight_nav_local_override_enabled", True)
+    if type(local_override_enabled) is not bool:
+        raise ValueError("straight_nav_local_override_enabled must be a boolean")
+    obstacle_probe_enabled = config.get("straight_nav_obstacle_probe_enabled", False)
+    if type(obstacle_probe_enabled) is not bool:
+        raise ValueError("straight_nav_obstacle_probe_enabled must be a boolean")
+    numeric = {
+        "linear_speed_mps": ("straight_nav_linear_speed_mps", 0.15, 0.01, 0.50),
+        "angular_speed_radps": ("straight_nav_angular_speed_radps", 0.30, 0.05, 1.00),
+        "position_tolerance_m": ("straight_nav_position_tolerance_m", 0.10, 0.02, 0.25),
+        "approach_decel_mps2": (
+            "straight_nav_approach_decel_mps2", 0.12, 0.05, 0.50),
+        "approach_min_speed_mps": (
+            "straight_nav_approach_min_speed_mps", 0.08, 0.03, 0.20),
+        "yaw_tolerance_rad": ("straight_nav_yaw_tolerance_rad", math.radians(2.0),
+                              math.radians(0.5), math.radians(10.0)),
+        "final_settle_s": ("straight_nav_final_settle_s", 0.80, 0.20, 2.00),
+        "pose_timeout_s": ("straight_nav_pose_timeout_s", 0.50, 0.20, 2.00),
+        "costmap_timeout_s": ("straight_nav_costmap_timeout_s", 1.50, 0.30, 5.00),
+        "local_costmap_timeout_s": ("straight_nav_local_costmap_timeout_s", 0.50, 0.20, 2.00),
+        "max_global_cost": ("straight_nav_max_global_cost", 0.0, 0.0, 99.0),
+        "max_local_cost": ("straight_nav_max_local_cost", 0.0, 0.0, 99.0),
+        "obstacle_lookahead_m": ("straight_nav_obstacle_lookahead_m", 1.00, 0.30, 3.00),
+        "obstacle_clear_hold_s": ("straight_nav_obstacle_clear_hold_s", 1.00, 0.20, 5.00),
+        "obstacle_probe_after_s": ("straight_nav_obstacle_probe_after_s", 3.00, 1.00, 10.00),
+        "obstacle_probe_angle_deg": (
+            "straight_nav_obstacle_probe_angle_deg", 30.0, 10.0, 30.0),
+        "obstacle_probe_nudge_m": (
+            "straight_nav_obstacle_probe_nudge_m", 0.35, 0.10, 0.60),
+        "obstacle_probe_hold_m": (
+            "straight_nav_obstacle_probe_hold_m", 0.65, 0.20, 1.20),
+        "obstacle_probe_search_max_m": (
+            "straight_nav_obstacle_probe_search_max_m", 1.20, 0.65, 2.00),
+        "obstacle_probe_speed_mps": (
+            "straight_nav_obstacle_probe_speed_mps", 0.12, 0.05, 0.20),
+        "obstacle_probe_max_heading_error_deg": (
+            "straight_nav_obstacle_probe_max_heading_error_deg", 10.0, 3.0, 15.0),
+        "obstacle_probe_max_cross_track_m": (
+            "straight_nav_obstacle_probe_max_cross_track_m", 0.08, 0.03, 0.12),
+        "max_cross_track_m": ("straight_nav_max_cross_track_m", 0.12, 0.05, 0.25),
+        "tracking_lookahead_m": (
+            "straight_nav_tracking_lookahead_m", 0.65, 0.25, 1.50),
+        "tracking_heading_gain": (
+            "straight_nav_tracking_heading_gain", 0.90, 0.20, 2.00),
+        "tracking_yaw_damping_gain": (
+            "straight_nav_tracking_yaw_damping_gain", 0.25, 0.00, 1.00),
+        "tracking_min_angular_speed_radps": (
+            "straight_nav_tracking_min_angular_speed_radps", 0.03, 0.00, 0.10),
+        "stuck_window_s": ("straight_nav_stuck_window_s", 2.50, 1.00, 5.00),
+        "min_linear_progress_m": ("straight_nav_min_linear_progress_m", 0.03, 0.01, 0.10),
+        "min_yaw_progress_rad": ("straight_nav_min_yaw_progress_rad", math.radians(2.0),
+                                 math.radians(1.0), math.radians(10.0)),
+        "command_rate_hz": ("straight_nav_command_rate_hz", 10.0, 5.0, 20.0),
+        "route_timeout_s": ("straight_nav_route_timeout_s", 600.0, 30.0, 3600.0),
+        "route_start_tolerance_m": ("straight_nav_route_start_tolerance_m", 1.5, 0.1, 3.0),
+    }
+    result = {}
+    for name, (key, default, minimum, maximum) in numeric.items():
+        raw = config.get(key, default)
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be a finite number")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{key} must be a finite number") from exc
+        if not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"{key} must be between {minimum:g} and {maximum:g}")
+        result[name] = value
+
+    raw_retry_limit = config.get("straight_nav_cross_track_retry_limit", 0)
+    if isinstance(raw_retry_limit, bool):
+        raise ValueError("straight_nav_cross_track_retry_limit must be an integer")
+    try:
+        retry_limit = int(raw_retry_limit)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("straight_nav_cross_track_retry_limit must be an integer") from exc
+    if float(raw_retry_limit) != retry_limit or not 0 <= retry_limit <= 5:
+        raise ValueError("straight_nav_cross_track_retry_limit must be between 0 and 5")
+
+    raw_probe_limit = config.get("straight_nav_obstacle_probe_attempt_limit", 2)
+    if isinstance(raw_probe_limit, bool):
+        raise ValueError("straight_nav_obstacle_probe_attempt_limit must be an integer")
+    try:
+        probe_limit = int(raw_probe_limit)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("straight_nav_obstacle_probe_attempt_limit must be an integer") from exc
+    if float(raw_probe_limit) != probe_limit or not 1 <= probe_limit <= 2:
+        raise ValueError("straight_nav_obstacle_probe_attempt_limit must be between 1 and 2")
+
+    topic = str(config.get("straight_nav_cmd_topic", "/cmd_vel_nav")).strip()
+    if not topic.startswith("/") or any(char.isspace() for char in topic):
+        raise ValueError("straight_nav_cmd_topic must be an absolute ROS topic without whitespace")
+    result["cmd_topic"] = topic
+    result["enabled"] = enabled
+    result["local_override_enabled"] = local_override_enabled
+    result["obstacle_probe_enabled"] = obstacle_probe_enabled
+    result["obstacle_probe_angle_rad"] = math.radians(
+        result.pop("obstacle_probe_angle_deg"))
+    result["obstacle_probe_max_heading_error_rad"] = math.radians(
+        result.pop("obstacle_probe_max_heading_error_deg"))
+    result["cross_track_retry_limit"] = retry_limit
+    result["obstacle_probe_attempt_limit"] = probe_limit
+    if result["approach_min_speed_mps"] > result["linear_speed_mps"]:
+        raise ValueError(
+            "straight_nav_approach_min_speed_mps must not exceed "
+            "straight_nav_linear_speed_mps")
+    return result
+
+
+@dataclass(frozen=True)
+class StraightMotion:
+    """One command and state returned by the pure straight-navigation state machine."""
+
+    linear_x: float
+    angular_z: float
+    phase: str
+    reason: str
+    terminal: bool = False
+
+
+class StraightNavigator:
+    """Pure turn-drive-turn state machine; ROS I/O and safety reads stay outside."""
+
+    TERMINAL_PHASES = frozenset(("completed", "failed", "cancelled"))
+
+    def __init__(self, settings, timeout_s=180.0):
+        self.settings = dict(settings)
+        self.timeout_s = float(timeout_s)
+        self.phase = "idle"
+        self.plan = None
+        self.pass_through = False
+        self.deadline = 0.0
+        self.clear_since = None
+        self.failed_reason = ""
+        self._motion_kind = ""
+        self._motion_ref_value = None
+        self._motion_since = 0.0
+        self._last_yaw = None
+        self._yaw_accum = 0.0
+        self.final_settle_since = None
+        self._tracking_last_yaw = None
+        self._tracking_last_time = None
+        self._tracking_yaw_rate = 0.0
+        self.blocked_since = None
+        self.obstacle_probe_attempts = 0
+        self.probe_sides_tried = set()
+        self.probe_side = ""
+        self.probe_heading = None
+        self.probe_origin = None
+        self.probe_hold_origin = None
+        self.probe_hold_distance_used = 0.0
+        self.cross_track_retries = 0
+
+    @staticmethod
+    def _zero(phase, reason, terminal=False):
+        return StraightMotion(0.0, 0.0, phase, reason, terminal)
+
+    def start(self, plan, now=None, pass_through=False):
+        now = time.monotonic() if now is None else float(now)
+        self.plan = plan
+        self.pass_through = bool(pass_through)
+        self.phase = "drive" if self.pass_through else "turn_to_travel"
+        self.deadline = now + self.timeout_s
+        self.clear_since = None
+        self.failed_reason = ""
+        self.final_settle_since = None
+        self._reset_tracking_filter()
+        self.blocked_since = None
+        self.obstacle_probe_attempts = 0
+        self.probe_sides_tried = set()
+        self.probe_side = ""
+        self.probe_heading = None
+        self.probe_origin = None
+        self.probe_hold_origin = None
+        self.probe_hold_distance_used = 0.0
+        self.cross_track_retries = 0
+        self._reset_motion_progress()
+        return self._zero(self.phase, "turning to the straight-line heading")
+
+    def cancel(self):
+        self.phase = "cancelled"
+        self.clear_since = None
+        self.blocked_since = None
+        self.probe_heading = None
+        self.probe_origin = None
+        self.probe_hold_origin = None
+        self.probe_hold_distance_used = 0.0
+        self.failed_reason = "straight navigation cancelled"
+        self.final_settle_since = None
+        self._reset_tracking_filter()
+        self._reset_motion_progress()
+        return self._zero(self.phase, self.failed_reason, terminal=True)
+
+    def _angular(self, error):
+        if abs(error) <= self.settings["yaw_tolerance_rad"]:
+            return 0.0
+        maximum = self.settings["angular_speed_radps"]
+        magnitude = min(maximum, max(min(0.08, maximum), 1.5 * abs(error)))
+        return math.copysign(magnitude, error)
+
+    def _tracking_angular(self, error, yaw_rate):
+        if (abs(error) <= self.settings["yaw_tolerance_rad"]
+                and abs(yaw_rate) <= 0.05):
+            return 0.0
+        command = (
+            self.settings["tracking_heading_gain"] * error
+            - self.settings["tracking_yaw_damping_gain"] * yaw_rate
+        )
+        if command == 0.0 or command * error < 0.0:
+            return 0.0
+        minimum = self.settings["tracking_min_angular_speed_radps"]
+        if abs(command) < minimum:
+            command = math.copysign(minimum, command)
+        maximum = self.settings["angular_speed_radps"]
+        return max(-maximum, min(maximum, command))
+
+    def _approach_speed(self, remaining_m):
+        braking_distance = max(
+            0.0, remaining_m - self.settings["position_tolerance_m"])
+        braking_speed = math.sqrt(
+            2.0 * self.settings["approach_decel_mps2"] * braking_distance)
+        return max(
+            self.settings["approach_min_speed_mps"],
+            min(self.settings["linear_speed_mps"], braking_speed),
+        )
+
+    def _reset_motion_progress(self):
+        self._motion_kind = ""
+        self._motion_ref_value = None
+        self._motion_since = 0.0
+        self._last_yaw = None
+        self._yaw_accum = 0.0
+
+    def _reset_tracking_filter(self):
+        self._tracking_last_yaw = None
+        self._tracking_last_time = None
+        self._tracking_yaw_rate = 0.0
+
+    def _estimate_yaw_rate(self, pose, now):
+        yaw = normalize_angle(pose["yaw"])
+        if self._tracking_last_yaw is None or self._tracking_last_time is None:
+            self._tracking_last_yaw = yaw
+            self._tracking_last_time = now
+            self._tracking_yaw_rate = 0.0
+            return 0.0
+        dt = now - self._tracking_last_time
+        if dt <= 0.0 or dt > 0.5:
+            self._tracking_last_yaw = yaw
+            self._tracking_last_time = now
+            self._tracking_yaw_rate = 0.0
+            return 0.0
+        raw_rate = normalize_angle(yaw - self._tracking_last_yaw) / dt
+        self._tracking_yaw_rate = (
+            0.30 * raw_rate + 0.70 * self._tracking_yaw_rate)
+        self._tracking_last_yaw = yaw
+        self._tracking_last_time = now
+        return self._tracking_yaw_rate
+
+    def _replace_plan_from_pose(self, pose):
+        self.plan = build_straight_plan(
+            pose,
+            {
+                "x": self.plan.target_x,
+                "y": self.plan.target_y,
+                "yaw": self.plan.target_yaw,
+            },
+        )
+        self.clear_since = None
+        self.blocked_since = None
+        self.probe_heading = None
+        self.probe_origin = None
+        self.probe_hold_origin = None
+        self.probe_hold_distance_used = 0.0
+        self.final_settle_since = None
+        self._reset_tracking_filter()
+        self._reset_motion_progress()
+
+    def _start_obstacle_probe(
+            self, pose, probe_left_clear, probe_right_clear,
+            probe_left_clearance_m=0.0, probe_right_clearance_m=0.0):
+        if not self.settings["obstacle_probe_enabled"]:
+            return False
+        if self.obstacle_probe_attempts >= self.settings["obstacle_probe_attempt_limit"]:
+            return False
+        candidates = []
+        if probe_left_clear and "left" not in self.probe_sides_tried:
+            candidates.append((
+                "left",
+                self.settings["obstacle_probe_angle_rad"],
+                float(probe_left_clearance_m),
+            ))
+        if probe_right_clear and "right" not in self.probe_sides_tried:
+            candidates.append((
+                "right",
+                -self.settings["obstacle_probe_angle_rad"],
+                float(probe_right_clearance_m),
+            ))
+        if not candidates:
+            return False
+        candidates.sort(
+            key=lambda item: (
+                -item[2],
+                abs(normalize_angle(
+                    pose["yaw"] + item[1] - self.plan.travel_yaw)),
+            )
+        )
+        self.probe_side, offset, _ = candidates[0]
+        self.probe_heading = normalize_angle(pose["yaw"] + offset)
+        self.probe_origin = None
+        self.probe_hold_origin = None
+        self.probe_hold_distance_used = 0.0
+        self.obstacle_probe_attempts += 1
+        self.probe_sides_tried.add(self.probe_side)
+        self.phase = "probe_turn"
+        self._reset_motion_progress()
+        return True
+
+    def _motion_failure(self, pose, progress, linear_x, angular_z, now):
+        moving_linearly = abs(linear_x) > 1e-6
+        moving_angularly = abs(angular_z) > 1e-6
+        if not moving_linearly and not moving_angularly:
+            self._reset_motion_progress()
+            return ""
+        kind = "linear" if moving_linearly else "yaw"
+        if kind != self._motion_kind or self._motion_ref_value is None:
+            self._motion_kind = kind
+            self._motion_ref_value = progress["along_track_m"]
+            self._motion_since = now
+            self._last_yaw = pose["yaw"]
+            self._yaw_accum = 0.0
+            return ""
+
+        if kind == "linear":
+            moved = progress["along_track_m"] - self._motion_ref_value
+            if moved >= self.settings["min_linear_progress_m"]:
+                self._motion_ref_value = progress["along_track_m"]
+                self._motion_since = now
+                return ""
+            if now - self._motion_since >= self.settings["stuck_window_s"]:
+                return (
+                    f"commanded forward motion for {now - self._motion_since:.1f}s "
+                    f"but moved only {moved:.3f} m"
+                )
+            return ""
+
+        self._yaw_accum += normalize_angle(pose["yaw"] - self._last_yaw)
+        self._last_yaw = pose["yaw"]
+        if abs(self._yaw_accum) >= self.settings["min_yaw_progress_rad"]:
+            self._motion_ref_value = progress["along_track_m"]
+            self._motion_since = now
+            self._yaw_accum = 0.0
+            return ""
+        if now - self._motion_since >= self.settings["stuck_window_s"]:
+            return (
+                f"commanded rotation for {now - self._motion_since:.1f}s "
+                f"but measured only {abs(self._yaw_accum):.3f} rad"
+            )
+        return ""
+
+    def _finalize(self, result, pose, progress, now):
+        if result.terminal:
+            self._reset_motion_progress()
+            return result
+        failure = self._motion_failure(
+            pose, progress, result.linear_x, result.angular_z, now)
+        if not failure:
+            return result
+        self.phase = "failed"
+        self.failed_reason = failure
+        self._reset_motion_progress()
+        return self._zero(self.phase, failure, terminal=True)
+
+    def tick(self, pose, *, pose_age_s, costmap_age_s,
+             rotation_clear, segment_clear, now=None,
+             probe_left_clear=False, probe_right_clear=False,
+             probe_left_clearance_m=0.0, probe_right_clearance_m=0.0,
+             rejoin_clear=True):
+        now = time.monotonic() if now is None else float(now)
+        if self.plan is None or self.phase == "idle":
+            return self._zero("idle", "straight navigation is not active")
+        if self.phase in self.TERMINAL_PHASES:
+            return self._zero(self.phase, self.failed_reason or self.phase, terminal=True)
+        if now >= self.deadline:
+            self.phase = "failed"
+            self.failed_reason = f"straight navigation exceeded {self.timeout_s:.1f}s"
+            return self._zero(self.phase, self.failed_reason, terminal=True)
+
+        try:
+            pose_age_s = float(pose_age_s)
+            costmap_age_s = float(costmap_age_s)
+        except (TypeError, ValueError, OverflowError):
+            return self._zero("wait_for_safety", "invalid safety timestamps")
+        if (pose is None or not math.isfinite(pose_age_s)
+                or pose_age_s > self.settings["pose_timeout_s"]):
+            return self._zero("wait_for_pose", "fresh map-frame pose is unavailable")
+        if (not math.isfinite(costmap_age_s)
+                or costmap_age_s > self.settings["costmap_timeout_s"]):
+            return self._zero("wait_for_costmap", "fresh global costmap is unavailable")
+
+        try:
+            progress = straight_plan_progress(self.plan, pose)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return self._zero("wait_for_pose", "map-frame pose is invalid")
+
+        def done(result):
+            return self._finalize(result, pose, progress, now)
+
+        def guard_cross_track():
+            cross_track = abs(progress["cross_track_m"])
+            if cross_track <= self.settings["max_cross_track_m"]:
+                return None
+            retry_limit = self.settings["cross_track_retry_limit"]
+            # Rebuild only for a marginal excursion. A large error more
+            # likely means localization drift or an unsafe actual offset.
+            retry_window = 1.25 * self.settings["max_cross_track_m"]
+            if (self.cross_track_retries < retry_limit
+                    and cross_track <= retry_window):
+                self.cross_track_retries += 1
+                excessive = progress["cross_track_m"]
+                self._replace_plan_from_pose(pose)
+                self.phase = "turn_to_travel"
+                return done(self._zero(
+                    self.phase,
+                    f"cross-track error {excessive:+.3f} m exceeded "
+                    f"{self.settings['max_cross_track_m']:.3f} m; "
+                    f"stopped and rebuilt the path from the current pose",
+                ))
+            self.phase = "failed"
+            self.failed_reason = (
+                f"straight-line cross-track error {progress['cross_track_m']:+.3f} m "
+                f"exceeded {self.settings['max_cross_track_m']:.3f} m")
+            return done(self._zero(
+                self.phase, self.failed_reason, terminal=True))
+
+        if self.phase == "turn_to_travel":
+            if not rotation_clear:
+                return done(self._zero(
+                    "wait_for_rotation", "rotation sweep is not confirmed clear"))
+            angular = self._angular(progress["travel_yaw_error_rad"])
+            if angular == 0.0:
+                self._reset_tracking_filter()
+                self.phase = "drive"
+                return done(self._zero(self.phase, "aligned with the straight path"))
+            return done(StraightMotion(
+                0.0, angular, self.phase,
+                f"aligning with straight path: {progress['travel_yaw_error_rad']:+.3f} rad",
+            ))
+
+        if self.phase == "wait_for_clear":
+            guard_result = guard_cross_track()
+            if guard_result is not None:
+                return guard_result
+            if not segment_clear:
+                self.clear_since = None
+                if self.blocked_since is None:
+                    self.blocked_since = now
+                blocked_for_s = now - self.blocked_since
+                if (blocked_for_s >= self.settings["obstacle_probe_after_s"]
+                        and self._start_obstacle_probe(
+                            pose,
+                            probe_left_clear,
+                            probe_right_clear,
+                            probe_left_clearance_m,
+                            probe_right_clearance_m,
+                        )):
+                    return done(self._zero(
+                        self.phase,
+                        f"path stayed blocked for {blocked_for_s:.1f}s; "
+                        f"probing {self.probe_side} corridor",
+                    ))
+                return done(self._zero(
+                    self.phase, "path is blocked; waiting for clear space"))
+            self.clear_since = now if self.clear_since is None else self.clear_since
+            self.blocked_since = None
+            if now - self.clear_since < self.settings["obstacle_clear_hold_s"]:
+                return done(self._zero(
+                    self.phase,
+                    "path is clear; confirming stability before resuming",
+                ))
+            self.phase = "drive"
+            self.clear_since = None
+            self.obstacle_probe_attempts = 0
+            self.probe_sides_tried.clear()
+            self._reset_tracking_filter()
+            return done(self._zero(
+                self.phase, "path remained clear; resuming straight motion"))
+
+        if self.phase == "probe_turn":
+            if not rotation_clear:
+                return done(self._zero(
+                    self.phase, "probe rotation sweep is not confirmed clear"))
+            error = normalize_angle(self.probe_heading - pose["yaw"])
+            angular = self._angular(error)
+            if angular == 0.0:
+                self.phase = "probe_drive"
+                if self.probe_origin is None:
+                    self.probe_origin = {"x": pose["x"], "y": pose["y"]}
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} probe corridor clear; starting a short nudge",
+                ))
+            return done(StraightMotion(
+                0.0,
+                angular,
+                self.phase,
+                f"turning to {self.probe_side} probe heading: {error:+.3f} rad",
+            ))
+
+        if self.phase == "probe_drive":
+            if self.probe_origin is None:
+                self.phase = "failed"
+                self.failed_reason = "obstacle probe origin is unavailable"
+                return done(self._zero(
+                    self.phase, self.failed_reason, terminal=True))
+            probe_dx = pose["x"] - self.probe_origin["x"]
+            probe_dy = pose["y"] - self.probe_origin["y"]
+            nudge_progress = (
+                math.cos(self.probe_heading) * probe_dx
+                + math.sin(self.probe_heading) * probe_dy
+            )
+            probe_cross_track = (
+                -math.sin(self.probe_heading) * probe_dx
+                + math.cos(self.probe_heading) * probe_dy
+            )
+            remaining = math.hypot(
+                self.plan.target_x - pose["x"],
+                self.plan.target_y - pose["y"],
+            )
+            if remaining <= self.settings["position_tolerance_m"]:
+                self._replace_plan_from_pose(pose)
+                self.phase = "turn_to_final"
+                return done(self._zero(
+                    self.phase,
+                    "obstacle probe reached the target tolerance; stopping the nudge",
+                ))
+            if abs(probe_cross_track) > self.settings["obstacle_probe_max_cross_track_m"]:
+                self._replace_plan_from_pose(pose)
+                self.phase = "wait_for_clear"
+                self.blocked_since = now
+                self.probe_origin = None
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} probe lateral error "
+                    f"{probe_cross_track:+.3f} m exceeded "
+                    f"{self.settings['obstacle_probe_max_cross_track_m']:.3f} m; stopping",
+                ))
+            if not segment_clear:
+                self._replace_plan_from_pose(pose)
+                self.phase = "wait_for_clear"
+                self.blocked_since = now
+                self.probe_origin = None
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} probe corridor became blocked; stopping",
+                ))
+            if nudge_progress >= self.settings["obstacle_probe_nudge_m"]:
+                self.probe_hold_origin = {"x": pose["x"], "y": pose["y"]}
+                self.probe_hold_distance_used = 0.0
+                self.phase = "probe_hold"
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    "obstacle probe nudge completed; holding the side corridor",
+                ))
+            error = normalize_angle(self.probe_heading - pose["yaw"])
+            if abs(error) > self.settings["obstacle_probe_max_heading_error_rad"]:
+                self.phase = "probe_turn"
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} probe heading drifted by {error:+.3f} rad; stopping to realign",
+                ))
+            return done(StraightMotion(
+                self.settings["obstacle_probe_speed_mps"],
+                self._angular(error),
+                self.phase,
+                f"{self.probe_side} probe nudge: "
+                f"{nudge_progress:.2f}/{self.settings['obstacle_probe_nudge_m']:.2f} m",
+            ))
+
+        if self.phase == "probe_hold":
+            if self.probe_hold_origin is None:
+                self.phase = "failed"
+                self.failed_reason = "obstacle probe hold origin is unavailable"
+                return done(self._zero(
+                    self.phase, self.failed_reason, terminal=True))
+            if not segment_clear:
+                self.phase = "wait_for_clear"
+                self.blocked_since = now
+                self.probe_origin = None
+                self.probe_hold_origin = None
+                self.probe_hold_distance_used = 0.0
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} hold corridor became blocked; stopping",
+                ))
+            hold_dx = pose["x"] - self.probe_hold_origin["x"]
+            hold_dy = pose["y"] - self.probe_hold_origin["y"]
+            hold_progress = (
+                math.cos(self.probe_heading) * hold_dx
+                + math.sin(self.probe_heading) * hold_dy
+            )
+            hold_cross_track = (
+                -math.sin(self.probe_heading) * hold_dx
+                + math.cos(self.probe_heading) * hold_dy
+            )
+            if abs(hold_cross_track) > self.settings["obstacle_probe_max_cross_track_m"]:
+                self._replace_plan_from_pose(pose)
+                self.phase = "wait_for_clear"
+                self.blocked_since = now
+                self.probe_origin = None
+                self.probe_hold_origin = None
+                self.probe_hold_distance_used = 0.0
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} hold lateral error "
+                    f"{hold_cross_track:+.3f} m exceeded "
+                    f"{self.settings['obstacle_probe_max_cross_track_m']:.3f} m; stopping",
+                ))
+            if hold_progress >= self.settings["obstacle_probe_hold_m"]:
+                if not rejoin_clear:
+                    next_search_distance = (
+                        self.probe_hold_distance_used
+                        + self.settings["obstacle_probe_hold_m"]
+                    )
+                    if next_search_distance <= self.settings["obstacle_probe_search_max_m"]:
+                        self.probe_hold_distance_used = next_search_distance
+                        self.probe_hold_origin = {
+                            "x": pose["x"],
+                            "y": pose["y"],
+                        }
+                        self._reset_motion_progress()
+                        return done(self._zero(
+                            self.phase,
+                            "rejoin corridor is blocked; continuing side search",
+                        ))
+                    self._replace_plan_from_pose(pose)
+                    self.phase = "wait_for_clear"
+                    self.blocked_since = now
+                    self.probe_origin = None
+                    self.probe_hold_origin = None
+                    self.probe_hold_distance_used = 0.0
+                    self._reset_motion_progress()
+                    return done(self._zero(
+                        self.phase,
+                        "side hold completed but original target corridor is still blocked",
+                    ))
+                self._replace_plan_from_pose(pose)
+                if self.plan.distance_m <= self.settings["position_tolerance_m"]:
+                    self.phase = "turn_to_final"
+                else:
+                    self.phase = "turn_to_travel"
+                return done(self._zero(
+                    self.phase,
+                    "side hold completed; rejoin corridor is clear",
+                ))
+            error = normalize_angle(self.probe_heading - pose["yaw"])
+            if abs(error) > self.settings["obstacle_probe_max_heading_error_rad"]:
+                self._replace_plan_from_pose(pose)
+                self.phase = "wait_for_clear"
+                self.blocked_since = now
+                self.probe_origin = None
+                self.probe_hold_origin = None
+                self.probe_hold_distance_used = 0.0
+                self._reset_motion_progress()
+                return done(self._zero(
+                    self.phase,
+                    f"{self.probe_side} hold heading drifted by {error:+.3f} rad; stopping",
+                ))
+            return done(StraightMotion(
+                self.settings["obstacle_probe_speed_mps"],
+                self._angular(error),
+                self.phase,
+                f"{self.probe_side} hold: "
+                f"{hold_progress:.2f}/{self.settings['obstacle_probe_hold_m']:.2f} m",
+            ))
+
+        if self.phase == "drive":
+            if progress["along_track_m"] > self.plan.distance_m + self.settings["position_tolerance_m"]:
+                self.phase = "failed"
+                self.failed_reason = "straight-line target was overshot"
+                return done(self._zero(
+                    self.phase, self.failed_reason, terminal=True))
+            guard_result = guard_cross_track()
+            if guard_result is not None:
+                return guard_result
+            if not segment_clear:
+                self.phase = "wait_for_clear"
+                self.clear_since = None
+                self.blocked_since = now
+                self.obstacle_probe_attempts = 0
+                self.probe_sides_tried.clear()
+                return done(self._zero(self.phase, "path became blocked; stopping"))
+            if progress["remaining_m"] <= self.settings["position_tolerance_m"]:
+                if self.pass_through:
+                    self.phase = "completed"
+                    self.failed_reason = "pass-through waypoint reached"
+                    return done(self._zero(
+                        self.phase, self.failed_reason, terminal=True))
+                self.phase = "turn_to_final"
+                return done(self._zero(self.phase, "straight segment complete"))
+            # Feed lateral displacement back into the heading target.  Heading
+            # error alone cannot recover a robot that is parallel to, but
+            # offset from, the planned line.
+            cross_track = progress["cross_track_m"]
+            tracking_yaw = normalize_angle(
+                self.plan.travel_yaw
+                - math.atan2(
+                    cross_track,
+                    max(
+                        self.settings["tracking_lookahead_m"],
+                        self.settings["linear_speed_mps"],
+                    ),
+                )
+            )
+            base_heading_error = progress["travel_yaw_error_rad"]
+            if abs(base_heading_error) > math.radians(30.0):
+                self.phase = "turn_to_travel"
+                return done(self._zero(
+                    self.phase,
+                    f"straight-line heading drifted by {base_heading_error:+.3f} rad; stopping to realign",
+                ))
+            heading_error = normalize_angle(tracking_yaw - pose["yaw"])
+            yaw_rate = self._estimate_yaw_rate(pose, now)
+            return done(StraightMotion(
+                self._approach_speed(progress["remaining_m"]),
+                self._tracking_angular(heading_error, yaw_rate),
+                self.phase,
+                f"driving straight; {progress['remaining_m']:.2f} m remaining",
+            ))
+
+        if self.phase == "turn_to_final":
+            if not rotation_clear:
+                return done(self._zero(
+                    "wait_for_rotation", "final rotation sweep is not clear"))
+            angular = self._angular(progress["final_yaw_error_rad"])
+            if angular != 0.0:
+                self.final_settle_since = None
+                return done(StraightMotion(
+                    0.0, angular, self.phase,
+                    f"aligning final yaw: {progress['final_yaw_error_rad']:+.3f} rad",
+                ))
+            self.phase = "settle_final"
+            self.final_settle_since = now
+            return done(self._zero(
+                self.phase,
+                "final yaw is within tolerance; settling",
+            ))
+
+        if self.phase == "settle_final":
+            if abs(progress["final_yaw_error_rad"]) > self.settings["yaw_tolerance_rad"]:
+                self.phase = "turn_to_final"
+                self.final_settle_since = None
+                return done(self._zero(
+                    self.phase,
+                    "final yaw moved outside tolerance; correcting",
+                ))
+            if now - self.final_settle_since < self.settings["final_settle_s"]:
+                return done(self._zero(
+                    self.phase,
+                    "final yaw stable; waiting for settle hold",
+                ))
+            self.phase = "completed"
+            self.failed_reason = "straight navigation completed"
+            return done(self._zero(
+                self.phase, self.failed_reason, terminal=True))
+
+        unsupported = self.phase
+        self.phase = "failed"
+        self.failed_reason = f"unsupported straight-navigation phase: {unsupported}"
+        return self._zero(self.phase, self.failed_reason, terminal=True)
+
+
+def costmap_cost_at(message, x, y):
+    """Return one costmap cell as (cost, reason)."""
+    info = message.info
+    try:
+        width = int(info.width)
+        height = int(info.height)
+    except (TypeError, ValueError, OverflowError):
+        return None, "invalid_costmap_dimensions"
+    if width <= 0 or height <= 0 or len(message.data) < width * height:
+        return None, "invalid_costmap_dimensions"
+    resolution = float(info.resolution)
+    if not math.isfinite(resolution) or resolution <= 0.0:
+        return None, "invalid_costmap_resolution"
+    x = float(x)
+    y = float(y)
+    if not math.isfinite(x) or not math.isfinite(y):
+        return None, "invalid_costmap_query"
+    col = math.floor((x - info.origin.position.x) / resolution)
+    row = math.floor((y - info.origin.position.y) / resolution)
+    if not (0 <= col < width and 0 <= row < height):
+        return None, "outside_costmap"
+    return int(message.data[row * width + col]), ""
 
 
 def filter_body_returns(scan, base_from_laser, box):
@@ -72,7 +1119,18 @@ class SpatialStore:
                 CREATE TABLE IF NOT EXISTS map_start_poses (
                     map_name TEXT PRIMARY KEY,
                     x REAL NOT NULL, y REAL NOT NULL, yaw REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS routes (
+                    name TEXT NOT NULL,
+                    map_name TEXT NOT NULL,
+                    points_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(name, map_name));
             """)
+
+    def close(self):
+        with self.lock:
+            self.conn.close()
 
     def maps(self):
         with self.lock:
@@ -88,6 +1146,74 @@ class SpatialStore:
             row = self.conn.execute(
                 "SELECT x,y,yaw FROM map_start_poses WHERE map_name=?", (name,)).fetchone()
             return dict(row) if row is not None else None
+
+    @staticmethod
+    def _route_row(row):
+        if row is None:
+            return None
+        try:
+            points = normalize_route_points(row["points_json"])
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Stored route {row['name']!r} is invalid") from exc
+        return {
+            "name": row["name"],
+            "map_name": row["map_name"],
+            "points": route_points_payload(points),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def routes(self, map_name):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM routes WHERE map_name=? ORDER BY name",
+                (map_name,),
+            ).fetchall()
+            return [self._route_row(row) for row in rows]
+
+    def route(self, name, map_name):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM routes WHERE name=? AND map_name=?",
+                (name, map_name),
+            ).fetchone()
+            return self._route_row(row)
+
+    def save_route(self, name, map_name, points):
+        name = safe_name(name)
+        map_name = safe_name(map_name)
+        payload = json.dumps(
+            route_points_payload(points),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        now = time.time()
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT created_at FROM routes WHERE name=? AND map_name=?",
+                (name, map_name),
+            ).fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO routes "
+                    "(name,map_name,points_json,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (name, map_name, payload, now, now),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE routes SET points_json=?,updated_at=? "
+                    "WHERE name=? AND map_name=?",
+                    (payload, now, name, map_name),
+                )
+            return self.route(name, map_name)
+
+    def delete_route(self, name, map_name):
+        with self.lock, self.conn:
+            return self.conn.execute(
+                "DELETE FROM routes WHERE name=? AND map_name=?",
+                (safe_name(name), safe_name(map_name)),
+            ).rowcount
 
     def save_map(self, name, path, start_pose=None):
         with self.lock, self.conn:
@@ -107,6 +1233,7 @@ class SpatialStore:
 
     def delete(self, name):
         with self.lock, self.conn:
+            self.conn.execute("DELETE FROM routes WHERE map_name=?", (name,))
             self.conn.execute("DELETE FROM poi WHERE map_name=?", (name,))
             self.conn.execute("DELETE FROM map_start_poses WHERE map_name=?", (name,))
             self.conn.execute("DELETE FROM maps WHERE name=?", (name,))
@@ -119,6 +1246,10 @@ class ControlledSpatialPlugin:
         'list_maps': [], 'load_map': ['map_name'], 'unload_map': [], 'delete_map': ['map_name'],
         'tag_place': ['name', 'description'], 'untag_place': ['name'], 'list_tags': [],
         'navigate_to_tag': ['tag_name'], 'navigate_to_pose': ['x', 'y', 'yaw'],
+        'check_straight_path': ['tag_name'],
+        'save_route': ['route_name', 'points'], 'list_routes': [],
+        'delete_route': ['route_name'],
+        'start_route': ['route_name', 'start_tag', 'target_tag'],
         'stop_nav': [], 'get_pose': [],
     }
 
@@ -126,6 +1257,29 @@ class ControlledSpatialPlugin:
         self.config = config
         self.namespace = namespace
         self.executor = executor
+        self.static_map_mode = config.get('static_map_mode', False)
+        if type(self.static_map_mode) is not bool:
+            raise ValueError('static_map_mode must be a boolean')
+        self.static_map_name = (
+            safe_name(config.get('static_map_name', ''))
+            if self.static_map_mode else None
+        )
+        if self.static_map_mode and not self.static_map_name:
+            raise ValueError('static_map_name is required in static_map_mode')
+        self.localization_manager_socket = Path(config.get(
+            'localization_manager_socket',
+            '/opt/phanthy-motus/data/localization_control/control.sock'))
+        self.localization_state_file = Path(config.get(
+            'localization_state_file',
+            '/opt/phanthy-motus/data/localization_control/state.json'))
+        if self.static_map_mode:
+            try:
+                state = json.loads(self.localization_state_file.read_text(encoding='utf-8'))
+                state_map = state.get('map_name')
+                if state.get('mode') == 'static' and state_map:
+                    self.static_map_name = safe_name(state_map)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
         self.root = Path(config.get('native_slam_pcd_dir', '/opt/phanthy-motus/data/maps'))
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = SpatialStore(config.get('native_slam_db_path', '/opt/phanthy-motus/data/controlled_spatial.db'))
@@ -142,6 +1296,7 @@ class ControlledSpatialPlugin:
         self.pose_stamp_after = 0.0
         self.pose_stamp = 0.0
         self.localization_verified = False
+        self.localization_target = None
         self.mapping_start_pose = None
         self.scan_received = 0.0
         self.scan_frames = 0
@@ -158,6 +1313,13 @@ class ControlledSpatialPlugin:
                 raise ValueError('self_filter_box_m must be [xmin, xmax, ymin, ymax] in base_frame')
         self.grid = None
         self.grid_received = 0.0
+        self.global_costmap = None
+        self.global_costmap_received = 0.0
+        self.local_costmap = None
+        self.local_costmap_received = 0.0
+        self.straight_cmd_pub = None
+        self.twist_type = None
+        self.straight_settings = straight_nav_settings(self.config)
         self.nav = None
         self.last_navigation = None
         self.last_error = ''
@@ -166,14 +1328,32 @@ class ControlledSpatialPlugin:
 
     def get_tool(self):
         props = {'action': {'type': 'string', 'enum': list(self.ACTION_PARAMS)},
-                 **{key: {'type': 'string'} for key in ('map_name', 'name', 'tag_name', 'description')},
-                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')}}
+                 **{key: {'type': 'string'} for key in (
+                     'map_name', 'name', 'tag_name', 'description',
+                     'route_name', 'start_tag', 'target_tag')},
+                 **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')},
+                 'points': {
+                     'type': 'array',
+                     'minItems': 2,
+                     'items': {
+                         'type': 'object',
+                         'properties': {
+                             'tag_name': {'type': 'string'},
+                             'is_corner': {'type': 'boolean'},
+                             'pass_through': {'type': 'boolean'},
+                         },
+                         'required': ['tag_name'],
+                         'additionalProperties': False,
+                     },
+                 }}
         return {'name': 'controlled_spatial', 'type': 'actuator', 'multiInstance': False,
-                'description': 'Panther controlled SLAM: map manually and tag places. Load a map by name from its saved mapping start position and heading, then unload it before deleting it. Navigation yaw is in radians.',
+                'description': 'Panther controlled SLAM: map manually and tag places. Routes store ordered tag references with marked corners and execute the required straight segments in one action. Navigation yaw is in radians.',
                 'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
                     'additionalProperties': False, 'x-resource': 'base',
-                    'x-completion': {'actions': ['navigate_to_tag', 'navigate_to_pose'],
-                                     'timeout': self.config.get('navigation_timeout_s', 180) + 15},
+                    'x-completion': {'actions': [
+                                         'navigate_to_tag', 'navigate_to_pose',
+                                         'start_route'],
+                                     'timeout': int(self.straight_settings['route_timeout_s']) + 15},
                     'x-hooks': {'on_interrupt_motion': {'action': 'stop_nav'},
                                 'on_interrupt_all': {'action': 'stop_nav'}},
                     'x-action-params': {a: {'params': p} for a, p in self.ACTION_PARAMS.items()}}}
@@ -185,13 +1365,21 @@ class ControlledSpatialPlugin:
             except Exception:
                 self._stop_ros()
                 raise
+            if self.static_map_mode:
+                with self.lock:
+                    self.active_map = self.static_map_name
+                    self.mapping = False
+                    self.localization_verified = False
+                    self.localization_target = None
+                    self.mapping_start_pose = None
+                    self.localized_after = time.monotonic()
 
     def _start_ros(self):
         from rclpy.node import Node
         from rclpy.callback_groups import ReentrantCallbackGroup
         from rclpy.action import ActionClient
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
         from nav_msgs.msg import OccupancyGrid
         from sensor_msgs.msg import LaserScan
         from nav2_msgs.action import NavigateToPose
@@ -201,6 +1389,7 @@ class ControlledSpatialPlugin:
         source = self.config.get('single_lidar_topic', '')
         if source == '/scan':
             raise ValueError('single_lidar_topic must differ from /scan')
+        straight_settings = self.straight_settings
         node = self.node = Node('panther_controlled_spatial')
 
         def while_active(callback):
@@ -225,6 +1414,9 @@ class ControlledSpatialPlugin:
         self.node.create_subscription(PoseWithCovarianceStamped, '/pose', while_active(self._pose), 10, callback_group=group)
         self.initial_pose_type = PoseWithCovarianceStamped
         self.initial_pose_pub = self.node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+        self.twist_type = Twist
+        self.straight_cmd_pub = self.node.create_publisher(
+            Twist, straight_settings["cmd_topic"], 10)
         from rclpy.qos import qos_profile_sensor_data
         self.node.create_subscription(LaserScan, '/scan', while_active(self._scan), qos_profile_sensor_data, callback_group=group)
         self.scan_relay = None
@@ -239,6 +1431,13 @@ class ControlledSpatialPlugin:
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(OccupancyGrid, '/map', while_active(self._grid), qos, callback_group=group)
+        # The global costmap already includes robot_radius and inflation_radius.
+        self.node.create_subscription(
+            OccupancyGrid, '/global_costmap/costmap',
+            while_active(self._global_costmap), qos, callback_group=group)
+        self.node.create_subscription(
+            OccupancyGrid, '/local_costmap/costmap',
+            while_active(self._local_costmap), qos, callback_group=group)
         self.client = ActionClient(self.node, NavigateToPose, self.config.get('navigation_action', '/navigate_to_pose'), callback_group=group)
         navigator_state_service = self.config.get('navigator_state_service')
         if navigator_state_service:
@@ -268,7 +1467,7 @@ class ControlledSpatialPlugin:
         if result['state'] != 'idle':
             if not self._wait_until(lambda: self.nav is None, timeout=3):
                 return {**result, 'error': result.get('error') or
-                        'Waiting for Nav2 to finish canceling. Retry stop when navigation ends.'}
+                        'Waiting for navigation to finish canceling. Retry stop when navigation ends.'}
         self._stop_ros()
         return {'state': 'idle'}
 
@@ -278,7 +1477,9 @@ class ControlledSpatialPlugin:
             if node is None:
                 return
             self.pose = self.pose_source = self.grid = None
+            self.global_costmap = self.local_costmap = None
             self.pose_received = self.pose_stamp = self.grid_received = 0.0
+            self.global_costmap_received = self.local_costmap_received = 0.0
             self.scan_received = self.external_scan_received = 0.0
             self.scan_frame = self.input_scan_frame = None
             self.scan_filter_error = ''
@@ -292,9 +1493,394 @@ class ControlledSpatialPlugin:
         finally:
             node.destroy_node()
             self.client = self.scan_relay = self.initial_pose_pub = None
+            self.straight_cmd_pub = self.twist_type = None
             self.tf_listener = self.tf_buffer = None
             self.services = {}
         # The map display and later starts still share the persistent store.
+
+    def _publish_straight_cmd(self, linear_x, angular_z):
+        """Publish one straight-nav command without deciding whether it is safe."""
+        publisher = self.straight_cmd_pub
+        twist_type = self.twist_type
+        if publisher is None or twist_type is None:
+            return False
+        values = (linear_x, angular_z)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(float(value)) for value in values):
+            raise ValueError("straight-nav velocity values must be finite numbers")
+        linear_x = float(linear_x)
+        angular_z = float(angular_z)
+        if linear_x < 0.0:
+            raise ValueError("straight-nav reverse motion is disabled")
+        if linear_x > self.straight_settings["linear_speed_mps"] + 1e-9:
+            raise ValueError("straight-nav linear speed exceeds the configured limit")
+        if abs(angular_z) > self.straight_settings["angular_speed_radps"] + 1e-9:
+            raise ValueError("straight-nav angular speed exceeds the configured limit")
+        message = twist_type()
+        message.linear.x = linear_x
+        message.angular.z = angular_z
+        publisher.publish(message)
+        return True
+
+    def _stop_straight_cmd(self):
+        """Publish an explicit zero without changing navigation state."""
+        return self._publish_straight_cmd(0.0, 0.0)
+
+    def _publish_straight_stop_hold(self, duration_s=0.8):
+        """Repeat zero long enough for the velocity smoother to consume it."""
+        deadline = time.monotonic() + max(0.0, float(duration_s))
+        while self.node is not None and time.monotonic() < deadline:
+            self._stop_straight_cmd()
+            time.sleep(0.05)
+
+    def _start_straight_executor(self, target, plan):
+        """Start the internal straight executor without exposing a new tool action."""
+        if self.node is None:
+            raise RuntimeError('Start controlled_spatial before straight navigation')
+        if self.straight_cmd_pub is None or self.twist_type is None:
+            raise RuntimeError('Straight command publisher is unavailable')
+        with self.lock:
+            if self.nav:
+                raise RuntimeError('Navigation is already active')
+            action_id = str(uuid.uuid4())
+            navigator = StraightNavigator(
+                self.straight_settings,
+                timeout_s=self.config.get('navigation_timeout_s', 180),
+            )
+            cancel_event = threading.Event()
+            nav = {
+                'action_id': action_id,
+                'target': dict(target),
+                'state': 'starting',
+                'mode': 'straight',
+                'phase': 'turn_to_travel',
+                'reason': '',
+                'started': time.monotonic(),
+                'cancel_event': cancel_event,
+                'navigator': navigator,
+                'plan': plan,
+            }
+            thread = threading.Thread(
+                target=self._run_straight_nav,
+                args=(nav, plan),
+                daemon=True,
+                name='panther-straight-nav',
+            )
+            nav['thread'] = thread
+            self.nav = nav
+            try:
+                thread.start()
+            except Exception:
+                self.nav = None
+                raise
+        return {
+            'status': 'accepted',
+            'action_id': action_id,
+            'target': dict(target),
+            'mode': 'straight',
+        }
+
+    def _start_route_executor(self, route_name, route, target_indices,
+                              direction, start_tag, target_tag, tags_by_name):
+        """Start one route action without creating one action per segment."""
+        if self.node is None:
+            raise RuntimeError('Start controlled_spatial before route navigation')
+        if self.straight_cmd_pub is None or self.twist_type is None:
+            raise RuntimeError('Straight command publisher is unavailable')
+        route = normalize_route_points(route)
+        target_indices = tuple(int(index) for index in target_indices)
+        if not target_indices:
+            raise ValueError('route target sequence is empty')
+        final_index = target_indices[-1]
+        target_names = [route[index].tag_name for index in target_indices]
+        with self.lock:
+            if self.nav:
+                raise RuntimeError('Navigation is already active')
+            action_id = str(uuid.uuid4())
+            cancel_event = threading.Event()
+            nav = {
+                'action_id': action_id,
+                'target': dict(target_tag),
+                'state': 'starting',
+                'mode': 'route',
+                'phase': 'starting_route',
+                'reason': '',
+                'started': time.monotonic(),
+                'cancel_event': cancel_event,
+                'route_name': route_name,
+                'route': route,
+                'route_target_indices': target_indices,
+                'route_target_names': target_names,
+                'route_direction': direction,
+                'route_final_index': final_index,
+                'route_start_tag': start_tag,
+                'route_target_tag': target_tag,
+                'route_completed': [],
+                'route_segment_index': 0,
+                'route_tags': {name: dict(tag) for name, tag in tags_by_name.items()},
+                'navigator': None,
+                'plan': None,
+            }
+            thread = threading.Thread(
+                target=self._run_straight_route,
+                args=(nav,),
+                daemon=True,
+                name='panther-route-nav',
+            )
+            nav['thread'] = thread
+            self.nav = nav
+            try:
+                thread.start()
+            except Exception:
+                self.nav = None
+                raise
+        return {
+            'status': 'accepted',
+            'action_id': action_id,
+            'mode': 'route',
+            'route_name': route_name,
+            'start_tag': start_tag,
+            'target_tag': target_tag,
+            'route_targets': target_names,
+        }
+
+    def _run_straight_nav(self, nav, plan):
+        """Run one turn-drive-turn navigation and publish its terminal result."""
+        status, message = self._execute_straight_segment(nav, plan)
+        if self.nav is nav:
+            self._finish(nav, status, message)
+
+    def _execute_straight_segment(self, nav, plan, pass_through=False):
+        """Run one straight segment without publishing an action completion."""
+        navigator = nav['navigator']
+        period = 1.0 / self.straight_settings['command_rate_hz']
+        try:
+            navigator.start(plan, pass_through=pass_through)
+            while True:
+                with self.lock:
+                    current = self.nav is nav
+                    cancelled = nav['cancel_event'].is_set() or nav.get('state') == 'canceling'
+                if not current:
+                    return 'cancelled', 'Navigation was replaced or stopped'
+                if self.node is None:
+                    self.last_error = 'Straight navigation stopped because the ROS node is unavailable'
+                    return 'error', self.last_error
+                if cancelled:
+                    navigator.cancel()
+                    self._publish_straight_stop_hold()
+                    return 'cancelled', 'Straight navigation cancelled'
+
+                active_plan = navigator.plan
+                phase = navigator.phase
+                need_rotation = phase in (
+                    'turn_to_travel', 'turn_to_final', 'probe_turn')
+                need_segment = phase in (
+                    'drive', 'wait_for_clear', 'probe_drive', 'probe_hold')
+                segment_heading = (
+                    navigator.probe_heading
+                    if phase in ('probe_drive', 'probe_hold') else None)
+                segment_max_length = None
+                if phase == 'probe_drive':
+                    segment_max_length = (
+                        self.straight_settings['obstacle_probe_nudge_m']
+                        + max(self.straight_settings['position_tolerance_m'], 0.20)
+                    )
+                elif phase == 'probe_hold':
+                    segment_max_length = (
+                        self.straight_settings['obstacle_probe_hold_m']
+                        + max(self.straight_settings['position_tolerance_m'], 0.20)
+                    )
+                need_rejoin = phase == 'probe_hold'
+                need_probe = (
+                    phase == 'wait_for_clear'
+                    and self.straight_settings['obstacle_probe_enabled']
+                    and navigator.obstacle_probe_attempts
+                    < self.straight_settings['obstacle_probe_attempt_limit']
+                )
+                safety = self._straight_safety_snapshot(
+                    active_plan,
+                    need_rotation=need_rotation,
+                    need_segment=need_segment,
+                    segment_heading=segment_heading,
+                    segment_max_length=segment_max_length,
+                    need_probe=need_probe,
+                    need_rejoin=need_rejoin,
+                )
+                motion = navigator.tick(
+                    safety['pose'],
+                    pose_age_s=safety['pose_age_s'],
+                    costmap_age_s=max(
+                        safety['global_costmap_age_s'],
+                        safety['local_costmap_age_s'],
+                    ),
+                    rotation_clear=safety['rotation_clear'],
+                    segment_clear=safety['segment_clear'],
+                    probe_left_clear=safety['probe_left_clear'],
+                    probe_right_clear=safety['probe_right_clear'],
+                    probe_left_clearance_m=safety['probe_left_clearance_m'],
+                    probe_right_clearance_m=safety['probe_right_clearance_m'],
+                    rejoin_clear=safety['rejoin_clear'],
+                )
+                with self.lock:
+                    if self.nav is not nav:
+                        self._stop_straight_cmd()
+                        return 'cancelled', 'Navigation was replaced or stopped'
+                    cancelled = (nav['cancel_event'].is_set()
+                                 or nav.get('state') == 'canceling')
+                    if cancelled:
+                        motion = navigator.cancel()
+                    else:
+                        nav.update(
+                            plan=navigator.plan,
+                            state=motion.phase,
+                            phase=motion.phase,
+                            reason=motion.reason,
+                            rotation_reason=safety['rotation_reason'],
+                            segment_reason=safety['segment_reason'],
+                            probe_left_reason=safety['probe_left_reason'],
+                            probe_right_reason=safety['probe_right_reason'],
+                            rejoin_reason=safety['rejoin_reason'],
+                            probe_left_clearance_m=safety['probe_left_clearance_m'],
+                            probe_right_clearance_m=safety['probe_right_clearance_m'],
+                            obstacle_probe_attempts=navigator.obstacle_probe_attempts,
+                            probe_side=navigator.probe_side,
+                            cross_track_retries=navigator.cross_track_retries,
+                        )
+                    suppress_terminal_zero = (
+                        pass_through
+                        and motion.terminal
+                        and motion.phase == 'completed'
+                    )
+                    if suppress_terminal_zero:
+                        published = True
+                    else:
+                        published = self._publish_straight_cmd(
+                            motion.linear_x, motion.angular_z)
+                if not published:
+                    raise RuntimeError('straight command publisher is unavailable')
+
+                if cancelled:
+                    self._publish_straight_stop_hold()
+                    return 'cancelled', 'Straight navigation cancelled'
+                if motion.terminal:
+                    if not suppress_terminal_zero:
+                        self._publish_straight_stop_hold()
+                    status = {
+                        'completed': 'completed',
+                        'failed': 'error',
+                        'cancelled': 'cancelled',
+                    }.get(motion.phase, 'error')
+                    return status, motion.reason
+                time.sleep(period)
+        except Exception as exc:
+            stop_error = ''
+            try:
+                self._publish_straight_stop_hold()
+            except Exception as stop_exc:
+                stop_error = f'; stop output failed: {stop_exc}'
+            self.last_error = f'Straight navigation failed: {exc}{stop_error}'
+            return 'error', self.last_error
+
+    def _run_straight_route(self, nav):
+        """Run each required corner segment and finish the route once."""
+        try:
+            while True:
+                with self.lock:
+                    current = self.nav is nav
+                    cancelled = (
+                        nav['cancel_event'].is_set()
+                        or nav.get('state') == 'canceling'
+                    )
+                    segment_index = int(nav['route_segment_index'])
+                    target_indices = nav['route_target_indices']
+                if not current:
+                    return
+                if cancelled:
+                    self._publish_straight_stop_hold()
+                    self._finish(nav, 'cancelled', 'Route navigation cancelled')
+                    return
+                if self.node is None:
+                    self.last_error = (
+                        'Route navigation stopped because the ROS node is unavailable')
+                    self._finish(nav, 'error', self.last_error)
+                    return
+                if segment_index >= len(target_indices):
+                    self._finish(
+                        nav,
+                        'completed',
+                        f"Route {nav['route_name']} completed",
+                    )
+                    return
+
+                route_target_index = target_indices[segment_index]
+                target = build_route_segment_target(
+                    nav['route'],
+                    nav['route_tags'],
+                    route_target_index,
+                    nav['route_final_index'],
+                    nav['route_direction'],
+                )
+                pose, pose_age = self._strict_pose_snapshot()
+                if (pose is None
+                        or pose_age > self.straight_settings['pose_timeout_s']):
+                    with self.lock:
+                        if self.nav is not nav:
+                            return
+                        nav.update(
+                            state='wait_for_pose',
+                            phase='wait_for_pose',
+                            reason='route segment requires a fresh map-frame pose',
+                        )
+                    time.sleep(0.1)
+                    continue
+
+                plan = build_straight_plan(pose, target)
+                navigator = StraightNavigator(
+                    self.straight_settings,
+                    timeout_s=self.config.get('navigation_timeout_s', 180),
+                )
+                with self.lock:
+                    if self.nav is not nav:
+                        return
+                    nav.update(
+                        navigator=navigator,
+                        plan=plan,
+                        route_current_tag=nav['route'][route_target_index].tag_name,
+                        route_current_index=route_target_index,
+                        state='starting_segment',
+                        phase='starting_segment',
+                        reason='starting the next straight route segment',
+                    )
+
+                route_point = nav['route'][route_target_index]
+                pass_through = bool(
+                    route_point.pass_through
+                    and route_target_index != nav['route_final_index'])
+                status, message = self._execute_straight_segment(
+                    nav, plan, pass_through=pass_through)
+                if status != 'completed':
+                    self._finish(nav, status, message)
+                    return
+
+                with self.lock:
+                    if self.nav is not nav:
+                        return
+                    nav['route_completed'].append(
+                        nav['route'][route_target_index].tag_name)
+                    nav['route_segment_index'] = segment_index + 1
+                    nav.update(
+                        state='between_segments',
+                        phase='between_segments',
+                        reason='route segment completed',
+                    )
+        except Exception as exc:
+            stop_error = ''
+            try:
+                self._publish_straight_stop_hold()
+            except Exception as stop_exc:
+                stop_error = f'; stop output failed: {stop_exc}'
+            self.last_error = f'Route navigation failed: {exc}{stop_error}'
+            self._finish(nav, 'error', self.last_error)
 
     def _pose(self, msg):
         if msg.header.frame_id.lstrip('/') != 'map':
@@ -333,6 +1919,14 @@ class ControlledSpatialPlugin:
                 self.pose_source = source
                 self.pose_received = time.monotonic()
                 self.pose_stamp = stamp
+                if self.static_map_mode and self.active_map and not self.mapping:
+                    target = self.localization_target
+                    if (not self.localization_verified
+                            and target is not None
+                            and pose_matches_localization_seed(pose, target)):
+                        self.localization_verified = True
+                        self.localization_target = None
+                        self.last_error = ''
                 if self.mapping and self.mapping_start_pose is None and self.grid is not None:
                     self.mapping_start_pose = dict(pose)
         except Exception:
@@ -393,6 +1987,300 @@ class ControlledSpatialPlugin:
             self.grid = msg
             self.grid_received = time.monotonic()
 
+    def _global_costmap(self, msg):
+        if msg.header.frame_id.lstrip('/') != 'map' or not msg.info.width or not msg.info.height:
+            return
+        with self.lock:
+            self.global_costmap = msg
+            self.global_costmap_received = time.monotonic()
+
+    def _local_costmap(self, msg):
+        if not msg.header.frame_id or not msg.info.width or not msg.info.height:
+            return
+        with self.lock:
+            self.local_costmap = msg
+            self.local_costmap_received = time.monotonic()
+
+    def _costmap_age(self, message, received):
+        if message is None or not received:
+            return float("inf")
+        receipt_age = max(0.0, time.monotonic() - received)
+        stamp = getattr(getattr(message, "header", None), "stamp", None)
+        if stamp is None or self.node is None:
+            return float("inf")
+        stamp_s = stamp.sec + stamp.nanosec / 1e9
+        now_s = self.node.get_clock().now().nanoseconds / 1e9
+        source_age = now_s - stamp_s
+        if not math.isfinite(source_age) or source_age < -1.0:
+            return float("inf")
+        return max(receipt_age, max(0.0, source_age))
+
+    def _straight_clear(self, start, target):
+        """Check a center line against free global-costmap cells.
+
+        The global costmap already inflates obstacles by robot_radius and
+        inflation_radius. Therefore a line point is clear only when its cell is
+        exactly free (0); unknown and inflated cells block this first version.
+        """
+        with self.lock:
+            msg = self.global_costmap
+            received = self.global_costmap_received
+        if (self._costmap_age(msg, received) > self.straight_settings['costmap_timeout_s']
+                or msg.header.frame_id.lstrip('/') != 'map'):
+            raise RuntimeError('No fresh global costmap for straight-line check')
+
+        dx = float(target['x']) - float(start['x'])
+        dy = float(target['y']) - float(start['y'])
+        distance = math.hypot(dx, dy)
+        steps = max(1, int(math.ceil(distance / 0.05)))
+        cost_limit = self.straight_settings['max_global_cost']
+        blocked = None
+        for index in range(steps + 1):
+            ratio = index / steps
+            x = float(start['x']) + dx * ratio
+            y = float(start['y']) + dy * ratio
+            cost, reason = costmap_cost_at(msg, x, y)
+            if reason:
+                blocked = {'clear': False, 'reason': reason,
+                           'x': x, 'y': y, 'cost': cost}
+                break
+            blocked_by_cost = cost >= cost_limit if cost_limit > 0 else cost != 0
+            if blocked_by_cost:
+                blocked = {'clear': False,
+                           'reason': 'start_blocked' if index == 0 else 'blocked_or_unknown',
+                           'x': x, 'y': y, 'cost': cost}
+                break
+        if blocked is None:
+            return {'clear': True, 'distance_m': round(distance, 3),
+                    'samples': steps + 1, 'source': 'global_costmap'}
+
+        if (self.straight_settings.get('local_override_enabled', False)
+                and blocked['reason'] in ('start_blocked', 'blocked_or_unknown')
+                and distance <= self.straight_settings['obstacle_lookahead_m']):
+            plan = build_straight_plan(start, target)
+            local_clear, local_reason = self._live_segment_clear(plan)
+            rotation_clear, rotation_reason = self._rotation_clear()
+            if local_clear and rotation_clear:
+                return {
+                    'clear': True,
+                    'distance_m': round(distance, 3),
+                    'samples': steps + 1,
+                    'source': 'local_costmap_override',
+                    'global_block': blocked,
+                    'local_reason': local_reason,
+                    'rotation_reason': rotation_reason,
+                }
+            blocked['local_reason'] = local_reason
+            blocked['rotation_reason'] = rotation_reason
+        return blocked
+
+    def _strict_pose_snapshot(self):
+        with self.lock:
+            pose = dict(self.pose) if self.pose is not None else None
+            received = self.pose_received
+        age = time.monotonic() - received if received else float("inf")
+        return pose, age
+
+    def _transform_pose_in_frame(self, frame_id):
+        from rclpy.time import Time
+        from spatial_inputs import transform_matrix
+
+        transform = self.tf_buffer.lookup_transform(
+            frame_id, self.config.get("base_frame", "base_link"), Time())
+        matrix = transform_matrix(transform)
+        return {
+            "x": float(matrix[0, 3]),
+            "y": float(matrix[1, 3]),
+            "yaw": math.atan2(float(matrix[1, 0]), float(matrix[0, 0])),
+        }
+
+    def _transform_point(self, target_frame, source_frame, x, y):
+        from rclpy.time import Time
+        from spatial_inputs import transform_matrix
+
+        transform = self.tf_buffer.lookup_transform(target_frame, source_frame, Time())
+        matrix = transform_matrix(transform)
+        return (
+            float(matrix[0, 0] * x + matrix[0, 1] * y + matrix[0, 3]),
+            float(matrix[1, 0] * x + matrix[1, 1] * y + matrix[1, 3]),
+        )
+
+    def _rotation_clear(self):
+        with self.lock:
+            message = self.local_costmap
+            received = self.local_costmap_received
+        if self._costmap_age(message, received) > self.straight_settings["local_costmap_timeout_s"]:
+            return False, "fresh local costmap is unavailable"
+        try:
+            pose = self._transform_pose_in_frame(message.header.frame_id)
+        except Exception as exc:
+            return False, f"base pose is unavailable in {message.header.frame_id}: {exc}"
+        cost, reason = costmap_cost_at(message, pose["x"], pose["y"])
+        if reason:
+            return False, reason
+        limit = self.straight_settings["max_local_cost"]
+        clear = cost < limit if limit > 0 else cost == 0
+        return clear, "rotation footprint is clear" if clear else "rotation footprint is blocked"
+
+    def _live_segment_clearance(
+            self, plan, *, heading_yaw=None, max_length_m=None):
+        with self.lock:
+            message = self.local_costmap
+            received = self.local_costmap_received
+            pose = dict(self.pose) if self.pose is not None else None
+        if self._costmap_age(message, received) > self.straight_settings["local_costmap_timeout_s"]:
+            return False, "fresh local costmap is unavailable", 0.0, None
+        if pose is None:
+            return False, "map-frame pose is unavailable", 0.0, None
+        try:
+            base = self._transform_pose_in_frame(message.header.frame_id)
+            progress = straight_plan_progress(plan, pose)
+            if heading_yaw is None:
+                heading_yaw = plan.travel_yaw
+                length = min(
+                    progress["remaining_m"],
+                    self.straight_settings["obstacle_lookahead_m"],
+                )
+            else:
+                heading_yaw = normalize_angle(heading_yaw)
+                length = min(
+                    float(max_length_m or self.straight_settings["obstacle_lookahead_m"]),
+                    self.straight_settings["obstacle_lookahead_m"],
+                )
+            if length <= self.straight_settings["position_tolerance_m"]:
+                return True, "target is inside the arrival tolerance", length, None
+            path_x = pose["x"] + math.cos(heading_yaw) * length
+            path_y = pose["y"] + math.sin(heading_yaw) * length
+            path_x, path_y = self._transform_point(
+                message.header.frame_id, "map", path_x, path_y)
+        except Exception as exc:
+            return False, f"straight corridor transform failed: {exc}", 0.0, None
+        dx = path_x - base["x"]
+        dy = path_y - base["y"]
+        distance = math.hypot(dx, dy)
+        if distance <= 1e-6:
+            return True, "straight corridor has no remaining length", 0.0, None
+        ux, uy = dx / distance, dy / distance
+        steps = max(1, int(math.ceil(distance / 0.05)))
+        for index in range(steps + 1):
+            along = distance * index / steps
+            x = base["x"] + ux * along
+            y = base["y"] + uy * along
+            cost, reason = costmap_cost_at(message, x, y)
+            if reason:
+                return False, reason, along, cost
+            limit = self.straight_settings["max_local_cost"]
+            blocked = cost >= limit if limit > 0 else cost != 0
+            if blocked:
+                return (
+                    False,
+                    f"live corridor blocked at {along:.2f} m (cost={cost})",
+                    along,
+                    cost,
+                )
+        return True, f"live corridor clear for {distance:.2f} m", distance, None
+
+    def _live_segment_clear(self, plan, *, heading_yaw=None, max_length_m=None):
+        clear, reason, _, _ = self._live_segment_clearance(
+            plan,
+            heading_yaw=heading_yaw,
+            max_length_m=max_length_m,
+        )
+        return clear, reason
+
+    def _straight_safety_snapshot(
+            self, plan, *, need_rotation, need_segment, segment_heading=None,
+            segment_max_length=None, need_probe=False, need_rejoin=False):
+        pose, pose_age = self._strict_pose_snapshot()
+        with self.lock:
+            global_message = self.global_costmap
+            global_received = self.global_costmap_received
+            local_message = self.local_costmap
+            local_received = self.local_costmap_received
+        global_age = self._costmap_age(global_message, global_received)
+        local_age = self._costmap_age(local_message, local_received)
+        if need_rotation:
+            rotation_clear, rotation_reason = self._rotation_clear()
+        else:
+            rotation_clear, rotation_reason = True, "rotation check not required"
+        if need_segment:
+            segment_clear, segment_reason = self._live_segment_clear(
+                plan,
+                heading_yaw=segment_heading,
+                max_length_m=segment_max_length,
+            )
+        else:
+            segment_clear, segment_reason = True, "segment check not required"
+        if need_rejoin:
+            rejoin_clear, rejoin_reason = self._live_segment_clear(plan)
+        else:
+            rejoin_clear, rejoin_reason = True, "rejoin check not required"
+        if need_probe and pose is not None:
+            minimum_probe_length = (
+                self.straight_settings["obstacle_probe_nudge_m"]
+                + max(self.straight_settings["position_tolerance_m"], 0.20)
+            )
+            probe_scan_length = min(
+                max(minimum_probe_length, 1.0),
+                self.straight_settings["obstacle_lookahead_m"],
+            )
+            probe_base_yaw = pose["yaw"]
+            _, raw_left_reason, probe_left_clearance_m, _ = self._live_segment_clearance(
+                plan,
+                heading_yaw=(
+                    probe_base_yaw
+                    + self.straight_settings["obstacle_probe_angle_rad"]
+                ),
+                max_length_m=probe_scan_length,
+            )
+            _, raw_right_reason, probe_right_clearance_m, _ = self._live_segment_clearance(
+                plan,
+                heading_yaw=(
+                    probe_base_yaw
+                    - self.straight_settings["obstacle_probe_angle_rad"]
+                ),
+                max_length_m=probe_scan_length,
+            )
+            probe_left_clear = probe_left_clearance_m >= minimum_probe_length
+            probe_right_clear = probe_right_clearance_m >= minimum_probe_length
+            probe_left_reason = (
+                f"probe clearance {probe_left_clearance_m:.2f} m; "
+                f"{raw_left_reason}"
+            )
+            probe_right_reason = (
+                f"probe clearance {probe_right_clearance_m:.2f} m; "
+                f"{raw_right_reason}"
+            )
+        else:
+            probe_left_clear = False
+            probe_right_clear = False
+            probe_left_clearance_m = 0.0
+            probe_right_clearance_m = 0.0
+            reason = (
+                "fresh map-frame pose is unavailable"
+                if need_probe else "obstacle probe check not required"
+            )
+            probe_left_reason = reason
+            probe_right_reason = reason
+        return {
+            "pose": pose,
+            "pose_age_s": pose_age,
+            "global_costmap_age_s": global_age,
+            "local_costmap_age_s": local_age,
+            "rotation_clear": rotation_clear,
+            "rotation_reason": rotation_reason,
+            "segment_clear": segment_clear,
+            "segment_reason": segment_reason,
+            "rejoin_clear": rejoin_clear,
+            "rejoin_reason": rejoin_reason,
+            "probe_left_clear": probe_left_clear,
+            "probe_left_reason": probe_left_reason,
+            "probe_left_clearance_m": probe_left_clearance_m,
+            "probe_right_clear": probe_right_clear,
+            "probe_right_reason": probe_right_reason,
+            "probe_right_clearance_m": probe_right_clearance_m,
+        }
+
     @staticmethod
     def _wait(future, timeout=10):
         event = threading.Event()
@@ -412,6 +2300,27 @@ class ControlledSpatialPlugin:
             raise RuntimeError(response.message or name + ' failed')
         return response
 
+    def _localization_mode(self, action, map_name=None):
+        request = {'action': action}
+        if map_name is not None:
+            request['map_name'] = map_name
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(45)
+                client.connect(str(self.localization_manager_socket))
+                client.sendall(
+                    (json.dumps(request, ensure_ascii=True) + '\n').encode('utf-8'))
+                response = client.makefile('rb').readline()
+        except OSError as exc:
+            raise RuntimeError(
+                'localization mode manager is unavailable: ' + str(exc)) from exc
+        if not response:
+            raise RuntimeError('localization mode manager returned no response')
+        result = json.loads(response.decode('utf-8'))
+        if not result.get('ok'):
+            raise RuntimeError(result.get('error', 'localization mode switch failed'))
+        return result
+
     def current_pose(self):
         with self.lock:
             if (self.pose is None or time.monotonic() - self.pose_received > 3
@@ -429,11 +2338,24 @@ class ControlledSpatialPlugin:
             if self.node is not None and self.active_map and not self.mapping:
                 ready = pose and (self.localization_verified or not self._requires_localization())
                 state = 'localized' if ready else 'localizing'
+            navigation = None
+            if self.nav:
+                navigation = {
+                    key: value for key, value in self.nav.items()
+                    if key not in (
+                        'handle', 'future', 'thread', 'cancel_event',
+                        'navigator', 'plan', 'route_tags',
+                    )
+                }
+                if navigation.get('route'):
+                    navigation['route'] = route_points_payload(navigation['route'])
             return {'state': state,
                     'active_map': self.active_map, 'pose': pose, 'pose_source': self.pose_source,
                     'localization_verified': self.localization_verified,
+                    'static_map_mode': getattr(self, 'static_map_mode', False),
+                    'static_map_name': getattr(self, 'static_map_name', None),
                     'mapping_start_pose': self.mapping_start_pose,
-                    'navigation': {k: v for k, v in self.nav.items() if k not in ('handle', 'future')} if self.nav else None,
+                    'navigation': navigation,
                     'last_navigation': self.last_navigation, 'error': self.last_error,
                     'scan': {'frames': self.scan_frames, 'frame_id': self.scan_frame,
                              'single_lidar_topic': self.config.get('single_lidar_topic'),
@@ -442,6 +2364,40 @@ class ControlledSpatialPlugin:
                              'filter_error': self.scan_filter_error,
                              'age_s': time.monotonic()-self.scan_received if self.scan_received else None},
                     'map_available': self.grid is not None,
+                    'navigation_mode': (
+                        'straight' if self.straight_settings['enabled']
+                        else 'nav2'
+                    ),
+                    'nav2_enabled': not self.straight_settings['enabled'],
+                    'straight_nav': {
+                        'enabled': self.straight_settings['enabled'],
+                        'local_override_enabled': self.straight_settings['local_override_enabled'],
+                        'cmd_topic': self.straight_settings['cmd_topic'],
+                        'publisher_ready': self.straight_cmd_pub is not None,
+                        'max_cross_track_m': self.straight_settings['max_cross_track_m'],
+                        'approach_decel_mps2': self.straight_settings[
+                            'approach_decel_mps2'],
+                        'approach_min_speed_mps': self.straight_settings[
+                            'approach_min_speed_mps'],
+                        'cross_track_retry_limit': self.straight_settings['cross_track_retry_limit'],
+                        'obstacle_probe_enabled': self.straight_settings['obstacle_probe_enabled'],
+                        'obstacle_probe_attempt_limit': self.straight_settings[
+                            'obstacle_probe_attempt_limit'],
+                        'obstacle_probe_after_s': self.straight_settings['obstacle_probe_after_s'],
+                        'obstacle_probe_angle_deg': math.degrees(
+                            self.straight_settings['obstacle_probe_angle_rad']),
+                        'obstacle_probe_nudge_m': self.straight_settings['obstacle_probe_nudge_m'],
+                        'obstacle_probe_hold_m': self.straight_settings['obstacle_probe_hold_m'],
+                        'obstacle_probe_search_max_m': self.straight_settings[
+                            'obstacle_probe_search_max_m'],
+                        'obstacle_probe_speed_mps': self.straight_settings['obstacle_probe_speed_mps'],
+                        'obstacle_probe_max_heading_error_deg': math.degrees(
+                            self.straight_settings['obstacle_probe_max_heading_error_rad']),
+                        'obstacle_probe_max_cross_track_m': self.straight_settings[
+                            'obstacle_probe_max_cross_track_m'],
+                        'route_timeout_s': self.straight_settings['route_timeout_s'],
+                        'route_start_tolerance_m': self.straight_settings['route_start_tolerance_m'],
+                    },
                     'map_dir': str(self.root), 'vendor_map_dir': str(self.vendor_dir)}
 
     def _transition(self):
@@ -452,7 +2408,9 @@ class ControlledSpatialPlugin:
             self.pose_stamp_after = self.node.get_clock().now().nanoseconds / 1e9 if self.node else 0.0
             self.pose = None
             self.localization_verified = False
+            self.localization_target = None
             self.mapping_start_pose = None
+            self.last_error = ''
             self.grid = None
             self.active_map = None
 
@@ -468,7 +2426,16 @@ class ControlledSpatialPlugin:
         with self.lock:
             if self.nav:
                 raise RuntimeError('Stop navigation before setting the pose')
-        if not self.initial_pose_pub.get_subscription_count():
+            self.localization_target = {
+                'x': float(target['x']),
+                'y': float(target['y']),
+                'yaw': normalize_angle(float(target['yaw'])),
+            }
+            self.last_error = ''
+        if (not self.static_map_mode
+                and not self._wait_until(
+                    lambda: self.initial_pose_pub.get_subscription_count() > 0,
+                    timeout=8)):
             raise RuntimeError('No SLAM subscriber on /initialpose')
         message = self.initial_pose_type()
         stamp = self.node.get_clock().now()
@@ -490,7 +2457,9 @@ class ControlledSpatialPlugin:
 
         # Check the live base-frame TF after the seed, allowing for SLAM's
         # scan-matching period. A cached /pose message cannot confirm the seed.
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + float(
+            self.config.get('localization_settle_timeout_s', 10.0)
+        )
         stable_since = None
         last_stamp = stamp_s
         while time.monotonic() < deadline:
@@ -498,12 +2467,12 @@ class ControlledSpatialPlugin:
                 pose = self.pose
                 if (pose and self.pose_source == 'tf:map->' + self.config.get('base_frame', 'base_link')
                         and self.pose_stamp > stamp_s and time.monotonic() - self.pose_received < 0.5
-                        and math.hypot(pose['x'] - target['x'], pose['y'] - target['y']) <= 0.25
-                        and abs(math.remainder(pose['yaw'] - target['yaw'], 2 * math.pi)) <= math.radians(20)):
+                        and pose_matches_localization_seed(pose, target)):
                     now = time.monotonic()
                     stable_since = now if stable_since is None else stable_since
                     if self.pose_stamp > last_stamp and now - stable_since >= 1.0:
                         self.localization_verified = True
+                        self.localization_target = None
                         self.last_error = ''
                         return dict(pose)
                     last_stamp = self.pose_stamp
@@ -570,12 +2539,22 @@ class ControlledSpatialPlugin:
 
     def _dispatch(self, action, args):
         if action == 'list_maps':
+            if self.static_map_mode:
+                directory_maps = sorted(
+                    path.name for path in self.root.iterdir()
+                    if path.is_dir() and (path / 'occupancy.npz').is_file()
+                )
+                return {'maps': self.store.maps(), 'vendor_maps': directory_maps}
             response = self._call('get_map_list')
             return {'maps': self.store.maps(), 'vendor_maps': list(response.map_names)}
         if action == 'start_mapping':
             if self.mapping:
                 raise RuntimeError('Mapping already active; save it before starting another map')
             name = safe_name(args.get('map_name', ''))
+            if any(m['name'] == name for m in self.store.maps()):
+                raise ValueError('Map already exists; use a new map name')
+            if self.static_map_mode:
+                self._localization_mode('mapping')
             names = self._call('get_map_list').map_names
             if name in names or any(m['name'] == name for m in self.store.maps()):
                 raise ValueError('Map already exists; use a new map name')
@@ -586,7 +2565,10 @@ class ControlledSpatialPlugin:
             with self.lock:
                 self.active_map = name
                 self.mapping = True
+                self.localization_verified = False
+                self.localization_target = None
                 self.localized_after = time.monotonic()
+                self.last_error = ''
             if self._requires_localization() and not self._wait_until(lambda: self.mapping_start_pose is not None):
                 return {'state': 'mapping', 'map_name': name,
                         'message': 'Keep the robot stationary until info shows mapping_start_pose; then move manually.'}
@@ -604,14 +2586,112 @@ class ControlledSpatialPlugin:
             self._call('save_map', map_name=name)
             target = self._archive(name)
             self._call('set_localization_mode', data=True)
+            if self.static_map_mode:
+                self._localization_mode('static', name)
+                self.static_map_name = name
             with self.lock:
                 self.mapping = False
                 self.localization_verified = False
+                self.localization_target = None
+                self.last_error = ''
             return {'state': 'saved', 'map_name': name, 'path': str(target)}
         if action == 'load_map':
             if self.mapping:
                 raise RuntimeError('Save the active mapping session first')
             name = safe_name(args.get('map_name', ''))
+            with self.lock:
+                self.mapping_start_pose = None
+                self.localization_target = None
+                self.last_error = ''
+            if self.static_map_mode:
+                source = self.root / name
+                if not source.is_dir():
+                    raise ValueError('Unknown map')
+                seed = self.store.map_start_pose(name)
+                seed_source = (
+                    'mapping_start_pose' if seed is not None
+                    else 'static_map_amcl'
+                )
+                try:
+                    p0 = next(
+                        tag for tag in self.store.tags(name)
+                        if tag['name'] == 'p0')
+                except StopIteration:
+                    p0 = None
+                if p0 is not None:
+                    seed = {
+                        'x': p0['x'],
+                        'y': p0['y'],
+                        'yaw': p0['yaw'],
+                    }
+                    seed_source = 'p0_tag'
+                with self.lock:
+                    same_live_map = (
+                        self.active_map == name
+                        and self.localization_verified
+                        and self.pose is not None
+                        and time.monotonic() - self.pose_received <= 3
+                    )
+                if not same_live_map:
+                    self._localization_mode('static', name)
+                    self.static_map_name = name
+                    with self.lock:
+                        self.active_map = name
+                        self.localized_after = time.monotonic()
+                        self.localization_verified = False
+                        self.localization_target = None
+                if not self._wait_until(lambda: self.grid is not None):
+                    return {
+                        'state': 'localizing',
+                        'map_name': name,
+                        'message': 'Waiting for the static-map AMCL transform',
+                    }
+                if seed is not None:
+                    with self.lock:
+                        self.localization_target = {
+                            'x': float(seed['x']),
+                            'y': float(seed['y']),
+                            'yaw': normalize_angle(float(seed['yaw'])),
+                        }
+                    try:
+                        pose = self.current_pose()
+                    except RuntimeError:
+                        pose = None
+                    if pose is not None and pose_matches_localization_seed(pose, seed):
+                        with self.lock:
+                            self.localization_verified = True
+                            self.localization_target = None
+                            self.last_error = ''
+                    else:
+                        try:
+                            pose = self._localize(seed)
+                        except RuntimeError as exc:
+                            self.last_error = str(exc)
+                            return {
+                                'state': 'localizing',
+                                'map_name': name,
+                                'seed_source': seed_source,
+                                'error': str(exc),
+                                'message': (
+                                    'AMCL is still settling at the saved seed; '
+                                    'wait for info.localization_verified=true.'
+                                ),
+                            }
+                else:
+                    try:
+                        pose = self.current_pose()
+                    except RuntimeError:
+                        return {
+                            'state': 'localizing',
+                            'map_name': name,
+                            'message': 'This map has no saved start pose; build and save a new map to use verified navigation.',
+                        }
+                return {
+                    'state': 'localized' if seed is not None else 'localizing',
+                    'map_name': name,
+                    'pose': pose,
+                    'seed_source': seed_source,
+                }
             seed = self.store.map_start_pose(name)
             if name not in self._call('get_map_list').map_names:
                 # Restore only this card's archived artifacts; never overwrite a native map.
@@ -645,8 +2725,15 @@ class ControlledSpatialPlugin:
                 pose = self._localize(seed)
             except RuntimeError as exc:
                 self.last_error = str(exc)
-                return {**result, 'error': str(exc),
-                        'message': 'Return to the original mapping position and heading and retry load_map.'}
+                return {
+                    **result,
+                    'state': 'localizing',
+                    'error': str(exc),
+                    'message': (
+                        'AMCL is still settling at the mapping start pose; '
+                        'wait for info.localization_verified=true.'
+                    ),
+                }
             return {**result, 'state': 'localized', 'pose': pose}
         if action == 'unload_map':
             if self.mapping:
@@ -658,6 +2745,22 @@ class ControlledSpatialPlugin:
                 return {'state': 'idle', 'message': 'No map is loaded'}
             if has_nav:
                 self.stop_nav()
+            if self.static_map_mode:
+                self._localization_mode('idle')
+                with self.lock:
+                    self.localized_after = time.monotonic()
+                    self.pose_stamp_after = (
+                        self.node.get_clock().now().nanoseconds / 1e9
+                        if self.node else 0.0
+                    )
+                    self.pose = None
+                    self.localization_verified = False
+                    self.localization_target = None
+                    self.mapping_start_pose = None
+                    self.grid = None
+                    self.active_map = None
+                    self.last_error = ''
+                return {'state': 'idle', 'map_name': active}
             # The vendor API has no separate unload call. Disabling localization
             # and resetting SLAM clears the chassis-side map while leaving the
             # archived map and its tags available for a later load_map.
@@ -668,9 +2771,11 @@ class ControlledSpatialPlugin:
                 self.pose_stamp_after = self.node.get_clock().now().nanoseconds / 1e9 if self.node else 0.0
                 self.pose = None
                 self.localization_verified = False
+                self.localization_target = None
                 self.mapping_start_pose = None
                 self.grid = None
                 self.active_map = None
+                self.last_error = ''
             return {'state': 'idle', 'map_name': active}
         if action == 'delete_map':
             name = safe_name(args.get('map_name', ''))
@@ -678,11 +2783,20 @@ class ControlledSpatialPlugin:
                 raise ValueError('Cannot delete the active map; load another map first')
             if not any(m['name'] == name for m in self.store.maps()):
                 raise ValueError('Only maps managed by this card can be deleted')
-            self._call('delete_map', map_name=name)
+            if not self.static_map_mode:
+                self._call('delete_map', map_name=name)
             self.store.delete(name)
             target = self.root / name
             if target.is_dir():
                 shutil.rmtree(target)
+            if self.static_map_mode:
+                for path in self.vendor_dir.glob(name + '*'):
+                    if path.name != name and not path.name.startswith(name + '.'):
+                        continue
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
             return {'state': 'deleted', 'map_name': name}
         if action in ('list_tags', 'tag_place', 'untag_place'):
             if not self.active_map:
@@ -698,6 +2812,131 @@ class ControlledSpatialPlugin:
                 if not self.store.untag(safe_name(args.get('name', '')), self.active_map):
                     raise ValueError('Unknown tag')
             return {'map_name': self.active_map, 'tags': self.store.tags(self.active_map)}
+        if action == 'save_route':
+            if self.mapping or not self.active_map:
+                raise ValueError('Load a saved map before saving a route')
+            route_name = safe_name(args.get('route_name', ''))
+            points = normalize_route_points(args.get('points'))
+            tags_by_name = {
+                tag['name']: tag for tag in self.store.tags(self.active_map)
+            }
+            missing = [
+                point.tag_name for point in points
+                if point.tag_name not in tags_by_name
+            ]
+            if missing:
+                raise ValueError(
+                    'Route references unknown tags: ' + ', '.join(missing))
+            route = self.store.save_route(
+                route_name, self.active_map, points)
+            return {
+                'state': 'saved',
+                'map_name': self.active_map,
+                'route': route,
+            }
+        if action == 'list_routes':
+            if not self.active_map:
+                raise ValueError('Load a map before listing routes')
+            return {
+                'map_name': self.active_map,
+                'routes': self.store.routes(self.active_map),
+            }
+        if action == 'delete_route':
+            if not self.active_map:
+                raise ValueError('Load a map before deleting a route')
+            route_name = safe_name(args.get('route_name', ''))
+            if not self.store.delete_route(route_name, self.active_map):
+                raise ValueError('Unknown route')
+            return {
+                'state': 'deleted',
+                'map_name': self.active_map,
+                'route_name': route_name,
+            }
+        if action == 'start_route':
+            if self.mapping or not self.active_map:
+                raise ValueError('Load a saved map before route navigation')
+            if not self.straight_settings['enabled']:
+                raise RuntimeError('Enable straight navigation before starting a route')
+            with self.lock:
+                if self.nav:
+                    raise RuntimeError('Navigation is already active')
+            route_name = safe_name(args.get('route_name', ''))
+            route_record = self.store.route(route_name, self.active_map)
+            if route_record is None:
+                raise ValueError('Unknown route')
+            route = normalize_route_points(route_record['points'])
+            start_tag_name = safe_name(args.get('start_tag', ''))
+            target_tag_name = safe_name(args.get('target_tag', ''))
+            tags_by_name = {
+                tag['name']: tag for tag in self.store.tags(self.active_map)
+            }
+            missing = [
+                point.tag_name for point in route
+                if point.tag_name not in tags_by_name
+            ]
+            if missing:
+                raise RuntimeError(
+                    'Route references missing tags: ' + ', '.join(missing))
+            if start_tag_name not in tags_by_name:
+                raise ValueError(f'Unknown start tag: {start_tag_name}')
+            if target_tag_name not in tags_by_name:
+                raise ValueError(f'Unknown target tag: {target_tag_name}')
+
+            pose = self.current_pose()
+            self._require_scan()
+            if self._requires_localization() and not self.localization_verified:
+                raise RuntimeError(
+                    'Confirm localization with load_map before route navigation')
+            start_tag = tags_by_name[start_tag_name]
+            start_distance = math.hypot(
+                pose['x'] - float(start_tag['x']),
+                pose['y'] - float(start_tag['y']),
+            )
+            tolerance = self.straight_settings['route_start_tolerance_m']
+            if start_distance > tolerance:
+                raise RuntimeError(
+                    f'Robot is {start_distance:.2f} m from start tag '
+                    f'{start_tag_name}; move within {tolerance:.2f} m')
+
+            target_indices = plan_route_target_indices(
+                route, start_tag_name, target_tag_name)
+            direction = route_direction(
+                route, start_tag_name, target_tag_name)
+            result = self._start_route(
+                route_name,
+                route,
+                target_indices,
+                direction,
+                start_tag_name,
+                tags_by_name[target_tag_name],
+                tags_by_name,
+            )
+            result.update(
+                start_distance_m=round(start_distance, 3),
+                straight_check={'enabled': True, 'mode': 'straight'},
+            )
+            return result
+        if action == 'check_straight_path':
+            if self.mapping or not self.active_map:
+                raise ValueError('Load a saved map before checking a straight path')
+            pose, pose_age = self._strict_pose_snapshot()
+            if pose is None or pose_age > self.straight_settings['pose_timeout_s']:
+                raise RuntimeError(
+                    f"Straight-path check requires a map-frame pose newer than "
+                    f"{self.straight_settings['pose_timeout_s']:.2f}s")
+            self._require_scan()
+            if self._requires_localization() and not self.localization_verified:
+                raise RuntimeError('Confirm localization with load_map at the mapping start pose before checking a straight path')
+            target = next((p for p in self.store.tags(self.active_map)
+                           if p['name'] == args.get('tag_name')), None)
+            if target is None:
+                raise ValueError('Unknown tag; tag names must match exactly')
+            check = self._straight_clear(pose, target)
+            return {'state': 'clear' if check['clear'] else 'blocked',
+                    'map_name': self.active_map,
+                    'tag_name': target['name'],
+                    'target': target,
+                    'straight': check}
         if action in ('navigate_to_tag', 'navigate_to_pose'):
             if self.mapping or not self.active_map:
                 raise ValueError('Load a saved map before navigation')
@@ -723,7 +2962,76 @@ class ControlledSpatialPlugin:
                 if device._base_servo is not None:
                     device._base_servo.pause_for_explicit_command()
                 device.base_check_available("controlled_spatial")
-            return self._navigate_owned(target)
+            return self._navigate_auto(target)
+
+    def _start_route(self, route_name, route, target_indices, direction,
+                     start_tag, target_tag, tags_by_name):
+        device = self.base_device
+        with device._base_gate if device is not None else nullcontext():
+            if device is not None:
+                if device._base_servo is not None:
+                    device._base_servo.pause_for_explicit_command()
+                device.base_check_available("controlled_spatial")
+            return self._start_route_executor(
+                route_name,
+                route,
+                target_indices,
+                direction,
+                start_tag,
+                target_tag,
+                tags_by_name,
+            )
+
+    def _navigate_auto(self, target):
+        """Run exactly one configured navigation mode."""
+        with self.lock:
+            if self.nav:
+                raise RuntimeError('Navigation is already active')
+        if not self.straight_settings['enabled']:
+            result = self._navigate_owned(target)
+            result.update(mode='nav2', straight_check={'enabled': False})
+            return result
+
+        start, start_age = self._strict_pose_snapshot()
+        if start is None or start_age > self.straight_settings['pose_timeout_s']:
+            raise RuntimeError(
+                f"Straight navigation requires a map-frame pose newer than "
+                f"{self.straight_settings['pose_timeout_s']:.2f}s")
+        plan = build_straight_plan(start, target)
+        check = self._straight_clear(start, target)
+        allow_initial_probe = False
+        if (check.get('reason') == 'blocked_or_unknown'
+                and self.straight_settings['obstacle_probe_enabled']
+                and all(key in check for key in ('x', 'y'))):
+            try:
+                blocked_distance = math.hypot(
+                    float(check['x']) - float(start['x']),
+                    float(check['y']) - float(start['y']),
+                )
+            except (TypeError, ValueError, OverflowError):
+                blocked_distance = float("inf")
+            if blocked_distance <= self.straight_settings['obstacle_lookahead_m']:
+                rotation_clear, rotation_reason = self._rotation_clear()
+                allow_initial_probe = rotation_clear
+                check = dict(check)
+                check['probe_start_rotation_clear'] = rotation_clear
+                check['probe_start_rotation_reason'] = rotation_reason
+        if check['clear'] or allow_initial_probe:
+            result = self._start_straight_executor(target, plan)
+            result.update(
+                mode='straight',
+                straight_check=check,
+                recovery_pending=bool(allow_initial_probe),
+                plan={
+                    'distance_m': round(plan.distance_m, 3),
+                    'travel_yaw': plan.travel_yaw,
+                },
+            )
+            return result
+
+        raise RuntimeError(
+            f"Straight-line path is blocked in straight mode: "
+            f"{check.get('reason')}")
 
     def _navigate_owned(self, target):
         from nav2_msgs.action import NavigateToPose
@@ -794,6 +3102,14 @@ class ControlledSpatialPlugin:
                 status, message = 'error', 'Navigation timed out; cancellation requested'
             self.nav = None
             result = {'status': status, 'message': message, 'target': nav['target']}
+            if nav.get('mode') == 'route':
+                result.update(
+                    mode='route',
+                    route_name=nav.get('route_name'),
+                    start_tag=nav.get('route_start_tag'),
+                    target_tag=nav.get('route_target_tag'),
+                    completed_tags=list(nav.get('route_completed', [])),
+                )
             self.last_navigation = {'action_id': nav['action_id'], **result}
         threading.Thread(target=self._notify, args=(nav['action_id'], status, result), daemon=True).start()
 
@@ -841,24 +3157,59 @@ class ControlledSpatialPlugin:
             if not nav:
                 return {'state': 'idle'}
             nav['state'] = 'canceling'
-            handle = nav.get('handle')
+            local_executor = nav.get('mode') in ('straight', 'route')
+            if local_executor:
+                nav['cancel_event'].set()
+                thread = nav.get('thread')
+                action_id = nav['action_id']
+                handle = None
+            else:
+                thread = None
+                action_id = nav['action_id']
+                handle = nav.get('handle')
+        if local_executor:
+            self._stop_straight_cmd()
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+            with self.lock:
+                if self.nav is nav:
+                    return {
+                        'state': 'error',
+                        'error': 'Local navigation did not stop within 2 seconds',
+                    }
+            return {'state': 'idle', 'cancelled_nav': True, 'action_id': action_id}
         if handle is not None and handle.accepted:
             response = self._wait(handle.cancel_goal_async(), 5)
             if not response.goals_canceling:
                 with self.lock:
                     if self.nav is nav:
                         return {'state': 'error', 'error': 'Nav2 did not acknowledge cancellation; check navigation status'}
-        return {'state': 'canceling', 'action_id': nav['action_id']}
+        return {'state': 'canceling', 'action_id': action_id}
 
     def _watchdog(self):
         with self.lock:
             nav = self.nav
             if nav is None or nav.get('timeout'):
                 return
-            if time.monotonic() - nav['started'] <= self.config.get('navigation_timeout_s', 180):
+            mode = nav.get('mode')
+            timeout_s = (
+                self.straight_settings['route_timeout_s']
+                if mode == 'route'
+                else self.config.get('navigation_timeout_s', 180)
+            )
+            if time.monotonic() - nav['started'] <= timeout_s:
                 return
             nav.update(timeout=True, state='canceling')
-            handle = nav.get('handle')
+            local_executor = mode in ('straight', 'route')
+            if local_executor:
+                nav['cancel_event'].set()
+                handle = None
+            else:
+                handle = nav.get('handle')
+        if local_executor:
+            self._stop_straight_cmd()
+            self.last_error = 'Navigation timed out; local executor cancellation requested'
+            return
         if handle is not None and handle.accepted:
             handle.cancel_goal_async()
         # Remain busy until Nav2 reports terminal status; never claim the robot stopped.

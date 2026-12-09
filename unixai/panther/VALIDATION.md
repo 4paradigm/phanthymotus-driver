@@ -212,3 +212,29 @@ This follow-up adds no Docker packages, mounts or card declarations.
 - Python sources parse, YAML parses, `git diff --check` passes.
 - Production image has not been rebuilt or deployed; Dockerfile includes the
   added message services and Nav2/TF runtime dependencies for the next build.
+
+## Mapping workflow and ordered routes (2026-12-09)
+
+The Panther branch now carries the robot-tested implementation for:
+
+- static-map plus AMCL localization and the host mode-manager socket
+- `p0`-tag or saved mapping-start seeds after `load_map`
+- conservative `localizing` state until a fresh TF remains within the seed
+- ordered bidirectional routes with corner and pass-through semantics
+- bounded straight-line obstacle probing and automatic resume after a clear hold
+- static-mode `delete_map` without requiring the vendor SLAM service
+- host EKF/AMCL/systemd assets under `deploy/localization/`
+
+Local verification:
+
+- `82` focused mapping/route/deployment tests passed
+- `35` existing spatial tests passed
+- `117` Panther spatial tests passed in total
+- Python compilation, YAML parsing, shell syntax and `git diff --check` passed
+- `scripts/check_service_yml.py unixai/panther` passed
+
+The host localization installer was syntax-checked but not run against a live
+host during this branch validation. The PR image still needs the documented
+real-robot acceptance run, including `unload_map -> start_mapping ->
+stop_mapping -> load_map`, route execution in both directions, obstacle stop,
+and deletion of a non-active map.

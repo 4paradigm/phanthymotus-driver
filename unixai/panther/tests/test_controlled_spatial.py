@@ -1,0 +1,2483 @@
+import importlib.util
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest import mock
+from unittest.mock import Mock
+
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "controlled_spatial.py"
+sys.path.insert(0, str(MODULE_PATH.parent))
+SPEC = importlib.util.spec_from_file_location("panther_controlled_spatial", MODULE_PATH)
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+
+
+def fake_node(now_s=None):
+    now_s = time.time() if now_s is None else now_s
+    return SimpleNamespace(
+        get_clock=lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(nanoseconds=int(now_s * 1e9))
+        )
+    )
+
+
+def stamp(now_s=None):
+    now_s = time.time() if now_s is None else now_s
+    whole = int(now_s)
+    return SimpleNamespace(sec=whole, nanosec=int((now_s - whole) * 1e9))
+
+
+class StraightPlanTests(unittest.TestCase):
+    @staticmethod
+    def route_15():
+        return MODULE.normalize_route_points([
+            {"tag_name": f"p{index}", "is_corner": index in (2, 7, 10)}
+            for index in range(16)
+        ])
+
+    def test_route_forward_uses_each_intermediate_corner(self):
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "is_corner": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ])
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p0", "p4"),
+            (1, 3, 4),
+        )
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p1", "p3"),
+            (3,),
+        )
+
+    def test_route_targets_include_pass_through_points_without_stopping_type(self):
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "pass_through": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ])
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p0", "p4"),
+            (1, 3, 4),
+        )
+        payload = MODULE.route_points_payload(route)
+        self.assertTrue(payload[1]["pass_through"])
+        self.assertFalse(payload[1]["is_corner"])
+
+    def test_route_reverse_uses_corners_in_reverse_order(self):
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "is_corner": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ])
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p4", "p2"),
+            (3, 2),
+        )
+
+    def test_route_skips_ordinary_points_until_a_corner_or_destination(self):
+        route = self.route_15()
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p9", "p1"),
+            (7, 2, 1),
+        )
+        self.assertEqual(
+            MODULE.plan_route_target_indices(route, "p6", "p2"),
+            (2,),
+        )
+        self.assertEqual(MODULE.route_direction(route, "p9", "p1"), -1)
+        self.assertEqual(MODULE.route_direction(route, "p0", "p4"), 1)
+
+    def test_route_rejects_invalid_points_and_unknown_tags(self):
+        with self.assertRaises(ValueError):
+            MODULE.normalize_route_points([{"tag_name": "p0"}])
+        with self.assertRaises(ValueError):
+            MODULE.normalize_route_points([
+                {"tag_name": "p0"},
+                {"tag_name": "p0"},
+            ])
+        with self.assertRaises(ValueError):
+            MODULE.normalize_route_points([
+                {"tag_name": "p0"},
+                {"tag_name": "p1", "is_corner": "yes"},
+            ])
+        with self.assertRaises(ValueError):
+            MODULE.normalize_route_points([
+                {"tag_name": "p0"},
+                {
+                    "tag_name": "p1",
+                    "is_corner": True,
+                    "pass_through": True,
+                },
+            ])
+        route = self.route_15()
+        with self.assertRaises(ValueError):
+            MODULE.plan_route_target_indices(route, "missing", "p1")
+        with self.assertRaises(ValueError):
+            MODULE.plan_route_target_indices(route, "p1", "p1")
+
+    def test_route_points_accept_json_and_round_trip_payload(self):
+        points = MODULE.normalize_route_points(
+            '[{"tag_name":"p0"},{"tag_name":"p1","is_corner":true}]'
+        )
+        self.assertEqual(
+            MODULE.route_points_payload(points),
+            [
+                {"tag_name": "p0", "is_corner": False},
+                {"tag_name": "p1", "is_corner": True},
+            ],
+        )
+
+    def test_route_store_round_trips_and_deletes_with_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.SpatialStore(Path(directory) / "spatial.db")
+            try:
+                points = [
+                    {"tag_name": "p0"},
+                    {"tag_name": "p1", "is_corner": True},
+                    {"tag_name": "p2"},
+                ]
+                expected_points = [
+                    {"tag_name": "p0", "is_corner": False},
+                    {"tag_name": "p1", "is_corner": True},
+                    {"tag_name": "p2", "is_corner": False},
+                ]
+                saved = store.save_route("corridor", "floor3", points)
+                self.assertEqual(saved["points"], expected_points)
+                self.assertEqual(
+                    [route["name"] for route in store.routes("floor3")],
+                    ["corridor"],
+                )
+                self.assertIsNone(store.route("corridor", "other-map"))
+
+                replacement = [
+                    {"tag_name": "p0"},
+                    {"tag_name": "p2"},
+                ]
+                updated = store.save_route("corridor", "floor3", replacement)
+                self.assertEqual(
+                    updated["points"],
+                    [
+                        {"tag_name": "p0", "is_corner": False},
+                        {"tag_name": "p2", "is_corner": False},
+                    ],
+                )
+                self.assertEqual(updated["created_at"], saved["created_at"])
+                self.assertGreaterEqual(updated["updated_at"], saved["updated_at"])
+
+                store.save_map("floor3", Path(directory) / "map")
+                store.delete("floor3")
+                self.assertEqual(store.routes("floor3"), [])
+                self.assertEqual(store.delete_route("corridor", "floor3"), 0)
+            finally:
+                store.close()
+
+    def test_route_corner_yaw_faces_next_point_but_final_keeps_tag_yaw(self):
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "is_corner": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ])
+        tags = {
+            "p0": {"name": "p0", "x": -2.0, "y": 0.0, "yaw": 0.0},
+            "p1": {"name": "p1", "x": 0.0, "y": 0.0, "yaw": math.pi},
+            "p2": {"name": "p2", "x": 0.0, "y": 2.0, "yaw": 0.0},
+            "p3": {"name": "p3", "x": 0.0, "y": 5.0, "yaw": math.pi},
+            "p4": {"name": "p4", "x": 5.0, "y": 5.0, "yaw": 1.75},
+        }
+        corner = MODULE.build_route_segment_target(
+            route, tags, 1, 4, 1)
+        final = MODULE.build_route_segment_target(
+            route, tags, 4, 4, 1)
+        reverse_corner = MODULE.build_route_segment_target(
+            route, tags, 3, 2, -1)
+        self.assertAlmostEqual(corner["yaw"], math.pi / 2)
+        self.assertAlmostEqual(final["yaw"], 1.75)
+        self.assertAlmostEqual(reverse_corner["yaw"], -math.pi / 2)
+
+    def test_route_executor_runs_corner_sequence_and_finishes_once(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.config = {"navigation_timeout_s": 10}
+        plugin.last_error = ""
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "is_corner": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ])
+        tags = {
+            "p0": {"name": "p0", "x": -2.0, "y": 0.0, "yaw": 0.0},
+            "p1": {"name": "p1", "x": 0.0, "y": 0.0, "yaw": math.pi},
+            "p2": {"name": "p2", "x": 0.0, "y": 2.0, "yaw": 0.0},
+            "p3": {"name": "p3", "x": 0.0, "y": 5.0, "yaw": math.pi},
+            "p4": {"name": "p4", "x": 5.0, "y": 5.0, "yaw": 1.75},
+        }
+        nav = {
+            "action_id": "route-test",
+            "target": tags["p4"],
+            "state": "starting",
+            "mode": "route",
+            "started": time.monotonic(),
+            "cancel_event": threading.Event(),
+            "route_name": "corridor",
+            "route": route,
+            "route_target_indices": (1, 3, 4),
+            "route_target_names": ["p1", "p3", "p4"],
+            "route_direction": 1,
+            "route_final_index": 4,
+            "route_start_tag": "p0",
+            "route_target_tag": tags["p4"],
+            "route_completed": [],
+            "route_segment_index": 0,
+            "route_tags": tags,
+        }
+        plugin.nav = nav
+        poses = iter([
+            ({"x": -2.0, "y": 0.0, "yaw": 0.0}, 0.0),
+            ({"x": 0.0, "y": 0.0, "yaw": math.pi / 2}, 0.0),
+            ({"x": 0.0, "y": 5.0, "yaw": 0.0}, 0.0),
+        ])
+        plugin._strict_pose_snapshot = lambda: next(poses)
+        plans = []
+
+        def execute(current_nav, plan, pass_through=False):
+            plans.append(plan)
+            return "completed", "segment complete"
+
+        finished = []
+        plugin._execute_straight_segment = execute
+
+        def finish(current_nav, status, message):
+            finished.append((status, message, list(current_nav["route_completed"])))
+            with plugin.lock:
+                plugin.nav = None
+
+        plugin._finish = finish
+        plugin._run_straight_route(nav)
+
+        self.assertEqual(
+            [(round(plan.target_x, 1), round(plan.target_y, 1)) for plan in plans],
+            [(0.0, 0.0), (0.0, 5.0), (5.0, 5.0)],
+        )
+        self.assertAlmostEqual(plans[0].target_yaw, math.pi / 2)
+        self.assertAlmostEqual(plans[1].target_yaw, 0.0)
+        self.assertAlmostEqual(plans[2].target_yaw, 1.75)
+        self.assertEqual(len(finished), 1)
+        self.assertEqual(finished[0][0], "completed")
+        self.assertEqual(finished[0][2], ["p1", "p3", "p4"])
+
+    def test_route_executor_marks_pass_through_segment(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.config = {"navigation_timeout_s": 10}
+        plugin.last_error = ""
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "pass_through": True},
+            {"tag_name": "p2"},
+        ])
+        tags = {
+            "p0": {"name": "p0", "x": 0.0, "y": 0.0, "yaw": 0.0},
+            "p1": {"name": "p1", "x": 1.0, "y": 0.0, "yaw": 0.0},
+            "p2": {"name": "p2", "x": 2.0, "y": 0.5, "yaw": 0.0},
+        }
+        nav = {
+            "action_id": "route-pass-test",
+            "target": tags["p2"],
+            "state": "starting",
+            "mode": "route",
+            "started": time.monotonic(),
+            "cancel_event": threading.Event(),
+            "route_name": "pass",
+            "route": route,
+            "route_target_indices": (1, 2),
+            "route_target_names": ["p1", "p2"],
+            "route_direction": 1,
+            "route_final_index": 2,
+            "route_start_tag": "p0",
+            "route_target_tag": tags["p2"],
+            "route_completed": [],
+            "route_segment_index": 0,
+            "route_tags": tags,
+        }
+        plugin.nav = nav
+        poses = iter([
+            ({"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0),
+            ({"x": 1.0, "y": 0.0, "yaw": 0.0}, 0.0),
+        ])
+        plugin._strict_pose_snapshot = lambda: next(poses)
+        pass_flags = []
+
+        def execute(current_nav, plan, pass_through=False):
+            pass_flags.append(pass_through)
+            return "completed", "segment complete"
+
+        plugin._execute_straight_segment = execute
+
+        def finish(current_nav, status, message):
+            with plugin.lock:
+                plugin.nav = None
+
+        plugin._finish = finish
+        plugin._run_straight_route(nav)
+        self.assertEqual(pass_flags, [True, False])
+
+    def test_route_executor_cancel_finishes_once_without_motion(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.config = {"navigation_timeout_s": 10}
+        plugin.last_error = ""
+        cancel_event = threading.Event()
+        cancel_event.set()
+        nav = {
+            "action_id": "route-cancel",
+            "target": {"x": 1.0, "y": 0.0, "yaw": 0.0},
+            "state": "canceling",
+            "mode": "route",
+            "started": time.monotonic(),
+            "cancel_event": cancel_event,
+            "route_name": "corridor",
+            "route_segment_index": 0,
+            "route_target_indices": (1,),
+            "route_completed": [],
+        }
+        plugin.nav = nav
+        stops = []
+        plugin._publish_straight_stop_hold = lambda duration_s=0.8: stops.append(True)
+        finished = []
+
+        def finish(current_nav, status, message):
+            finished.append((status, message))
+            with plugin.lock:
+                plugin.nav = None
+
+        plugin._finish = finish
+        plugin._run_straight_route(nav)
+        self.assertEqual(stops, [True])
+        self.assertEqual(finished, [("cancelled", "Route navigation cancelled")])
+
+    def test_route_tool_schema_declares_route_action_and_point_objects(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.config = {"navigation_timeout_s": 180}
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        schema = plugin.get_tool()["inputSchema"]
+        self.assertIn("start_route", schema["x-completion"]["actions"])
+        self.assertEqual(schema["x-action-params"]["save_route"]["params"],
+                         ["route_name", "points"])
+        self.assertEqual(schema["properties"]["points"]["type"], "array")
+        self.assertIn("is_corner",
+                      schema["properties"]["points"]["items"]["properties"])
+        self.assertIn("pass_through",
+                      schema["properties"]["points"]["items"]["properties"])
+
+    def test_route_save_list_and_delete_actions_validate_tags(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.SpatialStore(Path(directory) / "spatial.db")
+            try:
+                store.tag(
+                    "p0", "floor3",
+                    {"x": 0.0, "y": 0.0, "yaw": 0.0}, "")
+                store.tag(
+                    "p1", "floor3",
+                    {"x": 1.0, "y": 0.0, "yaw": 0.0}, "")
+                plugin = MODULE.ControlledSpatialPlugin.__new__(
+                    MODULE.ControlledSpatialPlugin)
+                plugin.lock = threading.RLock()
+                plugin.store = store
+                plugin.mapping = False
+                plugin.active_map = "floor3"
+                points = [
+                    {"tag_name": "p0"},
+                    {"tag_name": "p1", "is_corner": True},
+                ]
+                saved = plugin._dispatch(
+                    "save_route",
+                    {"route_name": "corridor", "points": points},
+                )
+                self.assertEqual(saved["state"], "saved")
+                self.assertEqual(saved["route"]["points"], [
+                    {"tag_name": "p0", "is_corner": False},
+                    {"tag_name": "p1", "is_corner": True},
+                ])
+                self.assertEqual(
+                    plugin._dispatch("list_routes", {})["routes"][0]["name"],
+                    "corridor",
+                )
+                with self.assertRaises(ValueError):
+                    plugin._dispatch("save_route", {
+                        "route_name": "invalid",
+                        "points": [
+                            {"tag_name": "p0"},
+                            {"tag_name": "missing"},
+                        ],
+                    })
+                deleted = plugin._dispatch(
+                    "delete_route", {"route_name": "corridor"})
+                self.assertEqual(deleted["state"], "deleted")
+                self.assertEqual(store.routes("floor3"), [])
+            finally:
+                store.close()
+
+    def test_start_route_checks_start_distance_and_uses_corner_sequence(self):
+        import threading
+
+        route_points = [
+            {"tag_name": "p0"},
+            {"tag_name": "p1", "is_corner": True},
+            {"tag_name": "p2"},
+            {"tag_name": "p3", "is_corner": True},
+            {"tag_name": "p4"},
+        ]
+        stored_points = [
+            {**point, "is_corner": point.get("is_corner", False)}
+            for point in route_points
+        ]
+        tags = [
+            {"name": "p0", "x": -2.0, "y": 0.0, "yaw": 0.0},
+            {"name": "p1", "x": 0.0, "y": 0.0, "yaw": math.pi},
+            {"name": "p2", "x": 0.0, "y": 2.0, "yaw": 0.0},
+            {"name": "p3", "x": 0.0, "y": 5.0, "yaw": math.pi},
+            {"name": "p4", "x": 5.0, "y": 5.0, "yaw": 1.75},
+        ]
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.mapping = False
+        plugin.active_map = "floor3"
+        plugin.nav = None
+        plugin.base_device = None
+        plugin.localization_verified = True
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_route_start_tolerance_m": 1.5,
+        })
+        plugin.store = SimpleNamespace(
+            route=lambda name, map_name: {
+                "name": name,
+                "map_name": map_name,
+                "points": stored_points,
+            },
+            tags=lambda map_name: list(tags),
+        )
+        plugin.current_pose = lambda: {"x": -1.8, "y": 0.1, "yaw": 0.0}
+        plugin._require_scan = lambda: None
+        plugin._requires_localization = lambda: True
+        captured = {}
+
+        def start_route(*args):
+            captured["args"] = args
+            return {
+                "status": "accepted",
+                "mode": "route",
+                "route_targets": ["p1", "p3", "p4"],
+            }
+
+        plugin._start_route = start_route
+        result = plugin._dispatch("start_route", {
+            "route_name": "corridor",
+            "start_tag": "p0",
+            "target_tag": "p4",
+        })
+        self.assertEqual(captured["args"][2], (1, 3, 4))
+        self.assertEqual(captured["args"][3], 1)
+        self.assertEqual(result["route_targets"], ["p1", "p3", "p4"])
+        self.assertAlmostEqual(result["start_distance_m"], 0.224, places=3)
+        self.assertEqual(result["straight_check"]["mode"], "straight")
+
+        plugin.current_pose = lambda: {"x": 1.0, "y": 1.0, "yaw": 0.0}
+        with self.assertRaises(RuntimeError):
+            plugin._dispatch("start_route", {
+                "route_name": "corridor",
+                "start_tag": "p0",
+                "target_tag": "p4",
+            })
+
+    def test_route_info_is_json_serializable_and_hides_internal_handles(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.mapping = False
+        plugin.node = None
+        plugin.active_map = "floor3"
+        plugin.current_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin._requires_localization = lambda: False
+        plugin.pose_source = "test"
+        plugin.localization_verified = True
+        plugin.mapping_start_pose = None
+        plugin.last_navigation = None
+        plugin.last_error = ""
+        plugin.scan_frames = 0
+        plugin.scan_frame = None
+        plugin.config = {}
+        plugin.relayed_scans = 0
+        plugin.filtered_returns = 0
+        plugin.scan_filter_error = ""
+        plugin.scan_received = time.monotonic()
+        plugin.grid = None
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.straight_cmd_pub = None
+        plugin.root = Path("maps")
+        plugin.vendor_dir = Path("vendor")
+        plugin.nav = {
+            "action_id": "route-info",
+            "target": {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            "state": "starting_segment",
+            "mode": "route",
+            "route": MODULE.normalize_route_points([
+                {"tag_name": "p0"},
+                {"tag_name": "p1", "is_corner": True},
+                {"tag_name": "p2"},
+            ]),
+            "route_tags": {"p0": {}, "p1": {}, "p2": {}},
+            "navigator": object(),
+            "plan": object(),
+            "thread": object(),
+        }
+        info = plugin.info()
+        payload = json.dumps(info)
+        self.assertIn('"route"', payload)
+        self.assertNotIn("route_tags", info["navigation"])
+        self.assertNotIn("navigator", info["navigation"])
+        self.assertEqual(info["navigation"]["route"][1], {
+            "tag_name": "p1",
+            "is_corner": True,
+        })
+
+    def test_eastbound_plan(self):
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 1.0},
+        )
+        self.assertAlmostEqual(plan.travel_yaw, 0.0)
+        self.assertAlmostEqual(plan.distance_m, 2.0)
+
+    def test_progress_reports_cross_track_and_errors(self):
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.5},
+        )
+        progress = MODULE.straight_plan_progress(
+            plan, {"x": 1.0, "y": 0.2, "yaw": 0.1}
+        )
+        self.assertAlmostEqual(progress["remaining_m"], math.hypot(1.0, 0.2))
+        self.assertAlmostEqual(progress["cross_track_m"], 0.2)
+        self.assertAlmostEqual(progress["travel_yaw_error_rad"], -0.1)
+        self.assertAlmostEqual(progress["final_yaw_error_rad"], 0.4)
+
+    def test_angle_wrap_is_shortest_rotation(self):
+        self.assertAlmostEqual(
+            MODULE.normalize_angle(math.radians(350)),
+            math.radians(-10),
+        )
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": math.radians(179)},
+            {"x": -1.0, "y": 0.0, "yaw": math.radians(-179)},
+        )
+        progress = MODULE.straight_plan_progress(
+            plan, {"x": 0.0, "y": 0.0, "yaw": math.radians(179)}
+        )
+        self.assertAlmostEqual(progress["final_yaw_error_rad"], math.radians(2))
+
+    def test_non_finite_pose_is_rejected(self):
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 1.0, "y": 0.0, "yaw": 0.0},
+        )
+        with self.assertRaises(ValueError):
+            MODULE.straight_plan_progress(
+                plan, {"x": float("nan"), "y": 0.0, "yaw": 0.0}
+            )
+
+    def test_straight_nav_defaults(self):
+        settings = MODULE.straight_nav_settings({})
+        self.assertEqual(settings["cmd_topic"], "/cmd_vel_nav")
+        self.assertAlmostEqual(settings["linear_speed_mps"], 0.15)
+        self.assertAlmostEqual(settings["angular_speed_radps"], 0.30)
+
+    def test_unsafe_straight_speed_is_rejected(self):
+        with self.assertRaises(ValueError):
+            MODULE.straight_nav_settings({"straight_nav_linear_speed_mps": 0.51})
+
+    def test_doubled_straight_speed_is_accepted(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_linear_speed_mps": 0.45,
+            "straight_nav_angular_speed_radps": 0.90,
+        })
+        self.assertAlmostEqual(settings["linear_speed_mps"], 0.45)
+        self.assertAlmostEqual(settings["angular_speed_radps"], 0.90)
+
+    def test_approach_speed_uses_braking_distance(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_linear_speed_mps": 0.40,
+            "straight_nav_position_tolerance_m": 0.10,
+            "straight_nav_approach_decel_mps2": 0.12,
+            "straight_nav_approach_min_speed_mps": 0.08,
+        })
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        self.assertAlmostEqual(navigator._approach_speed(1.0), 0.40)
+        self.assertAlmostEqual(navigator._approach_speed(0.76), math.sqrt(0.1584))
+        self.assertAlmostEqual(navigator._approach_speed(0.50), math.sqrt(0.096))
+        self.assertAlmostEqual(navigator._approach_speed(0.12), 0.08)
+
+    def test_approach_minimum_speed_cannot_exceed_cruise_speed(self):
+        with self.assertRaises(ValueError):
+            MODULE.straight_nav_settings({
+                "straight_nav_linear_speed_mps": 0.10,
+                "straight_nav_approach_min_speed_mps": 0.12,
+            })
+
+    def test_static_map_mode_loads_and_disables_mapping(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            (root_path / "static_map").mkdir()
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "static_map",
+                "native_slam_pcd_dir": root,
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            try:
+                plugin.node = object()
+                plugin._localization_mode = lambda action, map_name=None: {
+                    "state": "static" if action == "static" else action
+                }
+                plugin.pose = {"x": 1.0, "y": 2.0, "yaw": 0.1}
+                plugin.pose_received = time.monotonic()
+                plugin.pose_source = "tf:map->base_link"
+                plugin.localized_after = 0.0
+                result = plugin._dispatch("load_map", {"map_name": "static_map"})
+                self.assertEqual(result["state"], "localizing")
+                self.assertEqual(plugin.active_map, "static_map")
+            finally:
+                plugin.store.close()
+
+    def test_host_localization_assets_are_packaged(self):
+        deploy_dir = MODULE_PATH.parent / "deploy" / "localization"
+        expected = {
+            "amcl_formal.yaml",
+            "ekf_mh3.yaml",
+            "install_host_localization.sh",
+            "localization_mode_manager.py",
+            "panther-ekf.service",
+            "panther-localization-mode-manager.service",
+            "panther-mapping-slam.service",
+            "panther-static-localization.service",
+            "slam-ekf-order.conf",
+            "slam_start.sh",
+            "start_static_localization.sh",
+        }
+        self.assertEqual(
+            expected - {path.name for path in deploy_dir.iterdir() if path.is_file()},
+            set(),
+        )
+        installer = (deploy_dir / "install_host_localization.sh").read_text()
+        self.assertIn("panther-localization-mode-manager.service", installer)
+        self.assertIn("static_map.path", installer)
+
+    def test_live_tf_only_verifies_localization_after_seed_match(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin
+        )
+        plugin.lock = threading.RLock()
+        plugin.static_map_mode = True
+        plugin.active_map = "room"
+        plugin.mapping = False
+        plugin.config = {"base_frame": "base_link"}
+        plugin.pose_stamp_after = 0.0
+        plugin.pose_source = None
+        plugin.pose_stamp = 0.0
+        plugin.localization_verified = False
+        plugin.localization_target = None
+        plugin.last_error = ""
+        plugin.mapping_start_pose = None
+        plugin.grid = object()
+        plugin.pose = None
+        plugin.pose_received = 0.0
+        plugin.node = SimpleNamespace(
+            get_clock=lambda: SimpleNamespace(
+                now=lambda: SimpleNamespace(nanoseconds=100_100_000_000)
+            )
+        )
+
+        def transform(x, y, yaw):
+            return SimpleNamespace(
+                header=SimpleNamespace(
+                    stamp=SimpleNamespace(sec=100, nanosec=0),
+                ),
+                transform=SimpleNamespace(
+                    translation=SimpleNamespace(x=x, y=y, z=0.0),
+                    rotation=SimpleNamespace(
+                        x=0.0,
+                        y=0.0,
+                        z=math.sin(yaw / 2.0),
+                        w=math.cos(yaw / 2.0),
+                    ),
+                ),
+            )
+
+        plugin.tf_buffer = SimpleNamespace(
+            lookup_transform=Mock(return_value=transform(1.0, 2.0, 0.1))
+        )
+        fake_rclpy = ModuleType("rclpy")
+        fake_rclpy.__path__ = []
+        fake_rclpy_time = ModuleType("rclpy.time")
+        fake_rclpy_time.Time = lambda: None
+        fake_rclpy.time = fake_rclpy_time
+        with mock.patch.dict(
+                sys.modules,
+                {"rclpy": fake_rclpy, "rclpy.time": fake_rclpy_time}):
+            plugin._tf_pose()
+            self.assertFalse(plugin.localization_verified)
+
+            plugin.localization_target = {"x": 3.0, "y": 4.0, "yaw": 0.1}
+            plugin.pose_source = None
+            plugin._tf_pose()
+            self.assertFalse(plugin.localization_verified)
+
+            plugin.localization_target = {"x": 1.05, "y": 2.0, "yaw": 0.15}
+            plugin.pose_source = None
+            plugin._tf_pose()
+            self.assertTrue(plugin.localization_verified)
+            self.assertIsNone(plugin.localization_target)
+
+    def test_static_load_reports_mapping_start_without_p0(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            (root_path / "room").mkdir()
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "other",
+                "native_slam_pcd_dir": root,
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            start = {"x": 0.04, "y": -0.1, "yaw": 0.35}
+            plugin.store.save_map("room", root_path / "room", start)
+            plugin.node = object()
+            plugin.grid = object()
+            plugin._localization_mode = lambda action, map_name=None: {
+                "state": "static" if action == "static" else action
+            }
+            plugin._localize = Mock(return_value=start)
+            try:
+                result = plugin._dispatch("load_map", {"map_name": "room"})
+                self.assertEqual(result["state"], "localized")
+                self.assertEqual(result["seed_source"], "mapping_start_pose")
+                plugin._localize.assert_called_once_with(start)
+            finally:
+                plugin.store.close()
+
+    def test_static_load_timeout_stays_localizing_until_seed_matches(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            (root_path / "room").mkdir()
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "other",
+                "native_slam_pcd_dir": root,
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            start = {"x": 0.04, "y": -0.1, "yaw": 0.35}
+            plugin.store.save_map("room", root_path / "room", start)
+            plugin.node = object()
+            plugin.grid = object()
+            plugin._localization_mode = lambda action, map_name=None: {
+                "state": "static" if action == "static" else action
+            }
+            plugin._localize = Mock(
+                side_effect=RuntimeError("SLAM pose did not settle")
+            )
+            try:
+                result = plugin._dispatch("load_map", {"map_name": "room"})
+                self.assertEqual(result["state"], "localizing")
+                self.assertEqual(result["error"], "SLAM pose did not settle")
+                self.assertEqual(plugin.localization_target, start)
+            finally:
+                plugin.store.close()
+
+    def test_static_delete_removes_archive_without_vendor_service(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            target = root_path / "maps" / "room"
+            target.mkdir(parents=True)
+            (target / "occupancy.npz").write_bytes(b"archive")
+            vendor = root_path / "native"
+            vendor.mkdir()
+            (vendor / "room.pgm").write_bytes(b"pgm")
+            (vendor / "room2.pgm").write_bytes(b"keep")
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "other",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+                "vendor_map_dir": str(vendor),
+            }, namespace="", executor=None)
+            plugin.active_map = "other"
+            plugin.store.save_map("room", target)
+            plugin._call = Mock()
+            try:
+                result = plugin._dispatch("delete_map", {"map_name": "room"})
+                self.assertEqual(result, {"state": "deleted", "map_name": "room"})
+                plugin._call.assert_not_called()
+                self.assertFalse(target.exists())
+                self.assertFalse((vendor / "room.pgm").exists())
+                self.assertTrue((vendor / "room2.pgm").exists())
+            finally:
+                plugin.store.close()
+
+    def test_cross_track_retry_limit_accepts_five_and_rejects_six(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_cross_track_retry_limit": 5,
+        })
+        self.assertEqual(settings["cross_track_retry_limit"], 5)
+        with self.assertRaises(ValueError):
+            MODULE.straight_nav_settings({
+                "straight_nav_cross_track_retry_limit": 6,
+            })
+
+    def test_straight_command_publishes_twist(self):
+        class FakeTwist:
+            def __init__(self):
+                self.linear = SimpleNamespace(x=0.0)
+                self.angular = SimpleNamespace(z=0.0)
+
+        class FakePublisher:
+            def __init__(self):
+                self.messages = []
+
+            def publish(self, message):
+                self.messages.append(message)
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.twist_type = FakeTwist
+        plugin.straight_cmd_pub = FakePublisher()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+
+        self.assertTrue(plugin._publish_straight_cmd(0.12, -0.2))
+        self.assertAlmostEqual(plugin.straight_cmd_pub.messages[-1].linear.x, 0.12)
+        self.assertAlmostEqual(plugin.straight_cmd_pub.messages[-1].angular.z, -0.2)
+        self.assertTrue(plugin._stop_straight_cmd())
+        self.assertAlmostEqual(plugin.straight_cmd_pub.messages[-1].linear.x, 0.0)
+        self.assertAlmostEqual(plugin.straight_cmd_pub.messages[-1].angular.z, 0.0)
+
+    def test_invalid_topic_and_reverse_command_are_rejected(self):
+        with self.assertRaises(ValueError):
+            MODULE.straight_nav_settings({"straight_nav_cmd_topic": "cmd_vel"})
+
+        class FakeTwist:
+            def __init__(self):
+                self.linear = SimpleNamespace(x=0.0)
+                self.angular = SimpleNamespace(z=0.0)
+
+        class FakePublisher:
+            def publish(self, message):
+                pass
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.twist_type = FakeTwist
+        plugin.straight_cmd_pub = FakePublisher()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        with self.assertRaises(ValueError):
+            plugin._publish_straight_cmd(-0.01, 0.0)
+
+    def test_state_machine_turns_drives_and_finishes(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": math.radians(1.0),
+            "straight_nav_position_tolerance_m": 0.05,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 1.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+
+        turn = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": -0.2},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        self.assertEqual(turn.phase, "turn_to_travel")
+        self.assertEqual(turn.linear_x, 0.0)
+        self.assertGreater(turn.angular_z, 0.0)
+
+        aligned = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        self.assertEqual(aligned.phase, "drive")
+        self.assertEqual(aligned.linear_x, 0.0)
+
+        drive = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.3,
+        )
+        self.assertEqual(drive.phase, "drive")
+        self.assertGreater(drive.linear_x, 0.0)
+
+        final_turn = navigator.tick(
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.4,
+        )
+        self.assertEqual(final_turn.phase, "turn_to_final")
+
+        final_aligned = navigator.tick(
+            {"x": 2.0, "y": 0.0, "yaw": 1.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.5,
+        )
+        self.assertEqual(final_aligned.phase, "settle_final")
+        self.assertFalse(final_aligned.terminal)
+        completed = navigator.tick(
+            {"x": 2.0, "y": 0.0, "yaw": 1.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.31,
+        )
+        self.assertEqual(completed.phase, "completed")
+        self.assertTrue(completed.terminal)
+
+    def test_pass_through_waypoint_finishes_without_final_rotation(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_position_tolerance_m": 0.05,
+            "straight_nav_yaw_tolerance_rad": 0.1,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 1.0, "y": 0.0, "yaw": 1.2},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0, pass_through=True)
+        self.assertEqual(navigator.phase, "drive")
+        reached = navigator.tick(
+            {"x": 1.0, "y": 0.0, "yaw": 0.2},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        self.assertEqual(reached.phase, "completed")
+        self.assertTrue(reached.terminal)
+        self.assertEqual(reached.linear_x, 0.0)
+        self.assertEqual(reached.angular_z, 0.0)
+
+    def test_blocked_path_stops_and_resumes_after_clear_hold(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_clear_hold_s": 1.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        blocked = navigator.tick(
+            {"x": 0.2, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=0.2,
+        )
+        self.assertEqual(blocked.phase, "wait_for_clear")
+        self.assertEqual(blocked.linear_x, 0.0)
+
+        confirming = navigator.tick(
+            {"x": 0.2, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.5,
+        )
+        self.assertEqual(confirming.phase, "wait_for_clear")
+        resumed = navigator.tick(
+            {"x": 0.2, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.51,
+        )
+        self.assertEqual(resumed.phase, "drive")
+
+    def test_blocked_path_probes_clear_side_and_rebuilds_plan(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_after_s": 1.0,
+            "straight_nav_obstacle_probe_angle_deg": 30.0,
+            "straight_nav_obstacle_probe_nudge_m": 0.30,
+            "straight_nav_obstacle_probe_speed_mps": 0.12,
+            "straight_nav_obstacle_clear_hold_s": 0.5,
+            "straight_nav_max_cross_track_m": 0.20,
+            "straight_nav_position_tolerance_m": 0.05,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        blocked = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=0.2,
+        )
+        self.assertEqual(blocked.phase, "wait_for_clear")
+
+        probing = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False,
+            probe_left_clear=True, probe_right_clear=False,
+            now=1.3,
+        )
+        self.assertEqual(probing.phase, "probe_turn")
+        self.assertEqual(navigator.probe_side, "left")
+
+        turning = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=1.31,
+        )
+        self.assertEqual(turning.phase, "probe_turn")
+        self.assertGreater(turning.angular_z, 0.0)
+
+        aligned = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": math.radians(30.0)},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=1.4,
+        )
+        self.assertEqual(aligned.phase, "probe_drive")
+
+        nudging = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": math.radians(30.0)},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.5,
+        )
+        self.assertEqual(nudging.phase, "probe_drive")
+        self.assertAlmostEqual(
+            nudging.linear_x, settings["obstacle_probe_speed_mps"])
+
+        nudge = settings["obstacle_probe_nudge_m"] + 0.01
+        resumed = navigator.tick(
+            {
+                "x": 0.1 + math.cos(math.radians(30.0)) * nudge,
+                "y": math.sin(math.radians(30.0)) * nudge,
+                "yaw": math.radians(30.0),
+            },
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.6,
+        )
+        self.assertEqual(resumed.phase, "probe_hold")
+        self.assertAlmostEqual(navigator.plan.target_x, 2.0)
+        self.assertAlmostEqual(navigator.plan.target_y, 0.0)
+        self.assertEqual(navigator.obstacle_probe_attempts, 1)
+        hold = settings["obstacle_probe_hold_m"] + 0.01
+        rejoined = navigator.tick(
+            {
+                "x": 0.1 + math.cos(math.radians(30.0)) * (nudge + hold),
+                "y": math.sin(math.radians(30.0)) * (nudge + hold),
+                "yaw": math.radians(30.0),
+            },
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True,
+            rejoin_clear=True, now=1.7,
+        )
+        self.assertEqual(rejoined.phase, "turn_to_travel")
+        self.assertAlmostEqual(navigator.plan.target_x, 2.0)
+        self.assertAlmostEqual(navigator.plan.target_y, 0.0)
+
+    def test_blocked_path_does_not_probe_without_a_clear_side(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_after_s": 1.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        blocked = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=0.2,
+        )
+        self.assertEqual(blocked.phase, "wait_for_clear")
+        still_blocked = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False,
+            probe_left_clear=False, probe_right_clear=False,
+            now=1.3,
+        )
+        self.assertEqual(still_blocked.phase, "wait_for_clear")
+        self.assertEqual(still_blocked.linear_x, 0.0)
+        self.assertEqual(still_blocked.angular_z, 0.0)
+        self.assertEqual(navigator.obstacle_probe_attempts, 0)
+
+    def test_obstacle_probe_angle_is_relative_to_current_heading(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_angle_deg": 30.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        started = navigator._start_obstacle_probe(
+            {"x": 0.0, "y": 0.0, "yaw": math.radians(20.0)},
+            probe_left_clear=True,
+            probe_right_clear=False,
+        )
+        self.assertTrue(started)
+        self.assertAlmostEqual(
+            navigator.probe_heading, math.radians(50.0))
+        self.assertAlmostEqual(
+            MODULE.normalize_angle(
+                navigator.probe_heading - math.radians(20.0)),
+            math.radians(30.0),
+        )
+
+    def test_obstacle_probe_tries_each_side_at_most_once(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_attempt_limit": 2,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+        self.assertTrue(navigator._start_obstacle_probe(
+            pose, probe_left_clear=False, probe_right_clear=True))
+        self.assertEqual(navigator.probe_side, "right")
+        self.assertTrue(navigator._start_obstacle_probe(
+            pose, probe_left_clear=True, probe_right_clear=False))
+        self.assertEqual(navigator.probe_side, "left")
+        self.assertEqual(navigator.obstacle_probe_attempts, 2)
+        self.assertFalse(navigator._start_obstacle_probe(
+            pose, probe_left_clear=True, probe_right_clear=True))
+
+    def test_obstacle_probe_chooses_the_side_with_more_clearance(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        started = navigator._start_obstacle_probe(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            probe_left_clear=True,
+            probe_right_clear=True,
+            probe_left_clearance_m=0.60,
+            probe_right_clearance_m=1.00,
+        )
+        self.assertTrue(started)
+        self.assertEqual(navigator.probe_side, "right")
+
+    def test_probe_hold_does_not_rejoin_when_target_corridor_is_blocked(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_hold_m": 0.4,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.phase = "probe_hold"
+        navigator.probe_side = "right"
+        navigator.probe_heading = 0.0
+        navigator.probe_hold_origin = {"x": 0.0, "y": 0.0}
+        navigator.obstacle_probe_attempts = 1
+        blocked_rejoin = navigator.tick(
+            {"x": 0.41, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True,
+            rejoin_clear=False, now=0.2,
+        )
+        self.assertEqual(blocked_rejoin.phase, "probe_hold")
+        self.assertEqual(blocked_rejoin.linear_x, 0.0)
+        self.assertAlmostEqual(navigator.probe_hold_distance_used, 0.4)
+        navigator.tick(
+            {"x": 0.82, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True,
+            rejoin_clear=False, now=0.3,
+        )
+        navigator.tick(
+            {"x": 1.23, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True,
+            rejoin_clear=False, now=0.4,
+        )
+        exhausted = navigator.tick(
+            {"x": 1.64, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True,
+            rejoin_clear=False, now=0.5,
+        )
+        self.assertEqual(exhausted.phase, "wait_for_clear")
+
+    def test_probe_attempts_reset_after_blocked_episode(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_clear_hold_s": 0.5,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=0.2,
+        )
+        navigator.obstacle_probe_attempts = 2
+        navigator.probe_sides_tried.update(("left", "right"))
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.0,
+        )
+        resumed = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.6,
+        )
+        self.assertEqual(resumed.phase, "drive")
+        self.assertEqual(navigator.obstacle_probe_attempts, 0)
+        self.assertEqual(navigator.probe_sides_tried, set())
+
+    def test_cross_track_guard_runs_before_obstacle_probe(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_after_s": 1.0,
+            "straight_nav_max_cross_track_m": 0.10,
+            "straight_nav_cross_track_retry_limit": 1,
+            "straight_nav_stuck_window_s": 5.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        recovered = navigator.tick(
+            {"x": 0.5, "y": 0.12, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False,
+            probe_left_clear=True, probe_right_clear=True,
+            now=1.5,
+        )
+        self.assertEqual(recovered.phase, "turn_to_travel")
+        self.assertEqual(navigator.cross_track_retries, 1)
+        self.assertEqual(navigator.obstacle_probe_attempts, 0)
+
+    def test_probe_stops_when_heading_or_lateral_track_is_lost(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_after_s": 1.0,
+            "straight_nav_obstacle_probe_angle_deg": 30.0,
+            "straight_nav_obstacle_probe_nudge_m": 0.35,
+            "straight_nav_obstacle_probe_max_heading_error_deg": 10.0,
+            "straight_nav_obstacle_probe_max_cross_track_m": 0.08,
+            "straight_nav_max_cross_track_m": 0.20,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=0.2,
+        )
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False,
+            probe_left_clear=True, now=1.3,
+        )
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": math.radians(30.0)},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False, now=1.4,
+        )
+        heading_lost = navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": math.radians(45.0)},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.5,
+        )
+        self.assertEqual(heading_lost.phase, "probe_turn")
+        self.assertEqual(heading_lost.linear_x, 0.0)
+
+        navigator.phase = "probe_drive"
+        navigator.probe_origin = {"x": 0.1, "y": 0.0}
+        lateral_lost = navigator.tick(
+            {
+                "x": 0.1 + math.cos(math.radians(30.0)) * 0.10,
+                "y": math.sin(math.radians(30.0)) * 0.10 + 0.10,
+                "yaw": math.radians(30.0),
+            },
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.6,
+        )
+        self.assertEqual(lateral_lost.phase, "wait_for_clear")
+        self.assertIn("lateral error", lateral_lost.reason)
+
+    def test_stale_pose_and_cancel_stop_motion(self):
+        settings = MODULE.straight_nav_settings({})
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        stale = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=1.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        self.assertEqual(stale.phase, "wait_for_pose")
+        self.assertEqual(stale.linear_x, 0.0)
+
+        cancelled = navigator.cancel()
+        self.assertEqual(cancelled.phase, "cancelled")
+        self.assertTrue(cancelled.terminal)
+        self.assertEqual(cancelled.linear_x, 0.0)
+
+    def test_stale_costmap_and_blocked_rotation_stop_motion(self):
+        settings = MODULE.straight_nav_settings({})
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+
+        stale_costmap = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=2.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        self.assertEqual(stale_costmap.phase, "wait_for_costmap")
+        self.assertEqual(stale_costmap.linear_x, 0.0)
+        self.assertEqual(stale_costmap.angular_z, 0.0)
+
+        blocked_rotation = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.2},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=False, segment_clear=True, now=0.2,
+        )
+        self.assertEqual(blocked_rotation.phase, "wait_for_rotation")
+        self.assertEqual(blocked_rotation.linear_x, 0.0)
+        self.assertEqual(blocked_rotation.angular_z, 0.0)
+
+    def test_state_machine_timeout_is_terminal_failure(self):
+        settings = MODULE.straight_nav_settings({})
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 20.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=1.0)
+        navigator.start(plan, now=10.0)
+        expired = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=11.1,
+        )
+        self.assertEqual(expired.phase, "failed")
+        self.assertTrue(expired.terminal)
+        self.assertEqual(expired.linear_x, 0.0)
+        self.assertEqual(expired.angular_z, 0.0)
+
+    def test_cross_track_guard_stops_before_target(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.1,
+            "straight_nav_max_cross_track_m": 0.05,
+            "straight_nav_stuck_window_s": 5.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        drifted = navigator.tick(
+            {"x": 0.2, "y": 0.1, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.3,
+        )
+        self.assertEqual(drifted.phase, "failed")
+        self.assertTrue(drifted.terminal)
+        self.assertIn("cross-track", drifted.reason)
+
+    def test_cross_track_guard_can_rebuild_plan_once(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.1,
+            "straight_nav_max_cross_track_m": 0.10,
+            "straight_nav_cross_track_retry_limit": 1,
+            "straight_nav_stuck_window_s": 5.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        retried = navigator.tick(
+            {"x": 0.5, "y": 0.12, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        self.assertFalse(retried.terminal)
+        self.assertEqual(retried.phase, "turn_to_travel")
+        self.assertEqual(navigator.cross_track_retries, 1)
+        self.assertAlmostEqual(navigator.plan.start_x, 0.5)
+        self.assertAlmostEqual(navigator.plan.start_y, 0.12)
+        self.assertAlmostEqual(navigator.plan.target_x, 2.0)
+        self.assertAlmostEqual(navigator.plan.target_y, 0.0)
+
+    def test_cross_track_retry_does_not_mask_large_error(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.1,
+            "straight_nav_max_cross_track_m": 0.10,
+            "straight_nav_cross_track_retry_limit": 1,
+            "straight_nav_stuck_window_s": 5.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        failed = navigator.tick(
+            {"x": 0.5, "y": 0.25, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        self.assertTrue(failed.terminal)
+        self.assertEqual(failed.phase, "failed")
+        self.assertIn("cross-track", failed.reason)
+        self.assertEqual(navigator.cross_track_retries, 0)
+
+    def test_cross_track_offset_produces_heading_correction(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_max_cross_track_m": 0.15,
+            "straight_nav_yaw_tolerance_rad": 0.01,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        drifted = navigator.tick(
+            {"x": 0.2, "y": 0.1, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.3,
+        )
+        self.assertEqual(drifted.phase, "drive")
+        self.assertLess(drifted.angular_z, 0.0)
+
+    def test_moderate_heading_drift_steers_while_driving(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_max_cross_track_m": 0.20,
+            "straight_nav_angular_speed_radps": 0.45,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        turning = navigator.tick(
+            {"x": 0.2, "y": 0.0, "yaw": -0.35},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.3,
+        )
+        self.assertEqual(turning.phase, "drive")
+        self.assertGreater(turning.linear_x, 0.0)
+        self.assertGreater(turning.angular_z, 0.0)
+
+    def test_tracking_yaw_damping_reduces_oscillatory_steering(self):
+        settings = MODULE.straight_nav_settings({})
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        undamped = navigator._tracking_angular(0.20, 0.0)
+        damped = navigator._tracking_angular(0.20, 0.40)
+        self.assertGreater(undamped, 0.0)
+        self.assertGreater(damped, 0.0)
+        self.assertLess(abs(damped), abs(undamped))
+        self.assertEqual(navigator._tracking_angular(0.02, 1.0), 0.0)
+
+    def test_linear_stuck_guard_stops_motion(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.1,
+            "straight_nav_stuck_window_s": 1.0,
+            "straight_nav_min_linear_progress_m": 0.03,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        stuck = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.3,
+        )
+        self.assertEqual(stuck.phase, "failed")
+        self.assertIn("forward motion", stuck.reason)
+
+    def test_sideways_motion_does_not_mask_missing_forward_progress(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.1,
+            "straight_nav_stuck_window_s": 1.0,
+            "straight_nav_min_linear_progress_m": 0.03,
+            "straight_nav_max_cross_track_m": 0.25,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        navigator.tick(
+            {"x": 0.1, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.2,
+        )
+        stuck = navigator.tick(
+            {"x": 0.1, "y": 0.05, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.3,
+        )
+        self.assertEqual(stuck.phase, "failed")
+        self.assertIn("forward motion", stuck.reason)
+
+    def test_rotation_stuck_guard_stops_motion(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_yaw_tolerance_rad": 0.05,
+            "straight_nav_stuck_window_s": 1.0,
+            "straight_nav_min_yaw_progress_rad": 0.05,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0)
+        navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": -0.2},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=0.1,
+        )
+        stuck = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": -0.2},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=True, now=1.2,
+        )
+        self.assertEqual(stuck.phase, "failed")
+        self.assertIn("rotation", stuck.reason)
+
+    def test_costmap_cost_at_uses_floor_for_negative_coordinates(self):
+        message = SimpleNamespace(
+            info=SimpleNamespace(
+                width=4,
+                height=3,
+                resolution=0.5,
+                origin=SimpleNamespace(position=SimpleNamespace(x=-1.0, y=-1.0)),
+            ),
+            data=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        )
+        self.assertEqual(MODULE.costmap_cost_at(message, -0.76, -0.76), (0, ""))
+        self.assertEqual(MODULE.costmap_cost_at(message, -0.01, 0.24), (9, ""))
+        self.assertEqual(
+            MODULE.costmap_cost_at(message, -1.01, 0.0),
+            (None, "outside_costmap"),
+        )
+        message.data = message.data[:-1]
+        self.assertEqual(
+            MODULE.costmap_cost_at(message, 0.0, 0.0),
+            (None, "invalid_costmap_dimensions"),
+        )
+
+    def test_live_segment_clear_uses_local_costmap(self):
+        class FakeMessage:
+            def __init__(self):
+                self.header = SimpleNamespace(frame_id="odom")
+                now = time.time()
+                self.header.stamp = stamp(now)
+                self.info = SimpleNamespace(
+                    width=30,
+                    height=30,
+                    resolution=0.1,
+                    origin=SimpleNamespace(position=SimpleNamespace(x=-1.5, y=-1.5)),
+                )
+                self.data = [0] * 900
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.node = fake_node()
+        plugin.lock = __import__("threading").RLock()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.local_costmap = FakeMessage()
+        plugin.local_costmap_received = __import__("time").monotonic()
+        plugin.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin._transform_pose_in_frame = lambda frame_id: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin._transform_point = lambda frame_id, source_frame, x, y: (x, y)
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        clear, reason = plugin._live_segment_clear(plan)
+        self.assertTrue(clear, reason)
+
+        plugin.local_costmap.data[15 * 30 + 19] = 99
+        blocked, reason = plugin._live_segment_clear(plan)
+        self.assertFalse(blocked)
+        self.assertIn("blocked", reason)
+
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_max_local_cost": 80.0,
+        })
+        plugin.local_costmap.data[15 * 30 + 19] = 59
+        relaxed_clear, relaxed_reason = plugin._live_segment_clear(plan)
+        self.assertTrue(relaxed_clear, relaxed_reason)
+
+    def test_rotation_clear_rejects_blocked_center(self):
+        class FakeMessage:
+            def __init__(self):
+                self.header = SimpleNamespace(frame_id="odom")
+                now = time.time()
+                self.header.stamp = stamp(now)
+                self.info = SimpleNamespace(
+                    width=10,
+                    height=10,
+                    resolution=0.1,
+                    origin=SimpleNamespace(position=SimpleNamespace(x=-0.5, y=-0.5)),
+                )
+                self.data = [0] * 100
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.node = fake_node()
+        plugin.lock = __import__("threading").RLock()
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.local_costmap = FakeMessage()
+        plugin.local_costmap_received = __import__("time").monotonic()
+        plugin._transform_pose_in_frame = lambda frame_id: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        clear, _ = plugin._rotation_clear()
+        self.assertTrue(clear)
+        plugin.local_costmap.data[5 * 10 + 5] = 100
+        blocked, reason = plugin._rotation_clear()
+        self.assertFalse(blocked)
+        self.assertIn("blocked", reason)
+
+    def test_costmap_age_uses_source_stamp(self):
+        now = time.time()
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.node = fake_node(now)
+        message = SimpleNamespace(
+            header=SimpleNamespace(frame_id="odom", stamp=stamp(now - 10.0))
+        )
+        age = plugin._costmap_age(message, time.monotonic())
+        self.assertGreater(age, 9.0)
+
+    def test_straight_clear_rejects_republished_stale_stamp(self):
+        now = time.time()
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = __import__("threading").RLock()
+        plugin.node = fake_node(now)
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin.global_costmap = SimpleNamespace(
+            header=SimpleNamespace(frame_id="map", stamp=stamp(now - 10.0)),
+            info=SimpleNamespace(
+                width=10,
+                height=10,
+                resolution=0.1,
+                origin=SimpleNamespace(position=SimpleNamespace(x=0.0, y=0.0)),
+            ),
+            data=[0] * 100,
+        )
+        plugin.global_costmap_received = time.monotonic()
+        with self.assertRaises(RuntimeError):
+            plugin._straight_clear(
+                {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                {"x": 0.5, "y": 0.0, "yaw": 0.0},
+            )
+
+    def test_short_global_inflation_can_be_overridden_by_clear_local_costmap(self):
+        now = time.time()
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = __import__("threading").RLock()
+        plugin.node = fake_node(now)
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_lookahead_m": 1.0,
+        })
+        data = [0] * 400
+        data[10 * 20 + 10] = 96
+        plugin.global_costmap = SimpleNamespace(
+            header=SimpleNamespace(frame_id="map", stamp=stamp(now)),
+            info=SimpleNamespace(
+                width=20,
+                height=20,
+                resolution=0.1,
+                origin=SimpleNamespace(position=SimpleNamespace(x=0.0, y=0.0)),
+            ),
+            data=data,
+        )
+        plugin.global_costmap_received = time.monotonic()
+        plugin._live_segment_clear = lambda plan, **kwargs: (True, "local clear")
+        plugin._rotation_clear = lambda: (True, "rotation clear")
+        result = plugin._straight_clear(
+            {"x": 1.0, "y": 1.0, "yaw": 0.0},
+            {"x": 1.6, "y": 1.0, "yaw": 0.0},
+        )
+        self.assertTrue(result["clear"])
+        self.assertEqual(result["source"], "local_costmap_override")
+
+    def test_global_inflation_is_not_overridden_beyond_local_lookahead(self):
+        now = time.time()
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = __import__("threading").RLock()
+        plugin.node = fake_node(now)
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_lookahead_m": 1.0,
+        })
+        data = [0] * 400
+        data[10 * 20 + 10] = 96
+        plugin.global_costmap = SimpleNamespace(
+            header=SimpleNamespace(frame_id="map", stamp=stamp(now)),
+            info=SimpleNamespace(
+                width=20,
+                height=20,
+                resolution=0.1,
+                origin=SimpleNamespace(position=SimpleNamespace(x=0.0, y=0.0)),
+            ),
+            data=data,
+        )
+        plugin.global_costmap_received = time.monotonic()
+        plugin._live_segment_clear = lambda plan, **kwargs: (True, "local clear")
+        plugin._rotation_clear = lambda: (True, "rotation clear")
+        result = plugin._straight_clear(
+            {"x": 1.0, "y": 1.0, "yaw": 0.0},
+            {"x": 2.5, "y": 1.0, "yaw": 0.0},
+        )
+        self.assertFalse(result["clear"])
+        self.assertEqual(result["reason"], "start_blocked")
+
+    def test_straight_executor_completes_three_phases(self):
+        import threading
+        import time
+
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_command_rate_hz": 20.0,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        )
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = settings
+        plugin.last_error = ""
+        navigator = MODULE.StraightNavigator(settings, timeout_s=10)
+        nav = {
+            "action_id": "test",
+            "target": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            "state": "starting",
+            "cancel_event": threading.Event(),
+            "navigator": navigator,
+        }
+        plugin.nav = nav
+        commands = []
+        finished = []
+        plugin._straight_safety_snapshot = lambda current_plan, **kwargs: {
+            "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            "pose_age_s": 0.0,
+            "global_costmap_age_s": 0.0,
+            "local_costmap_age_s": 0.0,
+            "rotation_clear": True,
+            "rotation_reason": "clear",
+            "segment_clear": True,
+            "segment_reason": "clear",
+            "rejoin_clear": True,
+            "rejoin_reason": "clear",
+            "probe_left_clear": False,
+            "probe_left_reason": "not required",
+            "probe_left_clearance_m": 0.0,
+            "probe_right_clear": False,
+            "probe_right_reason": "not required",
+            "probe_right_clearance_m": 0.0,
+        }
+        plugin._publish_straight_cmd = lambda linear, angular: commands.append((linear, angular)) or True
+        plugin._publish_straight_stop_hold = lambda duration_s=0.8: commands.append((0.0, 0.0))
+
+        def finish(current_nav, status, message):
+            finished.append((status, message))
+            with plugin.lock:
+                plugin.nav = None
+
+        plugin._finish = finish
+        plugin._run_straight_nav(nav, plan)
+        self.assertEqual(finished[0][0], "completed")
+        self.assertEqual(commands[-1], (0.0, 0.0))
+
+    def test_pass_through_executor_does_not_publish_terminal_zero(self):
+        import threading
+
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_position_tolerance_m": 0.05,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 1.0, "y": 0.0, "yaw": 0.0},
+        )
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = settings
+        plugin.last_error = ""
+        navigator = MODULE.StraightNavigator(settings, timeout_s=10)
+        nav = {
+            "action_id": "pass-through-test",
+            "target": {"x": 1.0, "y": 0.0, "yaw": 0.0},
+            "state": "starting",
+            "cancel_event": threading.Event(),
+            "navigator": navigator,
+        }
+        plugin.nav = nav
+        plugin._straight_safety_snapshot = lambda current_plan, **kwargs: {
+            "pose": {"x": 1.0, "y": 0.0, "yaw": 0.0},
+            "pose_age_s": 0.0,
+            "global_costmap_age_s": 0.0,
+            "local_costmap_age_s": 0.0,
+            "rotation_clear": True,
+            "rotation_reason": "clear",
+            "segment_clear": True,
+            "segment_reason": "clear",
+            "rejoin_clear": True,
+            "rejoin_reason": "clear",
+            "probe_left_clear": False,
+            "probe_left_reason": "not required",
+            "probe_left_clearance_m": 0.0,
+            "probe_right_clear": False,
+            "probe_right_reason": "not required",
+            "probe_right_clearance_m": 0.0,
+        }
+        commands = []
+        stops = []
+        plugin._publish_straight_cmd = lambda linear, angular: (
+            commands.append((linear, angular)) or True)
+        plugin._publish_straight_stop_hold = lambda duration_s=0.8: stops.append(True)
+        status, message = plugin._execute_straight_segment(
+            nav, plan, pass_through=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual(commands, [])
+        self.assertEqual(stops, [])
+
+    def test_straight_executor_uses_rebuilt_plan_after_probe(self):
+        import threading
+
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_command_rate_hz": 20.0,
+            "straight_nav_obstacle_probe_enabled": True,
+            "straight_nav_obstacle_probe_after_s": 1.0,
+            "straight_nav_obstacle_probe_angle_deg": 30.0,
+            "straight_nav_obstacle_probe_nudge_m": 0.10,
+            "straight_nav_obstacle_probe_speed_mps": 0.12,
+            "straight_nav_position_tolerance_m": 0.05,
+            "straight_nav_max_cross_track_m": 0.20,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = settings
+        plugin.last_error = ""
+        navigator = MODULE.StraightNavigator(settings, timeout_s=10)
+        nav = {
+            "action_id": "test-probe",
+            "target": {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            "state": "starting",
+            "cancel_event": threading.Event(),
+            "navigator": navigator,
+        }
+        plugin.nav = nav
+        seen_plans = []
+        calls = {"count": 0}
+
+        def safety(current_plan, **kwargs):
+            calls["count"] += 1
+            call = calls["count"]
+            segment_clear = True
+            probe_left_clear = False
+            if call == 1:
+                pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            elif call in (2, 3):
+                pose = {"x": 0.1, "y": 0.0, "yaw": 0.0}
+                segment_clear = False
+                if call == 3:
+                    navigator.blocked_since = time.monotonic() - 2.0
+                    probe_left_clear = True
+            else:
+                pose = {
+                    "x": 0.1 + math.cos(math.radians(30.0)) * 0.11,
+                    "y": math.sin(math.radians(30.0)) * 0.11,
+                    "yaw": math.radians(30.0),
+                }
+            if call == 4:
+                pose = {"x": 0.1, "y": 0.0, "yaw": math.radians(30.0)}
+            if call == 5:
+                pose = {"x": 0.1, "y": 0.0, "yaw": math.radians(30.0)}
+            if call == 7:
+                pose = {
+                    "x": 0.1 + math.cos(math.radians(30.0)) * 0.11,
+                    "y": math.sin(math.radians(30.0)) * 0.11,
+                    "yaw": math.radians(30.0),
+                }
+            if call == 8:
+                hold_total = (
+                    settings["obstacle_probe_nudge_m"]
+                    + settings["obstacle_probe_hold_m"]
+                    + 0.01
+                )
+                pose = {
+                    "x": 0.1 + math.cos(math.radians(30.0)) * hold_total,
+                    "y": math.sin(math.radians(30.0)) * hold_total,
+                    "yaw": math.radians(30.0),
+                }
+            if call >= 9:
+                seen_plans.append(current_plan)
+                nav["cancel_event"].set()
+            return {
+                "pose": pose,
+                "pose_age_s": 0.0,
+                "global_costmap_age_s": 0.0,
+                "local_costmap_age_s": 0.0,
+                "rotation_clear": True,
+                "rotation_reason": "clear",
+                "segment_clear": segment_clear,
+                "segment_reason": "blocked" if not segment_clear else "clear",
+                "rejoin_clear": True,
+                "rejoin_reason": "clear",
+                "probe_left_clear": probe_left_clear,
+                "probe_left_reason": "clear" if probe_left_clear else "blocked",
+                "probe_left_clearance_m": 1.0 if probe_left_clear else 0.0,
+                "probe_right_clear": False,
+                "probe_right_reason": "blocked",
+                "probe_right_clearance_m": 0.0,
+            }
+
+        plugin._straight_safety_snapshot = safety
+        plugin._publish_straight_cmd = lambda linear, angular: True
+        plugin._publish_straight_stop_hold = lambda duration_s=0.8: None
+        status, _ = plugin._execute_straight_segment(nav, plan)
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(seen_plans)
+        self.assertGreater(seen_plans[0].start_x, plan.start_x)
+        self.assertAlmostEqual(seen_plans[0].target_x, 2.0)
+        self.assertAlmostEqual(seen_plans[0].target_y, 0.0)
+
+    def test_straight_executor_cancel_stops_before_motion(self):
+        import threading
+
+        settings = MODULE.straight_nav_settings({})
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_settings = settings
+        plugin.last_error = ""
+        navigator = MODULE.StraightNavigator(settings, timeout_s=10)
+        cancel_event = threading.Event()
+        cancel_event.set()
+        nav = {
+            "action_id": "test",
+            "target": {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            "state": "canceling",
+            "cancel_event": cancel_event,
+            "navigator": navigator,
+        }
+        plugin.nav = nav
+        commands = []
+        finished = []
+        plugin._publish_straight_stop_hold = lambda duration_s=0.8: commands.append((0.0, 0.0))
+
+        def finish(current_nav, status, message):
+            finished.append((status, message))
+            with plugin.lock:
+                plugin.nav = None
+
+        plugin._finish = finish
+        plugin._run_straight_nav(nav, plan)
+        self.assertEqual(finished[0][0], "cancelled")
+        self.assertEqual(commands, [(0.0, 0.0)])
+
+    def test_stop_nav_cancels_straight_executor_and_publishes_zero(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.stop_generation = 0
+        cancel_event = threading.Event()
+        zeros = []
+
+        class FakeThread:
+            def join(self, timeout=None):
+                with plugin.lock:
+                    plugin.nav = None
+
+        nav = {
+            "action_id": "test",
+            "mode": "straight",
+            "state": "navigating",
+            "cancel_event": cancel_event,
+            "thread": FakeThread(),
+        }
+        plugin.nav = nav
+        plugin._stop_straight_cmd = lambda: zeros.append((0.0, 0.0)) or True
+        result = plugin.stop_nav()
+        self.assertTrue(cancel_event.is_set())
+        self.assertEqual(result["state"], "idle")
+        self.assertEqual(zeros, [(0.0, 0.0)])
+
+    def test_stop_nav_cancels_route_executor_and_publishes_zero(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.stop_generation = 0
+        cancel_event = threading.Event()
+        zeros = []
+
+        class FakeThread:
+            def join(self, timeout=None):
+                with plugin.lock:
+                    plugin.nav = None
+
+        plugin.nav = {
+            "action_id": "route-test",
+            "mode": "route",
+            "state": "navigating",
+            "cancel_event": cancel_event,
+            "thread": FakeThread(),
+        }
+        plugin._stop_straight_cmd = lambda: zeros.append((0.0, 0.0)) or True
+        result = plugin.stop_nav()
+        self.assertTrue(cancel_event.is_set())
+        self.assertEqual(result["state"], "idle")
+        self.assertEqual(zeros, [(0.0, 0.0)])
+
+    def test_watchdog_cancels_straight_executor(self):
+        import threading
+        import time
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.config = {"navigation_timeout_s": 1}
+        plugin.last_error = ""
+        cancel_event = threading.Event()
+        zeros = []
+        plugin.nav = {
+            "action_id": "test",
+            "mode": "straight",
+            "state": "navigating",
+            "started": time.monotonic() - 2.0,
+            "cancel_event": cancel_event,
+        }
+        plugin._stop_straight_cmd = lambda: zeros.append((0.0, 0.0)) or True
+        plugin._watchdog()
+        self.assertTrue(cancel_event.is_set())
+        self.assertTrue(plugin.nav["timeout"])
+        self.assertEqual(plugin.nav["state"], "canceling")
+        self.assertEqual(zeros, [(0.0, 0.0)])
+
+    def test_watchdog_uses_route_timeout_for_route_navigation(self):
+        import threading
+        import time
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.config = {"navigation_timeout_s": 180}
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_route_timeout_s": 30.0,
+        })
+        plugin.last_error = ""
+        cancel_event = threading.Event()
+        zeros = []
+        plugin.nav = {
+            "action_id": "route-test",
+            "mode": "route",
+            "state": "navigating",
+            "started": time.monotonic() - 31.0,
+            "cancel_event": cancel_event,
+        }
+        plugin._stop_straight_cmd = lambda: zeros.append((0.0, 0.0)) or True
+        plugin._watchdog()
+        self.assertTrue(cancel_event.is_set())
+        self.assertTrue(plugin.nav["timeout"])
+        self.assertEqual(plugin.nav["state"], "canceling")
+        self.assertEqual(zeros, [(0.0, 0.0)])
+
+    def test_navigation_uses_nav2_when_straight_mode_is_disabled(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({})
+        plugin._navigate_owned = lambda target: {
+            "status": "accepted", "path": "nav2"}
+        result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+        self.assertEqual(result["mode"], "nav2")
+        self.assertFalse(result["straight_check"]["enabled"])
+
+    def test_navigation_uses_straight_executor_when_path_is_clear(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": True, "distance_m": 2.0, "samples": 41,
+        }
+        plugin._start_straight_executor = lambda target, plan: {
+            "status": "accepted", "path": "straight",
+        }
+        result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+        self.assertEqual(result["mode"], "straight")
+        self.assertEqual(result["path"], "straight")
+        self.assertAlmostEqual(result["plan"]["distance_m"], 2.0)
+
+    def test_straight_mode_does_not_fall_back_to_nav2(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False,
+            "reason": "blocked_or_unknown",
+            "x": 1.0,
+            "y": 0.0,
+            "cost": 99,
+        }
+        plugin._navigate_owned = lambda target: self.fail(
+            "Straight mode must not fall back to Nav2")
+        with self.assertRaises(RuntimeError):
+            plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+
+    def test_navigation_can_start_probe_for_midpath_obstacle(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False,
+            "reason": "blocked_or_unknown",
+            "x": 1.0,
+            "y": 0.0,
+            "cost": 99,
+        }
+        plugin._rotation_clear = lambda: (True, "rotation footprint is clear")
+        plugin._start_straight_executor = lambda target, plan: {
+            "status": "accepted", "path": "straight",
+        }
+        plugin._navigate_owned = lambda target: self.fail("Nav2 must not run")
+        result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+        self.assertEqual(result["mode"], "straight")
+        self.assertTrue(result["recovery_pending"])
+        self.assertTrue(result["straight_check"]["probe_start_rotation_clear"])
+
+    def test_navigation_rejects_invalid_straight_check_without_fallback(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False, "reason": "outside_costmap",
+        }
+        with self.assertRaises(RuntimeError):
+            plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+
+    def test_straight_mode_rejects_start_blocked(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False, "reason": "start_blocked", "cost": 99,
+        }
+        plugin._navigate_owned = lambda target: self.fail("Nav2 fallback must not run")
+        with self.assertRaises(RuntimeError):
+            plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+
+    def test_navigation_rejects_stale_start_pose(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_pose_timeout_s": 0.5,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.8)
+        with self.assertRaises(RuntimeError):
+            plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+
+    def test_check_straight_path_rejects_stale_pose(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.mapping = False
+        plugin.active_map = "map"
+        plugin.localization_verified = True
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_pose_timeout_s": 0.5,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.8)
+        plugin._require_scan = lambda: None
+        plugin._requires_localization = lambda: False
+        plugin.store = SimpleNamespace(tags=lambda map_name: [
+            {"name": "P1", "x": 1.0, "y": 0.0, "yaw": 0.0},
+        ])
+        with self.assertRaises(RuntimeError):
+            plugin._dispatch("check_straight_path", {"tag_name": "P1"})
+
+    def test_straight_executor_start_failure_rolls_back_nav_state(self):
+        import threading
+
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_cmd_pub = object()
+        plugin.twist_type = object()
+        plugin.straight_settings = settings
+        plugin.nav = None
+        plugin.config = {"navigation_timeout_s": 10}
+
+        class BrokenThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("thread start failed")
+
+        with mock.patch.object(MODULE.threading, "Thread", BrokenThread):
+            with self.assertRaises(RuntimeError):
+                plugin._start_straight_executor(
+                    {"x": 2.0, "y": 0.0, "yaw": 0.0}, plan)
+        self.assertIsNone(plugin.nav)
+
+    def test_route_executor_start_failure_rolls_back_nav_state(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(
+            MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.straight_cmd_pub = object()
+        plugin.twist_type = object()
+        plugin.nav = None
+        route = MODULE.normalize_route_points([
+            {"tag_name": "p0"},
+            {"tag_name": "p1"},
+        ])
+        tags = {
+            "p0": {"name": "p0", "x": 0.0, "y": 0.0, "yaw": 0.0},
+            "p1": {"name": "p1", "x": 1.0, "y": 0.0, "yaw": 0.0},
+        }
+
+        class BrokenThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("thread start failed")
+
+        with mock.patch.object(MODULE.threading, "Thread", BrokenThread):
+            with self.assertRaises(RuntimeError):
+                plugin._start_route_executor(
+                    "corridor",
+                    route,
+                    (1,),
+                    1,
+                    "p0",
+                    tags["p1"],
+                    tags,
+                )
+        self.assertIsNone(plugin.nav)
+
+
+if __name__ == "__main__":
+    unittest.main()

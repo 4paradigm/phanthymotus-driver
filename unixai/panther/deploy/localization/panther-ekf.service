@@ -1,0 +1,18 @@
+[Unit]
+Description=Panther IMU and wheel odometry EKF
+After=network.target controller.service
+Requires=controller.service
+BindsTo=controller.service
+PartOf=controller.service
+
+[Service]
+Type=simple
+User=unix_ai
+Group=unix_ai
+EnvironmentFile=/home/unix_ai/config/ros_domain_id.env
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && exec ros2 run robot_localization ekf_node --ros-args --params-file /home/unix_ai/config/ekf_mh3.yaml'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

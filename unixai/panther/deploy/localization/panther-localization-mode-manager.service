@@ -1,0 +1,13 @@
+[Unit]
+Description=Panther localization mode manager
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /usr/local/libexec/panther_localization_mode_manager.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

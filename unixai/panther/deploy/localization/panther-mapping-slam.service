@@ -1,0 +1,18 @@
+[Unit]
+Description=Panther mapping SLAM node
+Requires=controller.service panther-ekf.service
+After=controller.service panther-ekf.service
+Conflicts=panther-static-localization.service
+
+[Service]
+Type=simple
+User=unix_ai
+Group=unix_ai
+SuccessExitStatus=143
+EnvironmentFile=/home/unix_ai/config/ros_domain_id.env
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && exec ros2 run unix_slam_toolbox map_and_localization_slam_toolbox_node --ros-args --params-file /opt/ros/humble/share/unix_nav_bringup/params/mh3_nav2_params_scan.yaml'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
