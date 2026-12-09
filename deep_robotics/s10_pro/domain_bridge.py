@@ -7,16 +7,6 @@ import os
 import queue
 import threading
 
-from common.fastdds import core_publisher_node, put_latest as _put_latest
-
-
-_TYPE_NAMES = {
-    "String": "std_msgs/msg/String",
-    "UInt8MultiArray": "std_msgs/msg/UInt8MultiArray",
-    "CompressedImage": "sensor_msgs/msg/CompressedImage",
-    "AudioChunk": "audio_msgs/msg/AudioChunk",
-}
-
 
 def _should_log_failure(count: int) -> bool:
     return count == 1 or count % 100 == 0
@@ -32,10 +22,11 @@ def _safe_topic(topic, limit: int = 120) -> str:
 class CoreBridge:
     """Publish serialized robot-domain samples from loopback-only processes."""
 
-    def __init__(self, profile: str, domain: int = 42):
+    def __init__(self, profile: str, domain: int = 42, *, reliable=False):
         self._ctx = mp.get_context("spawn")
         self._profile = profile
         self._domain = int(domain)
+        self._reliable = reliable
         self._queues = {}
         self._processes = {}
         self._counts = {}
@@ -56,7 +47,7 @@ class CoreBridge:
             messages = self._ctx.Queue(maxsize=int(queue_depth))
             process = self._ctx.Process(
                 target=_run_publisher,
-                args=(messages, self._profile, self._domain, lane, int(queue_depth)),
+                args=(messages, self._profile, self._domain, lane, int(queue_depth), self._reliable),
                 name=f"s10-pro-domain42-{lane}", daemon=True,
             )
             process.start()
@@ -75,7 +66,7 @@ class CoreBridge:
 
     def publish(self, lane, topic, msg_type, serialize_message, message):
         try:
-            item = (topic, _TYPE_NAMES[msg_type.__name__], serialize_message(message))
+            item = (topic, msg_type, serialize_message(message))
             process = self._processes.get(lane)
             if process is None or not process.is_alive():
                 self._restart_lane(lane)
@@ -115,7 +106,7 @@ class CoreBridge:
             messages = self._ctx.Queue(maxsize=depth)
             process = self._ctx.Process(
                 target=_run_publisher,
-                args=(messages, self._profile, self._domain, lane, depth),
+                args=(messages, self._profile, self._domain, lane, depth, self._reliable),
                 name=f"s10-pro-domain42-{lane}", daemon=True,
             )
             process.start()
@@ -287,27 +278,29 @@ class _BridgePublisher:
                              self._serialize, message)
 
 
-def _run_publisher(messages, profile, domain, lane, queue_depth=1):
+def _run_publisher(messages, profile, domain, lane, queue_depth=1, reliable=False):
     try:
         from common import logsafe
         logsafe.install()
     except ImportError:
         pass
-    with core_publisher_node(profile, domain, f"s10_pro_core_{lane}") as node:
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
-        from rclpy.serialization import deserialize_message
-        from sensor_msgs.msg import CompressedImage
-        from std_msgs.msg import String, UInt8MultiArray
-        from audio_msgs.msg import AudioChunk
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    os.environ["ROS_DOMAIN_ID"] = str(domain)
+    os.environ.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
+    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
 
-        types = {"std_msgs/msg/String": String,
-                 "std_msgs/msg/UInt8MultiArray": UInt8MultiArray,
-                 "sensor_msgs/msg/CompressedImage": CompressedImage,
-                 "audio_msgs/msg/AudioChunk": AudioChunk}
-        qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=ReliabilityPolicy.BEST_EFFORT)
-        publishers = {}
-        counts = {}
-        failures = {}
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from rclpy.serialization import deserialize_message
+    rclpy.init(domain_id=domain)
+    node = Node(f"s10_pro_core_{lane}")
+    reliability = ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT
+    qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=reliability)
+    publishers = {}
+    counts = {}
+    failures = {}
+    try:
         # The child must remain alive even when the parent executor has no
         # work temporarily.  Its lifetime is controlled by the queue sentinel,
         # not by a separate rclpy context inherited from the parent.
@@ -318,16 +311,12 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1):
                 continue
             if item is None:
                 break
-            topic, type_name, payload = item
-            msg_type = types.get(type_name)
-            if msg_type is None:
-                print(f"[dds-bridge] unsupported type={type_name} topic={_safe_topic(topic)}", flush=True)
-                continue
+            topic, msg_type, payload = item
             publisher = publishers.get(topic)
             if publisher is None:
                 publisher = node.create_publisher(msg_type, topic, qos)
                 publishers[topic] = publisher
-                print(f"[dds-bridge] publisher created domain={domain} topic={_safe_topic(topic)} type={type_name}", flush=True)
+                print(f"[dds-bridge] publisher created domain={domain} topic={_safe_topic(topic)} type={msg_type.__name__}", flush=True)
             try:
                 publisher.publish(deserialize_message(payload, msg_type))
                 failures[topic] = 0
@@ -339,3 +328,29 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1):
                 count = failures[topic]
                 if _should_log_failure(count):
                     print(f"[dds-bridge] publish failed topic={_safe_topic(topic)} count={count}: {exc}", flush=True)
+    finally:
+        try:
+            node.destroy_node()
+        finally:
+            if rclpy.ok():
+                rclpy.shutdown()
+
+
+def _put_latest(messages, item):
+    """Keep the newest sample in a bounded lane without blocking callbacks."""
+    try:
+        messages.put_nowait(item)
+        return True
+    except queue.Full:
+        pass
+    try:
+        messages.get_nowait()
+    except queue.Empty:
+        # The consumer may have taken the previous item while the queue's
+        # capacity semaphore is still being released by its feeder thread.
+        pass
+    try:
+        messages.put_nowait(item)
+        return True
+    except queue.Full:
+        return False

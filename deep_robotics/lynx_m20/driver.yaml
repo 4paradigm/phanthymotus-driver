@@ -9,19 +9,23 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
+  - ../s10_pro
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Matches the default Pro service in deploy/service.yml.
-# Standard omits odometry and navigation and exposes its separate rear lidar.
+# Kept in sync by hand with config.yaml's `model_variant` — this bundle has no
+# per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
+# Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`
+# in device.py's build_plugins()/M20Nodes, and are excluded here because
+# config.yaml currently sets model_variant: "standard".
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
+  - { name: lidar_rear,            type: sensor }
   - { name: hard_estop,            type: sensor }
   - { name: charge_status,         type: sensor }
   - { name: gps,                   type: sensor }
   - { name: joints,                type: sensor }
-  - { name: odometry,              type: sensor }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }
   - { name: native_motion_status,  type: sensor }
@@ -34,4 +38,3 @@ cards:
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
-  - { name: navigation,            type: actuator }

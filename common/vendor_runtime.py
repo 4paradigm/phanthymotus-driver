@@ -99,6 +99,8 @@ class DualDomainROS2:
             self.rclpy.shutdown(context=self.ctx_robot)
         if self.ctx_core is not None and self.rclpy.ok(context=self.ctx_core):
             self.rclpy.shutdown(context=self.ctx_core)
+        for thread in self._threads:
+            thread.join(timeout=1)
 
 
 def jsonable(value: Any) -> Any:

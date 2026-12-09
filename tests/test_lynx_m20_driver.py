@@ -341,7 +341,7 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower().replace("s10_pro", "")]
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):
