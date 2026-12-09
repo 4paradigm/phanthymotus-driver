@@ -2047,9 +2047,8 @@ class A3Rpc:
 
     # -- HDU :51049 ResourceService ---------------------------------------------------
 
-    def resource_list(self, resource_type: str, *, timeout: float | None = None) -> dict:
-        request_timeout = min(self.timeout, timeout) if timeout is not None else self.timeout
-        return self._unit(self.hdu_port, 51049, request_timeout).call(
+    def resource_list(self, resource_type: str) -> dict:
+        return self._unit(self.hdu_port, 51049).call(
             "ResourceService", "GetResourceList",
             {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
 
@@ -4592,14 +4591,16 @@ class FacePlayPlugin:
 
     def get_tool(self):
         schema = action_schema(
-            {"list": ([], "先列出所有可用表情的资源 ID 和显示名，再返回原始资源信息"),
-             "play": (["expression", "repeat", "e_path", "e_id"],
-                      "选择表情，默认持续播放，直到 cancel 或新的 play"),
+            {"list": ([], "列出所有可用表情：序号 index、原始资源 ID e_id、名称 name、单次时长 duration_ms"),
+             "play": (["index", "e_id", "repeat"],
+                      "按 list 返回的序号 index 或原始资源 ID e_id 播放（二选一）；"
+                      "默认持续播放，直到 cancel 或新的 play"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
-                "expression": {"type": "string", "description": "从 A3 表情库中选择表情"},
-                "e_path": {"type": "string", "description": "可选，直接指定表情文件绝对路径"},
-                "e_id": {"type": "integer", "description": "可选，直接指定表情资源 ID"},
+                "index": {"type": "integer", "minimum": 1,
+                          "description": "list 返回的表情序号（1、2、3…），与 e_id 二选一"},
+                "e_id": {"type": "integer",
+                         "description": "list 返回的表情原始资源 ID，与 index 二选一"},
                 "repeat": {"type": "integer", "minimum": 0, "default": 0,
                            "description": "省略或填 0 持续播放，正整数指定播放次数"},
             },
@@ -4609,31 +4610,17 @@ class FacePlayPlugin:
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
         return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
-                                             "GetResourceList RPC；e_path 为 emoticon 资源绝对路径，priority 固定 440）",
+                                             "GetResourceList RPC；先 list 查看序号和 ID，priority 固定 440）",
                     schema)
 
-    def get_tool_for_discovery(self):
-        from requests.exceptions import RequestException
+    def _expressions(self):
+        """Playable emoticons in GetResourceList order, one entry per resource path.
 
-        definition = self.get_tool()
-        try:
-            resources = self._expression_resources(timeout=1.5)
-            options = {}
-            for path, label in self._expression_labels(resources):
-                options.setdefault(path, label)
-            placeholder = "请选择表情" if options else "资源库没有可播放表情"
-        except (RpcError, RequestException, OSError, ValueError):
-            options = {}
-            placeholder = "表情资源库暂不可用"
-        choices = [{"const": "", "title": placeholder}]
-        choices.extend({"const": path, "title": label} for path, label in options.items())
-        field = definition["inputSchema"]["properties"]["expression"]
-        field["enum"] = [option["const"] for option in choices]
-        field["oneOf"] = choices
-        return definition
-
-    def _expression_resources(self, *, timeout=None):
-        response = self.nodes.rpc.resource_list("emoticon", timeout=timeout)
+        ``index`` is the 1-based position in this list; play resolves both
+        ``index`` and ``e_id`` against a fresh read so the path and duration
+        always come from the same resource record.
+        """
+        response = self.nodes.rpc.resource_list("emoticon")
         resources = response.get("resources")
         data = response.get("data")
         if resources is None and isinstance(data, dict):
@@ -4642,46 +4629,59 @@ class FacePlayPlugin:
             resources = []
         if not isinstance(resources, list):
             raise RpcError("GetResourceList: resources 必须为列表")
-        return resources
-
-    @staticmethod
-    def _expression_labels(resources):
+        expressions, seen = [], set()
         for resource in resources:
             if not isinstance(resource, dict):
                 continue
             path = resource.get("resource_path")
-            if not isinstance(path, str) or not path.startswith("/"):
+            if not isinstance(path, str) or not path.startswith("/") or path in seen:
                 continue
+            seen.add(path)
             extra = resource.get("emoticon_extra_info")
             names = extra.get("display_name") if isinstance(extra, dict) else None
             names = names if isinstance(names, dict) else {}
-            name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
-            resource_id = resource.get("resource_id")
-            label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
-            yield path, label
+            duration = resource.get("duration")
+            if not (isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0):
+                duration = None
+            expressions.append({
+                "index": len(expressions) + 1,
+                "e_id": resource.get("resource_id"),
+                "name": names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path,
+                "duration_ms": duration,
+                "e_path": path,
+            })
+        return expressions
 
-    def _play_duration_ms(self, path, resource_id, repeat):
-        from requests.exceptions import RequestException
-
+    def _resolve_expression(self, index, e_id):
+        """(expression, None) on success, else (None, rejection)."""
         try:
-            resources = self._expression_resources(timeout=1.5)
-        except (RpcError, RequestException, OSError, ValueError):
+            expressions = self._expressions()
+        except Exception as exc:
+            return None, _rejected("NOT_READY", f"无法读取表情库: {exc}", "检查 HDU 连接后重试")
+        hint = "先调用 list 查看可用表情的 index 和 e_id"
+        if index is not None:
+            if 1 <= index <= len(expressions):
+                return expressions[index - 1], None
+            return None, _rejected("UNKNOWN_EXPRESSION",
+                                   f"index={index} 超出范围（共 {len(expressions)} 个表情）", hint)
+        matches = [item for item in expressions if str(item["e_id"]) == str(e_id)]
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
+            return None, _rejected("UNKNOWN_EXPRESSION", f"表情库中没有 e_id={e_id}", hint)
+        return None, _rejected("AMBIGUOUS_EXPRESSION", f"e_id={e_id} 对应多个表情",
+                               "改用 index 指定", indexes=[item["index"] for item in matches])
+
+    @staticmethod
+    def _int_arg(args, key):
+        value = args.get(key)
+        if value is None or value == "":
             return None
-        matches = [
-            resource for resource in resources
-            if isinstance(resource, dict)
-            and (resource.get("resource_path") == path if path
-                 else str(resource.get("resource_id")) == str(resource_id))
-        ]
-        if len(matches) != 1:
-            return None
-        duration = matches[0].get("duration")
-        # Stay inside the ACP timeout, with room to deliver the completion.
-        max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
-        if (isinstance(duration, (int, float)) and not isinstance(duration, bool)
-                and 0 < duration <= max_duration_ms / repeat):
-            return math.ceil(duration * repeat)
-        return None
+        _require(not isinstance(value, bool), f"{key} 必须为整数")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} 必须为整数") from None
 
     def response_sent(self, action_id):
         if not isinstance(action_id, _FacePlayActionId):
@@ -4703,7 +4703,9 @@ class FacePlayPlugin:
             if playback is not None and playback.report_after is None:
                 self._pending_plays.pop(action_id)
                 if self._active_play is playback:
+                    # Nobody will track this play any more, so stop it on the screen too.
                     self._active_play = None
+                    self._publish_stop()
 
     def _schedule_play_report(self, playback):
         """Arm the terminal report after the admission response. Caller holds the lock."""
@@ -4751,7 +4753,7 @@ class FacePlayPlugin:
             self._schedule_loop(loop, 1.0 if rejected else loop.interval_s)
 
     def _retire_playback(self, reason):
-        """After the stop was published, retire the active playback under the lock."""
+        """Drop the active playback and settle its ACP action. Caller holds the lock."""
         active, self._active_play = self._active_play, None
         if isinstance(active, _FaceLoop):
             active.timer.cancel()
@@ -4809,32 +4811,41 @@ class FacePlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            resources = self._expression_resources()
-            return {"expressions": [label for _, label in self._expression_labels(resources)],
-                    "resources": resources}
+            return {"expressions": self._expressions()}
         if action == "play":
-            e_id = args.get("e_id")
-            e_path = args.get("e_path") or ""
-            if not e_path and e_id is None:
-                e_path = args.get("expression") or ""
-            _require(e_path or e_id is not None, "请选择表情或提供 e_path / e_id")
+            index = self._int_arg(args, "index")
+            e_id = self._int_arg(args, "e_id")
+            repeat = self._int_arg(args, "repeat") or 0
+            _require((index is None) != (e_id is None), "index 和 e_id 需且只能提供一个")
+            _require(index is None or index >= 1, "index 从 1 开始")
+            _require(repeat >= 0, "repeat 必须为 0 或正整数")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
-            repeat = int(args.get("repeat", 0))
-            _require(repeat >= 0, "repeat 必须为 0 或正整数")
+            expression, rejected = self._resolve_expression(index, e_id)
+            if rejected:
+                return rejected
+            selected = {key: expression[key] for key in ("index", "e_id", "name")}
+            if expression["duration_ms"] is None:
+                # Without a duration the driver can neither renew a loop nor report
+                # completion, and Agent Core would release the head barrier early.
+                return _rejected("DURATION_UNAVAILABLE", f"表情 {expression['name']} 没有有效时长",
+                                 "换一个 list 中 duration_ms 非空的表情", expression=selected)
+            # Stay inside the ACP timeout, with room to deliver the completion.
+            max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
+            duration_ms = math.ceil(expression["duration_ms"] * (repeat or 1))
+            if repeat and duration_ms > max_duration_ms:
+                return _rejected("DURATION_TOO_LONG",
+                                 f"总时长 {duration_ms} ms 超过上限 {max_duration_ms} ms",
+                                 "减少 repeat，或省略 repeat 持续播放", expression=selected)
             payload = {
                 "header": create_header(),
-                "e_path": e_path,
-                "e_id": int(args.get("e_id", 0)),
+                "e_path": expression["e_path"],
+                "e_id": 0,
                 "repeat": repeat or 1,
                 "priority": 440,
                 "is_stop": False,
             }
-            duration_ms = self._play_duration_ms(e_path, payload["e_id"], payload["repeat"])
-            if repeat == 0 and duration_ms is None:
-                return _rejected("DURATION_UNAVAILABLE", "无法读取表情时长，不能自动续播",
-                                 "请从表情库重新选择，或用正整数 repeat 指定播放次数")
             with self._play_lock:
                 if self._active_play is not None:
                     rejected = self._publish_stop()
@@ -4851,18 +4862,18 @@ class FacePlayPlugin:
                     loop = _FaceLoop(payload, interval_s)
                     self._schedule_loop(loop, interval_s)
                     self._active_play = loop
-                    return {"state": "looping", "duration_ms": duration_ms, **payload, "repeat": 0}
-                if duration_ms is None:
-                    return {"state": "published", "completion_source": "unavailable", **payload}
+                    return {"state": "looping", "duration_ms": duration_ms, "expression": selected,
+                            **payload, "repeat": 0}
                 action_id = f"face_play_{uuid4().hex[:8]}"
                 timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
-                detail = {key: payload[key] for key in ("e_path", "e_id", "repeat")}
-                detail.update(timing)
+                detail = {"expression": selected, "e_path": payload["e_path"],
+                          "repeat": payload["repeat"], **timing}
                 playback = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
                 self._pending_plays[action_id] = playback
                 self._active_play = playback
             return {"state": "playing", "action_id": _FacePlayActionId(action_id),
-                    "expected_duration_s": duration_ms / 1000.0, **timing, **payload}
+                    "expected_duration_s": duration_ms / 1000.0, "expression": selected,
+                    **timing, **payload}
         if action == "cancel":
             return self._cancel("cancelled_by_request")
         raise ValueError(f"face_play: unknown action {action!r}")

@@ -213,12 +213,7 @@ class DriverBundle:
     def get_all_tools(self) -> list[dict]:
         definitions: list[dict] = []
         for plugin in self.plugins:
-            if hasattr(plugin, "get_tools"):
-                definitions.extend(plugin.get_tools())
-            else:
-                # Live choices are only needed for discovery, never for dispatch.
-                get_tool = getattr(plugin, "get_tool_for_discovery", plugin.get_tool)
-                definitions.append(get_tool())
+            definitions.extend(plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()])
         return definitions
 
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:
@@ -234,11 +229,11 @@ class DriverBundle:
 
     def action_response_sent(self, action_id, *, delivered=True):
         """Report response write results; existing markers keep the original hook."""
+        if not action_id:
+            return
         name = "response_sent"
         if not delivered and getattr(type(action_id), "requires_response_delivery", False):
             name = "response_failed"
-        if not action_id:
-            return
         for plugin in self.plugins:
             hook = getattr(plugin, name, None)
             if hook is None:

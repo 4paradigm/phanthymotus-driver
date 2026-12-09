@@ -30,35 +30,6 @@ class DriverBundleCollectionTests(unittest.TestCase):
         self.assertEqual(bundle.plugins, [plugin])
 
 
-class ToolDiscoveryTests(unittest.TestCase):
-    def test_discovery_hook_is_opt_in_and_dispatch_uses_static_definitions(self):
-        plain_tool = {"name": "plain", "type": "actuator"}
-        static_tool = {"name": "live", "type": "actuator"}
-        discovered_tool = {**static_tool, "inputSchema": {"properties": {"choice": {"enum": ["one"]}}}}
-        multi_tool = {"name": "multi", "type": "actuator"}
-        plain = SimpleNamespace(get_tool=Mock(return_value=plain_tool))
-        live = SimpleNamespace(
-            get_tool=Mock(return_value=static_tool),
-            get_tool_for_discovery=Mock(return_value=discovered_tool),
-            dispatch=Mock(return_value={"ok": True}),
-        )
-        multi = SimpleNamespace(
-            get_tools=Mock(return_value=[multi_tool]),
-            get_tool_for_discovery=Mock(),
-        )
-        bundle = DriverBundle([plain, live, multi])
-
-        self.assertEqual(bundle.get_all_tools(), [plain_tool, discovered_tool, multi_tool])
-        plain.get_tool.assert_called_once_with()
-        multi.get_tools.assert_called_once_with()
-        multi.get_tool_for_discovery.assert_not_called()
-        live.get_tool.assert_not_called()
-        self.assertEqual(bundle.dispatch("live", {"action": "play"}), {"ok": True})
-        live.get_tool.assert_called_once_with()
-        live.get_tool_for_discovery.assert_called_once_with()
-        live.dispatch.assert_called_once_with("play", {"_tool_name": "live"})
-
-
 class ActionResponseHookTests(unittest.TestCase):
     def test_hook_reaches_only_plugins_that_define_it(self):
         class WithHook:
