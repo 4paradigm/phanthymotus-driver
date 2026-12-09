@@ -152,23 +152,32 @@ includes `wheel_pulse_age_ms` per side and the raw `wheel_odometry_can311`.
 ## loco_relative_move (closed-loop relative move)
 
 `loco_relative_move` drives a short relative goal using only absolute
-left/right wheel travel (see `odometry_source` above): translate `x` metres
-along the starting body axis, settle, then turn by `angle` degrees. It is an
-atomic motion card, not
-navigation: no map, no absolute coordinates, no obstacle avoidance and no
-lateral motion. The target chassis is **Bunker Mini 2.0** (24 V system).
+left/right wheel travel (see `odometry_source` above). The goal is a point
+`(x, y)` in the starting body frame plus a signed final heading `angle`:
+the chassis turns toward the point, translates along that diagonal, settles,
+then turns to `angle` measured from the **initial** heading, not from the
+translation bearing. It is an atomic motion card, not navigation: no map, no
+absolute coordinates, no obstacle avoidance, and no sideways strafe (motion is
+always along the body heading). The target chassis is **Bunker Mini 2.0**
+(24 V system).
+
+If the remaining point lies more than 90 degrees from the nose, the controller
+reverses toward it instead of spinning around; that also covers the `x<0` case,
+where the rear faces `(x,y)` before the reverse leg.
 
 Actions:
 
-- `move(x, angle)`: `x` is a signed distance in metres (positive forward,
-  negative reverse), with reverse travel capped by `reverse_speed_m_s`.
-  `angle` is a signed cumulative turn in degrees (positive left, negative
-  right), including fractional angles and turns beyond 180 degrees. An old
-  caller may still send `direction: left/right` with a nonnegative angle.
-  Both inputs must be finite; a goal whose ideal travel time already exceeds
-  the motion budget is refused. `x=0, angle=0` is a no-op. `move`
-  returns `{"state": "moving", "action_id": ...}` and reports the outcome
-  through ACP with `tool: "loco_relative_move"` (timeout 300 s).
+- `move(x, y, angle)`: `x` is metres forward and `y` metres left of the
+  starting pose, so the only goal on the old forward axis is `y=0`. With
+  `x<0` the chassis turns its **rear** toward `(x,y)` and reverses to the
+  point; reverse travel is capped by `reverse_speed_m_s`. `angle` is a signed
+  cumulative turn in degrees (positive left, negative right), including
+  fractional angles and turns beyond 180 degrees, always relative to the
+  initial heading. An old caller may still send `direction: left/right` with
+  a nonnegative angle. All inputs must be finite; a goal whose ideal travel
+  time already exceeds the motion budget is refused. `x=y=angle=0` is a no-op.
+  `move` returns `{"state": "moving", "action_id": ...}` and reports the
+  outcome through ACP with `tool: "loco_relative_move"` (timeout 300 s).
 - `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
   ACP. If no move is running and a fault is latched, `stop_move` confirms
   standstill from fresh feedback and then clears the fault. Interrupt hooks

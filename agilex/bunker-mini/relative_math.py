@@ -392,7 +392,8 @@ class BunkerRelativeController:
                  speed: float, min_speed: float,
                  yaw_speed: float, min_yaw_speed: float,
                  now: float,
-                 *, reverse_speed: float = 0.08, reverse_travel_speed: float = 0.15,
+                  *, y: float = 0.0, reverse_speed: float = 0.08,
+                  reverse_travel_speed: float = 0.15,
                  position_tolerance: float | None = None,
                  angle_tolerance: float | None = None,
                  aim_position: float | None = None,
@@ -411,7 +412,13 @@ class BunkerRelativeController:
                 raise ValueError(f"initial.{key} must be finite")
 
         self.x_req = _finite(x, "x")
+        self.y_req = _finite(y, "y")
+        self.distance_req = math.hypot(self.x_req, self.y_req)
         self.travel_sign = -1 if self.x_req < 0 else 1
+        # Travel axis in the initial body frame. A negative x goal faces the
+        # chassis' rear at the target and reverses along the same line.
+        self.travel_bearing = (math.atan2(self.y_req, self.x_req)
+                               if self.distance_req else 0.0)
         self.requested_turn = _finite(angle_rad, "angle_rad")
         self.speed = _finite(speed, "speed")
         self.min_speed = _finite(min_speed, "min_speed")
@@ -444,8 +451,8 @@ class BunkerRelativeController:
         if not 0 < self.aim_angle <= self.angle_tolerance:
             raise ValueError("aim_angle must be in (0, angle_tolerance]")
         # A short nonzero goal cannot be accepted at its starting pose.
-        if self.x_req:
-            self.position_tolerance = min(self.position_tolerance, abs(self.x_req) / 2)
+        if self.distance_req:
+            self.position_tolerance = min(self.position_tolerance, self.distance_req / 2)
         if self.requested_turn:
             self.angle_tolerance = min(self.angle_tolerance, abs(self.requested_turn) / 2)
         self.aim_position = min(self.aim_position, self.position_tolerance)
@@ -475,12 +482,12 @@ class BunkerRelativeController:
             raise ValueError("max_corrections must be >= 0")
         self.deadline = None if deadline is None else _finite(deadline, "deadline")
 
-        self.target_x = self.x0 + self.x_req * math.cos(self.yaw0)
-        self.target_y = self.y0 + self.x_req * math.sin(self.yaw0)
+        self.target_x = self.x0 + self.x_req * math.cos(self.yaw0) - self.y_req * math.sin(self.yaw0)
+        self.target_y = self.y0 + self.x_req * math.sin(self.yaw0) + self.y_req * math.cos(self.yaw0)
         self.target_yaw = self.yaw0 + self.requested_turn
 
-        self.phase = "translate" if self.x_req != 0 else "rotate"
-        self.done = self.x_req == 0 and self.requested_turn == 0
+        self.phase = "translate" if self.distance_req != 0 else "rotate"
+        self.done = self.distance_req == 0 and self.requested_turn == 0
         if self.done:
             self.phase = "done"
 
@@ -497,7 +504,7 @@ class BunkerRelativeController:
             "heading_error_deg": 0.0,
             "phase": self.phase,
             "e_fwd": self.x_req,
-            "e_lat": 0.0,
+            "e_lat": self.y_req,
         }
 
     # -- public ---------------------------------------------------------
@@ -509,6 +516,7 @@ class BunkerRelativeController:
             "y": self.target_y,
             "yaw": self.target_yaw,
             "yaw_deg": math.degrees(self.requested_turn),
+            "distance": self.distance_req,
         }
 
     def update_error(self, pose: dict) -> tuple[float, float, float, float, float]:
@@ -521,8 +529,8 @@ class BunkerRelativeController:
         psi = wrap(pose["yaw"] - self.yaw0)
 
         if self.phase == "translate":
-            bearing = math.atan2(self.travel_sign * e_lat, self.travel_sign * e_fwd)
-            heading_error = wrap(bearing - psi)
+            aim, _reverse = self._travel_aim(e_fwd, e_lat, psi)
+            heading_error = wrap(aim - psi)
         else:
             heading_error = 0.0
 
@@ -549,10 +557,15 @@ class BunkerRelativeController:
 
         if self.phase == "translate":
             self._progress(distance, now)
-            # Driving along the heading can only remove the forward error; a
-            # small lateral offset inside the tolerance is accepted as is.
-            rate = pose.get("vx", 0.0) * math.cos(wrap(pose["yaw"] - self.yaw0))
-            fwd_after_coast = e_fwd - rate * self.stop_lead_s
+            # Driving along the travel line can only remove the along-line
+            # error; a small cross-track offset inside the tolerance is
+            # accepted as is.
+            along_rate = pose.get("vx", 0.0) * math.cos(
+                wrap(pose["yaw"] - self.yaw0) - self.travel_bearing)
+            fwd_after_coast = (
+                e_fwd * math.cos(self.travel_bearing)
+                + e_lat * math.sin(self.travel_bearing)
+                - along_rate * self.stop_lead_s)
             if self._goal_reached(distance <= self.position_tolerance,
                                   distance <= self.position_tolerance
                                   and abs(fwd_after_coast) <= self.aim_position, now):
@@ -619,41 +632,50 @@ class BunkerRelativeController:
 
     # -- internal -------------------------------------------------------
 
+    @staticmethod
+    def _travel_aim(e_fwd: float, e_lat: float, psi: float) -> tuple[float, bool]:
+        """Pick the body heading that reaches the remaining goal vector.
+
+        If the point is more than 90 degrees off the nose, sprinting around
+        would be slower than reversing, so the body keeps the closer of the
+        two headings and the command sign is flipped. The rule is continuous
+        except exactly behind, where both choices are a 90-degree turn and
+        the linear command is near zero.
+        """
+        bearing = math.atan2(e_lat, e_fwd)
+        reverse = abs(wrap(bearing - psi)) > math.pi / 2
+        return wrap(bearing + (math.pi if reverse else 0.0)), reverse
+
     def _translate_command(self, e_fwd: float, e_lat: float,
                            heading_error: float, distance: float,
                            pose: dict) -> tuple[float, float]:
         psi = wrap(pose["yaw"] - self.yaw0)
-        travel_error = self.travel_sign * e_fwd
-        correction_threshold = min(0.02, self.aim_position)
-
-        if (travel_error < -correction_threshold and abs(e_lat) <= 0.05
-                and abs(psi) <= math.radians(30)):
-            # Overshoot along the starting axis: return slowly, no U-turn.
-            vx = -self.travel_sign * self._creep(-travel_error, self.reverse_creep_speed,
-                                                 self.reverse_speed)
-            vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
-            return vx, vyaw
+        aim, reverse = self._travel_aim(e_fwd, e_lat, psi)
+        body_error = wrap(aim - psi)
+        sign = -1.0 if reverse else 1.0
+        # Requested reverse travel uses its own cap; a forward correction of a
+        # reverse overshoot (and the opposite case) uses the slow correction
+        # cap so the manoeuvre cannot run away.
+        if self.travel_sign < 0:
+            floor = self.creep_speed if reverse else self.reverse_creep_speed
+            cap = self.travel_speed if reverse else self.reverse_speed
+        else:
+            floor = self.reverse_creep_speed if reverse else self.creep_speed
+            cap = self.reverse_speed if reverse else self.travel_speed
 
         if distance > self.position_tolerance:
-            if abs(heading_error) > math.radians(60):
+            if abs(body_error) > math.radians(60):
                 vx = 0.0
             else:
-                vx = self.travel_sign * self._creep(distance, self.creep_speed, self.travel_speed) * max(
-                    0.0, math.cos(heading_error))
-            vyaw = self._steer(heading_error)
-            return vx, vyaw
+                vx = sign * self._creep(distance, floor, cap) * max(
+                    0.0, math.cos(body_error))
+            return vx, self._steer(body_error)
 
-        # Inside the acceptance band: creep along the starting heading toward
-        # the aim band, never below the creep speed (drive dead band).
-        if abs(e_fwd) <= self.aim_position:
+        if distance <= self.aim_position:
             vx = 0.0
-        elif travel_error > 0:
-            vx = self.travel_sign * self._creep(travel_error, self.creep_speed, self.creep_speed)
         else:
-            vx = -self.travel_sign * self._creep(-travel_error, self.reverse_creep_speed,
-                                                 self.reverse_speed)
-        vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
-        return vx, vyaw
+            vx = sign * self._creep(distance, floor, floor)
+        return vx, clamp(1.2 * body_error, -self.yaw_speed, self.yaw_speed)
 
     @staticmethod
     def _creep(error: float, floor: float, cap: float) -> float:

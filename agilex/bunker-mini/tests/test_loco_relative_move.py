@@ -280,10 +280,12 @@ def run(controller: BunkerRelativeController, sim: Sim,
 
 
 def make_controller(sim: Sim, x: float, angle_deg: float,
-                    *, sign: int = 1, **kwargs) -> BunkerRelativeController:
+                    *, sign: int = 1, y: float = 0.0,
+                    **kwargs) -> BunkerRelativeController:
     return BunkerRelativeController(
         sim.pose(), x, math.radians(angle_deg) * sign,
-        0.3, 0.08, math.radians(25.0), math.radians(10.0), sim.stamp, **kwargs,
+        0.3, 0.08, math.radians(25.0), math.radians(10.0), sim.stamp,
+        y=y, **kwargs,
     )
 
 
@@ -376,6 +378,26 @@ class ControllerTests(unittest.TestCase):
         run(controller, sim)
         self.assertLessEqual(abs(sim.x + 0.5), 0.02)
         self.assertAlmostEqual(math.degrees(sim.yaw), -32.5, delta=1.5)
+
+    def test_diagonal_goal_reaches_point_and_final_heading(self):
+        for x, y, angle in ((1.0, 1.0, 0), (0.5, -0.5, 45), (1.2, 0.3, -90)):
+            with self.subTest(x=x, y=y, angle=angle):
+                sim = Sim()
+                controller = make_controller(sim, x, angle, y=y)
+                run(controller, sim)
+                self.assertLessEqual(math.hypot(sim.x - x, sim.y - y), 0.02)
+                self.assertAlmostEqual(math.degrees(sim.yaw), angle, delta=2.0)
+
+    def test_negative_x_faces_rear_to_target_then_reverses(self):
+        sim = Sim()
+        # Target behind and to the left: rear must face it (heading near
+        # -26.6 deg) and the first nonzero linear command must be reverse.
+        controller = make_controller(sim, -0.8, 0.0, y=0.4)
+        first = controller.step(sim.pose(), 0.0)
+        self.assertLess(first[0], 0)
+        run(controller, sim)
+        self.assertLessEqual(math.hypot(sim.x + 0.8, sim.y - 0.4), 0.02)
+        self.assertAlmostEqual(math.degrees(sim.yaw), 0.0, delta=2.0)
 
     def test_reverse_overshoot_is_corrected_forward(self):
         controller = make_controller(Sim(), -0.5, 0)
@@ -691,8 +713,9 @@ def test_card_schema_contract():
     assert schema["properties"]["angle"]["type"] == "number"
     assert "enum" not in schema["properties"]["angle"]
     assert "direction" not in schema["properties"]
+    assert schema["properties"]["y"]["type"] == "number"
     assert not {"minimum", "maximum"} & schema["properties"]["x"].keys()
-    assert schema["x-action-params"]["move"]["params"] == ["x", "angle"]
+    assert schema["x-action-params"]["move"]["params"] == ["x", "y", "angle"]
     assert schema["x-action-params"]["stop_move"]["params"] == []
     assert schema["x-resource"] == "base"
     assert schema["x-completion"] == {"actions": ["move"], "timeout": 300}
@@ -703,7 +726,8 @@ def test_card_schema_contract():
 
 @pytest.mark.parametrize("args", [
     {"x": 100}, {"x": -100}, {"x": True}, {"x": "abc"},
-    {"x": float("nan")}, {"angle": float("inf")}, {"angle": 10000},
+    {"x": float("nan")}, {"y": float("nan")}, {"y": True},
+    {"angle": float("inf")}, {"angle": 10000},
     {"x": 1.0, "direction": "up"}, {"angle": -90, "direction": "left"},
 ])
 def test_invalid_arguments_rejected_before_any_can_traffic(args):
@@ -719,8 +743,18 @@ def test_string_angle_from_canvas_is_accepted():
     with patch("device.threading.Thread", DeferredThread):
         result = move(device, x="0.5", angle="90", direction="right")
     assert result["state"] == "moving"
-    assert result["target"] == {"x": 0.5, "angle_deg": -90}
+    assert result["target"] == {"x": 0.5, "y": 0.0, "angle_deg": -90}
     assert device._relative_worker.args[2]["angle_rad"] == pytest.approx(-math.pi / 2)
+
+
+def test_diagonal_goal_passes_y_to_the_controller():
+    device = make_device()
+    with patch("device.threading.Thread", DeferredThread):
+        result = move(device, x=0.6, y=-0.3, angle=15)
+    assert result["target"] == {"x": 0.6, "y": -0.3, "angle_deg": 15}
+    plan = device._relative_worker.args[2]
+    assert plan["distance"] == pytest.approx(math.hypot(0.6, 0.3))
+    assert device._relative_worker.args[3]["max_motion_s"] >= 1
 
 
 def test_zero_goal_is_a_noop_without_worker_or_can():

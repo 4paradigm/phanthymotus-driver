@@ -183,7 +183,7 @@ def _relative_settings(config: dict) -> dict:
 
 
 def _plan_relative(args: dict) -> dict:
-    """Validate signed move(x, angle) without touching hardware."""
+    """Validate signed move(x, y, angle) without touching hardware."""
     def number(value, name):
         if isinstance(value, bool):
             raise ValueError(f"{name} must be a number")
@@ -196,14 +196,16 @@ def _plan_relative(args: dict) -> dict:
         return result
 
     x = number(args.get("x", 0), "x")
+    y = number(args.get("y", 0), "y")
     angle = number(args.get("angle", 0), "angle")
     if "direction" in args:  # Compatibility with existing canvas instances.
         if args["direction"] not in ("left", "right") or angle < 0:
             raise ValueError("legacy direction requires left/right and a non-negative angle")
         if args["direction"] == "right":
             angle = -angle
-    return {"x": x, "angle_deg": angle, "angle_rad": math.radians(angle),
-            "noop": x == 0 and angle == 0}
+    distance = math.hypot(x, y)
+    return {"x": x, "y": y, "distance": distance, "angle_deg": angle,
+            "angle_rad": math.radians(angle), "noop": distance == 0 and angle == 0}
 
 
 def _validate_move_duration(value) -> float:
@@ -465,14 +467,16 @@ class BunkerMiniDevice:
             "required": ["action"],
             "properties": {
                 "action": {"type": "string", "enum": ["move", "stop_move"]},
-                "x": {"type": "number", "title": "Signed distance (m)", "default": 0,
-                      "description": "Positive forward, negative reverse, zero skips translation."},
+                "x": {"type": "number", "title": "Relative forward coordinate (m)", "default": 0,
+                      "description": "Positive forward, negative behind the initial pose."},
+                "y": {"type": "number", "title": "Relative left coordinate (m)", "default": 0,
+                      "description": "Positive left, negative right, relative to the initial heading."},
                 "angle": {"type": "number", "title": "Signed turn (deg)", "default": 0,
                            "description": "Cumulative turn after translation: positive left, negative right."},
             },
             "x-action-params": {
-                "move": {"params": ["x", "angle"],
-                         "description": "Translate x metres, then turn by angle within the motion deadline."},
+                "move": {"params": ["x", "y", "angle"],
+                         "description": "Aim at relative point (x,y), translate along the diagonal, then turn to angle relative to the initial heading."},
                 "stop_move": {"params": [],
                               "description": "Cancel the goal and stop immediately; also "
                                              "clears a latched fault once the stop is confirmed."},
@@ -486,9 +490,10 @@ class BunkerMiniDevice:
         description = (
             "Closed-loop relative translation and turn for the Bunker "
             "Mini 2.0 tracked base, using left/right track "
-            "odometry only. No map, no absolute coordinates, no obstacle avoidance, "
-            "no lateral motion. Translates x metres along the starting body axis, "
-            "settles, then turns by angle in the requested direction; re-checks the "
+            "odometry only. No map, no absolute coordinates, no obstacle avoidance. "
+            "Turns toward relative point (x,y), translates along that diagonal (rear "
+            "first with reverse when x is negative), then turns to the signed angle "
+            "relative to the initial heading; re-checks the "
             "position after turning and corrects up to two times. Completes only when "
             "within 2 cm and 5 degrees and the stop is confirmed by fresh feedback. "
             "Stops and latches on stale feedback, odometry jumps, overspeed, CAN "
@@ -532,7 +537,7 @@ class BunkerMiniDevice:
             return {"error": f"{RELATIVE_TOOL} is not calibrated and has no declared geometry source"}
         speed = settings["reverse_speed_m_s"] if plan["x"] < 0 else settings["speed_m_s"]
         yaw_speed = math.radians(settings["yaw_speed_deg_s"])
-        minimum_time = abs(plan["x"]) / speed + abs(plan["angle_rad"]) / yaw_speed
+        minimum_time = plan["distance"] / speed + abs(plan["angle_rad"]) / yaw_speed
         if minimum_time >= settings["max_motion_s"]:
             raise ValueError(f"goal exceeds the {settings['max_motion_s']:g} s motion budget at configured speeds")
 
@@ -561,7 +566,8 @@ class BunkerMiniDevice:
                     self._relative_worker = None
             raise
         return {"state": "moving", "action_id": action_id, "control": "closed_loop",
-                 "target": {"x": plan["x"], "angle_deg": plan["angle_deg"]}}
+                 "target": {"x": plan["x"], "y": plan["y"],
+                            "angle_deg": plan["angle_deg"]}}
 
     def _reserve_move(self, action_id: str, busy_message: str,
                       refuse_if_faulted: bool = False):
@@ -718,6 +724,7 @@ class BunkerMiniDevice:
                 pose, plan["x"], plan["angle_rad"],
                 settings["speed_m_s"], settings["min_speed_m_s"],
                 yaw_speed, math.radians(settings["min_yaw_speed_deg_s"]), now,
+                y=plan["y"],
                 reverse_speed=settings["reverse_correction_speed_m_s"],
                 reverse_travel_speed=settings["reverse_speed_m_s"],
                 position_tolerance=settings["position_tolerance_m"],
@@ -849,7 +856,7 @@ class BunkerMiniDevice:
             "position_error_m": None,
             "angle_error_deg": None,
             "iterations": 0,
-            "target": {"x": plan["x"],
+            "target": {"x": plan["x"], "y": plan["y"],
                        "yaw_deg": math.degrees(plan["angle_rad"])},
             "stop_confirmed_by_feedback": bool(stop_confirmed),
             "odom_source": "wheel_odometry",
