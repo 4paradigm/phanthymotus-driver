@@ -360,8 +360,8 @@ class ControlledSpatialPlugin:
                     "delete_map": {"params": ["map_name", "password"], "description": "🔒 向操作者索取密码后传入 password 字段。Delete a map and its associated data."},
                     "load_map": {"params": ["map_name"], "description": "Load a map (robot must be at map origin)"},
                     "unload_map": {"params": [], "description": "Unload current map from chassis, clear map and all artifacts. Sets active map to idle."},
-                    "navigate_to_tag": {"params": ["tag_name", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to a tagged place. System waits for arrival and notifies upon completion."},
-                    "navigate_to_pose": {"params": ["x", "y", "yaw", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to coordinates. System waits for arrival and notifies upon completion."},
+                    "navigate_to_tag": {"params": ["tag_name", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "required": ["tag_name"], "description": "Navigate to a tagged place. System waits for arrival and notifies upon completion."},
+                    "navigate_to_pose": {"params": ["x", "y", "yaw", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "required": ["x", "y"], "description": "Navigate to coordinates. System waits for arrival and notifies upon completion."},
                     "stop_nav": {"params": [], "description": "Stop and cancel navigation"},
                     # Artifact — 虚拟墙
                     "list_walls": {"params": [], "description": "List all virtual walls on current map"},
@@ -1058,9 +1058,19 @@ class ControlledSpatialPlugin:
             }
 
         elif action == "navigate_to_pose":
-            x = float(args.get("x", 0))
-            y = float(args.get("y", 0))
-            yaw = float(args.get("yaw", 0))
+            # x / y have no safe default. Defaulting them to 0 sent the chassis to
+            # the map origin whenever a call arrived without them: Tianyi 12-09,
+            # navigate_to_pose({}) copied from a compressed history, "目标点被解析
+            # 为 (0,0)", the robot never reached the lift.
+            try:
+                x = float(args["x"])
+                y = float(args["y"])
+                yaw = float(args.get("yaw", 0))
+            except (KeyError, TypeError, ValueError):
+                return {"error": "navigate_to_pose needs numeric x and y (metres, map frame); "
+                                 "use navigate_to_tag for a named place"}
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                return {"error": f"navigate_to_pose: non-finite target ({x}, {y}, {yaw})"}
 
             # Check localization quality before navigating
             q = self._get_localization_quality()
