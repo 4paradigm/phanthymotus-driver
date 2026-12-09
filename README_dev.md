@@ -1552,6 +1552,7 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
 | `on_error` | LLM call fails after retries | LED red flash |
+| `on_idle` | LLM turn ends — every turn, including failed ones (fired alongside `on_error`, arrival order not guaranteed) | LED / face back to idle |
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
 | `on_interrupt_motion` | Emergency stop | Stop locomotion |
 | `on_interrupt_all` | Full interrupt | Stop all outputs |
