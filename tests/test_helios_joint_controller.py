@@ -154,6 +154,8 @@ def test_waypoint_rpcs_remain_scoped_and_resume_reuses_queue(side, part):
     async def check():
         adapter, ws = session(side)
         assert await adapter.soft_limits() == ((-90, 90),) * 7
+        other_side = "left" if side == "right" else "right"
+        assert await adapter.soft_limits(other_side) == ((-90, 90),) * 7
         target = (10,) * 7
         task = await adapter.move(target, 8)
         running = await adapter.feedback()
@@ -170,6 +172,7 @@ def test_waypoint_rpcs_remain_scoped_and_resume_reuses_queue(side, part):
             await adapter.resume()
         assert ws.sent == [
             ("robot/get_soft_limits", {"part": part}),
+            ("robot/get_soft_limits", {"part": 3 - part}),
             ("robot/set_motion_profile", {"part": part, "profile": 1}),
             ("robot/load_joint_waypoints", {"part": part, "speed_scale": 0.08,
                                              "waypoints": [{"joints": list(target), "blend_deg": 0}]}),

@@ -16,7 +16,7 @@ from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
-from .joint_move import HeliosJointMove
+from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 
 
@@ -60,7 +60,7 @@ def main():
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
         motion = "disabled" if arm_control is None else ("native-sdk" if arm_control.native else "websocket")
-        print(f"[helios] MCP listening on 127.0.0.1:{port}; joint_move enabled={arm_control is not None}; "
+        print(f"[helios] MCP listening on 127.0.0.1:{port}; {TOOL_NAME} enabled={arm_control is not None}; "
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:

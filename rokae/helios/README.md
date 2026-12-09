@@ -10,11 +10,17 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
-| `joint_move` | actuator | 越疆式单臂七轴关节运动；iNex 后端默认启用 |
+| `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
 
-## 单臂关节运动 `joint_move`
+## 手臂控制 `arm_control`
 
-参考同仓 [`dobot/cra`](../../dobot/cra/README.md) 的卡片协议：`move_j` 填绝对关节角（度），留空轴保持当前角度；`rel_joint_mov_j` 填关节偏移（度），留空按零，校验最终目标。增加 `side=left/right` 与第七轴。`pause`、`resume` 与 `stop_motion` 是业务动作，与画布生命周期 `stop` 分开。五个业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
+卡片名沿用仓库人形机器人的 `arm_control`。已有画布中的 `joint_move` 卡片需替换为 `arm_control`。
+
+`move_j` 填绝对关节角，留空轴保持当前角度。`rel_joint_mov_j` 填关节偏移，留空按零。单臂动作通过 `side=left/right` 选择手臂。各轴输入框下方标注经机载 iNex SDK 核对的软限位，按 J1 至 J7 两臂均为 −178°～178°、−120°～120°、−178°～178°、−60°～145°、−178°～178°、−60°～60°、−90°～90°。相对动作按当前角度加偏移后的最终目标校验，执行时以控制器返回的软限位为准。
+
+`reset` 以 10% 速度执行双臂固定姿态。校验双臂目标后先运行右臂 `[-90, 90, 0, 0, 0, 0, 0]`，确认到位停稳后再运行左臂 `[90, 90, 0, 0, 0, 0, 0]`，单位为度。复位可通过 `stop_motion` 中断，`side` 留空时由卡片选择当前手臂。
+
+`pause`、`resume` 与 `stop_motion` 是业务动作，与画布生命周期 `stop` 分开。所有运动业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。单臂运动的速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
 
 越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
 

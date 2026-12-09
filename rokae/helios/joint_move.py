@@ -1,4 +1,4 @@
-"""Dobot-style joint_move card with an explicit Helios controller boundary."""
+"""Helios arm control card with an explicit controller boundary."""
 
 from __future__ import annotations
 
@@ -18,10 +18,19 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, tool
 
 
+TOOL_NAME = "arm_control"
 ANGLES = tuple(f"joint{i}_deg" for i in range(1, 8))
 OFFSETS = tuple(f"joint{i}_offset_deg" for i in range(1, 8))
 MOVES = ("move_j", "rel_joint_mov_j")
-ACTIONS = (*MOVES, "stop_motion", "pause", "resume")
+ACTIONS = (*MOVES, "reset", "stop_motion", "pause", "resume")
+DEFAULT_VELOCITY = 10
+# Display defaults verified against the Helios-2.1 iNex SDK and motion_params.yaml.
+DISPLAY_SOFT_LIMITS_DEG = ((-178, 178), (-120, 120), (-178, 178), (-60, 145),
+                           (-178, 178), (-60, 60), (-90, 90))
+RESET_TARGETS_DEG = {
+    "right": (-90, 90, 0, 0, 0, 0, 0),
+    "left": (90, 90, 0, 0, 0, 0, 0),
+}
 STATIONARY_SPEED_DEG_S = 0.1
 TARGET_SETTLE_S = 1.0
 
@@ -55,7 +64,7 @@ class JointController(Protocol):
     def feedback(self, side: str) -> Feedback: ...
     def completion_feedback(self, side: str) -> Feedback: ...
     def ready_feedback(self, side: str) -> Feedback: ...
-    def soft_limits(self, side: str) -> tuple[tuple[float, float], ...]: ...
+    def soft_limits(self, side: str, target_side: str | None = None) -> tuple[tuple[float, float], ...]: ...
     def move(self, side: str, target: tuple[float, ...], velocity: int,
              cancel: threading.Event | None = None) -> str: ...
     def pause(self, side: str) -> None: ...
@@ -122,13 +131,17 @@ class HeliosJointMove:
         self._needs_stop = False
 
     def get_tool(self):
+        limits = [f"左/右臂软限位 {low}° 至 {high}°" for low, high in DISPLAY_SOFT_LIMITS_DEG]
         schema = action_schema({
             "info": ([], "查看关节运动卡功能、参数和单位说明"),
             "move_j": (["side", *ANGLES, "velocity", "detect_collision", "confirm_move"],
                        "绝对关节角度（度），留空保持实际角度，至少填写一轴；加速度由珞石控制器配置决定"),
             "rel_joint_mov_j": (["side", *OFFSETS, "velocity", "detect_collision", "confirm_move"],
                                 "相对关节角度（度），留空按 0，最终目标须在软限位内；加速度由珞石控制器配置决定"),
-            "stop_motion": (["side", "confirm_move"], "停止运动并确认停稳；不下使能"),
+            "reset": (["confirm_move"],
+                      "以 10% 速度复位双臂，先右臂 (-90°, 90°, 0°, 0°, 0°, 0°, 0°)，"
+                      "到位停稳后再左臂 (90°, 90°, 0°, 0°, 0°, 0°, 0°)"),
+            "stop_motion": (["side", "confirm_move"], "停止运动并确认停稳；留空停止当前动作；不下使能"),
             "pause": (["side", "confirm_move"], "暂停当前运动并确认停稳"),
             "resume": (["side", "confirm_move"], "继续已暂停且仍可恢复的同一任务"),
             "start": ([], "启动关节运动卡，不发送运动指令"),
@@ -136,24 +149,24 @@ class HeliosJointMove:
             "config": ([], "确认卡片配置"),
         }, {
             "side": {"type": "string", "enum": ["left", "right"], "description": "选择一条手臂"},
-            **{field: {"type": "number", "description": f"J{i} 绝对角度（度），留空保持当前角度"}
-               for i, field in enumerate(ANGLES, 1)},
-            **{field: {"type": "number", "description": f"J{i} 相对偏移（度），留空按 0"}
-               for i, field in enumerate(OFFSETS, 1)},
-            "velocity": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10,
+            **{field: {"type": "number", "description": f"J{i} 绝对角度（度），留空保持当前角度。{limit}"}
+               for i, (field, limit) in enumerate(zip(ANGLES, limits), 1)},
+            **{field: {"type": "number", "description": f"J{i} 相对偏移（度），留空按 0。最终角度须符合{limit}"}
+               for i, (field, limit) in enumerate(zip(OFFSETS, limits), 1)},
+            "velocity": {"type": "integer", "minimum": 1, "maximum": 100, "default": DEFAULT_VELOCITY,
                          "description": "速度比例 1–100%，留空为 10%；加速度由珞石控制器配置决定"},
             "detect_collision": {"type": "boolean", "default": False,
                                  "description": "越疆安全皮肤选项；珞石不接受开启请求，不更改原厂保护配置"},
             "confirm_move": {"type": "boolean", "description": "必须手动输入 true，确认本次运动操作"},
         })
-        schema["x-completion"] = {"actions": list(ACTIONS), "timeout": self.timeout + 45}
+        schema["x-completion"] = {"actions": list(ACTIONS), "timeout": len(RESET_TARGETS_DEG) * (self.timeout + 45)}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_motion", "params": {"confirm_move": True}}}
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "arm"
-        description = "Helios 单臂七轴绝对/相对角度运动、停止、暂停与继续（度）"
+        description = "Helios 单臂七轴绝对/相对角度运动、停止、暂停、继续与双臂复位（度）"
         if self.control is None:
             description += "；当前未接入 iNex 运动后端"
-        return tool("joint_move", "actuator", description, schema)
+        return tool(TOOL_NAME, "actuator", description, schema)
 
     def start(self):
         # Bundle startup must never open an iNex session or send a command.
@@ -176,7 +189,7 @@ class HeliosJointMove:
             self._receipts = None
 
     def dispatch(self, action, args):
-        if action in ("info", "joint_move"):
+        if action in ("info", TOOL_NAME):
             return self.get_tool()
         if action == "start":
             self.start()
@@ -202,7 +215,7 @@ class HeliosJointMove:
             requested_axes(action, args)
             if "acceleration" in args:
                 raise ValueError("per-move acceleration is unsupported; Helios uses controller configuration")
-            velocity = args.get("velocity", 10)
+            velocity = args.get("velocity", DEFAULT_VELOCITY)
             if type(velocity) is not int or not 1 <= velocity <= 100:
                 raise ValueError("velocity must be an integer between 1 and 100")
             if args.get("detect_collision", False) is not False:
@@ -220,9 +233,9 @@ class HeliosJointMove:
             context = None  # A missing callback certificate must not block a stop.
         with self._lock:
             if not self._accepting:
-                raise RuntimeError("joint_move is stopped")
+                raise RuntimeError(f"{TOOL_NAME} is stopped")
             prior = self._job
-            side = args.get("side")
+            side = next(iter(RESET_TARGETS_DEG)) if action == "reset" else args.get("side")
             if side is None and action == "stop_motion":
                 side = prior["side"] if prior is not None else self._side
             if side not in ("left", "right"):
@@ -230,15 +243,15 @@ class HeliosJointMove:
             if prior is not None and (prior["side"] != side or action not in ("pause", "stop_motion") or
                                       (action == "pause" and prior["action"] not in (*MOVES, "resume")) or
                                       prior["action"] == "stop_motion"):
-                raise RuntimeError("another joint_move action is active")
-            if self._side is not None and (side != self._side or action in MOVES):
+                raise RuntimeError(f"another {TOOL_NAME} action is active")
+            if self._side is not None and (side != self._side or action in (*MOVES, "reset")):
                 raise RuntimeError("an arm operation already owns the controller")
             if action == "resume" and self._paused_id is None:
                 raise RuntimeError("no confirmed paused motion to resume")
             if action == "pause" and prior is None:
                 raise RuntimeError("no active motion to pause")
             if action == "stop_motion" and prior is None and self._side is None:
-                raise RuntimeError("no joint_move operation to stop")
+                raise RuntimeError(f"no {TOOL_NAME} operation to stop")
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-move")
                 self._receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-acp")
@@ -329,37 +342,75 @@ class HeliosJointMove:
         self._release(side)
         return result
 
-    def _execute(self, action, side, args, cancel):
+    def _acquire(self, side):
+        self.control.acquire(side)
+        with self._lock:
+            self._side = side
+
+    def _finish_move(self, side, sample, motion_id, cancel):
+        if not isinstance(motion_id, str) or not motion_id:
+            raise RuntimeError("controller did not identify the motion")
+        result = self._monitor(side, sample.sequence, "idle", cancel, target=self._target, motion_id=motion_id)
+        self._release(side)
+        return result
+
+    def _move_owned(self, action, side, args, cancel):
+        limits = self.control.soft_limits(side)
+        sample = self._sample(side, self.control.ready_feedback)
+        if sample.not_ready:
+            raise RuntimeError(sample.not_ready)
+        if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > STATIONARY_SPEED_DEG_S:
+            raise RuntimeError("arm is not stationary and idle")
+        target = joint_target(action, args, sample.angles_deg, limits)
+        if cancel.is_set():
+            raise RuntimeError("motion interrupted")
+        if target == sample.angles_deg:
+            self._release(side)
+            return {"reason": "already_at_target", "max_error_deg": 0}
+        self._target = target
+        # A timeout from submission does not prove the command was rejected.
+        self._needs_stop = True
+        try:
+            motion_id = self.control.move(side, target, args.get("velocity", DEFAULT_VELOCITY), cancel)
+        except MotionNotSubmitted:
+            self._needs_stop = False
+            raise
+        self._motion_id = motion_id
+        return self._finish_move(side, sample, motion_id, cancel)
+
+    def _reset(self, job):
+        cancel = job["cancel"]
+        arms = {}
+        for side, target in RESET_TARGETS_DEG.items():
+            with self._lock:
+                if cancel.is_set():
+                    raise RuntimeError("motion interrupted")
+                job["side"] = side
+            self._acquire(side)
+            if side == "right":
+                # The lease is robot-wide and allows reading both sets of limits.
+                # Verify the left target before submitting a right-arm motion.
+                left_target = RESET_TARGETS_DEG["left"]
+                try:
+                    limits = self.control.soft_limits(side, "left")
+                    joint_target("move_j", dict(zip(ANGLES, left_target)), left_target, limits)
+                except (RuntimeError, ValueError) as exc:
+                    raise RuntimeError(f"left arm reset precheck: {exc}") from exc
+            arms[side] = self._move_owned("move_j", side, dict(zip(ANGLES, target)), cancel)
+        return {"reason": "reset_complete", "arms": arms}
+
+    def _execute(self, job, args):
+        action, side, cancel = job["action"], job["side"], job["cancel"]
         if cancel.is_set():
             raise RuntimeError("motion interrupted")
         if action == "stop_motion":
             return self._stop_owned(side, cancel) if self._side == side else {"reason": "no_active_motion"}
+        if action == "reset":
+            return self._reset(job)
         if action in MOVES:
-            self.control.acquire(side)
-            with self._lock:
-                self._side = side
-            limits = self.control.soft_limits(side)
-            sample = self._sample(side, self.control.ready_feedback)
-            if sample.not_ready:
-                raise RuntimeError(sample.not_ready)
-            if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > STATIONARY_SPEED_DEG_S:
-                raise RuntimeError("arm is not stationary and idle")
-            target = joint_target(action, args, sample.angles_deg, limits)
-            if cancel.is_set():
-                raise RuntimeError("motion interrupted")
-            if target == sample.angles_deg:
-                self._release(side)
-                return {"reason": "already_at_target", "max_error_deg": 0}
-            self._target = target
-            # A timeout from submission does not prove the command was rejected.
-            self._needs_stop = True
-            try:
-                motion_id = self.control.move(side, target, args.get("velocity", 10), cancel)
-            except MotionNotSubmitted:
-                self._needs_stop = False
-                raise
-            self._motion_id = motion_id
-        elif action == "pause":
+            self._acquire(side)
+            return self._move_owned(action, side, args, cancel)
+        if action == "pause":
             if not self._motion_id or self._side != side:
                 raise RuntimeError("no submitted motion to pause")
             sample = self._sample(side)
@@ -369,27 +420,26 @@ class HeliosJointMove:
             result = self._monitor(side, sample.sequence, "paused", cancel, motion_id=self._motion_id)
             self._paused_id = self._motion_id
             return result
-        else:
-            sample = self._sample(side)
-            if sample.state != "paused" or sample.motion_id != self._paused_id:
-                raise RuntimeError("the paused controller task is no longer resumable")
-            motion_id = self.control.resume(side)
-            self._paused_id = None
-            self._motion_id = motion_id
-        if not isinstance(motion_id, str) or not motion_id:
-            raise RuntimeError("controller did not identify the motion")
-        result = self._monitor(side, sample.sequence, "idle", cancel, target=self._target, motion_id=motion_id)
-        self._release(side)
-        return result
+
+        sample = self._sample(side)
+        if sample.state != "paused" or sample.motion_id != self._paused_id:
+            raise RuntimeError("the paused controller task is no longer resumable")
+        motion_id = self.control.resume(side)
+        self._paused_id = None
+        self._motion_id = motion_id
+        return self._finish_move(side, sample, motion_id, cancel)
 
     def _run(self, job, args, context):
-        action, side, cancel = job["action"], job["side"], job["cancel"]
+        action, cancel = job["action"], job["cancel"]
         try:
-            result = self._execute(action, side, args, cancel)
+            result = self._execute(job, args)
             status = "completed"
         except Exception as exc:
+            side = job["side"]
             status = "cancelled" if cancel.is_set() else "error"
             result = {"reason": str(exc) or type(exc).__name__}
+            if action == "reset":
+                result["active_side"] = side
             if self._side == side and action != "stop_motion" and not self._needs_stop:
                 try:
                     self._release(side)
@@ -410,14 +460,14 @@ class HeliosJointMove:
         try:
             self._complete(action_id, status, result, context)
         except Exception as exc:
-            print(f"[helios joint_move ACP] {action_id}: {exc}", flush=True)
+            print(f"[helios {TOOL_NAME} ACP] {action_id}: {exc}", flush=True)
 
     def _shutdown_motion(self):
         if self._side is not None:
             try:
                 self._stop_owned(self._side, threading.Event())
             except Exception as exc:
-                print(f"[helios joint_move] shutdown did not confirm stop: {exc}", flush=True)
+                print(f"[helios {TOOL_NAME}] shutdown did not confirm stop: {exc}", flush=True)
 
     def _complete(self, action_id, status, result, context):
         if self.notify is not None:
@@ -428,7 +478,7 @@ class HeliosJointMove:
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
         if not url.startswith("https://"):
             raise ValueError("Agent Core completion URL must use HTTPS")
-        payload = {"action_id": action_id, "status": status, "result": result, "tool": "joint_move", "ts": time.time()}
+        payload = {"action_id": action_id, "status": status, "result": result, "tool": TOOL_NAME, "ts": time.time()}
         request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"}, method="POST")
         for attempt in range(3):

@@ -325,8 +325,9 @@ class InexSession:
         await self._confirm_lease()
         return await self.feedback()
 
-    async def soft_limits(self):
-        result = await self.rpc("robot/get_soft_limits", {"part": self.part})
+    async def soft_limits(self, target_side=None):
+        part = self.part if target_side is None else PARTS[target_side]
+        result = await self.rpc("robot/get_soft_limits", {"part": part})
         if _integer(result.get("n"), "soft limit axis count") != 7:
             raise RuntimeError("invalid iNex soft limit count")
         return tuple(zip(_vector(result.get("q_min_deg")), _vector(result.get("q_max_deg"))))
@@ -470,8 +471,8 @@ class InexJointController:
     def ready_feedback(self, side):
         return self._call(side, "ready_feedback")
 
-    def soft_limits(self, side):
-        return self._call(side, "soft_limits")
+    def soft_limits(self, side, target_side=None):
+        return self._call(side, "soft_limits", target_side)
 
     def move(self, side, target, velocity, cancel=None):
         return self._call(side, "move", target, velocity, cancel, timeout=18)

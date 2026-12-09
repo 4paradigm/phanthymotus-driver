@@ -26,7 +26,7 @@ class Controller:
     def release(self, side):
         self.commands.append(("release", side))
 
-    def soft_limits(self, _side):
+    def soft_limits(self, _side, _target_side=None):
         return ((-90, 90),) * 7
 
     def feedback(self, _side):
@@ -78,7 +78,7 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.addCleanup(self.card.stop)
 
     def call(self, action, **args):
-        return self.bundle.dispatch("joint_move", dict(action=action, **args))
+        return self.bundle.dispatch("arm_control", dict(action=action, **args))
 
     def result(self, receipt, status):
         self.assertEqual(receipt["state"], "running")
@@ -87,29 +87,95 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(terminal, status, details)
         return details
 
-    def test_canvas_contract_matches_dobot_actions_and_requires_confirmation(self):
+    def test_canvas_contract_preserves_motion_actions_and_requires_confirmation(self):
         schema = self.call("info")["inputSchema"]
         self.assertEqual(schema["x-completion"]["actions"],
-                         ["move_j", "rel_joint_mov_j", "stop_motion", "pause", "resume"])
+                         ["move_j", "rel_joint_mov_j", "reset", "stop_motion", "pause", "resume"])
         absolute = schema["x-action-params"]["move_j"]["params"]
         relative = schema["x-action-params"]["rel_joint_mov_j"]["params"]
         self.assertIn("joint7_deg", absolute)
         self.assertIn("joint7_offset_deg", relative)
+        self.assertEqual(schema["x-action-params"]["reset"]["params"], ["confirm_move"])
         self.assertNotIn("default", schema["properties"]["confirm_move"])
         self.assertNotIn("acceleration", schema["properties"])
         with self.assertRaisesRegex(ValueError, "confirm_move"):
             self.call("move_j", side="left", joint1_deg=0, confirm_move=1)
         with self.assertRaisesRegex(ValueError, "acceleration is unsupported"):
             self.call("move_j", side="left", joint1_deg=0, acceleration=10, confirm_move=True)
+        with self.assertRaisesRegex(ValueError, "confirm_move"):
+            self.call("reset")
         self.assertEqual(self.control.commands, [])
+
+    def test_canvas_describes_absolute_and_relative_soft_limits_per_axis(self):
+        props = self.call("info")["inputSchema"]["properties"]
+        expected = [(-178, 178), (-120, 120), (-178, 178), (-60, 145),
+                    (-178, 178), (-60, 60), (-90, 90)]
+        for axis, (low, high) in enumerate(expected, 1):
+            limit = f"左/右臂软限位 {low}° 至 {high}°"
+            self.assertIn(limit, props[f"joint{axis}_deg"]["description"])
+            self.assertIn(f"最终角度须符合{limit}", props[f"joint{axis}_offset_deg"]["description"])
 
     def test_default_driver_exposes_card_without_a_live_backend(self):
         default = DriverBundle([HeliosJointMove({})])
         self.assertEqual(default.get_all_tools()[0]["type"], "actuator")
-        self.assertEqual(default.dispatch("joint_move", {"action": "start"})["state"], "unavailable")
+        self.assertEqual(default.dispatch("arm_control", {"action": "start"})["state"], "unavailable")
         with self.assertRaisesRegex(RuntimeError, "not configured"):
-            default.dispatch("joint_move", {"action": "move_j", "side": "left", "joint1_deg": 1,
-                                            "confirm_move": True})
+            default.dispatch("arm_control", {"action": "move_j", "side": "left", "joint1_deg": 1,
+                                              "confirm_move": True})
+
+    def test_reset_waits_for_right_arm_before_moving_left(self):
+        receipt = self.call("reset", side="left", joint1_deg=15, velocity=50, confirm_move=True)
+        self.assertTrue(self.control.submitted.wait(1))
+        right = (-90, 90, 0, 0, 0, 0, 0)
+        left = (90, 90, 0, 0, 0, 0, 0)
+        self.assertEqual(self.control.commands, [("acquire", "right"), ("move", "right", right, 10)])
+        self.control.arrive.set()
+        result = self.result(receipt, "completed")
+        self.assertEqual(result["reason"], "reset_complete")
+        self.assertEqual({arm: outcome["reason"] for arm, outcome in result["arms"].items()},
+                         {"right": "target_reached", "left": "target_reached"})
+        self.assertEqual(self.control.commands, [
+            ("acquire", "right"), ("move", "right", right, 10), ("release", "right"),
+            ("acquire", "left"), ("move", "left", left, 10), ("release", "left"),
+        ])
+
+    def test_reset_checks_both_arms_limits_before_first_move(self):
+        def soft_limits(side, target_side=None):
+            if (target_side or side) == "left":
+                return ((-90, 89),) * 7
+            return ((-90, 90),) * 7
+
+        self.control.soft_limits = soft_limits
+        receipt = self.call("reset", confirm_move=True)
+        self.assertIn("left arm reset precheck: joint 1", self.result(receipt, "error")["reason"])
+        self.assertEqual(self.control.commands, [("acquire", "right"), ("release", "right")])
+
+    def test_reset_does_not_move_left_after_right_arm_failure(self):
+        receipt = self.call("reset", confirm_move=True)
+        self.assertEqual(self.result(receipt, "error")["active_side"], "right")
+        self.assertEqual([command[:2] for command in self.control.commands],
+                         [("acquire", "right"), ("move", "right"), ("stop", "right"), ("release", "right")])
+
+    def test_reset_interrupt_hook_stops_left_arm_after_right_has_finished(self):
+        move = self.control.move
+        left_submitted = threading.Event()
+
+        def move_with_left_hold(side, target, velocity, cancel):
+            if side == "left":
+                self.control.arrive.clear()
+            motion_id = move(side, target, velocity, cancel)
+            if side == "left":
+                left_submitted.set()
+            return motion_id
+
+        self.control.move = move_with_left_hold
+        self.control.arrive.set()
+        receipt = self.call("reset", confirm_move=True)
+        self.assertTrue(left_submitted.wait(1))
+        stop = self.call("stop_motion", confirm_move=True)
+        self.assertEqual(self.result(receipt, "cancelled")["active_side"], "left")
+        self.assertEqual(self.result(stop, "completed")["reason"], "stopped")
+        self.assertEqual(self.control.commands[-2:], [("stop", "left"), ("release", "left")])
 
     def test_selected_motion_ignores_joint_fields_hidden_by_canvas(self):
         self.control.arrive.set()

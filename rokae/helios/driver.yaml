@@ -16,4 +16,4 @@ cards:
   - {name: imu, type: sensor}
   - {name: loco_state, type: sensor}
   - {name: model, type: resource}
-  - {name: joint_move, type: actuator}
+  - {name: arm_control, type: actuator}
