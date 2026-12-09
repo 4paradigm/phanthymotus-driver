@@ -34,7 +34,6 @@ import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
@@ -46,9 +45,11 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
+    from .depth_image import compress_depth
     from .domain_bridge import BridgePublisher, CoreBridge
     from .loco_servo import LocoServoPlugin
 except ImportError:  # main.py loads this module as a top-level file in the image
+    from depth_image import compress_depth
     from domain_bridge import BridgePublisher, CoreBridge
     from loco_servo import LocoServoPlugin
 
@@ -1389,28 +1390,16 @@ class A3Nodes:
             return None
 
     def _encode_depth(self, msg):
-        """sensor_msgs/Image (16UC1) → CompressedImage "16UC1; compressedDepth zlib"."""
+        """Publish the fixed Motus image/depth-zlib layout."""
         try:
-            import numpy as np
-        except ImportError:
+            data = compress_depth(msg)
+        except (ImportError, ValueError):
             return None
-        height, width = int(msg.height), int(msg.width)
-        if str(getattr(msg, "encoding", "16UC1")) != "16UC1" or not height or not width:
-            return None
-        try:
-            raw = np.frombuffer(bytes(msg.data), np.uint8)
-            step_value = getattr(msg, "step", 0)
-            step = int(step_value) if isinstance(step_value, (int, float)) else width * 2
-            if step < width * 2 or raw.size < step * height:
-                raise ValueError(f"invalid depth layout step={step} width={width} height={height} bytes={raw.size}")
-            depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
-            depth = depth.view(np.uint16).reshape(height, width)
-            out = self._CompressedImage()
-            out.format = "16UC1; compressedDepth zlib"
-            out.data = zlib.compress(depth.tobytes(), 1)
-            return out
-        except Exception:
-            return None
+        out = self._CompressedImage()
+        out.format = "16UC1; compressedDepth zlib"
+        out.header = msg.header
+        out.data = data
+        return out
 
     def _probe_wrapper_type(self):
         """Try importing ros2_plugin_proto's RosMsgWrapper; None when absent."""

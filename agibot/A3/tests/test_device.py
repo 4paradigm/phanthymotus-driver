@@ -649,17 +649,23 @@ class ToolInventoryTests(unittest.TestCase):
         depth_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_chest_front_d457_depth"]
 
         import numpy as np
-        h, w = 4, 6
-        depth = np.arange(h * w, dtype=np.uint16)
+        h, w = 480, 848
+        depth = np.arange(h * w, dtype="<u2").reshape(h, w)
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = h, w, "16UC1", depth.tobytes()
+        msg.step, msg.is_bigendian = w * 2, False
         depth_cb(msg)
         self.assertTrue(depth_pub.first_publish.wait(1), "timed out waiting for depth frame")
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
-        self.assertEqual(zlib.decompress(out.data), depth.tobytes())
-        self.assertLess(len(out.data), len(depth.tobytes()))
+        raw = zlib.decompress(out.data)
+        self.assertEqual(len(raw), 640 * 480 * 2)
+        np.testing.assert_array_equal(
+            np.frombuffer(raw, dtype="<u2").reshape(480, 640),
+            depth[:, np.arange(640) * w // 640],
+        )
+        self.assertIs(out.header, msg.header)
 
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
