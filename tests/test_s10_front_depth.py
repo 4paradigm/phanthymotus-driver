@@ -1436,6 +1436,14 @@ def test_lidar_clock_map_preserves_source_cadence_and_drops_bad_frames_without_r
     m2 = cmap.map_ns(t0_src + 400_000_000, t0_rx + 405_000_000)
     assert m2 == t0_rx + 400_000_000
 
+    # A slow first SSH frame (+120 ms startup delay) tightens downward on normal frames
+    # instead of permanently rejecting the rest of the session.
+    slow_first = depth._LidarClockMap()
+    base_rx = t0_rx
+    assert slow_first.map_ns(t0_src, base_rx + 120_000_000) == base_rx + 120_000_000
+    assert slow_first.map_ns(t0_src + 200_000_000, base_rx + 200_000_000) == base_rx + 200_000_000
+    assert slow_first.map_ns(t0_src + 400_000_000, base_rx + 408_000_000) == base_rx + 400_000_000
+
 
 def test_ground_body_from_camera_matches_standing_floor_and_is_rigid():
     import math

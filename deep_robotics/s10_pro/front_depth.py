@@ -79,6 +79,16 @@ class _LidarClockMap:
         offset = received_ns - source_ns if self.offset_ns is None else self.offset_ns
         mapped = source_ns + offset
         skew = received_ns - mapped
+        if skew < -MAX_CLOCK_BACKWARD_NS:
+            # First frame may have suffered extra SSH/DDS startup transport delay;
+            # tighten offset downward within MAX_CLOCK_TRANSPORT_NS if monotonicity holds.
+            tightened = received_ns - source_ns
+            if (self.offset_ns is not None
+                    and 0 < self.offset_ns - tightened <= MAX_CLOCK_TRANSPORT_NS
+                    and (self.last_mapped_ns is None or received_ns > self.last_mapped_ns)):
+                offset = tightened
+                mapped = received_ns
+                skew = 0
         if not -MAX_CLOCK_BACKWARD_NS <= skew <= MAX_CLOCK_TRANSPORT_NS:
             raise ValueError("lidar clock mapping drift or transport delay")
         if self.last_mapped_ns is not None and mapped <= self.last_mapped_ns:
