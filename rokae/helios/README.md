@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 状态卡片
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度。Driver 还支持上半身 RGB 相机、头胸双路 IMU 和 VMR SDK 左前、右后两路三维点云。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -9,6 +9,7 @@
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
+| `lidar_cloud` | sensor | 双路三维点云预览及两路原生 `PointCloud2` |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
@@ -66,9 +67,33 @@
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+## 三维激光雷达
+
+`lidar_cloud` 的 Core 预览从底盘网页 WebSocket `/ws/AGVInfo` 读取左前（位置 ID `-4`）和右后（`-8`）的三维 `pcloud`。同一来源、同一厂家毫秒时间戳的分片在下一帧开始时完成组帧。可通过 `HELIOS_LIDAR_WEB_URL` 覆盖底盘网页连接地址。两路供下游订阅的原生点云来自 VMR SDK。以下路径使用默认命名空间 `rokae_helios`。
+
+Driver 默认随卡片启动自动开启底盘三维点云输出。收到有效点云时跳过设置；底盘 WebSocket 已连接但没有点云时，Driver 向同一底盘的 `/tool/rob/setStates` 提交 `{"show_pcloud":"1"}`，失败后退避重试。底盘确认成功后即结束此次启动设置。可在卡片 `status.web_stream.startup_output` 查看结果。要完全由操作员控制推流，可设置 `HELIOS_LIDAR_AUTO_ENABLE=0`。厂家网页底栏的浮窗显示由浏览器单独控制。
+
+| 话题 | 类型 / 用途 |
+|---|---|
+| `/rokae_helios/lidar/preview` | Core `sensor/pointcloud` 预览，每点 12 字节（XYZ，三个 float32），合计最多 6000 点 |
+| `/rokae_helios/lidar/left_front/points` | 左前 `sensor_msgs/msg/PointCloud2` |
+| `/rokae_helios/lidar/right_rear/points` | 右后 `sensor_msgs/msg/PointCloud2` |
+
+卡片的 `topic_out` 只登记拼接预览，供 Core 监控显示。`info` 的 `native_topics` 列出两路原生输出的 `topic` 和 `message_type`，供下游直接订阅 ROS 2 话题。
+
+Driver 启动后即可订阅原生点云。在 Core 停止此卡片会关闭网页连接、结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复网页订阅，返回 `running`。`status.web_stream` 报告网页连接状态和收到的点云包数，`status.sources` 显示每路网页完整帧的点数及接收年龄。
+
+左右两路使用相同的预览坐标约定。底盘网页点 `(x, y, z)`（米）在预览消息中编码为 `(X_data, Y_data, Z_data) = (-x, -y, z)`。Core 默认按 `(Y_data, -Z_data, -X_data)` 渲染，所以同一点在场景中位于 `(-y, -z, x)`。例如网页点 `(1, 2, -3)` 编码为 `(-1, -2, -3)`，显示在 `(-2, 3, 1)`。两路原生 `PointCloud2` 直接使用 VMR 厂家坐标。
+
+左前和右后话题各自在有订阅者时才构造并发布原生 `PointCloud2`。消息保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳，使用传感器数据 QoS（Best Effort，队列深度 1）。Core 可单独订阅拼接预览。预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。网页采集维持长连接；1.48 秒重新订阅仅用于有原生话题订阅者时的 SDK 采集。
+
+在同型号 Helios 上运行 PR Bot 的 **Try it** 命令即可。镜像内置雷达所需的 VMR 客户端库和配套的 ARM64 CPython 3.12。雷达子进程使用 `/opt/sdk-python/bin/python3.12` 从 `/opt/vmr-sdk/lib` 加载客户端库，ROS 2 Driver 继续使用系统 Python。机身无需预装 SDK 或创建挂载目录。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。 [VMR SDK Release](https://github.com/Ls12325/phanthymotus-driver/releases/tag/helios-vmr-lidar-8f63c18a6bc9)
+
+验收时打开 Core 中的 `lidar_cloud` 预览，检查卡片 `status` 返回 `sdk_installed: true` 且 `preview_sources` 同时出现 `left_front` 和 `right_rear`。再以 Best Effort QoS 订阅上表两条原生话题，确认各自的点数大于零、采样时间戳持续递增。
+
 ## 画布与 Core 前端
 
-在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
+在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu`、`loco_state` 或 `lidar_cloud` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
 
 官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
 
@@ -117,7 +142,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_odom_format.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -135,4 +160,4 @@ python scripts/check_service_yml.py rokae/helios
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。源码仓库不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。

@@ -1,0 +1,19 @@
+// Read-only projection of /static/proto/uidata.proto and robottype.proto.
+syntax = "proto3";
+package helios_cloud_readonly;
+
+message PointXYZ {
+  sint32 x = 1;
+  sint32 y = 2;
+  sint32 z = 3;
+}
+
+message PcloudData {
+  sint32 location = 1;
+  sint64 timeStamp = 2;
+  repeated PointXYZ point = 3;
+}
+
+message UiDatagram {
+  PcloudData pcloud = 14;
+}
