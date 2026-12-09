@@ -1,4 +1,4 @@
-"""Bumi's two camera ports, as data — `motus.camera/1`.
+"""Bumi's camera outputs, as data — `motus.camera/1`.
 
 Separate from `device.py` for one reason: that module imports `rclpy`, which
 does not exist on a laptop, so anything living in it can only be tested on a
@@ -111,6 +111,19 @@ SPECS = {
                            "运行时内参顶掉。",
                    "depth_aligned_to": "color"},
     },
+    "camera_preview": {
+        # Keep this identity and unknown geometry even while stabilization is
+        # off: consumers may cache declarations across a runtime toggle.
+        "id": "noetix/bumi/camera_color/stabilized",
+        "pipeline": ["noetix/bumi/camera_color",
+                     "noetix/bumi/preview-stabilization",
+                     "noetix/bumi/camera_color/stabilized"],
+        "width": _WIDTH, "height": _HEIGHT,
+        "source": "unknown",
+        "vendor": {"note": "仅供观看的 RGB 预览，防抖可能逐帧改变像素映射与裁剪。"
+                           "静态几何未知，不能复用原始 RGB 内参，也没有配对的防抖深度流。"
+                           "防抖关闭时仍保留独立 ID 和 unknown 声明。"},
+    },
 }
 
 # `_camera_subprocess` prints one line with this prefix once the pipeline is up.
@@ -120,7 +133,8 @@ SPECS = {
 # field of view will look first.
 INTRINSICS_MARKER = "[camera_subprocess] INTRINSICS "
 
-# RealSense stream name → the tool that publishes it.
+# Tool → RealSense stream whose static geometry it preserves. The preview
+# deliberately has no entry: raw intrinsics do not describe its dynamic warp.
 _STREAM_OF_TOOL = {"camera": "color", "depth": "depth"}
 
 
@@ -228,7 +242,8 @@ def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> li
         "measured_on": spec.get("measured_on", ""),
         "vendor": spec.get("vendor"),
     }
-    stream = (intrinsics or {}).get(_STREAM_OF_TOOL.get(tool_name, ""))
+    stream_name = _STREAM_OF_TOOL.get(tool_name)
+    stream = (intrinsics or {}).get(stream_name) if stream_name else None
     if isinstance(stream, dict):
         runtime = _from_intrinsics(spec, stream)
         if runtime:

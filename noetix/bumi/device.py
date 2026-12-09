@@ -2334,7 +2334,152 @@ class SpeakerPlugin:
 
 # ── CameraPlugin (sensor, subprocess) ────────────────────────────────────────
 
-def _camera_subprocess(namespace: str):
+class _CameraPreviewWorker:
+    """One running preview, one latest pending frame, and bounded gyro history."""
+
+    def __init__(self, process, enabled=True, *, publish=None, passthrough=None, on_close=None):
+        from collections import deque
+
+        self._process = process
+        self._publish = publish
+        self._passthrough = passthrough
+        self._on_close = on_close
+        self._condition = threading.Condition()
+        self._pending = self._result = None
+        self._pending_at = self._received_at = None
+        self._samples = deque(maxlen=256)
+        self._enabled = bool(enabled)
+        self._generation = 0
+        self._reset_visual = self._reset_imu = True
+        self._closed = self._busy = False
+        self._submitted = self._processed = self._dropped = self._stale = 0
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="bumi_camera_preview")
+        self._thread.start()
+
+    def set_enabled(self, enabled):
+        with self._condition:
+            if self._enabled != bool(enabled):
+                self._enabled = bool(enabled)
+                self._invalidate()
+
+    def _invalidate(self):
+        # Caller owns the condition. Never mutate the active stabilizer here.
+        self._generation += 1
+        self._dropped += self._pending is not None
+        self._pending = self._result = None
+        self._pending_at = self._received_at = None
+        self._samples.clear()
+        self._reset_visual = self._reset_imu = True
+
+    def submit(self, frame, gyro_samples, reset_visual=False, reset_imu=False, *, received_at=None):
+        with self._condition:
+            if self._closed or (not self._enabled and self._passthrough is None):
+                return
+            if reset_visual:
+                self._invalidate()
+            if reset_imu:
+                self._samples.clear()
+                self._reset_imu = True
+            # Replacing a waiting image must not lose the gyro packets or the
+            # reset that arrived with that image. No frame queue can grow here.
+            self._samples.extend(gyro_samples)
+            self._submitted += 1
+            self._dropped += self._pending is not None
+            self._pending = frame
+            self._pending_at = time.monotonic()
+            self._received_at = self._pending_at if received_at is None else received_at
+            self._condition.notify()
+
+    def take_result(self):
+        with self._condition:
+            result, self._result = self._result, None
+            return result
+
+    def close(self, timeout=0.5):
+        with self._condition:
+            self._closed = True
+            self._invalidate()
+            self._condition.notify()
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=timeout)
+
+    def _run(self):
+        try:
+            self._work_loop()
+        finally:
+            # A blocked codec/publish may outlive bounded close(). Keep its ROS
+            # node alive until it returns, then release it on this same thread.
+            if self._on_close is not None:
+                self._on_close()
+
+    def _work_loop(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                if self._closed:
+                    return
+                frame, self._pending = self._pending, None
+                pending_at, received_at = self._pending_at, self._received_at
+                self._pending_at = self._received_at = None
+                samples = list(self._samples)
+                self._samples.clear()
+                generation = self._generation
+                enabled = self._enabled
+                reset_visual, reset_imu = self._reset_visual, self._reset_imu
+                self._reset_visual = self._reset_imu = False
+                self._busy = True
+            started = time.monotonic()
+            try:
+                result = (self._process(frame, samples, reset_visual, reset_imu) if enabled
+                          else self._passthrough(frame))
+            except Exception as exc:
+                # Keep an optional display failure out of the capture thread.
+                print(f"[camera_subprocess] preview worker failed: {exc}", flush=True)
+                result = None
+                reset_visual = True
+            else:
+                reset_visual = False
+            finally:
+                # Release SDK handles before waiting for the next image.
+                frame = samples = None
+            with self._condition:
+                self._processed += 1
+                if generation == self._generation and not self._closed:
+                    self._reset_visual |= reset_visual
+                    valid = True
+                    if self._publish is None:
+                        self._result = result
+                else:
+                    self._stale += 1
+                    valid = False
+                diagnostics = {
+                    'preview_submitted_frames': self._submitted,
+                    'preview_processed_frames': self._processed,
+                    'preview_dropped_frames': self._dropped,
+                    'preview_stale_results': self._stale,
+                    'preview_process_ms': round((time.monotonic()-started)*1000, 3),
+                    'preview_queue_ms': round(max(0., started-pending_at)*1000, 3),
+                    'preview_received_at': received_at,
+                }
+            if valid and result is not None and self._publish is not None:
+                # DDS publication must not own the queue lock: even a blocked
+                # preview publisher cannot hold up capture, controls or close.
+                # This final check admits publication. A later switch/close
+                # cannot revoke an already admitted DDS call.
+                with self._condition:
+                    valid = generation == self._generation and not self._closed
+                if valid:
+                    try:
+                        self._publish(result, diagnostics)
+                    except Exception as exc:
+                        print(f"[camera_subprocess] preview publisher failed: {exc}", flush=True)
+            with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+
+def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_config=None):
     """Camera subprocess — captures Realsense D435i color+depth, publishes to ROS2."""
     # Match the Q5 camera worker's child-process logging protection.
     # Idempotent when the launcher has already installed it before importing device.
@@ -2344,12 +2489,12 @@ def _camera_subprocess(namespace: str):
     from array import array
     import time as _time
     import numpy as _np
+    import zlib as _zlib
 
     import rclpy as _rclpy
     from rclpy.node import Node as _Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
     from sensor_msgs.msg import CompressedImage as _CompressedImage
-    from sensor_msgs.msg import Image as _SensorImage
 
     _QOS = QoSProfile(
         reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -2367,36 +2512,73 @@ def _camera_subprocess(namespace: str):
     import pyrealsense2 as rs
     import cv2
 
-    # Try turbojpeg for faster encoding, fallback to cv2
-    try:
-        from turbojpeg import TurboJPEG, TJPF_BGR
-        _tj = TurboJPEG()
-        def encode_jpeg(bgr_image):
-            return _tj.encode(bgr_image, pixel_format=TJPF_BGR, quality=80)
-        print("[camera_subprocess] using TurboJPEG encoder", flush=True)
-    except Exception:
-        def encode_jpeg(bgr_image):
-            _, buf = cv2.imencode('.jpg', bgr_image, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            return buf.tobytes()
-        print("[camera_subprocess] using cv2 JPEG encoder", flush=True)
+    def make_jpeg_encoder():
+        # Each thread owns its encoder. Sharing/locking TurboJPEG would let a
+        # slow preview encode hold up raw media publication again.
+        try:
+            from turbojpeg import TurboJPEG, TJPF_BGR
+            encoder = TurboJPEG()
+
+            def encode(bgr_image):
+                return encoder.encode(bgr_image, pixel_format=TJPF_BGR, quality=80)
+            print("[camera_subprocess] using TurboJPEG encoder", flush=True)
+        except Exception:
+            def encode(bgr_image):
+                _, buf = cv2.imencode('.jpg', bgr_image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                return buf.tobytes()
+            print("[camera_subprocess] using cv2 JPEG encoder", flush=True)
+        return encode
+
+    encode_jpeg = make_jpeg_encoder()
 
     _rclpy.init()
     node = _Node("bumi_camera_sub")
     color_topic = f"/{namespace}/camera/color"
     depth_topic = f"/{namespace}/camera/depth"
+    optical_frame = f"{namespace}_rgb_optical"
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
+    preview_pub = node.create_publisher(_CompressedImage, f"/{namespace}/camera/preview", _QOS)
 
-    pipeline = rs.pipeline()
-    config = rs.config()
-    config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-    config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+    def close_ros():
+        # The worker owns the last possible DDS publish. Keep the ROS node
+        # alive until active preview processing/publication has returned.
+        try:
+            node.destroy_node()
+        finally:
+            _rclpy.shutdown()
 
+    def publish(pub, data, fmt, stamp, frame_id):
+        msg = _CompressedImage()
+        msg.header.stamp, msg.header.frame_id = stamp, frame_id
+        msg.format, msg.data = fmt, array('B', data)
+        pub.publish(msg)
+
+    from std_msgs.msg import Bool
+    from camera_motion import RealSenseCapture
+    stabilizer = None
+    preview_worker = None
+    last_stabilization_status = {"mode": "off"}
+    status_stamp = -math.inf
+
+    def set_stabilize(msg):
+        nonlocal stabilize
+        if stabilize != bool(msg.data):
+            stabilize = bool(msg.data)
+            if preview_worker is not None:
+                preview_worker.set_enabled(stabilize)
+
+    node.create_subscription(
+        Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
+
+    capture = RealSenseCapture(rs)
+    pipeline = capture.pipeline
     try:
-        pipeline.start(config)
+        capture.start()
     except Exception as e:
         print(f"[camera_subprocess] Realsense pipeline start failed: {e}", flush=True)
-        pipeline.stop()
+        capture.stop()
+        close_ros()
         return
 
     # VOP detects objects in the RGB image, while navi samples the depth map at
@@ -2421,9 +2603,9 @@ def _camera_subprocess(namespace: str):
     # Sent over stdout because the parent already forwards it: no second pipe,
     # no file, and the line stays in `docker logs` where somebody debugging a
     # wrong field of view will look first. See `camera_specs.INTRINSICS_MARKER`.
+    _streams = {}
     try:
         import json as _json
-        _streams = {}
         for _name, _stream in (("color", rs.stream.color),
                                ("depth_sensor", rs.stream.depth)):
             _intr = (pipeline.get_active_profile()
@@ -2493,6 +2675,113 @@ def _camera_subprocess(namespace: str):
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
     frame_count = 0
+    preview_failures = 0
+    encode_preview = None
+    preview_started_at = _time.monotonic()
+    preview_published = 0
+    last_preview_published_at = None
+
+    def process_preview(frame, gyro_samples, reset_visual, reset_imu):
+        nonlocal stabilizer, stabilization_config, encode_preview
+        # Keep RealSense handles alive while their NumPy views are processed.
+        (handles, color, depth, jpeg, stamp, captured_at, imu_stamp, arrived,
+         motion_status, gyro_enabled) = frame
+        status = {"mode": "waiting"}
+        frame_id = optical_frame
+        failure = None
+        try:
+            if reset_visual or color is None:
+                stabilizer = None
+            elif reset_imu and stabilizer is not None:
+                stabilizer.reset_imu()
+            if color is not None:
+                if stabilizer is None:
+                    from camera_stabilization import CameraStabilizer
+                    try:
+                        stabilizer = CameraStabilizer(
+                            _streams.get("color"), **(stabilization_config or {}))
+                    except (TypeError, ValueError) as exc:
+                        print(f"[camera_subprocess] invalid stabilization config: {exc}; "
+                              "using uncalibrated defaults", flush=True)
+                        stabilization_config = {}
+                        stabilizer = CameraStabilizer(_streams.get("color"))
+                if gyro_enabled:
+                    stabilizer.add_camera_imu(gyro_samples)
+                preview = stabilizer.process(
+                    color, depth, arrived, capture_stamp=captured_at, imu_stamp=imu_stamp)
+                if preview is not color:
+                    if encode_preview is None:
+                        encode_preview = make_jpeg_encoder()
+                    jpeg = encode_preview(preview)
+                    frame_id += "_stabilized"
+                status = dict(stabilizer.status)
+                status.update(motion_status)
+        except Exception as exc:
+            stabilizer = None
+            jpeg = None
+            status = {"mode": "error"}
+            failure = ' '.join(str(exc).split())[:300]
+        return jpeg, stamp, frame_id, status, failure
+
+    def passthrough_preview(frame):
+        return frame[3], frame[4], optical_frame, {"mode": "off"}, None
+
+    def publish_preview(result, diagnostics):
+        nonlocal preview_failures, preview_published, last_preview_published_at
+        jpeg, stamp, frame_id, status, failure = result
+        status = dict(status)
+        diagnostics = dict(diagnostics)
+        received_at = diagnostics.pop('preview_received_at')
+        publish_started = _time.monotonic()
+        published = False
+        if jpeg is not None:
+            try:
+                publish(preview_pub, jpeg, "jpeg", stamp, frame_id)
+                published = True
+            except Exception as exc:
+                status = {"mode": "error"}
+                failure = ' '.join(str(exc).split())[:300]
+        published_at = _time.monotonic()
+        interval = None
+        if published:
+            preview_published += 1
+            if last_preview_published_at is not None:
+                interval = round((published_at-last_preview_published_at)*1000, 3)
+            last_preview_published_at = published_at
+        diagnostics.update({
+            'preview_published_frames': preview_published,
+            'preview_publish_ms': round((published_at-publish_started)*1000, 3),
+            'preview_publish_interval_ms': interval,
+            'preview_fps': round(preview_published/max(published_at-preview_started_at, 1e-6), 3),
+            # Sensor time may use another epoch: this measures host receipt
+            # through completed DDS publication, never hardware capture age.
+            'preview_frame_age_ms': round(max(0., published_at-received_at)*1000, 3),
+            'preview_frame_age_source': 'host_receive',
+        })
+        status.update(diagnostics)
+        if failure is not None:
+            preview_failures += 1
+            if preview_failures == 1 or preview_failures % 100 == 0:
+                print(f"[camera_subprocess] preview failed "
+                      f"(failure #{preview_failures}): {failure}", flush=True)
+        report_stabilization(status)
+
+    def report_stabilization(status):
+        nonlocal last_stabilization_status, status_stamp
+        now = _time.monotonic()
+        mode_changed = status["mode"] != last_stabilization_status["mode"]
+        if status != last_stabilization_status and (
+                now-status_stamp >= 1 or (mode_changed and (
+                    status["mode"] in ("off", "waiting")
+                    or last_stabilization_status["mode"] in ("off", "waiting")))):
+            print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
+            last_stabilization_status = dict(status)
+            status_stamp = now
+
+    preview_worker = _CameraPreviewWorker(
+        process_preview, enabled=stabilize, publish=publish_preview,
+        passthrough=passthrough_preview, on_close=close_ros)
+
     t_start = _time.monotonic()
     try:
         while True:
@@ -2501,46 +2790,63 @@ def _camera_subprocess(namespace: str):
             # own callbacks; otherwise card stop/start never reaches it.
             _rclpy.spin_once(node, timeout_sec=0)
             t0 = _time.monotonic()
-            source_frames = pipeline.wait_for_frames(timeout_ms=1000)
-            t_wait = _time.monotonic() - t0
+            source_frames = capture.wait_for_frames(timeout_ms=1000)
+            arrived = _time.monotonic()
+            t_wait = arrived - t0
+            # Both media messages describe this frameset. Stamp before codec
+            # work so JPEG/Z16 encode time cannot manufacture a pair offset.
+            # This is receipt time, not a measured hardware capture timestamp.
+            frame_stamp = node.get_clock().now().to_msg()
+            # Process Card controls again after the camera wait.
+            _rclpy.spin_once(node, timeout_sec=0)
 
             frames = align_to_color.process(source_frames)
 
             color_frame = frames.get_color_frame()
-            if color_frame:
-                color_image = _np.asanyarray(color_frame.get_data())
+            depth_frame = frames.get_depth_frame()
+            color_image = _np.asanyarray(color_frame.get_data()) if color_frame else None
+            depth_image = _np.asanyarray(depth_frame.get_data()) if depth_frame else None
+            # Geometry consumers always receive the original aligned RGB-D.
+            # Preview processing runs separately and never waits in this loop.
+            t_enc = 0.0
+            jpeg_bytes = None
+            if color_image is not None:
                 t1 = _time.monotonic()
                 jpeg_bytes = encode_jpeg(color_image)
                 t_enc = _time.monotonic() - t1
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "jpeg"
-                msg.data = array('B', jpeg_bytes)
-                color_pub.publish(msg)
-
-            depth_frame = frames.get_depth_frame()
-            if depth_frame:
-                depth_image = _np.asanyarray(depth_frame.get_data())
-                import zlib as _zlib
-                compressed = _zlib.compress(depth_image.tobytes(), 1)
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "16UC1; compressedDepth zlib"
-                msg.data = array('B', compressed)
-                depth_pub.publish(msg)
-
+                publish(color_pub, jpeg_bytes, "jpeg", frame_stamp, optical_frame)
+            if depth_image is not None:
+                publish(depth_pub, _zlib.compress(depth_image.tobytes(), 1),
+                        "16UC1; compressedDepth zlib", frame_stamp, optical_frame)
             if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
                 try:
                     raw_inputs.publish(source_frames, frames)
                 except Exception as _e:
-                    # Throttled: the capture loop is 30 Hz and a persistent
-                    # failure must not turn into 30 rotated-log records/second.
                     raw_publish_failures += 1
                     if raw_publish_failures == 1 or raw_publish_failures % 100 == 0:
                         detail = ' '.join(str(_e).split())[:300]
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
+            captured_at, imu_stamp, gyro_samples = arrived, arrived, []
+            reset_visual, reset_imu = color_image is None, False
+            if color_image is not None:
+                try:
+                    # RGB and gyro use the same native camera clock; USB/DDS
+                    # receipt jitter must not become an IMU synchronization offset.
+                    sensor_stamp, gyro_samples, epoch_reset = capture.motion_for(color_frame)
+                    if sensor_stamp is not None:
+                        captured_at = capture.visual_stamp
+                        imu_stamp = sensor_stamp
+                    reset_visual = epoch_reset
+                    reset_imu = bool(capture.motion_status.get("imu_reset"))
+                except (RuntimeError, ValueError, TypeError):
+                    reset_visual = reset_imu = True
+            frame = ((color_frame, depth_frame), color_image, depth_image,
+                     jpeg_bytes, frame_stamp, captured_at, imu_stamp, arrived,
+                     dict(capture.motion_status), capture.gyro_enabled)
+            preview_worker.submit(frame, gyro_samples, reset_visual=reset_visual,
+                                  reset_imu=reset_imu, received_at=arrived)
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
@@ -2552,7 +2858,8 @@ def _camera_subprocess(namespace: str):
     except Exception as e:
         print(f"[camera_subprocess] error: {e}", flush=True)
     finally:
-        pipeline.stop()
+        preview_worker.close()
+        capture.stop()
 
 
 class _CameraFrameNode(Node):
@@ -2617,9 +2924,23 @@ class CameraPlugin:
         self._namespace = namespace
         self._color_topic = f"/{namespace}/camera/color"
         self._depth_topic = f"/{namespace}/camera/depth"
+        self._outputs = {
+            "camera": [{"topic": self._color_topic, "format": "image/jpeg"}],
+            "depth": [{"topic": self._depth_topic, "format": "image/depth-zlib"}],
+            "camera_preview": [{"topic": f"/{namespace}/camera/preview", "format": "image/jpeg"}],
+        }
         self._proc: subprocess.Popen | None = None
         self._frame_node = _CameraFrameNode(self._color_topic)
         executor.add_node(self._frame_node)
+        from std_msgs.msg import Bool
+        self._stabilize = plugin_config.get("stabilize", False) is True
+        self._stabilization_config = plugin_config.get("stabilization") or {}
+        self._stabilization_status = {"mode": "waiting" if self._stabilize else "off"}
+        self._stabilize_pub = self._frame_node.create_publisher(
+            Bool, f"/{namespace}/camera/stabilize",
+            QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                       history=HistoryPolicy.KEEP_LAST, depth=1,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
         # What the RealSense reported about itself, keyed by stream name. Filled
         # in by the stdout forwarder below once the pipeline negotiates a
         # profile; empty until then, which is why `camera_specs` also carries a
@@ -2656,7 +2977,17 @@ class CameraPlugin:
                 "multiInstance": False,
                 "description": f"Bumi Realsense D435i color camera — 640x480 JPEG @ 30fps. Publishes to {self._color_topic}",
                 "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._color_topic, "format": "image/jpeg"}],
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "stabilize": {
+                            "type": "boolean", "title": "预览防抖", "default": False,
+                            "description": "稳定独立预览；运动时固定裁剪四边各约 6%。",
+                            "scope": "shared",
+                        },
+                    },
+                },
+                "topic_out": self._outputs["camera"],
             },
             {
                 "name": "depth",
@@ -2664,7 +2995,15 @@ class CameraPlugin:
                 "multiInstance": False,
                 "description": f"Bumi Realsense D435i depth registered to the RGB image — 640x480 zlib-compressed Z16 @ 30fps. Publishes to {self._depth_topic}",
                 "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._depth_topic, "format": "image/depth-zlib"}],
+                "topic_out": self._outputs["depth"],
+            },
+            {
+                "name": "camera_preview",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": "Bumi 相机防抖预览，仅供观看。VOP、导航和测量使用 camera 和 depth。",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": self._outputs["camera_preview"],
             },
         ]
 
@@ -2676,7 +3015,9 @@ class CameraPlugin:
              # Protect import-time output as well as the child entry point.
              "import sys; sys.path.insert(0, '/work'); "
              "from common import logsafe; logsafe.install(check_fd=False); "
-             f"from device import _camera_subprocess; _camera_subprocess({self._namespace!r})"],
+             f"from device import _camera_subprocess; import json; "
+             f"_camera_subprocess({self._namespace!r}, stabilize={self._stabilize!r}, "
+             f"stabilization_config=json.loads({json.dumps(self._stabilization_config)!r}))"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
         )
         def _fwd():
@@ -2694,6 +3035,15 @@ class CameraPlugin:
                         self._intrinsics = payload
                     print("[camera] adopted RealSense intrinsics for "
                           + ", ".join(sorted(payload)), flush=True)
+                marker = "[camera_subprocess] STABILIZATION "
+                if text.startswith(marker):
+                    try:
+                        status = json.loads(text[len(marker):])
+                        if isinstance(status, dict):
+                            with self._intrinsics_lock:
+                                self._stabilization_status = status
+                    except ValueError:
+                        pass
         threading.Thread(target=_fwd, daemon=True).start()
 
     def stop(self) -> None:
@@ -2708,22 +3058,33 @@ class CameraPlugin:
         return self._frame_node.wait_for_frame(after_sequence, timeout_s)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "config" and args.get('_tool_name', 'camera') == 'camera':
+            if 'stabilize' in args:
+                if type(args['stabilize']) is not bool:
+                    return {"state": "error", "error": "stabilize must be a boolean"}
+                from std_msgs.msg import Bool
+                if self._stabilize != args['stabilize']:
+                    self._stabilization_status = {"mode": "waiting" if args['stabilize'] else "off"}
+                self._stabilize = args['stabilize']
+                self._stabilize_pub.publish(Bool(data=self._stabilize))
+            return {"state": "configured", "stabilize": self._stabilize}
         if action == "start":
             return {"state": "running"}
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')
-            topic_map = {
-                "camera": (self._color_topic, "image/jpeg"),
-                "depth": (self._depth_topic, "image/depth-zlib"),
-            }
-            if tool_name in topic_map:
-                topic, fmt = topic_map[tool_name]
-                return {"state": "running",
-                        "topic_out": [{"topic": topic, "format": fmt}],
-                        "camera_info": self._camera_info(tool_name, topic, fmt)}
-            return {"state": "running"}
+            outputs = self._outputs.get(tool_name)
+            info = {"state": "running"}
+            if outputs:
+                info["topic_out"] = outputs
+                info["camera_info"] = self._camera_info(
+                    tool_name, outputs[0]["topic"], outputs[0]["format"])
+                if tool_name != "depth":
+                    info["stabilize"] = self._stabilize
+                    info["stabilization"] = (dict(self._stabilization_status)
+                                             if self._stabilize else {"mode": "off"})
+            return info
         return None
 
 

@@ -183,6 +183,63 @@ sudo systemctl enable noetix-video-capture.service
 sudo systemctl start noetix-video-capture.service
 ```
 
+## `camera_preview` 预览防抖
+
+将 `camera_preview` 加入画布，点击“查看数据流”打开 640×480 JPEG 预览
+（`/<namespace>/camera/preview`）。在侧栏 `camera` 的齿轮中设置“预览防抖”
+（`stabilize`，默认关闭）。运行控制时先停止控制再保存，无需重启驱动。
+默认以分区背景光流估计平移和小角度横滚，深度帮助排除近处移动物体。
+转动与平移互相抵消时，比较去除平移后的光流形状；深度具有足够层次时，
+再以固定旋转的三维平移模型对照无旋转与反向旋转，避免把真实平移误当作错误陀螺仪。
+深度不足、近似平面或方向证据不足时继续使用视觉，不强行提高 IMU 使用率。
+静止启动时直接复用原始 JPEG；检测到运动后固定裁掉四边各约 6%，直到关闭防抖或轨迹重置。
+首次检测到运动时视野会缩小一次，之后不随每一步反复缩放。平移超出裁剪预算时分别限制两个轴，
+避免竖直步频起伏带动仍在预算内的横向补偿；完整旋转单独能放入裁剪时，
+优先保留该旋转，再分别分配平移，减少竖直触限对横滚的调制。
+日志中的 `crop_limited=true` 表示仍会有残余抖动。RGB 仅重采样一次，不做多帧混合或锐化。
+同一 RealSense 管线同时请求 D435i 自带的 200 Hz 陀螺仪，以 SDK 的 gyro→RGB 外参转换角速度，
+不再使用 20 Hz、读取完成时刻打戳的机体 `state/imu` 做预览防抖。相机回调保存高频角速度，
+视频队列只保留最新一组 RGB-D，不等待未来 IMU。gyro 启动或外参读取失败时仍可使用视觉防抖。
+防抖、预览 JPEG 编码和预览发布由独立 worker 执行，处理完成立即发布，
+最多保留一帧处理中图像和一帧最新待处理图像。防抖关闭时预览发布也使用这个 worker。
+不在相机采集循环中等待；处理或发布变慢时跳过积压的预览帧，原始 RGB-D 和 VOP 发布继续进行。
+停稳后保留固定视野，缓存采样坐标并对每张新图只采样一次；不复用旧图或旧 JPEG。
+只有有效视觉连续静止且剩余补偿低于 0.05 源像素时才切到纯裁剪映射，运动恢复立即更新映射。
+日志 `render_path` 表示直通、纯裁剪、透视或镜头重映射，`render_map_cached` 表示坐标缓存命中。
+跳过图像时保留有界的陀螺样本与重置信号；切换防抖开关时丢弃旧预览任务的结果。
+启动时请求 SDK 的共同 `global_time`，只有 RGB 和 gyro 都进入该时间域才允许融合；
+同名 `hardware_clock` 不作为同步证明，预热期间保持视觉防抖。RGB 的曝光中点由 SDK 的双时间元数据修正，
+元数据缺失或惯性数据异常时仅清除惯性历史并回退视觉，保留视觉轨迹与固定裁剪；
+只有 RGB 时钟不连续、尺寸变化等视觉轨迹中断才重置视野。视觉连续性使用原始 RGB 时间，
+曝光中点时间只用于陀螺积分。陀螺仍须通过背景光流验证，
+每帧使用都需方向证据；只有非零旋转的空间形状明显优于纯平移与反向旋转，
+或深度模型提供同样证据后，才允许跨越最多 150 ms 的短暂视觉丢失；静止零速不授予桥接支持。
+`imu_source`、`imu_capture`、`imu_domain`、`imu_clock` 显示采样来源及回退原因；`mode` 带 `_imu`
+且 `imu_frame=used` 才表示角速度实际参与了本帧补偿，不能只看设备是否支持 IMU。
+`depth_motion=true` / `motion_model=depth_gyro_flow` 表示深度模型实际通过并参与运动筛选。
+日志还包含 `preview_process_ms`、`preview_queue_ms`、`preview_publish_ms`、
+`preview_publish_interval_ms`、累计 `preview_fps` 与预览替换丢帧计数 `preview_dropped_frames`。
+`preview_frame_age_ms` 从主机收到 RGB-D 到完成预览发布计时（`host_receive`），
+不与传感器时钟混算，也不包含浏览器接收和解码时间。
+
+`camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
+预览的 `info().camera_info` 声明 `motus.camera/1`，使用独立的
+`noetix/bumi/camera_color/stabilized` ID。由于防抖可能逐帧改变像素映射和裁剪，
+其 `source`、`distortion_model` 为 `unknown`，`K`、`D` 和水平/垂直视场角为 `null`；
+不能套用原始 RGB 的标定。防抖关闭时也保留这份声明，切换开关后无需重启下游来刷新它。
+当前仅提供 RGB 预览防抖，没有配对的防抖深度输出；预览不能与原始 `depth` 组成 RGB-D 对。
+
+部署默认值见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动。
+`imu_time_offset_s` 仅供实测后的额外时间偏移，默认 0；不在线猜测 USB 到达延迟或安装姿态。
+旧 `camera_to_body`、`imu_calibrated`、`imu_auto_sync` 参数仅保留算法 API 兼容，
+相机预览的 D435i 输入使用自身外参和时钟，不依赖这些机体参数。
+支持无畸变和 SDK 的 Brown-Conrady 系列 RGB 内参；将镜头投影与防抖合成一次重采样，
+运动时在 8 像素网格上计算镜头映射并插值坐标，避免逐帧全图求 Brown 多项式；
+原图仍只采样一次，裁剪边界继续用精确双精度几何判定。
+其他非零畸变模型回退视觉，不将镜头畸变误当作机体旋转。
+普通 EIS 不能恢复曝光期间的运动模糊，也不能同时消除不同深度景物的平移视差。
+若原始帧已有方向性拖影，应另行对照短曝光与光照；滚动快门校正需要行读出时间和更高频同步角速度。
+
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 
 两张卡片的 `info()` 各带一份 `camera_info`。消费者按**自己绑的那个话题**去查，
