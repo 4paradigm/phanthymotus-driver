@@ -24,6 +24,7 @@ MAX_LIDAR_POINTS = 10000
 LIDAR_FRAME_INTERVAL_S = 0.05
 LIDAR_SCAN_MERGE_WAIT_S = 0.1
 LIDAR_SCAN_STAMP_TOLERANCE_NS = 5_000_000
+LIDAR_MAX_PENDING_SCANS = 3
 
 
 def _normalize_motion_info(value, received_timestamp):
@@ -225,13 +226,17 @@ class M20Nodes:
         def flush():
             nonlocal last_stamp, last_received_at
             ready_before = time.monotonic() - LIDAR_SCAN_MERGE_WAIT_S
-            for stamp in sorted(pending):
-                first_received_at, received_at, msg = pending[stamp]
-                if first_received_at > ready_before:
-                    break
-                del pending[stamp]
-                publish(msg, received_at)
-                last_stamp, last_received_at = stamp, received_at
+            ready = [stamp for stamp, scan in pending.items() if scan[0] <= ready_before]
+            if not ready:
+                return
+            # Do one conversion per timer tick, even after the executor falls behind.
+            newest = max(ready)
+            _, received_at, msg = pending[newest]
+            for stamp in tuple(pending):
+                if stamp <= newest:
+                    del pending[stamp]
+            publish(msg, received_at)
+            last_stamp, last_received_at = newest, received_at
 
         def callback(msg):
             nonlocal last_stamp
@@ -252,6 +257,8 @@ class M20Nodes:
                         pending[scan_stamp] = (first_received_at, received_at, msg)
                     return
             pending[stamp] = (received_at, received_at, msg)
+            if len(pending) > LIDAR_MAX_PENDING_SCANS:
+                del pending[min(pending)]
 
         self.robot.create_timer(LIDAR_FRAME_INTERVAL_S, flush)
         return callback
