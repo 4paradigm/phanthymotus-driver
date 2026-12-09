@@ -49,7 +49,7 @@
 
 - **方案 1 后端（`factory_primitives_v1`，默认）**：零改动运控板，组合原厂 `avatar/clamp_avatar_ready`、`avatar/grip_left_down_json`、`avatar/grip_right_down_json`（通过 `trajPoint.RELATIVE` 控制左右手相对位移）、躯干升降 `lifting` 同步抬升（避免单手交替抬升掀翻物体），以及 `avatar/put_bin_down_with_contact_detection`（10 N 接触检测落物 + 下压卸四连杆 + 外翻 30° 脱出 L 型托舌）。后端经 `GraspBackend` 解耦，后续可切换自定义 MetaClamp 模板而不变更卡片接口。
 - **遥测、坐标系校验与视觉反投影**：`start` / `observe` 经原厂 rosbridge 只读订阅 `/mc/manipulation/{left,right}_eef_calibrated/PoseStamped`、`/mc/ft_states/{L,R}_hand_ft` 与 `/mc/manipulation/payload_state`；计算相对位移前严格校验 `PoseStamped.header.frame_id == "torso"`（缺失或非预期坐标系直接 fail-closed 拒绝，不假定坐标系）；`pick` 支持直接传 `torso` 坐标或传头部相机归一化坐标 `(point_x, point_y)`（自动处理 640×480 预览补边、16UC1 中值滤波及标定 `head_camera -> torso` 外参）。
-- **轮询力监测与验证边界**：运动期间按约 20 Hz 轮询腕部估计力，在触发轻力阈值（默认 `8 N`、上限 `15 N`）或异常碰撞阈值（`25 N`）时立即向在途原厂技能下发 `skills.stop`；该机制属于软件轮询监测而非板端 500 Hz 实时硬件限力，停机前仍可能存在单周期响应延迟。桌面防撞下限 `table_z_min_m=-0.28 m`。本卡当前仅完成离线回归，尚未在实机执行物理抓取验收，因此在 `config.yaml` 中默认关闭（`enabled: false`）且未在 `driver.yaml` 对外发布；受控实机验收时需确认末端位姿 `frame_id` 映射并手动启用，先用书本或空盒配合支架/垫高间隙与防滑软垫测试。
+- **轮询力监测与验证边界**：`pick` 启动前及夹紧前重新去皮时均校验腕部估计力绝对幅值，若已有外力达到碰撞阈值（`25 N`）则直接 fail-closed 拒绝运动；运动期间按约 20 Hz 轮询腕部估计力，当相对去皮增力达到轻力阈值（默认 `8 N`、上限 `15 N`）或绝对力/增力任一达到碰撞阈值（`25 N`）时立即向在途原厂技能下发 `skills.stop`；该机制属于软件轮询监测而非板端 500 Hz 实时硬件限力，停机前仍可能存在单周期响应延迟。桌面防撞下限 `table_z_min_m=-0.28 m`。本卡当前仅完成离线回归，尚未在实机执行物理抓取验收，因此在 `config.yaml` 中默认关闭（`enabled: false`）且未在 `driver.yaml` 对外发布；受控实机验收时需确认末端位姿 `frame_id` 映射并手动启用，先用书本或空盒配合支架/垫高间隙与防滑软垫测试。
 
 ### lifting — 与 Panther 参数一致
 

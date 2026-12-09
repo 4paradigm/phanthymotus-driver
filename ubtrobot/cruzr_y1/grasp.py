@@ -188,13 +188,45 @@ def deproject_depth_point(
 
 def _force_norm(wrench):
     f = wrench['force']
-    return math.sqrt(f['x'] ** 2 + f['y'] ** 2 + f['z'] ** 2)
+    fx = _require_finite(f['x'], 'ft_force_x')
+    fy = _require_finite(f['y'], 'ft_force_y')
+    fz = _require_finite(f['z'], 'ft_force_z')
+    return math.sqrt(fx * fx + fy * fy + fz * fz)
 
 
 def _force_delta(current, baseline):
     cf, bf = current['force'], baseline['force']
-    dx, dy, dz = cf['x'] - bf['x'], cf['y'] - bf['y'], cf['z'] - bf['z']
+    dx = _require_finite(cf['x'], 'ft_force_x') - _require_finite(bf['x'], 'ft_base_x')
+    dy = _require_finite(cf['y'], 'ft_force_y') - _require_finite(bf['y'], 'ft_base_y')
+    dz = _require_finite(cf['z'], 'ft_force_z') - _require_finite(bf['z'], 'ft_base_z')
     return {'x': dx, 'y': dy, 'z': dz, 'norm': math.sqrt(dx * dx + dy * dy + dz * dz)}
+
+
+def _check_collision_force(left_ft, right_ft, limit_n, *, left_base=None, right_base=None):
+    """Fail closed if either absolute wrist wrench or delta from tare reaches limit_n."""
+    left_abs = _force_norm(left_ft)
+    right_abs = _force_norm(right_ft)
+    dl = _force_delta(left_ft, left_base) if left_base is not None else None
+    dr = _force_delta(right_ft, right_base) if right_base is not None else None
+    peak = max(left_abs, right_abs)
+    if dl is not None and dr is not None:
+        peak = max(peak, dl['norm'], dr['norm'])
+    if peak >= limit_n:
+        if dl is not None and dr is not None:
+            return (
+                f'grasp_force_protection_triggered: '
+                f'abs=(left={left_abs:.1f}N, right={right_abs:.1f}N) '
+                f'delta=(left={dl["norm"]:.1f}N, right={dr["norm"]:.1f}N) >= {limit_n:.1f}N',
+                dl,
+                dr,
+            )
+        return (
+            f'grasp_force_protection_triggered: '
+            f'initial_abs=(left={left_abs:.1f}N, right={right_abs:.1f}N) >= {limit_n:.1f}N',
+            dl,
+            dr,
+        )
+    return None, dl, dr
 
 
 def _extract_hand_xyz(telemetry, side, expected_frame_id='torso'):
@@ -986,12 +1018,17 @@ class DualArmGraspPlugin:
         )
         self._set_stage(task, 'pre_grasp_approach', completed='resolve_target')
 
-        # 2. Validate stamped torso-frame hand poses, F/T baseline & lift headroom before moving.
+        # 2. Validate stamped torso-frame hand poses, safe F/T baseline & lift headroom before moving.
         telemetry = self.worker.call('grasp.telemetry_latest')
         _extract_hand_xyz(telemetry, 'left', self.expected_eef_frame_id)
         _extract_hand_xyz(telemetry, 'right', self.expected_eef_frame_id)
         left_ft_base = _extract_hand_ft(telemetry, 'left')
         right_ft_base = _extract_hand_ft(telemetry, 'right')
+        baseline_err, _, _ = _check_collision_force(
+            left_ft_base, right_ft_base, self.limits.collision_abort_n
+        )
+        if baseline_err:
+            raise RuntimeError(baseline_err)
         if params['lift_height_m'] > 0:
             cur_lift = float(self.worker.call('lift.status')['position'])
             self.limits.validate_lift_target(cur_lift, params['lift_height_m'])
@@ -1002,12 +1039,15 @@ class DualArmGraspPlugin:
 
         def _watch_approach_collision():
             cur_tel = self.worker.call('grasp.telemetry_latest')
-            dl = _force_delta(_extract_hand_ft(cur_tel, 'left'), left_ft_base)
-            dr = _force_delta(_extract_hand_ft(cur_tel, 'right'), right_ft_base)
-            if max(dl['norm'], dr['norm']) >= self.limits.collision_abort_n:
-                approach_abort['error'] = (
-                    f'grasp_force_protection_triggered: left={dl["norm"]:.1f}N right={dr["norm"]:.1f}N'
-                )
+            err, _, _ = _check_collision_force(
+                _extract_hand_ft(cur_tel, 'left'),
+                _extract_hand_ft(cur_tel, 'right'),
+                self.limits.collision_abort_n,
+                left_base=left_ft_base,
+                right_base=right_ft_base,
+            )
+            if err:
+                approach_abort['error'] = err
                 return 'collision_abort'
             return None
 
@@ -1029,10 +1069,16 @@ class DualArmGraspPlugin:
             return {'cancelled': True, 'stage': 'pre_grasp_approach'}
 
         # Re-tare F/T right before squeezing so arm gravity change from approach
-        # does not bias the light-force threshold.
+        # does not bias the light-force threshold, while still refusing to tare
+        # away an already-excessive wrist wrench.
         telemetry = self.worker.call('grasp.telemetry_latest')
         left_ft_base = _extract_hand_ft(telemetry, 'left')
         right_ft_base = _extract_hand_ft(telemetry, 'right')
+        retare_err, _, _ = _check_collision_force(
+            left_ft_base, right_ft_base, self.limits.collision_abort_n
+        )
+        if retare_err:
+            raise RuntimeError(retare_err)
         self._set_stage(task, 'light_force_squeeze', completed='pre_grasp_approach')
 
         # 4. Incremental alternating inward squeeze with in-flight polled wrench monitoring
@@ -1046,12 +1092,15 @@ class DualArmGraspPlugin:
 
         def _watch_squeeze_wrench():
             cur_tel = self.worker.call('grasp.telemetry_latest')
-            dl = _force_delta(_extract_hand_ft(cur_tel, 'left'), left_ft_base)
-            dr = _force_delta(_extract_hand_ft(cur_tel, 'right'), right_ft_base)
-            if max(dl['norm'], dr['norm']) >= self.limits.collision_abort_n:
-                monitor['collision_error'] = (
-                    f'grasp_force_protection_triggered: left={dl["norm"]:.1f}N right={dr["norm"]:.1f}N'
-                )
+            err, dl, dr = _check_collision_force(
+                _extract_hand_ft(cur_tel, 'left'),
+                _extract_hand_ft(cur_tel, 'right'),
+                self.limits.collision_abort_n,
+                left_base=left_ft_base,
+                right_base=right_ft_base,
+            )
+            if err:
+                monitor['collision_error'] = err
                 return 'collision_abort'
             cur_fy = max(abs(dl['y']), abs(dr['y']))
             monitor['peak_fy'] = max(monitor['peak_fy'], cur_fy)

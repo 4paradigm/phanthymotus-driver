@@ -50,13 +50,14 @@ class SimulatedGraspWorker:
     def __init__(self, *, lift_pos=0.10, force_per_squeeze_step=5.0, lift_load_fz=7.5,
                  depth_frame=None, block_skill_event=None, payload_text='loaded',
                  left_frame_id='torso', right_frame_id='torso',
-                 in_flight_squeeze_force_on_poll=None):
+                 in_flight_squeeze_force_on_poll=None,
+                 initial_left_ft=None, initial_right_ft=None):
         self.calls = []
         self.lift_pos = lift_pos
         self.left_xyz = [0.50, 0.25, -0.05]
         self.right_xyz = [0.50, -0.25, -0.05]
-        self.left_ft = [0.0, 0.0, 0.0]
-        self.right_ft = [0.0, 0.0, 0.0]
+        self.left_ft = list(initial_left_ft) if initial_left_ft is not None else [0.0, 0.0, 0.0]
+        self.right_ft = list(initial_right_ft) if initial_right_ft is not None else [0.0, 0.0, 0.0]
         self.left_frame_id = left_frame_id
         self.right_frame_id = right_frame_id
         self.force_per_squeeze_step = force_per_squeeze_step
@@ -727,6 +728,60 @@ class DualArmGraspCardTests(unittest.TestCase):
         actions = [p['instruction']['actionId'] for m, p in worker.calls if m == 'skills.start']
         self.assertIn('avatar/grip_left_down_json', actions)
         self.assertNotIn('avatar/grip_right_down_json', actions)
+        self.assertIsNotNone(gate.owner)
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
+    def test_pre_existing_high_wrench_rejected_before_motion(self):
+        # If either wrist already reports >= 25 N before pick begins, fail closed without moving.
+        for left_ft, right_ft in (
+            ([30.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 26.0, 0.0]),
+            ([18.0, 18.0, 0.0], [0.0, 0.0, 0.0]),  # norm ~ 25.46 N >= 25 N
+        ):
+            with self.subTest(left_ft=left_ft, right_ft=right_ft):
+                worker = SimulatedGraspWorker(initial_left_ft=left_ft, initial_right_ft=right_ft)
+                gate = MotionGate()
+                card, events, done = self._make_card(worker, gate)
+                res = card.dispatch('pick', {
+                    'confirm_motion': True,
+                    'target_x_m': 0.55,
+                    'target_y_m': 0.0,
+                    'target_z_m': -0.05,
+                    'object_width_m': 0.30,
+                })
+                self.assertEqual('running', res['state'])
+                self.assertTrue(done.wait(3.0))
+                _, status, out, _ = events[-1]
+                self.assertEqual('error', status)
+                self.assertIn('grasp_force_protection_triggered', out['error'])
+                self.assertEqual('no_motion', out['physical_outcome'])
+                self.assertFalse(any(m in ('skills.start', 'lift.set_target') for m, _ in worker.calls))
+                self.assertIsNone(gate.owner)
+
+    def test_cumulative_absolute_wrench_aborts_even_when_delta_below_limit(self):
+        # Safe initial 18 N baseline plus 9 N squeeze delta reaches 27 N absolute >= 25 N limit.
+        worker = SimulatedGraspWorker(
+            lift_pos=0.10,
+            initial_left_ft=[0.0, 18.0, 0.0],
+            force_per_squeeze_step=9.0,
+        )
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.08,
+        })
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('grasp_force_protection_triggered', out['error'])
+        self.assertFalse(any(m == 'lift.set_target' for m, _ in worker.calls))
         self.assertIsNotNone(gate.owner)
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
