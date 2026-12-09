@@ -4335,29 +4335,21 @@ class ArmGesturePlugin:
                 (pose, 0.8, 0.90),
             ]
         if action == "shake_hands":
-            for i in range(cycles * 2):
-                handshake_pose = list(pose)
-                # A small elbow sweep produces the handshake motion while the
-                # wrist stays neutral and the arm remains extended forward.
-                if i % 2 == 0:
-                    handshake_pose[3] = -28
-                else:
-                    handshake_pose[3] = -42
-                frames.append((handshake_pose, 0.30, 0.85))
+            # A small elbow sweep produces the handshake motion while the
+            # wrist stays neutral and the arm remains extended forward.
+            frames += self._swing_frames(pose, 3, -28, -42, cycles, 0.30, 0.85)
         elif action == "welcome":
             # Keep shoulder yaw and the wrist fixed. In this URDF pose, changing
             # shoulder yaw moves the hand mostly forward/backward. A small elbow
             # pitch sweep instead produces about 10 cm of lateral hand travel
             # with little forward/backward or vertical displacement.
-            for i in range(cycles * 2):
-                welcome_pose = list(pose)
-                if i % 2 == 0:
-                    welcome_pose[3] = -110
-                else:
-                    welcome_pose[3] = -90
-                frames.append((welcome_pose, 0.35, 0.85))
+            frames += self._swing_frames(pose, 3, -110, -90, cycles, 0.35, 0.85)
         elif action == "clarify":
-            # Reach forward, then open the forearm outward and back, slowly.
+            # Reach forward, then open the forearm outward and back, slowly;
+            # finish by folding back to the prepare pose before the common
+            # return-to-neutral frame below lowers the arm the rest of the way.
+            # clarify holds each stage to completion (ratio 1.0), unlike the
+            # blended default start above, so it rebuilds its own frames.
             speed = min(speed, self._CLARIFY_MAX_SPEED)
             open_pose = list(pose)
             open_pose[1] = 30
@@ -4369,6 +4361,9 @@ class ArmGesturePlugin:
             for _ in range(cycles):
                 frames += [(open_pose, 0.60, 1.0), (pose, 0.30, 1.0)]
             frames.append((self._PREPARE_POSES[action], 0.20, 1.0))
+        # Every gesture ends the sequence here: the arm always lowers back to
+        # the neutral/reset pose, it never stays raised at the final gesture
+        # frame above.
         frames.append((self._NEUTRAL, 1.0, 1.0))
         for frame, _, _ in frames:
             violations = self._pose_violations(side, frame)
@@ -4470,6 +4465,23 @@ class ArmGesturePlugin:
             left_pose[0], -left_pose[1], -left_pose[2],
             left_pose[3], -left_pose[4], left_pose[5], -left_pose[6],
         ]
+
+    @staticmethod
+    def _swing_frames(
+            pose: list[float], joint_index: int, even_value: float,
+            odd_value: float, cycles: int, hold: float,
+            transition_ratio: float) -> list[tuple]:
+        """Build `cycles * 2` frames alternating one joint between two values.
+
+        Used by gestures (`shake_hands`, `welcome`) that sweep a single joint
+        back and forth around the gesture's held pose.
+        """
+        frames = []
+        for i in range(cycles * 2):
+            swung = list(pose)
+            swung[joint_index] = even_value if i % 2 == 0 else odd_value
+            frames.append((swung, hold, transition_ratio))
+        return frames
 
     @classmethod
     def _pose_violations(
