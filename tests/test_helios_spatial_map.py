@@ -405,6 +405,30 @@ def mcp_http(vmr_sensor):
             thread.join()
 
 
+def test_vmr_navigation_receives_results_for_consecutive_goals(vmr_sensor, mcp_http, acp_posts):
+    sdk = vmr_sensor._sdk
+    with (sdk / "py_client_common.py").open("a") as source:
+        source.write("""
+import sys
+def init_client(config):
+    global nav_results_registered
+    nav_results_registered = "nav" in sys.modules
+    return True
+""")
+    nav = sdk / "nav.py"
+    nav.write_text("import py_client_common as rpc\n" + nav.read_text().replace(
+        "if x==1:", "if x in (1, 6) and rpc.nav_results_registered:"))
+
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    for x in (1, 6):
+        accepted = call("navigate_to_pose", x=x, y=0, yaw=0)
+        _, completion = acp_posts.get(timeout=4)
+        assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "completed")
+    assert acp_posts.empty()
+
+
 def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     call, handler = mcp_http

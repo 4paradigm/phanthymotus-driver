@@ -66,20 +66,20 @@ def pose_of(location):
 class Navigation:
     CANCEL_TIMEOUT = 8
 
-    def __init__(self, manager, location, stream):
+    def __init__(self, nav, manager, location, stream):
+        self.nav = nav
         self.manager, self.location, self.stream = manager, location, stream
         self.goal = self.handle = self.reason = self.cancel_deadline = None
         self.paused = self.outcome_unknown = False
 
     def launch(self, goal):
-        import nav
         if self.manager.get_current_map_name() != goal["map_name"] or not self.location.fresh():
             raise ValueError("Active map changed or localization unavailable")
-        params = nav.NavigateParams()
-        target = nav.Pose()
+        params = self.nav.NavigateParams()
+        target = self.nav.Pose()
         target.x, target.y, target.theta = goal["x"], goal["y"], goal["yaw"]
         params.target_position = target
-        self.handle = nav.async_NavigateTo(params)
+        self.handle = self.nav.async_NavigateTo(params)
         self.handle.future.add_done_callback(self.finished)
         self.goal, self.reason, self.paused = goal, None, False
         self.last_pose, self.last_move = pose_of(self.location), time.monotonic()
@@ -184,10 +184,10 @@ class Navigation:
 
 
 class VmrMaps:
-    def __init__(self, manager, location, stream):
+    def __init__(self, nav, manager, location, stream):
         self.manager, self.location, self.stream = manager, location, stream
         self.scans = MappingScan(location)
-        self.navigation = Navigation(manager, location, stream)
+        self.navigation = Navigation(nav, manager, location, stream)
         self.subscribed = False
 
     def capture(self, enabled):
@@ -300,8 +300,10 @@ class VmrMaps:
 
 async def run(host, port, stream, resume_capture):
     import map_manager
+    import nav
     import py_client_common as rpc
 
+    # VMR binds navigation result handlers when the RPC client starts.
     config = rpc.ClientConfig()
     config.ip, config.port = host, port
     config.connect_timeout_ms = config.call_timeout_ms = 2000
@@ -310,7 +312,7 @@ async def run(host, port, stream, resume_capture):
     try:
         if not map_manager.has_map_manager():
             raise ConnectionError("VMR map service unavailable")
-        maps = VmrMaps(map_manager, LocationFeedback(), stream)
+        maps = VmrMaps(nav, map_manager, LocationFeedback(), stream)
         maps.capture(resume_capture)
         reader = asyncio.StreamReader()
         pipe, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
