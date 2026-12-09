@@ -74,6 +74,9 @@ class M20Nodes:
         self._last_gait = None
         self.odom_publisher = None
         if self.is_pro:
+            odom_json_topic = f"/{namespace}/lynx_m20/odometry_json"
+            self.odom_json_output = {"topic": odom_json_topic, "format": "data/odometry"}
+            self.odom_json_publisher = self.core.create_publisher(String, odom_json_topic, 10)
             odom_topic = f"/{namespace}/lynx_m20/state/odom"
             self.odom_output = {"topic": odom_topic, "format": "state/odom"}
             self.odom_interface = build_interface(
@@ -137,20 +140,24 @@ class M20Nodes:
             self._published_reports[name] = report
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
+        json_publisher = publisher if as_json else None
+        if key == "odometry":
+            json_publisher = self.odom_json_publisher
+
         def callback(msg):
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
                 value = jsonable(msg)
-            if as_json:
+            if not as_json:
+                publisher.publish(msg)
+            if json_publisher is not None:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
                 output.data = json.dumps(value, ensure_ascii=False)
-                publisher.publish(output)
-            else:
-                publisher.publish(msg)
+                json_publisher.publish(output)
             with self.lock:
                 self.values[key] = value
             if key == "motion_info":
@@ -408,12 +415,11 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
 
     def _topic_out(self, name):
-        stream = self.nodes.streams[name]
-        outputs = [{"topic": stream["topic"], "format": stream["format"]}]
         if name == "odometry":
-            # Existing canvas connections address the original ROS port by index.
-            outputs.append(self.nodes.odom_output)
-        return outputs
+            # Motus reads data/odometry as String; keep its existing port index.
+            return [self.nodes.odom_json_output, self.nodes.odom_output]
+        stream = self.nodes.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
