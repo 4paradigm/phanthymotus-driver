@@ -245,12 +245,11 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
     # parent driver needs the robot Discovery Server, but this child must use
     # the loopback profile's default discovery to find Agent Core.
     os.environ.pop("ROS_DISCOVERY_SERVER", None)
+    # Super-client mode reaches the robot-domain (232) servers even without the
+    # address, so it has to go the same way as ROS_DISCOVERY_SERVER itself.
+    os.environ.pop("ROS_SUPER_CLIENT", None)
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    # Core-domain (42) talks to Agent Core over local loopback multicast, never
-    # the robot-domain (232) AimRT Discovery Server.
-    os.environ.pop("ROS_DISCOVERY_SERVER", None)
-    os.environ.pop("ROS_SUPER_CLIENT", None)
     if os.path.isfile(profile):
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     import rclpy
@@ -295,10 +294,9 @@ def _run(messages, profile, domain, lane):
         pass
     # Do not inherit the robot-domain Discovery Server into domain 42.
     os.environ.pop("ROS_DISCOVERY_SERVER", None)
+    os.environ.pop("ROS_SUPER_CLIENT", None)
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    os.environ.pop("ROS_DISCOVERY_SERVER", None)
-    os.environ.pop("ROS_SUPER_CLIENT", None)
     if os.path.isfile(profile):
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     import rclpy

@@ -5376,6 +5376,43 @@ class ExtCameraTests(unittest.TestCase):
         result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a", "stream": "head_rear_fisheye"})
         self.assertEqual(result["stream"], "head_rear_fisheye")
 
+    def test_info_is_answerable_while_a_start_reconciles_subscriptions(self):
+        # README § Plugin Concurrency: the card lock must not be held across
+        # subscription create/destroy. A camera whose subscription is slow to
+        # come up would otherwise make every other call on this card — `info`
+        # here, but `stop` just the same — wait for it.
+        self._configure("card-a", "head_rear_fisheye")
+        inside, release = threading.Event(), threading.Event()
+        reconcile = self.card.nodes.set_active_camera_streams
+
+        def slow_reconcile(streams):
+            inside.set()
+            release.wait(5)
+            reconcile(streams)
+
+        self.card.nodes.set_active_camera_streams = slow_reconcile
+        answered = []
+        starter = threading.Thread(target=self.card.dispatch,
+                                   args=("start", {"instance_id": "card-a"}))
+        asker = threading.Thread(target=lambda: answered.append(
+            self.card.dispatch("info", {"instance_id": "card-a"})))
+        starter.start()
+        try:
+            self.assertTrue(inside.wait(5), "start never reached the reconciliation")
+            asker.start()
+            asker.join(2)
+            # Read it here: releasing the reconciliation first would let the
+            # blocked call finish and the measurement would always look good.
+            blocked = asker.is_alive()
+        finally:
+            release.set()
+            starter.join(5)
+            asker.join(5)
+        self.assertFalse(blocked, "info waited for the in-flight reconciliation")
+        self.assertEqual(answered[0]["stream"], "head_rear_fisheye")
+        # And the reconciliation it was waiting on still took effect.
+        self.assertTrue(self.card.nodes.is_camera_stream_active("camera_head_rear_fisheye"))
+
     def test_configured_instance_reports_topic_format_output_params_and_camera_info(self):
         self._configure("card-a", "chest_front_d457_depth")
         started = self.card.dispatch("start", {"instance_id": "card-a"})

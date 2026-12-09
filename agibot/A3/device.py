@@ -2625,6 +2625,10 @@ class ExtCameraPlugin:
         self.nodes = nodes
         self.state_file = Path(state_file)
         self._lock = threading.RLock()
+        # Reconciliation runs outside `_lock` (see `_sync_streams`), so it needs
+        # its own lock. Never taken while `_lock` is held — the other order
+        # would deadlock against a reconciliation waiting for `_lock`.
+        self._sync_lock = threading.Lock()
         self._configs = {}   # instance_id -> stream key
         self._active = set()
         self._started_at = {}
@@ -2634,10 +2638,23 @@ class ExtCameraPlugin:
         self._sync_streams()
 
     def _sync_streams(self):
-        active = {self._configs[i] for i in self._active if i in self._configs}
-        if hasattr(self.nodes, "set_active_camera_streams"):
-            self.nodes.set_active_camera_streams(active)
-        self._relay_error = _sync_relay_streams(active) if getattr(self.nodes, "_jazzy_relay", False) else None
+        """Reconcile upstream subscriptions with the running instances.
+
+        Must be called with `_lock` released: it creates and destroys ROS
+        subscriptions, and README § Plugin Concurrency forbids holding a
+        plugin lock across that — a `stop` arriving mid-`start` has to be able
+        to cancel it, not queue behind it. `_sync_lock` serializes the
+        reconciliations instead, and each one re-reads the wanted set under
+        `_lock`, so whichever runs last applies the state as it then is.
+        """
+        with self._sync_lock:
+            with self._lock:
+                active = {self._configs[i] for i in self._active if i in self._configs}
+            if hasattr(self.nodes, "set_active_camera_streams"):
+                self.nodes.set_active_camera_streams(active)
+            error = _sync_relay_streams(active) if getattr(self.nodes, "_jazzy_relay", False) else None
+            with self._lock:
+                self._relay_error = error
 
     def _streams(self):
         return {k[len(self._PREFIX):]: rec for k, rec in self.nodes.streams.items()
@@ -2676,7 +2693,7 @@ class ExtCameraPlugin:
         with self._lock:
             self._active.clear()
             self._started_at.clear()
-            self._sync_streams()
+        self._sync_streams()
 
     def _restore(self):
         try:
@@ -2848,18 +2865,22 @@ class ExtCameraPlugin:
 
     def dispatch(self, action, args):
         instance_id = str(args.get("instance_id") or "")
-        with self._lock:
-            if action == "info":
+        if action == "info":
+            with self._lock:
                 return self._info(instance_id)
-            if action == "stop":
+        if action == "stop":
+            with self._lock:
                 for key in ([instance_id] if instance_id else list(self._active)):
                     self._active.discard(key)
                     self._started_at.pop(key, None)
                     self._errors.pop(key, None)
-                self._sync_streams()
+            self._sync_streams()
+            with self._lock:
                 return self._info(instance_id)
-            if action not in ("config", "start"):
-                return None
+        if action not in ("config", "start"):
+            return None
+        reconcile = False
+        with self._lock:
             try:
                 self._require_instance(instance_id)
                 if action == "config":
@@ -2871,7 +2892,7 @@ class ExtCameraPlugin:
                         self._save()
                         if instance_id in self._active:
                             self._started_at[instance_id] = time.monotonic()
-                            self._sync_streams()
+                            reconcile = True
                 else:
                     stream = self._configs.get(instance_id)
                     if not stream:
@@ -2881,7 +2902,7 @@ class ExtCameraPlugin:
                     if instance_id not in self._active or self._stream_health(instance_id, stream)[0]["state"] == "error":
                         self._started_at[instance_id] = time.monotonic()
                     self._active.add(instance_id)
-                    self._sync_streams()
+                    reconcile = True
             except ValueError as exc:
                 if instance_id:
                     self._errors[instance_id] = str(exc)
@@ -2890,6 +2911,9 @@ class ExtCameraPlugin:
                 return {"state": "error", "error": str(exc), "instance_id": instance_id,
                         "topic_in": [], "topic_out": []}
             self._errors.pop(instance_id, None)
+        if reconcile:
+            self._sync_streams()
+        with self._lock:
             return self._info(instance_id)
 
 
