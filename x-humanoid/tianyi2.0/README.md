@@ -802,46 +802,14 @@ result, and protocol-level `isError: true`.
 ## Arm gesture card
 
 `arm_gesture` provides semantic arm motions on top of the existing joint-level
-`arm` card. Every semantic gesture (`salute`, `welcome`, `raise`, `shake_hands`,
-`high_five`, `clarify`) sends its first arm frame and the selected open-palm
-targets concurrently. For `both`, the arm publisher and both hand publishers
-share the same start barrier. Later arm frames continue the gesture without
-repeating the hand command. `reset` uses the same concurrent start for the
-neutral arm pose and open palm. `cancel` and lifecycle `stop` cancel pending
-commands. Neither action issues a new hand target.
-
-The card owns its hand publishers, so a separate `hand` canvas card does not
-need to be started. It uses the existing Inspire `JointState` protocol on
-`/inspire_hand/ctrl/left_hand` and `/inspire_hand/ctrl/right_hand`: names `1`–`6`
-are little, ring, middle, index, thumb bend and thumb rotation, with all six
-positions set to `1.0` (open). This equals `hand.open_palm`, whose user-facing
-bend percentages are all zero; it is not a zero-valued ROS position command.
-Single-arm actions only command the matching hand; `salute_side` takes precedence
-for salute, and `both` opens both hands for gestures that allow bilateral use.
-
-`arm_gesture` declares both arm and hand resources, and all six semantic
-sequences have completion callbacks. Arm feedback, joint limits and every
-selected hand publisher and subscriber are checked before release. After a
-fresh start, retry once ROS discovery has found the Inspire controller. If a
-publish fails during the concurrent start, a peer may already have received its
-first target. The gesture reports an error and sends no later arm frames.
-The independent ROS topics and controllers can introduce physical onset skew.
-Arm feedback comes from `/arm/status` and `hand_feedback_verified` remains false.
-No automatic finger calibration or closing command is issued at the end.
-Resource labels coordinate Agent Core scheduling, not independent ROS writers;
-do not issue raw finger targets or call `hand` concurrently from another client.
-
-After building a new PR image, test each gesture on one side at low arm speed
-with an empty hand and a clear workspace, then check both-hand actions. Verify
-that finger extension and arm motion start together on hardware. Also check
-return-to-neutral and cancellation.
-Finger speed is controlled by the Inspire controller; the card's `speed`
-parameter controls the arm only. Offline regression tests do not replace these
-physical checks.
-
-```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_tianyi_arm_gesture_hands.py tests/test_tianyi_hand_polarity.py -q
-```
+`arm` card. Every gesture, and `reset`, also opens the palm of the selected
+side (`hand.open_palm`, on `/inspire_hand/ctrl/{left,right}_hand`) together with
+the first arm frame, so the `hand` card does not need to be started. The palm is
+best effort: if the Inspire controller is not subscribed, the arm still moves and
+the result lists that side under `palm_not_opened`; `palm_opened` lists the
+others. Nothing confirms the fingers actually moved. The card holds `hand_l` and
+`hand_r` as well as both arms, so Agent Core does not run `hand` gestures
+alongside it.
 
 | Item | Value |
 |---|---|
@@ -927,7 +895,7 @@ light indicates Ready before running arm actions.
 | `raise` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
 | `shake_hands` | right arm, cycles 2, speed 0.5rad/s | side left/right/both, cycles 1–5, speed 0.2–1.5rad/s |
 | `high_five` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
-| `clarify` | right arm; explicitly set cycles 1 and speed 0.2rad/s for first test | side left/right only, cycles 1–5; arm speed clamped to 0.2–0.35rad/s |
+| `clarify` | right arm, cycles 2, speed 0.35rad/s | side left/right only, cycles 1–5, speed 0.2–0.35rad/s |
 | `reset` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
 | `cancel` / lifecycle `stop` | no parameters | no new arm or finger target |
 
