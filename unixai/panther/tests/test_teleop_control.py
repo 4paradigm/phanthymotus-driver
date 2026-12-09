@@ -398,5 +398,107 @@ class TestPantherTeleopControl(unittest.TestCase):
             PantherArmKinematics(live_limits=bad_limits, require_live_limits=True)
 
 
+    def test_mode_switch_rejected_while_running_and_allowed_when_idle(self):
+        clock = _FakeClock()
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(
+            dev, {"mode": "shadow"}, clock=clock, clock_id="test-boot-id", use_bus=False
+        )
+        start_res = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(start_res["state"], "ready")
+        self.assertEqual(dev.prepared_live, [False])
+
+        # Attempting shadow -> live while running must be rejected without flipping mode
+        err_res = plugin.dispatch("config", {"mode": "live"})
+        self.assertEqual(err_res["state"], "error")
+        self.assertIn("stop teleop_control first", err_res["error"])
+        self.assertEqual(plugin.info()["mode"], "shadow")
+
+        # Updating non-mode settings while running still succeeds
+        ok_res = plugin.dispatch("config", {"mode": "shadow", "position_scale": 0.5})
+        self.assertEqual(ok_res["state"], "ready")
+        self.assertAlmostEqual(ok_res["position_scale"], 0.5)
+
+        # After stop, switching to live succeeds and start runs teleop_prepare(live=True)
+        plugin.dispatch("stop", {})
+        sw_res = plugin.dispatch("config", {"mode": "live"})
+        self.assertEqual(sw_res["mode"], "live")
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(dev.prepared_live, [False, True])
+
+        # Attempting live -> shadow while running must also be rejected
+        err_back = plugin.dispatch("config", {"mode": "shadow"})
+        self.assertEqual(err_back["state"], "error")
+        self.assertEqual(plugin.info()["mode"], "live")
+
+    def test_arm_and_teleop_mutual_exclusion_under_concurrent_interleaving(self):
+        from types import SimpleNamespace
+        from device import PantherDevice
+
+        dev = PantherDevice.__new__(PantherDevice)
+        dev._arm_lock = threading.Lock()
+        dev._arm_active = None
+        dev._teleop_active = False
+        dev._joint_limits = _default_live_limits()
+        dev._model_joint_limits = _default_live_limits()
+        dev._cfg = {
+            "plugins": {
+                "arm_control": {
+                    "max_duration_s": 10.0,
+                    "min_duration_s": 1.0,
+                    "max_speed_deg_s": 60.0,
+                    "default_speed_deg_s": 30.0,
+                }
+            }
+        }
+        q16 = [0.0] * 16
+        joint_names = [*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS]
+        joint_msg = SimpleNamespace(name=joint_names, position=list(q16))
+
+        # Interleave: arm() passes its early _teleop_active check, then pauses in _get("joints")
+        # while a concurrent thread runs teleop_prepare(live=False) and reserves _teleop_active.
+        entered_arm = threading.Event()
+        teleop_done = threading.Event()
+
+        def _fake_get(key: str):
+            if key == "joints":
+                if not entered_arm.is_set():
+                    entered_arm.set()
+                    teleop_done.wait(timeout=2.0)
+                return joint_msg, 1e18
+            return None, 0.0
+
+        dev._get = _fake_get
+        dev._ensure_motion_ready = lambda: None
+        dev.arm_joint_positions = lambda: list(q16)
+        dev.controller_states = lambda: {"dual_arm_forward_position_controller": "active"}
+
+        arm_exc: list[BaseException] = []
+
+        def _run_arm_call():
+            try:
+                dev.arm({"action": "move", "side": "left", "target_deg": [0.0] * 8, "duration_s": 2.0})
+            except BaseException as exc:
+                arm_exc.append(exc)
+
+        t_arm = threading.Thread(target=_run_arm_call)
+        t_arm.start()
+        self.assertTrue(entered_arm.wait(timeout=2.0))
+        # Concurrent teleop_prepare reserves authority before arm() reaches _arm_lock
+        dev.teleop_prepare(live=False)
+        self.assertTrue(dev._teleop_active)
+        teleop_done.set()
+        t_arm.join(timeout=2.0)
+
+        self.assertEqual(len(arm_exc), 1)
+        self.assertIsInstance(arm_exc[0], RuntimeError)
+        self.assertIn("teleop_control is active", str(arm_exc[0]))
+        self.assertIsNone(dev._arm_active)
+
+        # Release teleop authority atomically
+        dev.teleop_release()
+        self.assertFalse(dev._teleop_active)
+
+
 if __name__ == "__main__":
     unittest.main()

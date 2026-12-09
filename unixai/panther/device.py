@@ -1467,6 +1467,8 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
+            if getattr(self, "_teleop_active", False):
+                raise RuntimeError("arm_control cannot run while teleop_control is active")
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},

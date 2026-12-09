@@ -157,7 +157,8 @@ plugins:
   servo: {enabled: false}
   teleop_control:
     enabled: true
-    mode: "live"
+    # Default to shadow mode until Panther live teleop measurements/approval are recorded.
+    mode: "shadow"
     position_scale: 0.7
     rate_hz: 50.0
     max_joint_speed_deg_s: 45.0

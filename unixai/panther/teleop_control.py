@@ -158,7 +158,7 @@ class TeleopControlPlugin:
         self._urdf_path = Path(urdf_path)
         self._kinematics: PantherArmKinematics | None = None
 
-        self._mode = str(self._cfg.get("mode", "live"))
+        self._mode = str(self._cfg.get("mode", "shadow"))
         self._position_scale = float(self._cfg.get("position_scale", 0.7))
         self._enable_gripper = bool(self._cfg.get("enable_gripper", True))
         self._rate_hz = float(self._cfg.get("rate_hz", 50.0))
@@ -360,15 +360,20 @@ class TeleopControlPlugin:
             return {"state": "error", "code": str(exc), "error": str(exc)}
 
     def _configure(self, args: dict) -> dict:
-        with self._lock:
-            mode = args.get("mode", self._mode)
-            scale = float(args.get("position_scale", self._position_scale))
-            gripper = args.get("enable_gripper", self._enable_gripper)
-            self._validate_settings(mode, scale, gripper)
-            self._mode = mode
-            self._position_scale = scale
-            self._enable_gripper = gripper
-            self.mapping.scale = scale
+        with self._lifecycle_lock:
+            with self._lock:
+                mode = args.get("mode", self._mode)
+                scale = float(args.get("position_scale", self._position_scale))
+                gripper = args.get("enable_gripper", self._enable_gripper)
+                self._validate_settings(mode, scale, gripper)
+                if mode != self._mode and self._state != "idle":
+                    raise RuntimeError(
+                        "cannot switch teleop mode while session is running; stop teleop_control first"
+                    )
+                self._mode = mode
+                self._position_scale = scale
+                self._enable_gripper = gripper
+                self.mapping.scale = scale
         return self.info()
 
     def _start_session(self, args: dict) -> dict:
