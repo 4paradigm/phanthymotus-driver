@@ -12,6 +12,7 @@ import time
 import yaml
 
 from map_storage import MapArchive, safe_name
+from spatial_client import transform_pose, coordinate_origin_key
 
 
 MAX_GRID_BYTES = 32_000_000
@@ -97,7 +98,23 @@ def read_snapshot(name, directory, version):
     return (name, grid_sha.hexdigest() + ':' + road_md5), grid, boundary
 
 
-def encode_frame(name, grid, boundary, tags, maps, pose=None):
+def encode_frame(name, grid, boundary, tags, maps, pose=None, origin=None):
+    if origin is not None:
+        c,s=math.cos(origin['yaw']),math.sin(origin['yaw'])
+        transformed=bytearray()
+        for x,y,z in struct.iter_unpack('<fff',grid):
+            x,y=x-origin['x'],y-origin['y']
+            transformed.extend(struct.pack('<fff',c*x+s*y,-s*x+c*y,z))
+        grid=transformed
+        x,y,w,h=boundary
+        corners=[transform_pose({'x':x+u*w,'y':y+v*h,'yaw':0.},origin)
+                 for u,v in ((0,0),(1,0),(0,1),(1,1))]
+        min_x,min_y=min(p['x'] for p in corners),min(p['y'] for p in corners)
+        boundary=[min_x,min_y,max(p['x'] for p in corners)-min_x,max(p['y'] for p in corners)-min_y]
+        tags=[transform_pose(tag,origin) for tag in tags]
+        pose=transform_pose(pose,origin) if pose is not None else None
+    unresolved = [t['name'] for t in tags if t.get('coordinate_state') == 'unresolved']
+    tags = [t for t in tags if t.get('coordinate_state') != 'unresolved']
     points = bytearray(grid)
     for tag in tags:
         x, y, yaw = (tag[key] for key in ('x', 'y', 'yaw'))
@@ -117,7 +134,8 @@ def encode_frame(name, grid, boundary, tags, maps, pose=None):
     header = (pose['x'], pose['y'], -pose['yaw']) if pose is not None else (center_x, center_y, math.nan)
     metadata = json.dumps({
         'version': 3, 'active_map': name, 'maps': [{'name': item} for item in maps],
-        'tags': tags, 'boundary': boundary, 'grid_points': len(grid) // 12,
+        'frame': 'mapping_origin' if origin else 'map', 'origin_verified': origin is not None,
+        'tags': tags, 'unresolved_tags': unresolved, 'boundary': boundary, 'grid_points': len(grid) // 12,
         'robot': robot,
     }, ensure_ascii=False, allow_nan=False).encode()
     return (struct.pack('<fffBI', *header, 7, len(points) // 12)
@@ -149,14 +167,14 @@ class SpatialMap:
     def tool(self):
         return {
             'name': 'spatial_map', 'type': 'actuator', 'multiInstance': False,
-            'description': '预览上位机已归档的底盘地图和点位；可选择历史地图。',
+            'description': '预览底盘地图和点位；自动同步预览所需文件，不载图或改变定位。',
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['list_maps', 'select_map']},
                 'map_name': {'type': 'string'},
             }, 'required': ['action'], 'x-resource': 'spatial_map',
                 'x-completion': {'actions': []}, 'x-action-params': {
-                'list_maps': {'params': [], 'required': [], 'description': 'List archived maps.'},
-                'select_map': {'params': ['map_name'], 'required': ['map_name'], 'description': 'Select an archived map for display.'},
+                'list_maps': {'params': [], 'required': [], 'description': 'List chassis and locally available maps.'},
+                'select_map': {'params': ['map_name'], 'required': ['map_name'], 'description': 'Sync a map and start or resume its preview without loading it on the chassis.'},
             }},
             'topic_out': self.output,
         }
@@ -181,7 +199,12 @@ class SpatialMap:
 
     def dispatch(self, action, args):
         if action in ('list_maps', 'select_map'):
-            maps = sorted(self.snapshots())
+            local = self.snapshots()
+            try:
+                remote = {safe_name(Path(item['fileName']).stem) for item in self.archive.client.maps()} if self.archive else set()
+            except Exception as exc:
+                return {'state': 'error', 'error': 'map_list_unavailable', 'error_type': type(exc).__name__}
+            maps = sorted(set(local) | remote)
             if action == 'list_maps':
                 return {'state': 'ready', 'maps': maps}
             try:
@@ -189,8 +212,16 @@ class SpatialMap:
             except ValueError as exc:
                 return {'state': 'error', 'error': str(exc)}
             if name not in maps:
-                return {'state': 'error', 'error': 'archived_map_not_found'}
+                return {'state': 'error', 'error': 'map_not_found'}
+            if name in remote:
+                try:
+                    self.archive.sync(name)
+                except Exception as exc:
+                    return {'state': 'error', 'error': 'map_preview_sync_failed', 'error_type': type(exc).__name__}
             with self.lock:
+                # Selecting a preview is also an explicit request to display
+                # it, including after the card was stopped or restarted.
+                self._start_locked()
                 self.selected = name
                 self.current = self.error = None
                 self.tags = []
@@ -201,27 +232,37 @@ class SpatialMap:
             if action == 'start':
                 if self.archive is None:
                     return {'state': 'error', 'error': 'map_archive_not_configured'}
-                if self.publisher is None:
-                    from std_msgs.msg import UInt8MultiArray
-                    self.message_type = UInt8MultiArray
-                    self.publisher = self.node.create_publisher(UInt8MultiArray, self.topic, 1)
-                    self.thread = threading.Thread(target=self.run, name='spatial-map', daemon=True)
-                    self.thread.start()
-                    self.pose_thread = threading.Thread(target=self.track_pose, name='spatial-map-pose', daemon=True)
-                    self.pose_thread.start()
-                self.running = True
-                self.started.set()
-                self.wake.set()
+                self._start_locked()
             elif action == 'stop':
                 self.running = False
                 self.started.clear()
                 self.latest_pose = None
+                self.pose = None
+                self.current = None
+                if self.publisher is not None:
+                    msg = self.message_type()
+                    msg.data = array('B', encode_frame(None, b'', [0, 0, 0, 0], [], []))
+                    self.publisher.publish(msg)
                 return {'state': 'idle'}
             elif action != 'info':
                 return {'state': 'error', 'error': 'unsupported_action'}
             return {'state': 'ready' if self.running else 'idle', 'topic_out': self.output,
                     'selected_map': self.selected, 'displayed_map': self.current,
-                    'tags': self.tags, 'pose': self.pose if self.running else None, 'error': self.error}
+                    'tags': self.tags, 'pose': self.pose if self.running else None,
+                    'pose_available': bool(self.running and self.pose is not None), 'error': self.error}
+
+    def _start_locked(self):
+        if self.publisher is None:
+            from std_msgs.msg import UInt8MultiArray
+            self.message_type = UInt8MultiArray
+            self.publisher = self.node.create_publisher(UInt8MultiArray, self.topic, 1)
+            self.thread = threading.Thread(target=self.run, name='spatial-map', daemon=True)
+            self.thread.start()
+            self.pose_thread = threading.Thread(target=self.track_pose, name='spatial-map-pose', daemon=True)
+            self.pose_thread.start()
+        self.running = True
+        self.started.set()
+        self.wake.set()
 
     def track_pose(self):
         def active():
@@ -267,7 +308,10 @@ class SpatialMap:
                     tags = self.store.tags(identity)[:MAX_TAGS]
                     if sample and sample[0] == identity and time.monotonic() - sample[2] <= 1.:
                         pose = sample[1]
-                    frame = encode_frame(name, grid, boundary, tags, sorted(snapshots), pose)
+                    origin = self.store.state(coordinate_origin_key(identity))
+                    frame = encode_frame(name, grid, boundary, tags, sorted(snapshots), pose,origin)
+                    tags = [transform_pose(tag,origin) for tag in tags]
+                    pose = transform_pose(pose,origin) if pose is not None else None
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, yaml.YAMLError) as exc:
                 error = f'map_preview_unavailable: {type(exc).__name__}'
             with self.lock:

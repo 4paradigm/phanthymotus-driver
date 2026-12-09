@@ -99,8 +99,10 @@ class Peripherals:
         self._images, self._last_image_publish = {}, {}
         self._calibrations, self._dimensions = {}, {}
         self._mount_status, self._mount_at = {}, 0.
-        self._mount_topic = f'/{namespace}/state/camera_head/body_mount'
-        self._mount_pub = node.create_publisher(String, self._mount_topic, latest_qos())
+        self._mount_topics = {card:f'/{namespace}/state/{card}/body_mount'
+                              for card in ('camera_head','camera_depth')}
+        self._mount_pubs = {card:node.create_publisher(String,topic,latest_qos())
+                            for card,topic in self._mount_topics.items()}
         self._depth_registration, self._footprint = None, None
         self._enabling, self._retry_at, self._camera_error = set(), {}, {}
         # Each camera owns a WebSocket receiver and a latest-frame publisher.
@@ -126,6 +128,7 @@ class Peripherals:
         self._legacy_depth_pub = node.create_publisher(CompressedImage, self._legacy_depth_topic, latest_qos())
         ros1.subscribe('/motus/kuavo5w/battery', 'std_msgs/String', self._on_battery)
         ros1.subscribe('/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
+        ros1.subscribe('/motus/kuavo5w/chassis/scan', 'sensor_msgs/LaserScan', self._on_scan, throttle_ms=200)
         ros1.subscribe('/motus/kuavo5w/body_mount', 'std_msgs/String', self._on_mount)
         for card, topic in INFO_TOPICS.items():
             ros1.subscribe(topic, 'sensor_msgs/CameraInfo',
@@ -173,9 +176,9 @@ class Peripherals:
                 if self._closed:
                     return
                 self._mount_status, self._mount_at = packet, time.monotonic()
-                if self._running.intersection(('camera_head','camera_depth')):
+                for card in self._running.intersection(self._mount_pubs):
                     out = String(); out.data = json.dumps(packet, allow_nan=False)
-                    self._mount_pub.publish(out)
+                    self._mount_pubs[card].publish(out)
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._mount_status, self._mount_at = {}, 0.
@@ -271,7 +274,7 @@ class Peripherals:
         if card in ('camera_head', 'camera_depth'):
             available = time.monotonic()-self._mount_at <= 1 and self._mount_status.get('status') == 'available'
             for entry in entries:
-                entry['vendor']['body_mount'] = dict(schema='motus.camera_mount/1', topic=self._mount_topic,
+                entry['vendor']['body_mount'] = dict(schema='motus.camera_mount/1', topic=self._mount_topics[card],
                     parent_frame='base_link', child_frame='camera_head_color_optical_frame', mode='dynamic',
                     length_unit='m', transform_direction='body_from_camera', accuracy_validated=False,
                     source='runtime_urdf_measured_joints_and_sdk_tf', version='kuavo_v63_model_v1',
@@ -392,7 +395,9 @@ class Peripherals:
                 if self._closed or card not in self._running:
                     return
             service = CAMERAS[card][1]
-            if service:
+            if card in ('camera_left','camera_right') and self._camera_ensure:
+                self._camera_ensure(card)
+            elif service:
                 result = self.ros1.call_service(service, 'std_srvs/SetBool', {'data': True}, timeout=2)
                 if result.get('success') is not True:
                     raise RuntimeError('camera service did not accept enable')
@@ -441,7 +446,7 @@ class Peripherals:
                 outputs.insert(0, {'topic': self._points_topic, 'format': 'sensor/pointcloud',
                                    'desc': '原始 laser 平面点云，z=0m'})
             if card in ('camera_head', 'camera_depth'):
-                outputs.append({'topic': self._mount_topic, 'format': 'state/extrinsic',
+                outputs.append({'topic': self._mount_topics[card], 'format': 'state/extrinsic',
                                 'desc': 'Capture-associated articulated body_from_camera; vendor model estimate'})
             tools.append({'name': card, 'type': 'sensor', 'multiInstance': False, 'description': descriptions[card],
                           'inputSchema': {'type': 'object', 'properties': {}}, 'topic_out': outputs})
