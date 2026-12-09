@@ -233,6 +233,45 @@ def get_sub_server_details():
     assert (tag["name"], tag["distance"], tag["bearing"]) == ("desk", 0, "front")
 
 
+def test_recovers_map_rpc_after_vmr_restart_during_navigation(vmr_sensor, mcp_http, acp_posts):
+    sensor = vmr_sensor
+    marker = sensor._sdk / "service-restarted"
+    manager = sensor._sdk / "map_manager.py"
+    with manager.open("a") as file:
+        file.write("""
+from pathlib import Path
+restarted = Path(__file__).with_name("service-restarted")
+connected_after_restart = restarted.exists()
+def get_current_map_name():
+    if restarted.exists() and not connected_after_restart:
+        raise RuntimeError("RPC call timeout: get_current_map_name")
+    return active
+""")
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    control("tag_place", name="desk")
+    accepted = control("navigate_to_pose", x=2, y=0, yaw=0)
+    first = sensor._process
+    marker.touch()
+    wait_for(lambda: sensor.payload()["state"] == "unavailable")
+    assert sensor._process is first
+    assert "RPC call timeout" in control("list_tags")["error"]
+
+    def recovered():
+        sensor._tick()
+        return sensor._process is not first and sensor.payload()["state"] == "online"
+
+    wait_for(recovered, timeout=20)
+    _, completion = acp_posts.get(timeout=4)
+    assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "error")
+    assert "outcome was known" in completion["result"]["error"]
+    assert acp_posts.empty()
+    tags = control("list_tags")
+    assert tags["map"] == "lab" and tags["tags"][0]["distance"] == 0
+    assert sensor._navigation is None
+
+
 def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])

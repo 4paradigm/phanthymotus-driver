@@ -61,7 +61,7 @@ class HeliosSpatialMap:
         self._users = set()
         self._process = None
         self._data = {"state": "idle"}
-        self._last_read = self._next_attempt = 0.0
+        self._last_map_read = self._next_attempt = 0.0
 
     def get_tool(self) -> dict:
         actions = {
@@ -121,7 +121,7 @@ class HeliosSpatialMap:
             os.close(reader)
             raise
         self._process = proc
-        self._last_read = time.monotonic()
+        self._last_map_read = time.monotonic()
         threading.Thread(target=self._receive, args=(proc, reader), daemon=True).start()
 
     def _receive(self, proc, reader):
@@ -168,10 +168,11 @@ class HeliosSpatialMap:
                             return
                         finally:
                             self._operations.release()
-                    if data["state"] == "unavailable" and self._data["state"] != "unavailable":
+                    if data["state"] in ("online", "partial"):
+                        self._last_map_read = time.monotonic()
+                    elif data["state"] == "unavailable" and self._data["state"] != "unavailable":
                         print(f"[helios] spatial VMR unavailable: {data['message'][:256]!r}", flush=True)
                     self._data = data
-                    self._last_read = time.monotonic()
 
     def _finish_navigation(self, result):
         if result["action_id"] == self._navigation:
@@ -200,17 +201,26 @@ class HeliosSpatialMap:
                 proc.kill()
                 proc.wait()
 
+    def _restart_worker(self, now):
+        self._end_process()
+        if self._data["state"] != "unavailable":
+            self._data = {"state": "unavailable", "message": "VMR worker stopped reporting"}
+            print("[helios] spatial VMR worker stopped reporting", flush=True)
+        self._next_attempt = now + 2
+
     def _tick(self):
         with self._lock:
             if self._release_if_unused():
                 return
             now = time.monotonic()
-            if self._process and (self._process.poll() is not None or (not self._pending and now - self._last_read > 10)):
-                self._end_process()
-                if self._data["state"] != "unavailable":
-                    self._data = {"state": "unavailable", "message": "VMR worker stopped reporting"}
-                    print("[helios] spatial VMR worker stopped reporting", flush=True)
-                self._next_attempt = now + 2
+            if self._process and self._process.poll() is not None:
+                self._restart_worker(now)
+            elif (self._process and now - self._last_map_read > 10 and not self._pending
+                  and self._operations.acquire(blocking=False)):
+                try:
+                    self._restart_worker(now)
+                finally:
+                    self._operations.release()
             if self._process is None and now >= self._next_attempt:
                 try:
                     self._launch()
@@ -222,7 +232,7 @@ class HeliosSpatialMap:
     def payload(self):
         with self._lock:
             data = self._data
-            if data["state"] in ("online", "partial") and time.monotonic() - self._last_read > 6:
+            if data["state"] in ("online", "partial") and time.monotonic() - self._last_map_read > 6:
                 data = {"state": "stale"}
             return {"map_name": None, "localization": None, **data}
 
