@@ -51,6 +51,8 @@ def make_device(**gripper_cfg):
     device._lock = threading.RLock()
     device._cache = {}
     device._gripper_commands = {}
+    device._gripper_since_command = {}
+    device._gripper_busy = {"left": threading.Lock(), "right": threading.Lock()}
     device._gripper_clamped = {"left": 0, "right": 0}
     device._publish_cached_joints = Mock()
     device._publish_robot_state = Mock()
@@ -158,16 +160,20 @@ class DeviceGripperTest(unittest.TestCase):
             device.gripper({"action": "set", "side": "left", "position": 0.3})
             self.assertEqual(sent(device._left_gripper_pub), [0.3])
 
-    def grasp(self, device, stop_at, feed=None, **args):
+    def grasp(self, device, stop_at, tick=None, **args):
+        targets = []
+
+        def arrive():
+            device._on_gripper("right", feedback(stop_at(targets[-1]), 0.5))
+
         def publish(message):
-            target = message.command.position[0]
-            device._put("gripper_right", feedback(stop_at(target), 0.5))
+            targets.append(message.command.position[0])
+            arrive()
 
         device._right_gripper_pub.publish.side_effect = publish
-        cached = device._get
-        # A live topic: each poll sees a newly received message.
-        device._get = feed or (lambda key: (cached(key)[0], time.monotonic()))
-        with FakeRos(), patch.object(device_module.time, "sleep"):
+        # A live topic: one new feedback message arrives during each wait.
+        tick = tick or arrive
+        with FakeRos(), patch.object(device_module.time, "sleep", side_effect=lambda _s: tick()):
             return device.gripper({"action": "grasp", "side": "right", **args})
 
     def test_grasp_reports_holding_when_the_fingers_stop_at_the_object(self):
@@ -188,15 +194,14 @@ class DeviceGripperTest(unittest.TestCase):
     def test_grasp_without_steady_feedback_does_not_guess(self):
         device = make_device(grasp_settle_timeout_s=0.01)
         positions = (0.1 * i for i in itertools.count())
-        still_moving = lambda key: (feedback(next(positions)), time.monotonic())
+        still_moving = lambda: device._on_gripper("right", feedback(next(positions)))
         result = self.grasp(device, lambda target: target, still_moving, width_mm=27)
         self.assertEqual(result["state"], "not_settled")
         self.assertIsNone(result["holding"])
 
     def test_a_quiet_topic_is_not_taken_for_still_fingers(self):
         device = make_device(grasp_settle_timeout_s=0.01)
-        stamp = time.monotonic()
-        result = self.grasp(device, lambda target: target, lambda key: (feedback(0.5), stamp), width_mm=27)
+        result = self.grasp(device, lambda target: target, lambda: None, width_mm=27)
         self.assertEqual(result["state"], "not_settled")
         self.assertIsNone(result["holding"])
 
@@ -219,18 +224,68 @@ class DeviceGripperTest(unittest.TestCase):
         device = make_device()
         with FakeRos():
             device.gripper({"action": "close", "side": "right"})
-        device._put("gripper_right", feedback(0.67))
+        for _ in range(4):
+            device._on_gripper("right", feedback(0.67))
         self.assertIsNone(device.gripper_state()["right"]["holding"])  # just commanded
         device._gripper_commands["right"] = (1.0, time.monotonic() - 2)
         state = device.gripper_state()["right"]
         self.assertTrue(state["holding"])
         self.assertAlmostEqual(state["width_mm"], 27, delta=1.0)
         self.assertEqual(state["last_command_position"], 1.0)
-        device._put("gripper_right", feedback(0.927))
+        device._on_gripper("right", feedback(0.927))
+        self.assertIsNone(device.gripper_state()["right"]["holding"])  # moving again
+        for _ in range(3):
+            device._on_gripper("right", feedback(0.927))
         self.assertFalse(device.gripper_state()["right"]["holding"])
         left = device.gripper_state()["left"]
         self.assertFalse(left["width_calibrated"])
         self.assertIsNone(left["holding"])
+
+
+    def test_info_does_not_judge_from_feedback_older_than_the_command(self):
+        device = make_device()
+        for _ in range(4):
+            device._on_gripper("right", feedback(0.67))  # holding something before
+        with FakeRos():
+            device.gripper({"action": "close", "side": "right"})
+        device._gripper_commands["right"] = (1.0, time.monotonic() - 2)  # settle time has passed
+        state = device.gripper_state()["right"]
+        self.assertTrue(state["fresh"])
+        self.assertIsNone(state["holding"])
+
+    def test_commands_during_a_grasp_are_refused_as_busy(self):
+        device = make_device(grasp_settle_timeout_s=5.0)
+        commanded, release, results = threading.Event(), threading.Event(), {}
+
+        def publish(message):
+            device._on_gripper("right", feedback(0.67, 0.5))
+            commanded.set()
+
+        def tick(_seconds):
+            release.wait(5)
+            device._on_gripper("right", feedback(0.67, 0.5))
+
+        device._right_gripper_pub.publish.side_effect = publish
+        with FakeRos(), patch.object(device_module.time, "sleep", side_effect=tick):
+            worker = threading.Thread(target=lambda: results.update(grasp=device.gripper(
+                {"action": "grasp", "side": "right", "width_mm": 27})))
+            worker.start()
+            self.assertTrue(commanded.wait(5))
+            for args in ({"action": "set", "side": "right", "width_mm": 50},
+                         {"action": "open", "side": "both"},
+                         {"action": "grasp", "side": "right", "width_mm": 73}):
+                with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "right gripper is busy"):
+                    device.gripper(args)
+            device.gripper({"action": "set", "side": "left", "position": 0.3})  # other side is free
+            release.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results["grasp"]["holding"])
+        self.assertEqual(len(sent(device._right_gripper_pub)), 1)
+        self.assertEqual(sent(device._left_gripper_pub), [0.3])
+        with FakeRos():
+            device.gripper({"action": "open", "side": "right"})  # released afterwards
+        self.assertEqual(sent(device._right_gripper_pub)[-1], 0.0)
 
 
 class SchemaTest(unittest.TestCase):

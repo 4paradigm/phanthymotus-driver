@@ -81,10 +81,13 @@ millimetres:
   at least `holding_threshold` short of the command are holding something.
   `holding` is `null` when the fingers did not settle. A soft object squeezed
   all the way to the command reads as not holding. The card does not reopen on
-  a miss; the caller decides.
+  a miss; the caller decides. While a grasp waits, other `set`, `open`,
+  `close` or `grasp` commands to that side are refused as busy rather than
+  changing the target it is judging.
 - `info` feedback adds `position`, `effort`, `width_mm`, the last commanded
-  position and `holding` (judged `holding_settle_s` after the last command) for
-  each side.
+  position and `holding` for each side. `holding` is judged only from feedback
+  received after the last command, once it has settled and at least
+  `holding_settle_s` has passed; otherwise it is `null`.
 
 `plugins.gripper.width_calibration` holds `width = offset + amplitude *
 cos(phase + rate * position)` per side, and the position where the empty
