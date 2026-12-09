@@ -7,8 +7,9 @@ import json
 import threading
 import time
 
-from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
+from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -548,6 +549,9 @@ class M20ProNavigationPlugin:
 
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [
+        M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
+        M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20BatteryPlugin(nodes, config, namespace),
+    ]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
