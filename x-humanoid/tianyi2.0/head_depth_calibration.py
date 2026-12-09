@@ -57,17 +57,6 @@ def center_crop(width, height):
     return (width - crop_width) // 2, (height - crop_height) // 2, crop_width, crop_height
 
 
-# Orthonormalized nominal standing-walk body_from_camera rigid transform observed
-# on Tianyi 2.0 (t = [0.0742, 0.0075, 1.4921] m above ground-projected base_link,
-# optical z pitched down ~7.03 deg, yaw -0.27 deg).
-TIANYI_NOMINAL_BODY_FROM_CAMERA = (
-    (-0.005142984761087, -0.122350695283126, 0.992473605226599, 0.074186267539436),
-    (-0.999978683791337, 0.004621725320300, -0.004612116434833, 0.007519384397914),
-    (-0.004022644738477, -0.992476169496678, -0.122371856693067, 1.492072074195778),
-    (0.0, 0.0, 0.0, 1.0),
-)
-
-
 def _validate_rigid_matrix(matrix):
     try:
         rows = [[float(v) for v in row] for row in matrix]
@@ -97,12 +86,12 @@ def build_static_body_mount(
     child_frame,
     *,
     body_frame="base_link",
-    epoch="tianyi_nominal_mount_v1",
-    matrix=TIANYI_NOMINAL_BODY_FROM_CAMERA,
+    epoch="configured_mount_v1",
+    matrix=None,
 ):
-    """Build a static `motus.camera_mount/1` declaration for Navi 3D projection."""
+    """Build an explicit static `motus.camera_mount/1` override for Navi 3D projection."""
     ns = (namespace or "").strip("/")
-    if not ns or not child_frame:
+    if not ns or not child_frame or matrix is None:
         return None
     validated = _validate_rigid_matrix(matrix)
     if validated is None:
@@ -115,8 +104,8 @@ def build_static_body_mount(
         "mode": "static",
         "length_unit": "m",
         "transform_direction": "body_from_camera",
-        "source": "nominal_mount",
-        "version": "tianyi_nominal_mount_v1",
+        "source": "configured_mount",
+        "version": "configured_mount_v1",
         "epoch": epoch,
         "status": "available",
         "reason": None,

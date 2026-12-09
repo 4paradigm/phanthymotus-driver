@@ -584,7 +584,8 @@ def test_calibrated_depth_declares_ground_projected_dynamic_body_mount(depth_plu
 def test_custom_body_frame_does_not_claim_ground_projected_origin():
     import head_depth_calibration as cal
 
-    mount = cal.build_static_body_mount("tianyi", "depth_optical", body_frame="pelvis")
+    identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 1.3], [0., 0., 0., 1.]]
+    mount = cal.build_static_body_mount("tianyi", "depth_optical", body_frame="pelvis", matrix=identity)
     assert mount["parent_frame"] == "pelvis"
     assert "origin" not in mount
 
@@ -637,5 +638,65 @@ def test_invalid_body_mount_fixed_matrix_omits_mount_declaration(depth_plugin):
     plugin._publish_latest()
     vendor = plugin.dispatch("info", {})["camera_info"][0]["vendor"]
     assert "body_mount" not in vendor
+
+
+def test_dynamic_body_mount_publishes_unavailable_then_available_before_depth(depth_plugin, monkeypatch):
+    import json
+
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = type("String", (), {})
+    std_pkg = types.ModuleType("std_msgs")
+    std_pkg.msg = std_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    plugin, _, _ = depth_plugin
+    published_mounts = []
+    order = []
+
+    class FakeMountPub:
+        def publish(self, msg):
+            published_mounts.append(json.loads(msg.data))
+            order.append("mount")
+
+    orig_depth_pub = plugin._pub.publish
+
+    def record_depth_pub(msg):
+        order.append("depth")
+        return orig_depth_pub(msg)
+
+    plugin._pub.publish = record_depth_pub
+    plugin._body_mount._pub = FakeMountPub()
+    plugin._on_camera_info("depth", native_camera_info())
+
+    # 1. Without joint feedback, publishes unavailable mount before depth frame
+    msg1, _ = frame()
+    msg1.header.stamp = types.SimpleNamespace(sec=10, nanosec=0)
+    plugin._on_image(msg1)
+    plugin._publish_latest()
+    assert order == ["mount", "depth"]
+    assert published_mounts[-1]["status"] == "unavailable"
+
+    # 2. With fresh joint feedback, publishes available ground-projected mount before depth frame
+    def motor_msg(pairs):
+        return types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=10, nanosec=100_000_000)),
+            status=[types.SimpleNamespace(name=k, pos=v) for k, v in pairs.items()],
+        )
+
+    t2_ns = 10_100_000_000
+    plugin._body_mount._on_motors(plugin._body_mount._leg, motor_msg({51: -0.6457, 52: 0.2949}), stamp_ns=t2_ns)
+    plugin._body_mount._on_motors(plugin._body_mount._waist, motor_msg({31: 0.0, 32: 0.6457}), stamp_ns=t2_ns)
+    plugin._body_mount._on_motors(plugin._body_mount._head, motor_msg({1: 0.0, 2: 0.0, 3: 0.0}), stamp_ns=t2_ns)
+
+    msg2, _ = frame()
+    msg2.header.stamp = types.SimpleNamespace(sec=10, nanosec=100_000_000)
+    plugin._on_image(msg2)
+    plugin._publish_latest()
+    assert order == ["mount", "depth", "mount", "depth"]
+    assert published_mounts[-1]["status"] == "available"
+    assert published_mounts[-1]["origin"] == "ground_projected"
+    assert abs(published_mounts[-1]["matrix"][2][3] - 1.368) < 0.005
+
 
 
