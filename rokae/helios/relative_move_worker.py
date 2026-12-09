@@ -60,6 +60,12 @@ WAKE_MAX_S = 4.0
 # sample is known does the worker wait up to REST_WAIT_S for level 0; nothing is commanded meanwhile.
 REST_WAIT_S = 4.0
 RESTING_ENV = "HELIOS_RESTING_CODES"
+# When the SDK rejects the zero speed or the release (it does so when this worker never held
+# speed control, e.g. set_third_speed_ctrl was refused), the stop is confirmed only by the
+# base itself: a fresh pose that stays within these bounds for AT_REST_S.
+AT_REST_S = 1.0
+AT_REST_M = 0.005
+AT_REST_RAD = math.radians(0.5)
 
 
 def log(message):
@@ -397,6 +403,31 @@ def carried_resting(environ=os.environ):
         return None
 
 
+def at_rest(feedback, clock=time.monotonic, sleep=time.sleep):
+    """True only if a fresh pose (odometry first) stays still for AT_REST_S."""
+    def read():
+        for source in ("odometry", "localization"):
+            pose = feedback.pose(source)
+            if pose:
+                return source, pose
+        return None, None
+    until = clock() + 1.0
+    source, first = read()
+    while first is None and clock() < until:
+        sleep(0.05)
+        source, first = read()
+    if first is None:
+        return False
+    until = clock() + AT_REST_S
+    while clock() < until:
+        sleep(0.05)
+        pose = feedback.pose(source)
+        if pose is None or math.hypot(pose[0] - first[0], pose[1] - first[1]) > AT_REST_M \
+                or abs(pose[2] - first[2]) > AT_REST_RAD:
+            return False
+    return True
+
+
 def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
                       clock=time.monotonic, sleep=time.sleep):
     """Give healthy localization the existing 3 s setup window before falling back to odometry."""
@@ -489,10 +520,30 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
                          "motion_stop_reason": result.get("stop_reason"),
                          "motion_status": status, "stop_confirmed": False}
 
+    def still(feedback=None):
+        """Fallback stop confirmation from the base's own pose (see AT_REST_S)."""
+        if feedback is None:
+            try:
+                if not odometry.has_odom_dev():
+                    return False
+                feedback = Feedback()
+                odometry.odom_state(feedback.on_odom)
+            except Exception as exc:
+                log(f"odometry for the rest check failed: {exc}")
+                return False
+        resting = at_rest(feedback)
+        log(f"release rejected; base {'at rest' if resting else 'not confirmed at rest'}")
+        return resting
+
     if mode == "stop_only":
-        confirmed = release()
+        # A recovery inherits an unconfirmed stop. If this worker never held control the SDK
+        # rejects the zero/release, so a still base is the confirmation (2026-12-09: an
+        # unacquired move otherwise latched the card until the driver restarted).
+        released = release()
+        confirmed = released or still()
         return finish("cancelled" if confirmed else "error",
                       {"stop_reason": "stopped" if confirmed else "stop_unconfirmed",
+                       "stop_basis": "released" if released else "at_rest" if confirmed else None,
                        "stop_confirmed": confirmed})
 
     if not exception.has_exception_dev():
@@ -526,9 +577,14 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
             break
         time.sleep(0.5)
     else:
-        # A timed-out or raising acquire may still have bound control: zero it and release.
+        # A timed-out or raising acquire may still have bound control: zero it and release. A
+        # refused acquire leaves nothing to release, so the SDK rejects that too: then only a
+        # still base confirms the stop.
         released = release()
-        return finish("error", {"stop_reason": "speed control not acquired", "stop_confirmed": released})
+        confirmed = released or still(feedback)
+        return finish("error", {"stop_reason": "speed control not acquired",
+                                "stop_basis": "released" if released else "at_rest" if confirmed else None,
+                                "stop_confirmed": confirmed})
     if stop.is_set():  # cancelled while acquiring: never start the controller
         if not release():
             return finish(*unconfirmed("cancelled", {"stop_reason": "cancelled"}))

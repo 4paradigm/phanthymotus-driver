@@ -677,7 +677,8 @@ def test_failed_acquire_zeroes_and_releases_control(tmp_path, acquire):
         reply = json.loads(results.read())
     assert proc.returncode == 0, proc.stderr
     assert (reply["status"], reply["result"]) == (
-        "error", {"stop_reason": "speed control not acquired", "stop_confirmed": True})
+        "error", {"stop_reason": "speed control not acquired", "stop_basis": "released",
+                  "stop_confirmed": True})
     lines = log.read_text().splitlines()
     assert lines.count("acquire") == worker.ACQUIRE_ATTEMPTS
     assert "speed 0.0 0.0 0.0" in lines and lines[-1] == "release"
@@ -885,6 +886,110 @@ def test_stop_only_worker_never_acquires_or_moves_without_feedback(tmp_path, fai
     assert reply["status"] == ("cancelled" if failure is None else "error")
     if failure != "connect":
         assert calls.read_text().splitlines() == ["zero"] * 5 + ["release"]
+
+
+def _rejecting_worker(tmp_path, mode, odom):
+    """Fake SDK that refuses speed control and rejects zero/release, as on the robot on
+    2026-12-09 (86abaa0): the card latched stop_unconfirmed and every recovery failed."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    if mode == "stop_only":
+        (lib / "exception.py").write_text('def has_exception_dev(): raise AssertionError("feedback requested")\n')
+        (lib / "localization.py").write_text('def has_location_dev(): raise AssertionError("feedback requested")\n')
+    else:
+        (lib / "localization.py").write_text('def has_location_dev(): return False\n')
+    (lib / "odometry.py").write_text(textwrap.dedent(f'''
+        import threading, time, types
+        def has_odom_dev(): return {odom is not None}
+        def odom_state(cb):
+            def run():
+                stamp = 0
+                while True:
+                    stamp += 1
+                    x = 0.01 * stamp if {odom == "moving"} else 0.25
+                    cb(types.SimpleNamespace(x=x, y=0.0, theta=0.0, timestamp_ns=stamp))
+                    time.sleep(0.02)
+            threading.Thread(target=run, daemon=True).start()
+    '''))
+    calls = tmp_path / "calls"
+    (lib / "nav.py").write_text(textwrap.dedent(f'''
+        class Vector3: pass
+        class Twist: pass
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl():
+            open({str(calls)!r}, "a").write("acquire\\n")
+            return False
+        def close_third_speed_ctrl(): return False
+        def send_third_expected_speed(t):
+            assert (t.linear.x, t.linear.y, t.angular.z) == (0, 0, 0)
+            return False
+    '''))
+    read_fd, write_fd = os.pipe()
+    argv = [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+            "0.3", "0", "0", "0.3", "30", "15", str(write_fd)]
+    if mode == "stop_only":
+        argv[5:8] = ["0", "0", "0"]
+        argv.append("stop_only")
+    try:
+        proc = subprocess.run(
+            argv, env={**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))},
+            pass_fds=(write_fd,), capture_output=True, timeout=30)
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    acquired = calls.read_text().splitlines() if calls.exists() else []
+    return reply, acquired
+
+
+@pytest.mark.parametrize("odom", [None, "still", "moving"])
+def test_recovery_without_held_control_is_confirmed_by_a_still_base(tmp_path, odom):
+    reply, acquired = _rejecting_worker(tmp_path, "stop_only", odom)
+    assert acquired == []  # recovery never acquires control
+    assert reply["result"]["stop_confirmed"] is (odom == "still")
+    assert reply["status"] == ("cancelled" if odom == "still" else "error")
+    assert reply["result"]["stop_basis"] == ("at_rest" if odom == "still" else None)
+
+
+@pytest.mark.parametrize("odom", ["still", "moving"])
+def test_refused_speed_control_does_not_latch_when_the_base_is_still(tmp_path, odom):
+    reply, acquired = _rejecting_worker(tmp_path, "move", odom)
+    assert acquired == ["acquire"] * worker.ACQUIRE_ATTEMPTS
+    assert reply["status"] == "error"
+    assert reply["result"]["stop_reason"] == "speed control not acquired"
+    assert reply["result"]["stop_confirmed"] is (odom == "still")
+
+
+def test_refused_speed_control_leaves_the_card_ready_for_the_next_move():
+    move, calls, procs, notified = card(json.dumps({"status": "error", "result": {
+        "stop_reason": "speed control not acquired", "stop_basis": "at_rest", "stop_confirmed": True}}))
+    move.dispatch("move", {"x_m": 0.3})
+    procs[0].done.set()
+    assert wait_for(lambda: notified)
+    assert move.dispatch("move", {"x_m": 0.3})["state"] == "running"
+    assert calls[-1][-1] != "stop_only"
+    procs[-1].done.set()
+    assert wait_for(lambda: len(notified) == 2)
+
+
+def test_at_rest_needs_a_fresh_still_pose():
+    now = [0.0]
+    feedback = worker.Feedback(clock=lambda: now[0])
+    stamp = [0]
+    def publish(x):
+        stamp[0] += 1
+        feedback.on_odom(SimpleNamespace(x=x, y=0.0, theta=0.0, timestamp_ns=stamp[0]))
+    def sleep(dt, drift=0.0):
+        now[0] += dt
+        publish(0.1 + drift * now[0])
+    assert worker.at_rest(feedback, clock=lambda: now[0], sleep=sleep)
+    assert not worker.at_rest(feedback, clock=lambda: now[0], sleep=lambda dt: sleep(dt, 0.02))
+    def silent(dt):
+        now[0] += dt
+    assert not worker.at_rest(feedback, clock=lambda: now[0], sleep=silent)
 
 
 def test_worker_timeout_does_not_treat_normal_exit_as_stop_confirmation():
