@@ -2512,6 +2512,7 @@ def _camera_subprocess(namespace: str):
             t_wait = _time.monotonic() - t0
 
             frames = align_to_color.process(source_frames)
+            t_enc = None
 
             color_frame = frames.get_color_frame()
             if color_frame:
@@ -2560,7 +2561,8 @@ def _camera_subprocess(namespace: str):
             if frame_count % 300 == 0:
                 elapsed = _time.monotonic() - t_start
                 fps = frame_count / elapsed
-                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, last: wait={t_wait*1000:.1f}ms enc={t_enc*1000:.1f}ms", flush=True)
+                enc_text = f"{t_enc*1000:.1f}ms" if t_enc is not None else "skipped"
+                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, last: wait={t_wait*1000:.1f}ms enc={enc_text}", flush=True)
 
             _time.sleep(0.001)  # yield CPU
     except Exception as e:
