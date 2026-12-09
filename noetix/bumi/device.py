@@ -2626,6 +2626,12 @@ class CameraPlugin:
         # fallback — the declaration has to be answerable before the camera runs.
         self._intrinsics: dict = {}
         self._intrinsics_lock = threading.Lock()
+        calibration = plugin_config.get("calibration") if isinstance(plugin_config, dict) else None
+        self._mount_config = (
+            calibration.get("camera_to_body") if isinstance(calibration, dict) else None
+        )
+        self._body_frame = os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._mount_epoch = uuid.uuid4().hex
 
     def _camera_info(self, tool_name: str, topic: str, fmt: str) -> list:
         """This port's optics — `motus.camera/1`, see `camera_specs.py`.
@@ -2640,7 +2646,13 @@ class CameraPlugin:
         with self._intrinsics_lock:
             intrinsics = dict(self._intrinsics)
         try:
-            return declare(tool_name, topic, fmt, intrinsics)
+            return declare(
+                tool_name, topic, fmt, intrinsics,
+                namespace=self._namespace,
+                mount_config=self._mount_config,
+                body_frame=self._body_frame,
+                epoch=self._mount_epoch,
+            )
         except Exception as exc:                              # noqa: BLE001
             # A declaration this driver cannot build is a bug in this driver,
             # and it must not take the camera's `info()` down with it — the

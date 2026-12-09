@@ -204,7 +204,90 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     }
 
 
-def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> list:
+# Measured camera-to-body transform (10 deg downward pitch, 0.9 m height above
+# the ground-projected base_link origin), translation in metres and rotation in
+# xyzw. Optical +Z maps to [cos(10 deg), 0, -sin(10 deg)].
+DEFAULT_CAMERA_TO_BODY = {
+    "translation": [0.0, 0.0, 0.9],
+    "quaternion": [-0.54167522, 0.54167522, -0.454519478, 0.454519478],
+}
+
+
+def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:
+    """Convert {translation: [x,y,z], quaternion: [x,y,z,w]} into a rigid 4x4."""
+    if not isinstance(pose, dict):
+        return None
+    t = pose.get("translation")
+    q = pose.get("quaternion")
+    if (not isinstance(t, (list, tuple)) or len(t) != 3
+            or not isinstance(q, (list, tuple)) or len(q) != 4):
+        return None
+    try:
+        tx, ty, tz = (float(v) for v in t)
+        qx, qy, qz, qw = (float(v) for v in q)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (tx, ty, tz, qx, qy, qz, qw)):
+        return None
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isclose(norm, 1.0, rel_tol=0.0, abs_tol=1e-4):
+        return None
+    x, y, z, w = qx / norm, qy / norm, qz / norm, qw / norm
+    return [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), tx],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), ty],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def build_static_body_mount(
+    namespace: str,
+    mount_config: dict | None = None,
+    *,
+    body_frame: str = "base_link",
+    epoch: str = "configured_mount_v1",
+) -> dict | None:
+    """Build a static `motus.camera_mount/1` declaration for Navi 3D projection."""
+    ns = (namespace or "").strip("/")
+    if not ns:
+        return None
+    pose = DEFAULT_CAMERA_TO_BODY if mount_config is None else mount_config
+    matrix = _rigid_matrix_from_pose(pose)
+    if matrix is None:
+        return None
+    mount = {
+        "schema": "motus.camera_mount/1",
+        "topic": f"/{ns}/camera/body_mount",
+        "parent_frame": body_frame,
+        "child_frame": f"{ns}_rgb_optical",
+        "mode": "static",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "source": "configured_mount",
+        "version": "configured_mount_v1",
+        "epoch": epoch,
+        "status": "available",
+        "reason": None,
+        "accuracy_validated": False,
+        "matrix": matrix,
+    }
+    if body_frame == "base_link":
+        mount["origin"] = "ground_projected"
+    return mount
+
+
+def declare(
+    tool_name: str,
+    topic: str,
+    fmt: str,
+    intrinsics: dict = None,
+    *,
+    namespace: str | None = None,
+    mount_config: dict | None = None,
+    body_frame: str = "base_link",
+    epoch: str | None = None,
+) -> list:
     """This port's optics, for the camera tool's `info()`.
 
     A declaration, not runtime state — answerable whether or not the camera is
@@ -226,13 +309,34 @@ def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> li
         "half_fov_v_rad": spec.get("half_fov_v_rad"),
         "source": spec.get("source", "unknown"),
         "measured_on": spec.get("measured_on", ""),
-        "vendor": spec.get("vendor"),
+        "vendor": dict(spec.get("vendor") or {}),
     }
     stream = (intrinsics or {}).get(_STREAM_OF_TOOL.get(tool_name, ""))
     if isinstance(stream, dict):
         runtime = _from_intrinsics(spec, stream)
         if runtime:
             fields.update(runtime)
+
+    ns = (namespace or "").strip("/")
+    if ns:
+        mount = build_static_body_mount(
+            ns, mount_config, body_frame=body_frame,
+            epoch=epoch or "configured_mount_v1",
+        )
+        vendor = dict(fields.get("vendor") or {})
+        vendor.update(
+            frame_id=f"{ns}_rgb_optical",
+            clock_id="host_realtime",
+            timestamp_semantics="source_capture_mapped",
+            clock_reference={
+                "domain_id": ns,
+                "clock_id": "host_realtime",
+                "timestamp_basis": "host_realtime",
+            },
+        )
+        if mount is not None:
+            vendor["body_mount"] = mount
+        fields["vendor"] = vendor
 
     return [build(topic=topic, format=fmt, id=spec["id"],
                   pipeline=spec.get("pipeline") or [spec["id"]], **fields)]

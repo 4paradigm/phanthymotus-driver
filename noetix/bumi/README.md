@@ -213,6 +213,13 @@ sudo systemctl start noetix-video-capture.service
 
 镜头换了必须重来一遍：`phanthymotus/actucore/tools/measure_fov.py`。
 
+`camera` / `depth` 的 `camera_info.vendor.body_mount` 同时声明静态机身外参
+（`motus.camera_mount/1`，`mode: "static"`，`parent_frame: "base_link"`，
+`origin: "ground_projected"`，`accuracy_validated: false`），默认读取
+`config.yaml` 中 `plugins.camera.calibration.camera_to_body` 的实测位姿
+（离地 0.9 m、下倾 10°）供 Navi 3D 机身投影与地面滤除使用；可通过环境变量
+`CAMERA_BODY_FRAME` 覆盖 `parent_frame`（非 `base_link` 时不自动声明 `origin`）。
+
 ## `vision_capture` card
 
 Persistent RGB photo/video capture, with the card/action names and file layout
