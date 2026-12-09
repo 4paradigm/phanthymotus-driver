@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import xml.etree.ElementTree as ET
 import sys
@@ -25,7 +26,7 @@ from common.teleop_contract import (
     TRACKING_FRAME,
     validate_feedback,
 )
-from teleop_control import TeleopControlPlugin
+from teleop_control import TeleopControlPlugin, _read_pico_source
 from teleop_kinematics import (
     DEFAULT_URDF_PATH,
     LEFT_ARM_JOINTS,
@@ -289,7 +290,43 @@ class TestPantherTeleopKinematics(unittest.TestCase):
         self.assertAlmostEqual(left_t[1], 0.2, places=5)
 
 
+class TestPicoSource(unittest.TestCase):
+    def test_reads_current_pairing_from_local_pico_driver(self):
+        status = {
+            "instance_id": "card-pico",
+            "state": "running",
+            "capture": {"connected": True, "capture_id": "pico-4ultra-01"},
+        }
+        reply = {"result": {"content": [{"type": "text", "text": json.dumps(status)}]}}
+        with mock.patch("teleop_control.HTTPConnection") as http:
+            connection = http.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(reply).encode()
+            self.assertEqual(_read_pico_source(), ("card_pico", "pico-4ultra-01"))
+            http.assert_called_once_with("127.0.0.1", 15742, timeout=1.0)
+            method, path, payload, _ = connection.request.call_args.args
+            self.assertEqual((method, path), ("POST", "/mcp"))
+            self.assertEqual(json.loads(payload)["params"], {
+                "name": "teleop_device", "arguments": {"action": "info"},
+            })
+            connection.close.assert_called_once_with()
+
+    def test_rejects_failed_pico_info(self):
+        with mock.patch("teleop_control.HTTPConnection") as http:
+            connection = http.return_value
+            connection.request.side_effect = OSError("connection refused")
+            with self.assertRaisesRegex(RuntimeError, "pico_device_info_unavailable"):
+                _read_pico_source()
+            connection.close.assert_called_once_with()
+
+
 class TestPantherTeleopControl(unittest.TestCase):
+    def setUp(self):
+        source = mock.patch("teleop_control._read_pico_source", return_value=("teleop_device", "pico-4ultra-01"))
+        self.pico_source = source.start()
+        self.addCleanup(source.stop)
+
     def test_start_requires_input_topic(self):
         clock = _FakeClock()
         dev = _FakePantherDevice()
@@ -297,6 +334,103 @@ class TestPantherTeleopControl(unittest.TestCase):
         res = plugin.dispatch("start", {})
         self.assertEqual(res["state"], "error")
         self.assertEqual(res["reason"], "input_topic_required")
+        self.pico_source.assert_not_called()
+
+    def test_start_requires_connected_headset_before_reserving_arms(self):
+        self.pico_source.return_value = None
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, {"mode": "live"}, use_bus=False)
+        result = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertEqual(result["code"], "pico_headset_not_connected")
+        self.assertIsNone(plugin.info()["binding"])
+        self.assertEqual(dev.prepared_live, [])
+
+    def test_foreign_producer_cannot_calibrate_reset_or_command_live_session(self):
+        clock = _FakeClock()
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False)
+        result = plugin.dispatch("start", {"input_topic": COMMAND_TOPIC, "instance_id": "card-panther"})
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["feedback"]["control_instance_id"], "card-panther")
+        self.assertEqual(result["feedback"]["instance_id"], "teleop_device")
+        self.addCleanup(plugin.stop)
+
+        seq = 0
+
+        def send(*, identity=None, admitted=True, **kwargs):
+            nonlocal seq
+            seq += 1
+            frame = _make_frame(seq=seq, received_ns=clock.now_ns, **kwargs)
+            frame.update(identity or {})
+            self.assertEqual(plugin.receive(frame), admitted)
+            plugin.step()
+            clock.advance_ms(200)
+
+        other_instance = {"instance_id": "other_device", "space_epoch": 2}
+        other_headset = {"device_id": "another-pico", "space_epoch": 2}
+        for _ in range(7):
+            send(identity=other_instance, admitted=False, x_pressed=True, a_pressed=True)
+        self.assertFalse(plugin.info()["mapped"])
+        self.assertEqual(plugin.input_status()["last_error"], "input_binding_mismatch")
+
+        for _ in range(7):
+            send(x_pressed=True, a_pressed=True)
+        send(left_grip=0.9, right_grip=0.9)
+        self.assertEqual(plugin.info()["state"], "active")
+        # Let the last good frame expire before exercising foreign button holds.
+        clock.advance_ms(200)
+        plugin.step()
+        before = plugin.info()
+        before_arm, before_gripper = len(dev.arm_cmds), len(dev.gripper_cmds)
+        for _ in range(7):
+            send(identity=other_headset, admitted=False, y_pressed=True, b_pressed=True)
+        for _ in range(7):
+            send(identity=other_headset, admitted=False, x_pressed=True, a_pressed=True)
+        send(identity=other_headset, admitted=False, left_grip=0.9, right_grip=0.9, left_trigger=0.8)
+        after = plugin.info()
+        self.assertTrue(after["mapped"])
+        for key in ("binding", "mapping_epoch", "operator_session_id", "applied_sequence"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(after["feedback"]["source_sequence"], before["feedback"]["source_sequence"])
+        self.assertEqual((len(dev.arm_cmds), len(dev.gripper_cmds)), (before_arm, before_gripper))
+        self.assertEqual(dev.released, 0)
+        self.pico_source.assert_called_once_with()
+
+        send(left_grip=0.9, right_grip=0.9)
+        self.assertEqual(plugin.info()["state"], "active")
+        for _ in range(7):
+            send(y_pressed=True, b_pressed=True)
+        self.assertFalse(dev.teleop_active)
+        self.assertEqual(plugin.info()["binding"], before["binding"])
+        send(identity=other_headset, admitted=False, x_pressed=True, a_pressed=True)
+
+    def test_same_headset_reconnect_requires_fresh_calibration(self):
+        clock = _FakeClock()
+        dev = _FakePantherDevice()
+        plugin = TeleopControlPlugin(dev, {"mode": "live"}, clock=clock, clock_id="test-boot-id", use_bus=False)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+        self.addCleanup(plugin.stop)
+        for seq in range(1, 8):
+            self.assertTrue(plugin.receive(_make_frame(seq=seq, received_ns=clock.now_ns, x_pressed=True, a_pressed=True)))
+            plugin.step()
+            clock.advance_ms(200)
+        self.assertTrue(plugin.info()["mapped"])
+
+        reconnect = dict(_make_frame(seq=1, received_ns=clock.now_ns, left_grip=0.9, right_grip=0.9), connection_epoch=2)
+        self.assertTrue(plugin.receive(reconnect))
+        plugin.step()
+        self.assertEqual(plugin.info()["reason"], "space_changed_recalibrate")
+        self.assertFalse(plugin.info()["mapped"])
+        self.assertEqual(dev.arm_cmds, [])
+        self.assertFalse(plugin.receive(_make_frame(seq=8, received_ns=clock.now_ns)))
+        self.assertEqual(plugin.input_status()["last_error"], "stale_input_epoch")
+
+        for seq in range(2, 9):
+            clock.advance_ms(200)
+            frame = _make_frame(seq=seq, received_ns=clock.now_ns, x_pressed=True, a_pressed=True)
+            self.assertTrue(plugin.receive(dict(frame, connection_epoch=2)))
+            plugin.step()
+        self.assertTrue(plugin.info()["mapped"])
 
     def test_full_teleop_lifecycle_calibrate_engage_pause_reset_and_feedback(self):
         clock = _FakeClock()

@@ -21,6 +21,7 @@ import queue
 import secrets
 import threading
 import time
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,7 @@ from common.teleop_contract import (
     MAX_INPUT_AGE_NS,
     STATE_TOPIC,
     binding_from_topic,
+    canonical_instance,
     validate_input,
 )
 from teleop_kinematics import DEFAULT_URDF_PATH, PantherArmKinematics, RelativeMapping
@@ -40,6 +42,7 @@ from teleop_kinematics import DEFAULT_URDF_PATH, PantherArmKinematics, RelativeM
 
 DEFAULT_DDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 DEFAULT_CORE_DOMAIN_ID = 42
+PICO_MCP_PORT = 15742
 BUTTON_HOLD_NS = 1_000_000_000
 BUTTON_GAP_NS = 300_000_000
 GRIP_ENGAGE_THRESHOLD = 0.5
@@ -53,6 +56,42 @@ def host_clock_id() -> str:
     if boot_id.exists():
         return boot_id.read_text(encoding="utf-8").strip()
     return "unknown-boot"
+
+
+def _read_pico_source() -> tuple[str, str] | None:
+    """Read the paired headset identity from the same-host PICO Driver."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "teleop_device", "arguments": {"action": "info"}},
+    }
+    connection = HTTPConnection("127.0.0.1", PICO_MCP_PORT, timeout=1.0)
+    try:
+        connection.request("POST", "/mcp", json.dumps(request), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("unexpected HTTP status")
+        reply = json.loads(response.read(65_536))
+        result = reply["result"]
+        if not isinstance(result, dict) or result.get("isError"):
+            raise ValueError("invalid teleop_device result")
+        status = json.loads(result["content"][0]["text"])
+        if not isinstance(status, dict):
+            raise ValueError("invalid teleop_device status")
+        if status.get("state") != "running":
+            return None
+        capture = status["capture"]
+        if capture["connected"] is not True:
+            return None
+        device_id = capture["capture_id"]
+        if not isinstance(device_id, str) or not 0 < len(device_id) <= 256:
+            raise ValueError("invalid capture_id")
+        return canonical_instance(status["instance_id"]), device_id
+    except (HTTPException, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("pico_device_info_unavailable") from exc
+    finally:
+        connection.close()
 
 
 def _put_latest(q, item) -> None:
@@ -138,6 +177,7 @@ def _teleop_bus_worker(
 class TeleopControlPlugin:
     """Panther dual-arm PICO teleoperation actuator card."""
 
+    PREFIX = "teleop_control"
     CAPABILITIES = ("dual_arm", "gripper")
 
     def __init__(
@@ -172,7 +212,7 @@ class TeleopControlPlugin:
         self._validate_settings(self._mode, self._position_scale, self._enable_gripper)
 
         self.mapping = RelativeMapping(scale=self._position_scale)
-        self.instance_id = "teleop_control"
+        self.instance_id = self.PREFIX
         self.server_epoch = secrets.token_hex(8)
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
@@ -193,8 +233,8 @@ class TeleopControlPlugin:
         self._reason: str | None = None
         self._operator_session_id: str | None = None
         self._latest: dict | None = None
-        self._input_identity: tuple[str, int, int] | None = None
-        self._mapping_identity: tuple[str, int] | None = None
+        self._input_epochs: tuple[int, int] | None = None
+        self._mapping_epochs: tuple[int, int] | None = None
         self._input_sequence = -1
         self._feedback_sequence = 0
         self._applied_sequence = 0
@@ -269,12 +309,12 @@ class TeleopControlPlugin:
             },
         }
         return {
-            "name": "teleop_control",
+            "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
             "description": (
                 "Panther PICO 双臂遥操：在画布连接 teleop_device → teleop_control。"
-                "启动项目后双臂自然下垂，松开双握把长按 X+A 一秒标定基准；"
+                "先连接已配对的 PICO 头显，再启动项目。双臂自然下垂，松开双握把长按 X+A 一秒标定基准；"
                 "松键后按住双 Grip 握把接通双臂实时跟随，扳机控制左右夹爪；"
                 "松开任一 Grip 立即暂停保持；长按 Y+B 一秒清除基准并交还控制权。"
             ),
@@ -344,6 +384,10 @@ class TeleopControlPlugin:
             self._stop_bus()
             with self._lock:
                 self._binding = None
+                self._latest = None
+                self._input_epochs = None
+                self._mapping_epochs = None
+                self._input_sequence = -1
                 self._operator_session_id = None
                 self._needs_calibration = True
                 self.mapping.anchor = None
@@ -412,6 +456,13 @@ class TeleopControlPlugin:
                     "error": "没有有效输入 topic，请连接 teleop_device → teleop_control",
                 }
             binding_from_topic(input_topic)
+            source = _read_pico_source()
+            if source is None:
+                return {
+                    "state": "error",
+                    "code": "pico_headset_not_connected",
+                    "error": "请先在已配对的 PICO 头显上打开 App 并连接，再启动项目",
+                }
             if args.get("instance_id"):
                 self.instance_id = str(args["instance_id"])
 
@@ -431,10 +482,12 @@ class TeleopControlPlugin:
                 self._binding = {
                     "command_topic": COMMAND_TOPIC,
                     "feedback_topic": STATE_TOPIC,
+                    "source_instance_id": source[0],
+                    "source_device_id": source[1],
                 }
                 self._latest = None
-                self._input_identity = None
-                self._mapping_identity = None
+                self._input_epochs = None
+                self._mapping_epochs = None
                 self._input_sequence = -1
                 self._operator_session_id = None
                 self._needs_calibration = True
@@ -532,44 +585,46 @@ class TeleopControlPlugin:
 
     def receive(self, value: dict) -> bool:
         """Validate and admit one incoming motus.teleop.command/1 frame."""
-        now_ns = self._clock()
-        try:
-            frame = validate_input(
-                value,
-                clock_id=self._clock_id,
-                now_ns=now_ns,
-                max_age_ns=MAX_INPUT_AGE_NS,
-            )
-        except ValueError as exc:
-            with self._lock:
+        with self._lock:
+            if self._binding is None or self._stop_event.is_set():
+                return False
+            try:
+                frame = validate_input(
+                    value,
+                    clock_id=self._clock_id,
+                    now_ns=self._clock(),
+                    instance_id=self._binding["source_instance_id"],
+                    max_age_ns=MAX_INPUT_AGE_NS,
+                )
+                if frame["device_id"] != self._binding["source_device_id"]:
+                    raise ValueError("input_binding_mismatch")
+            except ValueError as exc:
                 self._rejected_count += 1
                 self._last_error = str(exc)
-            return False
+                return False
 
-        with self._lock:
-            identity = (
-                frame["device_id"],
-                int(frame["connection_epoch"]),
-                int(frame["space_epoch"]),
-            )
-            if self._input_identity == identity and int(frame["sequence"]) <= self._input_sequence:
+            epochs = frame["connection_epoch"], frame["space_epoch"]
+            if self._input_epochs is not None and epochs < self._input_epochs:
+                self._rejected_count += 1
+                self._last_error = "stale_input_epoch"
+                return False
+            if epochs == self._input_epochs and frame["sequence"] <= self._input_sequence:
                 self._rejected_count += 1
                 self._last_error = "non_monotonic_sequence"
                 return False
 
-            if self._mapping_identity is not None and (
-                frame["device_id"] != self._mapping_identity[0]
-                or int(frame["space_epoch"]) != self._mapping_identity[1]
-            ):
-                # Device reconnected in a new tracking space -> require recalibration
+            if epochs != self._input_epochs:
+                self._buttons.clear()
+            if self._mapping_epochs is not None and epochs != self._mapping_epochs:
+                self._mapping_epochs = None
                 self._needs_calibration = True
                 self.mapping.anchor = None
                 self._operator_session_id = None
                 self._state = "hold"
                 self._reason = "space_changed_recalibrate"
 
-            self._input_identity = identity
-            self._input_sequence = int(frame["sequence"])
+            self._input_epochs = epochs
+            self._input_sequence = frame["sequence"]
             self._latest = frame
             self._last_error = None
             return True
@@ -628,7 +683,7 @@ class TeleopControlPlugin:
         left_pose = kin.ee_pose_7("left", left_q)
         right_pose = kin.ee_pose_7("right", right_q)
         self.mapping.calibrate(frame, (left_pose, right_pose))
-        self._mapping_identity = (frame["device_id"], int(frame["space_epoch"]))
+        self._mapping_epochs = frame["connection_epoch"], frame["space_epoch"]
         self._needs_calibration = False
         self._operator_session_id = secrets.token_hex(16)
         self._cmd_q = {"left": left_q.copy(), "right": right_q.copy()}
@@ -643,6 +698,7 @@ class TeleopControlPlugin:
 
     def _reset_session(self) -> None:
         self._operator_session_id = None
+        self._mapping_epochs = None
         self._needs_calibration = True
         self.mapping.anchor = None
         self._cmd_q = None
@@ -800,8 +856,8 @@ class TeleopControlPlugin:
             in_status = self.input_status()
             output_active = bool(self.live and self._state == "active")
             instance_id = (
-                self._latest["instance_id"]
-                if self._latest is not None
+                self._binding["source_instance_id"]
+                if self._binding is not None
                 else "teleop_device"
             )
             status_text = (
@@ -820,8 +876,8 @@ class TeleopControlPlugin:
                 "emitted_monotonic_ns": self._clock(),
                 "clock_id": self._clock_id,
                 "source_sequence": self._input_sequence,
-                "connection_epoch": self._input_identity[1] if self._input_identity else 0,
-                "space_epoch": self._input_identity[2] if self._input_identity else 0,
+                "connection_epoch": self._input_epochs[0] if self._input_epochs else 0,
+                "space_epoch": self._input_epochs[1] if self._input_epochs else 0,
                 "operator_session_id": self._operator_session_id,
                 "mapping_epoch": self.mapping.epoch,
                 "state": self._state,
