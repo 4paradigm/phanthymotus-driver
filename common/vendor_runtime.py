@@ -404,6 +404,8 @@ def run_driver(
     driver_id: str,
     server_name: str,
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
+    *,
+    listen_host: str = "",
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -428,7 +430,7 @@ def run_driver(
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
     start_registration(port, config, driver_id)
-    server = ThreadingHTTPServer(("", port), make_handler(lambda: bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
     stopping = threading.Event()
 
     def shutdown(signum, _frame):
