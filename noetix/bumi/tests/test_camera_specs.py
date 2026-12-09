@@ -117,3 +117,26 @@ def test_map_frame_stamp_ns_rejects_unmappable_frames_instead_of_substituting_ar
     assert camera_specs.map_frame_stamp_ns(bad_nan, cmap, base_ns) is None
 
 
+def test_map_frame_stamp_ns_drops_duplicate_and_decreasing_source_stamps():
+    import types
+    from visual_odometry_contract import ClockMap
+
+    cmap = ClockMap()
+    base_ns = 1_796_788_000_000_000_000
+    make_frame = lambda ts: types.SimpleNamespace(
+        get_timestamp=lambda: ts,
+        get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+    )
+
+    assert camera_specs.map_frame_stamp_ns(make_frame(1000.0), cmap, base_ns) == base_ns
+    # Duplicate and out-of-order source timestamps must be dropped, never remapped to received_ns.
+    assert camera_specs.map_frame_stamp_ns(make_frame(1000.0), cmap, base_ns + 20_000_000) is None
+    assert camera_specs.map_frame_stamp_ns(make_frame(990.0), cmap, base_ns + 30_000_000) is None
+    # Next strictly advancing frame still maps cleanly against the original offset.
+    assert (
+        camera_specs.map_frame_stamp_ns(make_frame(1033.333), cmap, base_ns + 40_000_000)
+        == base_ns + 33_333_000
+    )
+
+
+

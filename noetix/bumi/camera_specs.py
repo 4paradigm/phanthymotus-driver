@@ -218,24 +218,16 @@ def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int | None:
 
     Reuses `visual_odometry_contract.ClockMap` so the public `camera`/`depth`
     topics honestly satisfy `timestamp_semantics: "source_capture_mapped"`.
-    Returns `None` if the frame's source timestamp or domain cannot be mapped
-    (never silently substitutes arrival time).
+    Returns `None` if the frame's source timestamp or domain is invalid,
+    duplicated, out of order, or drifted (never resets the offset to relabel
+    an offending frame with arrival time).
     """
     try:
         source_ms = float(frame.get_timestamp())
         domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
         return clock_map.convert(source_ms, domain, received_ns)
     except Exception:
-        # Reset once on clock/domain discontinuity so a transient SDK reset
-        # can re-lock; if mapping still fails, reject the frame rather than
-        # mislabeling arrival time as source_capture_mapped.
-        clock_map.domain = clock_map.offset = clock_map.previous = None
-        try:
-            source_ms = float(frame.get_timestamp())
-            domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
-            return clock_map.convert(source_ms, domain, received_ns)
-        except Exception:
-            return None
+        return None
 
 
 def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:
