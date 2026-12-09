@@ -22,7 +22,7 @@ MAX_OBS_AGE_MS = 600
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
-FOOTPRINT_HALF_WIDTH_M = 0.39  # Conservative envelope; measured width is 0.55 m.
+FOOTPRINT_HALF_WIDTH_M = 0.275  # Measured 0.55 m full width (Navi adds planning clearance).
 TOGGLES = {"dry_run": True, "rotate_only": False, "require_standing": False}
 CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
@@ -206,10 +206,10 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                  "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
                  "cancel_after_ms": CANCEL_AFTER_MS},
         "force_torque": None,
-        # Conservative static envelope for the normal navigation posture.
+        # Measured static chassis half-width for the normal navigation posture.
         # Navi adds its own separate dynamic clearance margin.
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH_M,
-                      "source": "estimate"},
+                      "source": "measured"},
     }
     if response is not None:
         descriptor["response"] = copy.deepcopy(response)
