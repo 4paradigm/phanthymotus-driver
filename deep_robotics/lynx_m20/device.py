@@ -18,6 +18,11 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+NATIVE_REPORTS = {
+    "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
+    "native_device_status": (5, "机器人上报的双电池、温度、灯光和相机状态"),
+    "native_basic_status": (6, "机器人上报的运动、步态、模式、充电和休眠状态"),
+}
 
 
 class M20Nodes:
@@ -112,6 +117,27 @@ class M20Nodes:
                 depth,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+
+        self._native_publishers = {}
+        self._published_reports = {}
+        for name, (_, description) in NATIVE_REPORTS.items():
+            topic = f"/{namespace}/lynx_m20/{name}"
+            self.streams[name] = {"topic": topic, "format": "data/json", "description": description}
+            self._native_publishers[name] = self.core.create_publisher(String, topic, 10)
+        self.robot.create_timer(0.2, self._publish_native_reports)
+
+    def _publish_native_reports(self):
+        from std_msgs.msg import String
+
+        for name, publisher in self._native_publishers.items():
+            report = self.native.report(NATIVE_REPORTS[name][0])
+            items = report.get("PatrolDevice", {}).get("Items")
+            if not isinstance(items, dict) or not items or report is self._published_reports.get(name):
+                continue
+            message = String()
+            message.data = json.dumps(items, ensure_ascii=False)
+            publisher.publish(message)
+            self._published_reports[name] = report
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -387,16 +413,15 @@ class M20Nodes:
 
 
 class M20StatePlugin:
-    NATIVE_REPORTS = {"native_motion_status": 4, "native_device_status": 5, "native_basic_status": 6}
-
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        result.extend(
+            tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
+                 topic_out=[{"topic": item["topic"], "format": item["format"]}])
+            for key, item in self.nodes.streams.items()
+        )
         result.extend([
-            tool("native_motion_status", "sensor", "读取机器人上报的运控与 16 关节状态（1002/4）"),
-            tool("native_device_status", "sensor", "读取机器人上报的双电池、温度、灯光和相机状态（1002/5）"),
-            tool("native_basic_status", "sensor", "读取机器人上报的运动、步态、模式、充电和休眠状态（1002/6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
@@ -418,10 +443,10 @@ class M20StatePlugin:
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
-        if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
-        if name in self.NATIVE_REPORTS:
-            report = self.nodes.native.report(self.NATIVE_REPORTS[name])
+        if name in NATIVE_REPORTS:
+            report = self.nodes.native.report(NATIVE_REPORTS[name][0])
             return report.get("PatrolDevice", {}).get("Items", report)
+        if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities":
