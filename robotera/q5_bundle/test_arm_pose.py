@@ -86,7 +86,7 @@ class ArmPoseTests(unittest.TestCase):
         transport.assert_called_once()
         return card
 
-    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False):
+    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, direction=None, distance_m=None):
         now = 1.0
         frame = 1
 
@@ -107,12 +107,18 @@ class ArmPoseTests(unittest.TestCase):
               patch.object(arm_pose, "notify") as notify):
             card._on_feedback(self.mpc.feedback(frame))
             now += feedback_age
-            args = {"side": "right", "confirm": True, **dict(zip("xyz", target))}
-            started = card.dispatch("move", args)
+            args = {"side": "right", "confirm": True}
+            if direction is None:
+                args.update(zip("xyz", target))
+                started = card.dispatch("move", args)
+            else:
+                # Canvas may submit hidden fields from the other actions.
+                started = card.dispatch("jog", dict(args, direction=direction, distance_m=distance_m,
+                                                    image_x=0, image_y=0, x=0, y=0, z=0))
             self.assertEqual(started["state"], "moving")
             worker = threads.Thread.call_args.kwargs
             threads.Thread.return_value.start.assert_called_once()
-            worker["target"](*worker["args"])
+            worker["target"](*worker["args"], **worker["kwargs"])
         notify.assert_called_once()
         action_id, status, result, tool = notify.call_args.args
         self.assertEqual((action_id, tool), (started["action_id"], "arm_pose"))
@@ -122,7 +128,7 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move", "locate_xy", "stop", "info"}
+        actions = {"start", "move", "jog", "locate_xy", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
@@ -132,7 +138,7 @@ class ArmPoseTests(unittest.TestCase):
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head"})
-        self.assertEqual(schema["x-completion"]["actions"], ["move"])
+        self.assertEqual(schema["x-completion"]["actions"], ["move", "jog"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         reply = card.dispatch("move", {"side": "right", "confirm": True, **dict(zip("xyz", GOAL))})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
@@ -298,6 +304,15 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual((status, result["error_code"]), ("error", error))
                 self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
+    def test_failed_ik_preflight_never_starts_mpc(self):
+        card = self.start_card(hardware_enable=True)
+        error = arm_pose.MotionError("TARGET_IK_FAILED", "No endpoint solution")
+        with patch.object(card, "_plan", side_effect=error):
+            status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "TARGET_IK_FAILED"))
+        self.assertEqual(self.mpc.requests, [])
+        self.assertEqual(self.mpc.waypoints, [])
+
     def test_real_preflight_respects_joint_and_cartesian_limits(self):
         card = self.start_card()
         chain = arm_pose.FlangeChain("right", START_JOINTS)
@@ -316,6 +331,28 @@ class ArmPoseTests(unittest.TestCase):
             previous_position, previous_joints = point.position, point.joints
         with self.assertRaises(arm_pose.InvalidPath):
             chain.solve(GOAL, None, chain.initial, time.monotonic() + 2.0, max_delta=0.0001)
+
+    def test_jog_moves_even_when_distance_is_below_absolute_move_tolerance(self):
+        card = self.start_card(hardware_enable=True)
+        status, result = self.run_move(card, direction="up", distance_m=0.005)
+        expected = (*START_POSITION[:2], START_POSITION[2] + 0.005)
+        self.assertEqual((status, result["state"], result["target"]), ("completed", "done", expected))
+        self.assertEqual(self.mpc.waypoints[-1][1].position, expected)
+
+    def test_jog_validation_and_hardware_gate(self):
+        card = self.start_card()
+        args = {"side": "right", "direction": "left", "distance_m": 0.01, "confirm": True}
+        for field, value, error in (
+            ("distance_m", 0.0, "BAD_ARGUMENT"),
+            ("distance_m", 0.051, "BAD_ARGUMENT"),
+            ("distance_m", float("nan"), "BAD_ARGUMENT"),
+            ("direction", "diagonal", "BAD_ARGUMENT"),
+            ("confirm", False, "CONFIRM_REQUIRED"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertEqual(card.dispatch("jog", {**args, field: value})["error_code"], error)
+        self.assertEqual(card.dispatch("jog", args)["error_code"], "ARM_POSE_DISABLED")
+        self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
     def test_at_target_completes_without_touching_mpc(self):
         status, result = self.run_move(self.start_card(hardware_enable=True), START_POSITION)
