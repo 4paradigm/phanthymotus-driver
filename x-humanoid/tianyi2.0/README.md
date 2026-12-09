@@ -44,11 +44,16 @@ depth wire to the new `/depth/visual_depth` topic with `image/depth-zlib`.
 No `lidar_depth` or `visual_depth` processing card is needed in this path.
 
 Once camera intrinsics arrive, `camera_depth.info.camera_info` declares the
-calibrated output intrinsics and a static nominal `vendor.body_mount`
-(`motus.camera_mount/1`, `mode: "static"`, `parent_frame: "base_link"`,
-`origin: "ground_projected"`, `z ≈ 1.492 m` standing-walk forward head pose,
-`accuracy_validated: false`). This static mount assumes the nominal forward
-walking pose and does not track articulated head or waist motion; overriding
+calibrated output intrinsics and a dynamic `vendor.body_mount`
+(`motus.camera_mount/1`, `mode: "dynamic"`, `parent_frame: "base_link"`,
+`origin: "ground_projected"`, `source: "calibrated_joint_fk"`,
+`accuracy_validated: false`) computed from live `/leg/status`, `/waist/status`,
+and `/head/status` joint angles interpolated at each depth frame's capture
+timestamp and cross-checked against `/ob_camera_head/accel/sample`. Each
+capture-time mount packet is published on
+`/{namespace}/camera/head/depth/body_mount` before the matching depth frame;
+missing/stale joint feedback or an IMU pitch mismatch > 10° emits
+`status: "unavailable"` so Navi safely degrades to 2D. Overriding
 `CAMERA_BODY_FRAME` to another frame omits `origin` unless configured as
 `base_footprint`.
 

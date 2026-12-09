@@ -1964,8 +1964,10 @@ class DepthCameraPlugin:
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
         self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
         self._mount_epoch = _uuid4().hex
+        self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
         self._body_mount_matrix = plugin_config.get("body_mount_fixed_matrix")
         self._body_mount_cache = (None, None)
+        self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
         self._first_published_at = None
@@ -2043,6 +2045,12 @@ class DepthCameraPlugin:
         from sensor_msgs.msg import CompressedImage as _CI
         if self._pub is None:
             self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
+        if self._body_mount is None and self._body_mount_matrix is None:
+            from head_body_mount import HeadBodyMountSource
+            self._body_mount = HeadBodyMountSource(
+                self._sub_node, self._pub_node, self._body_mount_topic,
+                body_frame=self._body_frame,
+            )
         if not self._camera_info_subscriptions:
             for stream in ("depth", "color"):
                 subscription = self._sub_node.create_subscription(
@@ -2210,6 +2218,12 @@ class DepthCameraPlugin:
                 if not self._running or generation != self._generation:
                     return
                 publisher = self._pub
+                body_mount = self._body_mount
+            if body_mount is not None:
+                stamp = getattr(msg.header, "stamp", None)
+                if hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
+                    stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+                    body_mount.publish(stamp_ns, str(msg.header.frame_id))
             bridge_started = time.monotonic()
             accepted = publisher.publish(out)
             if accepted is False:
@@ -2275,7 +2289,6 @@ class DepthCameraPlugin:
         depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
         from common.camera_info import build
         from head_depth_calibration import (
-            TIANYI_NOMINAL_BODY_FROM_CAMERA,
             build_static_body_mount,
             center_crop,
             color_to_depth_map,
@@ -2314,19 +2327,22 @@ class DepthCameraPlugin:
         declaration = None
         if output_camera is not None:
             target = "color" if registered else "depth"
-            if self._body_mount_cache[0] != frame_id:
-                self._body_mount_cache = (
-                    frame_id,
-                    build_static_body_mount(
-                        self._namespace, frame_id,
-                        body_frame=self._body_frame,
-                        epoch=self._mount_epoch,
-                        matrix=(TIANYI_NOMINAL_BODY_FROM_CAMERA
-                                if self._body_mount_matrix is None
-                                else self._body_mount_matrix),
-                    ),
-                )
-            mount = self._body_mount_cache[1]
+            if self._body_mount_matrix is not None:
+                if self._body_mount_cache[0] != frame_id:
+                    self._body_mount_cache = (
+                        frame_id,
+                        build_static_body_mount(
+                            self._namespace, frame_id,
+                            body_frame=self._body_frame,
+                            epoch=self._mount_epoch,
+                            matrix=self._body_mount_matrix,
+                        ),
+                    )
+                mount = self._body_mount_cache[1]
+            elif self._body_mount is not None:
+                mount = self._body_mount.declaration(frame_id)
+            else:
+                mount = None
             vendor = {
                 "input_topic": "/ob_camera_head/depth/image_raw",
                 "frame_id": frame_id,
