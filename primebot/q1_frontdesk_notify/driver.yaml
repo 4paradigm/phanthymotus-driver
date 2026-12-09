@@ -1,0 +1,13 @@
+id: primebot-q1-frontdesk-notify
+name: PrimeBot Q1 Front Desk Notify
+category: driver
+hardware_provider: primebot
+hardware_model: q1
+image_name: primebot-q1-frontdesk-notify
+port: 15796
+mcp_url: "http://localhost:15796/mcp"
+description: Send a Feishu front desk assistance notification with a unique case ID
+build_context_extras:
+  - ../../common
+cards:
+  - { name: frontdesk_notify, type: actuator }

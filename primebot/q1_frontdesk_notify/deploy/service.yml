@@ -1,0 +1,16 @@
+primebot-q1-frontdesk-notify:
+  image: __IMAGE__
+  container_name: embodied-primebot-q1-frontdesk-notify
+  network_mode: host
+  volumes:
+    - /opt/phanthy-motus/data/q1-frontdesk-notify:/state
+  environment:
+    Q1_FRONTDESK_FEISHU_APP_ID: "${Q1_FRONTDESK_FEISHU_APP_ID:-}"
+    Q1_FRONTDESK_FEISHU_APP_SECRET: "${Q1_FRONTDESK_FEISHU_APP_SECRET:-}"
+    Q1_FRONTDESK_FEISHU_CHAT_ID: "${Q1_FRONTDESK_FEISHU_CHAT_ID:-}"
+  restart: unless-stopped
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
