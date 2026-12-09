@@ -134,11 +134,13 @@ class HeadServoPlugin:
 
     PREFIX = "head_servo"
 
-    def __init__(self, config: dict, namespace: str, ros2, conflict=None):
+    def __init__(self, config: dict, namespace: str, ros2, conflict=None,
+                 on_activity=None):
         self._cfg = dict(config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._conflict = conflict or (lambda: "")
+        self._on_activity = on_activity
         self._lock = threading.RLock()
 
         self._hz = _positive(self._cfg.get("expected_hz", DEFAULT_HZ),
@@ -172,6 +174,8 @@ class HeadServoPlugin:
 
         self._running = False
         self._paused = False
+        self._holding_state = ""
+        self._events: list[dict] = []
         self._input_topic = ""
         self._sink = None
         self._sub_node = None
@@ -412,6 +416,7 @@ class HeadServoPlugin:
             self._input_topic = topic
             self._running = True
             self._paused = False
+            self._holding_state = ""
             self._target_rad = None
             self._last_apply_at = None
             self._last_command = [0.0] * 6
@@ -427,7 +432,8 @@ class HeadServoPlugin:
                 return {"state": "idle"}
             self._running = False
             self._paused = False
-            self._hold()
+            self._holding_state = ""
+            self._hold(source="stop")
             self._sink = None
             topic = self._input_topic
             self._input_topic = ""
@@ -443,12 +449,36 @@ class HeadServoPlugin:
         print(f"[head_servo] stopped ({topic})", flush=True)
         return {"state": "idle"}
 
+    def _announce(self, event: str, reason: str = "") -> dict:
+        """Emit an unthrottled state-transition announcement (not per-command)."""
+        entry = {
+            "event": event,
+            "reason": reason,
+            "ts_ms": int(time.time() * 1000),
+        }
+        self._events.append(entry)
+        if len(self._events) > 32:
+            del self._events[:-32]
+        msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
+        print(msg, flush=True)
+        cb = self._on_activity
+        if cb is not None:
+            try:
+                cb(dict(entry))
+            except Exception:
+                pass
+        return entry
+
     def _pause(self) -> dict:
         with self._lock:
             if not self._running:
                 return {"state": "idle"}
+            was_paused = self._paused
             self._paused = True
-            self._hold()
+            self._holding_state = "paused"
+            self._hold(source="pause")
+            if not was_paused:
+                self._announce("paused", "explicit pause")
         return self._info()
 
     def _resume(self) -> dict:
@@ -458,9 +488,13 @@ class HeadServoPlugin:
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
+            was_paused = self._paused
             self._paused = False
+            self._holding_state = ""
             self._target_rad = None
             self._last_apply_at = None
+            if was_paused:
+                self._announce("resumed_from_pause", "explicit resume")
         return self._info()
 
     def _info(self) -> dict:
@@ -507,6 +541,8 @@ class HeadServoPlugin:
                 "motor_errors": motor_errors,
                 "last_command": list(self._last_command),
                 "last": copy.deepcopy(self._last),
+                "holding_state": self._holding_state,
+                "events": copy.deepcopy(self._events),
                 "counts": dict(self._counts),
                 # Never return top-level "error" from info(): main.py flags any
                 # truthy "error" field as MCP isError=True even when running.
@@ -680,6 +716,12 @@ class HeadServoPlugin:
         self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
 
         if self._dry_run:
+            if self._holding_state == "watchdog_hold":
+                self._holding_state = ""
+                self._announce(
+                    "resumed_from_watchdog",
+                    "fresh command received after watchdog hold",
+                )
             self._integrate_target(wy, wz, now, require_status=False)
             self._counts["dry_run_commands"] += 1
             self._last_error = ""
@@ -696,6 +738,13 @@ class HeadServoPlugin:
         target = self._integrate_target(wy, wz, now, require_status=True)
         if target is None:
             return
+
+        if self._holding_state == "watchdog_hold":
+            self._holding_state = ""
+            self._announce(
+                "resumed_from_watchdog",
+                "fresh command received after watchdog hold",
+            )
 
         # Zero velocity anchors target to actual angle; avoid spamming identical holds.
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
@@ -788,7 +837,7 @@ class HeadServoPlugin:
             self._last_error = f"publish failed: {exc}"
             self._last = {"verdict": "ERROR", "reason": self._last_error}
 
-    def _hold(self):
+    def _hold(self, source: str = "watchdog"):
         """Watchdog / pause / stop hold: anchor target to current head position."""
         self._counts["holds"] += 1
         self._last_command = [0.0] * 6
@@ -798,5 +847,9 @@ class HeadServoPlugin:
                 mid: self._head_status[mid]["pos"]
                 for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
             }
+        if source == "watchdog" and self._running and not self._paused:
+            if self._holding_state != "watchdog_hold":
+                self._holding_state = "watchdog_hold"
+                self._announce("watchdog_hold", "command stream timeout or abort")
         else:
             self._target_rad = None

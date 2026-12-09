@@ -347,3 +347,179 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     assert len(added_core) == 1
     assert first_sub.destroyed is True
     assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
+
+
+def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeypatch):
+    import importlib
+    import threading
+
+    # Stub rclpy and logsafe so main.py can be imported without a ROS 2 runtime.
+    rclpy_mod = types.ModuleType("rclpy")
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    fake_logsafe = types.ModuleType("common.logsafe")
+    fake_logsafe.install = lambda: None
+    monkeypatch.setitem(sys.modules, "common.logsafe", fake_logsafe)
+    fake_ext = types.ModuleType("ext_devices")
+    fake_ext.DEFAULT_SENDER_PATH = ""
+    fake_ext.DEFAULT_SENDER_PORT = 0
+    fake_ext.probe_remote_host = lambda *_a, **_kw: {}
+    monkeypatch.setitem(sys.modules, "ext_devices", fake_ext)
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+
+    # 1) Conflict callback blocks head_servo start and resume.
+    conflict_reason = ["head_gesture sequence is active"]
+    plugin = HS.HeadServoPlugin(
+        {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
+        conflict=lambda: conflict_reason[0],
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    denied_start = plugin.dispatch("start", {})
+    assert denied_start["state"] == "error"
+    assert "head_gesture" in denied_start["error"]
+    assert not plugin.reserves_head()
+
+    # Clear conflict -> start succeeds, then pause -> conflict returns -> resume blocked.
+    conflict_reason[0] = ""
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running"
+    assert plugin.reserves_head()
+
+    plugin.dispatch("pause", {})
+    assert not plugin.reserves_head()
+    conflict_reason[0] = "head_gesture sequence is active"
+    denied_resume = plugin.dispatch("resume", {})
+    assert denied_resume["state"] == "error"
+    assert "head_gesture" in denied_resume["error"]
+
+    conflict_reason[0] = ""
+    resumed = plugin.dispatch("resume", {})
+    assert resumed["state"] == "running"
+    assert plugin.reserves_head()
+    plugin.stop()
+
+    # 2) TianyiDeviceBundle bidirectional arbitration with _head_gesture & _head_servo.
+    bundle = object.__new__(MAIN.TianyiDeviceBundle)
+    bundle._loco_servo = None
+    bundle._head_command_lock = threading.RLock()
+    gesture_active = [True]
+    bundle._head_gesture = types.SimpleNamespace(
+        _sequence=types.SimpleNamespace(is_active=lambda: gesture_active[0])
+    )
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
+        conflict=bundle._head_motion_problem,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    bundle._head_servo = servo
+
+    dispatched = []
+
+    def _fake_dispatch(tool_name, args):
+        if tool_name == "head_servo":
+            return servo.dispatch(args.get("action", ""), args)
+        dispatched.append((tool_name, args.get("action")))
+        return {"state": "ok"}
+
+    bundle._dispatch = _fake_dispatch
+
+    # While gesture is active, head_servo start is rejected.
+    res_block = bundle.dispatch("head_servo", {"action": "start"})
+    assert res_block["state"] == "error"
+    assert "head_gesture" in res_block["error"]
+
+    # Once gesture finishes, head_servo starts and blocks head / head_gesture motions.
+    gesture_active[0] = False
+    res_ok = bundle.dispatch("head_servo", {"action": "start"})
+    assert res_ok["state"] == "running"
+
+    res_head = bundle.dispatch("head", {"action": "move_pos", "yaw": 10.0})
+    assert res_head["state"] == "error" and res_head["owner"] == "head_servo"
+
+    res_scan = bundle.dispatch("head_gesture", {"action": "scan"})
+    assert res_scan["state"] == "error" and res_scan["owner"] == "head_servo"
+
+    # Non-motion actions (e.g. head_gesture.cancel) remain allowed.
+    res_cancel = bundle.dispatch("head_gesture", {"action": "cancel"})
+    assert res_cancel["state"] == "ok"
+    assert dispatched == [("head_gesture", "cancel")]
+    servo.stop()
+
+
+def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, capsys):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    activity = []
+    plugin = HS.HeadServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0},
+        "nvidia_desktop",
+        ros2=types.SimpleNamespace(),
+        on_activity=activity.append,
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    plugin.dispatch("start", {})
+    capsys.readouterr()  # clear start log
+
+    # 1) Explicit pause -> resume emits paused and resumed_from_pause once each.
+    plugin.dispatch("pause", {})
+    plugin.dispatch("pause", {})  # idempotent, should not duplicate
+    plugin.dispatch("resume", {})
+    plugin.dispatch("resume", {})  # idempotent, should not duplicate
+    assert [e["event"] for e in activity] == ["paused", "resumed_from_pause"]
+
+    out = capsys.readouterr().out
+    assert "[head_servo] paused:" in out
+    assert "[head_servo] resumed_from_pause:" in out
+
+    # 2) Watchdog hold -> blocked apply does NOT falsely announce resume -> fresh valid
+    #    apply announces resumed_from_watchdog ONCE (not per command).
+    plugin._hold()
+    plugin._hold()  # repeated watchdog tick should not duplicate
+    assert [e["event"] for e in activity] == [
+        "paused", "resumed_from_pause", "watchdog_hold",
+    ]
+    assert plugin._info()["holding_state"] == "watchdog_hold"
+
+    # No /head/status yet -> safety check blocks -> still in watchdog_hold.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert plugin._info()["holding_state"] == "watchdog_hold"
+    assert [e["event"] for e in activity] == [
+        "paused", "resumed_from_pause", "watchdog_hold",
+    ]
+
+    # Provide fresh status and send 3 commands -> resumed_from_watchdog emitted once.
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    for _ in range(3):
+        now[0] += 0.1
+        plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+
+    assert len(published) == 3
+    events = [e["event"] for e in activity]
+    assert events == [
+        "paused",
+        "resumed_from_pause",
+        "watchdog_hold",
+        "resumed_from_watchdog",
+    ]
+    info = plugin._info()
+    assert info["holding_state"] == ""
+    assert [e["event"] for e in info["events"]] == events
+    assert "error" not in info
+    plugin.stop()

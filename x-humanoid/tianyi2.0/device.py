@@ -309,6 +309,10 @@ class _ActionSequence:
             self._thread = thread
         thread.start()
 
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
     def cancel(self) -> bool:
         with self._lock:
             cancel_event = self._cancel_event
