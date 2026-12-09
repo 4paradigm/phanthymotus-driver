@@ -18,6 +18,7 @@ from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
+from .relative_move import HeliosRelativeMove
 
 
 def main():
@@ -40,6 +41,7 @@ def main():
                HeliosCamera(config, namespace, ros2),
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
