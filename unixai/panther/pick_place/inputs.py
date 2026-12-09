@@ -59,6 +59,21 @@ def resolve_topics(args, own_topics=None):
     return result
 
 
+class ObservationTimeout(RuntimeError):
+    """No usable stationary RGB-D + VOP set arrived in time; ``diagnostics`` says why."""
+
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def new_diagnostics():
+    """Counters filled while ``observe`` waits; returned with OBSERVATION_TIMEOUT."""
+    return {"window_restarts": {"robot_moved": 0, "inputs_not_fresh": 0, "scene_changed": 0},
+            "largest_motion": {}, "rgb_frames_checked": 0, "vop_results_after_settle": 0,
+            "vop_results_unpaired": {"no_rgb_within_0_2_s": 0, "no_depth_within_0_2_s": 0, "too_old": 0}}
+
+
 def _finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
@@ -342,7 +357,15 @@ class ObservationInputs:
             raise ValueError("RGB JPEG cannot be decoded")
         return cv2.resize(rgb, (160, 120), interpolation=cv2.INTER_AREA).astype(np.int16), rgb.shape
 
-    def snapshot(self, after, cancel, check):
+    def snapshot(self, after, cancel, check, deadline=None, diagnostics=None):
+        """Wait for a stationary RGB-D pair and a VOP result started after it settled.
+
+        ``check`` returns False while the robot moves or inputs are stale (it
+        records why in ``diagnostics``). Past ``deadline`` (``time.time()``
+        seconds) this raises ObservationTimeout with the counters.
+        """
+        stats = diagnostics if diagnostics is not None else new_diagnostics()
+        unpaired = {reason: set() for reason in stats["vop_results_unpaired"]}
         source = self.identity()
         first_detection = baseline = None
         checked_stamp = 0
@@ -350,6 +373,12 @@ class ObservationInputs:
         while True:
             if cancel.is_set():
                 raise RuntimeError("Observation cancelled")
+            if deadline is not None and time.time() > deadline:
+                for reason, stamps in unpaired.items():
+                    stats["vop_results_unpaired"][reason] = len(stamps)
+                raise ObservationTimeout(
+                    "No stationary RGB-D frame with a matching VOP result arrived in time; see diagnostics",
+                    stats)
             if check() is False:
                 # Pose/input readiness recovered or is still settling. Discard
                 # the entire old window, including its in-flight detections.
@@ -377,8 +406,11 @@ class ObservationInputs:
                 elif np.mean(np.abs(thumb - baseline) > 20) > 0.005:
                     after, baseline, first_detection = stamp, thumb, None
                     restarts += 1
+                    stats["window_restarts"]["scene_changed"] += 1
+                stats["rgb_frames_checked"] += 1
                 checked_stamp = stamp
             detections = [d for d in buffers["objects"] if d["timestamp"] - d["latency_ms"] / 1000 > after]
+            stats["vop_results_after_settle"] = len(detections)
             if detections and first_detection is None:
                 # Drain an inference/queued frame that may predate settling.
                 first_detection = detections[0]["timestamp"]
@@ -389,13 +421,17 @@ class ObservationInputs:
                     continue
                 candidates = [rgb for rgb in buffers["rgb"] if rgb["stamp_ns"] / 1e9 > after
                               and abs(rgb["stamp_ns"] / 1e9 - started) <= MAX_RGBD_SKEW]
+                if not candidates:
+                    unpaired["no_rgb_within_0_2_s"].add(objects["timestamp"])
                 for rgb in sorted(candidates, key=lambda r: abs(r["stamp_ns"] / 1e9 - started)):
                     depths = [d for d in buffers["depth"] if d["stamp_ns"] / 1e9 > after
                               and abs(d["stamp_ns"] - rgb["stamp_ns"]) / 1e9 <= MAX_RGBD_SKEW]
                     if not depths:
+                        unpaired["no_depth_within_0_2_s"].add(objects["timestamp"])
                         continue
                     depth = min(depths, key=lambda d: abs(d["stamp_ns"] - rgb["stamp_ns"]))
                     if time.time() - objects["timestamp"] > 1 or time.time() - rgb["stamp_ns"] / 1e9 > MAX_FRAME_AGE:
+                        unpaired["too_old"].add(objects["timestamp"])
                         continue
                     geometry = self.geometry()
                     for frame in (rgb, depth):

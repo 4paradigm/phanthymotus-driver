@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
 from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
-from pick_place.inputs import ObservationInputs, resolve_topics  # noqa: E402
+from pick_place.inputs import ObservationInputs, ObservationTimeout, resolve_topics  # noqa: E402
 from pick_place.kinematics import Chain, IKError, straight_path, timed, top_down_rotation  # noqa: E402
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
                               image_directions, table_point)
@@ -472,8 +472,11 @@ class FakeInputs:
     def identity(self):
         return {"topics": [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"], "session_id": "s"}
 
-    def snapshot(self, after, cancel, check):
+    def snapshot(self, after, cancel, check, deadline=None, diagnostics=None):
         assert check() is not None
+        if self.photo is None:
+            raise ObservationTimeout("No stationary RGB-D frame with a matching VOP result arrived in time",
+                                     diagnostics)
         return dict(self.photo)
 
 
@@ -563,6 +566,31 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["observation_required"])
         self.assertNotIn(("claim", "right"), self.device.calls)
         self.assertIn(("camera_transform", "body_link", "camera_color_optical_frame"), self.device.calls)
+
+    def test_observe_times_out_with_what_kept_it_waiting(self):
+        self.plugin._inputs = FakeInputs(None)
+        jitter = iter([0.0, 0.01, 0.0])
+
+        def joints(max_age_s=0.5):
+            values = dict(self.device.joints)
+            values["joint_head1"] += next(jitter, 0.0)  # 0.57 deg: above the 0.2 deg still limit
+            return values
+
+        self.device.joint_positions = joints
+        reply = self.plugin.dispatch("observe", {"confirm_motion": True})
+        self.assertEqual(reply["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertEqual(result["code"], "OBSERVATION_TIMEOUT")
+        self.assertTrue(result["observation_required"])
+        diagnostics = result["diagnostics"]
+        self.assertEqual(diagnostics["window_restarts"]["robot_moved"], 1)
+        self.assertEqual(diagnostics["largest_motion"]["joint_head1"], {"change": 0.573, "unit": "deg"})
+        self.assertIsNone(self.plugin._observation)
+
+    def test_observe_timeout_is_configurable_within_bounds(self):
+        self.assertEqual(self.plugin.dispatch("config", {"observe_timeout_s": 30})["observe_timeout_s"], 30.0)
+        self.assertEqual(self.plugin.dispatch("config", {"observe_timeout_s": 2})["code"], "INVALID_CONFIG")
 
     def test_grab_to_runs_the_full_sequence_with_bounded_squeeze(self):
         self.observe()
@@ -712,6 +740,37 @@ class InputTests(unittest.TestCase):
         self.assertEqual((photo["width"], photo["height"]), (WIDTH, HEIGHT))
         self.assertLessEqual(photo["synchronization"]["rgb_depth_skew_ms"], 200)
         self.assertGreater(photo["captured_at"], photo["synchronization"]["settled_after"])
+
+    def test_snapshot_times_out_and_says_which_pairing_failed(self):
+        import cv2
+
+        inputs = ObservationInputs(lambda: FakeDevice().camera_info("rgb"))
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        jpeg = cv2.imencode(".jpg", np.zeros((HEIGHT, WIDTH, 3), np.uint8))[1].tobytes()
+        stop = threading.Event()
+
+        def feed():  # RGB and VOP keep coming; depth never does
+            while not stop.is_set():
+                now = time.time()
+                inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
+                                       "stamp_ns": int(now * 1e9), "received_at": now})
+                inputs.receive("objects", {"data": '{"timestamp": %f, "latency_ms": 50, "count": 0, "objects": []}'
+                                                   % time.time(), "received_at": now})
+                time.sleep(0.1)
+
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(ObservationTimeout) as raised:
+                inputs.snapshot(time.time() + 0.15, threading.Event(), lambda: True, deadline=time.time() + 1.5)
+        finally:
+            stop.set()
+            thread.join()
+        diagnostics = raised.exception.diagnostics
+        self.assertGreater(diagnostics["rgb_frames_checked"], 5)
+        self.assertGreater(diagnostics["vop_results_after_settle"], 0)
+        self.assertGreater(diagnostics["vop_results_unpaired"]["no_depth_within_0_2_s"], 0)
+        self.assertEqual(diagnostics["window_restarts"]["scene_changed"], 0)
 
     def test_receive_rejects_wrong_formats(self):
         inputs = ObservationInputs(lambda: None)

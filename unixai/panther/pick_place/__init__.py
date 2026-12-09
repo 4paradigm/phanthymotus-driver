@@ -18,7 +18,7 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, tool
 from .geometry import displacement, positions, rotation_degrees
 from .gripper import GripperCurve
-from .inputs import ObservationInputs
+from .inputs import ObservationInputs, ObservationTimeout, new_diagnostics
 from .kinematics import Chain, timed
 from .transfer import GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text, plan
 
@@ -68,6 +68,11 @@ CONFIG_PROPERTIES = {
     "abort_on_missed_grasp": {
         "type": "boolean", "default": True,
         "description": "按手指停住的位置判断没夹到时，抬起张爪返回预备姿态并报错，不再搬运。软物体可能被误判，可关闭。",
+    },
+    "observe_timeout_s": {
+        "type": "number", "minimum": 5, "maximum": 60, "default": 20,
+        "description": "到达观察姿态后最多等多久凑齐静止的 RGB-D 和 VOP 结果（s），5～60。"
+                       "超时返回 OBSERVATION_TIMEOUT 和 diagnostics（被哪类变化打断、各关节最大变化等）。",
     },
     "observe_after_transfer": {
         "type": "boolean", "default": False,
@@ -324,6 +329,9 @@ class PickPlacePlugin:
             result["code"] = "REJECTED"
         elif isinstance(exc, GraspMissed):
             result["code"] = "GRASP_NOT_DETECTED"
+        elif isinstance(exc, ObservationTimeout):
+            result["code"] = "OBSERVATION_TIMEOUT"
+            result["diagnostics"] = copy.deepcopy(exc.diagnostics)
         return "cancelled" if active["cancel"].is_set() else "error", result
 
     def _finish(self, active, status, result):
@@ -450,32 +458,52 @@ class PickPlacePlugin:
                     raise RuntimeError("Action cancelled")
                 active["motion_sent"] = True
             self.device.follow_arm_trajectory(claim, [list(map(float, target))], times, cancel)
+        started = time.time()
+        deadline = started + float(config["observe_timeout_s"])
+        diagnostics = new_diagnostics()
         while True:
             readiness = self._inputs.info()
             if readiness["state"] == "error":
                 raise RuntimeError(readiness["error"])
             if readiness["fresh"]:
                 break
+            if time.time() > deadline:
+                diagnostics["inputs_missing"] = list(readiness.get("missing", []))
+                raise ObservationTimeout("Observation inputs did not become fresh in time: "
+                                         + ", ".join(readiness.get("missing", [])), diagnostics)
             if cancel.wait(0.1):
                 raise RuntimeError("Action cancelled")
         reference = [self._still_state()]
+        largest = diagnostics["largest_motion"]
+
+        def note(name, change, unit):
+            if change > largest.get(name, {}).get("change", 0):
+                largest[name] = {"change": round(change, 3), "unit": unit}
 
         def still():
             joints, lift = self._still_state()
             before_joints, before_lift = reference[0]
-            moved = (joints.keys() != before_joints.keys()
-                     or any(abs(joints[name] - before_joints[name]) > STILL_JOINT_RAD for name in joints)
-                     or (lift is None) != (before_lift is None)
-                     or (lift is not None and abs(lift - before_lift) > STILL_LIFT_M))
+            moved = joints.keys() != before_joints.keys() or (lift is None) != (before_lift is None)
+            for name in joints.keys() & before_joints.keys():
+                change = abs(joints[name] - before_joints[name])
+                note(name, math.degrees(change), "deg")
+                moved = moved or change > STILL_JOINT_RAD
+            if lift is not None and before_lift is not None:
+                note("lift", abs(lift - before_lift) * 1000, "mm")
+                moved = moved or abs(lift - before_lift) > STILL_LIFT_M
             if moved:
                 reference[0] = (joints, lift)
+                diagnostics["window_restarts"]["robot_moved"] += 1
                 return False
             state = self._inputs.info()
             if state["state"] == "error":
                 raise RuntimeError(state.get("error") or "Observation input stopped")
+            if not state["fresh"]:
+                diagnostics["window_restarts"]["inputs_not_fresh"] += 1
             return state["fresh"]
 
-        photo = self._inputs.snapshot(time.time() + 0.15, cancel, still)
+        photo = self._inputs.snapshot(time.time() + 0.15, cancel, still,
+                                      deadline=deadline, diagnostics=diagnostics)
         camera, source = self.device.camera_transform(self._base_link, photo["frame_id"], photo["rgb_stamp_ns"])
         joints, lift = reference[0]
         metadata = {key: value for key, value in photo.items() if key not in ("jpeg", "depth_zlib")}

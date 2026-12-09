@@ -61,6 +61,17 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 3. 保存一份 RGB、深度、物品列表、内参、拍摄时刻相机位姿、升降高度和底盘里程计位姿，
    只存在内存里。
 
+第 2 步最多等 `observe_timeout_s`（默认 20 s）。超时返回 `OBSERVATION_TIMEOUT`，结果里的
+`diagnostics` 说明卡在哪一步：
+
+- `window_restarts`：静止窗口被打断的次数，分 `robot_moved`（关节/升降变化超限）、
+  `inputs_not_fresh`、`scene_changed`（画面里有东西在动）；
+- `largest_motion`：每个头部/手臂关节和升降在两次检查之间的最大变化（°/mm），
+  用来判断是真在动还是反馈本身抖动超过 0.2° / 1 mm；
+- `rgb_frames_checked`、`vop_results_after_settle`：静止后检查过的 RGB 帧数和收到的 VOP 结果数；
+- `vop_results_unpaired`：VOP 结果没配上 RGB-D 的原因（0.2 s 内没有 RGB、没有深度、结果已超过 1 s）；
+- 输入一直没就绪时是 `inputs_missing`。
+
 结果包含 `observation_id`、`captured_at`、`width/height`、`objects`、`count`、`objects_timestamp`、
 `synchronization` 和 `camera_pose_source`。`camera_pose_source` 为 `configured_cad_estimate` 时，
 相机到头部的安装偏移还是 CAD 估计，见下文“上机前”。
@@ -158,6 +169,7 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 | `open_margin_mm` | 15 | 下降前张开比物体宽的毫米数 |
 | `place_release_height_mm` | 10 | 放置时物体底面离桌面的高度 |
 | `abort_on_missed_grasp` | true | 没夹到时返回而不继续搬运 |
+| `observe_timeout_s` | 20 | `observe` 等静止 RGB-D 和 VOP 结果的最长时间，5～60 s |
 | `observe_after_transfer` | false | 搬运后是否再拍一张照片（同 RM75） |
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
