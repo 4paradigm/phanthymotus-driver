@@ -285,6 +285,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `grasp` | `open`、`close`、`set`、`detect`、`grasp`、`read_pose`、`read_depth`、`move_pose`；生命周期 `start/stop/info` | 夹爪 `/leju_claw_command`（`kuavo_msgs/lejuClawCommand`）+ `camera_head/depth` + 双臂 `/mm/two_arm_hand_pose_cmd` + 末端 `/sensors_data_raw/ee_fk` |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
 | `joints` | 系统 `start`、`stop`、`info` | 两路：`sensor/skeleton` 骨架姿态 + `data/json` 原始 joint_state |
@@ -293,6 +294,8 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `model` | resource 读取 | 本地 `resource/kuavo5w_model.urdf` 参考骨架；离线可读 |
 
 `base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
+
+`grasp` 是双臂对夹视觉抓取卡，**夹爪能力已并入本卡**：每臂末端一片平面指，`open/close/set` 直接控爪（经 `/leju_claw_command`，position 0=闭/100=开、velocity 默认 50、effort 默认 1.0A，状态读 `/leju_claw_state`，两侧都 3=grabbed）；`detect` 拍 RGB-D 求箱体 6D 位姿与双臂抓取位姿（只测不动）；`grasp` 用双臂把两片平面摆到箱子两侧固定间距，靠 `close+effort` 压紧，确认两侧 grabbed 后双臂一起抬升→可选底盘→张开→归零（异步 ACP）。配置见 `plugins.grasp`（夹爪传输在 `plugins.grasp.claw`）。完整 `grasp` 需标定手眼与左右臂抓取朝向，缺一拒绝运动；`open/close/set/detect` 不需要。标定辅助：`read_pose` 只读返回左右末端位姿(position+quaternion)与夹爪状态；`read_depth` 只读返回深度中值/min/max/有效点+粗网格（定 table_z/roi）；`move_pose` 按 `frame` + 左/右 `position/quaternion` 移动双臂（异步 ACP，可只给一侧、另一侧保持当前）——用这几张动作即可在画布完成"摆位→读数→标定"。
 
 视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`，最后 `navi → base_servo`。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。头部相机可转动，当前 navi 不补偿头部姿态，因此导航前须让头部朝正前，导航期间保持不动。
 

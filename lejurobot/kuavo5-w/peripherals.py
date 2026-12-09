@@ -226,6 +226,38 @@ class Peripherals:
             self._session()
             return copy.deepcopy(self._footprint)
 
+    def body_mount(self):
+        """Latest camera_head_color_optical_frame -> base_link packet, or None.
+
+        ``matrix`` is ``body_from_camera``: ``mat4_apply(matrix, p)`` maps a
+        camera point into base_link. Stale or unavailable estimates return
+        None rather than a guessed identity.
+        """
+        with self._lock:
+            self._session()
+            packet = copy.deepcopy(self._mount_status)
+            fresh = time.monotonic() - self._mount_at <= 1.0
+        if not fresh or packet.get('status') != 'available' or not isinstance(packet.get('matrix'), list):
+            return None
+        return packet
+
+    def latest_image(self, card, max_age_s=1.0):
+        """Copy of the last validated ``(payload, header)`` for a camera card."""
+        with self._lock:
+            self._session()
+            item = self._images.get(card)
+            seen = self._seen.get(card)
+        if item is None or seen is None or time.monotonic() - seen > max_age_s:
+            return None
+        payload, header = item
+        return bytes(payload), dict(header)
+
+    def calibration(self, card):
+        """Last validated CameraInfo for a camera card (K/D/width/height) or None."""
+        with self._lock:
+            self._session()
+            return copy.deepcopy(self._calibrations.get(card))
+
     def _depth_aligned(self):
         return registered_pair(self._calibrations.get('camera_head'),
                                self._calibrations.get('camera_depth'), self._depth_registration)
