@@ -17,6 +17,7 @@ from .spatial_map import HeliosSpatialMap
 from .camera import HeliosCamera
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
+from .relative_move import HeliosRelativeMove
 
 
 def main():
@@ -36,6 +37,7 @@ def main():
                HeliosCamera(config, namespace, ros2),
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosRelativeMove(config),
                HeliosSpatialMap(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])

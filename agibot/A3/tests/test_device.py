@@ -2274,6 +2274,22 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             head.dispatch("send", {"yaw": 1.2})
 
+    def test_head_control_presets_ignore_retained_position_fields(self):
+        head = find_plugin(self.plugins, "head_control")
+        args = {"yaw": -1, "pitch": 0, "duration_ms": 0}
+        for action, expected in (
+            ("look_left", {"head_yaw_joint": 0.6, "head_pitch_joint": 0.0}),
+            ("look_right", {"head_yaw_joint": -0.6, "head_pitch_joint": 0.0}),
+            ("look_up", {"head_yaw_joint": 0.0, "head_pitch_joint": 0.15}),
+            ("look_down", {"head_yaw_joint": 0.0, "head_pitch_joint": -0.3}),
+            ("center", {"head_yaw_joint": 0.0, "head_pitch_joint": 0.0}),
+            ("set_position", {"head_yaw_joint": -1.0, "head_pitch_joint": 0.0}),
+        ):
+            with self.subTest(action=action):
+                self.assertEqual(head.dispatch(action, args)["joints"], expected)
+                msg = self.nodes.neck_command_pub.published[-1]
+                self.assertEqual(dict(zip(msg.name, msg.position)), expected)
+
     def test_hand_control_publishes_with_hand_type(self):
         hand = find_plugin(self.plugins, "hand_control")
         hand.dispatch("send", {"right": [100, 200], "hand_type": "O10Hand"})
@@ -2729,7 +2745,6 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
-            (find_plugin(self.plugins, "motion_play"), "list", "RESOURCE_TYPE_MOTION"),
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
             (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
             (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
@@ -2745,29 +2760,104 @@ class RpcDispatchTests(unittest.TestCase):
 
     # -- MDU motion_play / arm_compliance --
 
-    def test_motion_play_play_posts_path(self):
-        motion = find_plugin(self.plugins, "motion_play")
-        motion.dispatch("play", {"motion_id": "/agibot/data/resources/default/motion/woshou.mcap",
-                                 "duration_ms": 5000})
-        (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-        self.assertIn("10.42.10.12:56444", url)
-        self.assertEqual(body["motion_id"], "/agibot/data/resources/default/motion/woshou.mcap")
-        self.assertEqual(body["duration_ms"], 5000)
-        self.assertTrue(body["cmd_end"])
-        self.assertFalse(body["cmd_pause"])
-        # 1ms of playback — the completion worker settles immediately instead of
-        # outliving the test: a 5 s survivor polls on into later tts tests and
-        # its ACP post lands inside their monkeypatched _acp_notify windows.
-        motion.dispatch("stop_play", {})
+    # -- MDU motion_play: catalog-driven playback --
 
-    def test_motion_play_stop_play_uses_cmd_end(self):
+    def test_motion_play_lists_only_playable_motions(self):
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": 12, "resource_name": "finger_heart", "duration": 1800.5,
+             "resource_path": "/agibot/motions/heart.mcap",
+             "motion_extra_info": {"display_name": {"zh_CN": "手指比心"}}},
+            {"resource_id": 13, "resource_name": "无时长", "resource_path": "/agibot/motions/x.mcap"},
+            {"resource_id": 14, "resource_name": "相对路径", "resource_path": "x.mcap", "duration": 100},
+            {"resource_id": 15, "resource_name": "超长", "resource_path": "/agibot/motions/y.mcap",
+             "duration": device.MOTION_PLAY_MAX_DURATION_MS + 1},
+            {"resource_name": "无 ID", "resource_path": "/agibot/motions/z.mcap", "duration": 100},
+        ]}
         motion = find_plugin(self.plugins, "motion_play")
-        motion.dispatch("stop_play", {})
+        self.assertEqual(motion.dispatch("list", {}),
+                         {"motions": [{"id": "12", "name": "手指比心", "duration_ms": 1801}]})
+        (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
+        self.assertIn("10.42.10.10:51049", url)
+        self.assertEqual(body["resource_type"], "RESOURCE_TYPE_MOTION")
+
+    def test_motion_play_accepts_the_legacy_data_envelope(self):
+        self.transport.responses["ResourceService"] = {"data": {"resources": [
+            {"resource_id": 7, "resource_name": "wave", "resource_path": "/m/wave.mcap", "duration": 50}]}}
+        motion = find_plugin(self.plugins, "motion_play")
+        self.assertEqual(motion.dispatch("list", {})["motions"][0]["id"], "7")
+
+    def test_motion_play_dropdown_comes_from_the_last_catalog_read(self):
+        motion = self._motion_with_test_catalog()
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertNotIn("oneOf", skill)  # nothing read yet: free-form ID
+        self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
+        motion.dispatch("list", {})
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertEqual(skill["oneOf"][0], {"const": "a", "title": "a"})
+        self.assertEqual([o["const"] for o in skill["oneOf"]], ["a", "b", "dance", "long", "wave"])
+
+    def test_motion_play_start_loads_the_catalog_in_the_background(self):
+        motion = self._motion_with_test_catalog()
+        motion.start()
+        self._wait_until(lambda: len(motion._motions) == 5)
+
+    def test_motion_play_executes_by_resource_id(self):
+        motion = self._motion_with_test_catalog(wave=1800.5)
+        with patch.object(device, "_acp_notify") as notify:
+            started = motion.dispatch("execute", {"skill": "wave"})
+            self.assertEqual(started["state"], "playing")
+            self.assertEqual(started["duration_ms"], 1801)
+            (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertIn("10.42.10.12:56444", url)
+            self.assertEqual(body, {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 1801,
+                                    "cmd_end": True, "cmd_pause": False, "cmd_reset": False,
+                                    "cmd_repeat": False})
+            busy = motion.dispatch("execute", {"skill": "dance"})
+            self.assertEqual(busy["reason"], "motion_busy")
+            motion.dispatch("stop", {})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+
+    def test_motion_play_rejects_unknown_or_unplayable_skills(self):
+        motion = self._motion_with_test_catalog(wave=0)
+        for skill in ("", "nope", "wave"):
+            with self.subTest(skill=skill), self.assertRaises(ValueError):
+                motion.dispatch("execute", {"skill": skill})
+        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
+
+    def test_motion_play_robot_refusal_raises_without_arming(self):
+        motion = self._motion_with_test_catalog()
+        self.transport.responses["MotionCommandService"] = {
+            "header": {"code": "0"}, "state": "CommonState_FAILURE"}
+        with self.assertRaises(device.RpcError):
+            motion.dispatch("execute", {"skill": "wave"})
+        self.assertIsNone(motion._play_action_id)
+
+    def test_motion_play_schema_has_no_pause_or_raw_path_actions(self):
+        motion = find_plugin(self.plugins, "motion_play")
+        schema = motion.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["list", "execute", "reset"])
+        self.assertEqual(set(schema["properties"]) - {"action"}, {"skill"})
+        for action in ("play", "stop_play", "pause", "resume"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "unknown action"):
+                motion.dispatch(action, {})
+
+    def _motion_with_test_catalog(self, **durations):
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": name, "resource_name": name, "resource_path": f"/agibot/motions/{name}.mcap",
+             "duration": durations.get(name, 5000)}
+            for name in ("a", "b", "dance", "long", "wave")
+        ]}
+        return find_plugin(self.plugins, "motion_play")
+
+    def test_motion_play_reset_uses_cmd_reset(self):
+        motion = find_plugin(self.plugins, "motion_play")
+        motion.dispatch("reset", {})
         (_, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-        self.assertTrue(body["cmd_end"])
+        self.assertTrue(body["cmd_reset"])
+        self.assertFalse(body["cmd_end"])
         self.assertEqual(body["motion_id"], "")
 
-    def test_motion_play_play_reports_acp_completion(self):
+    def test_motion_play_execute_reports_acp_completion(self):
         # A3 exposes no motion-status topic/RPC, so play is async: dispatch returns
         # immediately with an action_id and a daemon worker POSTs the ACP completion
         # once duration_ms elapses. Stub _acp_notify and wait for the callback.
@@ -2776,9 +2866,8 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 50})
+            motion = self._motion_with_test_catalog(wave=50)
+            result = motion.dispatch("execute", {"skill": "wave"})
             self.assertEqual(result["state"], "playing")
             self.assertTrue(result["action_id"].startswith("motion_play_"))
             deadline = time.time() + 5
@@ -2818,219 +2907,24 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_motion_play_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "motion_play").get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
+        self.assertEqual(schema["x-completion"], {"actions": ["execute"], "timeout": 600})
+        self.assertEqual(schema["x-action-params"]["execute"]["required"], ["skill"])
 
-    def test_motion_play_rejects_out_of_bounds_duration(self):
-        # duration_ms bounds must match the 600 s x-completion timeout: a zero
-        # or negative value would report completion instantly while the RPC
-        # still runs (zero is rejected: with no motion-status feedback the A3
-        # cannot observe an open-ended playback); >600000 would outlive the
-        # Agent Core waiter.
-        motion = find_plugin(self.plugins, "motion_play")
-        for bad in (0, -1, device.MOTION_PLAY_MAX_DURATION_MS + 1):
-            with self.assertRaises(ValueError):
-                motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                         "duration_ms": bad})
-        # Nothing was sent to the robot for the rejected calls.
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
-
-    def test_motion_play_second_play_settles_previous(self):
-        # 9th PR review: ThreadingHTTPServer serves MCP calls concurrently, so a
-        # second play can arrive while the first is still running. The first
-        # action must be settled — immediate cancelled post + cmd_end for the
-        # robot — never orphaned on a silent id mismatch.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                             "duration_ms": 5000})
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/dance.mcap",
-                                              "duration_ms": 5000})
-            self.assertNotEqual(first["action_id"], second["action_id"])
-            time.sleep(0.5)
-            # exactly one post so far: the first action cancelled immediately
-            self.assertEqual([(c[0], c[1], c[3]) for c in captured],
-                             [(first["action_id"], "cancelled", "motion_play")])
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            # the replacement ended the first motion physically before arming
-            calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            end_calls = [c for c in calls if c[1]["cmd_end"] and not c[1]["motion_id"]]
-            self.assertEqual(len(end_calls), 1)  # cmd_end for the first motion only
-            self.assertEqual([c[1]["motion_id"] for c in calls],
-                             ["/agibot/motions/wave.mcap", "",
-                              "/agibot/motions/dance.mcap"])
-            self.assertTrue(calls[1][1]["cmd_end"])
-            # the second worker is the only one left armed and must not be able
-            # to report the first action's completion
-            self.assertEqual(motion._play_action_id, second["action_id"])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_suspends_completion_countdown(self):
-        # cmd_pause freezes the robot-side player, so wall-clock time no longer
-        # maps to playback progress: the completion countdown must freeze too,
-        # otherwise Agent Core is told "completed" while the motion is paused,
-        # and after resume the robot keeps moving with no waiter armed.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            motion.dispatch("pause", {})
-            # the original 100 ms deadline passes while paused
-            time.sleep(0.4)
-            self.assertEqual(captured, [])  # countdown frozen, no completed post
-            motion.dispatch("resume", {})
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-            # pause/resume reached the robot-side player
-            pause_calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual([c[1]["cmd_pause"] for c in pause_calls[1:]], [True, False])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_while_idle_then_play_completes(self):
-        # 11th PR review: pause with no active play must not latch the pause flag —
-        # a stale _paused with no armed worker would freeze the NEXT play's
-        # countdown forever and hang Agent Core's barrier to the 600 s timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            # pause while idle → no-op, no cmd_pause RPC leaves the driver
-            self.assertEqual(motion.dispatch("pause", {}), {"state": "idle"})
-            self.assertFalse(motion._paused.is_set())
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_then_stop_clears_flag_for_next_play(self):
-        # 11th PR review companion: pause an ACTIVE play, stop it, then a fresh
-        # play must complete even though nobody ever sent resume — the settle
-        # path clears the flag that belonged to the cancelled action.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/a.mcap",
-                                             "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(motion._paused.is_set())
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/b.mcap",
-                                              "duration_ms": 100})
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(captured[-1][:2], (second["action_id"], "completed"))
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_paused_worker_does_not_busy_spin(self):
-        # 12th PR review: Event.wait(timeout) returns IMMEDIATELY while set, so the
-        # old paused loop (`self._paused.wait(tick); if paused: continue`) ran a
-        # tight no-sleep spin for up to 600 s — pegging a CPU core for the whole
-        # pause. While paused the worker must sleep at the tick instead: during a
-        # paused window the worker calls time.sleep (the tick) and never calls
-        # Event.wait. NB: device.py does `import time`, so patching time.sleep
-        # patches the GLOBAL time module — the wrapper delegates to the real
-        # sleep so the test's own polling and other workers keep working.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        real_sleep = time.sleep
-        sleep_calls, wait_calls = [], []
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.05
-        paused_event = motion._paused
-        real_wait = paused_event.wait
-        try:
-            def counting_wait(timeout=None):
-                if paused_event.is_set():
-                    wait_calls.append(timeout)
-                return real_wait(timeout)
-
-            def counting_sleep(seconds):
-                if paused_event.is_set():
-                    sleep_calls.append(seconds)
-                return real_sleep(seconds)
-
-            paused_event.wait = counting_wait
-            time.sleep = counting_sleep
-            motion.dispatch("play", {"motion_id": "/agibot/motions/long.mcap",
-                                     "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(paused_event.is_set())
-            # hold the pause ~0.4 s: the buggy worker would spin thousands of
-            # instant wait() returns, the fixed one sleeps ~8 single ticks.
-            real_sleep(0.4)
-            self.assertGreaterEqual(len(sleep_calls), 4)
-            self.assertEqual(wait_calls, [])  # Event.wait is never the paused wait
-            # the worker's own paused sleeps are exactly one tick each; other
-            # plugins' poll workers may also be sleeping during this window
-            # (e.g. 1.0 s alert polls), so exclude foreign intervals instead of
-            # pinning an exact multiset.
-            own = [s for s in sleep_calls
-                   if abs(s - motion._PLAY_WORKER_TICK_S) < 1e-9]
-            self.assertGreaterEqual(own, [motion._PLAY_WORKER_TICK_S] * 4)
-            self.assertLess(max(own), motion._PLAY_WORKER_TICK_S + 1e-9)
-        finally:
-            paused_event.wait = real_wait
-            time.sleep = real_sleep
-            motion.dispatch("stop_play", {})
-            device._acp_notify = original_notify
-        self.assertEqual([(c[0], c[1]) for c in captured],
-                         [(captured[0][0], "cancelled")])
-        self.assertEqual(captured[0][0], captured[0][0])
-
-    def test_motion_play_completion_vs_stop_race_posts_exactly_one_terminal(self):
+    def test_motion_play_completion_vs_reset_race_posts_exactly_one_terminal(self):
         # 10th PR review: natural completion and a concurrent stop race for the
         # same action — whoever wins the lock claims the terminal, the loser
         # stays silent. Exactly one post per action_id, status either completed
         # or cancelled but never both, never a double post.
-        motion = find_plugin(self.plugins, "motion_play")
+        motion = self._motion_with_test_catalog(wave=60)
         motion._PLAY_WORKER_TICK_S = 0.02
         captured = []
         original_notify = device._acp_notify
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 60})
-            # fire stop_play the instant the 60 ms countdown is about to expire
-            stopper = threading.Timer(0.05, lambda: motion.dispatch("stop_play", {}))
+            result = motion.dispatch("execute", {"skill": "wave"})
+            # fire reset the instant the 60 ms countdown is about to expire
+            stopper = threading.Timer(0.05, lambda: motion.dispatch("reset", {}))
             stopper.start()
             stopper.join()
             deadline = time.time() + 5
@@ -3044,110 +2938,47 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_simultaneous_plays_never_overlap(self):
-        # 10th PR review: two barrier-released plays must serialise through the
-        # lock-held settle→arm transition — distinct action ids (no overwrite),
-        # the loser cancelled exactly once, the survivor armed, and the robot
-        # sees cmd_end for the first motion BEFORE the second starts.
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            first, second = run_concurrently(
-                lambda: motion.dispatch("play", {"motion_id": "/agibot/motions/a.mcap",
-                                                 "duration_ms": 5000}),
-                lambda: motion.dispatch("play", {"motion_id": "/agibot/motions/b.mcap",
-                                                 "duration_ms": 5000}))
-            self.assertEqual(len({first["action_id"], second["action_id"]}), 2)
-            loser = captured[0][0]
-            self.assertIn(loser, (first["action_id"], second["action_id"]))
-            survivor = second["action_id"] if loser == first["action_id"] else first["action_id"]
-            self.assertEqual(captured[0][1], "cancelled")
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            self.assertEqual(motion._play_action_id, survivor)
-            # the lock serialises the two dispatches into exactly one shape:
-            # [play(lock-winner), cmd_end(settle), play(survivor)] — the robot
-            # never receives two overlapping plays without an end between.
-            motions = [c[1]["motion_id"] for c in
-                       self.transport.calls_to("MotionCommandService", "SendMotionCommand")]
-            self.assertEqual(len(motions), 3)
-            self.assertEqual(motions.count(""), 1)  # exactly one cmd_end separator
-            self.assertEqual(motions[1], "")        # it sits between the two plays
-            loser_motion = motions[0]
-            expected_loser_motion = ("/agibot/motions/a.mcap"
-                                     if loser == first["action_id"]
-                                     else "/agibot/motions/b.mcap")
-            self.assertEqual(loser_motion, expected_loser_motion)
-            self.assertEqual(motions[2], ("/agibot/motions/b.mcap"
-                                          if loser == first["action_id"]
-                                          else "/agibot/motions/a.mcap"))
-            motion.dispatch("stop_play", {})
-            time.sleep(0.3)
-            for action_id in (first["action_id"], second["action_id"]):
-                self.assertEqual(len([c for c in captured if c[0] == action_id]), 1)
-        finally:
-            device._acp_notify = original_notify
+    def test_motion_play_simultaneous_executes_start_only_one_motion(self):
+        motion = self._motion_with_test_catalog()
+        with patch.object(device, "_acp_notify") as notify:
+            results = run_concurrently(
+                lambda: motion.dispatch("execute", {"skill": "a"}),
+                lambda: motion.dispatch("execute", {"skill": "b"}),
+            )
+            self.assertCountEqual([result["state"] for result in results], ["playing", "rejected"])
+            started, = (result for result in results if result["state"] == "playing")
+            rejected, = (result for result in results if result["state"] == "rejected")
+            self.assertEqual(rejected["reason"], "motion_busy")
+            (_, payload), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertEqual(payload["motion_id"], started["motion_id"])
+            self.assertEqual(motion._play_action_id, started["action_id"])
+            notify.assert_not_called()
+            motion.dispatch("reset", {})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
-    def test_motion_play_pause_stop_then_new_play_completes_without_resume(self):
-        # 10th PR review (pause-state leak): pause belongs to the settled
-        # action only. pause → stop_play → a fresh play with NO resume must
-        # complete — before the fix the stale _paused flag froze the second
-        # worker at _paused.wait() forever.
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                             "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            self.assertEqual(captured[0][2]["reason"], "cancelled_by_request")
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/dance.mcap",
-                                              "duration_ms": 100})
-            # no resume() — the fresh play must run to completion on its own
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled"),
-                              (second["action_id"], "completed")])
-            self.assertEqual(motion._play_action_id, None)
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_play_rejected_outside_motion_state(self):
+    def test_motion_play_execute_rejected_outside_motion_state(self):
         # 7th PR review: motion_player is a MOTION-mode application (dev guide
         # §7.1) — a full-body motion in DAMPING would command unpowered joints.
         # The gate matches loco/arm: reject before SendMotionCommand fires.
         self.transport.responses["MotionControlActionService/GetAction"] = {
             "info": {"current_action": "MotionControlAction_DAMPING"}}
-        motion = find_plugin(self.plugins, "motion_play")
-        result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                          "duration_ms": 5000})
+        motion = self._motion_with_test_catalog()
+        result = motion.dispatch("execute", {"skill": "wave"})
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["current"], "DAMPING")
         self.assertIn("stand", result["suggestion"])
         # rejected before any RPC reached the robot
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-    def test_motion_play_play_nonzero_header_code_raises_without_arming(self):
+    def test_motion_play_execute_nonzero_header_code_raises_without_arming(self):
         # 8th PR review: a rejected SendMotionCommand (nonzero vendor header.code)
         # must raise instead of returning state=playing — otherwise the ACP
         # worker later reports completed for a motion the robot never started.
         self.transport.responses["MotionCommandService/SendMotionCommand"] = {
             "header": {"code": "3001", "msg": "motion not found"}}
-        motion = find_plugin(self.plugins, "motion_play")
+        motion = self._motion_with_test_catalog()
         with self.assertRaises(device.RpcError) as ctx:
-            motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                     "duration_ms": 5000})
+            motion.dispatch("execute", {"skill": "wave"})
         self.assertIn("3001", str(ctx.exception))
         # no completion worker armed → framework stop reports idle, nothing posted
         captured = []
@@ -3161,19 +2992,18 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_play_unparseable_state_is_rejected(self):
+    def test_motion_play_execute_unparseable_state_is_rejected(self):
         # Unknown controller state must fail closed for motion commands.
         self.transport.responses["MotionControlActionService/GetAction"] = {"header": {"code": "0"}}
-        motion = find_plugin(self.plugins, "motion_play")
-        result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                          "duration_ms": 100})
+        motion = self._motion_with_test_catalog()
+        result = motion.dispatch("execute", {"skill": "wave"})
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["current"], "UNKNOWN")
         self.assertIn("mc_mode stand", result["suggestion"])
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-    def test_motion_play_stop_play_settles_pending_waiter(self):
-        # stop_play (and reset) must invalidate the duration-based completion
+    def test_motion_play_reset_settles_pending_waiter(self):
+        # reset must invalidate the duration-based completion
         # worker AND post an immediate cancelled to Agent Core — merely clearing
         # the id would leave the ACP barrier pending until its 600 s timeout.
         captured = []
@@ -3181,24 +3011,24 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
+            motion = self._motion_with_test_catalog()
             motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 5000})
-            motion.dispatch("stop_play", {})
+            result = motion.dispatch("execute", {"skill": "wave"})
+            motion.dispatch("reset", {})
             time.sleep(0.5)
             (action_id, status, _, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
             self.assertEqual(status, "cancelled")
             self.assertEqual(tool_name, "motion_play")
             calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual(calls[-1][1]["cmd_end"], True)
+            self.assertTrue(calls[-1][1]["cmd_reset"])
+            self.assertFalse(calls[-1][1]["cmd_end"])
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_framework_stop_sends_cmd_end_and_settles(self):
+    def test_motion_play_framework_stop_sends_cmd_reset_and_settles(self):
         # 6th PR review: the framework "stop" action must physically halt the
-        # motion (cmd_end) and settle the ACP waiter — not just return idle
+        # motion (cmd_reset) and settle the ACP waiter — not just return idle
         # while the robot keeps moving and the worker POSTs a phantom completed.
         # 7th PR review: settling also means an immediate cancelled post.
         captured = []
@@ -3206,13 +3036,13 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
+            motion = self._motion_with_test_catalog()
             motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 5000})
+            result = motion.dispatch("execute", {"skill": "wave"})
             motion.dispatch("stop", {})
             calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual(calls[-1][1]["cmd_end"], True)
+            self.assertTrue(calls[-1][1]["cmd_reset"])
+            self.assertFalse(calls[-1][1]["cmd_end"])
             time.sleep(0.5)
             (action_id, status, _, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
