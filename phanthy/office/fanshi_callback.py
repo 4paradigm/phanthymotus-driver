@@ -1,6 +1,5 @@
 """Fanshi+ group robot callbacks, served by the existing Office driver."""
 import base64
-from contextvars import ContextVar
 import hmac
 import json
 import re
@@ -10,8 +9,6 @@ from urllib.parse import parse_qs
 
 CALLBACK_PREFIX = "/fanshi/callback/"
 MAX_CALLBACK_BYTES = 256 * 1024
-# The MCP handler marks off-host and browser requests according to their token.
-trusted_caller = ContextVar("office_fanshi_trusted_caller", default=True)
 
 
 def _decode64(value):

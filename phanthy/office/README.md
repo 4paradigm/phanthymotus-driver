@@ -4,6 +4,10 @@
 `visitor_badge`（访客贴打印）和 `fanshi_message_send`（范式+群消息）。
 两者共用端口 15750，不依赖某一机型的控制 SDK。
 
+Office 在分发任何 MCP `tools/call` 之前统一鉴权，包括两张卡的首次配置。
+本机 Agent Core 从回环地址发起且不带 `Origin` 的调用可直接使用。远程调用或带 `Origin` 的调用
+要求 Office 已配置 `ACCESS_TOKEN`，且请求头 `X-Access-Token` 与其匹配。
+
 群消息卡片的配置、调用和部署方法见下方「范式+群消息」。前台电脑设置只用于访客贴。
 
 机器人查询当天的访客（默认未入场，也可按状态查已入场/已离场/全部），并在前台打印机上打印访客贴。
@@ -187,10 +191,6 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 - 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
 - 智能控制未运行时，Agent Core 会丢弃事件，这时群消息不会被执行。
 - 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
-
-本机 Agent Core 通过回环地址调用这张卡。远程直连或带 `Origin` 的请求调用任何动作时，
-都需要 Office 已配置 `ACCESS_TOKEN`，并在 `X-Access-Token` 请求头中提供匹配值。
-这项检查从首次配置起生效，也适用于只发送消息的设备。
 
 `at_userid` 只用于群内 @，不是私聊。本功能不需要 CorpID、CorpSecret 或 AgentID。
 `send` 中的其他目标字段不会覆盖已保存的目的群。

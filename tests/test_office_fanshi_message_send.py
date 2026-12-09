@@ -494,6 +494,7 @@ class OfficeMCPTestCase(unittest.TestCase):
         sys.modules[module_name] = card
         main, device, _ = load_office()
         bundle = main.DriverBundle(device.build_plugins({}))
+        self.bundle = bundle
         self.plugin = next(p for p in bundle.plugins if p.PREFIX == "fanshi_message_send")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
         thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -521,12 +522,41 @@ class OfficeMCPTestCase(unittest.TestCase):
         finally:
             conn.close()
 
-    def call(self, action, headers=None, **args):
+    def call(self, action, headers=None, *, tool="fanshi_message_send", **args):
         rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-               "params": {"name": "fanshi_message_send", "arguments": {"action": action, **args}}}
+               "params": {"name": tool, "arguments": {"action": action, **args}}}
         status, raw = self.http("POST", "/mcp", json.dumps(rpc).encode(), "application/json", headers)
         self.assertEqual(status, 200)
         return json.loads(json.loads(raw)["result"]["content"][0]["text"])
+
+
+class VisitorAccessTests(OfficeMCPTestCase):
+    def test_denied_calls_never_reach_the_bundle(self):
+        from common import file_intake
+
+        cases = (
+            (self.off_host(), "", {"X-Access-Token": "unused"}),
+            (self.off_host(), "test-token", {}),
+            (self.off_host(), "test-token", {"X-Access-Token": "wrong"}),
+            (nullcontext(), "test-token", {"Origin": ""}),
+            (nullcontext(), "test-token", {"Origin": "https://example.invalid"}),
+        )
+        with patch.object(self.bundle, "dispatch", return_value={"ok": True}) as dispatch:
+            for peer, expected, headers in cases:
+                with peer, patch.object(file_intake, "access_token", return_value=expected):
+                    for action in ("config", "list", "detect", "print"):
+                        with self.subTest(action=action, headers=headers, configured=bool(expected)):
+                            reply = self.call(action, tool="visitor_badge", headers=headers)
+                            self.assertFalse(reply["ok"])
+                            self.assertIn("X-Access-Token", reply["message"])
+            dispatch.assert_not_called()
+
+    def test_local_and_authenticated_remote_calls_reach_visitor_card(self):
+        from common import file_intake
+
+        for peer, headers in ((nullcontext(), {}), (self.off_host(), {"X-Access-Token": "test-token"})):
+            with self.subTest(headers=headers), peer, patch.object(file_intake, "access_token", return_value="test-token"):
+                self.assertEqual(self.call("info", tool="visitor_badge", headers=headers)["state"], "unconfigured")
 
 
 class SendOnlyAccessTests(OfficeMCPTestCase):

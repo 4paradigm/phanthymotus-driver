@@ -9,7 +9,7 @@ from ipaddress import ip_address
 from common import logsafe
 from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
 from device import build_plugins
-from fanshi_callback import CALLBACK_PREFIX, handle_callback, trusted_caller
+from fanshi_callback import CALLBACK_PREFIX, handle_callback
 from fanshi_message_send import FanshiMessageSendPlugin
 
 DRIVER_ID = "phanthy-office-driver"
@@ -43,20 +43,27 @@ def make_office_handler(bundle_getter):
                 return
             if self.path.startswith(CALLBACK_PREFIX):
                 return self._callback()
-            if self.path == "/mcp" and (self.headers.get("Origin") is not None
-                                        or not ip_address(self.client_address[0]).is_loopback):
-                expected = file_intake.access_token()
-                try:
-                    file_intake.check_token(self.headers.get("X-Access-Token"), expected)
-                    trusted = bool(expected)
-                except (file_intake.IntakeError, TypeError):
-                    trusted = False
-                context = trusted_caller.set(trusted)
-                try:
-                    return super().do_POST()
-                finally:
-                    trusted_caller.reset(context)
             super().do_POST()
+
+        def _allows_tool_call(self):
+            if self.headers.get("Origin") is None and ip_address(self.client_address[0]).is_loopback:
+                return True
+
+            from common import file_intake
+            expected = file_intake.access_token()
+            if not expected:
+                return False
+            try:
+                file_intake.check_token(self.headers.get("X-Access-Token"), expected)
+            except (file_intake.IntakeError, TypeError):
+                return False
+            return True
+
+        def dispatch_tool(self, bundle, name, arguments):
+            if self._allows_tool_call():
+                return super().dispatch_tool(bundle, name, arguments)
+            message = "请通过本机画布操作。远程调用需配置 ACCESS_TOKEN，并提供匹配的 X-Access-Token。"
+            return {"ok": False, "status": "failed", "state": "error", "message": message, "error": message}
 
     return OfficeHandler
 

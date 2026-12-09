@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener
 from uuid import uuid4
 
-from fanshi_callback import Binding, group_message, trusted_caller
+from fanshi_callback import Binding, group_message
 
 
 # Base64 must be strictly below 1,000,000 bytes: 4 * ceil(n / 3).
@@ -538,8 +538,6 @@ class FanshiMessageSendPlugin:
             print(f"[fanshi_message_send] action_id={action_id} ACP_callback_failed; use result", flush=True)
 
     def dispatch(self, action, args):
-        if not trusted_caller.get():
-            return _reply("failed", "请通过本机画布操作。远程调用需配置 ACCESS_TOKEN，并提供匹配的 X-Access-Token。")
         if action == "receive":
             return self._receive(args)
         if action == "stop":
