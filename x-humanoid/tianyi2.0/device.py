@@ -1951,6 +1951,10 @@ class DepthCameraPlugin:
     one dedicated worker, never on either ROS executor.
     """
     _CALIBRATION_WAIT_S = 2.0
+    # Depth and colour CameraInfo arrive independently from the same vendor
+    # node, so whichever lands first used to decide registration for the whole
+    # stream. Wait this long for the colour pairing before deciding.
+    _REGISTRATION_WAIT_S = 1.0
 
     def __init__(self, plugin_config, namespace, ros2):
         import os as _os
@@ -1975,6 +1979,9 @@ class DepthCameraPlugin:
         self._camera_declaration = None
         self._registration_map = None
         self._registered_to_color = False
+        self._registration_latch = None
+        self._latched_cameras = None
+        self._registration_pending = False
         self._camera_info_subscriptions = []
         self._latest_image = None
         self._latest_image_lock = threading.Lock()
@@ -2069,6 +2076,9 @@ class DepthCameraPlugin:
             self._registration_map = None
             self._camera_declaration = None
             self._registered_to_color = False
+            self._registration_latch = None
+            self._latched_cameras = None
+            self._registration_pending = False
             self._next_publish_due = 0.0
             self._last_transform_ms = self._max_transform_ms = 0.0
             self._last_compress_ms = self._max_compress_ms = 0.0
@@ -2112,6 +2122,7 @@ class DepthCameraPlugin:
         calibration = Intrinsics.from_camera_info(msg)
         with self._frame_ready:
             self._native_intrinsics[stream] = calibration
+            self._frame_ready.notify_all()
 
     def _on_image(self, msg):
         with self._frame_ready:
@@ -2179,7 +2190,7 @@ class DepthCameraPlugin:
                     if generation == self._generation:
                         self._invalid_frames += 1
                 return
-            dashboard, geometry, declaration, registered = converted
+            dashboard, geometry, declaration, registered, cameras, paired = converted
             with self._frame_ready:
                 if not self._running or generation != self._generation:
                     return
@@ -2235,6 +2246,10 @@ class DepthCameraPlugin:
                 self._source_geometry = geometry
                 self._camera_declaration = declaration
                 self._registered_to_color = registered
+                if declaration is not None and self._registration_latch is None:
+                    self._registration_latch = "registered" if registered else "native"
+                    self._latched_cameras = cameras
+                self._registration_pending = (paired and not registered)
                 if registered:
                     self._frame_ready.notify_all()
                 self._last_published_at = finished
@@ -2294,12 +2309,37 @@ class DepthCameraPlugin:
         if not crop_width or not crop_height:
             return None
         with self._frame_ready:
+            if self._registration_latch is None and "color" not in self._native_intrinsics:
+                # Deciding registration on whichever CameraInfo happened to
+                # arrive first locked the declaration to the unregistered
+                # geometry; the colour pairing one frame later then changed the
+                # declaration, and the mid-stream guard below rejected every
+                # remaining frame -- a card reporting `running` with a dead
+                # stream, and Navi refusing to start because the unregistered
+                # declaration claims a different camera id than camera_head.
+                # Wait for the pairing instead; the lock is released while
+                # waiting, so depth frames keep arriving and coalescing.
+                self._frame_ready.wait_for(
+                    lambda: (not self._running or self._registration_latch is not None
+                             or "color" in self._native_intrinsics),
+                    timeout=self._REGISTRATION_WAIT_S)
             native = self._native_intrinsics.get("depth")
             color = self._native_intrinsics.get("color")
+            latch, latched_cameras = self._registration_latch, self._latched_cameras
         if native is not None and (frame_id, width, height) != (native.frame_id, native.width, native.height):
             native = None
-        registered = native is not None and color is not None and frame_id == color.frame_id
+        paired = native is not None and color is not None and frame_id == color.frame_id
+        # The registration mode is decided once per stream. A colour pairing
+        # that shows up later cannot flip it (that is the stall above); it is
+        # reported as `registration_pending_restart` so a restart can adopt it.
+        registered = paired if latch is None else latch == "registered"
+        if registered and not paired and latched_cameras is not None:
+            # Keep declaring the latched geometry while a volatile CameraInfo
+            # is momentarily absent; a changed one still trips the guard.
+            native, color = latched_cameras
         if registered:
+            if native is None or color is None:
+                return None
             output_camera = color.cropped((0, 0, color.width, color.height), 640, 480)
             key = (native, output_camera)
             if self._registration_map is None or self._registration_map[0] != key:
@@ -2319,6 +2359,7 @@ class DepthCameraPlugin:
             "crop_xywh": None if registered else list(crop), "output_size": [640, 480],
         }
         declaration = None
+        cameras = (native, color) if registered else None
         if output_camera is not None:
             target = "color" if registered else "depth"
             mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
@@ -2345,7 +2386,7 @@ class DepthCameraPlugin:
                 pipeline=["x-humanoid/tianyi2.0/camera_depth"],
                 vendor=vendor,
             )
-        return depth, geometry, declaration, registered
+        return depth, geometry, declaration, registered, cameras, paired
 
     def dispatch(self, action, args):
         # main.py only invokes start() for the first lazy start in a process.
@@ -2371,6 +2412,7 @@ class DepthCameraPlugin:
             geometry = self._source_geometry
             declaration = self._camera_declaration
             registered = self._registered_to_color
+            pending = self._registration_pending
         return {"state": "running" if self._running else "idle",
                 "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                 "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
@@ -2378,6 +2420,7 @@ class DepthCameraPlugin:
                 **({"camera_info": [declaration]} if declaration is not None else {}),
                 **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
                 "registration_to_color": "registered" if registered else "unknown",
+                "registration_pending_restart": pending,
                 "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
                                       if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),
                 "compression_backend": self._compression_backend,

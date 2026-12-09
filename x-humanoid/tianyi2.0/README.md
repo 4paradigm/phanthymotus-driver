@@ -72,7 +72,14 @@ When `/ob_camera_head/depth/camera_info` and `/ob_camera_head/color/camera_info`
 share the same optical `frame_id`, `camera_depth` resamples depth onto the
 640x480 RGB pixel grid and declares `registration_to_color: "registered"`.
 Otherwise it falls back to centre-crop and nearest-neighbour resize to 640x480
-with `registration_to_color: "unknown"`. RGB/depth correspondence,
+with `registration_to_color: "unknown"`. The two `CameraInfo` topics arrive
+independently, so the first depth frame waits up to one second for the colour
+pairing and the choice is then **latched for that stream**: a colour
+`CameraInfo` showing up afterwards is reported as
+`registration_pending_restart: true` (restart the card to adopt it) instead of
+changing the declared geometry, which the mid-stream guard would read as a
+calibration change and which would stop the stream while the card still
+reported `running`. RGB/depth correspondence,
 camera intrinsics, and the vendor's millimetre scale still require hardware
 verification. Keep the servo paused while checking reported target distance
 against lens-to-target tape measurements at 1, 1.5, and 2 metres, both centrally
