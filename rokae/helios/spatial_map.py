@@ -50,6 +50,7 @@ class HeliosSpatialMap:
         self.voxels = {}
         self._pending = {}
         self._navigation = None
+        self._navigation_uncertain = False
         self._completion = None
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-acp")
         self._operations = threading.RLock()
@@ -176,6 +177,7 @@ class HeliosSpatialMap:
 
     def _finish_navigation(self, result):
         if result["action_id"] == self._navigation:
+            self._navigation_uncertain = result.get("outcome_unknown", False)
             self._navigation.terminal.set_result(result)
             self._navigation = None
 
@@ -189,7 +191,8 @@ class HeliosSpatialMap:
         proc, self._process = self._process, None
         if self._navigation:
             self._finish_navigation({"action_id": str(self._navigation), "state": "error",
-                                     "error": "VMR connection closed before the navigation outcome was known"})
+                                     "error": "VMR connection closed before the navigation outcome was known",
+                                     "outcome_unknown": True})
         for future in self._pending.values():
             future.set_exception(ConnectionError("VMR connection closed; check chassis state before retrying"))
         self._pending.clear()
@@ -240,6 +243,14 @@ class HeliosSpatialMap:
         ident, future = uuid.uuid4().hex, Future()
         try:
             with self._lock:
+                if self._navigation_uncertain and action in ("navigate", "pause_nav", "resume_nav", "stop_nav",
+                                                             "load_map", "start_mapping", "delete_map"):
+                    if action != "stop_nav" or not args.get("confirm_inactive"):
+                        raise ValueError("Navigation outcome unknown; confirm the stopped task in VMR, then use stop_nav with confirm_inactive")
+                    self._end_process()
+                    self._navigation_uncertain = False
+                    self._data = {"state": "waiting"}
+                    return {"status": "stopped", "confirmed_by": "operator"}
                 proc = self._process
                 if proc is None or proc.poll() is not None:
                     raise ConnectionError("VMR worker unavailable")

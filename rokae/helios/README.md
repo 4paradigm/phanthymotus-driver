@@ -19,6 +19,8 @@
 
 `navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。按坐标导航须传齐三个数值，位置单位为米，朝向为弧度。省略 speed 和 mode 时由底盘规划绕障；显式 mode=0 使用同一行为。指定绝对速度或遇障停车模式会返回错误。导航回执带有 action_id，Core 通过 ACP 等待终态。pause_nav 取消当前原厂任务并保留目标，resume_nav 向同一目标重新规划，沿用原 action_id；stop_nav 结束整个任务。
 
+如果原厂 SDK 未回传取消结果，导航以结果未知结束。操作员在原厂界面确认旧任务结束且底盘已安全停止后，可执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
+
 地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
 部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。ACP 使用只读挂载的 Core 证书校验 HTTPS。部署前确认宿主机的 `HELIOS_CORE_CERT_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向已有、可读的 PEM 证书文件。源文件缺失时，Docker 短格式挂载可能创建同名目录，导致导航无法初始化 HTTPS 回调。

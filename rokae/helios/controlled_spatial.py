@@ -29,7 +29,7 @@ def definition():
         "navigate_to_pose": (["x", "y", "yaw", "speed", "mode", "stall_timeout"], "Navigate to coordinates. System automatically waits for arrival via ACP barrier."),
         "pause_nav": ([], "Pause navigation"),
         "resume_nav": ([], "Resume navigation"),
-        "stop_nav": ([], "Stop and cancel navigation"),
+        "stop_nav": (["confirm_inactive"], "Stop and cancel navigation"),
     }
     schema = action_schema(actions, {
         "map_name": {"type": "string", "description": "Map name (for start_mapping, delete_map, load_map)"},
@@ -41,6 +41,7 @@ def definition():
         "yaw": {"type": "number", "description": "Target yaw (radians)"},
         "speed": {"type": "number", "description": "Omit for chassis-managed navigation speed; absolute speed is unsupported"},
         "mode": {"type": "integer", "description": "Omit or use 0 for automatic detour; stop-on-obstacle is unsupported"},
+        "confirm_inactive": {"type": "boolean", "description": "Confirm only after the vendor console shows the previous task ended and the chassis safely stopped"},
         "stall_timeout": {"type": "number", "description": "Seconds without movement before declaring timeout (default 90)"},
     })
     schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
@@ -122,6 +123,8 @@ class ControlledSpatial:
         if action in ("pause_nav", "resume_nav", "stop_nav"):
             if action == "resume_nav":
                 self.require_localization(sensor)
+            if action == "stop_nav":
+                return sensor.command(action, confirm_inactive=args.get("confirm_inactive") is True)
             return sensor.command(action)
         if action in ("start_mapping", "stop_mapping", "load_map", "delete_map"):
             return self.change_map(action, args, sensor)

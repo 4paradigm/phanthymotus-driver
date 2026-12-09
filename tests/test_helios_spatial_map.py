@@ -77,6 +77,8 @@ def test_g1_card_contracts(g1_spatial):
         params = expected["inputSchema"]["x-action-params"][action]["params"]
         if "stall_timeout" not in params:
             params.append("stall_timeout")
+    assert control["inputSchema"]["properties"].pop("confirm_inactive")["type"] == "boolean"
+    assert control["inputSchema"]["x-action-params"]["stop_nav"]["params"].pop() == "confirm_inactive"
     assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
     assert control == expected
 
@@ -394,7 +396,7 @@ def mcp_http(vmr_sensor):
             rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "controlled_spatial", "arguments": {"action": action, **args}}}
             request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps(rpc).encode())
-            with urlopen(request, timeout=8) as response:
+            with urlopen(request, timeout=12) as response:
                 return json.loads(json.load(response)["result"]["content"][0]["text"])
         try:
             yield call, handler
@@ -502,6 +504,35 @@ def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monk
     assert control("navigate_to_pose", **origin)["target_pose"] == origin
     assert control("stop_nav") == {"status": "stopped"}
     assert acp_posts.get(timeout=4)[1]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("stall_timeout", [.1, 90], ids=["stall", "operator-stop"])
+def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor, mcp_http, acp_posts, stall_timeout):
+    sdk_nav = vmr_sensor._sdk / "nav.py"
+    sdk_nav.write_text(sdk_nav.read_text().replace(" def cancel():", " def cancel():\n  if x==5: return"))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    first = call("navigate_to_pose", x=5, y=0, yaw=0, stall_timeout=stall_timeout)
+    if stall_timeout == 90:
+        assert "outcome unknown" in call("stop_nav")["error"]
+    _, completion = acp_posts.get(timeout=15)
+    assert (completion["action_id"], completion["status"]) == (first["action_id"], "error")
+    assert completion["result"]["outcome_unknown"] is True
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert "outcome unknown" in call("stop_nav")["error"]
+    call("stop")
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert acp_posts.empty()
+
+    assert call("stop_nav", confirm_inactive=True) == {"status": "stopped", "confirmed_by": "operator"}
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    second = call("navigate_to_pose", x=1, y=0, yaw=0)
+    _, completion = acp_posts.get(timeout=4)
+    assert (completion["action_id"], completion["status"]) == (second["action_id"], "completed")
 
 
 def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):

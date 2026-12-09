@@ -64,10 +64,12 @@ def pose_of(location):
 
 
 class Navigation:
+    CANCEL_TIMEOUT = 8
+
     def __init__(self, manager, location, stream):
         self.manager, self.location, self.stream = manager, location, stream
-        self.goal = self.handle = self.reason = None
-        self.paused = False
+        self.goal = self.handle = self.reason = self.cancel_deadline = None
+        self.paused = self.outcome_unknown = False
 
     def launch(self, goal):
         import nav
@@ -85,12 +87,14 @@ class Navigation:
     def complete(self, state, **data):
         result = {"action_id": self.goal["id"], "state": state, "target": self.goal["target"],
                   "elapsed": round(time.monotonic() - self.started, 1), **data}
-        self.goal = self.reason = None
+        self.goal = self.reason = self.cancel_deadline = None
         self.paused = False
         emit(self.stream, {"navigation_finished": result})
 
     def finished(self, future):
-        self.handle = None
+        if not self.handle or future is not self.handle.future:
+            return
+        self.handle = self.cancel_deadline = None
         try:
             result = future.result()
             error = result.err_message if result.err_code else None
@@ -110,19 +114,38 @@ class Navigation:
         else:
             self.complete("completed", pose=pose_of(self.location))
 
-    async def cancel(self, reason):
-        if self.handle and not self.handle.future.done():
+    def lose_cancellation(self, error):
+        self.handle = None
+        self.outcome_unknown = True
+        self.complete("error", error=error, outcome_unknown=True)
+
+    def request_cancel(self, reason):
+        if self.cancel_deadline is None:
             self.reason = reason
-            self.handle.cancel()
-        if self.handle:
-            done, _ = await asyncio.wait([self.handle.future], timeout=8)
-            if not done:
-                raise ValueError("VMR has not acknowledged cancellation")
+            self.cancel_deadline = time.monotonic() + self.CANCEL_TIMEOUT
+            try:
+                self.handle.cancel()
+            except Exception as exc:
+                self.lose_cancellation(f"VMR cancellation failed: {exc}")
+
+    async def cancel(self, reason):
+        handle = self.handle
+        if handle and not handle.future.done():
+            self.request_cancel(reason)
+            if self.handle:
+                done, _ = await asyncio.wait([handle.future], timeout=max(0, self.cancel_deadline - time.monotonic()))
+                if not done and self.handle:
+                    self.lose_cancellation("VMR has not acknowledged cancellation")
+        if self.outcome_unknown:
+            raise ValueError("Navigation outcome unknown; verify the old task in VMR")
+        if handle:
             await asyncio.sleep(0)
-        elif self.paused and reason != "pause":
+        if self.paused and reason != "pause":
             self.complete("cancelled", reason=reason)
 
     async def command(self, action, req):
+        if self.outcome_unknown:
+            raise ValueError("Navigation outcome unknown; verify the old task in VMR")
         if action == "navigate":
             await self.cancel("superseded")
             self.started = time.monotonic()
@@ -147,14 +170,17 @@ class Navigation:
         expired = self.goal and time.monotonic() - self.started >= 180
         if expired and self.paused:
             self.complete("error", error="timeout_180s")
-        if not self.handle or self.handle.future.done() or self.reason:
+        if not self.handle or self.handle.future.done():
+            return
+        if self.cancel_deadline is not None:
+            if time.monotonic() >= self.cancel_deadline:
+                self.lose_cancellation("VMR has not acknowledged cancellation")
             return
         pose = pose_of(self.location)
         if pose and (not self.last_pose or math.hypot(pose["x"]-self.last_pose["x"], pose["y"]-self.last_pose["y"]) > .05):
             self.last_pose, self.last_move = pose, time.monotonic()
         if expired or time.monotonic() - self.last_move >= self.goal["stall_timeout"]:
-            self.reason = "timeout_180s" if expired else "stall_timeout"
-            self.handle.cancel()
+            self.request_cancel("timeout_180s" if expired else "stall_timeout")
 
 
 class VmrMaps:
@@ -226,6 +252,8 @@ class VmrMaps:
             if not req["keep_capture"]:
                 self.capture(False)
             return {}
+        if self.navigation.outcome_unknown:
+            raise ValueError("Navigation outcome unknown; verify the old task in VMR")
         if self.navigation.goal:
             raise ValueError("Navigation active")
         if action == "load_map":
