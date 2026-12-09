@@ -2177,9 +2177,9 @@ class DepthCameraPlugin:
             with self._frame_ready:
                 if not self._running or generation != self._generation:
                     return
-                # Core snapshots camera_info at start. An aligned stream must
-                # stay in the geometry already supplied to its consumers.
-                if self._registered_to_color and declaration != self._camera_declaration:
+                # Core snapshots camera_info at start. Once calibrated geometry
+                # has been published, the stream must stay in that geometry.
+                if self._camera_declaration is not None and declaration != self._camera_declaration:
                     self._invalid_frames += 1
                     self._last_error = "depth calibration changed during streaming"
                     return
@@ -2363,7 +2363,7 @@ class DepthCameraPlugin:
                 with self._frame_ready:
                     generation = self._generation
                     self._frame_ready.wait_for(
-                        lambda: (self._registered_to_color or not self._running
+                        lambda: (self._camera_declaration is not None or not self._running
                                  or self._generation != generation),
                         timeout=self._CALIBRATION_WAIT_S)
             except Exception as exc:

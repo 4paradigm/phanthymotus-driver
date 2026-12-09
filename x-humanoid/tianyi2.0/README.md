@@ -63,8 +63,11 @@ crop; `registration_to_color` remains `unknown` until verified on hardware.
 Host camera setup now preserves existing vendor launch arguments while changing
 only the three point-cloud/IMU enable flags.
 
-This conversion does not register raw depth to RGB or change the existing
-centre-crop/nearest-neighbour resize to 640x480. RGB/depth correspondence,
+When `/ob_camera_head/depth/camera_info` and `/ob_camera_head/color/camera_info`
+share the same optical `frame_id`, `camera_depth` resamples depth onto the
+640x480 RGB pixel grid and declares `registration_to_color: "registered"`.
+Otherwise it falls back to centre-crop and nearest-neighbour resize to 640x480
+with `registration_to_color: "unknown"`. RGB/depth correspondence,
 camera intrinsics, and the vendor's millimetre scale still require hardware
 verification. Keep the servo paused while checking reported target distance
 against lens-to-target tape measurements at 1, 1.5, and 2 metres, both centrally

@@ -588,3 +588,54 @@ def test_custom_body_frame_does_not_claim_ground_projected_origin():
     assert mount["parent_frame"] == "pelvis"
     assert "origin" not in mount
 
+
+def test_native_depth_stream_stops_publishing_if_optics_change_midstream(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    plugin._on_camera_info("depth", native_camera_info(fx=390.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    assert len(plugin._pub.messages) == 1
+    info = plugin.dispatch("info", {})
+    assert info["camera_info"][0]["K"][0] == 370.
+    assert info["last_error"] == "depth calibration changed during streaming"
+
+
+def test_start_returns_the_declaration_after_first_depth_only_publish(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin.stop()
+    plugin._CALIBRATION_WAIT_S = 1.
+    armed = threading.Event()
+    plugin._start_worker = armed.set
+    started = []
+    request = threading.Thread(target=lambda: started.append(plugin.dispatch("start", {})))
+    request.start()
+    try:
+        assert armed.wait(1.)
+        assert request.is_alive()
+        plugin._on_camera_info("depth", native_camera_info(fx=370.))
+        plugin._on_image(frame()[0])
+        plugin._publish_latest()
+    finally:
+        request.join(2.)
+    result, = started
+    assert result["registration_to_color"] == "unknown"
+    assert result["camera_info"][0]["K"][0] == 370.
+    assert result["camera_info"][0]["vendor"]["body_mount"]["origin"] == "ground_projected"
+
+
+def test_invalid_body_mount_fixed_matrix_omits_mount_declaration(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._body_mount_matrix = [[2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 1.5], [0., 0., 0., 1.]]
+    plugin._body_mount_cache = (None, None)
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    vendor = plugin.dispatch("info", {})["camera_info"][0]["vendor"]
+    assert "body_mount" not in vendor
+
+
