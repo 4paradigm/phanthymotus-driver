@@ -8,6 +8,7 @@ import threading
 import time
 
 from basic_server import BasicServerClient
+from charge_status import ChargeStatus, dispatch_status
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -40,6 +41,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self.charge_status = ChargeStatus()
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -91,6 +93,12 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            if key == "charge_status":
+                sample = self.charge_status.update(jsonable(msg))
+                output = string_type()
+                output.data = json.dumps(sample, allow_nan=False)
+                publisher.publish(output)
+                return
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
@@ -314,6 +322,8 @@ class M20Nodes:
 
     def snapshot(self):
         with self.lock: values = dict(self.values)
+        if "charge_status" in self.streams:
+            values["charge_status"] = self.charge_status.snapshot()
         values["basic_server"] = self.native.snapshot()
         return values
 
@@ -331,7 +341,10 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items() if key != "charge_status")
+        if "charge_status" in self.nodes.streams:
+            item = self.nodes.streams["charge_status"]
+            result.append(tool("charge_status", "sensor", "自主充电状态，只读；原始ROS码及可选原厂状态查询", action_schema({"query": ([], "按需查询原厂充电状态")}, {}), topic_out=[{"topic":item["topic"],"format":item["format"]}]))
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -345,6 +358,8 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "charge_status" and name in self.nodes.streams:
+            return dispatch_status(self.nodes, action)
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
