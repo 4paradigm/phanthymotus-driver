@@ -266,3 +266,84 @@ def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
     assert destroyed == ["sub"]
     assert plugin._pub_node is not None
     assert plugin._sub_node is not None
+
+
+def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
+    _install_fake_bodyctrl(monkeypatch)
+    created_nodes = []
+    added_core = []
+    added_tianyi = []
+
+    class FakeSub:
+        def __init__(self, topic):
+            self.topic = topic
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    class FakeNode:
+        def __init__(self, name, context=None):
+            self.name = name
+            self.context = context
+            self.subs = []
+            self.pubs = []
+            created_nodes.append(self)
+
+        def create_publisher(self, msg_type, topic, qos):
+            self.pubs.append(topic)
+            return types.SimpleNamespace(topic=topic)
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            sub = FakeSub(topic)
+            self.subs.append(sub)
+            return sub
+
+    class FakeExec:
+        def __init__(self, bucket):
+            self._bucket = bucket
+
+        def add_node(self, node):
+            self._bucket.append(node)
+
+    # Install fake rclpy / std_msgs / bodyctrl_msgs symbols needed by _open_ros.
+    rclpy_mod = types.ModuleType("rclpy")
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = FakeNode
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=0)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=0)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=0, RELIABLE=1)
+    qos_mod.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    std_pkg = types.ModuleType("std_msgs")
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = object
+    std_pkg.msg = std_msg
+
+    sys.modules["bodyctrl_msgs.msg"].MotorStatusMsg = object
+    sys.modules["bodyctrl_msgs.msg"].PowerBoardKeyStatus = object
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    ros2 = types.SimpleNamespace(
+        ctx_core="ctx42",
+        ctx_tianyi="ctx0",
+        executor_core=FakeExec(added_core),
+        executor_tianyi=FakeExec(added_tianyi),
+    )
+    plugin = HS.HeadServoPlugin({}, "nvidia_desktop", ros2=ros2)
+
+    plugin._open_ros("/actucore/navi/cmd")
+    assert len(added_tianyi) == 1 and added_tianyi[0].name == "tianyi2_head_servo_pub"
+    assert len(added_core) == 1 and added_core[0].name == "tianyi2_head_servo_sub"
+    first_sub = plugin._cmd_sub
+
+    # Re-opening on a second start reuses the persistent nodes without re-adding them.
+    plugin._open_ros("/actucore/navi/head_cmd")
+    assert len(added_tianyi) == 1
+    assert len(added_core) == 1
+    assert first_sub.destroyed is True
+    assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"

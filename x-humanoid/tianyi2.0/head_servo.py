@@ -557,10 +557,13 @@ class HeadServoPlugin:
             self._pub_node = pub_node
             self._cmd_pub = cmd_pub
 
-        # Persistent domain-42 node; only the BridgedSubscription is created on
-        # start and destroyed on stop.
+        # Persistent domain-42 node (added once to executor_core, never
+        # removed/destroyed on stop); only the subscription is created on start
+        # and destroyed on stop.
         if self._sub_node is None:
-            self._sub_node = Node("tianyi2_head_servo_sub", context=self._ros2.ctx_core)
+            sub_node = Node("tianyi2_head_servo_sub", context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(sub_node)
+            self._sub_node = sub_node
         self._destroy_subscription(self._cmd_sub)
         self._cmd_sub = self._sub_node.create_subscription(
             String, topic, self._on_message, cmd_qos)
