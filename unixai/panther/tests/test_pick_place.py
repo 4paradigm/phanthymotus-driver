@@ -387,6 +387,7 @@ class FakeDevice:
         self.gripper_position = 0.0
         self.stop_position = GripperCurve().position(stop_width_mm) if stop_width_mm else None
         self.trajectory_gate = None
+        self.release_error = None
 
     def schema_joint_limits_deg(self):
         return {name: (math.degrees(lo), math.degrees(hi)) for name, (lo, hi) in LIMITS.items()}
@@ -424,6 +425,8 @@ class FakeDevice:
         assert claim is self.claimed
         self.claimed = None
         self.calls.append(("release",))
+        if self.release_error is not None:
+            raise RuntimeError(self.release_error)
 
     def follow_arm_trajectory(self, claim, waypoints, times, cancel):
         assert claim is self.claimed
@@ -693,6 +696,66 @@ class PluginTests(unittest.TestCase):
                                                           "target_point_y": self.place[1],
                                                           "confirm_motion": True})["code"],
                          "OBSERVATION_REQUIRED")
+
+
+    def grab_to(self):
+        return self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                "confirm_motion": True})
+
+    def test_controller_restore_failure_after_transfer_is_an_error(self):
+        self.observe()
+        self.device.release_error = "switch_controller timed out"
+        self.assertEqual(self.grab_to()["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "CONTROLLER_RESTORE_FAILED")
+        self.assertFalse(result["controllers_restored"])
+        self.assertIn("switch_controller timed out", result["restore_error"])
+        self.assertTrue(result["transfer_completed"])
+        self.assertFalse(result["recovery_required"])
+        self.assertTrue(result["observation_required"])
+        self.assertIsNone(self.device.claimed)
+
+    def test_controller_restore_failure_keeps_the_grasp_recovery_flag(self):
+        self.observe()
+        self.device.release_error = "switch_controller timed out"
+        moves = []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 5:  # after the pick descent and close
+                self.plugin.dispatch("cancel", {})
+
+        self.device.trajectory_gate = gate
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertNotIn("code", result)
+        self.assertFalse(result["controllers_restored"])
+        self.assertTrue(result["holding_object_possible"])
+        self.assertTrue(result["recovery_required"])
+
+    def test_controller_restore_failure_after_observe_voids_the_photograph(self):
+        ready_text = ",".join(f"{math.degrees(v):.3f}" for v in ready())
+        self.assertTrue(self.plugin.dispatch("config", {"observation_joints_deg": ready_text})["ok"])
+        self.device.release_error = "switch_controller timed out"
+        self.assertEqual(self.plugin.dispatch("observe", {"confirm_motion": True})["state"], "running")
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "error")
+        self.assertEqual(result["code"], "CONTROLLER_RESTORE_FAILED")
+        self.assertFalse(result["controllers_restored"])
+        self.assertTrue(result["observation_required"])
+        self.assertIsNone(self.plugin._observation)
+        self.assertEqual(self.grab_to()["code"], "OBSERVATION_REQUIRED")
+
+    def test_successful_transfer_reports_restored_controllers(self):
+        self.observe()
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "completed")
+        self.assertTrue(result["controllers_restored"])
 
 
 class InputTests(unittest.TestCase):

@@ -417,11 +417,9 @@ class PickPlacePlugin:
                 result["recovery_message"] = ("动作已停止，夹爪中可能仍有物体。请人工确认并安全处理，"
                                               "勿直接重新观察或从头重复搬运。")
         finally:
-            if claim is not None:
-                try:
-                    self.device.release_arm(claim)
-                except Exception as exc:
-                    print(f"[vision_pick_and_drop] controller restore failed: {exc}", flush=True)
+            restore_error = self._release(claim)
+        if claim is not None:
+            status = self._restored(status, result, restore_error)
         return self._finish(active, status, result)
 
     def _run_observe(self, active):
@@ -434,12 +432,35 @@ class PickPlacePlugin:
         except Exception as exc:
             status, result = self._failure(active, exc)
         finally:
-            if claim is not None:
-                try:
-                    self.device.release_arm(claim)
-                except Exception as exc:
-                    print(f"[vision_pick_and_drop] controller restore failed: {exc}", flush=True)
+            restore_error = self._release(claim)
+        if claim is not None:
+            status = self._restored(status, result, restore_error)
         return self._finish(active, status, result)
+
+    def _release(self, claim):
+        """Hand the arm back to its previous controllers; return the error text if that failed."""
+        if claim is None:
+            return None
+        try:
+            self.device.release_arm(claim)
+        except Exception as exc:
+            print(f"[vision_pick_and_drop] controller restore failed: {exc}", flush=True)
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
+    def _restored(self, status, result, error):
+        """A controller left in trajectory mode makes the whole action an error."""
+        result["controllers_restored"] = error is None
+        if error is None:
+            return status
+        result.update(ok=False, restore_error=error)
+        if status == "completed":
+            result.update(code="CONTROLLER_RESTORE_FAILED",
+                          message="动作已完成，但手臂控制器未能切回原模式。请先人工检查控制器状态，再进行下一步操作。")
+        with self._config_lock:
+            # The next motion must start from a fresh observe once the controllers are sorted out.
+            self._observation = None
+        return "error"
 
     def _still_state(self):
         joints = self.device.joint_positions()

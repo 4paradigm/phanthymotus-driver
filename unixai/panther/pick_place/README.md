@@ -155,6 +155,12 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 `recovery_required=true` 表示夹爪里可能还有物体（已闭合、尚未在放置点张开），
 须人工确认并安全处理后再开始新任务，不要直接重新观察或从头重试。
 
+动过手臂的动作（`grab_to`、`grab_by`、配了观察姿态的 `observe`）结束时都会把手臂切回原来的控制器，
+结果里的 `controllers_restored` 表示是否切回成功。切回失败时动作一律按 `error` 结束，`ok=false`，
+`restore_error` 写明原因，照片作废（需要重新 `observe`）；原本成功的动作返回
+`CONTROLLER_RESTORE_FAILED`，原本已失败或已取消的动作保留原来的 `code`、`recovery_required`。
+这时须先人工检查控制器状态，再做下一步。与 `arm_control` 动作切回失败时的处理一致。
+
 ## 配置
 
 | 配置 | 默认值 | 含义 |
