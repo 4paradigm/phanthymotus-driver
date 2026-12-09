@@ -52,7 +52,10 @@ class SplitSendTests(unittest.TestCase):
         self.plugin.dispatch("start", {})
 
     def send(self, **args):
-        return self.plugin.dispatch("send", {"text": "test notice", **args})
+        reply = self.plugin.dispatch("send", {"text": "test notice", **args})
+        if reply["status"] == "queued":
+            self.plugin.response_sent(reply["action_id"])
+        return reply
 
     def finish(self, queued):
         self.assertEqual(queued["status"], "queued", queued)
@@ -171,6 +174,33 @@ class SplitSendTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(self.post.call_count, 1)
         self.assertFalse(result["parts"][1]["attempted"])
+
+    def test_only_queued_reply_releases_fast_acp_completion(self):
+        from common.vendor_runtime import DriverBundle, marked_strings
+        bundle = DriverBundle([self.plugin])
+        for platform_reply, status in ((GOOD, "accepted"), (BAD_GROUP, "failed")):
+            with self.subTest(status=status):
+                finished = threading.Event()
+                self.post.return_value = platform_reply
+                # The worker logs after saving the terminal result, just before ACP.
+                self.printed.side_effect = lambda *args, **kwargs: finished.set()
+                queued = bundle.dispatch(self.plugin.PREFIX, {"action": "send", "text": "test"})
+                self.assertTrue(finished.wait(2))
+                result = bundle.dispatch(self.plugin.PREFIX, {"action": "result", "action_id": queued["action_id"]})
+                self.assertEqual(result["status"], status)
+                self.assertEqual(marked_strings(result), [])
+                self.complete.assert_not_called()
+                marked, = marked_strings(queued)
+                bundle.action_response_sent(marked)
+                self.assertEqual(self.finish(queued)["status"], status)
+                self.complete.assert_called_once_with(str(marked), result)
+                self.complete.reset_mock()
+
+    def test_worker_start_failure_does_not_consume_rate_slots(self):
+        with patch.object(card.threading.Thread, "start", side_effect=RuntimeError):
+            self.assertEqual(self.pair()["status"], "failed")
+        self.assertEqual(len(self.plugin._recent), 0)
+        self.assertEqual(self.finish(self.send())["status"], "accepted")
 
     def test_stop_before_worker_prevents_submission(self):
         with patch.object(card.threading.Thread, "start"):

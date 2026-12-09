@@ -24,6 +24,17 @@ MAX_IMAGE_BYTES = 749_997
 INBOX_SIZE = 128
 
 
+class _AcceptedSend(str):
+    """The runtime returns this ID to response_sent after writing the queued reply."""
+    __slots__ = ("written",)
+    response_mark = "fanshi_send_accepted"
+
+    def __new__(cls, value):
+        action_id = super().__new__(cls, value)
+        action_id.written = threading.Event()
+        return action_id
+
+
 class Settings(NamedTuple):
     webhook_url: str
     group_id: int
@@ -494,7 +505,12 @@ class FanshiMessageSendPlugin:
                           "part": kind, "attempted": False})
         return _combine_results(parts)
 
-    def _worker(self, action_id, settings, generation, payload):
+    def response_sent(self, action_id):
+        if isinstance(action_id, _AcceptedSend):
+            action_id.written.set()
+
+    def _worker(self, accepted, settings, generation, payload):
+        action_id = str(accepted)
         with self._lock:
             cancelled = not self._active or generation != self._generation
             if not cancelled:
@@ -514,6 +530,9 @@ class FanshiMessageSendPlugin:
             self._busy = False
         print(f"[fanshi_message_send] action_id={action_id} status={result['status']}", flush=True)
         try:
+            # Direct callers and a stalled MCP connection must not strand a worker.
+            if not accepted.written.wait(timeout=5):
+                print(f"[fanshi_message_send] action_id={action_id} MCP response unconfirmed", flush=True)
             _complete(action_id, result)
         except Exception:
             print(f"[fanshi_message_send] action_id={action_id} ACP_callback_failed; use result", flush=True)
@@ -582,22 +601,24 @@ class FanshiMessageSendPlugin:
                 self._recent.popleft()
             if len(self._recent) + request_cost > 30:
                 return _reply("failed", "达到本进程每分钟 30 次请求的限制；图文一组占两次。")
-            # Reserve the entire group so the second request cannot exceed the cap.
-            # Unused reservations expire normally; failures never trigger retries.
-            self._recent.extend([now] * request_cost)
             action_id = "fanshi_" + uuid4().hex
             queued = _reply("queued", "已排队，等待完成回执或使用 result 查询；尚未确认平台接受。",
                             state="running", action_id=action_id)
             self._jobs[action_id] = dict(queued)
             while len(self._jobs) > 32:
                 self._jobs.popitem(last=False)
+            # Only the admission reply releases ACP; result queries carry plain IDs.
+            accepted = _AcceptedSend(action_id)
+            queued["action_id"] = accepted
             self._busy = True
             self._worker_thread = threading.Thread(target=self._worker,
-                args=(action_id, settings, generation, payload), daemon=True)
+                args=(accepted, settings, generation, payload), daemon=True)
             try:
                 self._worker_thread.start()
             except RuntimeError:
                 self._busy = False
                 self._jobs[action_id] = _reply("failed", "发送线程未启动，未发送消息。", action_id=action_id)
                 return dict(self._jobs[action_id])
+            # Reserve both parts under the lock, only after the worker starts.
+            self._recent.extend([now] * request_cost)
             return queued

@@ -6,7 +6,7 @@ hardware_model: "office"
 image_name: phanthy-office
 port: 15750
 mcp_url: "http://localhost:15750/mcp"
-description: "范式+群消息卡片支持发送文字、图片及群内 @，并读取发给本机群机器人的回调消息。访客卡可经 SSH 查询当天未入场访客并打印访客贴。"
+description: "范式+群机器人可发送文字、图片及群内 @，并接收发给本机群机器人的回调。访客卡通过 SSH 操作前台 Windows 电脑，按状态查询当天访客（默认未入场），并通过访客系统网页打印访客贴。"
 build_context_extras:
   - ../../common
 cards:
