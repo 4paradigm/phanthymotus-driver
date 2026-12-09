@@ -5,7 +5,7 @@ model_variant: "standard"
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
-  core_domain_id: 42
+  core_domain_id: null  # Domain 42 is owned by the spawned Core worker.
   robot_interface: "eth0"
 basic_server:
   enabled: true

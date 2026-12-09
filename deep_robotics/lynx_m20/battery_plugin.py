@@ -7,6 +7,7 @@ from math import isfinite
 
 from common.vendor_runtime import tool
 from deep_robotics.lynx_m20.battery import BatteryMonitor
+from deep_robotics.lynx_m20.domain_bridge import CoreBridgeError, CorePublisher
 
 
 _TOPIC_SLOT_FIELDS = (
@@ -41,6 +42,7 @@ class M20BatteryPlugin:
         self._monotonic = monotonic
         self._wall_time = wall_time
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._subscription = None
         self._publisher = None
         self._timer = None
@@ -48,6 +50,7 @@ class M20BatteryPlugin:
         self._last_published = None
         self._published_count = 0
         self._last_publish_error = None
+        self._last_stop_error = None
 
     def _topic_out(self):
         return [{"topic": self._output_topic, "format": "data/json"}]
@@ -65,7 +68,7 @@ class M20BatteryPlugin:
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             if self._state != "unavailable":
                 return
             input_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -85,7 +88,7 @@ class M20BatteryPlugin:
 
     def stop(self):
         """Bundle shutdown detaches only the endpoints owned by Battery."""
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             self._state = "closed"
             self._destroy_endpoints()
 
@@ -102,7 +105,7 @@ class M20BatteryPlugin:
 
     def _receive(self, msg):
         with self._lock:
-            if self._state in ("idle", "running"):
+            if self._state not in ("unavailable", "closed"):
                 self._monitor.observe(msg, self._monotonic(), self._wall_time())
 
     def _publish_if_changed(self):
@@ -138,11 +141,12 @@ class M20BatteryPlugin:
             snapshot["native_aux"] = self._native_aux()
             return snapshot
 
-        with self._lock:
-            if action == "info":
+        if action == "info":
+            with self._lock:
                 status = self._monitor.status(self._monotonic())
                 status["data_state"] = status.pop("state")
-                return {
+                publisher = self._publisher
+                result = {
                     "state": self._state,
                     **status,
                     "topic_out": self._topic_out(),
@@ -150,23 +154,48 @@ class M20BatteryPlugin:
                     "dds_discovered_publishers": (
                         self._robot.count_publishers(self._input_topic) if self._subscription is not None else None
                     ),
-                    "core_matched_subscriptions": (
-                        self._publisher.get_subscription_count() if self._publisher is not None else None
-                    ),
                     "received_samples": self._monitor.sample_count,
                     "published_messages": self._published_count,
+                    "published_messages_basis": "ipc_accepted",
                     "last_publish_error": self._last_publish_error,
+                    "last_stop_error": self._last_stop_error,
                 }
-            if action == "start":
+            result["core_matched_subscriptions"] = publisher.get_subscription_count() if publisher is not None else None
+            return result
+        if action == "start":
+            with self._lifecycle_lock, self._lock:
                 if self._state == "idle":
                     self._state = "running"
                     self._last_published = None
-                return {"state": self._state, "topic_out": self._topic_out()}
-            if action == "stop":
-                if self._state == "running":
-                    self._state = "idle"
-                return {"state": self._state}
+                result = {"state": self._state, "topic_out": self._topic_out()}
+                if self._last_stop_error is not None:
+                    result["error"] = self._last_stop_error
+                return result
+        if action == "stop":
+            with self._lifecycle_lock:
+                return self._stop_publishing()
         raise ValueError(f"unknown battery action: {action}")
+
+    def _stop_publishing(self):
+        with self._lock:
+            if self._state not in ("running", "stop_unconfirmed"):
+                return {"state": self._state}
+            self._state = "stopping"
+            publisher = self._publisher
+        # Keep DDS reception independent of the worker's confirmation latency.
+        error = None
+        try:
+            if isinstance(publisher, CorePublisher):
+                publisher.fence()
+        except CoreBridgeError as exc:
+            error = str(exc)
+        with self._lock:
+            self._last_stop_error = error
+            if error is not None:
+                self._state = "stop_unconfirmed"
+                return {"state": self._state, "error": error}
+            self._state = "idle"
+            return {"state": self._state}
 
     def _native_aux(self):
         result = {

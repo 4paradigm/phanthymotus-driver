@@ -35,7 +35,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## Battery Sensor
 
-只读 Card `battery` 以 BEST_EFFORT、VOLATILE 从机器人 DDS 域订阅 `/BATTERY_DATA`（`drdds/msg/BatteryData`），在 Core DDS 域通过 `/{namespace}/state/battery` 发布 `data/json`（`std_msgs/msg/String`）。MCP `start` 和 `stop` 控制发布。停止发布期间继续更新 DDS 缓存，MCP 查询可读取缓存及标记为 `unverified` 的原生辅助状态。
+只读 Card `battery` 以 BEST_EFFORT、VOLATILE 从机器人 DDS 域订阅 `/BATTERY_DATA`（`drdds/msg/BatteryData`），在 Core DDS 域通过 `/{namespace}/state/battery` 发布 `data/json`（`std_msgs/msg/String`）。MCP `stop` 清除待发样本，由 Core 子进程确认弃用旧代际后返回 `idle`。确认失败时返回 `stop_unconfirmed` 和错误，确认停发后才可再次 `start`。停止发布期间继续更新 DDS 缓存，MCP 查询可读取缓存及标记为 `unverified` 的原生辅助状态。`published_messages` 统计 IPC 接受的次数，DDS 写出情况可通过下游订阅验证。
 
 输出用槽位 0、1 表示两组电池，包括 SOC、电压 V、电流 A、容量 Ah、温度和有符号功率。`fresh` 表示报文时效，`data_quality` 表示测量质量，默认 3 秒后过期。DDS JSON 同时提供 `slots` 明细和 `battery_0_*`、`battery_1_*` 顶层标量。物理左右对应关系待确认，温度按摄氏度推断并标记 `temperature_unit_verified: false`。
 
@@ -48,6 +48,12 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 部署 M20 Pro 时，复制完整的 `config.yaml`，设置 `model_variant: pro`，通过 `CONFIG_PATH` 选择容器内的配置路径。两种型号均注册 Battery Card。标准版的 BMS 话题可用性、现场双域 DDS 连接及 Canvas 展示仍待验证。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
+
+## DDS 隔离
+
+主进程使用默认 Fast DDS 网络传输连接机器人 DDS，默认域号为 0。自定义 YAML 须保留 `ros.core_domain_id: null`，Core 域 42 由单独的 spawn 进程管理。Core 发布沿用原 Topic、消息类型和 QoS。IPC 按 Topic 轮转，状态和点云各保留一个待发最新样本，运动事件按 FIFO 保留最多 50 个待发样本，满时拒收新事件。MCP `state` 的 `core_ipc_dropped` 按 Topic 统计缓冲覆盖、清空和溢出。Robot 回调和原生控制可继续执行。
+
+`deploy/service.yml` 通过 host 网络和只读挂载提供平台的 `/opt/phanthy-motus/dds-local.xml`。只有 Core 子进程使用经校验的回环配置。配置缺失或无效、子进程启动失败时，Driver 启动失败。子进程运行期间异常退出时，Core 流停止并记录错误，Robot 域和 MCP 仍可运行。重启 Driver 可重新建立 Core 发布。
 
 ## 验证状态
 
