@@ -218,6 +218,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.robot.get_topic_names_and_types.return_value = [("/robot/imu", ["sensor_msgs/msg/Imu"])]
         nodes.robot.get_node_names_and_namespaces.return_value = [("imu_publisher", "/robot")]
         nodes.is_pro = True
+        nodes.read_only = True
         nodes.rtsp_streams = {}
         nodes._last_motion_state = None
         nodes.publish_motion_event = Mock()
@@ -270,6 +271,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(sources, {name: value["robot_topic"] for name, value in graph["telemetry_sources"].items()})
         self.assertEqual(graph["telemetry_sources"].keys(), capabilities["telemetry_sources"].keys())
         self.assertEqual("configuration", capabilities["model_source"])
+        self.assertEqual(["odometry"], capabilities["pro_only_enabled"])
         self.assertFalse(capabilities["hardware_validated"])
 
     def test_joints_card_keeps_raw_topic_and_publishes_named_skeleton(self):
