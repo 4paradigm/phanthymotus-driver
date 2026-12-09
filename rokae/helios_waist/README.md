@@ -17,9 +17,12 @@ read-only `rokae/helios` driver.
 | `stop_motion` | none | halt the body path and clear the body queue |
 | `start` / `stop` | none | card lifecycle only |
 
-Safety limits in this build: body joints `J1 -70..5`, `J2 -90..140`,
-`J3 -90..90`, `J4 -180..90` degrees; speed `5..10` percent; at most `20` degrees
-per request; one waist action at a time.
+The controller is the soft-limit authority: motion validates every target
+against `robot/get_soft_limits(part=BODY)` at call time. The example robot
+reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
+`J4 -180..90` degrees; those are observations, not constants. This build caps
+speed at `5..10` percent and each request at `20` degrees, and allows one waist
+action at a time.
 
 ## Deployment
 

@@ -284,3 +284,31 @@ def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, c
     stdout = capfd.readouterr().out
     assert "SDK diagnostic on stdout" in stdout
     assert "SDK request diagnostic" in stdout
+
+
+def test_action_parameter_map_matches_declared_actions(waist):
+    plugin, _ = waist
+    schema = plugin.get_tool()["inputSchema"]
+    action_params = schema["x-action-params"]
+    assert set(action_params) == set(card.ACTIONS)
+    for action in ("move_waist", "rel_waist", "power_on", "power_off"):
+        assert "confirm_move" in action_params[action]["params"]
+    for action in card.ACTIONS:
+        assert set(action_params[action]["params"]) <= set(schema["properties"])
+
+
+def test_soft_limits_can_use_the_read_only_rpc_path(waist):
+    async def run():
+        session = controller.InexWaistSession()
+        session.rpc = AsyncMock(return_value={
+            "n": 4, "q_min_deg": [-70, -90, -90, -180], "q_max_deg": [5, 140, 90, 90],
+        })
+        limits = await session.soft_limits(lease=False)
+        session.rpc.assert_awaited_once_with(
+            "robot/get_soft_limits", {"part": 0}, lease=False,
+        )
+        assert limits[0] == (-70.0, 5.0)
+        await session.soft_limits()
+        assert session.rpc.await_args.kwargs["lease"] is True
+
+    asyncio.run(run())

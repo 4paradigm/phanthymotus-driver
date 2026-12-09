@@ -97,11 +97,21 @@ class WaistCard:
             "on_interrupt_motion": {"action": "stop_motion", "params": {}}
         }
         schema["x-action-params"] = {
-            "move_waist": {"params": [*ANGLES, "speed"], "description": "绝对角度运动"},
-            "rel_waist": {"params": [*ANGLES, "speed"], "description": "相对角度运动"},
-            "power_on": {"params": [], "description": "腰部上电"},
-            "power_off": {"params": [], "description": "腰部下电"},
+            "info": {"params": []},
             "status": {"params": [], "description": "只读状态"},
+            "move_waist": {
+                "params": [*ANGLES, "speed", "confirm_move"],
+                "description": "绝对角度运动",
+            },
+            "rel_waist": {
+                "params": [*ANGLES, "speed", "confirm_move"],
+                "description": "相对角度运动",
+            },
+            "stop_motion": {"params": [], "description": "停止腰部运动"},
+            "power_on": {"params": ["confirm_move"], "description": "腰部上电"},
+            "power_off": {"params": ["confirm_move"], "description": "腰部下电"},
+            "start": {"params": []},
+            "stop": {"params": []},
         }
         return tool(
             "waist",

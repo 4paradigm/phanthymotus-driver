@@ -351,8 +351,8 @@ class InexWaistSession:
         if sample.not_ready:
             raise WaistNotReady(sample.not_ready)
 
-    async def soft_limits(self):
-        result = await self.rpc("robot/get_soft_limits", {"part": PART})
+    async def soft_limits(self, *, lease=True):
+        result = await self.rpc("robot/get_soft_limits", {"part": PART}, lease=lease)
         if _integer(result.get("n"), "soft limit axis count") != BODY_AXES:
             raise RuntimeError("invalid iNex body soft-limit count")
         mins = _axes(result.get("q_min_deg"), "body minimum limits")
@@ -557,7 +557,7 @@ class InexWaistController:
                 owner = await session.session_owner()
                 limits = None
                 try:
-                    limits = await session.soft_limits()
+                    limits = await session.soft_limits(lease=False)
                 except Exception:
                     limits = None
                 return sample, owner, limits
