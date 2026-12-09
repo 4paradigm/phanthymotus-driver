@@ -26,7 +26,8 @@ plugins:
   arm_gesture:
     enabled: true
   dual_arm_grasp:
-    enabled: true
+    # Disabled by default until supervised on-robot validation completes.
+    enabled: false
     backend: factory_primitives_v1
     table_z_min_m: -0.28
     default_max_force_n: 8.0

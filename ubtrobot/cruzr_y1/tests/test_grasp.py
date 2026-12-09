@@ -476,6 +476,86 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertEqual(4, len(out['steps']))
         self.assertIsNotNone(arm_card.get_tool())
 
+    def test_failed_skills_stop_during_cancel_retains_gate_and_reports_unknown(self):
+        unblock = threading.Event()
+        worker = SimulatedGraspWorker(block_skill_event=unblock)
+        orig_call = worker.call
+
+        def flaky_call(method, **params):
+            if method == 'skills.stop':
+                raise RuntimeError('stop_transport_failed')
+            return orig_call(method, **params)
+
+        worker.call = flaky_call
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+        })
+        deadline = time.monotonic() + 2.0
+        while not worker.skills and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(worker.skills)
+
+        cancel_res = card.dispatch('cancel', {})
+        self.assertEqual('error', cancel_res['state'])
+        self.assertEqual('unknown', cancel_res['physical_state'])
+        self.assertFalse(cancel_res['terminal_confirmed'])
+        self.assertIsNotNone(gate.owner)
+
+        # Once the underlying skill finishes or a later stop succeeds, recovery completes.
+        unblock.set()
+        self.assertTrue(done.wait(3.0))
+        self.assertIsNone(gate.owner)
+
+    def test_failed_lift_hold_during_cancel_retains_gate_and_reports_unknown(self):
+        lift_started = threading.Event()
+        worker = SimulatedGraspWorker(lift_pos=0.10, force_per_squeeze_step=9.0)
+        orig_call = worker.call
+
+        def flaky_lift_call(method, **params):
+            if method == 'lift.set_target':
+                lift_started.set()
+                return {'accepted': True}
+            if method == 'lift.status' and lift_started.is_set():
+                # Keep position away from target so lift waits for cancel.
+                return {'position': 0.11, 'limits_m': [-0.35, 0.40], 'within_limits': True}
+            if method == 'lift.hold':
+                raise RuntimeError('lift_hold_failed')
+            return orig_call(method, **params)
+
+        worker.call = flaky_lift_call
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'lift_height_m': 0.08,
+        })
+        self.assertTrue(lift_started.wait(2.0))
+
+        cancel_res = card.dispatch('cancel', {})
+        self.assertEqual('error', cancel_res['state'])
+        self.assertEqual('unknown', cancel_res['physical_state'])
+        self.assertFalse(cancel_res['terminal_confirmed'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertEqual('unknown', out['physical_outcome'])
+        self.assertIsNotNone(gate.owner)
+
+        # After lift.hold recovers, explicit cancel releases the gate.
+        worker.call = orig_call
+        card.dispatch('cancel', {})
+        self.assertIsNone(gate.owner)
+
 
 if __name__ == '__main__':
     unittest.main()
