@@ -758,6 +758,31 @@ class GroupReceiveTests(OfficeMCPTestCase):
         self.assertEqual(self.plugin.accept_callback(generation, self.event()), 503)
         self.assertEqual(self.call("receive")["messages"], [])
 
+    def test_receive_auto_advances_without_an_explicit_after_id(self):
+        self.call("start")
+        path = self.path(self.config)
+        for msg_id in (101, 102, 103):
+            self.assertEqual(self.http("POST", path, self.encrypted(self.config, self.event(msg_id)))[0], 200)
+        # No after_id: each call continues from where the previous one left off.
+        first = self.call("receive", limit=2)
+        self.assertEqual([m["message_id"] for m in first["messages"]], ["101", "102"])
+        self.assertTrue(first["has_more"])
+        second = self.call("receive")
+        self.assertEqual([m["message_id"] for m in second["messages"]], ["103"])
+        self.assertEqual(self.call("receive")["messages"], [])
+        # An explicit after_id still overrides the stored cursor, e.g. to resync.
+        self.assertEqual([m["message_id"] for m in self.call("receive", after_id="101")["messages"]],
+                         ["102", "103"])
+        self.assertEqual(self.call("receive")["messages"], [],
+                         "an explicit after_id must not move the auto cursor backwards")
+        # Reconfiguring clears the inbox, so the auto cursor must not outlive it.
+        with patch.object(card, "_post_json", return_value=GOOD), patch.object(card, "_complete"):
+            self.assertTrue(self.call("config", **self.settings(2))["ok"])
+        self.call("start")
+        raw = self.encrypted(self.settings(2), self.event(201))
+        self.assertEqual(self.http("POST", self.path(self.settings(2)), raw)[0], 200)
+        self.assertEqual([m["message_id"] for m in self.call("receive")["messages"]], ["201"])
+
     def test_remote_mcp_requires_auth_for_bound_card(self):
         from common import file_intake
         self.call("start")

@@ -151,7 +151,7 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 | 动作 | 参数 | 含义 |
 |---|---|---|
 | `send` | `text`、`image_path` 至少一个；可选 `at_userid` | 发群消息，返回 `queued` 和 `action_id` |
-| `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序读取本机收到的群消息，返回 `messages` 和 `next_after_id` |
+| `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序读取本机收到的群消息，返回 `messages` 和 `next_after_id`；不传 `after_id` 时自动从上次读到的位置继续 |
 | `result` | `action_id` | 查询进度及最终结果；仅保留当前进程最近 32 条记录 |
 | `config` | 上表两项发送配置，开通接收时加上三项绑定配置 | 校验本机设置 |
 | `start` / `stop` / `info` | 无 | 启用、停用、查询配置及运行状态 |
@@ -172,10 +172,13 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 {"action": "result", "action_id": "替换为send返回的action_id"}
 ```
 
-首次读取群消息用 `{"action":"receive"}`。后续把上次的 `next_after_id` 原样作为字符串传给
-`after_id`。重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
+不传 `after_id` 时用 `{"action":"receive"}`，本机会自动从上次这张卡读到的位置继续，不需要手动
+传入 `next_after_id`；每次调用后这个自动游标会原地前移。要从某条指定消息之后重新核对
+（例如怀疑漏读），显式传 `after_id` 即可临时覆盖一次，不影响下次省略 `after_id` 时的自动续读位置。
+重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
 图片和链接返回类型，文字最多保留 8192 字符。该卡不自动回复，技能可用 `send` 决定何时应答。
-收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空。若得到 `cursor_expired`，清空游标后重读现有记录。
+收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空，自动游标随之重置。
+若得到 `cursor_expired`（游标指向的消息已被滚出收件箱），显式传 `after_id=""` 即可从现存最早一条重新开始。
 
 #### 收到消息立即唤醒智能体
 
@@ -189,8 +192,19 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 - Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
   Office 读取同一个 `ACCESS_TOKEN`（环境变量或 `/opt/phanthy-motus/.env`）并自动携带。
 - 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
-- 智能控制未运行时，Agent Core 会丢弃事件，这时群消息不会被执行。
 - 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
+
+**若群内 @ 之后机器人没有立即执行、要等下一次 `send`/`result` 才一并处理，先核对以下两点，
+这是比代码缺陷更常见的原因：**
+
+1. **镜像是否已更新到含本功能的版本。** 收到消息后仅存入收件箱、不主动通知 Agent Core 是旧版本的行为；
+   本功能要求 Office 镜像已重新构建并部署。
+2. **画布是否已点击「开始智能控制」。** 未运行时 Agent Core 会丢弃所有事件，包括这里推送的事件，
+   这与 `send` 的完成回执走的是另一条不受此开关影响的通道，因此表现为"仅 `send` 能触发处理"。
+
+两点都满足后，执行 `info` 核对 `agent_notify.sent` 是否随 @ 消息增长；增长但仍无响应，
+请检查 Agent Core 侧日志；`failed` 增长则看 Office 容器日志中的 `agent_notify_failed` 一行，
+通常是 `AGENT_CORE_URL`、`ACCESS_TOKEN` 或容器网络模式的问题。
 
 `at_userid` 只用于群内 @，不是私聊。本功能不需要 CorpID、CorpSecret 或 AgentID。
 `send` 中的其他目标字段不会覆盖已保存的目的群。

@@ -255,6 +255,7 @@ class FanshiMessageSendPlugin:
         self._recent = deque()
         self._jobs = OrderedDict()
         self._inbox = OrderedDict()
+        self._cursor = ""
         self._worker_thread = None
         # Inbound messages are announced to Agent Core in arrival order by one
         # thread, so the platform callback is answered without waiting on Core.
@@ -292,7 +293,7 @@ class FanshiMessageSendPlugin:
                                    "accept": ".jpg,.jpeg,.png", "description": "驱动可读取的图片路径"},
                     "at_userid": {"type": "string", "description": "可选：群内 @ 一个真实成员 userid，不是私聊"},
                     "action_id": {"type": "string", "description": "result 查询使用 send 返回的 action_id"},
-                    "after_id": {"type": "string", "description": "从上次 receive 返回的 next_after_id 之后读取，首次留空"},
+                    "after_id": {"type": "string", "description": "可选：从指定消息 ID 之后重新读取；留空按本机自动游标继续，无需手动传入"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 10,
                               "description": "一次读取的最大消息数"},
                 },
@@ -438,14 +439,20 @@ class FanshiMessageSendPlugin:
             limit = args.get("limit", 10)
             if not isinstance(after, str) or type(limit) is not int or not 1 <= limit <= 32:
                 return _reply("failed", "after_id 须为字符串，limit 须为 1–32 的整数。")
+            # Omitting after_id continues automatically from the last page this
+            # card delivered, so callers never have to copy next_after_id by hand.
+            # Passing after_id explicitly still works, e.g. to resync a cursor.
+            cursor = after or self._cursor
             ids = list(self._inbox)
-            if after and after not in self._inbox:
+            if cursor and cursor not in self._inbox:
                 return _reply("cursor_expired", "此游标已过期，清空 after_id 可从现存最早一条读取。")
-            start = ids.index(after) + 1 if after else 0
+            start = ids.index(cursor) + 1 if cursor else 0
             page = ids[start:start + limit]
+            if page:
+                self._cursor = page[-1]
             return _reply("received", "已读取当前收件箱。", robot_account=self._settings.binding.account,
                           messages=[copy.deepcopy(self._inbox[key]) for key in page],
-                          next_after_id=page[-1] if page else after, has_more=start + len(page) < len(ids))
+                          next_after_id=page[-1] if page else cursor, has_more=start + len(page) < len(ids))
 
     def _image_base64(self, raw_path):
         if not isinstance(raw_path, str) or not raw_path.startswith("/"):
@@ -551,12 +558,14 @@ class FanshiMessageSendPlugin:
                     except (ValueError, TypeError):
                         self._settings = None
                         self._inbox.clear()
+                        self._cursor = ""
                         self._active = False
                         self._generation += 1
                         return _reply("failed", "请核对 HTTPS Webhook、群 ID。启用接收时须同时填写账号、回调路径密钥和 EncodingAESKey。", adapter_ok=False)
                     if settings != self._settings:
                         self._settings = settings
                         self._inbox.clear()
+                        self._cursor = ""
                         self._generation += 1
                         self._active = False
                     return _reply("configured", "本机配置已校验。", adapter_ok=True)
