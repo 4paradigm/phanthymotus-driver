@@ -122,7 +122,7 @@ def check(path, driver):
 
     gap = KNOWN_GAPS.get(driver)
 
-    if MOUNT not in volumes and driver not in OWN_PROFILE:
+    if MOUNT not in volumes and (driver not in OWN_PROFILE or driver == 'deep_robotics/lynx_m20'):
         # A read-write mount also works, but ro is the intent and a typo'd path is the
         # failure mode we are actually guarding against: Docker silently creates a
         # *directory* of that name, FastDDS falls back to every interface, nothing logs.
