@@ -522,15 +522,14 @@ class M20StatePlugin:
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
-        if name == "capabilities":
-            return {
-                "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-                "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-                "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-                "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-                "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-                "hardware_validated": False,
-            }
+        if name == "capabilities": return {
+            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
+            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
+            "hardware_validated": False,
+        }
 
 
 class M20MotionPlugin:
@@ -719,8 +718,7 @@ def build_plugins(config, namespace, ros2):
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
-    if nodes.is_pro:
-        plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     if nodes.core_bridge:
         nodes.core_bridge.start()
     return plugins

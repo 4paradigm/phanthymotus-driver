@@ -7,6 +7,8 @@ import os
 import queue
 import threading
 
+from common.fastdds import core_publisher_node, put_latest as _put_latest
+
 
 _TYPE_NAMES = {
     "String": "std_msgs/msg/String",
@@ -291,29 +293,21 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1):
         logsafe.install()
     except ImportError:
         pass
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    os.environ["ROS_DOMAIN_ID"] = str(domain)
-    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    with core_publisher_node(profile, domain, f"s10_pro_core_{lane}") as node:
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from rclpy.serialization import deserialize_message
+        from sensor_msgs.msg import CompressedImage
+        from std_msgs.msg import String, UInt8MultiArray
+        from audio_msgs.msg import AudioChunk
 
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.qos import QoSProfile, ReliabilityPolicy
-    from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import CompressedImage
-    from std_msgs.msg import String, UInt8MultiArray
-    from audio_msgs.msg import AudioChunk
-
-    types = {"std_msgs/msg/String": String,
-             "std_msgs/msg/UInt8MultiArray": UInt8MultiArray,
-             "sensor_msgs/msg/CompressedImage": CompressedImage,
-             "audio_msgs/msg/AudioChunk": AudioChunk}
-    rclpy.init(domain_id=domain)
-    node = Node(f"s10_pro_core_{lane}")
-    qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=ReliabilityPolicy.BEST_EFFORT)
-    publishers = {}
-    counts = {}
-    failures = {}
-    try:
+        types = {"std_msgs/msg/String": String,
+                 "std_msgs/msg/UInt8MultiArray": UInt8MultiArray,
+                 "sensor_msgs/msg/CompressedImage": CompressedImage,
+                 "audio_msgs/msg/AudioChunk": AudioChunk}
+        qos = QoSProfile(depth=max(1, int(queue_depth)), reliability=ReliabilityPolicy.BEST_EFFORT)
+        publishers = {}
+        counts = {}
+        failures = {}
         # The child must remain alive even when the parent executor has no
         # work temporarily.  Its lifetime is controlled by the queue sentinel,
         # not by a separate rclpy context inherited from the parent.
@@ -345,29 +339,3 @@ def _run_publisher(messages, profile, domain, lane, queue_depth=1):
                 count = failures[topic]
                 if _should_log_failure(count):
                     print(f"[dds-bridge] publish failed topic={_safe_topic(topic)} count={count}: {exc}", flush=True)
-    finally:
-        try:
-            node.destroy_node()
-        finally:
-            if rclpy.ok():
-                rclpy.shutdown()
-
-
-def _put_latest(messages, item):
-    """Keep the newest sample in a bounded lane without blocking callbacks."""
-    try:
-        messages.put_nowait(item)
-        return True
-    except queue.Full:
-        pass
-    try:
-        messages.get_nowait()
-    except queue.Empty:
-        # The consumer may have taken the previous item while the queue's
-        # capacity semaphore is still being released by its feeder thread.
-        pass
-    try:
-        messages.put_nowait(item)
-        return True
-    except queue.Full:
-        return False

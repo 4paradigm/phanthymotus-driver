@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import multiprocessing
-import os
 from pathlib import Path
-from queue import Empty, Full
+from queue import Empty
 from types import SimpleNamespace
+
+from common.fastdds import core_publisher_node, put_latest
 
 
 class CoreBridge:
@@ -32,13 +33,7 @@ class CoreBridge:
                 return
             encoded = serialize_message(message)
             try:
-                pending.put_nowait(encoded)
-            except Full:
-                try:
-                    pending.get_nowait()
-                    pending.put_nowait(encoded)
-                except (Empty, Full):
-                    pass
+                put_latest(pending, encoded)
             except ValueError:
                 if not self._stop.is_set():
                     raise
@@ -73,18 +68,10 @@ class CoreBridge:
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
-    os.environ.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
-    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
-    os.environ["ROS_DOMAIN_ID"] = str(domain)
+    with core_publisher_node(profile, domain, "lynx_m20_driver_core") as node:
+        from rclpy.serialization import deserialize_message
+        from rosidl_runtime_py.utilities import get_message
 
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.serialization import deserialize_message
-    from rosidl_runtime_py.utilities import get_message
-
-    rclpy.init(domain_id=domain)
-    node = Node("lynx_m20_driver_core")
-    try:
         publishers = []
         for pending, topic, type_name, depth in lanes:
             msg_type = get_message(type_name)
@@ -98,7 +85,3 @@ def _publish_core(profile, domain, lanes, stop, ready):
                     continue
                 publisher.publish(deserialize_message(data, msg_type))
             stop.wait(0.005)
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
