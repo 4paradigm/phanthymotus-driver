@@ -8,7 +8,7 @@ mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 camera_rgb:
-  relay_port: 15749
+  relay_port: 15848
   isp_fps: 15
   isp_jpeg_quality: 80
   max_width: 640

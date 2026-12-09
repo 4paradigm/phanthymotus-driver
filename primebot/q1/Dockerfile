@@ -24,11 +24,14 @@ RUN apt-get update && \
       gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=interface-builder /q1_ws/install/ /q1_ws/install/
-COPY deploy/service.yml /deploy/service.yml
+COPY deploy/ /deploy/
 COPY common/ common/
 COPY main.py battery.py vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py camera_rgb.py camera_relay.py config.yaml /work/primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
+RUN command -v parec >/dev/null \
+    && gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
+    && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
+    && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk; from primebot.q1 import camera_rgb, camera_relay"'
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

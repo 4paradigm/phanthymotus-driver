@@ -58,13 +58,18 @@ def check_isp_device(path):
 
 
 def stop_capture(source):
-    if source.poll() is None:
-        source.terminate()
-        try:
-            source.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            source.kill()
-            source.wait(timeout=1)
+    try:
+        if source.poll() is None:
+            source.terminate()
+            try:
+                source.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                source.kill()
+                source.wait(timeout=1)
+    finally:
+        for pipe in (source.stdout, source.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def isp_tcp_address(endpoint):
@@ -135,20 +140,40 @@ def jpeg_size(frame):
 class JpegPipe:
     """Read complete JPEGs with a bounded wait and cooperative stop."""
 
-    def __init__(self, fd, stopping):
+    def __init__(self, fd, stopping, stderr_fd=None):
         self.fd = fd
+        self.stderr_fd = stderr_fd
         self.stopping = stopping
         self.buffer = bytearray()
+        self.stderr = bytearray()
+
+    def _drain_stderr(self):
+        while self.stderr_fd is not None and select.select([self.stderr_fd], [], [], 0)[0]:
+            chunk = os.read(self.stderr_fd, 4096)
+            if not chunk:
+                self.stderr_fd = None
+                break
+            self.stderr.extend(chunk)
+            del self.stderr[:-512]
 
     def _fill(self, deadline):
+        watched = [self.fd] if self.stderr_fd is None else [self.fd, self.stderr_fd]
         while not self.stopping.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self._drain_stderr()
                 raise TimeoutError("等待相机画面超时")
-            if select.select([self.fd], [], [], min(remaining, 0.2))[0]:
+            ready, _, _ = select.select(watched, [], [], min(remaining, 0.2))
+            if self.stderr_fd in ready:
+                self._drain_stderr()
+                if self.stderr_fd is None:
+                    watched = [self.fd]
+            if self.fd in ready:
                 data = os.read(self.fd, 65536)
                 if not data:
-                    raise EOFError("相机视频流已断开")
+                    self._drain_stderr()
+                    detail = self.stderr.decode("utf-8", errors="replace").strip()
+                    raise EOFError(detail or "相机视频流已断开")
                 self.buffer.extend(data)
                 return
         raise InterruptedError
@@ -290,8 +315,8 @@ class CameraRgbCard:
             self.dimensions = dimensions
             self.error = None
 
-    def _read_frames(self, fd):
-        pipe = JpegPipe(fd, self.stopping)
+    def _read_frames(self, fd, stderr_fd=None):
+        pipe = JpegPipe(fd, self.stopping, stderr_fd)
         timeout = FIRST_FRAME_TIMEOUT
         while not self.stopping.is_set():
             self._publish_frame(pipe.next_frame(timeout))
@@ -304,11 +329,11 @@ class CameraRgbCard:
             return
         check_isp_device(self.isp_device)
         command = isp_command(self.isp_device, self.fps, self.isp_jpeg_quality, self.max_width)
-        with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0) as source:
-            try:
-                self._read_frames(source.stdout.fileno())
-            finally:
-                stop_capture(source)
+        source = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        try:
+            self._read_frames(source.stdout.fileno(), source.stderr.fileno())
+        finally:
+            stop_capture(source)
 
     def _stream(self):
         while not self.stopping.is_set():

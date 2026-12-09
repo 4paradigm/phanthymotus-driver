@@ -30,15 +30,15 @@ def serve(address, peer_ip, command):
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 4000)
-                    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream) as capture:
-                        try:
-                            while capture.poll() is None:
-                                readable, _, _ = select.select([stream], [], [], 0.2)
-                                if readable:
-                                    # The receiver only reads. An incoming event ends this capture.
-                                    break
-                        finally:
-                            stop_capture(capture)
+                    capture = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream)
+                    try:
+                        while capture.poll() is None:
+                            readable, _, _ = select.select([stream], [], [], 0.2)
+                            if readable:
+                                # The receiver only reads. An incoming event ends this capture.
+                                break
+                    finally:
+                        stop_capture(capture)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     print(f"Camera relay: {exc}", file=sys.stderr)
 

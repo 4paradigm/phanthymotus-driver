@@ -143,23 +143,34 @@ class CameraLifecycleTest(unittest.TestCase):
 
     def test_read_stream_uses_wired_relay(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
-        card.isp_tcp = camera_rgb.isp_tcp_address("10.1.1.100:15749")
+        card.isp_tcp = camera_rgb.isp_tcp_address("10.1.1.100:15848")
         card.isp_source_address = ("10.1.1.99", 0)
         connection = Mock()
         connection.fileno.return_value = 17
         with patch.object(camera_rgb.socket, "create_connection") as connect, patch.object(card, "_read_frames") as read:
             connect.return_value.__enter__.return_value = connection
             card._read_stream()
-        connect.assert_called_once_with(("10.1.1.100", 15749), timeout=2, source_address=("10.1.1.99", 0))
+        connect.assert_called_once_with(("10.1.1.100", 15848), timeout=2, source_address=("10.1.1.99", 0))
         read.assert_called_once_with(17)
         connect.return_value.__exit__.assert_called_once()
 
-    def test_auto_relay_requires_q1_wired_route(self):
-        config = {"relay_port": 15749}
+    def test_auto_relay_requires_q1_wired_route_and_non_mcp_port(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        relay_port = yaml.safe_load(
+            Path(camera_rgb.__file__).with_name("config.yaml").read_text(encoding="utf-8")
+        )["camera_rgb"]["relay_port"]
+        self.assertFalse(15700 <= relay_port <= 15799)
+        allocated = {
+            yaml.safe_load(manifest.read_text(encoding="utf-8")).get("port")
+            for manifest in repo_root.glob("*/*/driver.yaml")
+        }
+        self.assertNotIn(relay_port, allocated)
+
+        config = {"relay_port": relay_port}
         wired_endpoint = Mock(return_value=("eno1", "10.1.1.99"))
         module = {"primebot.q1.sdk_network": SimpleNamespace(wired_endpoint=wired_endpoint)}
         with patch.dict(sys.modules, module), patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100"}):
-            self.assertEqual(camera_rgb.routed_isp_relay(config), (("10.1.1.100", 15749), ("10.1.1.99", 0)))
+            self.assertEqual(camera_rgb.routed_isp_relay(config), (("10.1.1.100", relay_port), ("10.1.1.99", 0)))
             wired_endpoint.assert_called_once_with("10.1.1.100")
             wired_endpoint.return_value = None
             self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
@@ -172,7 +183,33 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(camera_rgb.isp_settings(config, connected=True, captures=True), (20, 75, 640))
             self.assertEqual(camera_rgb.isp_settings(config, connected=True, captures=False), (20, 80, 640))
         with self.assertRaises(ValueError):
-            camera_rgb.isp_tcp_address("0.0.0.0:15749")
+            camera_rgb.isp_tcp_address("0.0.0.0:15848")
+
+    def test_local_capture_surfaces_gstreamer_stderr_and_closes_pipes(self):
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        try:
+            os.write(err_w, b"ERROR: v4l2 device /dev/q1-camera is busy\n")
+            os.close(err_w)
+            err_w = -1
+            os.close(out_w)
+            out_w = -1
+            pipe = JpegPipe(out_r, Event(), err_r)
+            with self.assertRaisesRegex(EOFError, "device /dev/q1-camera is busy"):
+                pipe.next_frame(1)
+        finally:
+            for fd in (out_r, out_w, err_r, err_w):
+                if fd >= 0:
+                    os.close(fd)
+
+        source = Mock(stdout=Mock(), stderr=Mock())
+        source.poll.return_value = None
+        source.wait.side_effect = [camera_rgb.subprocess.TimeoutExpired("gst", 1), 0]
+        camera_rgb.stop_capture(source)
+        source.terminate.assert_called_once_with()
+        source.kill.assert_called_once_with()
+        source.stdout.close.assert_called_once_with()
+        source.stderr.close.assert_called_once_with()
 
     def test_stop_uses_one_worker_deadline(self):
         card = CameraRgbCard.__new__(CameraRgbCard)

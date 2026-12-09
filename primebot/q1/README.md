@@ -146,7 +146,7 @@ For a separate Orin running Core, run [the camera relay](deploy/camera-relay.yml
 Set `Q1_CAMERA_RELAY_IMAGE`, `Q1_CAMERA_ISP_DEVICE`, `Q1_CAMERA_ISP_TCP` (Q1 wired IPv4
 address and port), and `Q1_CAMERA_RELAY_PEER` (Orin wired IPv4 address) in the relay Compose
 environment. The standard Orin image automatically connects to the Q1 on the direct wired link
-used by the SDK, on TCP port 15749. It uses `Q1_ROBOT_IP` as the robot address. Leave
+used by the SDK, on TCP port 15848. It uses `Q1_ROBOT_IP` as the robot address. Leave
 `Q1_CAMERA_ISP_DEVICE` empty on Orin. Set `Q1_CAMERA_ISP_TCP` to override the relay address or port.
 An explicit local device takes precedence over automatic relay selection. The relay captures
 while the driver is connected.
