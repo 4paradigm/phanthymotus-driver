@@ -4505,9 +4505,8 @@ class _FacePlayback:
 
 @dataclass
 class _FaceLoop:
-    payload: dict
-    interval_s: float
-    timer: threading.Timer | None = None
+    """A device-side loop (repeat=0): nothing to renew or report, only to stop."""
+    expression: dict
 
 
 class FacePlayPlugin:
@@ -4520,9 +4519,6 @@ class FacePlayPlugin:
     """
 
     PLAY_TIMEOUT_S = 600
-    # Each loop command covers about this long. Longer batches mean fewer visible
-    # restarts, but the resource duration's error accumulates across a batch.
-    LOOP_BATCH_S = 600
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -4675,30 +4671,10 @@ class FacePlayPlugin:
         else:
             _acp_notify(action_id, "cancelled", {"reason": playback.cancel_reason}, "face_play")
 
-    def _schedule_loop(self, loop, delay):
-        # Caller holds the lock. A stale timer is harmless after cancel or replacement.
-        loop.timer = threading.Timer(delay, self._continue_loop, args=(loop,))
-        loop.timer.daemon = True
-        loop.timer.start()
-
-    def _continue_loop(self, loop):
-        with self._play_lock:
-            if self._active_play is not loop:
-                return
-            try:
-                rejected = self._publish({**loop.payload, "header": create_header()})
-            except Exception as exc:
-                self._active_play = None
-                print(f"[face_play] loop stopped: {exc}", flush=True)
-                return
-            self._schedule_loop(loop, 1.0 if rejected else loop.interval_s)
-
     def _retire_playback(self, reason):
         """Drop the active playback and settle its ACP action. Caller holds the lock."""
         active, self._active_play = self._active_play, None
-        if isinstance(active, _FaceLoop):
-            active.timer.cancel()
-        elif active is not None:
+        if isinstance(active, _FacePlayback):
             active.cancel_reason = reason
             self._schedule_play_report(active)
             return active.action_id
@@ -4720,10 +4696,7 @@ class FacePlayPlugin:
                 return {"state": "idle"}
             rejected = self._publish_stop()
             if rejected:
-                # A cancel still stops driver-side renewal if DDS disconnected.
-                if isinstance(self._active_play, _FaceLoop):
-                    self._retire_playback(reason)
-                    rejected["loop_stopped"] = True
+                # The device is still playing, so keep tracking it for a retry.
                 return rejected
             action_id = self._retire_playback(reason)
         result = {"state": "published", "is_stop": True}
@@ -4767,25 +4740,26 @@ class FacePlayPlugin:
             if rejected:
                 return rejected
             selected = {key: expression[key] for key in ("index", "e_id", "name")}
-            if expression["duration_ms"] is None:
-                # Without a duration the driver can neither renew a loop nor report
-                # completion, and Agent Core would release the head barrier early.
-                return _rejected("DURATION_UNAVAILABLE", f"表情 {expression['name']} 没有有效时长",
-                                 "换一个 list 中 duration_ms 非空的表情", expression=selected)
-            # Stay inside the ACP timeout, with room to deliver the completion.
-            max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
-            duration_ms = math.ceil(expression["duration_ms"] * (repeat or 1))
-            if repeat and duration_ms > max_duration_ms:
-                return _rejected("DURATION_TOO_LONG",
-                                 f"总时长 {duration_ms} ms 超过上限 {max_duration_ms} ms",
-                                 "减少 repeat，或省略 repeat 持续播放", expression=selected)
-            # A loop sends about LOOP_BATCH_S of repeats per command (see above).
-            batch = max(1, math.ceil(self.LOOP_BATCH_S * 1000 / duration_ms))
+            if repeat:
+                if expression["duration_ms"] is None:
+                    # Without a duration the driver cannot report completion, and
+                    # Agent Core would release the head barrier early.
+                    return _rejected("DURATION_UNAVAILABLE", f"表情 {expression['name']} 没有有效时长",
+                                     "省略 repeat 持续播放，或换一个 duration_ms 非空的表情",
+                                     expression=selected)
+                # Stay inside the ACP timeout, with room to deliver the completion.
+                max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
+                duration_ms = math.ceil(expression["duration_ms"] * repeat)
+                if duration_ms > max_duration_ms:
+                    return _rejected("DURATION_TOO_LONG",
+                                     f"总时长 {duration_ms} ms 超过上限 {max_duration_ms} ms",
+                                     "减少 repeat，或省略 repeat 持续播放", expression=selected)
             payload = {
                 "header": create_header(),
                 "e_path": expression["e_path"],
                 "e_id": 0,
-                "repeat": repeat or batch,
+                # repeat=0 makes the device loop the clip seamlessly until is_stop.
+                "repeat": repeat,
                 "priority": 440,
                 "is_stop": False,
             }
@@ -4799,16 +4773,10 @@ class FacePlayPlugin:
                 if rejected:
                     return rejected
                 if repeat == 0:
-                    # The wire field is a finite count, so loop in batches: the device
-                    # repeats seamlessly within a batch, and only the batch boundary
-                    # costs a restart. No action_id keeps the loop outside the ACP
-                    # barrier, so the agent can keep using other tools meanwhile.
-                    interval_s = max(0.1, payload["repeat"] * duration_ms / 1000.0)
-                    loop = _FaceLoop(payload, interval_s)
-                    self._schedule_loop(loop, interval_s)
-                    self._active_play = loop
-                    return {"state": "looping", "duration_ms": duration_ms, "expression": selected,
-                            "batch_repeat": payload["repeat"], **payload, "repeat": 0}
+                    # No action_id keeps the loop outside the ACP barrier, so the
+                    # agent can keep using other tools while the face plays.
+                    self._active_play = _FaceLoop(selected)
+                    return {"state": "looping", "expression": selected, **payload}
                 action_id = f"face_play_{uuid4().hex[:8]}"
                 timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
                 detail = {"expression": selected, "e_path": payload["e_path"],

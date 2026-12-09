@@ -2406,14 +2406,13 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]), {"action", "index", "e_id", "repeat"})
         self.assertNotIn("enum", schema["properties"]["index"])
 
-        with patch.object(device.threading, "Timer"):
-            by_index = bundle.dispatch("face_play", {"action": "play", "index": 1, "repeat": 2})
-            by_id = bundle.dispatch("face_play", {"action": "play", "e_id": "16"})
+        by_index = bundle.dispatch("face_play", {"action": "play", "index": 1, "repeat": 2})
+        by_id = bundle.dispatch("face_play", {"action": "play", "e_id": "16"})
         self.assertEqual((by_index["state"], by_index["duration_ms"]), ("playing", 2000))
         self.assertEqual((by_id["state"], by_id["expression"]["index"]), ("looping", 1))
         play_msgs = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
         self.assertEqual([(msg["e_path"], msg["repeat"], msg["is_stop"]) for msg in play_msgs],
-                         [(path, 2, False), ("", 0, True), (path, 600, False)])
+                         [(path, 2, False), ("", 0, True), (path, 0, False)])
 
     def test_face_play_rejects_unresolvable_selection(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2430,7 +2429,7 @@ class RpcDispatchTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 face.dispatch("play", args)
         for args, code in [({"index": 5}, "UNKNOWN_EXPRESSION"), ({"e_id": 99}, "UNKNOWN_EXPRESSION"),
-                           ({"e_id": 18}, "AMBIGUOUS_EXPRESSION"), ({"index": 2}, "DURATION_UNAVAILABLE"),
+                           ({"e_id": 18}, "AMBIGUOUS_EXPRESSION"),
                            ({"index": 2, "repeat": 3}, "DURATION_UNAVAILABLE"),
                            ({"index": 1, "repeat": 2}, "DURATION_TOO_LONG")]:
             with self.subTest(args=args):
@@ -2438,10 +2437,11 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(face.dispatch("play", {"e_id": 18})["indexes"], [3, 4])
         self.assertEqual(self.nodes.face_play_pub.published, [])
 
-        # Null optional fields fall back to defaults; a loop is not bounded by the ACP timeout.
-        with patch.object(device.threading, "Timer"):
-            looping = face.dispatch("play", {"index": 1, "e_id": None, "repeat": None})
-        self.assertEqual(looping["state"], "looping")
+        # Null optional fields fall back to defaults. A loop needs no duration and
+        # is not bounded by the ACP timeout.
+        looping = face.dispatch("play", {"index": 1, "e_id": None, "repeat": None})
+        self.assertEqual((looping["state"], looping["repeat"]), ("looping", 0))
+        self.assertEqual(face.dispatch("play", {"index": 2})["state"], "looping")
 
         self.transport.responses["ResourceService"] = {"header": {"code": "1"}}
         face.dispatch("cancel", {})
@@ -2449,56 +2449,40 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(face.dispatch("play", {"index": 1})["code"], "NOT_READY")
         self.assertEqual(len(self.nodes.face_play_pub.published), published)
 
-    def test_face_play_loops_until_replaced_or_cancelled(self):
+    def test_face_play_loops_on_the_device_until_replaced_or_cancelled(self):
         face = find_plugin(self.plugins, "face_play")
-        self._face_library(
-            {"resource_id": 16, "resource_path": self.FACE_SMILE, "duration": 700},
-            {"resource_id": 17, "resource_path": self.FACE_BLINK, "duration": 1250},
-        )
-        first_path, second_path = self.FACE_SMILE, self.FACE_BLINK
-        timers = [Mock() for _ in range(3)]
-        with patch.object(device.threading, "Timer", side_effect=timers) as timer_class, \
+        self._face_library()
+        with patch.object(device.threading, "Timer") as timer_class, \
                 patch.object(device, "_acp_notify") as notify:
             started = face.dispatch("play", {"index": 1})
             self.assertEqual((started["state"], started["repeat"]), ("looping", 0))
-            # One command covers ~LOOP_BATCH_S so the device repeats without gaps.
-            self.assertEqual(started["batch_repeat"], 858)  # ceil(600 s / 0.7 s)
             self.assertNotIn("action_id", started)
-            delay, repeat = timer_class.call_args.args
-            self.assertAlmostEqual(delay, 600.6)
-            old_loop, = timer_class.call_args.kwargs["args"]
-            repeat(old_loop)
-
             changed = face.dispatch("play", {"e_id": 17, "repeat": 0})
-            self.assertEqual((changed["state"], changed["batch_repeat"]), ("looping", 480))
-            timers[1].cancel.assert_called_once_with()
-            delay, repeat = timer_class.call_args.args
-            self.assertAlmostEqual(delay, 600.0)
-            new_loop, = timer_class.call_args.kwargs["args"]
-            repeat(old_loop)
+            self.assertEqual((changed["state"], changed["expression"]["index"]), ("looping", 2))
             self.assertEqual(face.dispatch("cancel", {})["state"], "published")
-            timers[2].cancel.assert_called_once_with()
-            repeat(new_loop)
-            self.assertEqual(timer_class.call_count, 3)
+            self.assertIsNone(face._active_play)
+            # The device loops by itself: the driver neither renews nor reports.
+            timer_class.assert_not_called()
             notify.assert_not_called()
 
         published = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
         self.assertEqual([(msg["e_path"], msg["is_stop"], msg["repeat"]) for msg in published],
-                         [(first_path, False, 858), (first_path, False, 858), ("", True, 0),
-                          (second_path, False, 480), ("", True, 0)])
+                         [(self.FACE_SMILE, False, 0), ("", True, 0),
+                          (self.FACE_BLINK, False, 0), ("", True, 0)])
 
-    def test_face_play_cancel_stops_loop_renewal_even_if_dds_disconnected(self):
+    def test_face_play_keeps_tracking_a_loop_whose_stop_was_rejected(self):
         face = find_plugin(self.plugins, "face_play")
         self._face_library()
-        with patch.object(device.threading, "Timer") as timer_class:
-            self.assertEqual(face.dispatch("play", {"index": 1})["state"], "looping")
-            self.nodes.face_play_pub.matched_subscribers = 0
-            result = face.dispatch("cancel", {})
-            self.assertEqual((result["code"], result["loop_stopped"]), ("NO_SUBSCRIBER", True))
-            timer_class.return_value.cancel.assert_called_once_with()
-            timer_class.call_args.args[1](*timer_class.call_args.kwargs["args"])
-            timer_class.assert_called_once()
-            self.assertEqual(len(self.nodes.face_play_pub.published), 1)
+        self.assertEqual(face.dispatch("play", {"index": 1})["state"], "looping")
+        publisher = self.nodes.face_play_pub
+        publisher.matched_subscribers = 0
+        self.assertEqual(face.dispatch("cancel", {})["code"], "NO_SUBSCRIBER")
+        self.assertIsInstance(face._active_play, device._FaceLoop)
+        publisher.matched_subscribers = 1
+        face.stop()
+        self.assertIsNone(face._active_play)
+        stop_msg = json.loads(b"".join(publisher.published[-1].data))
+        self.assertTrue(stop_msg["is_stop"])
 
     def test_face_play_replacement_keeps_pending_acp_for_original_action(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2507,7 +2491,7 @@ class RpcDispatchTests(unittest.TestCase):
             first = face.dispatch("play", {"index": 1, "repeat": 5})
             new_loop = face.dispatch("play", {"index": 1})
             self.assertEqual(new_loop["state"], "looping")
-            self.assertEqual(timer_class.call_count, 1)
+            timer_class.assert_not_called()
             notify.assert_not_called()
             face.response_sent(first["action_id"])
             callback = timer_class.call_args.args[1]
