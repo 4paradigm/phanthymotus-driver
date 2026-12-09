@@ -30,6 +30,9 @@ RELATIVE_TOOL = "loco_relative_move"
 RELATIVE_COMPLETION_TIMEOUT_S = 300
 RELATIVE_BASELINE_TIMEOUT_S = 1.0
 RELATIVE_JOIN_TIMEOUT_S = 4.0
+# Fallback for a client that never receives the MCP reply: the terminal ACP
+# event is still delivered instead of being lost with a stranded worker.
+RELATIVE_RESPONSE_BARRIER_S = 5.0
 # Stop confirmation from raw track counters over a window, independent of the
 # calibrated wheel track: <=10 mm per track and <=14 mm differential in 0.5 s
 # (~0.02 m/s and ~0.05 rad/s at the nominal Mini track width).
@@ -260,6 +263,20 @@ class BunkerMiniDevice:
         self._relative_worker = None
         self._relative_faulted = False
         self._relative_last_result = None
+        # An async worker must not post its ACP terminal before the MCP
+        # response that carries its action_id. Keyed barriers are released by
+        # response_sent(), which the MCP server calls once that response is
+        # written; a bounded fallback keeps a disconnected client from
+        # stranding the thread and hiding the result forever.
+        self._response_lock = threading.Lock()
+        self._response_events: dict[str, threading.Event] = {}
+        # Older common/vendor_runtime.py has no action_response_sent hook, so
+        # gating there would only add the fallback delay to every action.
+        try:
+            from common.vendor_runtime import DriverBundle
+            self._response_hook_supported = hasattr(DriverBundle, "action_response_sent")
+        except Exception:
+            self._response_hook_supported = False
         self.servo = BunkerServo(self)
 
     def start(self):
@@ -554,12 +571,18 @@ class BunkerMiniDevice:
             self.can.validate_target(0.0, 0.0)
             if not self._commit_move(action_id, stop_event):
                 return {"state": "cancelled", "reason": "stopped before motion started"}
+            response_event = threading.Event()
+            with self._response_lock:
+                self._response_events[action_id] = response_event
             worker = threading.Thread(target=self._run_relative,
-                                      args=(action_id, stop_event, plan, settings),
+                                      args=(action_id, stop_event, plan, settings,
+                                            response_event),
                                       daemon=True, name="bunker-relative-move")
             self._relative_worker = worker
             worker.start()
         except Exception:
+            with self._response_lock:
+                self._response_events.pop(action_id, None)
             self._release_move(action_id)
             with self._motion_lock:
                 if self._relative_worker is not None and not self._relative_worker.is_alive():
@@ -702,7 +725,8 @@ class BunkerMiniDevice:
         return None
 
     def _run_relative(self, action_id: str, stop_event: threading.Event,
-                      plan: dict, settings: dict) -> None:
+                      plan: dict, settings: dict,
+                      response_event: threading.Event) -> None:
         status, reason, message = "error", None, ""
         controller = None
         target_started = False
@@ -844,7 +868,23 @@ class BunkerMiniDevice:
             # One line per finished action; no per-tick logging.
             print(f"[{RELATIVE_TOOL}] {action_id} {status} "
                   f"reason={reason or '-'} latched={latch}", flush=True)
+        self._await_response_sent(action_id, response_event)
         _acp_notify(action_id, status, result, tool=RELATIVE_TOOL)
+
+    def response_sent(self, action_id: str) -> None:
+        """Release the ACP terminal of an action whose MCP reply is now sent."""
+        with self._response_lock:
+            event = self._response_events.pop(action_id, None)
+        if event is not None:
+            event.set()
+
+    def _await_response_sent(self, action_id: str,
+                             response_event: threading.Event) -> None:
+        """Do not let ACP completion overtake the response carrying action_id."""
+        if self._response_hook_supported:
+            response_event.wait(RELATIVE_RESPONSE_BARRIER_S)
+        with self._response_lock:
+            self._response_events.pop(action_id, None)
 
     @staticmethod
     def _relative_summary(status, reason, message, controller, plan, settings,

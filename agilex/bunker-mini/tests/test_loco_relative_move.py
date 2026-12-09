@@ -659,6 +659,9 @@ def make_device(can=None, **settings):
     device._relative_worker = None
     device._relative_faulted = False
     device._relative_last_result = None
+    device._response_lock = threading.Lock()
+    device._response_events = {}
+    device._response_hook_supported = True
     device.bridge = types.SimpleNamespace(
         _state_topic="/s", _battery_topic="/b", _remote_controller_topic="/r",
         _odom_topic="/o", bind_control=lambda topic, cb: object(),
@@ -676,6 +679,7 @@ def make_device(can=None, **settings):
 def fast_confirm(monkeypatch):
     monkeypatch.setattr(device_module, "STOP_WINDOW_S", 0.1)
     monkeypatch.setattr(device_module, "RELATIVE_BASELINE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(device_module, "RELATIVE_RESPONSE_BARRIER_S", 2.0)
     monkeypatch.delenv("BUNKER_WHEEL_TRACK_M", raising=False)
     monkeypatch.delenv("BUNKER_DISTANCE_SCALE", raising=False)
 
@@ -686,6 +690,13 @@ def move(device, **args):
 
 def run_to_end(device, notify, timeout=15.0):
     worker = device._relative_worker
+    # Stand in for the MCP server: the worker must not publish its terminal
+    # ACP event until the response carrying the action_id has been sent.
+    worker.join(0.05)
+    with device._response_lock:
+        pending = list(device._response_events)
+    for action_id in pending:
+        device.response_sent(action_id)
     worker.join(timeout)
     assert not worker.is_alive(), "relative worker did not finish"
     notify.assert_called_once()
@@ -1003,6 +1014,41 @@ def test_can_watchdog_cancellation_is_error_latched_and_cleared_by_stop_move():
     assert cleared["state"] == "idle"
     assert cleared["stop_confirmed_by_feedback"] is True
     assert not device._relative_faulted
+
+
+def test_terminal_acp_waits_for_mcp_response():
+    device = make_device(SimCAN(odometry=False))
+    with patch("device._acp_notify") as notify:
+        started = move(device, x=1.0)
+        worker = device._relative_worker
+        worker.join(0.6)  # baseline times out and the worker reaches the gate
+        assert worker.is_alive(), "ACP terminal overtook the MCP response"
+        assert notify.call_count == 0
+        device.response_sent(started["action_id"])
+        worker.join(2.0)
+        assert not worker.is_alive()
+    notify.assert_called_once()
+    (action_id, status, result), kwargs = notify.call_args
+    assert action_id == started["action_id"]
+    assert kwargs == {"tool": "loco_relative_move"}
+    assert status == "error" and result["safety_reason"] == "feedback_missing"
+    assert device._response_events == {}
+
+
+def test_response_sent_for_unknown_action_is_a_noop():
+    device = make_device()
+    device.response_sent("bunker_relative_missing")
+    assert device._response_events == {}
+
+
+def test_no_response_hook_means_no_gate(monkeypatch):
+    monkeypatch.setattr(device_module, "RELATIVE_RESPONSE_BARRIER_S", 30.0)
+    device = make_device(SimCAN(odometry=False))
+    device._response_hook_supported = False
+    with patch("device._acp_notify") as notify:
+        move(device, x=1.0)
+        run_to_end(device, notify, timeout=3.0)  # must not wait for the gate
+    notify.assert_called_once()
 
 
 def test_missing_odometry_feedback_errors_without_moving():
