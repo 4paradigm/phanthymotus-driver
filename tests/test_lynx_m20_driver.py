@@ -306,6 +306,10 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertNotIn("lidar", nodes.values)
 
     def test_m20_pro_defaults_to_merged_cloud_and_buffered_dds(self):
+        import yaml
+
+        from common.vendor_runtime import DriverBundle
+
         module_names = {
             "drdds.msg": "Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus",
             "nav_msgs.msg": "Odometry",
@@ -316,8 +320,11 @@ class LynxM20ContractTests(unittest.TestCase):
             module: SimpleNamespace(**{name: type(name, (), {}) for name in names.split()})
             for module, names in module_names.items()
         }
+        node = Mock()
+        core_bridge = Mock()
         ros2_modules.update({
-            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "domain_bridge": SimpleNamespace(CoreBridge=core_bridge),
+            "rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
             "rclpy.qos": SimpleNamespace(
                 QoSProfile=SimpleNamespace,
                 ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
@@ -335,6 +342,30 @@ class LynxM20ContractTests(unittest.TestCase):
                 plugins = m20.build_plugins({"model_variant": "pro", "lidar_rear_enabled": True}, "host", Mock())
                 self.assertNotIn("FASTRTPS_DEFAULT_PROFILES_FILE", m20.os.environ)
                 self.assertIn("lidar_rear", plugins[0].nodes.streams)
+
+            service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
+            env = dict(item.split("=", 1) for item in service["deep-robotics-lynx-m20"]["environment"])
+            self.assertEqual("${M20_MODEL_VARIANT:-pro}", env["M20_MODEL_VARIANT"])
+            env["M20_MODEL_VARIANT"] = "pro"
+            node.create_publisher.reset_mock()
+            with patch.dict(m20.os.environ, env, clear=True):
+                config = {"model_variant": "standard", "name": "云深处山猫 M20"}
+                plugins = m20.build_plugins(config, "lynx_m20", Mock())
+                self.assertEqual(str(profile), m20.os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+                self.assertEqual("云深处山猫 M20 Pro", config["name"])
+                tools = DriverBundle(plugins).get_all_tools()
+                manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+                self.assertEqual({(t["name"], t["type"]) for t in tools},
+                                 {(t["name"], t["type"]) for t in manifest["cards"]})
+                self.assertEqual({"sensor"}, {t["type"] for t in tools})
+                node.create_publisher.assert_not_called()
+                core_bridge.assert_called_once_with(env["M20_CORE_FASTDDS_PROFILE"], 42, node.get_clock.return_value)
+                core_bridge.return_value.start.assert_called_once()
+                with patch.object(plugins[0].nodes, "stop_velocity") as stop_velocity:
+                    plugins[0].stop()
+                    plugins[0].stop()
+                    stop_velocity.assert_not_called()
+                core_bridge.return_value.destroy_node.assert_called_once()
 
             with patch.dict(m20.os.environ, {}, clear=True):
                 plugins = m20.build_plugins({"model_variant": "standard"}, "host", Mock())
@@ -519,6 +550,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
+        self.assertIn("COPY deploy/service.yml /deploy/service.yml", dockerfile)
 
     def test_no_stale_s10_identity_remains(self):
         old_model = "s" + "10"
