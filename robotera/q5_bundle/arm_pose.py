@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from body_command import get_router
 from control_contract import q5_is_control_ready
 from joint_limits import URDF_PATH
 from q5_acp import notify
@@ -295,6 +296,7 @@ class Plugin:
         del namespace
         self._executor = executor
         self._client = client
+        self._router = get_router(client, executor)
         self._hardware_enable = config.get("hardware_enable") is True
         self._allow_camera_mount_estimate = config.get("allow_camera_mount_estimate") is True
         self._camera_link_from_optical = None
@@ -554,9 +556,13 @@ class Plugin:
         action_deadline = time.monotonic() + ACTION_TIMEOUT_S
         owned = False
         cleanup_fault = None
+        acquired = False
         status = "error"
         try:
             self._guard()
+            acquired = self._router.acquire(CARD)
+            if not acquired:
+                raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
             feedback = self._feedback()
             if feedback is None:
                 raise MotionError("NOT_READY", "No fresh valid base_link /get_pose feedback")
@@ -614,6 +620,8 @@ class Plugin:
                 result = {**_error("MPC_CLEANUP_UNCONFIRMED", cleanup_fault), "move_result": result}
             with self._state_lock:
                 self._cleanup_fault = cleanup_fault
+                if acquired:
+                    self._router.release(CARD)
                 self._active = None
         notify(action_id, status, result, CARD)
 

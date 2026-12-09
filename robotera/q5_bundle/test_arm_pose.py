@@ -369,16 +369,38 @@ class ArmPoseTests(unittest.TestCase):
         self.assertTrue(self.mpc.waypoints)
         self.assertEqual({channel for channel, _ in self.mpc.waypoints}, {"right_pose"})
 
+    def test_direct_arm_owner_blocks_pose_move_and_jog(self):
+        card = self.start_card(hardware_enable=True)
+        router = self.client._q5_body_command_router
+        self.assertTrue(router.acquire("arm_control"))
+        for direction in (None, "up"):
+            with self.subTest(direction=direction):
+                status, result = self.run_move(card, direction=direction, distance_m=0.01)
+                self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
+                self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+                self.assertEqual(router.status()["active_owner"], "arm_control")
+
     def test_cancel_stops_only_mpc_started_by_card(self):
         for already_running, requests in ((False, ["query", "start", "query", "stop", "query"]),
                                            (True, ["query"])):
             with self.subTest(already_running=already_running):
                 self.mpc = FakeMpc(running=already_running)
-                status, result = self.run_move(self.start_card(hardware_enable=True), cancel=True)
+                card = self.start_card(hardware_enable=True)
+                router = self.client._q5_body_command_router
+                request = self.mpc.request
+
+                def request_with_lease(command):
+                    self.assertFalse(router.acquire("arm_gesture"))
+                    return request(command)
+
+                self.mpc.request = request_with_lease
+                status, result = self.run_move(card, cancel=True)
                 self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
                 self.assertEqual(len(self.mpc.waypoints), 1)
                 self.assertEqual(self.mpc.requests, requests)
                 self.assertEqual(self.mpc.running, already_running)
+                self.assertTrue(router.acquire("arm_gesture"))
+                router.release("arm_gesture")
 
 
 if __name__ == "__main__":

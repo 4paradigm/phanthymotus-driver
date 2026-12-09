@@ -388,22 +388,28 @@ class ArmControlPlugin:
             self._hold_position(joint_name, target) if not stop_event.is_set() else self._hold_current(joint_name)
             self._trace(action_id, "motion_hold_end", hold_started_at,
                         cancelled=stop_event.is_set())
-            self._router.release(ARM_CARD)
-            self._trace(action_id, "router_released")
             self._notify_completion(action_id, "cancelled" if stop_event.is_set() else "completed", {
                 "joint_name": joint_name, "target_position_rad": target,
                 "duration_s": duration_s,
             })
-            with self._lock:
-                if self._motion_stop is stop_event:
-                    self._motion_stop = None
-                    self._motion_thread = None
-                    self._active_command = None
 
     def _run_arm_action(self, stop_event, joint_name: str, current: float, target: float,
                         duration_s: float, action_id: str):
         """Prepare the vendor stack in the background, then execute the move."""
+        acquired = False
         try:
+            acquired = self._router.acquire(ARM_CARD)
+            if not acquired:
+                self._notify_completion(action_id, "error", _arm_failure(
+                    "COMMAND_IN_PROGRESS",
+                    "Another Q5 body card currently owns the command publisher",
+                    status=self._router.status(),
+                ))
+                return
+            self._trace(action_id, "router_acquired")
+            if stop_event.is_set():
+                self._notify_completion(action_id, "cancelled", {"phase": "before_prepare"})
+                return
             prepared_before = bool(getattr(self._client, "q5_position_control_prepared", False))
             prepare_started_at = time.monotonic()
             self._trace(action_id, "prepare_start", cache_hit=prepared_before)
@@ -427,34 +433,26 @@ class ArmControlPlugin:
             if stop_event.is_set():
                 self._notify_completion(action_id, "cancelled", {"phase": "prepare"})
                 return
-            if not self._router.acquire(ARM_CARD):
-                self._notify_completion(action_id, "error", _arm_failure(
-                    "COMMAND_IN_PROGRESS",
-                    "Another Q5 body card currently owns the command publisher",
-                    status=self._router.status(),
-                ))
-                return
-            self._trace(action_id, "router_acquired")
             with self._lock:
                 active = self._active_command
                 if active is not None and active.get("action_id") == action_id:
                     active["state"] = "moving"
                     active["prepare"] = "completed"
             if stop_event.is_set():
-                self._router.release(ARM_CARD)
-                self._trace(action_id, "router_released_before_motion")
                 self._notify_completion(action_id, "cancelled", {"phase": "before_motion"})
                 return
             self._run_move(stop_event, joint_name, current, target, duration_s, action_id)
         except Exception as exc:
             # Keep an unexpected preparation/transition failure asynchronous too.
-            self._router.release(ARM_CARD)
             self._trace(action_id, "unexpected_exception", error=repr(exc))
             self._notify_completion(action_id, "error", _arm_failure(
                 "ARM_ACTION_FAILED", "Q5 arm action failed", error=str(exc)
             ))
         finally:
             with self._lock:
+                if acquired:
+                    self._router.release(ARM_CARD)
+                    self._trace(action_id, "router_released")
                 if self._motion_stop is stop_event:
                     self._motion_stop = None
                     self._motion_thread = None
@@ -466,12 +464,15 @@ class ArmControlPlugin:
             stop_event = self._motion_stop
             motion_thread = self._motion_thread
             active = dict(self._active_command) if self._active_command else None
-            self._motion_stop = None
-            self._motion_thread = None
-            self._active_command = None
         if stop_event is not None:
             stop_event.set()
-        held = bool(active and self._hold_current(active["joint_name"]))
+        held = False
+        owner = f"{ARM_CARD}:stop:{threading.get_ident()}"
+        if active and self._router.acquire(owner):
+            try:
+                held = self._hold_current(active["joint_name"])
+            finally:
+                self._router.release(owner)
         if motion_thread is not None and motion_thread is not threading.current_thread():
             motion_thread.join(timeout=1.0)
         return {"ok": True, "state": "stopped", "reason": reason,
@@ -522,7 +523,13 @@ class ArmControlPlugin:
             return {"ok": True, "state": "moving" if active else "idle", "active_command": active,
                     "safety": self._safety()}
         if action == "prepare":
-            result = self._ensure_prepared()
+            owner = f"{ARM_CARD}:prepare:{threading.get_ident()}"
+            if not self._router.acquire(owner):
+                return _arm_failure("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
+            try:
+                result = self._ensure_prepared()
+            finally:
+                self._router.release(owner)
             return result or {"ok": True, "state": "active", "position_control_prepared": True,
                               "prepare": "already_prepared"}
         if action not in ARM_JOINTS:

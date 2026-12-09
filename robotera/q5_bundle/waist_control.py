@@ -70,8 +70,15 @@ class Plugin:
         if self._preparer is None:
             return _failure("CONTROL_MODE_UNAVAILABLE",
                             "Position-control preparer is not initialized; cannot auto-prepare")
-        print("[waist_control] position control not prepared, auto-preparing...")
-        result = self._preparer._prepare()
+        # Vendor preparation runs whole-body actions, including arm motion.
+        owner = f"{CARD}:prepare:{threading.get_ident()}"
+        if not self._router.acquire(owner):
+            return _failure("COMMAND_IN_PROGRESS", "Another Q5 body card owns position control")
+        try:
+            print("[waist_control] position control not prepared, auto-preparing...")
+            result = self._preparer._prepare()
+        finally:
+            self._router.release(owner)
         if isinstance(result, dict) and result.get("ok") is False:
             return result
         if not bool(getattr(self._client, "q5_position_control_prepared", False)):
