@@ -2257,16 +2257,75 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(result["topic"], publisher.topic_name)
         self.assertEqual(publisher.published, [])
 
+    def test_face_play_reports_estimated_completion_through_acp(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/emoticons/smile.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": 16, "resource_path": path, "duration": 1250},
+        ]}
+        with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
+            accepted = face.dispatch("play", {"e_id": 16, "repeat": 2})
+            self.assertEqual(list(accepted)[:2], ["state", "action_id"])
+            self.assertEqual(accepted["state"], "playing")
+            self.assertEqual(accepted["expected_duration_s"], 2.5)
+            self.assertEqual(accepted["completion_source"], "resource_duration_estimate")
+            self.assertEqual(timer_class.call_args.args[0], 2.5)
+            timer_class.return_value.start.assert_called_once_with()
+            self.assertEqual(face.dispatch("play", {"e_id": 16})["code"], "BUSY")
+            self.assertEqual(len(self.nodes.face_play_pub.published), 1)
+            notify.assert_not_called()
+            callback = timer_class.call_args.args[1]
+            callback_args = timer_class.call_args.kwargs["args"]
+            callback(*callback_args)
+            callback(*callback_args)
+            action_id, status, detail, name = notify.call_args.args
+            notify.assert_called_once()
+            self.assertEqual((action_id, status, name), (accepted["action_id"], "completed", "face_play"))
+            self.assertEqual(detail["duration_ms"], 2500)
+            self.assertEqual(detail["completion_source"], "resource_duration_estimate")
+
+    def test_face_play_cancel_settles_the_original_acp_action_once(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/emoticons/smile.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_path": path, "duration": 2000},
+        ]}
+        with patch.object(device.threading, "Timer") as timer_class, \
+                patch.object(device, "_notify_async") as notify_cancel, patch.object(device, "_acp_notify") as notify:
+            playing = face.dispatch("play", {"expression": path})
+            publisher = self.nodes.face_play_pub
+            publisher.matched_subscribers = 0
+            self.assertEqual(face.dispatch("cancel", {})["code"], "NO_SUBSCRIBER")
+            timer_class.return_value.cancel.assert_not_called()
+            notify_cancel.assert_not_called()
+
+            publisher.matched_subscribers = 1
+            cancelled = face.dispatch("cancel", {})
+            self.assertEqual(cancelled["state"], "published")
+            self.assertEqual(cancelled["cancelled_action_id"], playing["action_id"])
+            timer_class.return_value.cancel.assert_called_once_with()
+            notify_cancel.assert_called_once_with(playing["action_id"], "cancelled",
+                                                  {"reason": "cancelled_by_request"}, "face_play")
+            timer_class.call_args.args[1](*timer_class.call_args.kwargs["args"])
+            notify.assert_not_called()
+            self.assertNotIn("cancelled_action_id", face.dispatch("cancel", {}))
+
     def test_face_play_uses_options_from_native_resource_list(self):
         bundle = DriverBundle(self.plugins)
         path = "/agibot/data/resources/default/emoticon/smile/emoticon.mp4"
-        resources = [{"resource_id": 16, "resource_name": "smile", "resource_path": path,
-                      "emoticon_extra_info": {"display_name": {"zh_CN": "微笑"}}}]
+        resources = [
+            {"resource_id": 16, "resource_name": "smile", "resource_path": path,
+             "emoticon_extra_info": {"display_name": {"zh_CN": "微笑"}}},
+            {"resource_id": 17, "resource_name": "眨眼", "resource_path": "/emoticons/blink.mp4"},
+        ]
         self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
 
         result = bundle.dispatch("face_play", {"action": "list"})
+        self.assertEqual(list(result), ["expressions", "options", "resources"])
+        self.assertEqual(result["expressions"], ["16 · 微笑", "17 · 眨眼"])
         self.assertEqual(result["resources"], resources)
-        self.assertEqual(result["options"], [{"const": path, "title": "16 · 微笑"}])
+        self.assertEqual(result["options"], [{"const": path, "title": "16 · 微笑"},
+                                             {"const": "/emoticons/blink.mp4", "title": "17 · 眨眼"}])
 
         def discover():
             definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "face_play")
@@ -2275,9 +2334,10 @@ class RpcDispatchTests(unittest.TestCase):
         schema = discover()
         self.assertEqual(schema["x-action-params"]["play"]["params"],
                          ["expression", "repeat", "e_path", "e_id"])
+        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
         properties = schema["properties"]
         field = properties["expression"]
-        self.assertEqual(field["enum"], ["", path])
+        self.assertEqual(field["enum"], ["", path, "/emoticons/blink.mp4"])
         self.assertEqual(field["oneOf"], [{"const": "", "title": "请选择表情"}, *result["options"]])
         self.assertNotIn("enum", properties["e_path"])
 
@@ -2285,12 +2345,15 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "请选择表情"):
             bundle.dispatch("face_play", {"action": "play", "expression": ""})
         self.assertEqual(self.nodes.face_play_pub.published, [])
-        bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "repeat": 2})
+        published = bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "repeat": 2})
+        self.assertEqual(published["state"], "published")
+        self.assertEqual(published["completion_source"], "unavailable")
+        self.assertNotIn("action_id", published)
         bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "e_id": 16})
         selected, by_id = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
         self.assertEqual((selected["e_path"], selected["repeat"], selected["priority"]), (path, 2, 440))
         self.assertEqual((by_id["e_path"], by_id["e_id"], by_id["repeat"]), ("", 16, 1))
-        self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
+        self.assertEqual(len(self.transport.calls_to("ResourceService", "GetResourceList")), 2)
 
         self.transport.responses["ResourceService"] = {"resources": []}
         self.assertEqual(discover()["properties"]["expression"]["oneOf"],

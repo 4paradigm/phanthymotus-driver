@@ -4559,12 +4559,16 @@ class FacePlayPlugin:
     正在播放的表情（此场景其余字段可空）。
     """
 
+    PLAY_TIMEOUT_S = 600
+
     def __init__(self, nodes):
         self.nodes = nodes
+        self._play_lock = threading.Lock()
+        self._active_play = None
 
     def get_tool(self):
         schema = action_schema(
-            {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
+            {"list": ([], "先列出所有可用表情的资源 ID 和显示名，再返回选项和原始资源信息"),
              "play": (["expression", "repeat", "e_path", "e_id"],
                       "选择并播放表情动画，也可直接传入 e_path 或 e_id"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
@@ -4575,6 +4579,8 @@ class FacePlayPlugin:
                 "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
             },
         )
+        # AimDK publishes no per-play completion receipt for this interface.
+        schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
         return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
@@ -4597,7 +4603,7 @@ class FacePlayPlugin:
         field["oneOf"] = choices
         return definition
 
-    def _list_expressions(self, *, timeout=None):
+    def _expression_resources(self, *, timeout=None):
         response = self.nodes.rpc.resource_list("emoticon", timeout=timeout)
         resources = response.get("resources")
         data = response.get("data")
@@ -4607,6 +4613,11 @@ class FacePlayPlugin:
             resources = []
         if not isinstance(resources, list):
             raise RpcError("GetResourceList: resources 必须为列表")
+        return resources
+
+    def _list_expressions(self, *, timeout=None):
+        resources = self._expression_resources(timeout=timeout)
+        expressions = []
         options = {}
         for resource in resources:
             if not isinstance(resource, dict):
@@ -4620,15 +4631,69 @@ class FacePlayPlugin:
             name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
             resource_id = resource.get("resource_id")
             label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
+            expressions.append(label)
             options.setdefault(path, label)
-        return {"resources": resources,
-                "options": [{"const": path, "title": name} for path, name in options.items()]}
+        return {"expressions": expressions,
+                "options": [{"const": path, "title": name} for path, name in options.items()],
+                "resources": resources}
+
+    def _play_duration_ms(self, path, resource_id, repeat):
+        from requests.exceptions import RequestException
+
+        if repeat <= 0:
+            return None
+        try:
+            resources = self._expression_resources(timeout=1.5)
+        except (RpcError, RequestException, OSError, ValueError):
+            return None
+        matches = [
+            resource for resource in resources
+            if isinstance(resource, dict)
+            and (resource.get("resource_path") == path if path
+                 else str(resource.get("resource_id")) == str(resource_id))
+        ]
+        if len(matches) != 1:
+            return None
+        duration = matches[0].get("duration")
+        # Stay inside the ACP timeout, with room to deliver the completion.
+        max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
+        if (isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                and 0 < duration <= max_duration_ms / repeat):
+            return math.ceil(duration * repeat)
+        return None
+
+    def _finish_play(self, action_id, result):
+        with self._play_lock:
+            if self._active_play is None or self._active_play[0] != action_id:
+                return
+            self._active_play = None
+        _acp_notify(action_id, "completed", result, "face_play")
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._cancel("driver_stopped", only_if_active=True)
+
+    def _cancel(self, reason, *, only_if_active=False):
+        payload = {"header": create_header(), "e_path": "", "e_id": 0,
+                   "repeat": 0, "priority": 440, "is_stop": True}
+        with self._play_lock:
+            active = self._active_play
+            if active is None and only_if_active:
+                return {"state": "idle"}
+            rejected = self._publish(payload)
+            if rejected:
+                return rejected
+            self._active_play = None
+            if active is not None:
+                action_id, timer = active
+                timer.cancel()
+        result = {"state": "published", "is_stop": True}
+        if active is not None:
+            result["cancelled_action_id"] = action_id
+            _notify_async(action_id, "cancelled", {"reason": reason}, "face_play")
+        return result
 
     def _publish(self, payload):
         publisher = self.nodes.face_play_pub
@@ -4646,7 +4711,8 @@ class FacePlayPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            return {"state": "idle"}
+            result = self._cancel("project_stopped", only_if_active=True)
+            return result if result["state"] == "rejected" else {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
         if action == "list":
@@ -4668,13 +4734,28 @@ class FacePlayPlugin:
                 "priority": 440,
                 "is_stop": False,
             }
-            rejected = self._publish(payload)
-            return rejected or {**payload, "state": "published"}
+            duration_ms = self._play_duration_ms(e_path, payload["e_id"], payload["repeat"])
+            with self._play_lock:
+                if self._active_play is not None:
+                    return _rejected("BUSY", "已有表情正在播放", "等待播放完成或先执行 cancel")
+                rejected = self._publish(payload)
+                if rejected:
+                    return rejected
+                if duration_ms is None:
+                    return {"state": "published", "completion_source": "unavailable", **payload}
+                action_id = f"face_play_{uuid4().hex[:8]}"
+                detail = {"e_path": e_path, "e_id": payload["e_id"], "repeat": payload["repeat"],
+                          "duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
+                # Very short animations still need time for Agent Core to register the action.
+                timer = threading.Timer(max(duration_ms / 1000.0, 1.0),
+                                        self._finish_play, args=(action_id, detail))
+                timer.daemon = True
+                self._active_play = (action_id, timer)
+                timer.start()
+            return {"state": "playing", "action_id": action_id,
+                    "expected_duration_s": duration_ms / 1000.0, **detail, **payload}
         if action == "cancel":
-            payload = {"header": create_header(), "e_path": "", "e_id": 0,
-                       "repeat": 0, "priority": 440, "is_stop": True}
-            rejected = self._publish(payload)
-            return rejected or {"state": "published", "is_stop": True}
+            return self._cancel("cancelled_by_request")
         raise ValueError(f"face_play: unknown action {action!r}")
 
 
