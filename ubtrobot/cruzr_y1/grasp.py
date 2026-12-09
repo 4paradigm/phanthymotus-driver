@@ -264,6 +264,27 @@ class GraspSafetyLimits:
         if z > self.z_max:
             raise ValueError(f'target_z_above_workspace: {z:.3f} > {self.z_max:.3f}')
 
+    def validate_pre_grasp_span(self, width_m, clearance_m):
+        half_span = 0.5 * width_m + clearance_m
+        max_half_span = 0.5 * (self.y_max - self.y_min)
+        if half_span > max_half_span + 1e-9:
+            raise ValueError(
+                f'pre_grasp_span_exceeds_workspace: width/2+clearance={half_span:.3f}m > {max_half_span:.3f}m'
+            )
+
+    def validate_pre_grasp_targets(self, x, y, z, width_m, clearance_m, *, table_z_min=None):
+        self.validate_target(x, y, z, table_z_min=table_z_min)
+        self.validate_pre_grasp_span(width_m, clearance_m)
+        half_span = 0.5 * width_m + clearance_m
+        left_pre = (x, y + half_span, z)
+        right_pre = (x, y - half_span, z)
+        for side, (_, hand_y, _) in (('left', left_pre), ('right', right_pre)):
+            if not self.y_min <= hand_y <= self.y_max:
+                raise ValueError(
+                    f'pre_grasp_{side}_hand_y_outside_workspace: {hand_y:.3f} not in [{self.y_min}, {self.y_max}]'
+                )
+        return left_pre, right_pre
+
     def validate_pick_params(self, width_m, max_force_n, lift_height_m, step_m, clearance_m):
         if not self.min_width_m <= width_m <= self.max_width_m:
             raise ValueError(f'object_width_out_of_range: {width_m} not in [{self.min_width_m}, {self.max_width_m}]')
@@ -690,6 +711,7 @@ class DualArmGraspPlugin:
         clearance_m = _optional_finite(args, 'clearance_m', self.limits.default_clearance_m)
         table_z_min = _optional_finite(args, 'table_z_min_m', None)
         self.limits.validate_pick_params(width_m, max_force_n, lift_height_m, step_m, clearance_m)
+        self.limits.validate_pre_grasp_span(width_m, clearance_m)
 
         has_visual = args.get('point_x') is not None or args.get('point_y') is not None
         has_direct = any(args.get(k) is not None for k in ('target_x_m', 'target_y_m', 'target_z_m'))
@@ -713,7 +735,9 @@ class DualArmGraspPlugin:
             tx = _require_finite(args.get('target_x_m'), 'target_x_m')
             ty = _require_finite(args.get('target_y_m'), 'target_y_m')
             tz = _require_finite(args.get('target_z_m'), 'target_z_m')
-            self.limits.validate_target(tx, ty, tz, table_z_min=table_z_min)
+            self.limits.validate_pre_grasp_targets(
+                tx, ty, tz, width_m, clearance_m, table_z_min=table_z_min
+            )
             target_spec = {'mode': 'direct', 'torso_xyz': (tx, ty, tz)}
 
         return {
@@ -882,6 +906,7 @@ class DualArmGraspPlugin:
                     'last_completed_stage': None,
                     'holding_object_possible': False,
                     'release_completed': False,
+                    'motion_started': False,
                     'finished': False,
                 }
                 self.active = task
@@ -929,9 +954,11 @@ class DualArmGraspPlugin:
                 coordinate_space=params['target']['coordinate_space'],
             )
             tx, ty, tz = projection['torso_xyz']
-            self.limits.validate_target(tx, ty, tz, table_z_min=params['table_z_min_m'])
         else:
             tx, ty, tz = params['target']['torso_xyz']
+        left_pre, right_pre = self.limits.validate_pre_grasp_targets(
+            tx, ty, tz, params['object_width_m'], params['clearance_m'], table_z_min=params['table_z_min_m']
+        )
         self._set_stage(task, 'pre_grasp_approach', completed='resolve_target')
 
         # 2. Read telemetry baseline & verify lift headroom before moving.
@@ -945,10 +972,9 @@ class DualArmGraspPlugin:
             self.limits.validate_lift_target(cur_lift, params['lift_height_m'])
 
         # 3. Approach pre-grasp positions on either side of the object.
-        half_w = 0.5 * params['object_width_m']
         clearance = params['clearance_m']
-        left_pre = (tx, ty + half_w + clearance, tz)
-        right_pre = (tx, ty - half_w - clearance, tz)
+        with self.lock:
+            task['motion_started'] = True
         self._move_hand_to_torso_xyz('left', left_pre, task['id'], cancel)
         if cancel.is_set():
             return {'cancelled': True, 'stage': 'pre_grasp_approach'}
@@ -1048,6 +1074,8 @@ class DualArmGraspPlugin:
                 drop = self.last_lift_delta_m
 
         lift_res = None
+        with self.lock:
+            task['motion_started'] = True
         if mode == 'contact' and drop and drop > 0:
             self._set_stage(task, 'lower_torso')
             lift_res = self.backend.lift_torso_by(-drop, cancel)
@@ -1090,6 +1118,8 @@ class DualArmGraspPlugin:
         try:
             if action == 'prepare':
                 self._set_stage(task, 'prepare')
+                with self.lock:
+                    task['motion_started'] = True
                 out = self.backend.prepare(ident, task['cancelled'])
                 if task['cancelled'].is_set():
                     status, result = 'cancelled', {'cancelled': True, 'motion_result': out}
@@ -1126,6 +1156,8 @@ class DualArmGraspPlugin:
                 confirmed_terminal = True
             elif action == 'release':
                 self._set_stage(task, 'release_hands')
+                with self.lock:
+                    task['motion_started'] = True
                 out = self.backend.release_hands(ident, task['cancelled'])
                 if task['cancelled'].is_set():
                     status = 'cancelled'
@@ -1141,6 +1173,7 @@ class DualArmGraspPlugin:
                     }
                 confirmed_terminal = True
         except Exception as exc:
+            motion_started = task.get('motion_started', False)
             result = {
                 'error': str(exc),
                 'backend': self.backend.NAME,
@@ -1149,12 +1182,15 @@ class DualArmGraspPlugin:
                 'holding_object_possible': task.get('holding_object_possible', False),
                 'release_completed': task.get('release_completed', False),
                 'recovery_required': task.get('holding_object_possible', False),
-                'physical_outcome': 'unknown',
+                'physical_outcome': 'unknown' if motion_started else 'no_motion',
             }
-            try:
-                self.backend.stop_active()
-            except Exception as stop_exc:
-                result['stop_error'] = str(stop_exc)
+            if motion_started:
+                try:
+                    self.backend.stop_active()
+                except Exception as stop_exc:
+                    result['stop_error'] = str(stop_exc)
+            else:
+                confirmed_terminal = True
         finally:
             with self.lock:
                 task['finished'] = True

@@ -282,12 +282,43 @@ class DualArmGraspCardTests(unittest.TestCase):
             {'confirm_motion': True, 'object_width_m': 0.02, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
             # Non-finite
             {'confirm_motion': True, 'object_width_m': float('nan'), 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
+            # Valid centre (y=0) but width/clearance-derived pre-grasp hands at +/-0.35 exceed [-0.30, 0.30]
+            {'confirm_motion': True, 'object_width_m': 0.50, 'clearance_m': 0.10,
+             'target_x_m': 0.55, 'target_y_m': 0.0, 'target_z_m': -0.05},
+            # Valid off-centre target (y=0.18) but left_pre.y = 0.32 exceeds [-0.30, 0.30]
+            {'confirm_motion': True, 'object_width_m': 0.20, 'clearance_m': 0.04,
+             'target_x_m': 0.55, 'target_y_m': 0.18, 'target_z_m': -0.05},
+            # Visual pick with impossible lateral span (0.50/2 + 0.10 = 0.35 > 0.30)
+            {'confirm_motion': True, 'object_width_m': 0.50, 'clearance_m': 0.10,
+             'point_x': 0.0, 'point_y': 0.0},
         ]
         for args in bad_cases:
             with self.subTest(args=args):
                 res = card.dispatch('pick', args)
                 self.assertEqual('error', res['state'])
         worker.call.assert_not_called()
+        self.assertIsNone(gate.owner)
+
+    def test_visual_pick_rejects_out_of_workspace_pre_grasp_hand_before_motion(self):
+        # point_x=0.30 at depth=0.70m deprojects to valid centre y ~ -0.16m,
+        # but with object_width_m=0.28 + clearance_m=0.04 -> right_pre.y ~ -0.34m < -0.30m.
+        worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700))
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+        res = card.dispatch('pick', {
+            'confirm_motion': True,
+            'point_x': 0.30,
+            'point_y': 0.0,
+            'object_width_m': 0.28,
+            'clearance_m': 0.04,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('error', status)
+        self.assertIn('pre_grasp_right_hand_y_outside_workspace', out['error'])
+        self.assertEqual('no_motion', out['physical_outcome'])
+        self.assertFalse(any(m in ('skills.start', 'lift.set_target') for m, _ in worker.calls))
         self.assertIsNone(gate.owner)
 
     def test_observe_with_and_without_visual_projection(self):
