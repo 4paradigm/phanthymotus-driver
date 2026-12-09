@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .device import HeliosJoints
 from .battery import HeliosBattery
+from .spatial_map import HeliosSpatialMap
 from .camera import HeliosCamera
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
@@ -36,7 +37,8 @@ def main():
                HeliosCamera(config, namespace, ros2),
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
-               HeliosRelativeMove(config)]
+               HeliosRelativeMove(config),
+               HeliosSpatialMap(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -55,7 +57,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] joints/battery/camera/imu/odometry/relative-move MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()

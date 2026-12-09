@@ -37,11 +37,15 @@ rokae-helios:
     - "c 81:48 rw"
     - "c 504:* rw"
   volumes:
+    - ${HELIOS_CORE_CERT_FILE:-/opt/phanthy-motus/data/certs/cert.pem}:/opt/helios-core-cert.pem:ro
+    - /opt/phanthy-motus/data/helios-spatial:/var/lib/helios-spatial
+    - ${HELIOS_VMR_SDK_DIR:-/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk}:/opt/helios-spatial-sdk:ro
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
   environment:
+    - AGENT_CORE_CA_CERT=/opt/helios-core-cert.pem
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml

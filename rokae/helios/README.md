@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。空间卡通过底盘 VMR SDK 建图、打点与导航。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -11,6 +11,22 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `controlled_spatial` | actuator | 手动建图、地图管理、打点和导航 |
+| `controlled_spatial_map` | sensor | 地图点云、标签、位姿；话题为 `/<namespace>/controlled_spatial/map` |
+
+### 建图与导航
+
+在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
+
+`navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。按坐标导航须传齐三个数值，位置单位为米，朝向为弧度。省略 speed 和 mode 时由底盘规划绕障；显式 mode=0 使用同一行为。指定绝对速度或遇障停车模式会返回错误。导航回执带有 action_id，Core 通过 ACP 等待终态。pause_nav 取消当前原厂任务并保留目标，resume_nav 向同一目标重新规划，沿用原 action_id；stop_nav 结束整个任务。
+
+如果原厂 SDK 未回传取消结果，导航以结果未知结束。操作员在原厂界面确认旧任务结束且底盘已安全停止后，可执行 `stop_nav(confirm_inactive=true)` 解除阻塞。
+
+地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
+
+底盘停稳且导航空闲时，在运行中的画布选择地图卡的「重定位」并执行。工作台会打开底盘当前加载的原厂地图。从车身所在位置拖向车头方向，再点击确认。
+
+部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。ACP 使用只读挂载的 Core 证书校验 HTTPS。部署前确认宿主机的 `HELIOS_CORE_CERT_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向已有、可读的 PEM 证书文件。源文件缺失时，Docker 短格式挂载可能创建同名目录，导致导航无法初始化 HTTPS 回调。
 
 ## 数据与单位
 
@@ -134,7 +150,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_helios_relative_move.py tests/test_odom_format.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_helios_relative_move.py tests/test_helios_spatial_map.py tests/test_helios_spatial_cloud.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
 ```
 

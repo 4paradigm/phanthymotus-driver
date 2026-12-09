@@ -1,0 +1,710 @@
+"""G1 workflow contracts exercised through the Helios driver and a simulated VMR runtime."""
+
+import asyncio
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+import json
+from pathlib import Path
+from queue import Queue
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from common.vendor_runtime import DriverBundle, make_handler
+from rokae.helios import spatial_map_worker as worker
+from rokae.helios.controlled_spatial import NavigationCompletion
+from rokae.helios.spatial_map import HeliosSpatialMap
+from rokae.helios.spatial_cloud import XYZ, read_pcd, save_pcd
+from test_helios_joints import wait_for
+
+
+def test_location_zero_code_exact_stamp_and_frozen_source(monkeypatch):
+    clock = Mock(return_value=20)
+    monkeypatch.setattr(worker.time, "monotonic", clock)
+    feedback = worker.LocationFeedback()
+    source = SimpleNamespace(status=0, confidence=1.0, x=0.05, y=-0.36, theta=-0.012,
+                             timestamp_ns=1795671335195000064)
+    feedback.receive(source)
+    assert feedback.fresh()["status_code"] == 0
+    assert feedback.fresh()["timestamp_ns"] == "1795671335195000064"
+    clock.return_value = 24
+    feedback.receive(source)
+    assert feedback.fresh() is None
+    source.timestamp_ns += 1
+    feedback.receive(source)
+    assert feedback.fresh()["confidence"] == 1
+
+
+@pytest.fixture
+def g1_spatial(monkeypatch):
+    from unitree.g1 import controlled_spatial_map
+    import importlib.util
+    directory = Path(controlled_spatial_map.__file__).parent
+    monkeypatch.syspath_prepend(str(directory))
+    spec = importlib.util.spec_from_file_location("g1_spatial_reference", directory / "controlled_spatial.py")
+    g1 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g1)
+    return g1.ControlledSpatialPlugin
+
+
+def test_g1_card_contracts(g1_spatial):
+    from unitree.g1.controlled_spatial_map import ControlledSpatialMapPlugin
+    view, control = DriverBundle([HeliosSpatialMap({}, namespace="robot")]).get_all_tools()
+    ref_view = SimpleNamespace(PREFIX="controlled_spatial_map", _map_topic="/robot/controlled_spatial/map")
+    expected_view = ControlledSpatialMapPlugin.get_tool(ref_view)
+    workbench = view["inputSchema"].pop("x-workbench")
+    assert workbench == {"protocol": "motus.workbench/1", "entry": "open_relocalization",
+                         "title": "地图重定位", "actions": ["info", "stop", "inspect", "relocalize"]}
+    action_property = view["inputSchema"]["properties"]["action"]
+    assert {"const": "open_relocalization", "title": "重定位"} in action_property.pop("oneOf")
+    action_property["enum"].remove("open_relocalization")
+    actions = view["inputSchema"].pop("x-action-params")
+    assert actions.pop("open_relocalization")["params"] == []
+    assert list(actions) == expected_view["inputSchema"]["properties"]["action"]["enum"]
+    for action, meta in actions.items():
+        if action in ("select_map", "record_cloud"):
+            assert meta["params"] == (["map_name", "overwrite"] if action == "record_cloud" else ["map_name"])
+            assert meta["required"] == ["map_name"]
+        else:
+            assert meta["params"] == meta.get("required", []) == []
+    expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
+    assert view == expected_view
+    expected = g1_spatial._tool_def(None)
+    for key in ("speed", "mode"):
+        # Helios documents the supported VMR policy in these field descriptions.
+        expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
+    for action in ("navigate_to_tag", "navigate_to_pose"):
+        # Helios also exposes the optional timeout to per-action canvas and LLM tools.
+        params = expected["inputSchema"]["x-action-params"][action]["params"]
+        if "stall_timeout" not in params:
+            params.append("stall_timeout")
+    assert control["inputSchema"]["properties"].pop("confirm_inactive")["type"] == "boolean"
+    assert control["inputSchema"]["x-action-params"]["stop_nav"]["params"].pop() == "confirm_inactive"
+    assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
+    schema = control["inputSchema"]
+    schema["properties"]["action"]["enum"].remove("relocalize")
+    assert schema["x-action-params"].pop("relocalize")["required"] == ["map_name", "x", "y", "yaw"]
+    expected["inputSchema"]["properties"]["map_name"]["description"] = schema["properties"]["map_name"]["description"]
+    assert control == expected
+
+
+@pytest.fixture(scope="module")
+def core_certs(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("core-certs")
+    pairs = {}
+    for name in ("phanthy-motus", "other-core"):
+        cert, key = directory / f"{name}.pem", directory / f"{name}.key"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", f"/CN={name}", "-out", str(cert), "-keyout", str(key)],
+                       check=True, capture_output=True, timeout=15)
+        pairs[name] = cert, key
+    return pairs
+
+
+@pytest.fixture
+def acp_posts(monkeypatch, core_certs, request):
+    received = Queue()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.put((self.path, body))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        cert, key = core_certs[getattr(request, "param", "phanthy-motus")]
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        monkeypatch.setenv("AGENT_CORE_URL", f"https://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield received
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("acp_posts, trusted", [("phanthy-motus", "other-core"), ("other-core", "other-core")],
+                         indirect=["acp_posts"], ids=["untrusted-certificate", "wrong-hostname"])
+def test_acp_rejects_unverified_peer(acp_posts, trusted, core_certs, monkeypatch, capsys):
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_certs[trusted][0]))
+    asyncio.run(NavigationCompletion().send({"action_id": "tls-check", "state": "completed"}))
+    assert acp_posts.empty()
+    assert "CERTIFICATE_VERIFY_FAILED" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("setting", ["unset", "missing-file", "invalid-pem", "http"])
+def test_navigation_rejects_invalid_callback_configuration(vmr_sensor, monkeypatch, tmp_path, setting):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    bundle.dispatch("controlled_spatial", {"action": "start"})
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    if setting == "http":
+        monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
+    elif setting != "unset":
+        cert = tmp_path / "ca.pem"
+        if setting == "invalid-pem":
+            cert.write_text("not a certificate")
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    result = bundle.dispatch("controlled_spatial", {"action": "navigate_to_pose", "x": 1, "y": 0, "yaw": 0})
+    assert "error" in result and sensor._navigation is None
+
+
+@pytest.fixture
+def vmr_sensor(tmp_path):
+    (tmp_path / "py_client_common.py").write_text(
+        "class ClientConfig: pass\ndef init_client(c): return True\ndef close_client(): pass\n")
+    (tmp_path / "localization.py").write_text("""import asyncio, time
+from types import SimpleNamespace
+class ReLocationInfo: pass
+pose = (0, 0, 0)
+def relocate(seed):
+    if seed.timestamp_ns <= 0: raise ValueError("missing seed timestamp")
+    global pose
+    pose = seed.x, seed.y, seed.theta
+def has_location_dev(): return True
+def loc_state(cb):
+    if pose is not None:
+        x, y, theta = pose
+        cb(SimpleNamespace(status=0,confidence=1,x=x,y=y,theta=theta,timestamp_ns=time.monotonic_ns()))
+    asyncio.get_running_loop().call_later(.025,loc_state,cb)
+""")
+    (tmp_path / "point_cloud.py").write_text("""import asyncio, time
+from types import SimpleNamespace as NS
+def has_point_cloud_dev(): return True
+def point_cloud_pub(cb, x=1):
+    cb(NS(timestamp_ns=time.monotonic_ns(),location="front",points=[NS(x=x,y=2,z=3)]))
+    asyncio.get_running_loop().call_later(.05,point_cloud_pub,cb,x+1)
+""")
+    (tmp_path / "map_manager.py").write_text(
+        "class MapInfo: pass\nactive='lab'\nmaps=['lab']\n"
+        "def has_map_manager(): return True\ndef get_current_map_name(): return active\n"
+        "def get_map_list(): return maps\ndef delete_map(name): maps.remove(name); return ''\n"
+        "def start_mapping(info): maps.append(info.name); return ''\ndef stop_mapping(): return ''\n"
+        "def async_change_map(name):\n import asyncio\n from types import SimpleNamespace as NS\n"
+        " global active\n active=name\n f=asyncio.get_running_loop().create_future()\n"
+        " f.set_result(NS(err_code=0,data='',err_message='')); return NS(future=f)\n")
+    (tmp_path / "nav.py").write_text(
+        "import asyncio\nfrom types import SimpleNamespace as NS\n"
+        "class NavigateParams: pass\nclass Pose: pass\n"
+        "def async_NavigateTo(params):\n loop=asyncio.get_running_loop(); f=loop.create_future()\n"
+        " x=params.target_position.x\n"
+        " if x==1: loop.call_soon(f.set_result, NS(err_code=0,err_message=''))\n"
+        " if x==3: loop.call_soon(f.set_result, NS(err_code=8,err_message='no route'))\n"
+        " def cancel():\n"
+        "  if x==4: loop.call_later(.1, f.cancel)\n"
+        "  else: loop.call_later(.1, f.set_result, NS(err_code=12,err_message='cancelled'))\n"
+        " return NS(id=4,future=f,cancel=cancel)\n")
+    sensor = HeliosSpatialMap({"spatial_db": str(tmp_path / "tags.db")})
+    sensor._python, sensor._sdk = Path(sys.executable), tmp_path
+    sensor.chassis = Mock()
+    sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": True, "mapping": False}}
+    try:
+        yield sensor
+    finally:
+        sensor.stop()
+
+
+def test_map_rpc_survives_localization_service_restart(vmr_sensor):
+    sensor = vmr_sensor
+    sdk = sensor._sdk
+    generation = sdk / "generation"
+    generation.write_text("1")
+    with (sdk / "py_client_common.py").open("a") as file:
+        file.write("""
+from pathlib import Path
+from types import SimpleNamespace
+generation = Path(__file__).with_name("generation")
+session = generation.read_text()
+def get_sub_server_details():
+    return SimpleNamespace(details=[SimpleNamespace(namespace_name="localization",
+        start_time=int(generation.read_text()))])
+""")
+    source = sdk / "localization.py"
+    source.write_text(source.read_text().replace("    cb(", "    from py_client_common import generation, session\n"
+                                                 "    if generation.read_text() != session: return\n    cb("))
+    bundle = DriverBundle([sensor])
+    def call(action, **params):
+        return bundle.dispatch("controlled_spatial", {"action": action, **params})
+    call("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    call("tag_place", name="desk")
+    first = sensor._process
+    generation.write_text("2")
+    wait_for(lambda: sensor.payload()["state"] == "partial", timeout=6)
+    assert call("list_maps")["maps"][0]["name"] == "lab"
+    assert "distance" not in call("list_tags")["tags"][0]
+    def recovered():
+        sensor._tick()
+        return sensor._process is not first and sensor.payload()["state"] == "online"
+    wait_for(recovered, timeout=16)
+    tag = call("list_tags")["tags"][0]
+    assert (tag["name"], tag["distance"], tag["bearing"]) == ("desk", 0, "front")
+
+
+def test_recovers_map_rpc_after_vmr_restart_during_navigation(vmr_sensor, mcp_http, acp_posts):
+    sensor = vmr_sensor
+    marker = sensor._sdk / "service-restarted"
+    manager = sensor._sdk / "map_manager.py"
+    with manager.open("a") as file:
+        file.write("""
+from pathlib import Path
+restarted = Path(__file__).with_name("service-restarted")
+connected_after_restart = restarted.exists()
+def get_current_map_name():
+    if restarted.exists() and not connected_after_restart:
+        raise RuntimeError("RPC call timeout: get_current_map_name")
+    return active
+""")
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    control("tag_place", name="desk")
+    accepted = control("navigate_to_pose", x=2, y=0, yaw=0)
+    first = sensor._process
+    marker.touch()
+    wait_for(lambda: sensor.payload()["state"] == "unavailable")
+    assert sensor._process is first
+    assert "RPC call timeout" in control("list_tags")["error"]
+
+    def recovered():
+        sensor._tick()
+        return sensor._process is not first and sensor.payload()["state"] == "online"
+
+    wait_for(recovered, timeout=20)
+    _, completion = acp_posts.get(timeout=4)
+    assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "error")
+    assert "outcome was known" in completion["result"]["error"]
+    assert acp_posts.empty()
+    tags = control("list_tags")
+    assert tags["map"] == "lab" and tags["tags"][0]["distance"] == 0
+    assert sensor._navigation is None
+
+
+def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    def view(action, **args):
+        return bundle.dispatch("controlled_spatial_map", {"action": action, **args})
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", struct.pack("<fff", 1, 2, 3)))
+    sensor._map_publisher, sensor._cloud_message = Mock(), SimpleNamespace
+    assert control("start") == {"state": "ready"}
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    assert control("delete_map", map_name="lab").get("error")
+    assert control("start_mapping", map_name="hall") == {"status": "mapping", "map_name": "hall"}
+    assert view("start")["active_map"] == "hall"
+    assert "error" in view("select_map", map_name="lab")
+    wait_for(lambda: control("tag_place", name="door").get("status") == "tagged")
+    assert control("list_tags")["tags"][0]["distance"] == 0
+    assert control("stop_mapping")["status"] == "stopped"
+    assert control("load_map", map_name="hall")["status"] == "loaded"
+    assert view("select_map", map_name="lab")["active_map"] == "lab"
+    wait_for(lambda: sensor._points("lab")[1] == "local_pcd")
+    sensor._tick()
+    frame = bytes(sensor._map_publisher.publish.call_args.args[0].data)
+    _, _, _, flags, count = struct.unpack_from("<fffBI", frame)
+    meta = json.loads(frame[17 + 12*count + 4:])
+    assert flags == 7 and meta["active_map"] == "lab" and meta["map_points"] == 1
+    assert not meta["robot"]["pose_available"]
+    assert {row["name"] for row in meta["maps"]} == {"lab", "hall"}
+    assert "current map" in control("delete_map", map_name="hall")["error"]
+    assert control("list_tags")["map"] == "hall"
+    assert control("load_map", map_name="lab")["status"] == "loaded"
+    assert control("delete_map", map_name="hall") == {"status": "deleted", "map_name": "hall"}
+    assert [row["name"] for row in control("list_maps")["maps"]] == ["lab"]
+    assert not sensor.control.tags("hall")
+
+    assert view("record_cloud", map_name="survey")["status"] == "recording"
+    wait_for(lambda: bool(sensor.voxels))
+    assert view("save_cloud")["saved"]
+    stopped = view("stop_record_cloud")
+    assert stopped["was_recording"] and stopped["saved"]
+    assert "error" in view("record_cloud", map_name="survey", overwrite=False)
+    assert view("select_map", map_name="survey")["active_map"] == "survey"
+    wait_for(lambda: sensor._points("survey")[1] == "cached_cloud")
+    assert "preview-only" in control("load_map", map_name="survey")["error"]
+    assert "error" in control("delete_map", map_name="survey")
+    assert view("stop")["state"] == "idle"
+    assert control("stop")["state"] == "idle"
+    assert sensor._process is None
+
+
+def test_relocalization_workbench_uses_the_active_native_map_without_an_initial_pose(vmr_sensor, mcp_http, monkeypatch):
+    sensor = vmr_sensor
+    sdk = sensor._sdk / "localization.py"
+    sdk.write_text(sdk.read_text().replace("pose = (0, 0, 0)", "pose = None"))
+    control, _ = mcp_http
+
+    def view(action, **args):
+        return control(action, tool_name="controlled_spatial_map", **args)
+
+    points = XYZ.pack(1, 2, 3)
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", points))
+    sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": False, "mapping": False}}
+    save_pcd(sensor.cloud_path("lab"), XYZ.pack(8, 9, 0))
+    save_pcd(sensor.cloud_path("survey"), XYZ.pack(3, 4, 0))
+    assert view("select_map", map_name="survey")["active_map"] == "survey"
+    page = view("open_relocalization")
+    assert page["protocol"] == "motus.workbench/1" and "确认重定位" in page["html"]
+    assert sensor.payload()["localization"] is None
+    data = view("inspect")
+    assert data["map_name"] == "lab" and base64.b64decode(data["xyz_f32le"]) == points
+
+    coords = {"x": 2.5, "y": -1.5, "yaw": 1.2}
+    assert "active chassis map" in view("relocalize", map_name="survey", **coords)["error"]
+    assert "finite" in view("relocalize", map_name="lab", x=2.5)["error"]
+    assert view("relocalize", map_name="lab", **coords) == {
+        "status": "localized", "map_name": "lab", "pose": coords,
+    }
+    assert control("start_mapping", map_name="hall")["status"] == "mapping"
+    assert "Finish mapping" in view("relocalize", map_name="lab", **coords)["error"]
+
+
+@pytest.mark.parametrize("updates", [False, True])
+def test_relocalize_rejects_stale_and_unrelated_sdk_poses(monkeypatch, updates):
+    location = worker.LocationFeedback()
+    sample = SimpleNamespace(timestamp_ns=1, status=0, confidence=1, x=0 if updates else 3, y=4, theta=0)
+    location.receive(sample)
+    sdk = SimpleNamespace(ReLocationInfo=SimpleNamespace, relocate=Mock())
+    monkeypatch.setitem(sys.modules, "localization", sdk)
+    manager = SimpleNamespace(get_current_map_name=lambda: "lab")
+    maps = worker.VmrMaps(None, manager, location, None)
+
+    async def unrelated_update(_):
+        if updates:
+            sample.timestamp_ns += 1
+        location.receive(sample)
+
+    monkeypatch.setattr(worker.asyncio, "sleep", unrelated_update)
+    with pytest.raises(ValueError, match="did not confirm localization"):
+        asyncio.run(maps.relocalize({"map_name": "lab", "x": 3, "y": 4, "yaw": 0}))
+    assert sdk.relocate.call_args.args[0].x == 3
+
+
+@pytest.mark.parametrize("stop_mapping_first", [True, False])
+def test_mapping_and_recording_share_scans_until_both_stop(vmr_sensor, monkeypatch, stop_mapping_first):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    def view(action, **args):
+        return bundle.dispatch("controlled_spatial_map", {"action": action, **args})
+    fetch = Mock(return_value=("pcd", struct.pack("<fff", 0, 0, 0)))
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
+    assert control("start_mapping", map_name="shared")["status"] == "mapping"
+    wait_for(lambda: bool(sensor.voxels))
+    with sensor._lock:
+        before_record = dict(sensor.voxels)
+    assert view("record_cloud", map_name="shared")["status"] == "recording"
+    assert before_record.keys() <= sensor.voxels.keys()
+    if stop_mapping_first:
+        assert control("stop_mapping")["status"] == "stopped"
+        after_stop = set(sensor.voxels)
+        assert before_record.keys() <= after_stop
+        wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
+        assert view("stop_record_cloud")["saved"]
+    else:
+        assert view("stop_record_cloud")["saved"]
+        after_stop = set(sensor.voxels)
+        assert before_record.keys() <= after_stop
+        wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
+        assert control("stop_mapping")["status"] == "stopped"
+    assert not sensor.voxels
+    with sensor.cloud_path("shared").open("rb") as recorded:
+        saved_points = read_pcd(recorded)
+        assert set(before_record.values()) <= set(XYZ.iter_unpack(saved_points))
+    wait_for(lambda: sensor._points("shared")[0] == saved_points)
+    assert sensor._points("shared")[1] == "cached_cloud"
+    assert fetch.call_count == 1
+
+
+def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    fetch = Mock(return_value=("pcd", struct.pack("<fff", 4, 5, 6)))
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
+    assert control("load_map", map_name="lab")["status"] == "loaded"
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = False
+    assert "localization" in control("tag_place", name="desk")["error"]
+    assert control("list_tags")["tags"] == []
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = True
+    assert control("tag_place", name="desk")["status"] == "tagged"
+
+    sensor._cloud_message, sensor._map_publisher = SimpleNamespace, Mock()
+    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "running"
+    assert bundle.dispatch(sensor.PREFIX, {"action": "refresh"})["state"] == "ready"
+    wait_for(lambda: sensor._points("lab")[0] == struct.pack("<fff", 4, 5, 6))
+    assert fetch.call_count == 1
+
+    assert control("start_mapping", map_name="hall")["status"] == "mapping"
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = False
+    wait_for(lambda: control("tag_place", name="door").get("status") == "tagged")
+
+
+@pytest.fixture
+def mcp_http(vmr_sensor):
+    bundle = DriverBundle([vmr_sensor])
+    handler = make_handler(lambda: bundle, "helios", "rokae-helios-driver")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        def call(action, *, tool_name="controlled_spatial", **args):
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": tool_name, "arguments": {"action": action, **args}}}
+            request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps(rpc).encode())
+            with urlopen(request, timeout=12) as response:
+                return json.loads(json.load(response)["result"]["content"][0]["text"])
+        try:
+            yield call, handler
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_vmr_navigation_receives_results_for_consecutive_goals(vmr_sensor, mcp_http, acp_posts):
+    sdk = vmr_sensor._sdk
+    with (sdk / "py_client_common.py").open("a") as source:
+        source.write("""
+import sys
+def init_client(config):
+    global nav_results_registered
+    nav_results_registered = "nav" in sys.modules
+    return True
+""")
+    nav = sdk / "nav.py"
+    nav.write_text("import py_client_common as rpc\n" + nav.read_text().replace(
+        "if x==1:", "if x in (1, 6) and rpc.nav_results_registered:"))
+
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    for x in (1, 6):
+        accepted = call("navigate_to_pose", x=x, y=0, yaw=0)
+        _, completion = acp_posts.get(timeout=4)
+        assert (completion["action_id"], completion["status"]) == (accepted["action_id"], "completed")
+    assert acp_posts.empty()
+
+
+def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    call, handler = mcp_http
+    assert call("start")["state"] == "ready"
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    terminal, writing, release = threading.Event(), threading.Event(), threading.Event()
+    finish, send = vmr_sensor._finish_navigation, handler.send_json
+    def finished(result):
+        finish(result)
+        terminal.set()
+    def send_after_release(self, status, payload):
+        writing.set()
+        assert release.wait(5)
+        send(self, status, payload)
+    monkeypatch.setattr(vmr_sensor, "_finish_navigation", finished)
+    monkeypatch.setattr(handler, "send_json", send_after_release)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(call, "navigate_to_pose", x=1, y=0, yaw=0)
+        try:
+            assert writing.wait(4) and terminal.wait(4)
+            # Drain callbacks already scheduled while the response is held.
+            vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
+            assert acp_posts.empty()
+        finally:
+            release.set()
+        action_id = reply.result(timeout=4)["action_id"]
+    path, payload = acp_posts.get(timeout=4)
+    assert (path, payload["action_id"], payload["status"]) == ("/api/acp/complete", action_id, "completed")
+    assert acp_posts.empty()
+
+
+def test_failed_mcp_write_does_not_publish_navigation(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    from http.client import RemoteDisconnected
+    call, handler = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    finished = threading.Event()
+    original = vmr_sensor._finish_navigation
+    def finish(result):
+        original(result)
+        finished.set()
+    def broken_write(self, status, payload):
+        raise BrokenPipeError("MCP client disconnected")
+    monkeypatch.setattr(vmr_sensor, "_finish_navigation", finish)
+    monkeypatch.setattr(handler, "send_json", broken_write)
+    with pytest.raises(RemoteDisconnected):
+        call("navigate_to_pose", x=1, y=0, yaw=0)
+    assert finished.wait(4)
+    vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
+    assert acp_posts.empty()
+
+
+def test_sdk_output_and_startup_error(vmr_sensor, capfd):
+    sensor = vmr_sensor
+    (sensor._sdk / "py_client_common.py").write_text("""import os
+class ClientConfig: pass
+def init_client(config):
+    os.write(1, b'vendor telemetry stdout\\n')
+    os.write(2, b'vendor telemetry stderr\\n')
+    raise RuntimeError('map service is offline\\n' + 'x' * 300 + 'tail')
+""")
+    bundle = DriverBundle([sensor])
+    bundle.dispatch("controlled_spatial", {"action": "start"})
+    wait_for(lambda: sensor.payload()["state"] == "unavailable")
+    assert bundle.dispatch(sensor.PREFIX, {"action": "info"})["startup_error"] == "map service is offline\n" + "x" * 300 + "tail"
+    out, err = capfd.readouterr()
+    assert r"map service is offline\n" in out and "tail" not in out
+    assert "vendor telemetry" not in out + err
+
+
+def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    assert bundle.dispatch(sensor.PREFIX, {"action": "record_cloud", "map_name": "survey"})["status"] == "recording"
+    wait_for(lambda: bool(sensor.voxels))
+    sensor._process.kill()
+    sensor._process.wait(timeout=3)
+    assert "error" in bundle.dispatch(sensor.PREFIX, {"action": "stop"})
+    assert sensor.recording is None and sensor._process is None
+    with sensor.cloud_path("survey").open("rb") as cloud:
+        assert read_pcd(cloud)
+    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["recording"] is False
+
+
+def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    commands = Mock(wraps=vmr_sensor.command)
+    monkeypatch.setattr(vmr_sensor, "command", commands)
+    origin = {"x": 0, "y": 0, "yaw": 0}
+    for missing in origin:
+        partial = {k: v for k, v in origin.items() if k != missing}
+        assert "requires x, y and yaw" in control("navigate_to_pose", **partial)["error"]
+    assert "requires x, y and yaw" in control("navigate_to_pose")["error"]
+    assert not any(call.args[0] == "navigate" for call in commands.call_args_list)
+    assert control("navigate_to_pose", **origin)["target_pose"] == origin
+    assert control("stop_nav") == {"status": "stopped"}
+    assert acp_posts.get(timeout=4)[1]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("stall_timeout", [.1, 90], ids=["stall", "operator-stop"])
+def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor, mcp_http, acp_posts, stall_timeout):
+    sdk_nav = vmr_sensor._sdk / "nav.py"
+    sdk_nav.write_text(sdk_nav.read_text().replace(" def cancel():", " def cancel():\n  if x==5: return"))
+    call, _ = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    first = call("navigate_to_pose", x=5, y=0, yaw=0, stall_timeout=stall_timeout)
+    if stall_timeout == 90:
+        assert "outcome unknown" in call("stop_nav")["error"]
+    _, completion = acp_posts.get(timeout=15)
+    assert (completion["action_id"], completion["status"]) == (first["action_id"], "error")
+    assert completion["result"]["outcome_unknown"] is True
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert "outcome unknown" in call("stop_nav")["error"]
+    call("stop")
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    assert "outcome unknown" in call("navigate_to_pose", x=1, y=0, yaw=0)["error"]
+    assert acp_posts.empty()
+
+    assert call("stop_nav", confirm_inactive=True) == {"status": "stopped", "confirmed_by": "operator"}
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    second = call("navigate_to_pose", x=1, y=0, yaw=0)
+    _, completion = acp_posts.get(timeout=4)
+    assert (completion["action_id"], completion["status"]) == (second["action_id"], "completed")
+
+
+def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
+    sensor = vmr_sensor
+    control, _ = mcp_http
+    def outcome(accepted, expected):
+        path, body = acp_posts.get(timeout=4)
+        assert path == "/api/acp/complete"
+        assert (body["tool"], body["action_id"], body["status"]) == ("controlled_spatial", accepted["action_id"], expected)
+        return body["result"]
+    assert control("start") == {"state": "ready"}
+    wait_for(lambda: sensor.payload()["state"] == "online")
+    assert control("tag_place", name="station")["pose"] == {"x": 0, "y": 0, "yaw": 0}
+    for args in ({"speed": .5}, {"mode": 1}):
+        assert "error" in control("navigate_to_tag", tag_name="station", **args)
+    first = control("navigate_to_tag", tag_name="station", mode=0)
+    assert first["target"] == "station"
+    assert control("pause_nav") == {"status": "paused"}
+    assert acp_posts.empty()
+    assert control("resume_nav") == {"status": "resumed"}
+    assert control("stop_nav") == {"status": "stopped"}
+    outcome(first, "cancelled")
+    second = control("navigate_to_pose", x=1, y=0, yaw=0)
+    assert second["target_pose"] == {"x": 1, "y": 0, "yaw": 0}
+    assert outcome(second, "completed")["pose"]["x"] == 0
+    failed = control("navigate_to_pose", x=3, y=0, yaw=0)
+    assert outcome(failed, "error")["error"] == "no route"
+    stuck = control("navigate_to_pose", x=2, y=0, yaw=0, stall_timeout=.1)
+    assert "stall_timeout" in outcome(stuck, "error")["error"]
+    old = control("navigate_to_pose", x=2, y=0, yaw=0)
+    new = control("navigate_to_pose", x=1, y=0, yaw=0)
+    outcome(old, "cancelled")
+    outcome(new, "completed")
+    live = control("navigate_to_pose", x=2, y=0, yaw=0)
+    sensor._process.kill()
+    sensor._process.wait(timeout=3)
+    sensor._tick()
+    outcome(live, "error")
+    assert acp_posts.empty()
+
+def test_same_workflow_with_g1_and_helios_bindings(g1_spatial, vmr_sensor, tmp_path, monkeypatch):
+    from unitree.g1.controlled_spatial_map import ControlledSpatialMapPlugin
+    monkeypatch.setitem(sys.modules, "unitree_sdk2py.core.channel", Mock())
+    sdk = Mock()
+    sdk.start_mapping.return_value = sdk.stop_mapping.return_value = sdk.init_pose.return_value = {"code": 0}
+    g1 = g1_spatial({"native_slam_db_path": str(tmp_path / "g1.db")}, "g1", None, None, smart_motion=sdk)
+    g1_view = ControlledSpatialMapPlugin.__new__(ControlledSpatialMapPlugin)
+    g1_view._isolated, g1_view._db, g1_view._map_node = False, g1._db, Mock()
+    g1_view._cloud_dir, g1_view._map_topic = str(tmp_path), "/g1/controlled_spatial/map"
+    g1._wait_for_localization = lambda **_: True
+    helios = DriverBundle([vmr_sensor])
+    mock_cloud = struct.pack("<fff", 1, 2, 3)
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda *_: ("pcd", mock_cloud))
+    workflow = [
+        ("controlled_spatial", {"action": "start_mapping", "map_name": "lab1"}, "status", "mapping"),
+        ("controlled_spatial", {"action": "tag_place", "name": "desk"}, "status", "tagged"),
+        ("controlled_spatial", {"action": "list_tags"}, "map", "lab1"),
+        ("controlled_spatial", {"action": "stop_mapping"}, "status", "stopped"),
+        ("controlled_spatial", {"action": "load_map", "map_name": "lab1"}, "status", "loaded"),
+        ("controlled_spatial_map", {"action": "list_maps"}, "map_count", None),
+        ("controlled_spatial", {"action": "untag_place", "name": "desk"}, "status", "deleted"),
+    ]
+    try:
+        for bundle in (DriverBundle([g1, g1_view]), helios):
+            for tool, arguments, key, expected in workflow:
+                result = bundle.dispatch(tool, arguments)
+                if expected is None:
+                    assert result[key] >= 1 and any(m["name"] == "lab1" for m in result["maps"])
+                else:
+                    assert result[key] == expected, result
+                if arguments["action"] == "start_mapping":
+                    if bundle is helios:
+                        wait_for(lambda: vmr_sensor.command("pose")["pose"])
+                    else:
+                        g1._on_slam_info(SimpleNamespace(data=json.dumps({"type": "mapping_info",
+                            "data": {"currentPose": {"x": 0, "y": 0}}})))
+    finally:
+        g1._db._conn.close()
