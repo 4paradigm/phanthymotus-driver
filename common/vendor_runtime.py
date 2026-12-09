@@ -239,10 +239,20 @@ class DriverBundle:
         registered the pending action; an immediate failure otherwise races the
         dispatch response and the completion is lost.
         """
+        self._notify_response_hook(action_id, "response_sent")
+
+    def action_response_failed(self, action_id):
+        """Report write failure to strict markers, preserving older marker behavior."""
+        if getattr(type(action_id), "requires_response_delivery", False):
+            self._notify_response_hook(action_id, "response_failed")
+        else:
+            self.action_response_sent(action_id)
+
+    def _notify_response_hook(self, action_id, name):
         if not action_id:
             return
         for plugin in self.plugins:
-            hook = getattr(plugin, "response_sent", None)
+            hook = getattr(plugin, name, None)
             if hook is None:
                 continue
             try:
@@ -331,9 +341,11 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     else:
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                        finally:
-                            # Notify even if writing the response failed; the
-                            # card decides what an unconfirmed reply means.
+                        except Exception:
+                            for value in marked:
+                                bundle.action_response_failed(value)
+                            raise
+                        else:
                             for value in marked:
                                 bundle.action_response_sent(value)
                 else:

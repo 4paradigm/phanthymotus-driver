@@ -79,6 +79,15 @@ class ActionResponseHookTests(unittest.TestCase):
 
         DriverBundle([Bad()]).action_response_sent("aid")  # must not raise
 
+    def test_failed_write_preserves_the_legacy_response_hook(self):
+        from common.snapshot_archive import AdmittedAction
+
+        plugin = SimpleNamespace(response_sent=Mock(), response_failed=Mock())
+        action_id = AdmittedAction("recording")
+        DriverBundle([plugin]).action_response_failed(action_id)
+        plugin.response_sent.assert_called_once_with(action_id)
+        plugin.response_failed.assert_not_called()
+
     def test_empty_action_id_is_ignored(self):
         class WithHook:
             def __init__(self):

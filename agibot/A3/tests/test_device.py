@@ -2269,7 +2269,11 @@ class RpcDispatchTests(unittest.TestCase):
             self.assertEqual(accepted["state"], "playing")
             self.assertEqual(accepted["expected_duration_s"], 2.5)
             self.assertEqual(accepted["completion_source"], "resource_duration_estimate")
-            self.assertEqual(timer_class.call_args.args[0], 2.5)
+            timer_class.assert_not_called()
+            face.response_sent(str(accepted["action_id"]))
+            timer_class.assert_not_called()
+            face.response_sent(accepted["action_id"])
+            self.assertAlmostEqual(timer_class.call_args.args[0], 2.5, delta=0.25)
             timer_class.return_value.start.assert_called_once_with()
             self.assertEqual(face.dispatch("play", {"e_id": 16})["code"], "BUSY")
             self.assertEqual(len(self.nodes.face_play_pub.published), 1)
@@ -2290,25 +2294,76 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["ResourceService"] = {"resources": [
             {"resource_path": path, "duration": 2000},
         ]}
-        with patch.object(device.threading, "Timer") as timer_class, \
-                patch.object(device, "_notify_async") as notify_cancel, patch.object(device, "_acp_notify") as notify:
+        with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
             playing = face.dispatch("play", {"expression": path})
+            face.response_sent(playing["action_id"])
             publisher = self.nodes.face_play_pub
             publisher.matched_subscribers = 0
             self.assertEqual(face.dispatch("cancel", {})["code"], "NO_SUBSCRIBER")
             timer_class.return_value.cancel.assert_not_called()
-            notify_cancel.assert_not_called()
+            notify.assert_not_called()
 
             publisher.matched_subscribers = 1
             cancelled = face.dispatch("cancel", {})
             self.assertEqual(cancelled["state"], "published")
             self.assertEqual(cancelled["cancelled_action_id"], playing["action_id"])
             timer_class.return_value.cancel.assert_called_once_with()
-            notify_cancel.assert_called_once_with(playing["action_id"], "cancelled",
-                                                  {"reason": "cancelled_by_request"}, "face_play")
-            timer_class.call_args.args[1](*timer_class.call_args.kwargs["args"])
             notify.assert_not_called()
+            timer_class.call_args.args[1](*timer_class.call_args.kwargs["args"])
+            notify.assert_called_once_with(playing["action_id"], "cancelled",
+                                           {"reason": "cancelled_by_request"}, "face_play")
             self.assertNotIn("cancelled_action_id", face.dispatch("cancel", {}))
+
+    def test_face_play_waits_for_the_mcp_writer_before_reporting_early_cancellation(self):
+        from common.vendor_runtime import make_handler
+
+        face = find_plugin(self.plugins, "face_play")
+        bundle = DriverBundle([face])
+        path = "/emoticons/smile.mp4"
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_path": path, "duration": 1},
+        ]}
+        handler_type = make_handler(lambda: bundle, "test", "test-driver")
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "face_play", "arguments": {
+                               "action": "play", "expression": path}}}).encode()
+        for fail in (False, True):
+            with self.subTest(failed_response=fail), patch.object(device.threading, "Timer") as timer_class, \
+                    patch.object(device, "_acp_notify") as notify:
+                handler = handler_type.__new__(handler_type)
+                handler.path = "/mcp"
+                handler.headers = {"Content-Length": str(len(body))}
+                handler.rfile = BytesIO(body)
+                admissions = []
+
+                def send_json(status, reply):
+                    if "result" not in reply:
+                        return
+                    result = json.loads(reply["result"]["content"][0]["text"])
+                    admissions.append(result["action_id"])
+                    # Simulate another request cancelling while the play reply is still being written.
+                    cancel = face.dispatch("cancel", {})
+                    self.assertEqual(cancel["cancelled_action_id"], result["action_id"])
+                    timer_class.assert_not_called()
+                    notify.assert_not_called()
+                    if fail:
+                        raise BrokenPipeError("test client disconnected")
+
+                handler.send_json = send_json
+                handler.do_POST()
+                self.assertEqual(len(admissions), 1)
+                if fail:
+                    timer_class.assert_not_called()
+                    notify.assert_not_called()
+                    self.assertIsNone(face._active_play)
+                else:
+                    timer_class.return_value.start.assert_called_once_with()
+                    callback = timer_class.call_args.args[1]
+                    args = timer_class.call_args.kwargs["args"]
+                    callback(*args)
+                    callback(*args)
+                    notify.assert_called_once_with(admissions[0], "cancelled",
+                                                   {"reason": "cancelled_by_request"}, "face_play")
 
     def test_face_play_uses_options_from_native_resource_list(self):
         bundle = DriverBundle(self.plugins)

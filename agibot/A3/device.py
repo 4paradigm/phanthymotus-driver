@@ -4550,6 +4550,22 @@ class InteractionPlugin:
         raise ValueError(f"interaction: unknown action {action!r}")
 
 
+class _FacePlayActionId(str):
+    __slots__ = ()
+    response_mark = "face_play_admitted"
+    requires_response_delivery = True
+
+
+@dataclass
+class _FacePlayback:
+    action_id: str
+    completion_at: float
+    detail: dict
+    report_after: float | None = None
+    cancel_reason: str | None = None
+    timer: threading.Timer | None = None
+
+
 class FacePlayPlugin:
     """face_play 卡片：表情播放 + 表情资源列表。
 
@@ -4662,12 +4678,50 @@ class FacePlayPlugin:
             return math.ceil(duration * repeat)
         return None
 
-    def _finish_play(self, action_id, result):
+    def response_sent(self, action_id):
+        if not isinstance(action_id, _FacePlayActionId):
+            return
         with self._play_lock:
-            if self._active_play is None or self._active_play[0] != action_id:
+            playback = self._active_play
+            if playback is None or playback.action_id != action_id or playback.report_after is not None:
+                return
+            # The write precedes Agent Core's registration. Keep a short grace period
+            # after it, including when cancel arrived while the reply was being written.
+            playback.report_after = time.monotonic() + 1.0
+            self._schedule_play_report(playback)
+
+    def response_failed(self, action_id):
+        if not isinstance(action_id, _FacePlayActionId):
+            return
+        with self._play_lock:
+            playback = self._active_play
+            if playback is not None and playback.action_id == action_id and playback.report_after is None:
+                self._active_play = None
+
+    def _schedule_play_report(self, playback):
+        """Arm the terminal report after the admission response. Caller holds the lock."""
+        if playback.report_after is None:
+            return
+        if playback.timer is not None:
+            playback.timer.cancel()
+        deadline = playback.report_after
+        if playback.cancel_reason is None:
+            deadline = max(deadline, playback.completion_at)
+        playback.timer = threading.Timer(max(0.0, deadline - time.monotonic()),
+                                         self._finish_play, args=(playback.action_id,))
+        playback.timer.daemon = True
+        playback.timer.start()
+
+    def _finish_play(self, action_id):
+        with self._play_lock:
+            playback = self._active_play
+            if playback is None or playback.action_id != action_id or playback.report_after is None:
                 return
             self._active_play = None
-        _acp_notify(action_id, "completed", result, "face_play")
+        if playback.cancel_reason is None:
+            _acp_notify(action_id, "completed", playback.detail, "face_play")
+        else:
+            _acp_notify(action_id, "cancelled", {"reason": playback.cancel_reason}, "face_play")
 
     def start(self):
         pass
@@ -4685,15 +4739,12 @@ class FacePlayPlugin:
             rejected = self._publish(payload)
             if rejected:
                 return rejected
-            self._active_play = None
-            if active is not None:
-                action_id, timer = active
-                timer.cancel()
-        result = {"state": "published", "is_stop": True}
-        if active is not None:
-            result["cancelled_action_id"] = action_id
-            _notify_async(action_id, "cancelled", {"reason": reason}, "face_play")
-        return result
+            result = {"state": "published", "is_stop": True}
+            if active is not None and active.cancel_reason is None:
+                active.cancel_reason = reason
+                result["cancelled_action_id"] = active.action_id
+                self._schedule_play_report(active)
+            return result
 
     def _publish(self, payload):
         publisher = self.nodes.face_play_pub
@@ -4746,13 +4797,8 @@ class FacePlayPlugin:
                 action_id = f"face_play_{uuid4().hex[:8]}"
                 detail = {"e_path": e_path, "e_id": payload["e_id"], "repeat": payload["repeat"],
                           "duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
-                # Very short animations still need time for Agent Core to register the action.
-                timer = threading.Timer(max(duration_ms / 1000.0, 1.0),
-                                        self._finish_play, args=(action_id, detail))
-                timer.daemon = True
-                self._active_play = (action_id, timer)
-                timer.start()
-            return {"state": "playing", "action_id": action_id,
+                self._active_play = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
+            return {"state": "playing", "action_id": _FacePlayActionId(action_id),
                     "expected_duration_s": duration_ms / 1000.0, **detail, **payload}
         if action == "cancel":
             return self._cancel("cancelled_by_request")
