@@ -114,8 +114,6 @@ class ArmMovePointPlugin:
             return {"state": "error", "code": "CONFIRMATION_REQUIRED"}
         if self.cfg.get("allow_motion") is not True:
             raise RuntimeError("staged motion is not enabled")
-        if self.cfg["collision"].get("enabled", True) is not True:
-            raise RuntimeError("live motion requires collision.enabled: true")
         if action == "move":
             target = [_finite(args.get(axis), axis) for axis in "xyz"]
             if any(not lo <= value <= hi for lo, value, hi in zip(
@@ -210,6 +208,9 @@ class ArmMovePointPlugin:
 
     @contextmanager
     def _monitor(self, request):
+        if request["collision"].get("enabled", True) is False:
+            yield lambda _joints, _lifting: None
+            return
         with subprocess.Popen(self._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as proc:
             def send(payload):

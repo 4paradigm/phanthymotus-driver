@@ -195,13 +195,14 @@ def main():
     request = json.loads(sys.stdin.readline())
     if request.get("mode") == "monitor":
         try:
-            if not collision_enabled(request["collision"]):
-                raise ValueError("live motion requires collision.enabled: true")
-            checker = _collision(request)
+            checker = _collision(request) if collision_enabled(request["collision"]) else None
         except (ValueError, RuntimeError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
             return
         for line in sys.stdin:
+            if checker is None:
+                print(json.dumps({"collision_check": "disabled"}), flush=True)
+                continue
             reply = {"clear": True}
             try:
                 state = json.loads(line)
