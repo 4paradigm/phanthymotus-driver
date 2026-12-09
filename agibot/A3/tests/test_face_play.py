@@ -80,7 +80,13 @@ EFFECTS = {
     "on_idle": {"cancel": True},
 }
 
+FULL_EFFECTS = {**EFFECTS,
+                "on_hearing": {"e_path": "/emo/listen", "repeat": 1},
+                "on_speaking": {"e_path": "/emo/speak", "repeat": 0}}
+
 SHOW_WAKE = ("show", "/emo/wake", None, 1)
+SHOW_LISTEN = ("show", "/emo/listen", None, 1)
+SHOW_SPEAK = ("show", "/emo/speak", None, 0)
 SHOW_THINK = ("show", "/emo/think", None, 0)
 SHOW_ERROR = ("show", "/emo/error", None, 1)
 CLEAR = ("clear",)
@@ -103,7 +109,7 @@ class ArbiterCase(unittest.TestCase):
 class ConfigTests(ArbiterCase):
     def test_rejects_unknown_hook(self):
         with self.assertRaises(ValueError):
-            self.make(effects={"on_hearing": {"e_path": "/x"}})
+            self.make(effects={"on_dancing": {"e_path": "/x"}})
 
     def test_rejects_non_mapping(self):
         with self.assertRaises(ValueError):
@@ -146,7 +152,7 @@ class StateHookTests(ArbiterCase):
 
     def test_unknown_hook_raises(self):
         with self.assertRaises(ValueError):
-            self.make().on_hook("on_hearing")
+            self.make().on_hook("on_dancing")
 
     def test_placeholder_path_is_unbound(self):
         arbiter = self.make(effects={"on_kws_wakeup": {"e_path": "", "repeat": 1}})
@@ -161,14 +167,14 @@ class StateHookTests(ArbiterCase):
             arbiter.on_hook(hook_id)
         self.assertEqual(self.standing_calls, 0)
         self.assertEqual(self.screen.calls, [])
-        self.assertEqual(arbiter.info()["skipped"], 4)
+        self.assertEqual(arbiter.info()["skipped"], len(FaceArbiter.HOOKS))
 
     def test_not_standing_skips_state_hooks(self):
         arbiter = self.make(standing=False)
         for hook_id in FaceArbiter.STATE_HOOKS:
             self.assertEqual(arbiter.on_hook(hook_id), {"state": "skipped"})
         self.assertEqual(self.screen.calls, [])
-        self.assertEqual(arbiter.info()["skipped"], 3)
+        self.assertEqual(arbiter.info()["skipped"], len(FaceArbiter.STATE_HOOKS))
         self.assertFalse(arbiter.info()["manual"])
 
     def test_same_hook_throttled_within_half_second(self):
@@ -356,6 +362,71 @@ class ScreenRejectionTests(ArbiterCase):
         self.assertTrue(arbiter.info()["screen_owned"])
 
 
+class HearingAndSpeakingTests(ArbiterCase):
+    def test_full_turn(self):
+        # 开口 → 思考 → 说话 → 说话期间回合结束 → 说完交回原厂。
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.on_hook("on_hearing")
+        arbiter.on_hook("on_thinking")
+        arbiter.speaking_started()
+        self.assertEqual(arbiter.on_hook("on_idle"), {"state": "skipped"})
+        self.assertEqual(arbiter.info()["showing"], "on_speaking")
+        out = arbiter.speaking_ended()
+        self.assertTrue(out["is_stop"])
+        self.assertEqual(self.screen.calls, [SHOW_LISTEN, SHOW_THINK, SHOW_SPEAK, CLEAR])
+        self.assertFalse(arbiter.info()["screen_owned"])
+
+    def test_hearing_ignored_while_thinking_or_speaking(self):
+        # 机器人自己的声音、思考中的补充都会触发 VAD，不能把脸切成聆听。
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.on_hook("on_thinking")
+        self.assertEqual(arbiter.on_hook("on_hearing"), {"state": "skipped"})
+        arbiter.speaking_started()
+        self.clock.advance(1)
+        self.assertEqual(arbiter.on_hook("on_hearing"), {"state": "skipped"})
+        self.assertEqual(self.screen.calls, [SHOW_THINK, SHOW_SPEAK])
+
+    def test_hearing_after_turn_end_plays_again(self):
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.on_hook("on_thinking")
+        arbiter.on_hook("on_idle")
+        arbiter.on_hook("on_hearing")
+        self.assertEqual(self.screen.calls, [SHOW_THINK, CLEAR, SHOW_LISTEN])
+
+    def test_consecutive_sentences_keep_speaking_face(self):
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.speaking_started()
+        self.clock.advance(2)
+        self.assertEqual(arbiter.speaking_started(), {"state": "skipped"})
+        self.assertEqual(self.screen.calls, [SHOW_SPEAK])
+
+    def test_speaking_end_leaves_other_faces_alone(self):
+        # 说话中途报错：报错表情接管，说话结束不能把它清掉。
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.speaking_started()
+        arbiter.on_hook("on_error")
+        self.assertEqual(arbiter.speaking_ended(), {"state": "skipped"})
+        self.assertEqual(self.screen.calls, [SHOW_SPEAK, SHOW_ERROR])
+
+    def test_speaking_respects_manual_and_standing(self):
+        arbiter = self.make(effects=FULL_EFFECTS)
+        arbiter.manual_play("/emo/manual", None, 1)
+        self.assertEqual(arbiter.speaking_started(), {"state": "skipped"})
+        self.assertEqual(arbiter.speaking_ended(), {"state": "skipped"})
+        arbiter = self.make(effects=FULL_EFFECTS, standing=False)
+        self.assertEqual(arbiter.speaking_started(), {"state": "skipped"})
+        self.assertEqual(self.screen.calls, [])
+
+    def test_unbound_speaking_is_noop(self):
+        arbiter = self.make(effects=EFFECTS)
+        arbiter.on_hook("on_thinking")
+        self.assertEqual(arbiter.speaking_started(), {"state": "skipped"})
+        # 说话没绑表情时，回合结束照常交回思考表情。
+        arbiter.on_hook("on_idle")
+        self.assertEqual(self.screen.calls, [SHOW_THINK, CLEAR])
+        self.assertEqual(self.standing_calls, 1)
+
+
 class ConcurrencyTests(unittest.TestCase):
     def test_error_and_turn_end_never_interleave(self):
         # agent-core 用两个 create_task 并发发出 on_error 与 on_idle，驱动在两个
@@ -469,6 +540,21 @@ class SkillPilotFaceScreenTests(unittest.TestCase):
         self.rpc.reject = None
         self.screen.clear()
         self.assertEqual(self.rpc.calls[1:], [("play", "/emo/think", -1, 1, 440), ("stop", 440)])
+
+    def test_idle_clip_replaces_loop_instead_of_resending(self):
+        # 配了原厂默认动画：收尾直接切过去（换文件立即替换），不等循环播完当前一遍。
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/factory_idle")
+        screen.show("/emo/think", None, 0)
+        out = screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("play", "/emo/factory_idle", -1, 1, 440), ("stop", 440)])
+        self.assertTrue(out["loop_ended"])
+        self.assertFalse(screen.loop_active)
+
+    def test_idle_clip_not_used_for_one_shot(self):
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/factory_idle")
+        screen.show("/emo/wake", None, 1)
+        screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("stop", 440)])
 
     def test_rejected_stop_after_resend_retries_stop_only(self):
         self.screen.show("/emo/think", None, 0)

@@ -4559,7 +4559,29 @@ class TtsPlugin:
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
         self._terminal_event = None
+        # 说话开始/结束通知（face_play 用）：只算 speak，不算 play_media。
+        self._speech_listeners = []
+        self._speaking_action_id = None
+        self._speaking_notified = False
         self._subscribe_playback_events()
+
+    def add_speech_listener(self, callback):
+        """callback(started: bool)：speak 开始 True，播完 / 被打断 / 被顶替为非 speak 时 False。"""
+        self._speech_listeners.append(callback)
+
+    def _notify_speaking(self):
+        """锁外调用：按当前是否有 speak 在播，向监听者报告变化（同一状态不重复报）。"""
+        with self._play_lock:
+            speaking = (self._play_action_id is not None
+                        and self._play_action_id == self._speaking_action_id)
+            if speaking == self._speaking_notified:
+                return
+            self._speaking_notified = speaking
+        for callback in list(self._speech_listeners):
+            try:
+                callback(speaking)
+            except Exception as exc:
+                print(f"[TTS] speech listener failed: {exc}", flush=True)
 
     def _subscribe_playback_events(self):
         try:
@@ -4640,6 +4662,7 @@ class TtsPlugin:
                 self.nodes.rpc.stop_tts_trace_id(prior[1] or "")
             except Exception:
                 pass
+        self._notify_speaking()
 
     def _audio_state(self, response, trace_id):
         """Return the normalized state, vendor value, and error detail."""
@@ -4758,6 +4781,7 @@ class TtsPlugin:
             if self._play_action_id != action_id:
                 return  # 已被取消/顶替，终态由对方回报
             self._play_action_id = None
+        self._notify_speaking()
         _acp_notify(action_id, status, result, "tts")
 
     @staticmethod
@@ -4774,6 +4798,7 @@ class TtsPlugin:
         # 互相顶掉对方的 id。
         action_id = f"tts_{action}_{uuid4().hex[:8]}"
         self._play_action_id = action_id
+        self._speaking_action_id = action_id if action == "speak" else None
         self._terminal_event = None
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
@@ -4786,6 +4811,13 @@ class TtsPlugin:
                 "trace_id": trace_id, **detail}
 
     def dispatch(self, action, args):
+        try:
+            return self._dispatch(action, args)
+        finally:
+            # speak / play_media / stop 都可能改变「是否在说话」，统一在锁外报告。
+            self._notify_speaking()
+
+    def _dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
@@ -5088,21 +5120,63 @@ class FacePlayPlugin:
     - play / cancel：MDU :52893 SkillPilotService/PlayEmoticon、StopEmoticon
       （开发指南 v3.3）。v3.2 的 /skill/pilot/face/play ROS 2 话题在量产机上没有
       接收端（MDU skillpilot 只开了 mqtt 后端），不再使用。
-    - x-hooks：agent-core 在唤醒 / 思考 / 报错 / 回合结束时调内部动作 effect，
-      按 config.yaml 的 plugins.face_play.effects 播放；默认全空，行为不变。
+    - x-hooks：agent-core 在唤醒 / 思考 / 报错 / 回合结束时、perception 在有人
+      开口时（on_hearing）调内部动作 effect，按 config.yaml 的
+      plugins.face_play.effects 播放；默认全空，行为不变。
+    - 说话：同一驱动的 tts 卡在 speak 开始、结束时调 on_speech（不经 agent-core），
+      按 effects.on_speaking 播放；结束后等 speech_end_grace_sec，免得一段话分
+      几句播时脸在句间闪回原厂。
+    - idle_e_path（可选）：机器人平时的原厂画面文件；收尾循环表情时直接切过去。
 
     谁能占屏、何时交回原厂由 face_play.FaceArbiter 决定，固件细节在
     face_play.SkillPilotFaceScreen 里；本类只做 schema、参数校验和站立检查。
     """
 
+    SPEECH_END_GRACE_SEC = 1.0
+
     def __init__(self, nodes):
         from face_play import FaceArbiter, SkillPilotFaceScreen
         self.nodes = nodes
         config = nodes.config.get("plugins", {}).get("face_play", {}) or {}
-        self.screen = SkillPilotFaceScreen(nodes.rpc)
+        idle_e_path = config.get("idle_e_path") or None
+        if idle_e_path is not None and not isinstance(idle_e_path, str):
+            raise ValueError("plugins.face_play.idle_e_path 必须是字符串")
+        self.speech_end_grace_sec = max(
+            float(config.get("speech_end_grace_sec", self.SPEECH_END_GRACE_SEC)), 0.0)
+        self.screen = SkillPilotFaceScreen(nodes.rpc, idle_e_path=idle_e_path)
         self.arbiter = FaceArbiter.from_config(
             self.screen, config,
             standing=lambda: _motion_gate(nodes.rpc, "face_play") is None)
+        # TTS 事件按到达顺序在独立线程里处理：屏幕 RPC 不能卡住 TTS 的 worker。
+        self._speech_events = queue.Queue()
+        threading.Thread(target=self._speech_loop, name="face_play-speech", daemon=True).start()
+
+    def on_speech(self, started: bool):
+        """tts 卡回调：True = 开始播报，False = 播完 / 被打断。"""
+        self._speech_events.put(bool(started))
+
+    def _speech_loop(self):
+        end_due = None  # 说完后的收尾时刻（monotonic）；期间又开口就取消
+        while True:
+            timeout = None if end_due is None else max(end_due - time.monotonic(), 0.0)
+            try:
+                started = self._speech_events.get(timeout=timeout)
+            except queue.Empty:
+                end_due = None
+                self._speech_call(self.arbiter.speaking_ended)
+                continue
+            if started:
+                end_due = None
+                self._speech_call(self.arbiter.speaking_started)
+            else:
+                end_due = time.monotonic() + self.speech_end_grace_sec
+
+    @staticmethod
+    def _speech_call(fn):
+        try:
+            fn()
+        except Exception as exc:  # 机器人拒绝或网络失败：记日志，不影响 TTS
+            print(f"[face_play] speech face update failed: {exc}", flush=True)
 
     def get_tool(self):
         schema = action_schema(
@@ -6812,6 +6886,8 @@ def build_plugins(config, namespace, ros2):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play"):
         plugins["face_play"] = FacePlayPlugin(nodes)
+        if "tts" in plugins:
+            plugins["tts"].add_speech_listener(plugins["face_play"].on_speech)
     if enabled("skill_play"):
         plugins["skill_play"] = SkillPlayPlugin(nodes)
     # --- advanced modules, config-gated (like X2's slam) ---

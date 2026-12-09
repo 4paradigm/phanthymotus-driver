@@ -40,12 +40,18 @@ class SkillPilotFaceScreen:
     单次表情只调 ``StopEmoticon``，它自己会播完；屏幕空出来后再重发会多播一遍。
     顺序不能反：先 Stop 的话，Stop 生效的固件上屏幕已空，重发会再播一遍。
 
+    ``idle_e_path``（可选）：机器人平时的原厂画面文件（例如关语音时的
+    ``current_style/disable_voice``）。配了以后，收尾循环表情时直接播它
+    ``repeat=1``：换文件会立刻替换循环，播完接上的原厂画面就是同一个动画，
+    不用等循环的当前一遍播完（拟人风片段 9–10 s）。没配时按上面的重发收尾。
+
     ``rpc`` 需要提供 ``play_emoticon(e_path, e_id, repeat, priority)`` 和
     ``stop_emoticon(priority)``（device.py 的 ``A3Rpc``），拒绝时抛异常。
     """
 
-    def __init__(self, rpc):
+    def __init__(self, rpc, idle_e_path: str | None = None):
         self.rpc = rpc
+        self.idle_e_path = idle_e_path or None
         # 本卡最后播出、还没收尾的循环表情 {e_path, e_id}。播单次表情时清空：
         # 不同文件会立刻替换循环，同一文件会把循环改成播完即止。
         self._loop: dict | None = None
@@ -64,7 +70,10 @@ class SkillPilotFaceScreen:
     def clear(self) -> dict:
         loop = self._loop
         if loop is not None:
-            self.rpc.play_emoticon(loop["e_path"], loop["e_id"], 1, PRIORITY)
+            if self.idle_e_path:
+                self.rpc.play_emoticon(self.idle_e_path, -1, 1, PRIORITY)
+            else:
+                self.rpc.play_emoticon(loop["e_path"], loop["e_id"], 1, PRIORITY)
             # 重发成功就清掉记录：后面的 Stop 被拒时，重试只再调 Stop，不再重发。
             self._loop = None
         response = self.rpc.stop_emoticon(PRIORITY)
@@ -88,11 +97,21 @@ class FaceArbiter:
         agent-core 并发发出同一轮的 ``on_error`` 和 ``on_idle``，到达顺序不定；
         在锁的保护下两种顺序都能把报错表情完整显示出来。
       - 同一状态钩子 500 ms 内重复只处理一次。
+      - ``on_hearing``（perception 的 VAD 在有人开口时触发）只在屏幕没被思考 /
+        说话表情占着时生效：机器人自己说话的声音、思考中用户的补充都不打断它。
+      - 说话（``speaking_started`` / ``speaking_ended``，由同一驱动的 TTS 卡在
+        播报开始、结束时调用，不经 agent-core）：开始时播 ``on_speaking`` 配置的
+        表情；说话期间到来的 ``on_idle`` 跳过；说完时屏幕还是说话表情就交回原厂。
       - 屏幕调用抛异常时，状态、节流时间戳都不改，异常原样抛给调用方。
     """
 
-    STATE_HOOKS = ("on_kws_wakeup", "on_thinking", "on_error")
+    STATE_HOOKS = ("on_kws_wakeup", "on_hearing", "on_thinking", "on_error")
+    # agent-core / perception 触发的钩子（x-hooks 声明这些）。
     HOOKS = STATE_HOOKS + ("on_idle",)
+    # 驱动内部事件（TTS 卡）对应的 effects 配置键，不经 agent-core。
+    INTERNAL_EFFECTS = ("on_speaking",)
+    # 这些表情占着屏幕时，on_hearing 不生效。
+    BUSY_STATES = ("on_thinking", "on_speaking")
     THROTTLE_SEC = 0.5
     DEFAULT_MANUAL_HOLD_SEC = 10.0
     DEFAULT_ERROR_HOLD_SEC = 3.0
@@ -115,6 +134,7 @@ class FaceArbiter:
         self._skipped = 0
         self._screen_owned = False                # 屏幕上是否有本卡播出、未交回的表情
         self._error_hold_until = 0.0
+        self._showing: str | None = None          # 屏幕上本卡表情对应的状态（hook_id / "manual"）
 
     @classmethod
     def from_config(cls, screen, config: dict | None, **kwargs) -> "FaceArbiter":
@@ -133,7 +153,7 @@ class FaceArbiter:
             raise ValueError("plugins.face_play.effects 必须是 {hook: {e_path, repeat}} 的映射")
         bound = {}
         for hook_id, spec in effects.items():
-            if hook_id not in cls.HOOKS:
+            if hook_id not in cls.HOOKS + cls.INTERNAL_EFFECTS:
                 raise ValueError(f"plugins.face_play.effects 未知状态 {hook_id!r}")
             if not isinstance(spec, dict):
                 raise ValueError(f"plugins.face_play.effects[{hook_id!r}] 必须是 {{e_path, repeat}}")
@@ -169,23 +189,49 @@ class FaceArbiter:
             return self._skip()
         e_path, repeat = effect
         with self._lock:
-            now = self._clock()
-            in_manual = self._manual_until is not None and now <= self._manual_until
-            if in_manual and hook_id != "on_error":
-                # 手动模式仍有效，状态钩子让路；on_error 例外，打断手动模式。
+            if hook_id == "on_hearing" and self._showing in self.BUSY_STATES:
                 self._skipped += 1
                 return {"state": "skipped"}
-            last = self._last_play.get(hook_id)
-            if last is not None and now - last < self.THROTTLE_SEC:
-                self._skipped += 1
+            return self._play_state(hook_id, e_path, repeat)
+
+    def speaking_started(self) -> dict:
+        """TTS 开始播报：播 ``on_speaking`` 表情（循环为宜）。"""
+        effect = self._effects.get("on_speaking")
+        if effect is None or not self._standing():
+            return self._skip()
+        e_path, repeat = effect
+        with self._lock:
+            if self._showing == "on_speaking":
+                return {"state": "skipped"}   # 连续几句话：已经在说话表情上
+            return self._play_state("on_speaking", e_path, repeat)
+
+    def speaking_ended(self) -> dict:
+        """TTS 播报结束：屏幕还是说话表情就交回原厂。"""
+        with self._lock:
+            if self._showing != "on_speaking":
                 return {"state": "skipped"}
-            result = self._screen.show(e_path, None, repeat)
-            self._manual_until = None  # 到期的手动模式，或被报错打断
-            self._last_play[hook_id] = now
-            self._screen_owned = True
-            self._error_hold_until = (now + self.error_hold_sec
-                                      if hook_id == "on_error" else 0.0)
-            return {"state": "playing", "e_path": e_path, "repeat": repeat, **result}
+            return self._release()
+
+    def _play_state(self, hook_id: str, e_path: str, repeat: int) -> dict:
+        """锁内调用：状态表情的共同规则（手动让路、节流、先调屏幕再改状态）。"""
+        now = self._clock()
+        in_manual = self._manual_until is not None and now <= self._manual_until
+        if in_manual and hook_id != "on_error":
+            # 手动模式仍有效，状态表情让路；on_error 例外，打断手动模式。
+            self._skipped += 1
+            return {"state": "skipped"}
+        last = self._last_play.get(hook_id)
+        if last is not None and now - last < self.THROTTLE_SEC:
+            self._skipped += 1
+            return {"state": "skipped"}
+        result = self._screen.show(e_path, None, repeat)
+        self._manual_until = None  # 到期的手动模式，或被报错打断
+        self._last_play[hook_id] = now
+        self._screen_owned = True
+        self._showing = hook_id
+        self._error_hold_until = (now + self.error_hold_sec
+                                  if hook_id == "on_error" else 0.0)
+        return {"state": "playing", "e_path": e_path, "repeat": repeat, **result}
 
     def manual_play(self, e_path: str, e_id: int | None = None, repeat: int = 1) -> dict:
         """手动播放（skill 调 ``play``），之后状态钩子让路。``repeat=0`` 为循环。"""
@@ -196,6 +242,7 @@ class FaceArbiter:
             result = self._screen.show(e_path, e_id, repeat)
             self._manual_until = self._clock() + self.manual_hold_sec * max(repeat, 1)
             self._screen_owned = True
+            self._showing = "manual"
             self._error_hold_until = 0.0
             return {"state": "playing", "e_path": e_path, "repeat": repeat,
                     "mode": "manual", **result}
@@ -211,6 +258,7 @@ class FaceArbiter:
             return {"manual": manual,
                     "skipped": self._skipped,
                     "screen_owned": self._screen_owned,
+                    "showing": self._showing,
                     "manual_hold_sec": self.manual_hold_sec,
                     "error_hold_sec": self.error_hold_sec}
 
@@ -222,7 +270,9 @@ class FaceArbiter:
         return {"state": "skipped"}
 
     def _turn_end(self) -> dict:
-        if self._clock() < self._error_hold_until or not self._screen_owned:
+        # 说话期间回合可能已经结束（TTS 是异步动作）：等 speaking_ended 再交回。
+        if (self._clock() < self._error_hold_until or not self._screen_owned
+                or self._showing == "on_speaking"):
             self._skipped += 1
             return {"state": "skipped"}
         return self._release()
@@ -232,4 +282,5 @@ class FaceArbiter:
         self._manual_until = None
         self._screen_owned = False
         self._error_hold_until = 0.0
+        self._showing = None
         return {"state": "stopped", "is_stop": True, **result}

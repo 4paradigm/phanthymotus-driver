@@ -5869,7 +5869,7 @@ class FacePlayWiringTests(unittest.TestCase):
         self.assertEqual(schema["x-action-params"]["cancel"]["params"], [])
         self.assertEqual(schema["x-hooks"], {
             hook_id: {"action": "effect", "params": {"hook_id": hook_id}}
-            for hook_id in ("on_kws_wakeup", "on_thinking", "on_error", "on_idle")})
+            for hook_id in ("on_kws_wakeup", "on_hearing", "on_thinking", "on_error", "on_idle")})
 
     def test_default_config_hooks_make_no_robot_calls(self):
         # 上游默认配置没有 effects：每轮对话触发的钩子不能多出任何 RPC。
@@ -5937,9 +5937,60 @@ class FacePlayWiringTests(unittest.TestCase):
                                                         "resources": [{"resource_path": path}]}})
         self.assertEqual(face.dispatch("list", {})["resources"][0]["resource_path"], path)
 
+    def _plugins(self, face_config, responses=None):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = json.loads(json.dumps(FULL_PLUGINS))
+        config["plugins"]["face_play"] = {"enabled": True, **face_config}
+        plugins, transport = build_bundle_plugins(config, RecordingTransport(responses))
+        return plugins, transport
+
+    def _wait_emoticon_calls(self, transport, n, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            calls = self._emoticon_calls(transport)
+            if len(calls) >= n:
+                return calls
+            time.sleep(0.02)
+        return self._emoticon_calls(transport)
+
+    def test_tts_speech_drives_speaking_face_and_idle_clip(self):
+        # tts 卡 speak 开始 → 说话表情（循环）；播完 → 收尾直接切原厂默认动画。
+        effects = {**self.EFFECTS, "on_speaking": {"e_path": "/emo/speak", "repeat": 0}}
+        plugins, transport = self._plugins({"effects": effects, "idle_e_path": "/emo/idle",
+                                            "speech_end_grace_sec": 0},
+                                           {"TTSService": {"header": {"code": "0"}, "trace_id": "t-1"}})
+        tts, face = find_plugin(plugins, "tts"), find_plugin(plugins, "face_play")
+        started = tts.dispatch("speak", {"text": "你好"})
+        calls = self._wait_emoticon_calls(transport, 1)
+        self.assertEqual([(m, b.get("e_path"), b.get("repeat")) for m, b in calls],
+                         [("PlayEmoticon", "/emo/speak", -1)])
+        # 说话期间 agent-core 的回合结束不清屏。
+        self.assertEqual(face.dispatch("effect", {"hook_id": "on_idle"}), {"state": "skipped"})
+        tts._finish(started["action_id"], "completed", {})
+        calls = self._wait_emoticon_calls(transport, 3)
+        self.assertEqual([(m, b.get("e_path"), b.get("repeat")) for m, b in calls],
+                         [("PlayEmoticon", "/emo/speak", -1),
+                          ("PlayEmoticon", "/emo/idle", 1),
+                          ("StopEmoticon", None, None)])
+        tts.stop()
+
+    def test_tts_media_playback_is_not_speaking(self):
+        effects = {**self.EFFECTS, "on_speaking": {"e_path": "/emo/speak", "repeat": 0}}
+        plugins, transport = self._plugins({"effects": effects},
+                                           {"TTSService": {"header": {"code": "0"}, "trace_id": "t-2"}})
+        tts = find_plugin(plugins, "tts")
+        tts.dispatch("play_media", {"file_name": "music.wav"})
+        time.sleep(0.2)
+        self.assertEqual(self._emoticon_calls(transport), [])
+        tts.stop()
+
+    def test_bad_idle_e_path_fails_startup(self):
+        with self.assertRaises(ValueError):
+            self._face({"idle_e_path": 123})
+
     def test_bad_effects_config_fails_startup(self):
         with self.assertRaises(ValueError):
-            self._face({"effects": {"on_hearing": {"e_path": "/x"}}})
+            self._face({"effects": {"on_dancing": {"e_path": "/x"}}})
 
 
 if __name__ == "__main__":

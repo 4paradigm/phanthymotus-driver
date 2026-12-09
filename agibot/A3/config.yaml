@@ -135,10 +135,16 @@ plugins:
     # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的 emoticon 路径，
     # 留空 = 不绑这个状态；全部留空时行为和不加这一段一样。
     effects:
-      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒：播一次
-      on_thinking:   {e_path: "", repeat: 0}   # 思考：0 = 循环，回合结束时播完当前一遍收尾
+      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词：播一次
+      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（perception VAD）：播一次；思考/说话时不生效
+      on_thinking:   {e_path: "", repeat: 0}   # 思考：0 = 循环
+      on_speaking:   {e_path: "", repeat: 0}   # 说话（tts 卡 speak 开始到结束）：0 = 循环
       on_error:      {e_path: "", repeat: 1}   # 报错：播一次
       on_idle:       {cancel: true}            # 回合结束：屏幕被本卡占用时交回原厂，不可配
+    # 机器人平时的原厂画面文件（如 .../emoticon/current_style/disable_voice/emoticon.mp4）。
+    # 配了以后收尾循环表情时直接切过去；留空则重发循环文件、等当前一遍播完。
+    idle_e_path: ""
+    speech_end_grace_sec: 1                    # 说完后等多久再收尾（句间不闪回）
     manual_hold_sec: 10                        # 手动 play 后状态表情让路的秒数（乘遍数）
     error_hold_sec: 3                          # 报错表情最短显示秒数
   skill_play:
