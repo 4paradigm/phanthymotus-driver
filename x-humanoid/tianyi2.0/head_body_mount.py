@@ -16,6 +16,7 @@ from collections import deque
 import json
 import math
 import threading
+import time
 import uuid
 
 
@@ -154,10 +155,12 @@ class HeadBodyMountSource:
         *,
         body_frame: str = "base_link",
         clock_id: str = "host_realtime",
+        clock_fn=None,
     ):
         self.topic = topic
         self.body_frame = body_frame
         self.clock_id = clock_id
+        self._clock_fn = clock_fn or time.time_ns
         self.epoch = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._leg = _MotorBuffer((51, 52))
@@ -204,21 +207,33 @@ class HeadBodyMountSource:
             except Exception:
                 pass  # IMU cross-check is advisory; FK still operates without it.
 
-    def _on_motors(self, buf: _MotorBuffer, msg) -> None:
-        stamp = msg.header.stamp
-        stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+    def _on_motors(self, buf: _MotorBuffer, msg, *, stamp_ns: int | None = None) -> None:
+        # Body controller (/leg, /waist, /head) runs on a separate machine whose
+        # wall clock can be offset by tens of seconds from the Orin host clock
+        # used by Orbbec depth headers. Stamp on Orin host_realtime receipt so
+        # motor history shares the exact clock domain as depth frames.
+        if stamp_ns is None:
+            stamp_ns = int(self._clock_fn())
         positions = {int(s.name): float(s.pos) for s in msg.status}
         with self._lock:
             buf.push(stamp_ns, positions)
 
-    def _on_accel(self, msg) -> None:
+    def _on_accel(self, msg, *, stamp_ns: int | None = None) -> None:
+        """Estimate camera downward pitch from `/ob_camera_head/accel/sample`.
+
+        Verified on Tianyi 2.0 Orbbec Gemini 330 hardware (optical frame: +x right,
+        +y down, +z forward): stationary specific force points UP along (-y, -z),
+        so at downward pitch `theta` the accelerometer reads approximately
+        `(0, -g*cos(theta), -g*sin(theta))`. Using `atan2(-a.z, -a.y)` preserves
+        the full signed quadrant instead of aliasing `asin` when inverted/rolled.
+        """
         a = msg.linear_acceleration
         norm = math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
         if not 8.0 <= norm <= 11.5:
             return  # Reject dynamic acceleration spikes.
-        pitch = math.asin(max(-1.0, min(1.0, -a.z / norm)))
-        stamp = msg.header.stamp
-        stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+        pitch = math.atan2(-a.z, -a.y)
+        if stamp_ns is None:
+            stamp_ns = int(self._clock_fn())
         with self._lock:
             if self._imu_pitch_down is None:
                 self._imu_pitch_down = pitch
