@@ -1,0 +1,196 @@
+"""On-demand RTSP camera bridge for the Lynx M20."""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+
+from common.vendor_runtime import tool
+
+
+class M20CameraPlugin:
+    """Convert one vendor H.265 RTSP stream to a bounded JPEG ROS stream."""
+
+    STALE_SECONDS = 5.0
+
+    def __init__(self, core_node, namespace: str, name: str, url: str):
+        from sensor_msgs.msg import CompressedImage
+
+        self.core = core_node
+        self.name = name
+        self.url = url
+        self.topic = f"/{namespace}/lynx_m20/{name}"
+        self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
+        self.publisher = core_node.create_publisher(CompressedImage, self.topic, 2)
+        self._lifecycle = threading.Lock()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._stop.set()
+        self._process = None
+        self._thread = None
+        self._last_frame_at = None
+        self._last_error = None
+
+    def get_tool(self) -> dict:
+        return tool(
+            self.name,
+            "sensor",
+            f"山猫 M20 {self.name} H.265 相机流",
+            topic_out=self.topic_out,
+        )
+
+    def start(self):
+        pass
+
+    def stop(self):
+        with self._lifecycle:
+            with self._lock:
+                self._stop.set()
+                process = self._process
+                if process is not None and process.poll() is None:
+                    process.terminate()
+            if self._thread is not None:
+                self._thread.join(timeout=3)
+
+    def dispatch(self, action, args):
+        if action == "start":
+            self._start_stream()
+        elif action == "stop":
+            self.stop()
+        result = self._status()
+        if action == "info":
+            result.update(state="ready", stream_state=result["state"])
+        return result
+
+    def _start_stream(self):
+        with self._lifecycle:
+            if self._thread and self._thread.is_alive():
+                return
+            with self._lock:
+                self._stop.clear()
+                self._last_frame_at = None
+                self._last_error = None
+            self._thread = threading.Thread(
+                target=self._run,
+                name=f"m20-camera-{self.name}",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            process = None
+            try:
+                process = subprocess.Popen(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-rtsp_transport",
+                        "tcp",
+                        "-stimeout",
+                        "5000000",
+                        "-fflags",
+                        "nobuffer",
+                        "-flags",
+                        "low_delay",
+                        "-i",
+                        self.url,
+                        "-an",
+                        "-vf",
+                        "fps=15,scale='min(640,iw)':-2",
+                        "-q:v",
+                        "5",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                )
+                with self._lock:
+                    self._process = process
+                    self._last_frame_at = None
+                    if self._stop.is_set() and process.poll() is None:
+                        process.terminate()
+                self._read_frames(process.stdout)
+            except (OSError, ValueError) as exc:
+                with self._lock:
+                    self._last_error = str(exc)
+            finally:
+                if process is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1)
+                    if process.stdout:
+                        process.stdout.close()
+                with self._lock:
+                    if self._process is process:
+                        self._process = None
+                    if process is not None and process.returncode not in (None, 0, -15):
+                        self._last_error = f"ffmpeg exited with {process.returncode}"
+            self._stop.wait(1.0)
+
+    def _read_frames(self, stream):
+        buffer = bytearray()
+        while not self._stop.is_set():
+            chunk = stream.read(65536)
+            if not chunk:
+                return
+            buffer.extend(chunk)
+            while True:
+                start = buffer.find(b"\xff\xd8")
+                if start < 0:
+                    buffer[:] = buffer[-1:]
+                    break
+                end = buffer.find(b"\xff\xd9", start + 2)
+                if end < 0:
+                    if start:
+                        del buffer[:start]
+                    if len(buffer) > 8 * 1024 * 1024:
+                        buffer.clear()
+                    break
+                frame = bytes(buffer[start : end + 2])
+                del buffer[: end + 2]
+                self._publish(frame)
+
+    def _publish(self, frame):
+        from sensor_msgs.msg import CompressedImage
+
+        message = CompressedImage()
+        message.header.stamp = self.core.get_clock().now().to_msg()
+        message.format = "jpeg"
+        message.data = frame
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.publisher.publish(message)
+            self._last_frame_at = time.monotonic()
+            self._last_error = None
+
+    def _status(self):
+        with self._lock:
+            result = {"state": "idle", "topic_out": self.topic_out}
+            if self._stop.is_set():
+                return result
+            result["state"] = "waiting"
+            if self._last_error:
+                result.update(state="unavailable", error=self._last_error)
+            if self._last_frame_at is not None:
+                age = time.monotonic() - self._last_frame_at
+                result["last_frame_age_s"] = round(age, 3)
+                if age <= self.STALE_SECONDS and self._process and self._process.poll() is None:
+                    result["state"] = "running"
+                elif self._last_error is None:
+                    result.update(state="unavailable", error="RTSP stream stopped delivering frames")
+            return result

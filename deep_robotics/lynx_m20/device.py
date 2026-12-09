@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 
 from basic_server import BasicServerClient
+from camera import M20CameraPlugin
+from common.odom import build_interface, build_sample
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -52,10 +55,19 @@ class M20Nodes:
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
-        self.rtsp_streams = {
-            "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
-            "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
-        }
+        self.odom_publisher = None
+        if self.is_pro:
+            odom_topic = f"/{namespace}/lynx_m20/state/odom"
+            self.odom_interface = build_interface(
+                provides=["vx", "vy", "wz"], rate_hz=20, timing={"stamp_source": "received"},
+            )
+            self.odom_publisher = self.core.create_publisher(String, odom_topic, 10)
+            self.streams["odometry"] = {
+                "robot_topic": topics.get("motion_info", "/MOTION_INFO"),
+                "topic": odom_topic,
+                "format": "state/odom",
+            }
+            self.robot.create_subscription(Odometry, topics.get("odometry", "/ODOM"), self._cache_raw_odometry, 10)
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
@@ -73,8 +85,6 @@ class M20Nodes:
             ("gps", NavSat, "/GPS", "data/json", 10),
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
-        if self.is_pro:
-            streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
@@ -108,6 +118,8 @@ class M20Nodes:
                 self.values[key] = value
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
+                if self.odom_publisher is not None:
+                    self._publish_odometry(data, string_type)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -119,6 +131,34 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
+
+    def _cache_raw_odometry(self, message):
+        value = jsonable(message)
+        with self.lock:
+            self.values["odometry"] = value
+
+    def _publish_odometry(self, motion, string_type):
+        report = self.native.report(7)
+        location = report.get("PatrolDevice", {}).get("Items", {}).get("LocationStatus", {})
+        confidence = location.get("Confidence")
+        if not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+            confidence = None
+        localization = {
+            "code": location.get("Location"),
+            "confidence": confidence,
+            "report_state": report.get("state", "received"),
+        }
+        vx, vy, wz = (motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw"))
+        twist = [vx, vy, None, None, None, wz]
+        sample = build_sample(
+            stamp_ms=time.time_ns() // 1_000_000,
+            twist=[value if type(value) in (float, int) and math.isfinite(value) else None for value in twist],
+            vendor={"motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
+                    "localization": localization},
+        )
+        message = string_type()
+        message.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
+        self.odom_publisher.publish(message)
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -328,15 +368,16 @@ class M20Nodes:
 
 
 class M20StatePlugin:
+    NATIVE_REPORTS = {"native_motion_status": 4, "native_device_status": 5, "native_basic_status": 6}
+
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
+            tool("native_motion_status", "sensor", "读取机器人上报的运控与 16 关节状态（1002/4）"),
+            tool("native_device_status", "sensor", "读取机器人上报的双电池、温度、灯光和相机状态（1002/5）"),
+            tool("native_basic_status", "sensor", "读取机器人上报的运动、步态、模式、充电和休眠状态（1002/6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
@@ -348,23 +389,21 @@ class M20StatePlugin:
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                return {
+                result = {
                     "state": "ready",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
                 }
-            if name in self.nodes.rtsp_streams:
-                stream = self.nodes.rtsp_streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
-                }
+                if name == "odometry":
+                    result["odom_interface"] = self.nodes.odom_interface
+                return result
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
-        if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
-        if name in native_queries: return self.nodes.native.request(*native_queries[name])
+        if name in self.NATIVE_REPORTS:
+            report = self.nodes.native.report(self.NATIVE_REPORTS[name])
+            return report.get("PatrolDevice", {}).get("Items", report)
+        if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
@@ -549,5 +588,8 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
+        url = f"rtsp://{nodes.native.host}:8554/{stream}"
+        plugins.append(M20CameraPlugin(nodes.core, namespace, name, url))
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
