@@ -1,12 +1,14 @@
-name: "PrimeBot Q1 Explorer Bundle"
+name: PrimeBot Q1 Explorer Bundle
 mcp_port: 15748
 ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+mic:
+  pulse_server: ""
+  source: alsa_input.platform-aw89403_sound.pro-input-0
 camera_rgb:
-  relay_endpoint: "10.1.1.100:15749"
-  relay_source_ip: "10.1.1.99"
+  relay_port: 15749
   isp_fps: 15
   isp_jpeg_quality: 80
   max_width: 640

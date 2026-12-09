@@ -80,17 +80,15 @@ def isp_tcp_address(endpoint):
 
 
 def routed_isp_relay(config):
-    address = isp_tcp_address(config["relay_endpoint"])
-    source_ip = str(IPv4Address(config["relay_source_ip"]))
-    # A UDP connect queries the route's selected source without sending a packet.
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect(address)
-            if probe.getsockname()[0] == source_ip:
-                return address, (source_ip, 0)
-        except OSError:
-            pass
-    return None, None
+    from primebot.q1.sdk_network import wired_endpoint
+
+    robot_ip = os.environ.get("Q1_ROBOT_IP") or "10.1.1.100"
+    address = isp_tcp_address(f"{robot_ip}:{config['relay_port']}")
+    try:
+        wired = wired_endpoint(robot_ip)
+    except (OSError, RuntimeError):
+        return None, None
+    return (address, (wired[1], 0)) if wired else (None, None)
 
 
 def isp_settings(config, *, connected, captures):

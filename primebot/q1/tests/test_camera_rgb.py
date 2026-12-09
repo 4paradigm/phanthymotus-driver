@@ -33,6 +33,7 @@ class CameraLifecycleTest(unittest.TestCase):
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
             "std_msgs.msg": SimpleNamespace(String=Mock()),
+            "audio_msgs.msg": SimpleNamespace(AudioChunk=Mock()),
         }
         source = {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera", "Q1_CAMERA_ISP_TCP": "auto"}
         with patch.dict(sys.modules, modules), patch.dict(os.environ, source):
@@ -154,15 +155,15 @@ class CameraLifecycleTest(unittest.TestCase):
         connect.return_value.__exit__.assert_called_once()
 
     def test_auto_relay_requires_q1_wired_route(self):
-        config = {"relay_endpoint": "10.1.1.100:15749", "relay_source_ip": "10.1.1.99"}
-        with patch.object(camera_rgb.socket, "socket") as create_socket:
-            probe = create_socket.return_value.__enter__.return_value
-            probe.getsockname.return_value = ("10.1.1.99", 40000)
+        config = {"relay_port": 15749}
+        wired_endpoint = Mock(return_value=("eno1", "10.1.1.99"))
+        module = {"primebot.q1.sdk_network": SimpleNamespace(wired_endpoint=wired_endpoint)}
+        with patch.dict(sys.modules, module), patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100"}):
             self.assertEqual(camera_rgb.routed_isp_relay(config), (("10.1.1.100", 15749), ("10.1.1.99", 0)))
-            probe.connect.assert_called_once_with(("10.1.1.100", 15749))
-            probe.getsockname.return_value = ("10.110.11.187", 40000)
+            wired_endpoint.assert_called_once_with("10.1.1.100")
+            wired_endpoint.return_value = None
             self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
-            probe.connect.side_effect = OSError("No route")
+            wired_endpoint.side_effect = RuntimeError("No direct Ethernet link")
             self.assertEqual(camera_rgb.routed_isp_relay(config), (None, None))
 
     def test_relay_uses_validated_capture_overrides(self):
