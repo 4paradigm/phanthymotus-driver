@@ -22,6 +22,7 @@ LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
 LIVE_MAX_BLOCKS = 3
 LIVE_DDS_DEPTH = 2
+MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
 
 
@@ -97,7 +98,9 @@ class Stream:
                 stamp = getattr(getattr(msg, "header", None), "stamp", None)
                 if stamp is not None and (stamp.sec or stamp.nanosec):
                     stamped_at = stamp.sec * 1_000_000_000 + stamp.nanosec
-                    arrival -= max(0, time.time_ns() - stamped_at) / 1_000_000_000
+                    lag_ns = time.time_ns() - stamped_at
+                    if 0 < lag_ns <= MAX_STAMP_AGE_NS:
+                        arrival -= lag_ns / 1_000_000_000
         block_bytes = LIVE_BLOCK_BYTES if self.live else BLOCK_BYTES
         for offset in range(0, size, block_bytes):
             block = None if marker else pcm[offset:offset + block_bytes]
@@ -210,7 +213,7 @@ class SpeakerCard:
 
     def __init__(self, ros, robot_domain, config):
         self.ros = ros
-        self.host = os.environ.get("Q1_SPEAKER_HOST", config.get("host", "127.0.0.1"))
+        self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
         self.pulse_sink = os.environ.get("Q1_PULSE_PLAYBACK_SINK", "")
@@ -253,13 +256,28 @@ class SpeakerCard:
             self.stream = None
         self.topic = None
 
+    def _tcp_endpoint(self):
+        if self.configured_host:
+            return (self.configured_host, self.port), None
+        robot_ip = os.environ.get("Q1_ROBOT_IP") or "10.1.1.100"
+        try:
+            from sdk_network import wired_endpoint
+
+            wired = wired_endpoint(robot_ip)
+        except (OSError, RuntimeError, ValueError):
+            wired = None
+        if wired:
+            return (robot_ip, self.port), (wired[1], 0)
+        return ("127.0.0.1", self.port), None
+
     def _open_output(self, live):
         if self.pulse_sink:
             from pulse_playback import PulsePlayback
 
             return PulsePlayback(self.pulse_sink, self.timeout,
                                  write_timeout=None if live else self.timeout)
-        return socket.create_connection((self.host, self.port), self.timeout)
+        target, source_address = self._tcp_endpoint()
+        return socket.create_connection(target, self.timeout, source_address=source_address)
 
     def _attach(self, topic):
         from audio_msgs.msg import AudioChunk

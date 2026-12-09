@@ -77,44 +77,52 @@ class RobotVolume:
 
 
 def volume_service(domain, timeout, profile, level):
+    from contextlib import contextmanager
     import rclpy
     from aimdk_msgs.msg import CommonState
     from aimdk_msgs.srv import GetVolume, SetVolume
-    from ament_index_python.packages import get_package_share_directory
     from rclpy.signals import SignalHandlerOptions
+    from sdk_network import vendor_node
 
-    if profile != "-":
-        path = Path(profile) if profile else Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
-        if not path.is_file():
-            raise SpeakerError(f"缺少 Q1 Fast DDS 配置：{path}")
-        for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
-            os.environ[key] = str(path)
-    rclpy.init(args=[], domain_id=domain, signal_handler_options=SignalHandlerOptions.NO)
-    node = rclpy.create_node("motus_q1_volume", start_parameter_services=False)
+    @contextmanager
+    def plain_node():
+        rclpy.init(args=[], domain_id=domain, signal_handler_options=SignalHandlerOptions.NO)
+        node = rclpy.create_node("motus_q1_volume", start_parameter_services=False)
+        try:
+            yield node
+        finally:
+            node.destroy_node()
+            rclpy.try_shutdown()
+
+    if profile and profile != "-":
+        if not Path(profile).is_file():
+            raise SpeakerError(f"缺少 Q1 Fast DDS 配置：{profile}")
+        os.environ["Q1_FASTDDS_PROFILE"] = profile
     try:
-        srv = GetVolume if level is None else SetVolume
-        name = srv.__name__
-        client = node.create_client(srv, f"/aimdk_5Fmsgs/srv/{name}")
-        if not client.wait_for_service(timeout_sec=timeout):
-            raise SpeakerError(f"未发现 Q1 {name} 服务，请检查机器人的 ROS 域、开发者模式和网络")
-        request = srv.Request()
-        request.request.header.stamp = node.get_clock().now().to_msg()
-        if level is not None:
-            request.audio_volume = level
-        future = client.call_async(request)
-        rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
-        if not future.done():
-            raise SpeakerError(f"{name} 响应超时，结果未知")
-        response = future.result()
-        common = response.response
-        if common.header.code or common.status.value in (
-            CommonState.FAILURE, CommonState.ABORTED, CommonState.TIMEOUT, CommonState.INVALID
-        ):
-            raise SpeakerError(f"Q1 {name} 拒绝请求：{common.message or common.header.code}")
-        return response.audio_volume
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
+        ctx = plain_node() if profile == "-" else vendor_node("motus_q1_volume", domain)
+        with ctx as node:
+            srv = GetVolume if level is None else SetVolume
+            name = srv.__name__
+            client = node.create_client(srv, f"/aimdk_5Fmsgs/srv/{name}")
+            if not client.wait_for_service(timeout_sec=timeout):
+                raise SpeakerError(f"未发现 Q1 {name} 服务，请检查机器人的 ROS 域、开发者模式和网络")
+            request = srv.Request()
+            request.request.header.stamp = node.get_clock().now().to_msg()
+            if level is not None:
+                request.audio_volume = level
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
+            if not future.done():
+                raise SpeakerError(f"{name} 响应超时，结果未知")
+            response = future.result()
+            common = response.response
+            if common.header.code or common.status.value in (
+                CommonState.FAILURE, CommonState.ABORTED, CommonState.TIMEOUT, CommonState.INVALID
+            ):
+                raise SpeakerError(f"Q1 {name} 拒绝请求：{common.message or common.header.code}")
+            return response.audio_volume
+    except RuntimeError as exc:
+        raise SpeakerError(f"Q1 网络未就绪：{exc}") from exc
 
 
 if __name__ == "__main__":

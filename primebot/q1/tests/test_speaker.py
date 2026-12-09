@@ -1,4 +1,4 @@
-"""Exercise the built Q1 driver's MCP, audio stream and volume services on loopback."""
+"""Exercise the Q1 speaker stream, Pulse writer, endpoint routing and DDS integration."""
 
 import ctypes
 import json
@@ -13,24 +13,42 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 from urllib.request import Request, urlopen
-
-from aimdk_msgs.msg import CommonState
-from aimdk_msgs.srv import GetVolume, SetVolume
-from audio_msgs.msg import AudioChunk
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
 
 from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import Stream
+from speaker import SpeakerCard, Stream
+
+try:
+    from aimdk_msgs.msg import CommonState
+    from aimdk_msgs.srv import GetVolume, SetVolume
+    from audio_msgs.msg import AudioChunk
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
+
+    HAS_Q1_ROS = True
+except ImportError:
+    HAS_Q1_ROS = False
 
 
 MOTUS_AUDIO_EOF = b"\x01\x00\xff\xff\x01\x00\xff\xff"
+
+
+def _make_chunk(pcm, stamp_sec=0):
+    if HAS_Q1_ROS:
+        msg = AudioChunk(format="audio/pcm-16k", data=pcm)
+        msg.header.stamp.sec = stamp_sec
+        return msg
+    return SimpleNamespace(
+        format="audio/pcm-16k",
+        data=pcm,
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=stamp_sec, nanosec=0)),
+    )
 
 
 class SpeakerTest(unittest.TestCase):
@@ -62,9 +80,7 @@ class SpeakerTest(unittest.TestCase):
             stream = Stream(open_output, live=True, open_immediately=True)
 
             def offer(value, stamp_sec=0):
-                msg = AudioChunk(format="audio/pcm-16k", data=struct.pack("<2h", value, value))
-                msg.header.stamp.sec = stamp_sec
-                stream.offer(msg)
+                stream.offer(_make_chunk(struct.pack("<2h", value, value), stamp_sec=stamp_sec))
 
             try:
                 offer(10)
@@ -85,6 +101,43 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(stream.error, "")
         open_output.assert_called_once_with()
         output.close.assert_called_once_with()
+
+    def test_live_stream_ignores_mismatched_clock_domain_stamps(self):
+        played = threading.Event()
+        writes = []
+        output = Mock()
+
+        def sendall(pcm):
+            writes.append(struct.unpack("<6h", pcm)[-1])
+            played.set()
+            return len(pcm)
+
+        output.sendall.side_effect = sendall
+        with patch("speaker.time") as clock:
+            clock.monotonic.return_value = 10.0
+            # Simulate CLOCK_REALTIME in 2026 against a monotonic/sim_time stamp of 120s.
+            clock.time_ns.return_value = 1_796_000_000_000_000_000
+            stream = Stream(lambda: output, live=True, open_immediately=True)
+            try:
+                stream.offer(_make_chunk(struct.pack("<2h", 77, 77), stamp_sec=120))
+                self.assertTrue(played.wait(2))
+            finally:
+                stream.close()
+
+        self.assertEqual(writes, [77])
+        self.assertEqual((stream.received, stream.dropped, stream.sent), (2, 0, 6))
+
+    def test_speaker_endpoint_follows_wired_q1_or_override(self):
+        with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": ""}, clear=False):
+            card = SpeakerCard(SimpleNamespace(), 0, {"host": "", "port": 6001, "timeout_s": 2})
+            with patch("sdk_network.wired_endpoint", return_value=("eno1", "10.1.1.99")):
+                self.assertEqual(card._tcp_endpoint(), (("10.1.1.100", 6001), ("10.1.1.99", 0)))
+            with patch("sdk_network.wired_endpoint", return_value=None):
+                self.assertEqual(card._tcp_endpoint(), (("127.0.0.1", 6001), None))
+
+        with patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=False):
+            card = SpeakerCard(SimpleNamespace(), 0, {"host": "", "port": 6001, "timeout_s": 2})
+            self.assertEqual(card._tcp_endpoint(), (("10.1.1.108", 6001), None))
 
     def test_pulse_partial_write_deadline_and_next_block(self):
         # Replace libpulse while using the real PulsePlayback setup and write loop.
@@ -122,6 +175,7 @@ class SpeakerTest(unittest.TestCase):
                 self.assertAlmostEqual(wait.call_args.args[0], 0.05)
         self.assertEqual(writes, [first[:6], following])
 
+    @unittest.skipUnless(HAS_Q1_ROS, "requires the Q1 driver image with ROS 2 and aimdk_msgs")
     def test_mcp_to_robot_audio(self):
         streams = queue.Queue()
         volume = 26
