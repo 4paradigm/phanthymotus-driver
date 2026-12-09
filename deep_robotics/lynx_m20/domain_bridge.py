@@ -60,6 +60,10 @@ def read_loopback_profile(path):
 
 
 def _run_core(commands, frames, profile, domain):
+    from common import logsafe
+
+    logsafe.install()
+
     for name in PROFILE_VARS:
         os.environ[name] = profile
     os.environ.update(RMW_IMPLEMENTATION="rmw_fastrtps_cpp", ROS_LOCALHOST_ONLY="0",
@@ -105,6 +109,7 @@ def _run_core(commands, frames, profile, domain):
                 topic, generation, payload = frames.recv()
                 entry = publishers.get(topic)
                 if entry is not None and entry[1] == generation:
+                    # Humble forwards serialized CDR bytes via publish_raw().
                     entry[0].publish(payload)
             rclpy.spin_once(node, timeout_sec=0)
     except EOFError:
