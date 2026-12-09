@@ -22,6 +22,25 @@ STREAM_STALE_AFTER_S = 3.0
 STREAMS_WITH_UNVERIFIED_CADENCE = {"hard_estop", "charge_status", "gps"}
 MAX_LIDAR_POINTS = 10000
 LIDAR_FRAME_INTERVAL_S = 0.05
+LIDAR_SCAN_MERGE_WAIT_S = 0.1
+LIDAR_SCAN_STAMP_TOLERANCE_NS = 5_000_000
+
+
+def _normalize_motion_info(value, received_timestamp):
+    """Use receive time for the firmware's unset source stamp."""
+    value.get("data", {}).pop("payload", None)
+    header = value.get("header", {})
+    stamp = header.get("stamp", {})
+    if stamp.get("sec") or stamp.get("nanosec"):
+        return value
+
+    header.pop("stamp", None)
+    if not header.get("frame_id"):
+        header.pop("frame_id", None)
+    if not header:
+        value.pop("header", None)
+    value.update(timestamp=received_timestamp, stamp_source="received")
+    return value
 
 
 def pack_lidar_cloud(msg):
@@ -153,7 +172,7 @@ class M20Nodes:
             if key == "lidar":
                 pub = self.core.create_publisher(UInt8MultiArray, core_topic, depth)
                 callback = self._lidar_callback(pub, UInt8MultiArray)
-                qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+                qos = QoSProfile(depth=2 if self.is_pro else depth, reliability=ReliabilityPolicy.BEST_EFFORT)
             else:
                 core_msg_type = String if as_json else msg_type
                 pub = self.core.create_publisher(core_msg_type, core_topic, depth)
@@ -169,9 +188,8 @@ class M20Nodes:
     def _lidar_callback(self, publisher, array_type):
         next_frame_at = 0.0
 
-        def callback(msg):
+        def publish(msg, received_at):
             nonlocal next_frame_at
-            received_at = time.monotonic()
             if received_at < next_frame_at:
                 return
             next_frame_at = received_at + LIDAR_FRAME_INTERVAL_S
@@ -192,6 +210,50 @@ class M20Nodes:
                 publisher.publish(output)
                 value["output_points"] = output_points
             self._record_stream("lidar", value, received_at)
+
+        if self.is_pro:
+            return self._merged_lidar_callback(publish)
+        return lambda msg: publish(msg, time.monotonic())
+
+    def _merged_lidar_callback(self, publish):
+        # The firmware can emit a partial cloud and a fuller one for the same scan.
+        # Keep one candidate per acquisition time while the other packets arrive.
+        pending = {}
+        last_stamp = None
+        last_received_at = 0.0
+
+        def flush():
+            nonlocal last_stamp, last_received_at
+            ready_before = time.monotonic() - LIDAR_SCAN_MERGE_WAIT_S
+            for stamp in sorted(pending):
+                first_received_at, received_at, msg = pending[stamp]
+                if first_received_at > ready_before:
+                    break
+                del pending[stamp]
+                publish(msg, received_at)
+                last_stamp, last_received_at = stamp, received_at
+
+        def callback(msg):
+            nonlocal last_stamp
+            received_at = time.monotonic()
+            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            if stamp <= 0:
+                publish(msg, received_at)
+                return
+            tolerance = LIDAR_SCAN_STAMP_TOLERANCE_NS
+            if last_stamp is not None and stamp <= last_stamp + tolerance:
+                if received_at - last_received_at < STREAM_STALE_AFTER_S:
+                    return
+                last_stamp = None
+                pending.clear()
+            for scan_stamp, (first_received_at, _, previous) in pending.items():
+                if abs(stamp - scan_stamp) <= tolerance:
+                    if msg.width * msg.height > previous.width * previous.height:
+                        pending[scan_stamp] = (first_received_at, received_at, msg)
+                    return
+            pending[stamp] = (received_at, received_at, msg)
+
+        self.robot.create_timer(LIDAR_FRAME_INTERVAL_S, flush)
         return callback
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
@@ -201,6 +263,8 @@ class M20Nodes:
                 value = {"received": True, "frame_id": msg.header.frame_id, "timestamp": time.time()}
             else:
                 value = jsonable(msg)
+                if key == "motion_info":
+                    value = _normalize_motion_info(value, time.time())
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
