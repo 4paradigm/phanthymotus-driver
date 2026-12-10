@@ -44,6 +44,8 @@ class _MarkedActionId(str):
 
 
 class HomeCard:
+    PREFIX = "home"
+
     def __init__(self, config, notify=None, charger=None):
         self.config = config
         self.charger = charger

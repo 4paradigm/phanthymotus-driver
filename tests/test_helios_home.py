@@ -196,7 +196,7 @@ def test_go_home_rejects_motor_disabled(home):
     assert fake.charged is None
 
 
-def test_register_dock_rejects_stale_localization(home):
+def test_register_dock_requires_fresh_pose(home):
     plugin, fake, _, _ = home
     fake.snapshot = lambda: {
         "map_name": "helioslab",
@@ -323,6 +323,10 @@ def test_charger_sensor_dispatches_lifecycle_and_status():
             return {"available": True, "motor_enable": "1"}
 
     sensor = charger.ChargerSensor({"ros_namespace": "rokae_helios"}, Reader())
+    assert sensor.PREFIX == "charger"
+    assert set(sensor.get_tool()["inputSchema"]["x-action-params"]) == {
+        "info", "start", "stop", "status",
+    }
     assert sensor.dispatch("info", {})["name"] == "charger"
     assert sensor.dispatch("start", {})["state"] == "unavailable"
     assert sensor.dispatch("status", {})["reading"]["motor_enable"] == "1"

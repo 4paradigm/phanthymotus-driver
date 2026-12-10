@@ -10,7 +10,7 @@ import time
 
 import aiohttp
 
-from common.vendor_runtime import tool
+from common.vendor_runtime import action_schema, tool
 
 from .chassis_battery_pb2 import UiDatagram
 
@@ -174,6 +174,8 @@ class ChargerReader:
 
 
 class ChargerSensor:
+    PREFIX = "charger"
+
     def __init__(self, config, reader, ros2=None):
         self.config = config
         self.reader = reader
@@ -183,21 +185,23 @@ class ChargerSensor:
         self.namespace = str(config.get("ros_namespace", "rokae_helios"))
 
     def get_tool(self):
-        definition = tool(
+        schema = action_schema(
+            {
+                "info": ([], "查看充电遥测传感器接口"),
+                "start": ([], "启动充电遥测发布"),
+                "stop": ([], "停止充电遥测发布"),
+                "status": ([], "读取当前充电遥测快照"),
+            },
+            {},
+        )
+        return tool(
             "charger",
             "sensor",
             "Helios 充电遥测：充电电流、电压、SOC、charge_arrive、是否在桩、是否充电中、是否充满。"
             "电流符号按厂家原始值输出，充电判定由 charging_current_negative 配置决定。",
-            {"type": "object", "properties": {}},
+            schema,
             topic_out=[{"topic": f"/{self.namespace}/state/charger", "format": "data/json"}],
         )
-        definition["x-action-params"] = {
-            "info": {"params": [], "description": "查看充电遥测传感器接口"},
-            "start": {"params": [], "description": "启动充电遥测发布"},
-            "stop": {"params": [], "description": "停止充电遥测发布"},
-            "status": {"params": [], "description": "读取当前充电遥测快照"},
-        }
-        return definition
 
     def start(self):
         if self.node is not None:
