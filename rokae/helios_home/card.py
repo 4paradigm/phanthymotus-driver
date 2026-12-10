@@ -454,9 +454,8 @@ class HomeCard:
         if not ca:
             print(f"[home] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
             return
-        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        url = os.environ.get("AGENT_CORE_URL", "https://phanthy-motus:15678").rstrip("/")
         context = ssl.create_default_context(cafile=ca)
-        context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,
                    "tool": "home", "ts": time.time()}
         request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),

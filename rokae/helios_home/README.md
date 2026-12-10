@@ -36,7 +36,9 @@ full runtime. `charger` publishes on `/rokae_helios/state/charger`.
 default, `charge_arrive`/on-dock confirmation. Set `require_on_dock: false` only
 if the installed pile does not report that signal.
 
-Registration uses a driver-local CA-pinned helper (`registration.py`), so the
+Registration uses a driver-local CA-pinned helper (`registration.py`) and verifies
+the Core certificate hostname. The service maps `phanthy-motus` to loopback and
+uses `https://phanthy-motus:15678`, matching the supplied certificate CN. The
 shared `common/vendor_runtime.py` remains unchanged.
 
 This revision does not move the robot during build or tests; motion must be

@@ -6,6 +6,8 @@ rokae-helios-home:
   cap_drop: [ALL]
   cap_add: [NET_RAW]
   ipc: host
+  extra_hosts:
+    - phanthy-motus:127.0.0.1
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=16m
@@ -25,7 +27,7 @@ rokae-helios-home:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
-    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
+    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://phanthy-motus:15678}
     - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem
     - HELIOS_VMR_RUNTIME=/opt/vmr-runtime
   logging:

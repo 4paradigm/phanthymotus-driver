@@ -10,7 +10,7 @@ import urllib.request
 
 def start_registration(port, config, driver_id, ca_cert=None,
                        advertise_host="localhost"):
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    url = os.environ.get("AGENT_CORE_URL", "https://phanthy-motus:15678")
     payload = json.dumps({
         "id": driver_id,
         "name": config.get("name", driver_id),
@@ -22,7 +22,6 @@ def start_registration(port, config, driver_id, ca_cert=None,
         raise RuntimeError(
             "AGENT_CORE_CA_CERT is required for authenticated Core registration")
     context = ssl.create_default_context(cafile=ca_cert)
-    context.check_hostname = False
 
     def loop():
         announced = False
