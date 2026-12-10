@@ -270,6 +270,7 @@ def test_control_sink_requires_fresh_observation_and_bounded_ttl(monkeypatch):
         fresh_msg = _twist_msg(0.2, -0.2, seq=6)
         plugin._on_message(types.SimpleNamespace(data=_json.dumps(fresh_msg)))
         assert plugin._counts["accepted"] == 1
+        plugin._tick()
         assert plugin._counts["dry_run_commands"] == 1
     finally:
         plugin.stop()
@@ -365,6 +366,7 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
 
         # 1) Activate control sink with an initial valid command.
         servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=1))))
+        servo._tick()
         assert len(published) == 1
         assert recorded_motion_events == []
         assert activity_topic_messages == []
@@ -394,8 +396,10 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
         state.motion = "lower_body_balance"
         now_mono[0] += 0.1
         servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=3))))
+        servo._tick()
         now_mono[0] += 0.1
         servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=4))))
+        servo._tick()
 
         assert servo._info()["holding_state"] == ""
         assert [e["event_type"] for e in recorded_motion_events] == [
@@ -421,17 +425,19 @@ def test_velocity_integration_publishes_clamped_head_override(monkeypatch):
     monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
 
     state = FakeState(pitch=0.0, yaw=0.0)
-    plugin = _make_plugin(dry_run=False, expected_hz=10.0, max_lead_deg=8.0, state=state)
+    plugin = _make_plugin(
+        dry_run=False, expected_hz=10.0, control_rate_hz=50.0, max_lead_deg=8.0, state=state
+    )
     plugin._cmd_pub = pub
 
-    # wy=+0.5 rad/s (pitch down), wz=-0.8 rad/s (yaw right) for dt=0.1s.
+    # 执行首周期使用 50Hz 的 0.02s，与输入期望 10Hz 分离。
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
     assert len(published) == 1
     msg = published[-1]
     assert msg.weight == pytest.approx(1.0)
     assert list(msg.joint_indices) == [23, 24]
-    assert msg.position[0] == pytest.approx(0.05, abs=1e-4)
-    assert msg.position[1] == pytest.approx(-0.08, abs=1e-4)
+    assert msg.position[0] == pytest.approx(0.01, abs=1e-4)
+    assert msg.position[1] == pytest.approx(-0.016, abs=1e-4)
     assert msg.stiffness == [100.0, 100.0]
     assert msg.damping == [3.0, 3.0]
     assert plugin._override_active is True
@@ -444,11 +450,13 @@ def test_velocity_integration_publishes_clamped_head_override(monkeypatch):
     assert published[-1].position[0] == pytest.approx(max_lead, abs=1e-4)
     assert published[-1].position[1] == pytest.approx(-max_lead, abs=1e-4)
 
-    # Explicit zero anchors target back to actual (0, 0) without publishing.
+    # 显式零速必须真实下发保持，不能只改软件 target。
     count_before = len(published)
     now[0] += 0.1
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    assert len(published) == count_before
+    assert len(published) == count_before + 1
+    assert published[-1].velocity == [0.0, 0.0]
+    assert published[-1].position == [0.0, 0.0]
     assert plugin._target_rad[HS.HEAD_PITCH_INDEX] == pytest.approx(0.0)
     assert plugin._target_rad[HS.HEAD_YAW_INDEX] == pytest.approx(0.0)
 
@@ -462,6 +470,7 @@ def test_soft_limits_clamp_pitch_and_yaw(monkeypatch):
     plugin = _make_plugin(
         dry_run=False,
         expected_hz=10.0,
+        control_rate_hz=50.0,
         pitch_min_deg=-10.0,
         pitch_max_deg=10.0,
         yaw_min_deg=-30.0,
@@ -718,16 +727,17 @@ def test_safety_blocked_messages_do_not_advance_sink_ramp_or_watchdog(monkeypatc
     assert plugin._sink._active is False
     assert plugin._sink._last_values == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    # Open the gate: first published command MUST be acceleration-clamped from 0.0
-    # by max_delta_per_step = angular_acceleration / expected_hz = 3.0 / 15.0 = 0.2 rad/s.
+    # 开门后由执行循环从零起坡，执行频率 100Hz 与视觉期望 15Hz 分离。
     state.motion = "lower_body_balance"
     raw_open = types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 1.0, seq=6)))
     plugin._on_message(raw_open)
+    assert len(published) == 0
+    plugin._tick()
 
     assert len(published) == 1
     assert plugin._counts["accepted"] == 1
-    assert published[-1].velocity[0] == pytest.approx(0.2, abs=1e-4)
-    assert published[-1].velocity[1] == pytest.approx(0.2, abs=1e-4)
+    assert published[-1].velocity[0] == pytest.approx(0.03, abs=1e-4)
+    assert published[-1].velocity[1] == pytest.approx(0.03, abs=1e-4)
     plugin.stop()
 
 

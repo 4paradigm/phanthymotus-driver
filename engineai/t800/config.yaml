@@ -105,6 +105,7 @@ plugins:
     enabled: true
     dry_run: true
     expected_hz: 15.0
+    control_rate_hz: 100.0
     angular_acceleration: 3.0
     max_wy: 0.6
     max_wz: 1.0

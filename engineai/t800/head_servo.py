@@ -40,6 +40,8 @@ FUTURE_TOLERANCE_MS = 50
 STATUS_MAX_AGE_S = 2.0
 MAX_HZ = 30.0
 DEFAULT_HZ = 15.0
+DEFAULT_CONTROL_HZ = 100.0
+MAX_CONTROL_HZ = 200.0
 
 # T800 head hardware limits (slightly inside HeadActuatorPlugin ±0.5 rad / ±1.0 rad).
 HARD_PITCH_MIN_DEG = -28.6
@@ -216,6 +218,13 @@ class HeadServoPlugin:
             self._cfg.get("angular_acceleration", DEFAULT_ANGULAR_ACCEL),
             "angular_acceleration",
         )
+        self._control_hz = _positive(
+            self._cfg.get("control_rate_hz", DEFAULT_CONTROL_HZ),
+            "control_rate_hz",
+            MAX_CONTROL_HZ,
+        )
+        if self._control_hz < 50.0:
+            raise ValueError("head_servo.control_rate_hz must be >= 50")
         self._max_wy = _positive(
             self._cfg.get("max_wy", DEFAULT_MAX_WY),
             "max_wy",
@@ -286,6 +295,12 @@ class HeadServoPlugin:
 
         self._target_rad: dict[int, float] | None = None
         self._last_apply_at: float | None = None
+        self._held_axes: set[int] = set()
+        self._desired_command: list[float] = [0.0] * 6
+        self._output_velocity: list[float] = [0.0] * 6
+        self._lease_expires_at_ms: float | None = None
+        self._session_stamp_ms = 0
+        self._last_published: dict | None = None
         self._last_command: list[float] = [0.0] * 6
         self._last: dict | None = None
         self._last_error = ""
@@ -526,6 +541,28 @@ class HeadServoPlugin:
         except (TypeError, ValueError) as exc:
             return str(exc)
 
+        angle_limits_changed = (pitch_min, pitch_max, yaw_min, yaw_max) != (
+            self._pitch_min_deg, self._pitch_max_deg, self._yaw_min_deg, self._yaw_max_deg
+        )
+        if self._running and angle_limits_changed:
+            actual, _, stale = self._read_head_snapshot()
+            if actual is None or stale:
+                return "changing head_servo angle limits requires fresh joint feedback"
+            for label, candidate in (("actual", actual), ("target", self._target_rad)):
+                if candidate is None:
+                    continue
+                if not (
+                    math.radians(pitch_min) - 1e-9 <= candidate[HEAD_PITCH_INDEX] <= math.radians(pitch_max) + 1e-9
+                    and math.radians(yaw_min) - 1e-9 <= candidate[HEAD_YAW_INDEX] <= math.radians(yaw_max) + 1e-9
+                ):
+                    return f"new head_servo angle limits exclude the current {label} position"
+        tightened = (
+            max_wy < self._max_wy or max_wz < self._max_wz
+            or pitch_min > self._pitch_min_deg or pitch_max < self._pitch_max_deg
+            or yaw_min > self._yaw_min_deg or yaw_max < self._yaw_max_deg
+            or max_lead < self._max_lead_deg
+        )
+
         switching_mode = dry_run != self._dry_run
         # Release any active hardware override BEFORE switching back to dry_run.
         if dry_run and not self._dry_run and self._override_active:
@@ -541,9 +578,24 @@ class HeadServoPlugin:
         self._parsed_descriptor = parsed
         if switching_mode and self._sink is not None:
             self._sink.rebase([0.0] * 6)
+            self._desired_command = [0.0] * 6
+            self._output_velocity = [0.0] * 6
+            self._lease_expires_at_ms = None
+            self._session_stamp_ms = int(time.time() * 1000)
             self._target_rad = None
             self._last_apply_at = None
+            self._held_axes.clear()
+        elif tightened and self._running and self._sink is not None:
+            # 收紧门限时撤销旧命令，先真实保持，再等待按新门限准入的输入。
+            self._session_stamp_ms = int(time.time() * 1000)
+            self._hold()
         return None
+
+    def _admission_descriptor(self):
+        # 输入只做准入校验；加速度按执行周期的真实 dt 限制，避免再按视觉帧限一次斜坡。
+        descriptor = copy.deepcopy(self._descriptor)
+        descriptor["limits"]["max_delta_per_step"] = None
+        return parse_descriptor(descriptor)
 
     def _config(self, args: dict) -> dict:
         with self._lock:
@@ -552,7 +604,7 @@ class HeadServoPlugin:
                 return {"state": "error", "error": err}
             if self._sink is not None:
                 try:
-                    self._sink.reconfigure(self._parsed_descriptor)
+                    self._sink.reconfigure(self._admission_descriptor())
                 except ValueError as exc:
                     return {"state": "error", "error": str(exc)}
         return self._info()
@@ -585,15 +637,17 @@ class HeadServoPlugin:
             except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
                 self._close_ros()
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
+            self._session_stamp_ms = int(time.time() * 1000)
             self._sink = ControlSink(
-                self._parsed_descriptor,
-                self._apply,
+                self._admission_descriptor(),
+                self._stage_command,
                 on_watchdog=self._hold,
                 on_abort=self._hold,
                 max_ttl_ms=MAX_TTL_MS,
                 future_tolerance_ms=FUTURE_TOLERANCE_MS,
                 require_observation=True,
                 require_live_lease=True,
+                min_stamp_ms=self._session_stamp_ms,
             )
             self._sink.rebase([0.0] * 6)
             self._input_topic = topic
@@ -602,7 +656,10 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._last_apply_at = None
-            self._last_command = [0.0] * 6
+            self._held_axes.clear()
+            self._desired_command = [0.0] * 6
+            self._output_velocity = [0.0] * 6
+            self._lease_expires_at_ms = None
             self._last = None
             self._last_error = ""
             self._start_watchdog()
@@ -713,8 +770,15 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._last_apply_at = None
+            self._held_axes.clear()
+            self._desired_command = [0.0] * 6
+            self._output_velocity = [0.0] * 6
+            self._lease_expires_at_ms = None
+            self._session_stamp_ms = int(time.time() * 1000)
             if self._sink is not None:
                 self._sink.rebase([0.0] * 6)
+            if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+                self._start_watchdog()
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -816,6 +880,14 @@ class HeadServoPlugin:
                     {"topic": self._activity_topic, "format": "data/json"}
                 ],
                 "max_ttl_ms": MAX_TTL_MS,
+                "control_rate_hz": self._control_hz,
+                "control_thread_alive": (
+                    self._watchdog_thread is not None and self._watchdog_thread.is_alive()
+                ),
+                "lease_remaining_ms": (
+                    max(0.0, round(self._lease_expires_at_ms - time.monotonic() * 1000, 1))
+                    if self._lease_expires_at_ms is not None else 0.0
+                ),
                 "dry_run": self._dry_run,
                 "control_interface": descriptor,
                 "required_motion_state": REQUIRED_MOTION_STATE,
@@ -831,6 +903,8 @@ class HeadServoPlugin:
                 "actual_deg": actual_deg,
                 "target_deg": target_deg,
                 "last_command": list(self._last_command),
+                "desired_command": list(self._desired_command),
+                "last_published": copy.deepcopy(self._last_published),
                 "last": copy.deepcopy(self._last),
                 "holding_state": self._holding_state,
                 "events": copy.deepcopy(self._events),
@@ -909,21 +983,70 @@ class HeadServoPlugin:
                 print(f"[head_servo] node destroy_subscription ignored: {exc}", flush=True)
 
     def _start_watchdog(self) -> None:
+        """启动独立执行循环；视觉输入与硬件输出使用不同频率。"""
         self._watchdog_stop = threading.Event()
         stop_ev = self._watchdog_stop
 
         def _loop() -> None:
-            interval = WATCHDOG_MS / 2000.0
-            while not stop_ev.wait(interval):
-                self._tick()
+            period = 1.0 / self._control_hz
+            deadline = time.monotonic()
+            while not stop_ev.is_set():
+                try:
+                    self._tick(stop_ev)
+                except Exception as exc:  # noqa: BLE001 - 执行线程边界必须对意外异常释放覆盖。
+                    with self._lock:
+                        if self._watchdog_stop is not stop_ev:
+                            return
+                        self._paused = True
+                        self._holding_state = "paused"
+                        self._hold(source="control_error", release_override=True)
+                        self._last_error = f"head_servo control loop failed: {exc}"
+                        self._last = {"verdict": "ERROR", "reason": self._last_error}
+                    return
+                deadline += period
+                delay = deadline - time.monotonic()
+                if delay <= 0:
+                    # 不补发错过的周期，避免调度延迟后突发补跑旧速度。
+                    delay = period
+                    deadline = time.monotonic() + period
+                if stop_ev.wait(delay):
+                    return
 
         thread = threading.Thread(
-            target=_loop, name="t800-head-servo-wd", daemon=True
+            target=_loop, name="t800-head-servo-control", daemon=True
         )
         self._watchdog_thread = thread
         thread.start()
 
     # ── callbacks & control execution ────────────────────────────────────────
+
+    def _stage_command(self, values, _gripper=None) -> None:
+        """只保存通过准入的期望，硬件发布由执行循环负责。"""
+        self._desired_command = list(values)
+
+    def _block_output(self, reason: str) -> None:
+        self._desired_command = [0.0] * 6
+        self._output_velocity = [0.0] * 6
+        self._lease_expires_at_ms = None
+        self._last_apply_at = None
+        self._held_axes.clear()
+        if self._sink is not None:
+            self._sink.rebase([0.0] * 6)
+        if self._override_active or self._release_failed:
+            self._publish_release()
+        self._target_rad = None
+        self._last_error = reason
+        self._last = {"verdict": "BLOCKED", "reason": reason}
+        self._counts["publish_errors"] += 1
+
+    def _checked_state(self):
+        try:
+            conflict = self._conflict()
+            if conflict:
+                return conflict, None
+            return self._safety_check()
+        except (RuntimeError, ValueError, TypeError, OSError, AttributeError, KeyError, OverflowError) as exc:
+            return f"head_servo safety check failed: {exc}", None
 
     def _on_message(self, message) -> None:
         with self._lock:
@@ -937,23 +1060,33 @@ class HeadServoPlugin:
                 self._counts["rejected"] += 1
                 self._last_error = f"invalid JSON: {exc}"
                 return
+            stamp = payload.get("stamp_ms") if isinstance(payload, dict) else None
+            try:
+                valid_stamp = (
+                    isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                    and math.isfinite(stamp)
+                )
+            except OverflowError:
+                valid_stamp = False
+            if valid_stamp and stamp < self._session_stamp_ms:
+                self._counts["rejected"] += 1
+                self._last_error = "command predates the current start/resume"
+                self._last = {"verdict": "REJECTED", "reason": self._last_error}
+                return
+            if self._release_failed:
+                self._block_output("previous head_servo override release failed; retry stop or pause")
+                return
             if not self._dry_run:
                 # Preflight hardware/state safety BEFORE submitting to ControlSink
                 # so blocked commands never advance the step-clamp ramp or renew
                 # the watchdog timer.
-                err, _ = self._safety_check()
+                err, _ = self._checked_state()
                 if err:
-                    sink.rebase([0.0] * 6)
-                    self._last_command = [0.0] * 6
-                    self._last_apply_at = None
-                    if self._override_active:
-                        self._publish_release()
-                    self._last_error = err
-                    self._last = {"verdict": "BLOCKED", "reason": err}
-                    self._counts["publish_errors"] += 1
+                    self._block_output(err)
                     return
             outcome = sink.submit(payload)
             if outcome.applied:
+                self._lease_expires_at_ms = outcome.expires_at_ms
                 self._counts["accepted"] += 1
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
@@ -967,12 +1100,41 @@ class HeadServoPlugin:
                 if outcome.reason:
                     self._last_error = outcome.reason
 
-    def _tick(self) -> None:
+    def _tick(self, stop_event=None) -> None:
         with self._lock:
+            if stop_event is not None and (
+                stop_event is not self._watchdog_stop or stop_event.is_set()
+            ):
+                return
             sink = self._sink
             if sink is None or not self._running or self._paused:
                 return
+            if self._release_failed:
+                self._block_output("previous head_servo override release failed; retry stop or pause")
+                return
+            now = time.monotonic()
+            if self._lease_expires_at_ms is not None and now * 1000 >= self._lease_expires_at_ms:
+                self._hold()
+                return
+            before_holds = self._counts["holds"]
             sink.tick()
+            if self._counts["holds"] != before_holds:
+                return
+            if self._lease_expires_at_ms is None:
+                if self._override_active:
+                    self._apply([0.0] * 6)
+                return
+            delta = self._angular_accel * self._control_dt(now)
+            values = [0.0] * 6
+            for idx in (4, 5):
+                limit = self._max_wy if idx == 4 else self._max_wz
+                desired = _clamp(self._desired_command[idx], -limit, limit)
+                baseline = _clamp(self._output_velocity[idx], -limit, limit)
+                values[idx] = (
+                    0.0 if abs(desired) < 1e-6 else
+                    _clamp(desired, baseline - delta, baseline + delta)
+                )
+            self._apply(values)
 
     def _safety_check(self) -> tuple[str | None, dict[int, float] | None]:
         if self._state is None:
@@ -1002,6 +1164,11 @@ class HeadServoPlugin:
         actual, _, stale = self._read_head_snapshot()
         if actual is None or stale:
             return "head_servo waiting for fresh /hardware/joint_state", None
+        if not (
+            math.radians(self._pitch_min_deg) - 1e-9 <= actual[HEAD_PITCH_INDEX] <= math.radians(self._pitch_max_deg) + 1e-9
+            and math.radians(self._yaw_min_deg) - 1e-9 <= actual[HEAD_YAW_INDEX] <= math.radians(self._yaw_max_deg) + 1e-9
+        ):
+            return "head_servo actual head position is outside configured soft limits", None
 
         faults = self._state.dispatch("fault_summary", {})
         if not isinstance(faults, dict) or faults.get("source_stale", True):
@@ -1031,60 +1198,78 @@ class HeadServoPlugin:
         return None, actual
 
     def _apply(self, values: list[float], _raw: dict | None = None) -> None:
-        """Convert validated 6-DOF twist `[0, 0, 0, 0, wy, wz]` into head override position."""
+        """执行一个控制周期，并只把成功发布的速度写入 last_command。"""
         now = time.monotonic()
-        wy = float(values[4])
-        wz = float(values[5])
-        self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
+        wy = _clamp(float(values[4]), -self._max_wy, self._max_wy)
+        wz = _clamp(float(values[5]), -self._max_wz, self._max_wz)
 
         if self._dry_run:
-            if self._holding_state == "watchdog_hold":
-                self._holding_state = ""
-                self._announce(
-                    "resumed_from_watchdog",
-                    "fresh command received after watchdog hold",
-                )
             actual, _, stale = self._read_head_snapshot()
             self._integrate_target(
                 wy, wz, now, actual=None if stale else actual, require_status=False
             )
+            self._output_velocity = list(values)
             self._counts["dry_run_commands"] += 1
             self._last_error = ""
             self._last = {"verdict": "DRY_RUN", "reason": ""}
+            self._announce_resume()
             return
 
-        err, actual = self._safety_check()
+        err, actual = self._checked_state()
         if err:
-            if self._override_active:
-                self._publish_release()
-            self._last_error = err
-            self._last = {"verdict": "BLOCKED", "reason": err}
-            self._counts["publish_errors"] += 1
+            self._block_output(err)
             return
 
+        now = time.monotonic()
+        if self._lease_expires_at_ms is not None and now * 1000 >= self._lease_expires_at_ms:
+            self._hold()
+            return
+
+        previous = dict(self._target_rad) if self._target_rad is not None else dict(actual)
+        dt = self._control_dt(now)
         target = self._integrate_target(wy, wz, now, actual=actual, require_status=True)
         if target is None:
             return
 
-        if self._holding_state == "watchdog_hold":
-            self._holding_state = ""
-            self._announce(
-                "resumed_from_watchdog",
-                "fresh command received after watchdog hold",
+        velocities = []
+        for index, requested in zip(HEAD_INDICES, (wy, wz)):
+            effective = (target[index] - previous[index]) / dt if dt > 0 else 0.0
+            # 位置限幅后不继续给出朝限位外的速度，也不因反馈回收目标而反向突跳。
+            velocities.append(
+                math.copysign(min(abs(requested), abs(effective)), requested)
+                if requested * effective > 0 else 0.0
             )
 
-        # Explicit zero anchors target to actual angle; avoid spamming identical holds.
-        if abs(wy) < 1e-6 and abs(wz) < 1e-6:
-            self._last_error = ""
-            self._last = {"verdict": "HOLD", "reason": "zero velocity"}
+        if self._lease_expires_at_ms is not None and time.monotonic() * 1000 >= self._lease_expires_at_ms:
+            self._hold()
             return
 
-        self._publish_head_override(
+        published = self._publish_head_override(
             pitch_rad=target[HEAD_PITCH_INDEX],
             yaw_rad=target[HEAD_YAW_INDEX],
-            wy=wy,
-            wz=wz,
+            wy=velocities[0],
+            wz=velocities[1],
         )
+        if published:
+            self._output_velocity = [0.0, 0.0, 0.0, 0.0, *velocities]
+            self._announce_resume()
+            if not any(velocities):
+                self._last = {"verdict": "HOLD", "reason": "zero or limited velocity"}
+        else:
+            self._desired_command = [0.0] * 6
+            self._output_velocity = [0.0] * 6
+            self._lease_expires_at_ms = None
+
+    def _announce_resume(self) -> None:
+        if self._holding_state == "watchdog_hold" and self._lease_expires_at_ms is not None:
+            self._holding_state = ""
+            self._announce("resumed_from_watchdog", "fresh command received after watchdog hold")
+
+    def _control_dt(self, now: float) -> float:
+        if self._last_apply_at is None:
+            return 1.0 / self._control_hz
+        # 正常使用真实 dt；长时间失调度后最多推进两个周期，避免一次大步追赶积压。
+        return _clamp(now - self._last_apply_at, 0.0, 2.0 / self._control_hz)
 
     def _integrate_target(
         self,
@@ -1107,18 +1292,7 @@ class HeadServoPlugin:
         if self._target_rad is None:
             self._target_rad = dict(measured)
 
-        if abs(wy) < 1e-6 and abs(wz) < 1e-6:
-            # Explicit zero: anchor target to actual feedback (anti-windup).
-            if has_status:
-                self._target_rad[HEAD_PITCH_INDEX] = measured[HEAD_PITCH_INDEX]
-                self._target_rad[HEAD_YAW_INDEX] = measured[HEAD_YAW_INDEX]
-            self._last_apply_at = now
-            return self._target_rad
-
-        if self._last_apply_at is None:
-            dt = 1.0 / self._hz
-        else:
-            dt = _clamp(now - self._last_apply_at, 1.0 / (self._hz * 4.0), 0.25)
+        dt = self._control_dt(now)
         self._last_apply_at = now
 
         pitch_min = math.radians(self._pitch_min_deg)
@@ -1133,6 +1307,18 @@ class HeadServoPlugin:
         next_yaw = _clamp(
             self._target_rad[HEAD_YAW_INDEX] + wz * dt, yaw_min, yaw_max
         )
+
+        for index, velocity in zip(HEAD_INDICES, (wy, wz)):
+            if abs(velocity) < 1e-6:
+                if index not in self._held_axes and has_status:
+                    self._target_rad[index] = measured[index]
+                self._held_axes.add(index)
+            else:
+                self._held_axes.discard(index)
+        if abs(wy) < 1e-6:
+            next_pitch = self._target_rad[HEAD_PITCH_INDEX]
+        if abs(wz) < 1e-6:
+            next_yaw = self._target_rad[HEAD_YAW_INDEX]
 
         if has_status:
             next_pitch = _clamp(
@@ -1163,9 +1349,12 @@ class HeadServoPlugin:
         yaw_rad: float,
         wy: float,
         wz: float,
-    ) -> None:
+    ) -> bool:
         if self._cmd_pub is None:
-            return
+            self._last_error = "head_servo command publisher is unavailable"
+            self._last = {"verdict": "ERROR", "reason": self._last_error}
+            self._counts["publish_errors"] += 1
+            return False
         try:
             from interface_protocol.msg import JointOverrideCommand
 
@@ -1183,18 +1372,31 @@ class HeadServoPlugin:
             self._override_active = True
             self._release_failed = False
             self._counts["published"] += 1
+            self._last_command = [0.0, 0.0, 0.0, 0.0, float(wy), float(wz)]
+            self._last_published = {
+                "stamp_ms": int(time.time() * 1000),
+                "weight": 1.0,
+                "position_rad": [float(pitch_rad), float(yaw_rad)],
+                "velocity_rad_s": [float(wy), float(wz)],
+            }
             self._last_error = ""
             self._last = {"verdict": "APPLIED", "reason": ""}
+            return True
         except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
             self._counts["publish_errors"] += 1
+            self._release_failed = True
             self._last_error = f"publish failed: {exc}"
             self._last = {"verdict": "ERROR", "reason": self._last_error}
+            return False
 
     def _publish_release(self) -> bool:
         """Publish weight=0.0 to release head joint override."""
         if self._cmd_pub is None:
-            self._override_active = False
-            self._release_failed = False
+            if self._override_active or self._release_failed:
+                self._release_failed = True
+                self._last_error = "override release failed: command publisher is unavailable"
+                self._last = {"verdict": "ERROR", "reason": self._last_error}
+                return False
             return True
         try:
             from interface_protocol.msg import JointOverrideCommand
@@ -1223,6 +1425,15 @@ class HeadServoPlugin:
             self._cmd_pub.publish(msg)
             self._override_active = False
             self._release_failed = False
+            self._last_command = [0.0] * 6
+            self._last_published = {
+                "stamp_ms": int(time.time() * 1000),
+                "weight": 0.0,
+                "position_rad": list(pos),
+                "velocity_rad_s": [0.0, 0.0],
+            }
+            self._last_error = ""
+            self._last = {"verdict": "RELEASED", "reason": ""}
             self._counts["releases"] += 1
             return True
         except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
@@ -1233,20 +1444,26 @@ class HeadServoPlugin:
             return False
 
     def _hold(self, source: str = "watchdog", *, release_override: bool = False) -> None:
-        """Watchdog / pause / stop / halt hold: anchor target and optionally release override."""
+        """撤销运动租约；到期发送真实零速保持，中断/停机释放覆盖。"""
         self._counts["holds"] += 1
-        self._last_command = [0.0] * 6
+        self._desired_command = [0.0] * 6
+        self._output_velocity = [0.0] * 6
+        self._lease_expires_at_ms = None
         self._last_apply_at = None
         if self._sink is not None:
             self._sink.rebase([0.0] * 6)
-        actual, _, stale = self._read_head_snapshot()
-        if actual is not None and not stale:
-            self._target_rad = dict(actual)
-        if release_override and (self._override_active or self._release_failed):
-            self._publish_release()
         if source == "watchdog" and self._running and not self._paused:
             if self._holding_state != "watchdog_hold":
+                actual, _, stale = self._read_head_snapshot()
+                if actual is not None and not stale:
+                    self._target_rad = dict(actual)
+                    self._held_axes = set(HEAD_INDICES)
                 self._holding_state = "watchdog_hold"
-                self._announce("watchdog_hold", "command stream timeout or abort")
+                self._announce("watchdog_hold", "command lease expired or command stream timeout")
+            if not self._dry_run and (self._override_active or self._release_failed):
+                self._apply([0.0] * 6)
         else:
+            if release_override and (self._override_active or self._release_failed):
+                self._publish_release()
             self._target_rad = None
+            self._held_axes.clear()
