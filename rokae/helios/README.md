@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -12,6 +12,56 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+
+## 手臂控制 `arm_control`
+
+卡片名沿用仓库人形机器人的 `arm_control`。已有画布中的 `joint_move` 卡片需替换为 `arm_control`。
+
+`move_j` 填绝对关节角，留空轴保持当前角度。`rel_joint_mov_j` 填关节偏移，留空按零。单臂动作通过 `side=left/right` 选择手臂。各轴输入框下方标注经机载 iNex SDK 核对的软限位，按 J1 至 J7 两臂均为 −178°～178°、−120°～120°、−178°～178°、−60°～145°、−178°～178°、−60°～60°、−90°～90°。相对动作按当前角度加偏移后的最终目标校验，执行时以控制器返回的软限位为准。
+
+`reset` 需设置 `confirm_move=true`，以 10% 速度执行双臂固定姿态。画布可能保留上一次动作的选臂、关节值和速度，复位会忽略这些字段。校验双臂目标后先运行右臂 `[-90, 90, 0, 0, 0, 0, 0]`，确认到位停稳后再运行左臂 `[90, 90, 0, 0, 0, 0, 0]`，单位为度。复位可通过 `stop_motion` 中断，`side` 留空时由卡片选择当前手臂。
+
+画布生命周期 `stop` 将卡片置为 `idle` 并停止接收新的运动请求。已接受的动作仍会执行到终态，也可在停卡后通过显式确认的 `stop_motion` 停动。调用 `start` 恢复卡片的动作入口。`pause`、`resume` 与 `stop_motion` 等运动业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。单臂运动的速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
+
+越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
+
+`joint_controller.py` 使用 iNex WebSocket 获取非抢占控制权和实时状态，默认用原生 SDK 下发单臂运动。卡片要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
+
+iNex 后端默认启用，备齐宿主机文件时单卡 `start` 返回 `ready`，否则返回 `unavailable` 并列出缺失的文件。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
+
+标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，并用 `https://127.0.0.1:15678` 回传动作结果。Core 的自签证书没有 SAN，ACP 使用挂载的证书验证对端链路、跳过主机名校验，因此不需要额外的主机名别名。这份证书由同一台主机上的 Core 首次启动时生成，是唯一必需的挂载；缺少它时部署会报错。自定义部署可用 `HELIOS_CORE_CA_FILE` 和 `HELIOS_AGENT_CORE_URL` 覆盖，挂载目标 Core 的公共证书并确保回调地址可达。`ready` 只表示后端已启用，首次动作回执时才建立 TLS 连接。
+
+就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
+
+`arm_control` 已通过 Helios-2.1 真机画布验证。验证状态见 [VALIDATION.md](VALIDATION.md)。
+
+### 默认原生 SDK 运动通道
+
+标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
+
+在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识所在目录默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config` 只读挂载（容器内为 `/opt/helios-inex-sdk` 和 `/opt/helios-inex-config/machine_id`），路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_CONFIG_DIR` 覆盖。**这两个挂载在部署上是可选的**：宿主机没有时 Docker 只会建出空目录，Driver 其余卡片（关节、相机、深度、里程计）照常服务，只有 `arm_control` 的 `start` 返回 `unavailable` 并指出缺哪个文件。两个挂载源都是目录而不是文件，所以缺失的路径不会在厂家自己的文件位置上留下一个同名目录。Docker 在创建容器时就固定挂载内容：补装 SDK 或机身标识后要**重建容器**，`restart` 仍会用那个空挂载。
+
+设置 `HELIOS_INEX_NATIVE_MOTION=0` 后，手臂运动指令改走旧 WebSocket 通道，此时不需要 SDK 和机身标识。标准 `deploy/service.yml` 在创建容器时只要求 Core 回执证书存在；缺少 iNex SDK 或机身标识不影响部署，只让 `arm_control` 不可用。下方的禁用手臂运动覆盖文件用于**主动**关掉这张卡片（例如表单联调），不是缺少厂家文件时的救急手段。
+
+原生接口的核对基线为 aarch64 的 iNexus Client SDK 1.0.3。宿主机应固定使用与控制器固件和 Driver Python 兼容、经现场验证的版本。SDK 包需同时提供配套的 `env.sh`、`inex` Python 绑定、`libinex_client.so` 和 `robot_wire.py`。替换 SDK 或升级固件前，核对路点请求、运动及取消响应和规划状态的二进制布局与单位，再复测非抢占租约、到位、停止和取消。按版本及 SHA-256 保存已验证的 SDK 包，并通过 `HELIOS_INEX_SDK_DIR` 指向对应目录。若厂商许可允许团队内部托管，可将归档放入受访问控制的 COS，以固定版本和 SHA-256 分发，校验后安装。机身标识由目标机器人提供。
+
+### 禁用手臂运动
+
+需要静态查看表单，或宿主机缺少手臂 SDK、机身标识或 Core 回执证书时，将 [deploy/compose.no-arm-motion.yml](deploy/compose.no-arm-motion.yml) 加在基础 Compose 后面。覆盖文件要求 Docker Compose v2.24.4 或以上，强制 `HELIOS_JOINT_MOVE_ENABLED=0`，只保留相机、udev 和 DDS 使用的挂载。标准部署文件中的三个手臂专用挂载在容器创建前被替换。单独设置环境变量只能关闭卡片运动，Compose 仍会检查基础文件中的挂载。
+
+已有 Compose 项目在原来的 `docker compose` 命令中追加这份覆盖文件，并用原项目名更新 `rokae-helios` 服务。首次部署到缺少这些文件的机器时，从对应 PR 的仓库根目录执行，先把 `image` 换成 Bot 构建结果里的镜像完整名称。
+
+```bash
+image='<Bot 构建的 Helios 镜像完整名称>'
+{
+  printf 'services:\n'
+  sed -e "s|__IMAGE__|${image}|" -e 's/^/  /' rokae/helios/deploy/service.yml
+} | docker compose -p pr-image-rokae-helios -f - \
+  -f rokae/helios/deploy/compose.no-arm-motion.yml up -d --no-deps rokae-helios
+```
+
+旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-inex-config` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
 
 ## 数据与单位
 
@@ -151,6 +201,6 @@ python scripts/check_service_yml.py rokae/helios
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
+正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。

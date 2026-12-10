@@ -41,7 +41,42 @@ rokae-helios:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
+    # Mount only the public Core certificate, never the private key directory.
+    # This one is required: Agent Core writes it on first start on this same
+    # host, and without it the ACP completion callback cannot be authenticated.
+    - type: bind
+      source: ${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}
+      target: /run/helios-core-ca/cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
+    # The two vendor artefacts below are optional by construction. A host
+    # without them gets an empty directory and `arm_control` reports
+    # `unavailable` naming what is missing; every other card still runs. With
+    # `create_host_path: false` a missing SDK stopped the whole container, so
+    # cameras, depth and odometry went down with the arm. Both sources are
+    # directories, never files, so a missing path can never be materialised as
+    # a directory standing where the vendor's own file belongs.
+    # Docker fixes a mount at container creation: after installing the SDK or
+    # the machine ID, recreate the container; a restart keeps the empty bind.
+    - type: bind
+      source: ${HELIOS_INEX_SDK_DIR:-/opt/phanthy-motus/vendor/inex-sdk}
+      target: /opt/helios-inex-sdk
+      read_only: true
+      bind:
+        create_host_path: true
+    - type: bind
+      source: ${HELIOS_INEX_CONFIG_DIR:-/opt/inex/config}
+      target: /opt/helios-inex-config
+      read_only: true
+      bind:
+        create_host_path: true
   environment:
+    # Set 0 to keep the card out of the catalogue entirely; a host that simply
+    # lacks the SDK or machine ID needs no override, the card reports why.
+    - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
+    - HELIOS_INEX_NATIVE_MOTION=${HELIOS_INEX_NATIVE_MOTION:-1}
+    - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
@@ -57,5 +92,7 @@ rokae-helios:
     options:
       max-size: "10m"
       max-file: "3"
-  stop_grace_period: 15s
+  # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
+  # polling, then cancel and a queue check, each RPC capped at 6 s.
+  stop_grace_period: 30s
   restart: always
