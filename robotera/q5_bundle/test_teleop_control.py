@@ -587,6 +587,34 @@ def t_rejected_operation_does_not_bind():
     assert fwd._instance_id is not None
 
 
+# 卡片直连 MCP：未配对源帧被卡片侧拦截，不触达 live 下发
+def t_card_rejects_foreign_direct():
+    plugin = _live_plugin_ready()
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    applied = []
+    plugin._sink._apply = lambda values, gripper: applied.append(list(values))
+    frames_before = plugin._frames
+    frame = make_frame(2, 1_033_000_000)
+    frame["device_id"] = "attacker"
+    r = plugin.dispatch("submit_frame", {"frame": frame})
+    assert r.get("ok") is False
+    assert applied == []
+    assert plugin._frames == frames_before
+
+
+# 配对源帧通过卡片侧白名单（不误杀）
+def t_card_paired_source_passes():
+    plugin = _live_plugin_ready()
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    frame = make_frame(2, 1_033_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    plugin._check_source(frame)
+
+
 class _FlakyForwarder:
     def __init__(self, fails):
         self.calls = 0
@@ -641,6 +669,8 @@ CASES = [
     ("config.yaml 回退读取", t_resolve_from_yaml),
     ("未认证 input 不绑定", t_rejected_input_does_not_bind),
     ("未认证 operation 不绑定", t_rejected_operation_does_not_bind),
+    ("卡片拦截直连未配对帧", t_card_rejects_foreign_direct),
+    ("配对源通过卡片白名单", t_card_paired_source_passes),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

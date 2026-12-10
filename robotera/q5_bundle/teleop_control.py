@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -29,6 +30,7 @@ except Exception:  # pragma: no cover - 极小镜像缺 numpy 时降级
 from body_command import get_router
 from common.control import SCHEMA, ControlSink, parse_descriptor
 from control_contract import q5_is_control_ready
+from source_auth import SourceAuthenticator
 
 CARD = "teleop_control"
 TYPE = "actuator"
@@ -292,6 +294,19 @@ class Plugin:
         self._escalated = False
         self._last_guard = None
         self._last = None
+        # 卡片侧来源准入：与 bridge 同源配置（环境变量优先、config 回退）。
+        # 配置了白名单/密钥才启用；未配置时跳过（本地测试/未部署），
+        # 既有会话与 live 安全链不受影响。
+        _allowed = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID") \
+            or plugin_config.get("allowed_device_id")
+        if isinstance(_allowed, str):
+            _allowed = _allowed.strip() or None
+        _secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
+        self._source_auth = SourceAuthenticator(
+            allowed_device_id=_allowed,
+            pairing_secret=_secret,
+            require_signature=self._mode == "live",
+        ) if (_allowed or _secret) else None
         # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
         if self._mode == "live":
             try:
@@ -368,6 +383,14 @@ class Plugin:
             if len(pose.get("position", [])) != 3 or len(pose.get("orientation_xyzw", [])) != 4:
                 raise ValueError(f"{side}_invalid_pose")
         return frame
+
+    def _check_source(self, frame):
+        """卡片侧来源准入：直连 MCP 提交的帧也必须来自配对源。
+
+        与 bridge 的 DDS 侧校验形成两侧纵深；未配置 authenticator 时跳过。
+        """
+        if self._source_auth is not None:
+            self._source_auth.admit(frame)
 
     # 机器人锚点：必须基于当前真实关节反馈，任一关节缺失即拒绝，不回退 HOME。
     def _robot_anchor_poses(self, snap):
@@ -470,6 +493,7 @@ class Plugin:
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
+        self._check_source(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         snap = self._client.snapshot()
@@ -492,6 +516,7 @@ class Plugin:
 
     def submit_frame(self, frame):
         frame = self._check_frame(frame)
+        self._check_source(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         if not self._calibrated:
