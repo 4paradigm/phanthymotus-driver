@@ -9,7 +9,6 @@ import struct
 import threading
 import time
 from array import array
-from contextlib import suppress
 from pathlib import Path
 
 from basic_server import BasicServerClient
@@ -21,7 +20,6 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 STREAM_STALE_AFTER_S = 3.0
 STREAMS_WITH_UNVERIFIED_CADENCE = {"hard_estop", "charge_status", "gps"}
 MAX_LIDAR_POINTS = 10000
-LIDAR_FRAME_INTERVAL_S = 0.05
 
 
 def _normalize_motion_info(value, received_timestamp):
@@ -38,51 +36,75 @@ def _normalize_motion_info(value, received_timestamp):
     return value
 
 
-def pack_lidar_cloud(msg):
+def _pointcloud_field(msg, field):
+    import numpy as np
+
+    if (min(msg.width, msg.height, msg.point_step) <= 0
+            or msg.row_step < msg.width * msg.point_step or len(msg.data) < msg.height * msg.row_step):
+        raise ValueError("invalid PointCloud2 layout")
+    endian = ">" if msg.is_bigendian else "<"
+    if field is None or field.count != 1 or field.datatype not in (7, 8):
+        raise ValueError("invalid PointCloud2 field")
+    dtype = np.dtype(endian + {7: "f4", 8: "f8"}[field.datatype])
+    if not 0 <= field.offset <= msg.point_step - dtype.itemsize:
+        raise ValueError("invalid PointCloud2 field offset")
+    return np.ndarray((msg.height, msg.width), dtype, msg.data, field.offset,
+                      (msg.row_step, msg.point_step)).ravel()
+
+
+def pack_lidar_cloud(msg, cutoff, captured):
     """Encode a bounded XYZ sample using the canvas point-cloud wire format."""
     import numpy as np
 
-    width, height, step = msg.width, msg.height, msg.point_step
-    if min(width, height, step) <= 0 or msg.row_step < width * step or len(msg.data) < height * msg.row_step:
-        raise ValueError("invalid PointCloud2 row layout")
     fields = {field.name: field for field in msg.fields}
-    endian = ">" if msg.is_bigendian else "<"
-
-    def read_field(name):
-        field = fields.get(name)
-        if field is None or field.count != 1 or field.datatype not in (7, 8):
-            raise ValueError(f"invalid PointCloud2 {name} field")
-        dtype = np.dtype(endian + {7: "f4", 8: "f8"}[field.datatype])
-        if not 0 <= field.offset <= step - dtype.itemsize:
-            raise ValueError(f"invalid PointCloud2 {name} offset")
-        return np.ndarray((height, width), dtype, msg.data, field.offset, (msg.row_step, step)).ravel()
-
-    xyz = np.column_stack([read_field(axis) for axis in "xyz"])
+    xyz = np.column_stack([_pointcloud_field(msg, fields.get(axis)) for axis in "xyz"])
     valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
-    if (field := fields.get("timestamp")) is not None and field.datatype == 8:
-        # The Pro sometimes puts two 100 ms sweeps in one cloud. Keep the newer one.
-        with suppress(ValueError):
-            captured = read_field("timestamp")
-            stamp = msg.header.stamp
-            start = stamp.sec + stamp.nanosec * 1e-9
-            if 0.15 < np.fmax.reduce(captured[valid], initial=start) - start < 0.25:
-                valid &= captured >= start + 0.1
+    if cutoff is not None:
+        valid &= captured >= cutoff
     xyz = xyz[valid]
-    if not len(xyz):
-        raise ValueError("PointCloud2 has no valid XYZ points in the sample")
-    if len(xyz) > MAX_LIDAR_POINTS:
-        # Equalize the sampling density across frames without reusing old points.
-        cells = np.floor(xyz.astype(np.float64) / 0.12)
-        # Pack three cell indices into a sortable integer on the normal LiDAR range.
-        if np.max(np.abs(cells)) < 2**20:
-            x, y, z = cells.astype(np.int64).T
-            indices = np.unique((x << 42) + (y << 21) + z, return_index=True)[1]
-        else:
-            indices = np.unique(cells, axis=0, return_index=True)[1]
-        xyz = xyz[indices]
-    if len(xyz) > MAX_LIDAR_POINTS:
-        xyz = xyz[np.arange(MAX_LIDAR_POINTS) * len(xyz) // MAX_LIDAR_POINTS]
-    return struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4").tobytes(), len(xyz)
+    count = min(len(xyz), MAX_LIDAR_POINTS)
+    if not count:
+        raise ValueError("PointCloud2 has no valid XYZ points")
+    if len(xyz) > count:
+        xyz = xyz[np.arange(count) * len(xyz) // count]
+    return struct.pack("<II", 12, count) + xyz.astype("<f4", copy=False).tobytes(), count
+
+
+def select_lidar_scans(publish):
+    import numpy as np
+
+    last_pair = time.monotonic()
+    last_stamp, last_at = 0.0, float("-inf")
+
+    def receive(msg):
+        nonlocal last_pair, last_stamp, last_at
+        received = time.monotonic()
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp and stamp <= last_stamp + 0.005 and received - last_at < STREAM_STALE_AFTER_S:
+            return
+        captured = cutoff = None
+        field = next((field for field in msg.fields if field.name == "timestamp" and field.datatype == 8), None)
+        if field is not None:
+            try:
+                captured = _pointcloud_field(msg, field)
+            except ValueError:
+                pass
+            else:
+                # Both sensors may be packed in time order or as overlapping sweeps.
+                latest = np.fmax.reduce(captured, initial=-np.inf)
+                earliest = np.fmin.reduce(captured, initial=np.inf)
+                two_sweeps = 0.15 < latest - earliest < 0.25
+                overlapping = (captured[1:] < captured[:-1] - 0.025).any()
+                if overlapping or two_sweeps:
+                    last_pair = received
+                    if overlapping and two_sweeps:
+                        cutoff = latest - 0.1
+                elif received - last_pair < 1:
+                    return
+        if publish(msg, cutoff, captured, received):
+            last_stamp, last_at = stamp, received
+
+    return receive
 
 
 class M20Nodes:
@@ -180,54 +202,20 @@ class M20Nodes:
             self._received_at[key] = received_at
 
     def _lidar_callback(self, publisher, array_type):
-        def publish(msg, received_at):
+        def publish(msg, cutoff, captured, received_at):
             value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
                          point_count=msg.width * msg.height, output_points=0)
             try:
-                packet, output_points = pack_lidar_cloud(msg)
+                packet, output_points = pack_lidar_cloud(msg, cutoff, captured)
             except ValueError as exc:
                 value["error"] = str(exc)
             else:
                 publisher.publish(array_type(data=array("B", packet)))
                 value["output_points"] = output_points
             self._record_stream("lidar", value, received_at)
+            return value["output_points"] > 0
 
-        return self._merged_lidar_callback(publish)
-
-    def _merged_lidar_callback(self, publish):
-        # On hardware, the fuller copy of a scan can arrive 180 ms after the partial one.
-        pending = {}
-        last_stamp, last_at = 0, float("-inf")
-
-        def flush():
-            nonlocal last_stamp, last_at
-            cutoff = time.monotonic() - 0.25
-            ready = [stamp for stamp, (first, _, _) in pending.items() if first <= cutoff]
-            if ready:
-                last_stamp = max(ready)
-                _, last_at, msg = pending[last_stamp]
-                for stamp in [key for key in pending if key <= last_stamp]:
-                    del pending[stamp]
-                publish(msg, last_at)
-
-        def callback(msg):
-            received_at = time.monotonic()
-            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-            if stamp <= 0:
-                publish(msg, received_at)
-                return
-            tolerance_ns = 5_000_000
-            if stamp <= last_stamp + tolerance_ns and received_at - last_at < STREAM_STALE_AFTER_S:
-                return
-            scan = next((key for key in pending if abs(stamp - key) <= tolerance_ns), stamp)
-            first, _, previous = pending.get(scan, (received_at, received_at, msg))
-            if scan not in pending or msg.width * msg.height > previous.width * previous.height:
-                pending[scan] = (first, received_at, msg)
-            if len(pending) > 4:
-                del pending[min(pending)]
-
-        self.robot.create_timer(LIDAR_FRAME_INTERVAL_S, flush)
-        return callback
+        return select_lidar_scans(publish)
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
