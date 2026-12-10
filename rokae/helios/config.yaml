@@ -9,11 +9,18 @@ odometry_publish_hz: 10
 odometry_stale_timeout_s: 1.0
 odometry_sdk_host: 192.168.0.100
 odometry_sdk_port: 9003
+# loco_relative_move cruise caps; the chassis applies its own physical limits too.
+relative_max_linear_m_s: 0.3
+relative_max_angular_deg_s: 30
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0
 reconnect_delay_s: 1.0
 camera_publish_fps: 15
+depth_publish_fps: 13
+depth_cameras:
+  head: gmsl2-0
+  chest: gmsl2-2
 # Gemini 335Lg IMUs, selected by their GMSL2 link (stable across boots and units).
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
