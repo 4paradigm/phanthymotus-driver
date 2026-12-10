@@ -5006,6 +5006,7 @@ class SpeakerPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self.topic = ""
+        self._lock = threading.RLock()
 
     def get_tool(self):
         return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
@@ -5017,24 +5018,26 @@ class SpeakerPlugin:
         pass
 
     def stop(self):
-        self.nodes.speaker_stop()
-        self.topic = ""
+        with self._lock:
+            self.nodes.speaker_stop()
+            self.topic = ""
 
     def dispatch(self, action, args):
-        if action in ("start", "play"):
-            topic = str(args.get("input_topic") or self.topic or "").strip()
-            if not topic:
-                return {"state": "ready", "message": "等待 input_topic"}
-            self.stop()
-            self.nodes.speaker_start(topic)
-            self.topic = topic
-            return {"state": "running", "topic": self.topic}
-        if action in ("stop", "interrupt"):
-            self.stop()
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "running" if self.topic else "idle", "topic": self.topic}
-        raise ValueError(f"speaker: unknown action {action!r}")
+        with self._lock:
+            if action in ("start", "play"):
+                topic = str(args.get("input_topic") or self.topic or "").strip()
+                if not topic:
+                    return {"state": "ready", "message": "等待 input_topic"}
+                self.stop()
+                self.nodes.speaker_start(topic)
+                self.topic = topic
+                return {"state": "running", "topic": self.topic}
+            if action in ("stop", "interrupt"):
+                self.stop()
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+            raise ValueError(f"speaker: unknown action {action!r}")
 
 
 class InteractionPlugin:
