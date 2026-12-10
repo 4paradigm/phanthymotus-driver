@@ -4,6 +4,7 @@ from battery import BatteryCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from vendor_link import VendorLink
+from vision_capture import VisionCaptureCard
 
 
 def build_plugins(config, namespace, ros):
@@ -14,6 +15,7 @@ def build_plugins(config, namespace, ros):
         BatteryCard(namespace, ros, link),
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
+        VisionCaptureCard(config["vision_capture"]),
     ]
 
 

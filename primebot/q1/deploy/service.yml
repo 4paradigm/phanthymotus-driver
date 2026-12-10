@@ -5,11 +5,13 @@ primebot-q1:
   ipc: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
+    Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"
   restart: always
   logging:
     driver: local
