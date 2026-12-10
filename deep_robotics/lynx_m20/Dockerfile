@@ -14,8 +14,7 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py domain_bridge.py config.yaml driver.yaml /work/deep_robotics/lynx_m20/
-COPY resource/M20_kinematic.urdf /work/deep_robotics/lynx_m20/resource/M20_kinematic.urdf
+COPY main.py device.py basic_server.py domain_bridge.py m20_model.py config.yaml driver.yaml /work/deep_robotics/lynx_m20/
 COPY deploy/service.yml /deploy/service.yml
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
 EXPOSE 15716
