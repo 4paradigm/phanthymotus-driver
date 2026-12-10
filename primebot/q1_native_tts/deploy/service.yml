@@ -1,0 +1,12 @@
+primebot-q1-native-tts:
+  image: __IMAGE__
+  container_name: embodied-primebot-q1-native-tts
+  network_mode: host
+  environment:
+    Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
+  restart: always
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
