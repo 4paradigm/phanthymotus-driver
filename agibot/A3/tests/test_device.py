@@ -6006,13 +6006,37 @@ class FacePlayWiringTests(unittest.TestCase):
         face, _ = self._face(None, self.CATALOG)
         out = face.dispatch("list", {})
         self.assertEqual([(e["id"], e["name"], e["style"]) for e in out["emoticons"]],
-                         [("144", "wake_up（拟人风）", "拟人风"), ("3", "wake_up（科技风）", "科技风"),
-                          ("1", "error_dizzy（自建）", "自建")])
+                         [("default:144", "wake_up（拟人风）", "拟人风"),
+                          ("default:3", "wake_up（科技风）", "科技风"),
+                          ("custom:1", "error_dizzy（自建）", "自建")])
         self.assertEqual(out["emoticons"][0]["duration_ms"], 8000)
         self.assertEqual(len(out["resources"]), 5)  # 原始资源照旧返回
         options = face.get_tool()["inputSchema"]["properties"]["expression"]["oneOf"]
-        self.assertEqual(options[0], {"const": "144", "title": "wake_up（拟人风）"})
+        self.assertEqual(options[0], {"const": "default:144", "title": "wake_up（拟人风）"})
         self.assertEqual(len(options), 3)
+
+    def test_custom_and_factory_row_ids_do_not_collide(self):
+        # A3 实测（2026-12-10）：自建资源的行 id 从 1 重新编号，custom 的 2/3/4
+        # （thinking/neutral/talking）与 style_tech 的 2/3/4（disable_voice/wake_up/
+        # speaking）同号。选项值带来源，按选项播放要播到对的文件。
+        rows = [
+            {"id": 2, "resource_id": 15, "resource_name": "disable_voice", "duration": 12067,
+             "resource_path": "/agibot/data/resources/default/emoticon/style_tech/disable_voice/emoticon.mp4",
+             "emoticon_extra_info": {"display_name": {"zh_CN": "语音已禁用(科技风)"}}},
+            {"id": 2, "resource_id": 10002, "resource_name": "thinking", "duration": 3000,
+             "resource_path": "/agibot/data/resources/custom/emoticon/thinking/emoticon.mp4",
+             "emoticon_extra_info": {"display_name": {"zh_CN": "thinking"}}},
+        ]
+        face, transport = self._face(None, {"ResourceService": {"header": {"code": "0"}, "resources": rows}})
+        out = face.dispatch("list", {})
+        self.assertEqual([(e["id"], e["name"]) for e in out["emoticons"]],
+                         [("default:2", "语音已禁用(科技风)"), ("custom:2", "thinking（自建）")])
+        options = face.get_tool()["inputSchema"]["properties"]["expression"]["oneOf"]
+        self.assertEqual(len({o["const"] for o in options}), 2)
+        face.dispatch("play", {"expression": "custom:2"})
+        ((_, play),) = self._emoticon_calls(transport)
+        self.assertEqual((play["e_path"], play["e_id"]),
+                         ("/agibot/data/resources/custom/emoticon/thinking/emoticon.mp4", 10002))
 
     def test_list_accepts_nested_data_shape(self):
         nested = {"ResourceService": {"header": {"code": "0"},
@@ -6022,7 +6046,7 @@ class FacePlayWiringTests(unittest.TestCase):
 
     def test_play_by_expression_uses_catalog_path(self):
         face, transport = self._face(None, self.CATALOG)
-        out = face.dispatch("play", {"expression": "144"})
+        out = face.dispatch("play", {"expression": "default:144"})
         self.assertEqual(out["mode"], "manual")
         ((_, play),) = self._emoticon_calls(transport)
         self.assertEqual(play["e_path"],
@@ -6031,7 +6055,7 @@ class FacePlayWiringTests(unittest.TestCase):
 
     def test_play_by_expression_takes_precedence_over_path(self):
         face, transport = self._face(None, self.CATALOG)
-        face.dispatch("play", {"expression": "1", "e_path": "/emo/other", "repeat": 0})
+        face.dispatch("play", {"expression": "custom:1", "e_path": "/emo/other", "repeat": 0})
         ((_, play),) = self._emoticon_calls(transport)
         self.assertEqual((play["e_path"], play["e_id"], play["repeat"]),
                          ("/agibot/data/resources/custom/emoticon/error_dizzy/emoticon.mp4", 10001, -1))
@@ -6039,9 +6063,11 @@ class FacePlayWiringTests(unittest.TestCase):
     def test_play_unknown_expression_rejected_before_robot(self):
         face, transport = self._face(None, self.CATALOG)
         with self.assertRaises(ValueError):
-            face.dispatch("play", {"expression": "999"})
+            face.dispatch("play", {"expression": "default:999"})
         with self.assertRaises(ValueError):
-            face.dispatch("play", {"expression": "9"})  # 相对路径条目不可播
+            face.dispatch("play", {"expression": "default:9"})  # 相对路径条目不可播
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {"expression": "144"})  # 不带来源的旧格式
         self.assertEqual(self._emoticon_calls(transport), [])
 
     def test_start_loads_catalog_in_background(self):
@@ -6051,7 +6077,7 @@ class FacePlayWiringTests(unittest.TestCase):
         while not face._emoticons and time.monotonic() < deadline:
             time.sleep(0.02)
         options = face.get_tool()["inputSchema"]["properties"]["expression"].get("oneOf")
-        self.assertEqual([o["const"] for o in options], ["144", "3", "1"])
+        self.assertEqual([o["const"] for o in options], ["default:144", "default:3", "custom:1"])
 
     def test_bad_idle_e_path_fails_startup(self):
         with self.assertRaises(ValueError):

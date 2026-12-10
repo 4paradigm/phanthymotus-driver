@@ -5184,7 +5184,7 @@ class FacePlayPlugin:
     _STYLE_LABELS = {"style_anthropomorphic": "拟人风", "style_tech": "科技风"}
 
     def get_tool(self):
-        expression = {"type": "string", "description": "表情 ID（list 返回的 id）"}
+        expression = {"type": "string", "description": "表情 ID（list 返回的 id，如 default:144、custom:2）"}
         if self._emoticons:
             expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in self._emoticons]
         schema = action_schema(
@@ -5237,24 +5237,36 @@ class FacePlayPlugin:
         return resources
 
     def _list_emoticons(self, resources=None):
-        """可播放的表情：要有唯一 id 和绝对路径。刷新下拉框缓存并返回。"""
+        """可播放的表情：要有行 id 和绝对路径。刷新下拉框缓存并返回。
+
+        选项 id 是 ``来源:行 id``（``default:144``、``custom:2``）。"""
         resources = self._emoticon_resources() if resources is None else resources
         emoticons = []
+        seen = set()
         for r in resources:
             if not isinstance(r, dict):
                 continue
             path = str(r.get("resource_path") or r.get("path") or "")
             if r.get("id") in (None, "") or not path.startswith("/"):
                 continue
+            # 行 id 只在同一来源内唯一：自建资源从 1 重新编号，会和原厂撞号
+            # （A3 实测 custom 2/3/4 与 style_tech 的 2/3/4 同号）。选项值带上来源。
+            custom = "/resources/custom/" in path
+            option_id = f"{'custom' if custom else 'default'}:{r['id']}"
+            if option_id in seen:
+                continue
+            seen.add(option_id)
             names = (r.get("emoticon_extra_info") or {}).get("display_name") or {}
             name = names.get("zh_CN") or r.get("resource_name") or names.get("en_US") or str(r["id"])
-            if "/resources/custom/" in path:
+            if custom:
                 style = "自建"
             else:
                 style = self._STYLE_LABELS.get(path.split("/emoticon/", 1)[-1].split("/")[0], "")
             duration = r.get("duration")
+            # 原厂显示名已带风格（「已唤醒(拟人风)」），不再重复追加。
+            label = f"{name}（{style}）" if style and style not in name else name
             emoticons.append({
-                "id": str(r["id"]), "name": f"{name}（{style}）" if style else name,
+                "id": option_id, "name": label,
                 "style": style, "path": path, "resource_id": r.get("resource_id"),
                 "duration_ms": duration if isinstance(duration, (int, float))
                 and not isinstance(duration, bool) else None})
