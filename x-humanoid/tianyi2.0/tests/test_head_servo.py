@@ -1,0 +1,645 @@
+"""Unit tests for Tianyi 2.0 `head_servo` continuous angular-velocity card."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+DRIVER = Path(__file__).resolve().parents[1]
+REPO = DRIVER.parents[1]
+for p in (str(REPO), str(DRIVER)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import head_servo as HS  # noqa: E402
+from common.control import ControlSink, Verdict  # noqa: E402
+
+
+def _install_fake_bodyctrl(monkeypatch):
+    published = []
+
+    class SetMotorPosition:
+        def __init__(self):
+            self.name = 0
+            self.pos = 0.0
+            self.spd = 0.0
+            self.cur = 0.0
+
+    class CmdSetMotorPosition:
+        def __init__(self):
+            self.cmds = []
+
+    class FakePub:
+        def publish(self, msg):
+            published.append(msg)
+
+    pkg = types.ModuleType("bodyctrl_msgs")
+    msg_mod = types.ModuleType("bodyctrl_msgs.msg")
+    msg_mod.SetMotorPosition = SetMotorPosition
+    msg_mod.CmdSetMotorPosition = CmdSetMotorPosition
+    pkg.msg = msg_mod
+    monkeypatch.setitem(sys.modules, "bodyctrl_msgs", pkg)
+    monkeypatch.setitem(sys.modules, "bodyctrl_msgs.msg", msg_mod)
+    return FakePub(), published
+
+
+def _motor(mid, pos=0.0, speed=0.0, current=0.0, error=0):
+    return types.SimpleNamespace(
+        name=mid, pos=pos, speed=speed, current=current, error=error)
+
+
+def _status_msg(roll=0.0, pitch=0.0, yaw=0.0, error=0):
+    return types.SimpleNamespace(status=[
+        _motor(1, pos=roll, error=error),
+        _motor(2, pos=pitch, error=error),
+        _motor(3, pos=yaw, error=error),
+    ])
+
+
+def _power_msg(estop=False, remote_estop=False, power_on=True):
+    return types.SimpleNamespace(
+        is_estop=types.SimpleNamespace(data=estop),
+        is_remote_estop=types.SimpleNamespace(data=remote_estop),
+        is_power_on=types.SimpleNamespace(data=power_on),
+    )
+
+
+def _twist_msg(wy, wz, seq=1, now_ms=None, vx=0.0):
+    import time as _time
+    ts = int(_time.time() * 1000) if now_ms is None else now_ms
+    return {
+        "schema": "motus.control/1",
+        "seq": seq,
+        "stamp_ms": ts,
+        "obs_stamp_ms": ts,
+        "ttl_ms": 200,
+        "priority": 50,
+        "source": "mcp__actucore__navi",
+        "mode": "twist",
+        "dof": 6,
+        "values": [vx, 0.0, 0.0, 0.0, wy, wz],
+    }
+
+
+def _make_plugin(**cfg):
+    return HS.HeadServoPlugin(cfg, "nvidia_desktop", ros2=types.SimpleNamespace())
+
+
+def test_descriptor_and_tool_contract():
+    plugin = _make_plugin()
+    assert plugin.PREFIX == "head_servo"
+    tool = plugin.get_tool()
+    assert tool["name"] == "head_servo"
+    assert tool["inputSchema"]["x-resource"] == ["head"]
+    assert tool["topic_in"][0]["format"] == "control/velocity"
+
+    desc = plugin._info()["control_interface"]
+    assert desc["control_interface"] == "motus.control/1"
+    assert desc["mode"] == "twist"
+    assert desc["dof"] == 6
+    assert desc["limits"]["lower"][:4] == [0.0, 0.0, 0.0, 0.0]
+    assert desc["limits"]["upper"][:4] == [0.0, 0.0, 0.0, 0.0]
+    assert desc["limits"]["upper"][4] == pytest.approx(HS.DEFAULT_MAX_WY)
+    assert desc["limits"]["upper"][5] == pytest.approx(HS.DEFAULT_MAX_WZ)
+    limits_deg = plugin._info()["limits_deg"]
+    assert limits_deg["pitch"] == [HS.DEFAULT_PITCH_MIN_DEG, HS.DEFAULT_PITCH_MAX_DEG]
+    assert limits_deg["yaw"] == [HS.DEFAULT_YAW_MIN_DEG, HS.DEFAULT_YAW_MAX_DEG]
+
+
+def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
+    plugin = _make_plugin(dry_run=True)
+    sink = ControlSink(plugin._parsed_descriptor, plugin._apply,
+                       on_watchdog=plugin._hold, on_abort=plugin._hold)
+
+    bad = sink.submit(_twist_msg(0.0, 0.0, seq=1, vx=0.2))
+    assert bad.verdict is Verdict.REJECTED
+
+    ok = sink.submit(_twist_msg(0.2, -0.3, seq=2))
+    assert ok.applied
+    assert plugin._counts["dry_run_commands"] == 1
+
+
+def test_velocity_integration_publishes_clamped_head_positions(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0, max_lead_deg=8.0)
+    plugin._cmd_pub = pub
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # Apply wy=+0.5 rad/s (pitch down), wz=-0.8 rad/s (yaw right) for dt=0.1s.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    assert len(published) == 1
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.05, abs=1e-4)
+    assert by_id[3].pos == pytest.approx(-0.08, abs=1e-4)
+    assert by_id[2].cur == pytest.approx(5.0)
+
+    # Keep commanding while actual head stays at 0 -> lead clamp caps at 8 deg.
+    for _ in range(10):
+        now[0] += 0.1
+        plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    by_id = {c.name: c for c in published[-1].cmds}
+    max_lead = math.radians(8.0)
+    assert by_id[2].pos == pytest.approx(max_lead, abs=1e-4)
+    assert by_id[3].pos == pytest.approx(-max_lead, abs=1e-4)
+
+    # Explicit zero anchors target back to actual (0, 0) without publishing.
+    count_before = len(published)
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert len(published) == count_before
+    assert plugin._target_rad[2] == pytest.approx(0.0)
+    assert plugin._target_rad[3] == pytest.approx(0.0)
+
+
+def test_soft_limits_clamp_pitch_and_yaw(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(
+        dry_run=False, expected_hz=10.0,
+        pitch_min_deg=-10.0, pitch_max_deg=10.0,
+        yaw_min_deg=-30.0, yaw_max_deg=30.0,
+        max_lead_deg=20.0,
+    )
+    plugin._cmd_pub = pub
+    plugin._on_head_status(_status_msg(pitch=math.radians(9.5), yaw=math.radians(29.5)))
+    plugin._on_power_status(_power_msg())
+
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.6, 1.0])
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(math.radians(10.0), abs=1e-4)
+    assert by_id[3].pos == pytest.approx(math.radians(30.0), abs=1e-4)
+
+
+def test_safety_blocks_on_estop_motor_fault_or_stale_status(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+
+    # No status yet -> blocked.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "fresh /head/status" in plugin._last_error
+
+    # Motor fault -> blocked.
+    plugin._on_head_status(_status_msg(error=7))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "fault" in plugin._last_error
+
+    # Estop active -> blocked even with clean motor status.
+    plugin._on_head_status(_status_msg(error=0))
+    plugin._on_power_status(_power_msg(estop=True))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "emergency stop" in plugin._last_error
+
+
+def test_config_validation_rejects_invalid_limits():
+    plugin = _make_plugin()
+    res = plugin.dispatch("config", {"pitch_max_deg": 40.0})
+    assert res["state"] == "error"
+    res2 = plugin.dispatch("config", {"dry_run": "yes"})
+    assert res2["state"] == "error"
+    res3 = plugin.dispatch("config", {"dry_run": False, "max_wy": 0.8})
+    assert res3["state"] == "idle"
+    assert res3["dry_run"] is False
+    assert res3["control_interface"]["limits"]["upper"][4] == pytest.approx(0.8)
+
+
+def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    assert HS.POWER_STATUS_TOPIC == "/power/board/key_status"
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+
+    # Trigger a transient safety block before /head/status arrives.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    info = plugin._info()
+    assert "error" not in info
+    assert "fresh /head/status" in info["last_error"]
+    assert info["last"]["verdict"] == "BLOCKED"
+
+    # Once fresh /head/status arrives, publishing succeeds and clears last_error.
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 1
+    info2 = plugin._info()
+    assert "error" not in info2
+    assert info2["last_error"] == ""
+    assert info2["last"]["verdict"] == "APPLIED"
+
+
+def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
+    destroyed = []
+
+    class FakeSub:
+        def destroy(self):
+            destroyed.append("sub")
+
+    class FakeNode:
+        def destroy_node(self):
+            destroyed.append("node")
+
+    plugin = _make_plugin()
+    plugin._running = True
+    plugin._pub_node = FakeNode()
+    plugin._sub_node = FakeNode()
+    plugin._cmd_sub = FakeSub()
+
+    res = plugin.stop()
+    assert res["state"] == "idle"
+    assert destroyed == ["sub"]
+    assert plugin._pub_node is not None
+    assert plugin._sub_node is not None
+
+
+def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
+    _install_fake_bodyctrl(monkeypatch)
+    created_nodes = []
+    added_core = []
+    added_tianyi = []
+
+    class FakeSub:
+        def __init__(self, topic):
+            self.topic = topic
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    class FakeNode:
+        def __init__(self, name, context=None):
+            self.name = name
+            self.context = context
+            self.subs = []
+            self.pubs = []
+            created_nodes.append(self)
+
+        def create_publisher(self, msg_type, topic, qos):
+            self.pubs.append(topic)
+            return types.SimpleNamespace(topic=topic)
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            sub = FakeSub(topic)
+            self.subs.append(sub)
+            return sub
+
+    class FakeExec:
+        def __init__(self, bucket):
+            self._bucket = bucket
+
+        def add_node(self, node):
+            self._bucket.append(node)
+
+    # Install fake rclpy / std_msgs / bodyctrl_msgs symbols needed by _open_ros.
+    rclpy_mod = types.ModuleType("rclpy")
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = FakeNode
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=0)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=0)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=0, RELIABLE=1)
+    qos_mod.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    std_pkg = types.ModuleType("std_msgs")
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = object
+    std_pkg.msg = std_msg
+
+    sys.modules["bodyctrl_msgs.msg"].MotorStatusMsg = object
+    sys.modules["bodyctrl_msgs.msg"].PowerBoardKeyStatus = object
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    ros2 = types.SimpleNamespace(
+        ctx_core="ctx42",
+        ctx_tianyi="ctx0",
+        executor_core=FakeExec(added_core),
+        executor_tianyi=FakeExec(added_tianyi),
+    )
+    plugin = HS.HeadServoPlugin({}, "nvidia_desktop", ros2=ros2)
+
+    plugin._open_ros("/actucore/navi/cmd")
+    assert len(added_tianyi) == 1 and added_tianyi[0].name == "tianyi2_head_servo_pub"
+    assert len(added_core) == 1 and added_core[0].name == "tianyi2_head_servo_sub"
+    first_sub = plugin._cmd_sub
+
+    # Re-opening on a second start reuses the persistent nodes without re-adding them.
+    plugin._open_ros("/actucore/navi/head_cmd")
+    assert len(added_tianyi) == 1
+    assert len(added_core) == 1
+    assert first_sub.destroyed is True
+    assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
+
+
+def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeypatch):
+    import importlib
+    import threading
+
+    # Stub rclpy and logsafe so main.py can be imported without a ROS 2 runtime.
+    rclpy_mod = types.ModuleType("rclpy")
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    fake_logsafe = types.ModuleType("common.logsafe")
+    fake_logsafe.install = lambda: None
+    monkeypatch.setitem(sys.modules, "common.logsafe", fake_logsafe)
+    fake_ext = types.ModuleType("ext_devices")
+    fake_ext.DEFAULT_SENDER_PATH = ""
+    fake_ext.DEFAULT_SENDER_PORT = 0
+    fake_ext.probe_remote_host = lambda *_a, **_kw: {}
+    monkeypatch.setitem(sys.modules, "ext_devices", fake_ext)
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+
+    # 1) Conflict callback blocks head_servo start and resume.
+    conflict_reason = ["head_gesture sequence is active"]
+    plugin = HS.HeadServoPlugin(
+        {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
+        conflict=lambda: conflict_reason[0],
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    denied_start = plugin.dispatch("start", {})
+    assert denied_start["state"] == "error"
+    assert "head_gesture" in denied_start["error"]
+    assert not plugin.reserves_head()
+
+    # Clear conflict -> start succeeds, then pause -> conflict returns -> resume blocked.
+    conflict_reason[0] = ""
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running"
+    assert plugin.reserves_head()
+
+    plugin.dispatch("pause", {})
+    assert not plugin.reserves_head()
+    conflict_reason[0] = "head_gesture sequence is active"
+    denied_resume = plugin.dispatch("resume", {})
+    assert denied_resume["state"] == "error"
+    assert "head_gesture" in denied_resume["error"]
+
+    conflict_reason[0] = ""
+    resumed = plugin.dispatch("resume", {})
+    assert resumed["state"] == "running"
+    assert plugin.reserves_head()
+    plugin.stop()
+
+    # 2) TianyiDeviceBundle bidirectional arbitration with _head_gesture & _head_servo.
+    bundle = object.__new__(MAIN.TianyiDeviceBundle)
+    bundle._loco_servo = None
+    bundle._head_command_lock = threading.RLock()
+    gesture_active = [True]
+    bundle._head_gesture = types.SimpleNamespace(
+        _sequence=types.SimpleNamespace(is_active=lambda: gesture_active[0])
+    )
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
+        conflict=bundle._head_motion_problem,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    bundle._head_servo = servo
+
+    dispatched = []
+
+    def _fake_dispatch(tool_name, args):
+        if tool_name == "head_servo":
+            return servo.dispatch(args.get("action", ""), args)
+        dispatched.append((tool_name, args.get("action")))
+        return {"state": "ok"}
+
+    bundle._dispatch = _fake_dispatch
+
+    # While gesture is active, head_servo start is rejected.
+    res_block = bundle.dispatch("head_servo", {"action": "start"})
+    assert res_block["state"] == "error"
+    assert "head_gesture" in res_block["error"]
+
+    # Once gesture finishes, head_servo starts and blocks head / head_gesture motions.
+    gesture_active[0] = False
+    res_ok = bundle.dispatch("head_servo", {"action": "start"})
+    assert res_ok["state"] == "running"
+
+    res_head = bundle.dispatch("head", {"action": "move_pos", "yaw": 10.0})
+    assert res_head["state"] == "error" and res_head["owner"] == "head_servo"
+
+    res_scan = bundle.dispatch("head_gesture", {"action": "scan"})
+    assert res_scan["state"] == "error" and res_scan["owner"] == "head_servo"
+
+    # Non-motion actions (e.g. head_gesture.cancel) remain allowed.
+    res_cancel = bundle.dispatch("head_gesture", {"action": "cancel"})
+    assert res_cancel["state"] == "ok"
+    assert dispatched == [("head_gesture", "cancel")]
+    servo.stop()
+
+
+def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, capsys):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    activity = []
+    plugin = HS.HeadServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0},
+        "nvidia_desktop",
+        ros2=types.SimpleNamespace(),
+        on_activity=activity.append,
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    plugin.dispatch("start", {})
+    capsys.readouterr()  # clear start log
+
+    # 1) Explicit pause -> resume emits paused and resumed_from_pause once each.
+    plugin.dispatch("pause", {})
+    plugin.dispatch("pause", {})  # idempotent, should not duplicate
+    plugin.dispatch("resume", {})
+    plugin.dispatch("resume", {})  # idempotent, should not duplicate
+    assert [e["event"] for e in activity] == ["paused", "resumed_from_pause"]
+
+    out = capsys.readouterr().out
+    assert "[head_servo] paused:" in out
+    assert "[head_servo] resumed_from_pause:" in out
+
+    # 2) Watchdog hold -> blocked apply does NOT falsely announce resume -> fresh valid
+    #    apply announces resumed_from_watchdog ONCE (not per command).
+    plugin._hold()
+    plugin._hold()  # repeated watchdog tick should not duplicate
+    assert [e["event"] for e in activity] == [
+        "paused", "resumed_from_pause", "watchdog_hold",
+    ]
+    assert plugin._info()["holding_state"] == "watchdog_hold"
+
+    # No /head/status yet -> safety check blocks -> still in watchdog_hold.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert plugin._info()["holding_state"] == "watchdog_hold"
+    assert [e["event"] for e in activity] == [
+        "paused", "resumed_from_pause", "watchdog_hold",
+    ]
+
+    # Provide fresh status and send 3 commands -> resumed_from_watchdog emitted once.
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    for _ in range(3):
+        now[0] += 0.1
+        plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+
+    assert len(published) == 3
+    events = [e["event"] for e in activity]
+    assert events == [
+        "paused",
+        "resumed_from_pause",
+        "watchdog_hold",
+        "resumed_from_watchdog",
+    ]
+    info = plugin._info()
+    assert info["holding_state"] == ""
+    assert [e["event"] for e in info["events"]] == events
+    assert "error" not in info
+    plugin.stop()
+
+
+def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch):
+    # expected_hz=15, angular_accel=3.0 => max_delta_per_step = 0.2 rad/s.
+    plugin = _make_plugin(dry_run=True, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running"
+    sink_before = plugin._sink
+
+    # 1) Submit seq=5 with wz=0.15 (within single step 0.2 from 0).
+    res1 = plugin._sink.submit(_twist_msg(0.0, 0.15, seq=5))
+    assert res1.applied
+    assert plugin._last_command[5] == pytest.approx(0.15)
+
+    # 2) Live-reconfigure max_wz from 1.0 -> 1.5 while running.
+    cfg_res = plugin.dispatch("config", {"max_wz": 1.5})
+    assert cfg_res["state"] == "running"
+    assert cfg_res["control_interface"]["limits"]["upper"][5] == pytest.approx(1.5)
+    # Same ControlSink instance preserved (reconfigured in place, not replaced).
+    assert plugin._sink is sink_before
+
+    # 3) Sequence arbitration must survive: replaying seq=5 (or lower) is dropped.
+    stale_seq = plugin._sink.submit(_twist_msg(0.0, 0.2, seq=5))
+    assert not stale_seq.applied
+    assert stale_seq.verdict is Verdict.DROPPED
+
+    # 4) Step-clamp baseline (0.15) must survive: jumping to wz=1.2 on seq=6 is
+    #    clamped to 0.15 + 0.20 = 0.35, not jumped straight to 1.2 or 0.20.
+    res2 = plugin._sink.submit(_twist_msg(0.0, 1.2, seq=6))
+    assert res2.applied
+    assert plugin._last_command[5] == pytest.approx(0.35, abs=1e-4)
+    plugin.stop()
+
+
+def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0, max_lead_deg=8.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.01, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # 1) Nonzero velocity pushes target ahead of actual feedback, then head moves partway.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    assert len(published) == 1
+    moved_pitch, moved_yaw = 0.02, -0.03
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.01, pitch=moved_pitch, yaw=moved_yaw))
+
+    # Watchdog fires -> must publish a feedback-anchored hold at (0.01, 0.02, -0.03).
+    plugin._hold()
+    assert len(published) == 2
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[1].pos == pytest.approx(0.01)
+    assert by_id[2].pos == pytest.approx(moved_pitch)
+    assert by_id[3].pos == pytest.approx(moved_yaw)
+    assert plugin._info()["last"] == {"verdict": "HOLD", "reason": "watchdog hold"}
+
+    # Repeated watchdog tick while already held must not spam /head/cmd_pos.
+    plugin._hold()
+    assert len(published) == 2
+
+    # 2) Resume with fresh motion, then explicit pause -> publishes feedback-anchored hold.
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.04, yaw=-0.05))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.4, -0.6])
+    assert len(published) == 3
+
+    now[0] += 0.05
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.05, yaw=-0.07))
+    pause_info = plugin.dispatch("pause", {})
+    assert pause_info["state"] == "paused"
+    assert len(published) == 4
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.05)
+    assert by_id[3].pos == pytest.approx(-0.07)
+    assert pause_info["last"] == {"verdict": "HOLD", "reason": "pause hold"}
+
+    # 3) Resume, move, then explicit stop -> publishes feedback-anchored hold.
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, -0.4, 0.6])
+    assert len(published) == 5
+
+    now[0] += 0.05
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.03, yaw=-0.04))
+    assert plugin.stop()["state"] == "idle"
+    assert len(published) == 6
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.03)
+    assert by_id[3].pos == pytest.approx(-0.04)
+
+    # 4) Publish failure during hold is visible in publish_errors & last_error.
+    class FailingPub:
+        def publish(self, _msg):
+            raise RuntimeError("dds disconnected")
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin._cmd_pub = FailingPub()
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.01, yaw=0.01))
+    plugin._on_power_status(_power_msg())
+    plugin._hold()
+    info = plugin._info()
+    assert info["counts"]["publish_errors"] == 1
+    assert "dds disconnected" in info["last_error"]
+    assert info["last"]["verdict"] == "ERROR"
+    plugin.stop()

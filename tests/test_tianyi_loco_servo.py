@@ -259,8 +259,8 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
 
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
-    assert descriptor["footprint"] == {"half_width": 0.30,
-                                       "source": "estimate"}
+    assert descriptor["footprint"] == {"half_width": 0.275,
+                                       "source": "measured"}
 
     plugin = start(setup)
     assert plugin._info()["control_interface"]["footprint"] == descriptor["footprint"]
@@ -1403,6 +1403,7 @@ def test_min_vx_declares_only_the_measured_forward_floor(setup, min_vx):
     plugin = setup.create(min_vx=min_vx)
     info = plugin.dispatch("info", {})
     assert info["min_vx"] == min_vx
+    assert info["min_wz"] == 0.15
     assert info["control_interface"]["limits"]["min_magnitude"] == [min_vx, 0, 0, 0, 0, 0.15]
     assert info["control_interface"]["limits"]["min_magnitude_moving"] == [min_vx, 0, 0, 0, 0, 0]
     assert info["control_interface"]["limits"]["upper"] == [0.3, 0, 0, 0, 0, 1.0]

@@ -234,9 +234,10 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                  "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
                  "cancel_after_ms": CANCEL_AFTER_MS},
         "force_torque": None,
-        # Conservative width in the normal navigation posture. Navi adds clearance.
+        # Measured static chassis half-width for the normal navigation posture.
+        # Navi adds its own separate dynamic clearance margin.
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH_M,
-                      "source": "estimate"},
+                      "source": "measured"},
     }
     if response is not None:
         descriptor["response"] = copy.deepcopy(response)

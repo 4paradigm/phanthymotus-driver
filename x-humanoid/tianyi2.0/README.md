@@ -31,10 +31,16 @@ its startup snapshots use the current dimensions and calibration.
 
 The image cards report their calibrated geometry through `camera_info` and
 wait for both native camera calibrations and their own first published image
-before reporting startup success. Software calibration and payload tests do not establish physical
-distance accuracy. Keep the servo paused while checking reported target
-distance against lens-to-target tape measurements at 1, 1.5, and 2 metres,
-both centrally and off-centre, before testing approach/stop behaviour.
+before reporting startup success. When host TF is unavailable, the dynamic
+`vendor.body_mount` (`motus.camera_mount/1`, `mode: "dynamic"`,
+`parent_frame: "base_link"`, `origin: "ground_projected"`,
+`source: "calibrated_joint_fk"`, `accuracy_validated: false`) is computed from
+live `/leg/status`, `/waist/status`, and `/head/status` joint angles
+cross-checked against `/ob_camera_head/accel/sample`. Software calibration and
+payload tests do not establish physical distance accuracy. Keep the servo
+paused while checking reported target distance against lens-to-target tape
+measurements at 1, 1.5, and 2 metres, both centrally and off-centre, before
+testing approach/stop behaviour.
 
 ## Locomotion state card
 
@@ -215,9 +221,11 @@ ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
 source priority. Rejected/stale messages never feed the watchdog.
 
-The control descriptor declares a conservative `half_width: 0.30` m
-(`source: estimate`) for the measured 0.55 m navigation-posture width.
-With 0.10 m of clearance on each side, Navi requires a 0.80 m corridor.
+The control descriptor declares the measured navigation-posture footprint as
+`half_width: 0.275` m (`0.55` m overall width, source `measured`). Navi owns the
+separate dynamic clearance margin; with its default 0.15 m on each side the
+displayed avoidance corridor is therefore 0.85 m wide. The fallback used when
+a chassis declares no footprint is 1.00 m wide.
 
 The domain-42 input uses the existing socket subscription bridge. Output now
 uses the official Slamware C++ SDK, **not ROS `/cmd_vel`**: the Tianyi hardware
@@ -584,6 +592,34 @@ not establish that another controller took over; inspect the recorded details.
 Official references: [platform and heartbeat API](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/4.6.2_rtm/slamware_core_platform/),
 [velocity action](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/2.8.2_rtm/VelocityControlMoveAction/),
 [SDK downloads](https://www.slamtec.com/en/support).
+
+## Head servo card
+
+`head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
+(`head_link`, domain-42 `control/velocity` input -> domain-0 `/head/cmd_pos`
+position increments). It accepts `motus.control/1` `twist` messages using `wy`
+(pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
+`vz`, and `wx` are pinned to `[0, 0]`.
+
+- **Default dry-run**: new cards default to `dry_run: true`, validating and
+  counting incoming commands without publishing to `/head/cmd_pos`. No real
+  head motion occurs until `dry_run: false` is explicitly set in `start` or
+  `config`.
+- **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
+  subscribes to the input topic (default `/actucore/navi/cmd`, or
+  `/actucore/navi/head_cmd` when wired to `navi` port 2). `head_servo` and
+  `head` / `head_gesture` share atomic bidirectional arbitration: active head
+  gestures block `head_servo` start/resume, and a running `head_servo` blocks
+  discrete head/gesture motions until paused or stopped.
+- **Safety & limits**: hardware caps are `pitch [-25°, +25°]`,
+  `yaw [-90°, +90°]`, with conservative default soft limits
+  `pitch [-18°, +22°]`, `yaw [-85°, +85°]` (leaving margin before mechanical
+  stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
+  `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
+  `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
+  emergency stop. A 500 ms watchdog anchors the target to actual head feedback
+  on stream silence, and live `config` updates call `ControlSink.reconfigure()`
+  in place so sequence arbitration and `max_delta_per_step` baselines survive.
 
 ## Head camera snapshot card
 
