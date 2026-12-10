@@ -116,7 +116,6 @@ class TrajectoryControl:
     def play(self, args):
         # Never turn an older client's explicit dry run into motion.
         if args.get('execute') is False: raise ValueError('use_inspect_before_replay')
-        initial_scale = validate_speed_scale(args.get('speed_scale', 1.))
         with self.lock:
             self._idle()
             generation = self.control._generation
@@ -136,9 +135,6 @@ class TrajectoryControl:
             bounds = recording_speed_bounds(recording, self.arm.velocity)
             if bounds is not None:
                 recording['min_speed_scale'], recording['max_speed_scale'] = bounds
-            elif initial_scale != 1.:
-                raise ValueError('recording_speed_not_adjustable')
-            recording['initial_speed_scale'] = initial_scale
             if recording['frames'][0]['kind'] != 'target': raise ValueError('recording_initial_target_missing')
             ident = secrets.token_hex(16)
             with self.control._lock:
@@ -205,8 +201,7 @@ class TrajectoryControl:
                 start = self.control.clock() + 50_000_000
                 maximum = recording.get('max_speed_scale')
                 self.tempo = (ReplayTempo(start - 50_000_000, maximum,
-                                         min_scale=recording.get('min_speed_scale', ReplayTempo.MIN_SCALE),
-                                         initial_scale=recording.get('initial_speed_scale', 1.))
+                                         min_scale=recording.get('min_speed_scale', ReplayTempo.MIN_SCALE))
                               if maximum is not None else None)
                 self.last_action['phase'] = 'replaying'
             tempo = self.tempo
@@ -280,9 +275,12 @@ class TrajectoryControl:
             return {'active': True, 'action_id': self.last_action['action_id'],
                     **self.tempo.status(self.control.clock())}
 
-    def set_speed(self, requested):
+    def set_speed(self, requested, *, expected_action_id=None):
         validate_speed_scale(requested)
         with self.control._lock:
+            if expected_action_id is not None and (not self.last_action
+                    or self.last_action['action_id'] != expected_action_id):
+                raise ValueError('teaching_replay_changed')
             if self.tempo is None or self.cancel.is_set():
                 raise ValueError('no_adjustable_replay')
             return {'active': True, 'action_id': self.last_action['action_id'],

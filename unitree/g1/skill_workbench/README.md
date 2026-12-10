@@ -17,9 +17,11 @@
 
 保存的是一段固定轨迹的回放，物体位置变了不会自己适应。
 
-### 指定执行倍速
+### 运行中实时调速
 
-`g1_teaching` 的 `preview` / `run` 支持可选 `speed_scale` 参数，范围 0.5～2，不填按 1 倍执行。例如预览时传 `{"action":"preview","asset_id":"<资产ID>","speed_scale":2}`，随后按返回的 `execution_arguments` 完成原有确认流程并执行。预览会报告实际允许的倍速；改变倍速须重新预览，不能沿用旧编号。此参数适用于连续双臂录制，不改变移向起点和交权速度。执行期间需要动态调整时，使用 `motion_speed_control`。
+保持原有 `preview` / `run` 调用流程，每一遍从 1 倍速开始。动作运行中，在同一张 `g1_teaching` 卡片的 ACTION 中选择「实时调速」，填写 SPEED_SCALE（0.5～2），点击执行；MCP 参数为 `{"action":"set_speed","speed_scale":2}`。动作会在当前进度上平滑改速，不重新开始。`speed_info` 可查询目标倍速、当前倍速及允许范围；实际倍速受轨迹限速约束，移向起点和交权阶段不受影响。
+
+该接口只调整当前 teaching 动作，空闲时不预设下一次的倍速；`preview` / `run` 不接收 `speed_scale`。原有确认流程保持生效。此入口支持画布手动及直接 MCP 调用；当前 Core 的 Agent 同卡资源互斥限制仍存在，Agent 实时改速使用独立 `motion_speed_control`。
 
 ![设备检查](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/resource-center/uploads/docs-g1-teaching-g1-01-check.png)
 
