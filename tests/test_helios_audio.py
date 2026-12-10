@@ -388,7 +388,7 @@ def test_speaker_cleans_up_when_aplay_breaks_during_playback():
         return processes[-1]
 
     ros, mixer = FakeRos(), FakeMixer(on=False)
-    spk = HeliosSpeaker({}, ros=ros, popen=popen, mixer=mixer)
+    spk = HeliosSpeaker({"speaker_preroll_ms": 0}, ros=ros, popen=popen, mixer=mixer)
     spk.dispatch("start", {"input_topic": "/tts"})
     ros.subscriptions.get("/tts", lambda *a: None)(AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
     assert wait_for(lambda: mixer.on is False and "/tts" not in ros.subscriptions)
@@ -465,7 +465,9 @@ def speaker_with(stdin, config=None, clock=time.monotonic):
         processes.append(FakePlayback())
         processes[-1].stdin = stdin
         return processes[-1]
-    spk = HeliosSpeaker(config or {}, ros=FakeRos(), popen=popen, mixer=FakeMixer(), clock=clock)
+    # Amplifier warm-up off unless a test is about it: these tests follow frames from the start.
+    config = {"speaker_preroll_ms": 0, **(config or {})}
+    spk = HeliosSpeaker(config, ros=FakeRos(), popen=popen, mixer=FakeMixer(), clock=clock)
     return spk, spk._ros, processes
 
 
@@ -710,7 +712,8 @@ def _pipe_speaker(stderr=b"", config=None):
         process.stdin = os.fdopen(write_fd, "wb", buffering=0)
         process.stderr = io.BytesIO(stderr)
         return process
-    spk = HeliosSpeaker(config or {}, ros=FakeRos(), popen=popen, mixer=FakeMixer())
+    config = {"speaker_preroll_ms": 0, **(config or {})}
+    spk = HeliosSpeaker(config, ros=FakeRos(), popen=popen, mixer=FakeMixer())
     return spk, reads
 
 
@@ -851,4 +854,29 @@ def test_live_mode_skips_a_pause_in_front_of_newer_audio():
         ros.subscriptions["/tts"](AUDIO_FORMAT, f)
     assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) == 8)
     assert spk.dispatch("info", {})["skipped_quiet"] == 0
+    spk.dispatch("stop", {})
+
+
+def test_keep_alive_warms_the_amplifier_up_before_the_first_audio():
+    # The amplifier switches on only after the new PCM has run for up to ~0.1 s plus its own
+    # start-up; TTS that played at once lost its first syllable ("我爱第四范式" -> "爱第四范式").
+    # A freshly started aplay gets speaker_preroll_ms of silence first; the audio waits, unlost.
+    stdin = RecordingStdin()
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        processes[-1].stdin = stdin
+        return processes[-1]
+    ros = FakeRos()
+    spk = HeliosSpeaker({"speaker_preroll_ms": 300}, ros=ros, popen=popen, mixer=FakeMixer())
+    started = time.monotonic()
+    spk.dispatch("start", {"input_topic": "/tts"})
+    word = b"\x10\x27" * FRAME_SAMPLES  # 10000
+    ros.subscriptions["/tts"](AUDIO_FORMAT, word)
+    assert wait_for(lambda: any(any(w) for w in stdin.writes))
+    first_audio = time.monotonic() - started
+    silent = [w for w in stdin.writes[:stdin.writes.index(next(w for w in stdin.writes if any(w)))]]
+    assert first_audio >= 0.29 and len(silent) >= 8  # ~300 ms of 32 ms silence frames first
+    assert spk.dispatch("info", {})["dropped"] == 0
     spk.dispatch("stop", {})

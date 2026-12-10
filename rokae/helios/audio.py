@@ -584,7 +584,28 @@ class HeliosSpeaker:
         out_frame = self._out_frame_bytes()
         timeout = FRAME_MS / 2000 if fd is not None else FRAME_MS / 1000
         window_start = window_min = None
+        # The amplifier comes on only after audio-amp.service sees the new PCM running (it polls
+        # every 0.1 s). With keep-alive the first audio would otherwise play at once and lose its
+        # first syllable (TTS "我爱第四范式" played as "爱第四范式"), so a freshly started aplay
+        # gets speaker_preroll_ms of silence first; audio arriving meanwhile waits in the queue.
+        warm_until = time.monotonic() + self._preroll_ms / 1000 if self._keep_alive else 0.0
         while True:
+            if time.monotonic() < warm_until:
+                while fd is not None and _pipe_bytes(fd) >= out_frame:
+                    if stop.wait(PIPE_POLL_S):
+                        return
+                if stop.is_set():
+                    return
+                data = mono_to_stereo(silence) if self._out_channels == 2 else silence
+                try:
+                    process.stdin.write(data)
+                    self._filled += 1
+                except (BrokenPipeError, ValueError, OSError) as exc:
+                    self._playback_failed(process, exc)
+                    return
+                if fd is None and stop.wait(FRAME_MS / 1000):
+                    return
+                continue
             # aplay reads only as fast as it plays. Hand it the next frame (audio or keep-alive
             # silence) only once it has read the last, so whatever waits stays in the queue, where
             # the caps and the backlog trimming apply. Unpaced, the keep-alive filled the pipe and
