@@ -38,13 +38,13 @@ class ReplayTempo:
     MAX_SCALE = 2.
     RAMP_RATE = 2.0  # Change in speed multiplier per wall-clock second.
 
-    def __init__(self, now_ns, max_scale, *, min_scale=MIN_SCALE):
+    def __init__(self, now_ns, max_scale, *, min_scale=MIN_SCALE, initial_scale=1.):
         self.min_scale = min_scale
         self.max_scale = min(self.MAX_SCALE, max_scale)
         self._lock = threading.Lock()
         self._anchor_ns = now_ns
         self._position_ns = -50_000_000
-        self._scale = self._target_scale = 1.0
+        self._scale = self._target_scale = max(self.min_scale, min(initial_scale, self.max_scale))
 
     def _sample(self, now_ns):
         seconds = (max(now_ns, self._anchor_ns) - self._anchor_ns) / 1e9

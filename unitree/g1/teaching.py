@@ -29,7 +29,7 @@ class G1TeachingAdapter:
         "conditions_placeholder": "例如：物体位置与示教时一致，双臂到录制起点的路径畅通。",
     }
     replay_instruction = (
-        "执行时由 G1 原控制器先低速移动到录制起点，再按 1 倍速回放；"
+        "执行时由 G1 原控制器先低速移动到录制起点，再按 speed_scale 指定倍速回放（默认 1 倍）；"
         "本次确认须包含移向起点的路径和录制动作的活动空间。"
         "起点差异仅供显示，不设关节容差。"
         "运行中可通过 set_speed 的 speed_scale 参数实时调速，范围 0.5～2，实际受轨迹限速约束；"
@@ -265,6 +265,7 @@ class G1TeachingAdapter:
             return {"ready": False, "can_trial": False, "error": str(exc)}
 
     def play(self, filename, args):
+        requested_scale = validate_speed_scale(args.get('speed_scale', 1.))
         # Reject malformed execution before consuming the one-use preview.
         if args.get("execute") is True and not args.get("preview_id"):
             raise ValueError("missing_preview_id: 请补齐本次预览编号，没有执行动作")
@@ -276,17 +277,21 @@ class G1TeachingAdapter:
             raise ValueError('execution_context_changed')
         self.trajectory._idle()
         recording = self.inspect(filename)
+        if requested_scale != 1. and not recording.get('speed_adjustable', False):
+            raise ValueError('recording_speed_not_adjustable')
+        effective_scale = max(recording.get('min_speed_scale', 1.),
+                              min(requested_scale, recording.get('max_speed_scale', 1.)))
         start = self.start_difference(filename)
         if not start["can_trial"]:
             raise ValueError(start["error"])
         if epoch != self.epoch or generation != self.control._generation or context != self.execution_context():
             raise ValueError("replay_cancelled")
-        signature = (filename, recording["sha256"], recording["binding"], generation, epoch)
+        signature = (filename, recording["sha256"], recording["binding"], generation, epoch, requested_scale)
         if not args.get("execute"):
             ident = secrets.token_hex(16)
             self.preview = (ident, time.monotonic()+60, signature)
             return {"preview_id": ident, "executed": False,
-                    "speed_scale": 1.,
+                    "requested_speed_scale": requested_scale, "speed_scale": effective_scale,
                     "min_speed_scale": recording.get('min_speed_scale', 1.),
                     "max_speed_scale": recording.get('max_speed_scale', 1.),
                     "duration_seconds": recording["duration_seconds"], "binding": recording["binding"],
@@ -300,8 +305,9 @@ class G1TeachingAdapter:
             raise ValueError("teaching_preview_mismatch: 请使用本次预览返回的完整编号，没有执行动作")
         self.preview = None
         result = self._call("play", filename=filename, expected_generation=generation,
-                            expected_sha256=recording["sha256"])
-        return {**result, "state": result["status"]}
+                            expected_sha256=recording["sha256"], speed_scale=requested_scale)
+        return {**result, "state": result["status"],
+                "requested_speed_scale": requested_scale, "speed_scale": effective_scale}
 
     def wait(self, action_id):
         deadline = time.monotonic()+self.completion_timeout
@@ -320,12 +326,14 @@ class G1TeachingPlugin(TeachingPlugin):
     def get_tools(self):
         tools = super().get_tools()
         tools[0]['description'] = ('G1 双臂示教技能：基于已验证录制执行，保留标定和设备绑定；'
-                                   '默认 1 倍速执行；运行中用 set_speed 实时调整至 0.5～2 倍速，'
+                                   'preview/run 通过 speed_scale 指定 0.5～2 倍速，默认 1 倍；运行中也可用 set_speed 调速，'
                                    '用 speed_info 查询，实际受轨迹限速约束。')
         schema = tools[0]['inputSchema']
         schema['properties']['speed_scale'] = {
             'type': 'number', 'minimum': ReplayTempo.MIN_SCALE, 'maximum': ReplayTempo.MAX_SCALE,
-            'default': 1., 'description': '当前 teaching 动作的目标倍速，0.5～2；实际受轨迹限速约束'}
+            'default': 1., 'description': '动作倍速，0.5～2，默认 1；预览与执行须一致，实际受轨迹限速约束'}
+        for action in ('preview', 'run'):
+            schema['x-action-params'][action]['params'].append('speed_scale')
         for action, title, params in (('set_speed', '实时调速', ['speed_scale']),
                                       ('speed_info', '查询当前倍速', [])):
             schema['properties']['action']['enum'].append(action)
@@ -335,16 +343,22 @@ class G1TeachingPlugin(TeachingPlugin):
 
     def _validate(self, action, args):
         super()._validate(action, args)
-        if action == 'set_speed':
-            if 'speed_scale' not in args:
-                raise ValueError('missing_speed_scale')
+        if action == 'set_speed' and 'speed_scale' not in args:
+            raise ValueError('missing_speed_scale')
+        if action in ('preview', 'run', 'set_speed') and 'speed_scale' in args:
             validate_speed_scale(args['speed_scale'])
+
+    def _run(self, args):
+        result = super()._run(args)
+        if result.get('executed') is False and 'speed_scale' in args:
+            result['execution_arguments']['speed_scale'] = args['speed_scale']
+        return result
 
     def dispatch(self, action, args):
         # Canvas can retain a hidden input when the action dropdown changes.
-        # A stale tempo field must neither block preview/run/stop nor set the
-        # next run's initial tempo. Only set_speed consumes this parameter.
-        if action != 'set_speed':
+        # Ignore this field only for actions that do not consume a tempo.
+        # preview/run bind it to this execution; set_speed adjusts an active run.
+        if action not in ('preview', 'run', 'set_speed'):
             args = {key: value for key, value in args.items() if key != 'speed_scale'}
         if action not in ('set_speed', 'speed_info'):
             return super().dispatch(action, args)

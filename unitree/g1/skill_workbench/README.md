@@ -17,11 +17,13 @@
 
 保存的是一段固定轨迹的回放，物体位置变了不会自己适应。
 
-### 运行中实时调速
+### 运行前指定动作倍速
 
-保持原有 `preview` / `run` 调用流程，每一遍从 1 倍速开始。动作运行中，在同一张 `g1_teaching` 卡片的 ACTION 中选择「实时调速」，填写 SPEED_SCALE（0.5～2），点击执行；MCP 参数为 `{"action":"set_speed","speed_scale":2}`。动作会在当前进度上平滑改速，不重新开始。`speed_info` 可查询目标倍速、当前倍速及允许范围；实际倍速受轨迹限速约束，移向起点和交权阶段不受影响。
+在 `g1_teaching` 的 ACTION 中选择「运行技能」，SPEED_SCALE 与 ASSET_ID、EXECUTE 等参数并列。填写 0.5～2，不填默认 1；沿用原有预览、确认和执行流程，预览与执行使用相同倍速，动作从开始按该倍率播放。预览会显示实际允许倍速，修改倍速需要重新预览。MCP 示例：`{"action":"preview","asset_id":"<资产ID>","speed_scale":0.5}`，随后按返回的 execution_arguments 确认后执行。
 
-该接口只调整当前 teaching 动作，空闲时不预设下一次的倍速；`preview` / `run` 不接收 `speed_scale`。原有确认流程保持生效。此入口支持画布手动及直接 MCP 调用；当前 Core 的 Agent 同卡资源互斥限制仍存在，Agent 实时改速使用独立 `motion_speed_control`。
+实时接口作为补充保留：动作运行中选择「实时调速」，填写 SPEED_SCALE 后执行；MCP 为 `{"action":"set_speed","speed_scale":2}`。`speed_info` 查询当前速度，实际值受轨迹限速约束。移向起点和交权阶段不调速。原有确认流程保持生效，实时设置不持久到下一遍。
+
+运行前指定倍速适用于普通画布及 Agent 的 preview/run 流程。当前 Core 的 Agent 同卡资源互斥限制仅影响运行中的 set_speed；Agent 实时改速仍使用独立 `motion_speed_control`。
 
 ![设备检查](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/resource-center/uploads/docs-g1-teaching-g1-01-check.png)
 

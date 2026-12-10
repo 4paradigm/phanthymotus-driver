@@ -142,19 +142,20 @@ def test_invalid_live_speed_rejected_before_accessing_robot(tmp_path, scale):
         service.dispatch('set_speed', {'speed_scale': scale})
 
 
-def test_schema_exposes_live_action_instead_of_run_parameter(tmp_path):
+def test_schema_exposes_run_speed_and_supplementary_live_action(tmp_path):
     service = G1TeachingPlugin(SimpleNamespace(title='G1'), tmp_path, 'g1_teaching')
     schema = service.get_tools()[0]['inputSchema']
     assert schema['x-action-params']['set_speed']['required'] == ['speed_scale']
     assert schema['properties']['speed_scale']['default'] == 1.
     for action in ('preview', 'run'):
-        assert 'speed_scale' not in schema['x-action-params'][action]['params']
+        assert 'speed_scale' in schema['x-action-params'][action]['params']
+        assert 'speed_scale' not in schema['x-action-params'][action]['required']
     with pytest.raises(ValueError, match='missing_speed_scale'):
         service.dispatch('set_speed', {})
 
 
 @pytest.mark.parametrize('stale_speed', [.5, 1., 2.])
-def test_canvas_hidden_speed_does_not_block_preview_run_or_set_initial_speed(teaching_replay, monkeypatch, stale_speed):
+def test_canvas_run_speed_is_applied_after_preview_confirmation(teaching_replay, monkeypatch, stale_speed):
     service, control, arm, channel, _ = teaching_replay
     actual_speeds = []
     write_replay = arm.write_replay
@@ -164,13 +165,29 @@ def test_canvas_hidden_speed_does_not_block_preview_run_or_set_initial_speed(tea
     monkeypatch.setattr(arm, 'write_replay', write)
     args = {'asset_id': 'a' * 32, 'speed_scale': stale_speed}
     preview = service.dispatch('preview', args)
-    assert not channel.positions and preview['speed_scale'] == 1.
-    assert 'speed_scale' not in preview['execution_arguments']
+    assert not channel.positions and preview['speed_scale'] == stale_speed
+    assert preview['execution_arguments']['speed_scale'] == stale_speed
     assert args['speed_scale'] == stale_speed  # Do not mutate the caller's form.
     service.dispatch('run', dict(preview['execution_arguments'], workspace_clear=True,
                                 take_control=True, speed_scale=stale_speed))
     control.trajectory.thread.join(5)
     service.observer.join(2)
     assert service.last_run['status'] == 'completed', service.last_run
-    assert set(actual_speeds) == {1.}
+    assert set(actual_speeds) == {stale_speed}
     assert service.dispatch('speed_info', {'speed_scale': stale_speed}) == {'active': False, 'speed_scale': 1.}
+
+
+def test_changed_run_speed_requires_fresh_preview(teaching_replay):
+    service, _, _, channel, _ = teaching_replay
+    preview = service.dispatch('preview', {'asset_id': 'a' * 32, 'speed_scale': .5})
+    with pytest.raises(ValueError, match='teaching_preview_expired'):
+        service.dispatch('run', dict(preview['execution_arguments'], workspace_clear=True,
+                                    take_control=True, speed_scale=2.))
+    assert not channel.positions
+
+
+@pytest.mark.parametrize('value', [True, '2', None, .49, 2.01, float('nan')])
+def test_invalid_initial_speed_rejected_before_preview(tmp_path, value):
+    service = G1TeachingPlugin(SimpleNamespace(title='G1'), tmp_path, 'g1_teaching')
+    with pytest.raises(ValueError, match='invalid_speed_scale'):
+        service.dispatch('preview', {'asset_id': 'a' * 32, 'speed_scale': value})
