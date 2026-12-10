@@ -17,6 +17,16 @@ from agibot.A3 import jazzy_relay
 
 
 class JazzyRelayPreflightTests(unittest.TestCase):
+    def test_saturated_worker_serves_the_stream_waiting_longest(self):
+        keys = ["a", "b", "c", "d"]
+        pending = dict.fromkeys(keys, "frame")
+        last_emit = {"a": 3.0, "b": 2.0, "c": 4.0, "d": 1.0}
+        pick = lambda active: jazzy_relay._next_due(keys, active, pending, last_emit, 10.0, lambda k: 0.1)
+        self.assertEqual(pick(set(keys)), "d")          # last in order, but oldest
+        self.assertEqual(pick({"a", "c"}), "a")         # inactive streams are skipped
+        pending["a"] = None
+        self.assertEqual(pick({"a"}), None)
+
     def test_spin_step_survives_a_take_on_a_destroyed_subscription(self):
         class InvalidHandle(Exception):
             pass

@@ -116,6 +116,17 @@ def _sync_camera_subscriptions(node, subscriptions, wanted, make_subscription):
         print(f"[relay] raw subscription enabled key={key}", flush=True)
 
 
+def _next_due(keys, active, pending, last_emit, now, min_interval):
+    """The due stream encoded longest ago, so no stream on a busy worker starves.
+
+    Taking the first due key in a fixed order starved the last one on a
+    saturated worker (waist_front_d415_depth went dark with ten cards open).
+    """
+    due = [k for k in keys if k in active and pending[k] is not None
+           and now - last_emit[k] >= min_interval(k)]
+    return min(due, key=last_emit.__getitem__, default=None)
+
+
 def _spin_once_tolerant(executor, timeout_sec=0.05):
     """One executor step that survives a take on a just-destroyed subscription."""
     try:
@@ -603,12 +614,9 @@ def _media_all():
                         emit_heartbeat = True
                         heartbeat_keys = set(active_state["keys"])
                         break
-                    for key in keys:
-                        if (key in active_state["keys"] and pending[key] is not None
-                                and now - last_emit[key] >= min_interval(key)):
-                            stream_key, msg = key, pending[key]
-                            pending[key] = None
-                            break
+                    stream_key = _next_due(keys, active_state["keys"], pending, last_emit, now, min_interval)
+                    if stream_key is not None:
+                        msg, pending[stream_key] = pending[stream_key], None
                     if msg is None:
                         wake.wait(timeout=0.02)
             if sync_target is not None:
