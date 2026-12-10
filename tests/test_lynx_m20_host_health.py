@@ -12,6 +12,12 @@ from optional_query import QueryCard
 
 
 class QueryCardContractTest(unittest.TestCase):
+    def test_plugin_prefix_matches_tool_name(self):
+        from host_health import build
+        card = build(None, "test", {"enabled": True})
+        self.assertEqual("host_health", type(card).PREFIX)
+        self.assertEqual(card.PREFIX, card.get_tool()["name"])
+
     def test_sensor_lifecycle_and_query_payload(self):
         payload = {"cpu_usage_pct": 25.0, "available": True}
         card = QueryCard("host_health", "Host health", {"enabled": True}, lambda: payload)

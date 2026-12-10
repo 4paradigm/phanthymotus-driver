@@ -3,6 +3,8 @@ import threading,time
 from common.vendor_runtime import action_schema, tool
 
 class QueryCard:
+    PREFIX = "host_health"
+
     def __init__(self,name,desc,cfg,query):
         self.name,self.desc,self.cfg,self.query=name,desc,cfg,query
         self.lock=threading.RLock()
