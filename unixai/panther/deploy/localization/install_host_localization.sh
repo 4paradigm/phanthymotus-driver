@@ -71,6 +71,13 @@ done
 [[ -f "${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml" ]] || \
     fail "map manifest not found: ${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml"
 
+if [[ "$INSTALL_SLAM_START" == false ]]; then
+    [[ -f /opt/unix/scripts/slam_start.sh ]] || \
+        fail "--skip-slam-start requires an existing vendor launcher to inspect"
+    grep -Eq 'slam:=false' /opt/unix/scripts/slam_start.sh || \
+        fail "vendor slam_start.sh may start vendor SLAM; refusing to enable static AMCL without a mutually exclusive launcher"
+fi
+
 for file in \
     ekf_mh3.yaml \
     amcl_formal.yaml \

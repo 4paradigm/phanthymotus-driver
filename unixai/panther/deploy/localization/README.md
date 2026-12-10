@@ -61,9 +61,21 @@ The installer:
 - enables, but does not start, the services
 - writes `static_map.path` for the selected map
 
-Use `--skip-slam-start` when the robot's vendor `slam_start.sh` and launcher
-lifecycle must remain unchanged. The localization units and EKF ordering
-drop-in are still installed.
+Use `--skip-slam-start` only when the robot's vendor `slam_start.sh` must
+remain unchanged and it already contains `slam:=false`. The installer refuses
+that option when the existing launcher may start vendor SLAM, because vendor
+SLAM and the static AMCL graph would conflict. In that case use the default
+installation, which installs the audited single-lidar launcher, or update the
+vendor launcher first.
+
+The vendor-named `slam.service` in this Panther deployment is the launcher for
+the lidar, Nav2 and BT graph. It is not the actual mapping SLAM node. Actual
+localization ownership is:
+
+```text
+static mode:  panther-static-localization.service -> map_server + AMCL
+mapping mode: panther-mapping-slam.service        -> vendor SLAM
+```
 
 Review the service files and the robot's ROS environment before starting:
 
