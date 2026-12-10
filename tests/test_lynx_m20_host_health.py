@@ -43,6 +43,42 @@ class RegistrationTest(unittest.TestCase):
         with patch.object(self.device, "M20Nodes", return_value=nodes):
             return DriverBundle(self.device.build_plugins(config, "test", None))
 
+    def test_deployed_model_variant_controls_pro_tools(self):
+        def make_nodes(config, namespace, ros2):
+            pro = config.get("model_variant", "standard") == "pro"
+            streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
+                                    "format": "data/odometry"}} if pro else {}
+            return SimpleNamespace(is_pro=pro, streams=streams, rtsp_streams={},
+                                   motion_event_topic="/test/motion_events")
+
+        for env, yaml_variant, expected in (
+            ("pro", "standard", "pro"),
+            ("standard", "pro", "standard"),
+            (None, "pro", "pro"),
+            (None, "standard", "standard"),
+        ):
+            with self.subTest(env=env, yaml=yaml_variant):
+                config = {**self.config, "model_variant": yaml_variant}
+                with patch.dict(os.environ, {}, clear=True):
+                    if env is not None:
+                        os.environ["M20_MODEL_VARIANT"] = env
+                    with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory:
+                        bundle = DriverBundle(self.device.build_plugins(config, "test", None))
+                    self.assertEqual(expected, factory.call_args.args[0]["model_variant"])
+                    tools = {t["name"] for t in bundle.get_all_tools()}
+                    self.assertIn("host_health", tools)
+                    self.assertEqual(expected == "pro", "odometry" in tools)
+                    self.assertEqual(expected == "pro", "navigation" in tools)
+                    self.assertEqual("云深处山猫 M20 Pro" if expected == "pro" else "云深处山猫 M20",
+                                     config["name"])
+
+    def test_invalid_model_variant_fails_before_hardware_initialization(self):
+        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "typo"}):
+            with patch.object(self.device, "M20Nodes") as factory:
+                with self.assertRaises(ValueError):
+                    self.device.build_plugins(self.config, "test", None)
+                factory.assert_not_called()
+
     def test_shipped_config_registers_host_health(self):
         self.assertIs(self.config["host_health"]["enabled"], True)
         bundle = self.bundle(self.config)

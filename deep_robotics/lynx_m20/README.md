@@ -34,7 +34,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 型号边界
 
-默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+部署环境变量 `M20_MODEL_VARIANT` 优先于 YAML 的 `model_variant`；公共镜像保留 `standard` 默认值。M20 Pro 真机部署应明确设置 `M20_MODEL_VARIANT=pro`，使里程计、导航及设备注册名称与实际型号一致。非法型号值会在硬件节点初始化前报错，不静默降级。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
