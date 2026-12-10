@@ -73,8 +73,9 @@ def build_descriptor(expected_hz=10.0, settings=None):
                    "zero_immediate": True,
                    "max_delta_per_step": [linear_step, linear_step, 1e-6, 1e-6, 1e-6, angular_step]},
         "frame": "base_link",
-        # Estimated standing width and the existing longitudinal sweep extent.
-        "footprint": {"half_width": 0.20, "half_length": 0.23, "source": "estimate"},
+        # Estimated walking half-width (0.20 m static URDF + 0.05 m gait margin)
+        # and URDF collision half-length (0.6174 m wheel-to-wheel span -> 0.31 m).
+        "footprint": {"half_width": 0.25, "half_length": 0.31, "source": "estimate"},
         "rate": {"max_hz": 20.0, "expected_hz": float(expected_hz), "watchdog_ms": 1000,
                  "max_command_ttl_ms": 1000, "max_obs_age_ms": 1000},
         "force_torque": None,

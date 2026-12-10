@@ -130,10 +130,12 @@ displacement in both directions at 0.12 m/s and almost none at 0.06 m/s.
 Both settings also produced forward travel. At the 0.12 m/s planning
 floor, the box-detour simulation stalled.
 
-The servo descriptor estimates the static standing half-width at 0.20 m in
-`base_link`. [DEEP Robotics lists a standing width of approximately 0.40 m](https://www.deeprobotics.cn/products/detail/2.html);
+The servo descriptor estimates the footprint in `base_link` at `half_width: 0.25 m`
+and `half_length: 0.31 m`. [DEEP Robotics lists a standing width of approximately 0.40 m](https://www.deeprobotics.cn/products/detail/2.html);
 the bundled `resource/S10_kinematic.urdf` collision geometry spans about
-0.3994 m in the nominal standing pose, which rounds to 0.20 m per side. Navi
+0.3994 m laterally (`±0.1997 m`) and 0.6174 m longitudinally (`±0.3087 m`,
+wheel-to-wheel) in the nominal standing pose. The estimate adds 0.05 m per side
+to `half_width` for gait sway and rounds `half_length` up to 0.31 m. Navi
 adds its configured clearance on top. The dimensions of the robot during gait
 and with payloads require separate measurement.
 

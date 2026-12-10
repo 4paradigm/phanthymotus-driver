@@ -154,7 +154,7 @@ def test_servo_disables_lateral_motion_with_saved_settings(servo):
 def test_servo_reports_static_standing_footprint_as_an_estimate(servo):
     descriptor = servo.plugin.dispatch('info', {})['control_interface']
     assert descriptor['frame'] == 'base_link'
-    assert descriptor['footprint'] == {'half_width': 0.20, 'half_length': 0.23, 'source': 'estimate'}
+    assert descriptor['footprint'] == {'half_width': 0.25, 'half_length': 0.31, 'source': 'estimate'}
 
 
 def test_servo_watchdog_fires_at_1000_ms_without_admitting_stale_commands(servo, monkeypatch):
