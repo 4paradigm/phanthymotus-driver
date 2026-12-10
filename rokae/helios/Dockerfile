@@ -11,7 +11,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
        -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends \
-    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /driver/rokae/helios/requirements.txt
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -47,11 +47,14 @@ COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py cam
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py /driver/rokae/helios/
 COPY depth.py orbbec.py /driver/rokae/helios/
+COPY vision_capture.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null \
+    && gst-inspect-1.0 jpegdec >/dev/null \
+    && gst-inspect-1.0 x264enc >/dev/null && gst-inspect-1.0 mp4mux >/dev/null \
     && test -s /opt/orbbec-sdk/OrbbecSDKConfig.xml \
     && python3 -c "import ctypes; ctypes.CDLL('/opt/orbbec-sdk/libOrbbecSDK.so.2.9.3')" \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rokae.helios.main; import rclpy"'

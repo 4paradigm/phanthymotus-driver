@@ -32,6 +32,7 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     assert set(svc["volumes"]) == {
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
+        "/opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw",
     }
     assert not svc.get("privileged")
 

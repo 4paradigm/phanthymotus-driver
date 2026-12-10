@@ -13,6 +13,8 @@ import struct
 import subprocess
 import threading
 import time
+
+import yaml
 from pathlib import Path
 
 MAX_JPEG_BYTES = 2 * 1024 * 1024
@@ -21,15 +23,15 @@ MAX_JPEG_BYTES = 2 * 1024 * 1024
 # device-tree channel, so it is stable across reboots even when videoN changes;
 # deploy/service.yml allows exactly these numbers in the container cgroup.
 SOURCES = {
-    "chest_rgb": {"label": "胸部 RGB（G300）", "device_name": "vi-output, G300 color 9-006f", "dev": "81:26",
+    "chest_rgb": {"label": "Chest", "device_name": "vi-output, G300 color 9-006f", "dev": "81:26",
                 "format": "YUY2", "width": 1280, "height": 800, "fps": 30},
-    "head_rgb": {"label": "头部 RGB（G300）", "device_name": "vi-output, G300 color 9-0067", "dev": "81:38",
+    "head_rgb": {"label": "Head", "device_name": "vi-output, G300 color 9-0067", "dev": "81:38",
                 "format": "YUY2", "width": 1280, "height": 800, "fps": 30},
-    "head_front_fisheye": {"label": "头前鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0020", "dev": "81:44",
+    "head_front_fisheye": {"label": "Head Front Fisheye", "device_name": "vi-output, shw3h 10-0020", "dev": "81:44",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
-    "head_rear_left_fisheye": {"label": "头后左鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0021", "dev": "81:46",
+    "head_rear_left_fisheye": {"label": "Head Rear Left Fisheye", "device_name": "vi-output, shw3h 10-0021", "dev": "81:46",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
-    "head_rear_right_fisheye": {"label": "头后右鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0022", "dev": "81:48",
+    "head_rear_right_fisheye": {"label": "Head Rear Right Fisheye", "device_name": "vi-output, shw3h 10-0022", "dev": "81:48",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
 }
 
@@ -144,15 +146,17 @@ class JpegFramer:
 class CameraCapture:
     """One camera owner, reconnecting capture, bounded first-frame wait and stop."""
 
-    def __init__(self, source, callback, fps=15, *, device_resolver=resolve_device,
+    def __init__(self, source, callback, fps, *, device_resolver=resolve_device,
                  command_builder=capture_command, stall_timeout_s=4):
         self.source = source
-        self.callback = callback
+        self._listeners = {callback} if callback is not None else set()
         self.fps = fps
         self._resolve = device_resolver
         self._command = command_builder
         self._stall_timeout = stall_timeout_s
         self._lock = threading.RLock()
+        self._frames = threading.Condition(self._lock)
+        self._jpeg = None
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self._thread = None
@@ -197,6 +201,25 @@ class CameraCapture:
             self._thread = None
             self._state = "idle"
             self._received = self._received_wall = None
+            self._jpeg = None
+            self._frames.notify_all()
+
+    def attach(self, listener):
+        with self._lock:
+            self._listeners.add(listener)
+
+    def detach(self, listener):
+        with self._lock:
+            self._listeners.remove(listener)
+
+    def frame_since(self, since, timeout=STARTUP_TIMEOUT_S):
+        """Wait for a JPEG received at or after the specified monotonic time."""
+        with self._frames:
+            self._frames.wait_for(lambda: (self._received is not None and self._received >= since)
+                                  or self._stopping.is_set(), timeout)
+            if self._jpeg is None or self._received < since or self._stopping.is_set():
+                raise ValueError(f"No fresh JPEG frame from {self.source['label']}")
+            return self._jpeg
 
     @staticmethod
     def _terminate(process):
@@ -265,16 +288,67 @@ class CameraCapture:
                         if self._stopping.is_set():
                             return
                         dimensions = jpeg_dimensions(frame)
-                        self.callback(frame, int(time.time_ns()))
                         last_frame = time.monotonic()
-                        with self._lock:
+                        received_ns = time.time_ns()
+                        with self._frames:
                             self._state = "online"
                             self._error = None
                             self._received = last_frame
-                            self._received_wall = time.time_ns() // 1_000_000
+                            self._received_wall = received_ns // 1_000_000
                             self._dimensions = dimensions
                             self._sequence += 1
+                            self._jpeg = frame
+                            self._frames.notify_all()
+                            listeners = tuple(self._listeners)
+                        for listener in listeners:
+                            listener(frame, received_ns)
                         self._ready.set()
                 if process.poll() is not None or time.monotonic() - last_frame > self._stall_timeout:
                     detail = errors.decode("utf-8", errors="replace").strip()[-500:]
                     raise ValueError(detail or "Colour stream ended or stopped producing frames")
+
+
+class CameraSources:
+    """Own one native producer per physical camera while preview or capture uses it."""
+
+    def __init__(self, config, *, factory=CameraCapture):
+        if "camera_publish_fps" not in config:
+            # Older partial configurations inherit the packaged camera setting.
+            with Path(__file__).with_name("config.yaml").open(encoding="utf-8") as handle:
+                config = yaml.safe_load(handle)
+        self.fps = config["camera_publish_fps"]
+        if isinstance(self.fps, bool) or not isinstance(self.fps, int) or not 1 <= self.fps <= 15:
+            raise ValueError("camera_publish_fps must be an integer from 1 to 15")
+        self._factory = factory
+        self._locks = {camera: threading.Lock() for camera in SOURCES}
+        self._sources = {}
+
+    def acquire(self, camera, listener=None):
+        if not isinstance(camera, str) or camera not in SOURCES:
+            raise ValueError(f"Unknown Helios camera: {camera!r}")
+        with self._locks[camera]:
+            if camera in self._sources:
+                capture, users = self._sources[camera]
+            else:
+                capture = self._factory(SOURCES[camera], None, self.fps)
+                try:
+                    capture.start()
+                except Exception:
+                    capture.stop()
+                    raise
+                users = 0
+            if listener is not None:
+                capture.attach(listener)
+            self._sources[camera] = (capture, users + 1)
+            return capture
+
+    def release(self, camera, listener=None):
+        with self._locks[camera]:
+            capture, users = self._sources[camera]
+            if listener is not None:
+                capture.detach(listener)
+            if users == 1:
+                capture.stop()
+                del self._sources[camera]
+            else:
+                self._sources[camera] = (capture, users - 1)

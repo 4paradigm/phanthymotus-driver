@@ -14,10 +14,12 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .camera_capture import CameraSources
 from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
 from .relative_move import HeliosRelativeMove
+from .vision_capture import VisionCapture
 
 
 def main():
@@ -33,13 +35,15 @@ def main():
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
+    cameras = CameraSources(config)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
-               HeliosCamera(config, namespace, ros2),
+               HeliosCamera(config, namespace, ros2, cameras=cameras),
                depth_card,
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
-               HeliosRelativeMove(config)]
+               HeliosRelativeMove(config),
+               VisionCapture(cameras)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -58,7 +62,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move/vision-capture MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         bundle.stop_all()

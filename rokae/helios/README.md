@@ -10,6 +10,7 @@
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
+| `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 
@@ -94,7 +95,7 @@
 - 厂家模型中 `head_link_2` 的坐标原点偏离头部中线 33 mm，使对称安装的头部相机连线看起来不对称。`model` 下发前把该原点沿 `head_joint_2` 的转轴（y）平移回中线，并对其子连杆和自身 visual/collision/inertial 做同量补偿：转轴、各相机的实际位置和运动学均不变。头部显示为正面上下两个相机（眼部深度相机、下巴 RGB）在中线、背面两个相机左右对称。模型不满足"绕 y 轴、无旋转偏置"条件时原样下发。
 - 配置页"查看数据流"面板在官方 Core 中不读取 Driver 模型，显示的是通用默认人形，应以监控页为准。
 
-`4paradigm/phanthymotus` 中另有可选的 Helios 显示适配分支（MCP ID 传递、URDF RPY 顺序修复、取景和人形外观），需单独评审，不是本 Driver 运行的前提。通用骨架可能保留失联前姿态，应结合骨架消息中的 `available` / `state` 判断在线状态。
+`4paradigm/phanthymotus` 中另有可选的 Helios 显示适配分支（MCP ID 传递、URDF RPY 顺序修复、取景和人形外观），可按需启用。通用骨架可能保留失联前姿态，应结合骨架消息中的 `available` / `state` 判断在线状态。
 
 ## 配置
 
@@ -108,9 +109,45 @@
 
 相机不随 Driver 启动自动打开，第一张引用该通道的卡启动时创建采集进程，最后一张停止时释放。相同通道的多张卡共享一个采集进程，停止一张不影响其他卡。每张卡使用独立且稳定的 ROS topic，切换相机后订阅地址不变。首帧校验通过才返回运行成功；设备被占用、无彩色帧或启动超时明确报错。
 
-底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
+底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。设备标识、采集约束及接口说明见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`c 504:* rw`，内核在启动采集时分配空闲次设备号）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 拍照与录像
+
+从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择 Chest、Head、Head Front Fisheye、Head Rear Left Fisheye 或 Head Rear Right Fisheye，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
+
+拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动释放未携带实例 ID 的录像。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`path`、`channel_reply_path` 和 `mime`。
+
+| 操作 | 用法 |
+|---|---|
+| `capture_image` | 等待新一帧并保存 JPG。可用 `image_name` 指定不带扩展名的文件名 |
+| `record_video` | 录制 1–60 秒的无声 MP4，默认 5 秒。可用 `video_name` 指定不带扩展名的文件名。开始时返回 `recording` 和 `action_id`，文件写完后通过 ACP 返回 `recorded` 和路径，也可用 `list` 查看 |
+| `start_recording` / `stop_recording` | 手动开始和结束保存，单次最多 60 秒 |
+| `list` / `delete` | 列出或删除媒体。删除时用 `name` 指定带扩展名的文件名 |
+
+### 采集架构
+
+```text
+┌─ Helios Linux 宿主机 ───────────────────────────────┐
+│  五个上身彩色机位，每张卡选择一路                   │
+│    ↓ 内核 V4L2 设备节点（sysfs 名称与设备号匹配）    │
+│  ┌─ rokae-helios 驱动容器 ────────────────────────┐ │
+│  │  GStreamer 采集 → 限帧、缩放、转色、JPEG 编码  │ │
+│  │    ↓ 管道                                      │ │
+│  │  Python 采集线程 → 保留每路最新完整 JPEG 帧    │ │
+│  │    ├─ 拍照：取请求后到达的一帧 → JPG           │ │
+│  │    └─ 录像：GStreamer x264enc → H.264 / MP4    │ │
+│  │  文件完成 → MCP 动作结果（定时录像通过 ACP）   │ │
+│  └────────────────────────────────────────────────┘ │
+│  媒体目录 /opt/phanthy-motus/data/images（持久化）  │
+└─────────────────────────────────────────────────────┘
+Core / Skill 读取 channel_reply_path → channel_reply → 原会话
+```
+
+录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
+
+需要飞书回传时，在已接入飞书的 Core 中导入并启用 [Helios 拍照回传飞书 Skill](feishu_snapshot_skill.json)，并为 `decision_core` 绑定 `vision_capture` 和 `channel_reply`。Skill 读取本次拍照或录像完成后的 `channel_reply_path`，通过 `channel_reply` 的 `files` 参数发送，并用触发消息的 `source_message_id` 回复原会话。直接在画布执行拍照或录像时，卡片保存媒体并返回路径。
 
 ## 相机 IMU
 
@@ -149,8 +186,6 @@ python scripts/check_service_yml.py rokae/helios
 
 部署片段通过 `/run/udev:/run/udev:ro` 将机器人宿主机的 udev 数据库只读挂载到容器内，供镜像内的 Orbbec SDK 枚举相机时读取设备属性。
 
-当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
+使用 bridge 网络的 Core 可合并 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，并设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名。覆盖文件应放在标准 Compose 文件之后。重建 Core 后须重建 Driver 以共享新容器的网络命名空间。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
-
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。

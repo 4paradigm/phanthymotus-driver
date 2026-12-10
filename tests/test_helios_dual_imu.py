@@ -59,7 +59,8 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
     assert {card["name"]: card["type"] for card in descriptor["cards"]} == {
         "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
         "camera_depth": "sensor", "imu": "sensor", "loco_state": "sensor",
-        "loco_relative_move": "actuator", "model": "resource",
+        "vision_capture": "actuator", "loco_relative_move": "actuator",
+        "model": "resource",
     }
 
 
