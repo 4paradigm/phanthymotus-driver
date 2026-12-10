@@ -1,6 +1,7 @@
 """Read-only Q1 joint/IMU telemetry: freshest iceoryx or ROS 2 sample wins."""
 import os
 import selectors
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import struct
 import subprocess
@@ -64,11 +65,20 @@ def newest_attitude(samples, now, max_age=0.5):
 def reader_due(present, retry_at, now):
     return (not present) and now >= retry_at
 
+@contextmanager
 def configure_robot_dds():
+    """Select the same direct-wired vendor profile VendorLink uses.
+
+    The yielded scope must outlive rclpy.init() and the node, because the
+    generated profile lives in a temporary directory.
+    """
     from ament_index_python.packages import get_package_share_directory
-    profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
-    for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
-        os.environ[key] = os.environ.get("Q1_FASTDDS_PROFILE", str(profile))
+    from sdk_network import vendor_profile
+    default = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+    with vendor_profile(default) as profile:
+        for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
+            os.environ[key] = profile
+        yield profile
 
 def read_dual(domain, output, stopping, expected):
     from common import logsafe
@@ -87,7 +97,8 @@ def read_dual(domain, output, stopping, expected):
     use_iox = forced in ("auto", "iceoryx")
     use_ros = forced in ("auto", "ros2")
 
-    configure_robot_dds()
+    stack = ExitStack()
+    stack.enter_context(configure_robot_dds())
     rclpy.init(domain_id=domain)
     node = rclpy.create_node("primebot_q1_dual_reader", start_parameter_services=False)
 
@@ -226,4 +237,5 @@ def read_dual(domain, output, stopping, expected):
                 pipe.close()
         node.destroy_node()
         rclpy.try_shutdown()
+        stack.close()
         output.close()

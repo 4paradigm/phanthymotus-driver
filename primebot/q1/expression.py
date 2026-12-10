@@ -1,6 +1,7 @@
 """Q1 built-in screen expressions; replies confirm admission only."""
 import multiprocessing
 import os
+from contextlib import ExitStack
 import threading
 import time
 
@@ -44,8 +45,9 @@ def expression_worker(domain, channel, stopping):
     from aimdk_msgs.srv import PlayEmotion
 
     node = None
+    stack = ExitStack()
     try:
-        configure_robot_dds()
+        stack.enter_context(configure_robot_dds())
         rclpy.init(domain_id=domain)
         node = rclpy.create_node("q1_expression_warm", start_parameter_services=False)
         client = node.create_client(PlayEmotion, SERVICE)
@@ -100,6 +102,7 @@ def expression_worker(domain, channel, stopping):
             node.destroy_node()
         if rclpy.ok():
             rclpy.try_shutdown()
+        stack.close()
         channel.close()
 
 class ExpressionCard:
