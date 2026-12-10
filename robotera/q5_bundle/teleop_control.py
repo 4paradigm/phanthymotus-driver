@@ -409,7 +409,8 @@ class Plugin:
         self._watchdog_held = True
 
     def _on_abort(self):
-        # 升级：显式 hold 当前真实位置，再释放租约，需人工/新会话恢复。
+        # 升级（stand-down）：显式 hold 当前真实位置再释放租约。不锁死：sink 保持
+        # 可恢复，下一个通过 freshness/step-clamp 的新鲜帧会自动恢复控制。
         self._watchdog_held = True
         self._escalated = True
         if not self._available:
@@ -485,27 +486,37 @@ class Plugin:
         frame = self._check_frame(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
-        if self._escalated:
-            return _failure("ESCALATED", "看门狗已升级，请重新 start 建立会话")
         if not self._calibrated:
             return _failure("NOT_CALIBRATED", "请先 calibrate 再 submit_frame")
         result = {"mode": self._mode, "arms": {}}
         with self._lock:
             targets = self._mapping.targets(frame)
             values14 = []
+            all_solved = True
             for side, arm in self._arms.items():
                 tp, tq = targets[side]
                 q, pres, rres, iters = arm.solve_ik(
                     tp, quat_to_R(tq), self._prev[side])
-                self._prev[side] = q
+                solved = pres < POS_TOL and rres < ROT_TOL
+                all_solved = all_solved and solved
+                if solved:
+                    # 仅接受收敛解作为下一帧种子，停滞解不污染基线。
+                    self._prev[side] = q
                 values14.extend(float(v) for v in q)
                 result["arms"][side] = {
                     "position_residual": pres, "rotation_residual": rres,
-                    "ik_iterations": iters,
+                    "ik_iterations": iters, "ik_solved": solved,
                     "joints_deg": [round(math.degrees(v), 2) for v in q],
                 }
+            result["ik_solved"] = all_solved
             self._frames += 1
             if self._mode == "live":
+                if not all_solved:
+                    # 残差超差：拒绝下发，不把局部解/停滞解发给硬件。
+                    return _failure(
+                        "IK_UNSOLVED",
+                        "存在不可达或残差超差的手臂，拒绝下发",
+                        arms=result["arms"])
                 self._seq += 1
                 obs_ms = frame.get("capture_wall_ms")
                 message = {
@@ -519,6 +530,10 @@ class Plugin:
                 result["sink_verdict"] = outcome.verdict.value
                 result["reason"] = outcome.reason
                 result["published"] = outcome.applied
+                if outcome.applied:
+                    # 新鲜帧成功：自动恢复，清除 stand-down/hold 标记。
+                    self._escalated = False
+                    self._watchdog_held = False
             else:
                 result["published"] = False
         self._last = result

@@ -13,6 +13,8 @@ import os
 import sys
 import time
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
@@ -283,6 +285,52 @@ def t_watchdog():
     assert "abort" in events
 
 
+def _live_plugin_ready():
+    """无 rclpy 下构造已校准、sink 已 rebase 的 live plugin。"""
+    plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
+                    MockClient(False))
+    plugin.start()  # 创建 ControlSink
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = MockClient(True, joints)
+    robot_poses = plugin._robot_anchor_poses(plugin._client.snapshot())
+    plugin._mapping.calibrate(make_frame(1, 1_000_000_000), robot_poses)
+    plugin._calibrated = True
+    plugin._sink.rebase([0.0] * 14)
+    return plugin
+
+
+# 看门狗 stand-down 不锁死，新鲜帧不被永久拦截
+def t_recover_after_standdown():
+    plugin = _live_plugin_ready()
+    plugin._on_abort()  # 模拟升级
+    assert plugin._escalated is True
+    r = plugin.submit_frame(make_frame(2, 1_033_000_000))
+    assert r.get("code") != "ESCALATED", r
+
+
+# IK 残差超差时拒绝下发
+def t_ik_unsolved_rejected():
+    class FakeArm:
+        def __init__(self, names):
+            self.names = names
+            self.lower = np.array([-1.0] * 7)
+            self.upper = np.array([1.0] * 7)
+
+        def fk(self, q):
+            return np.zeros(3), np.eye(3)
+
+        def solve_ik(self, *args):
+            return np.zeros(7), 0.5, 0.5, 80  # 残差超差
+
+    plugin = _live_plugin_ready()
+    plugin._arms = {
+        "left": FakeArm(plugin._arms["left"].names),
+        "right": FakeArm(plugin._arms["right"].names),
+    }
+    r = plugin.submit_frame(make_frame(2, 1_033_000_000))
+    assert r.get("code") == "IK_UNSOLVED", r
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -299,6 +347,8 @@ CASES = [
     ("stop 返回 idle", t_stop_idle),
     ("rebase 后首帧钳制", t_step_clamp),
     ("看门狗 hold 与升级", t_watchdog),
+    ("stand-down 后可恢复", t_recover_after_standdown),
+    ("IK 残差超差拒绝", t_ik_unsolved_rejected),
 ]
 
 for name, fn in CASES:

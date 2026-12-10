@@ -56,6 +56,18 @@ def _reject_duplicate_key(pairs):
     return decoded
 
 
+_SAFE_CHARS = set(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ ")
+MAX_REASON_LEN = 80
+
+
+def _sanitize_reason(exc) -> str:
+    """把远程输入派生的错误转成 ASCII 清洗的稳定码，不逐字记录攻击者内容。"""
+    code = str(exc).split(":", 1)[0]  # 丢弃冒号后攻击者控制的字段
+    cleaned = "".join(c if c in _SAFE_CHARS else "?" for c in code)
+    return cleaned[:MAX_REASON_LEN] or "rejected"
+
+
 def _host_boot_id():
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -349,12 +361,13 @@ def main() -> None:
             result = forwarder.handle_message(value)
         except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
             forwarder.rejected += 1
+            reason = _sanitize_reason(exc)
             now = time.monotonic()
             if now - last_warn_at >= WARN_THROTTLE_SECONDS:
-                # logsafe 已保证控制字符被清洗，这里再做限流避免故障时刷屏
-                node.get_logger().warning(f"teleop forward failed: {exc}")
+                # 只记录 ASCII 清洗的稳定码，远程输入无法注入日志
+                node.get_logger().warning(f"teleop forward rejected: {reason}")
                 last_warn_at = now
-            result = {"error": str(exc)}
+            result = {"error": reason}
         publish_bridge_state(result)
 
     node.create_subscription(String, command_topic, on_command, qos)
