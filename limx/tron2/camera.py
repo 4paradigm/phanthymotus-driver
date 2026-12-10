@@ -85,6 +85,9 @@ class CameraStream:
         self.active = False
         self.received_at = self.last_frame_at = None
         self.width = self.height = self.frame_bytes = None
+        self.last_frame = None
+        self.frame_seq = 0
+        self._frame_waiters = []
         self.frames_received = self.frames_published = 0
         self.error = None
         # Construct synchronization only inside an async lifecycle call. Info
@@ -141,8 +144,11 @@ class CameraStream:
     def unavailable(self):
         self.last_frame_at = self.received_at = None
         self.width = self.height = self.frame_bytes = None
+        self.last_frame = None
         if self.first_frame is not None:
             self.first_frame.clear()
+        for waiter in list(self._frame_waiters):
+            waiter.set()
 
     async def _close(self):
         self.active = False
@@ -155,7 +161,58 @@ class CameraStream:
             self.task = None
         self.last_frame_at = self.received_at = None
         self.width = self.height = self.frame_bytes = None
+        self.last_frame = None
         self.error = None
+        for waiter in list(self._frame_waiters):
+            waiter.set()
+
+    async def capture_fresh(self, timeout=START_TIMEOUT):
+        """Capture one post-request JPEG frame without using a stale cached image.
+
+        Reuses the active MJPEG relay when running; otherwise opens one bounded
+        read-only GET on the configured vendor MJPEG URL for a single frame.
+        """
+        if self.active:
+            before_seq = self.frame_seq
+            deadline = time.monotonic() + timeout
+            waiter = asyncio.Event()
+            self._frame_waiters.append(waiter)
+            try:
+                while self.active:
+                    if self.frame_seq > before_seq and self.last_frame is not None:
+                        return self.last_frame
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError('Timed out waiting for a fresh camera frame')
+                    waiter.clear()
+                    try:
+                        await asyncio.wait_for(waiter.wait(), remaining)
+                    except asyncio.TimeoutError as exc:
+                        raise ValueError('Timed out waiting for a fresh camera frame') from exc
+                raise ValueError('Camera stream was stopped during capture')
+            finally:
+                try:
+                    self._frame_waiters.remove(waiter)
+                except ValueError:
+                    pass
+        if self.session is None:
+            raise ValueError('Camera HTTP session is not ready')
+        if not self.url:
+            raise ValueError('Camera URL is not configured')
+        req_timeout = aiohttp.ClientTimeout(total=timeout, sock_connect=min(3, timeout), sock_read=timeout)
+        try:
+            async with self.session.get(self.url, timeout=req_timeout, allow_redirects=False,
+                    auto_decompress=False, headers={'Accept': 'multipart/x-mixed-replace'}) as response:
+                if response.status != 200:
+                    raise ValueError('Camera HTTP service unavailable')
+                if response.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'multipart/x-mixed-replace' \
+                        or response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    raise ValueError('Expected uncompressed multipart camera stream')
+                reader = aiohttp.MultipartReader.from_response(response)
+                data, dimensions = await asyncio.wait_for(next_frame(reader), min(FRAME_TIMEOUT, timeout))
+                return data, dimensions, time.monotonic()
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise ValueError('Camera did not provide a frame; check vendor camera service') from exc
 
     async def close(self):
         if self.lock is None:
@@ -180,6 +237,10 @@ class CameraStream:
                         data, dimensions = await asyncio.wait_for(next_frame(reader), FRAME_TIMEOUT)
                         self.frames_received += 1
                         now = time.monotonic()
+                        self.last_frame = (data, dimensions, now)
+                        self.frame_seq += 1
+                        for waiter in list(self._frame_waiters):
+                            waiter.set()
                         if last_publish is not None and now-last_publish < PUBLISH_INTERVAL:
                             continue
                         self.publish(self.topic, data)
