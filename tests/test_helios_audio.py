@@ -880,3 +880,25 @@ def test_keep_alive_warms_the_amplifier_up_before_the_first_audio():
     assert first_audio >= 0.29 and len(silent) >= 8  # ~300 ms of 32 ms silence frames first
     assert spk.dispatch("info", {})["dropped"] == 0
     spk.dispatch("stop", {})
+
+
+def test_speaker_rejects_an_oversized_audio_message_before_splitting_it():
+    # A malformed or hostile publisher can send a huge AudioChunk; splitting it frame by frame
+    # on the ROS executor thread would hold up stop/start and other callbacks. It is rejected
+    # whole, like the S10 card's MAX_AUDIO_FRAME_BYTES, and the queue is left untouched.
+    from rokae.helios.audio import MAX_AUDIO_CHUNK_BYTES
+    spk, ros, processes = speaker(FakeMixer())
+    spk.dispatch("start", {"input_topic": "/tts"})
+    spk._writer = None  # freeze the writer so the queue is not drained
+    callback = ros.subscriptions["/tts"]
+    split = []
+    spk._enqueue = lambda q, frame: split.append(len(frame))
+    callback(AUDIO_FORMAT, b"\x01\x00" * (MAX_AUDIO_CHUNK_BYTES // 2 + 1))
+    assert split == []
+    info = spk.dispatch("info", {})
+    assert info["rejected"] == 1 and "rejected" in info["last_error"]
+    assert info["queue_ms"] == 0
+    # A normal 2 s TTS chunk at the limit's side still plays.
+    callback(AUDIO_FORMAT, b"\x01\x00" * 16000 * 2)
+    assert len(split) == 2 * 1000 // 32 + 1
+    spk.dispatch("stop", {})

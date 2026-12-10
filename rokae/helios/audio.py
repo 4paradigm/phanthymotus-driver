@@ -67,6 +67,9 @@ SPEAKER_IDLE_GAP_S = 0.25  # longer than the amplifier's off delay: treat as a n
 # queue depth never shows. Shrink it to four output frames so at most 128 ms can wait there.
 SPEAKER_PIPE_FRAMES = 4
 IDLE_POLL_S = 0.1  # without keep-alive: how often an idle writer checks that aplay still runs
+# Largest single audio message accepted (8 s of 16 kHz mono), as MAX_AUDIO_FRAME_BYTES in the
+# S10 card: a larger one is rejected before it is split, so it cannot hold the ROS executor.
+MAX_AUDIO_CHUNK_BYTES = 256 * 1024
 PIPE_POLL_S = 0.004  # how often the writer checks whether aplay has read the last frame
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)  # Linux
 
@@ -423,6 +426,7 @@ class HeliosSpeaker:
         self._topic = None
         self._frames = 0
         self._dropped = 0
+        self._rejected = 0
         self._filled = 0
         self._trimmed = 0
         self._max_queue_ms = 0
@@ -555,6 +559,11 @@ class HeliosSpeaker:
             return
         if fmt and fmt not in (AUDIO_FORMAT, "pcm_16k_16bit_mono"):
             self._last_error = f"unsupported audio format {fmt!r}"
+            return
+        if len(data) > MAX_AUDIO_CHUNK_BYTES:
+            self._rejected += 1
+            self._last_error = (f"audio message of {len(data)} bytes rejected "
+                                f"(limit {MAX_AUDIO_CHUNK_BYTES})")
             return
         if len(data) % SAMPLE_BYTES:
             data = data[:-1]
@@ -774,7 +783,8 @@ class HeliosSpeaker:
         q = self._queue
         # Actuator lifecycle state is "ready"/"idle" (README_dev.md); "playing" says whether aplay runs.
         status = {"state": "ready" if playing else "idle", "playing": playing, "frames": self._frames,
-                  "dropped": self._dropped, "trimmed": self._trimmed, "silence_frames": self._filled,
+                  "dropped": self._dropped, "rejected": self._rejected, "trimmed": self._trimmed,
+                  "silence_frames": self._filled,
                   "queue_ms": q.qsize() * FRAME_MS if q is not None else 0,
                   "max_queue_ms": self._max_queue_ms, "alsa_buffer_ms": self._buffer_ms,
                   "pipe_ms": self._pipe_ms(self._pipe_fd) if playing else 0,

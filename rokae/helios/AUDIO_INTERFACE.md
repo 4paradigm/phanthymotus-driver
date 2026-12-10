@@ -100,3 +100,7 @@ and the network.
 ## Amplifier start-up
 
 The speaker amplifier is switched by the robot's `audio-amp.service`, which polls every 0.1 s for a running playback PCM and switches the amp off about 0.2 s after playback stops. On the robot the first word after a pause was lost (TTS "我是第四范式" played as "是第四范式"). With `speaker_keep_alive: true` (default) the card feeds silence whenever its queue is empty, so the playback PCM and the amplifier stay on while the card is started; only a freshly started `aplay` first plays `speaker_preroll_ms` of silence (audio arriving meanwhile waits in the queue, nothing is dropped), because once the pipe fix removed the hidden ~1 s backlog, TTS started right after `start` lost its first syllable again ("我爱第四范式" played as "爱第四范式"). Only with `speaker_keep_alive: false` is playback that starts after a pause of more than 0.25 s preceded by `speaker_preroll_ms` (default 300 ms) of silence, so the amplifier is on before speech arrives; continuous audio gets no extra silence, and 0 disables it.
+
+A single audio message larger than 256 KiB (8 s of 16 kHz mono) is rejected before it is split into
+frames, as the S10 card does, so a malformed publisher cannot hold the ROS executor; `rejected` in
+`info` counts such messages and `last_error` names the size.
