@@ -332,6 +332,8 @@ class PickPlacePlugin:
         elif isinstance(exc, ObservationTimeout):
             result["code"] = "OBSERVATION_TIMEOUT"
             result["diagnostics"] = copy.deepcopy(exc.diagnostics)
+        elif isinstance(getattr(exc, "code", None), str):
+            result["code"] = exc.code  # e.g. ARM_CONTROLLER_FAULT from the device
         return "cancelled" if active["cancel"].is_set() else "error", result
 
     def _finish(self, active, status, result):
@@ -456,7 +458,8 @@ class PickPlacePlugin:
         result.update(ok=False, restore_error=error)
         if status == "completed":
             result.update(code="CONTROLLER_RESTORE_FAILED",
-                          message="动作已完成，但手臂控制器未能切回原模式。请先人工检查控制器状态，再进行下一步操作。")
+                          message=("动作已完成，但手臂控制器未能切回原模式，手臂动作已被锁住。"
+                                   "请人工检查控制器后执行 arm_control recover，再重新 observe。"))
         with self._config_lock:
             # The next motion must start from a fresh observe once the controllers are sorted out.
             self._observation = None

@@ -750,6 +750,21 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(self.plugin._observation)
         self.assertEqual(self.grab_to()["code"], "OBSERVATION_REQUIRED")
 
+    def test_latched_arm_fault_rejects_the_transfer_with_its_code(self):
+        from device import ArmControllerFault
+
+        self.observe()
+
+        def blocked(side, owner):
+            raise ArmControllerFault("arm controllers were not restored; run arm_control recover")
+
+        self.device.claim_arm = blocked
+        self.grab_to()
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "ARM_CONTROLLER_FAULT"))
+        self.assertFalse(result["recovery_required"])
+        self.assertNotIn(("arm", 1), self.device.calls[-3:])
+
     def test_successful_transfer_reports_restored_controllers(self):
         self.observe()
         self.grab_to()
@@ -862,6 +877,10 @@ class DeviceArmTests(unittest.TestCase):
         class Device:
             claim_arm = PantherDevice.claim_arm
             release_arm = PantherDevice.release_arm
+            arm = PantherDevice.arm
+            _check_arm_fault = PantherDevice._check_arm_fault
+            _latch_arm_fault = PantherDevice._latch_arm_fault
+            _recover_arm_controllers = PantherDevice._recover_arm_controllers
             follow_arm_trajectory = PantherDevice.follow_arm_trajectory
             arm_limits = PantherDevice.arm_limits
             joint_positions = PantherDevice.joint_positions
@@ -870,17 +889,21 @@ class DeviceArmTests(unittest.TestCase):
                 self._lock = threading.RLock()
                 self._arm_lock = threading.RLock()
                 self._arm_active = None
+                self._arm_fault = None
                 self._joint_limits = dict(LIMITS)
                 self._model_joint_limits = dict(LIMITS)
                 self._cfg = {"plugins": {"arm_control": {"max_speed_deg_s": 30.0}}}
                 self._ensure_motion_ready = mock.Mock()
                 self.switches = []
+                self.switch_error = None
+                self.switch_ignored = False
+                self.states = {"dual_arm_forward_position_controller": "active",
+                               "right_arm_joint_trajectory_position_controller": "inactive"}
                 message = NS(name=list(RIGHT_ARM_JOINTS), position=[-1.12, 0, 0.05, 0, 0, 0, 0, 0])
                 self._get = lambda key: (message, time.monotonic())
 
-            def controller_states(self):
-                return {"dual_arm_forward_position_controller": "active",
-                        "right_arm_joint_trajectory_position_controller": "inactive"}
+            def controller_states(self, max_cache_age_s=2.0):
+                return dict(self.states)
 
             @staticmethod
             def _require_controllers(states, names):
@@ -888,6 +911,11 @@ class DeviceArmTests(unittest.TestCase):
 
             def _switch_controllers_exact(self, activate, deactivate):
                 self.switches.append((list(activate), list(deactivate)))
+                if self.switch_error:
+                    raise RuntimeError(self.switch_error)
+                if not self.switch_ignored:
+                    self.states.update({name: "active" for name in activate})
+                    self.states.update({name: "inactive" for name in deactivate})
 
         self.device = Device()
 
@@ -902,6 +930,44 @@ class DeviceArmTests(unittest.TestCase):
         self.assertEqual(self.device.switches[-1], (["dual_arm_forward_position_controller"],
                                                     ["right_arm_joint_trajectory_position_controller"]))
         self.assertIsNone(self.device._arm_active)
+
+    def test_failed_restore_blocks_arm_motion_until_a_verified_recover(self):
+        from device import ArmControllerFault
+
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        self.device.switch_error = "switch_controller timed out"
+        with self.assertRaises(RuntimeError):
+            self.device.release_arm(claim)
+        self.assertIsNone(self.device._arm_active)
+        # Nothing may claim or move the arm while the controller mode is unknown.
+        with self.assertRaises(ArmControllerFault) as raised:
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(raised.exception.code, "ARM_CONTROLLER_FAULT")
+        with self.assertRaises(ArmControllerFault):
+            self.device.arm({"action": "move", "side": "right", "positions_deg": [0.0] * 8})
+        info = self.device.arm({"action": "info"})
+        self.assertEqual(info["state"], "fault")
+        self.assertIn("switch_controller timed out", info["controller_fault"]["error"])
+        self.device._ensure_motion_ready.assert_not_called()
+        # A recover whose switch fails, or whose read-back disagrees, keeps the fault.
+        with self.assertRaises(RuntimeError):
+            self.device.arm({"action": "recover"})
+        self.device.switch_error = None
+        self.device.switch_ignored = True
+        with self.assertRaises(ArmControllerFault):
+            self.device.arm({"action": "recover"})
+        with self.assertRaises(ArmControllerFault):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        # Only a verified recover lets the arm move again.
+        self.device.switch_ignored = False
+        recovered = self.device.arm({"action": "recover"})
+        self.assertTrue(recovered["recovered"])
+        self.assertEqual(recovered["controllers"],
+                         {"dual_arm_forward_position_controller": "active",
+                          "right_arm_joint_trajectory_position_controller": "inactive"})
+        self.assertIsNone(self.device._arm_fault)
+        self.assertFalse(self.device.arm({"action": "recover"})["recovered"])
+        self.device.release_arm(self.device.claim_arm("right", "vision_pick_and_drop"))
 
     def test_rejects_out_of_limit_waypoints_fast_segments_and_bad_times(self):
         claim = self.device.claim_arm("right", "vision_pick_and_drop")

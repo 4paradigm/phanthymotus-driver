@@ -159,7 +159,9 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 结果里的 `controllers_restored` 表示是否切回成功。切回失败时动作一律按 `error` 结束，`ok=false`，
 `restore_error` 写明原因，照片作废（需要重新 `observe`）；原本成功的动作返回
 `CONTROLLER_RESTORE_FAILED`，原本已失败或已取消的动作保留原来的 `code`、`recovery_required`。
-这时须先人工检查控制器状态，再做下一步。与 `arm_control` 动作切回失败时的处理一致。
+同时驱动锁住双臂：之后本卡和 `arm_control` 的任何手臂动作都返回 `ARM_CONTROLLER_FAULT`，
+直到人工检查后执行 `arm_control recover`，由驱动把控制器切回并重新读取状态核实无误才解锁。
+`arm_control` 自己的动作切回失败也会同样锁住。
 
 ## 配置
 

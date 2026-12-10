@@ -439,6 +439,13 @@ Every move is also held to `max_speed_deg_s` (30°/s by default) on its fastest
 joint: a shorter `duration_s` is lengthened, and the result carries
 `requested_duration_s`. A move that would need more than `max_duration_s` at
 that speed is rejected; split it.
+If an arm action (an `arm_control` move or a card holding the arm, such as
+`vision_pick_and_drop`) cannot switch the controllers back afterwards, the
+driver latches an arm fault: every later arm move or arm claim is rejected with
+`ARM_CONTROLLER_FAULT`, and `info` reports `state: fault` with the error. After
+checking the robot, run `arm_control recover`: it switches the controllers to
+the modes the failed restore owed, reads them back from controller_manager, and
+clears the fault only if they match.
 The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 `shoulder_raise`, `elbow_rot`, `elbow_flex`, and `wrist_1` through `wrist_3`).
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
