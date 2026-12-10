@@ -1,8 +1,8 @@
 """ROS-free geometry for visual grasping on the Kuavo 5-W.
 
 Keeps the maths that turns a detected box into arm target poses testable
-off-robot, mirroring how ``gripper_contract`` stays importable without ROS.
-Image decoding / numpy live in the plugin; this module is plain Python.
+off-robot. Image decoding / numpy live in the plugin; this module is plain
+Python.
 
 Conventions:
 - points are ``[x, y, z]`` metres.

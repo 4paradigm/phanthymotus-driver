@@ -2230,13 +2230,106 @@ class GraspCardReviewTests(unittest.TestCase):
         pause.assert_not_called()
         self.assertEqual(result.get('state'), 'idle')
 
-    def test_gripper_refused_when_motion_not_ready(self):
-        self._grasp_plugin()
+    def test_arm_move_surfaces_no_control(self):
+        grasp = self._grasp_plugin()
+        pair = {'left': {'position': [0.2, 0.2, 0.8], 'quaternion': [0, 0, 0, 1]},
+                'right': {'position': [0.2, -0.2, 0.8], 'quaternion': [0, 0, 0, 1]}}
         with patch.object(self.bundle.state, 'require_motion',
                           side_effect=RuntimeError('motion not ready (NoControl)')):
-            result = self.bundle.dispatch('grasp', {'action': 'open', 'side': 'both'})
-        self.assertEqual(result.get('state'), 'error')
-        self.assertIn('NoControl', str(result.get('error')))
+            with self.assertRaises(RuntimeError) as ctx:
+                grasp._arm_move(pair)
+        self.assertIn('NoControl', str(ctx.exception))
+
+    def test_put_requires_holding(self):
+        grasp = self._grasp_plugin()
+        with self.assertRaises(RuntimeError) as ctx:
+            grasp._dispatch('put', {})
+        self.assertIn('not_holding', str(ctx.exception))
+
+    def test_calibrate_save_apply_clear(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            saved = grasp._dispatch('calibrate', {'op': 'save', 'fields': {
+                'squeeze_m': 0.02, 'roi': [10, 20, 30, 40], 'retry_attempts': 2}})
+            self.assertEqual(saved['saved']['squeeze_m'], 0.02)
+            self.assertAlmostEqual(grasp._squeeze, 0.02)
+            self.assertEqual(grasp._cfg['roi'], [10, 20, 30, 40])
+            self.assertEqual(grasp._retries, 2)
+            info = grasp._dispatch('calibrate', {'op': 'info'})
+            self.assertEqual(info['calibration']['roi'], [10, 20, 30, 40])
+            with self.assertRaises(ValueError):
+                grasp._dispatch('calibrate', {'op': 'save', 'fields': {'not_a_key': 1}})
+            grasp._dispatch('calibrate', {'op': 'clear'})
+            self.assertAlmostEqual(grasp._squeeze, 0.005)
+            self.assertFalse(grasp._cfg.get('roi') is not None)
+
+    def test_grasp_auto_saves_increased_squeeze(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            grasp._auto_save_squeeze = True
+            grasp._squeeze = 0.0
+            grasp._retry_delta = 0.01
+            grasp._retries = 1
+            plan = {'box': {'size': [0.1, 0.1, 0.1], 'center_base': [0.3, 0.0, 0.8]},
+                    'poses': {'pre_grasp': {}}}
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_plan', return_value=plan), \
+                    patch.object(grasp, '_poses', return_value={'grasp': {}, 'lift': {}}), \
+                    patch.object(grasp, '_arm_move'), \
+                    patch.object(grasp, '_hold_stable', side_effect=[False, True]), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_grasp('aid', {})
+        status, result = complete.call_args[0][2], complete.call_args[0][3]
+        self.assertEqual(status, 'completed')
+        self.assertEqual(result['squeeze_m'], 0.01)
+        self.assertEqual(result['squeeze_saved']['squeeze_m'], 0.01)
+        self.assertAlmostEqual(grasp._squeeze, 0.01)
+
+    def test_status_reports_holding_and_last(self):
+        grasp = self._grasp_plugin()
+        grasp._holding = {'box': {}}
+        result = grasp._dispatch('status', {})
+        self.assertTrue(result['holding'])
+        self.assertFalse(result['busy'])
+        grasp._complete('aid', 'grasp', 'completed', {'state': 'holding'})
+        self.assertEqual(grasp._dispatch('status', {})['last']['action'], 'grasp')
+        grasp = self._grasp_plugin()
+        pose = {'pose_valid': True, 'pose_age_ms': 10.0, 'x_m': 1.0, 'y_m': 2.0,
+                'yaw_rad': 0.30, 'frame_id': 'map', 'pose_source': '/move_base/amcl_pose'}
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._station_file = str(Path(directory) / 'grasp_station.json')
+            grasp._station_require = True
+            grasp._station_tol_xy = 0.05
+            grasp._station_tol_yaw = 0.05
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=pose):
+                self.assertEqual(grasp._dispatch('station', {'op': 'teach'})['state'], 'completed')
+                grasp._require_station()
+                self.assertTrue(grasp._dispatch('station', {'op': 'info'})['within'])
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, x_m=1.02, yaw_rad=0.31)):
+                grasp._require_station()
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, x_m=1.50)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_mismatch', str(ctx.exception))
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=dict(pose, pose_source='/odom')):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_frame_mismatch', str(ctx.exception))
+            grasp._dispatch('station', {'op': 'clear'})
+            with patch.object(self.bundle.sensors, 'loco_display', return_value=pose):
+                with self.assertRaises(RuntimeError) as ctx:
+                    grasp._require_station()
+                self.assertIn('station_not_taught', str(ctx.exception))
+
+    def test_grasp_and_move_pose_blocked_while_holding(self):
+        grasp = self._grasp_plugin()
+        grasp._holding = {'box': {}, 'plan': {}, 'frame': 'world'}
+        for action in ('grasp', 'move_pose'):
+            with self.assertRaises(RuntimeError) as ctx:
+                grasp._dispatch(action, {})
+            self.assertIn('holding_object', str(ctx.exception))
 
     def test_move_pose_stop_cancels_and_pauses(self):
         grasp = self._grasp_plugin()

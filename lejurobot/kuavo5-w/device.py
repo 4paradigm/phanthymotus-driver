@@ -30,7 +30,6 @@ from base_servo import BaseServo
 from boot_remote import BootRemote
 from mapping_keyboard import UpperVelocityBridge
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
-import gripper_contract as grip
 import grasp_geometry as graspgeo
 
 
@@ -1193,132 +1192,220 @@ class HeadPlugin(_KuavoPlugin):
                 'expected_duration_s': 2., 'timeout_s': 8., 'control_preparation': preparation, **result}
 
 
-class GripperPlugin(_KuavoPlugin):
-    """Parallel-jaw gripper open/close/set.
-
-    The 5-W's end-effector command topic/service is deployment-specific
-    (``/end_effector_type`` is unset on the inspected unit), so the transport
-    is read from ``config.yaml`` (``plugins.grasp.claw.cmd``). A position gripper
-    has nothing left in flight, so completion is the command being published;
-    ``settle_s`` waits briefly so a following navigation sees closed jaws.
-    """
-
-    PREFIX, CHANNEL = "gripper", "hand"
-
-    def __init__(self, bundle, config=None):
-        super().__init__(bundle)
-        cfg = config or {}
-        self._open = float(cfg.get("open_position", 0.0))
-        self._closed = float(cfg.get("closed_position", 1.0))
-        self._settle = max(0.0, min(float(cfg.get("settle_s", 0.8)), 3.0))
-        self._cmd = dict(cfg.get("cmd") or {})
-        self._joint_name = str(self._cmd.get("joint_name", "gripper"))
-        self._extra = self._cmd.get("extra") or {}
-        self._template = self._cmd.get("payload")
-        self._velocity = float(self._cmd.get("velocity", 50.0))
-        self._effort = float(self._cmd.get("effort", 1.0))
-        self._name_map = self._cmd.get("name_map")
-
-    def tool(self):
-        return self.schema(
-            "左右平行夹爪开合；position 0=全开 1=全闭（归一化）。夹持宽度/力度以真机标定为准；未配置命令话题/服务时返回错误。",
-            {"side": {"type": "string", "enum": ["left", "right", "both"], "default": "both",
-                      "description": "left/right/both"},
-             "position": {"type": "number", "minimum": 0.0, "maximum": 1.0,
-                          "description": "[0,1]；0=全开 1=全闭"}},
-            {"open": (["side"], "打开夹爪"),
-             "close": (["side"], "闭合夹爪（夹持箱体/文件）"),
-             "set": (["side", "position"], "设置归一化开合位置")},
-            resource=["hand_l", "hand_r"],
-        )
-
-    def _dispatch(self, action, args):
-        if action not in ("open", "close", "set"):
-            raise ValueError(f"unknown action: {action}; use open/close/set")
-        if not self.bundle.state.motion_enabled:
-            raise RuntimeError("motion disabled; gripper command refused")
-        if not self.ros1.connection[0]:
-            raise RuntimeError("ROS1 connection unavailable")
-        # Same runtime readiness gate as arm/base: require fresh enabled-control
-        # confirmation and a compatible mode (rejects paused / NoControl).
-        self.bundle.state.require_motion(self.ALLOWED_MODES)
-        side = grip.validate_side(args.get("side", "both"))
-        position = grip.resolve_position(action, args, self._open, self._closed)
-        velocity = float(args.get("velocity", self._velocity))
-        effort = float(args.get("effort", self._effort))
-        targets = grip.cmd_targets(self._cmd, side)
-        first = targets[0]
-        msg_type = first.get("msg_type") or first.get("srv_type")
-        same_target = len({(t["kind"], t["target"]) for t in targets}) == 1
-        if msg_type == "kuavo_msgs/lejuClawCommand" and first["kind"] == "topic" and same_target:
-            # Both claws travel in one message, matching the vendor example.
-            payload = grip.build_leju_claw_payload(
-                position, [t["side"] for t in targets],
-                velocity, effort, self._name_map)
-            self.ros1.publish(first["target"], msg_type, payload)
-        else:
-            for target in targets:
-                payload = grip.build_payload(
-                    target.get("msg_type") or target.get("srv_type"), position,
-                    joint_name=self._joint_name, extra=self._extra,
-                    template=self._template, side=target["side"],
-                    velocity=velocity, effort=effort, name_map=self._name_map)
-                if target["kind"] == "topic":
-                    self.ros1.publish(target["target"], target["msg_type"], payload)
-                else:
-                    self.ros1.call_service(target["target"], target["srv_type"], payload)
-        if self._settle:
-            time.sleep(self._settle)
-        return {"state": "completed", "action": action, "side": side,
-                "position": position, "completion_basis": "command_published"}
-
-
 class GraspPlugin(_KuavoPlugin):
-    """Bimanual visual grasp: RGB-D detect -> base_link OBB -> dual-arm clamp
-    poses -> both arms IK -> both claws close+effort -> both grabbed -> lift
-    -> optional base drive -> open -> arms home.
+    """Bimanual visual grasp with fixed end plates (no actuated jaw).
 
-    Each arm ends in a single flat finger, so a grasp is the two end planes
-    bracketing the box. Perception defaults to a depth-only detector;
-    ``source=manual`` feeds a box pose directly. The left/right TCP grasp
-    orientations and the hand-eye mount are calibrated inputs -- the ``grasp``
-    action refuses to move if they are missing rather than guessing a pose.
+    ``grasp`` brackets the box with the two end plates, squeezes inward with the
+    arms/wrists, lifts, verifies the hold from EE FK, and finishes in the
+    ``holding`` state (it does not open or home). ``put`` lowers the held box at
+    the current location, moves the arms apart to release, then retracts.
+
+    Perception defaults to a depth-only detector; ``source=manual`` feeds a box
+    pose directly. The left/right TCP grasp orientations and the hand-eye mount
+    are calibrated inputs -- ``grasp`` refuses to move if they are missing
+    rather than guessing a pose.
     """
 
     PREFIX, CHANNEL = "grasp", "arms"
+    CALIBRATION_KEYS = (
+        "grasp_orientation_left_xyzw", "grasp_orientation_right_xyzw",
+        "table_z_m", "roi", "near_min_m", "near_max_m", "above_table_m",
+        "plate_thickness_m", "squeeze_m", "retry_attempts", "retry_squeeze_delta_m",
+        "grasp_z_offset_m", "lift_offset_z", "arrival_tolerance_m", "arrival_stable_s",
+        "arm_arrival_timeout_s", "lift_verify_s",
+        "place_depth_m", "release_open_m", "retract_z_m",
+    )
     ACTIONS = {"detect": (["source", "box_center_base", "box_center_camera"], "仅检测：拍 RGB-D、求 6D 位姿与抓取位姿，不运动"),
-               "grasp": (["source", "box_center_base", "box_center_camera"], "执行完整抓取流程（异步，ACP）"),
-               "read_pose": ([], "读取左右末端位姿(position+quaternion)与夹爪状态（只读，标定用）"),
+               "grasp": (["source", "box_center_base", "box_center_camera"], "抓起并保持（holding），不松手不回零（异步 ACP）"),
+               "put": (["place_depth_m", "release_open_m"], "把当前夹持的箱子放到当前位置：下降→两臂外移松开→回撤（异步 ACP）"),
+               "read_pose": ([], "读取左右末端位姿(position+quaternion)（只读，标定用）"),
                "read_depth": (["roi"], "读取深度统计（全幅+ROI 中值/min/max/有效点+粗网格，只读，标定 table_z/roi）"),
+               "station": (["op"], "站点示教/校验：teach=记录当前底盘位姿；info=与当前对比；clear=清除"),
+               "calibrate": (["op", "fields"], "标定数据落盘：capture=读当前位姿/深度并写 /config；save=写 fields；info/clear"),
+               "status": ([], "查询 busy/holding 与最近一次动作结果（脚本轮询用）"),
                "move_pose": (["frame", "left_position", "left_quaternion", "right_position", "right_quaternion"],
                              "按末端位姿移动双臂（标定摆位，异步 ACP）")}
 
+    @staticmethod
+    def _normalize_calibration(key, value):
+        if key in ("grasp_orientation_left_xyzw", "grasp_orientation_right_xyzw"):
+            return list(graspgeo.quat_xyzw(value, key))
+        if key == "roi":
+            if value is None:
+                return None
+            if not isinstance(value, (list, tuple)) or len(value) != 4:
+                raise ValueError("roi_must_be_[x0,y0,x1,y1]")
+            return [int(v) for v in value]
+        if key == "above_table_m":
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                raise ValueError("above_table_m_must_be_2")
+            return [float(value[0]), float(value[1])]
+        if key == "table_z_m" and value is None:
+            return None
+        if key == "retry_attempts":
+            return int(value)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("calibration value must be numeric: " + key)
+        return float(value)
+
+    def _load_calibration(self):
+        try:
+            with open(self._calibration_file, encoding='utf-8') as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        loaded = {}
+        for key in self.CALIBRATION_KEYS:
+            if key in data:
+                try:
+                    loaded[key] = self._normalize_calibration(key, data[key])
+                except (TypeError, ValueError):
+                    continue
+        return loaded
+
+    def _merged_cfg(self):
+        cfg = dict(self._base_cfg)
+        cfg.update(self._load_calibration())
+        return cfg
+
+    def _effective_calibration(self):
+        cfg = self._merged_cfg()
+        return {key: cfg.get(key) for key in self.CALIBRATION_KEYS}
+
+    def _write_calibration(self, data):
+        directory = os.path.dirname(self._calibration_file) or '.'
+        os.makedirs(directory, exist_ok=True)
+        temp = self._calibration_file + '.tmp'
+        with open(temp, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        os.replace(temp, self._calibration_file)
+
+    def _persist_calibration(self, fields):
+        clean = {}
+        for key, value in fields.items():
+            if key not in self.CALIBRATION_KEYS:
+                raise ValueError('unknown_calibration_key: ' + str(key))
+            clean[key] = self._normalize_calibration(key, value)
+        if not clean:
+            return {}
+        data = self._load_calibration()
+        data.update(clean)
+        self._write_calibration(data)
+        self._configure(self._merged_cfg())
+        return clean
+
+    def _calibrate_action(self, args):
+        op = str(args.get('op') or 'info')
+        if op == 'clear':
+            try:
+                os.remove(self._calibration_file)
+            except FileNotFoundError:
+                pass
+            self._configure(self._merged_cfg())
+            return {'state': 'completed', 'op': 'clear', 'path': self._calibration_file}
+        if op == 'save':
+            fields = args.get('fields')
+            if not isinstance(fields, dict) or not fields:
+                raise ValueError('save_requires_fields_object')
+            clean = {}
+            for key, value in fields.items():
+                if key not in self.CALIBRATION_KEYS:
+                    raise ValueError('unknown_calibration_key: ' + str(key))
+                clean[key] = self._normalize_calibration(key, value)
+            data = self._load_calibration()
+            data.update(clean)
+            self._write_calibration(data)
+            self._configure(self._merged_cfg())
+            return {'state': 'completed', 'op': 'save', 'saved': clean,
+                    'effective': self._effective_calibration(), 'path': self._calibration_file}
+        if op == 'capture':
+            captured = {}
+            pose = self._read_pose_result()
+            for side in ('left', 'right'):
+                if pose.get(side):
+                    captured[f'grasp_orientation_{side}_xyzw'] = list(pose[side]['quaternion'])
+            try:
+                depth = self._read_depth_result({})
+                median = (depth.get('full') or {}).get('median_m')
+                if median is not None:
+                    captured['table_z_m'] = float(median)
+            except Exception as exc:
+                captured['depth_error'] = _safe_log(str(exc))
+            saved = {}
+            if captured and bool(args.get('save', True)):
+                data = self._load_calibration()
+                for key, value in captured.items():
+                    if key in self.CALIBRATION_KEYS:
+                        saved[key] = self._normalize_calibration(key, value)
+                data.update(saved)
+                self._write_calibration(data)
+                self._configure(self._merged_cfg())
+            return {'state': 'completed', 'op': 'capture', 'captured': captured,
+                    'saved': saved, 'path': self._calibration_file}
+        if op != 'info':
+            raise ValueError('calibrate op must be info/capture/save/clear')
+        return {'state': 'completed', 'op': 'info', 'path': self._calibration_file,
+                'calibration': self._load_calibration(),
+                'effective': self._effective_calibration()}
+
+    def _status_result(self):
+        return {'state': 'completed', 'busy': bool(self._busy),
+                'holding': bool(self._holding), 'last': self._last_result}
+
+    def _complete(self, action_id, action, status, result):
+        self._last_result = {'action': action, 'status': status,
+                             'result': result, 'at': time.time()}
+        _acp_complete(action_id, self.PREFIX, status, result)
+
     def __init__(self, bundle, config=None):
         super().__init__(bundle)
-        cfg = config or {}
+        self._base_cfg = dict(config or {})
+        self._calibration_file = str(self._base_cfg.get("calibration_file") or os.path.join(
+            os.environ.get("KUAVO_STATE_DIR")
+            or os.environ.get("KUAVO_DATA_DIR")
+            or "/config", "grasp_calibration.json"))
+        self._configure(self._merged_cfg())
+        self._lock = threading.Lock()
+        self._busy = False
+        self._cancel = threading.Event()
+        self._holding = None
+        self._last_result = None
+        self._ee = {"left": None, "right": None}
+        self._ee_at = {"left": 0.0, "right": 0.0}
+        self._ee_gen = None
+
+    def _configure(self, cfg):
         self._cfg = cfg
-        # Gripper is an internal component now, not a separate card.
-        self._gripper = GripperPlugin(bundle, cfg.get("claw", {}))
         self._source = str(cfg.get("source", "depth"))
-        self._frame = str(cfg.get("frame", "world"))
+        self._frame = str(cfg.get("frame", "local"))
         self._clamp_axis = str(cfg.get("clamp_axis", "y"))
-        self._clearance = float(cfg.get("approach_clearance_m", 0.02))
+        self._plate_thickness = float(cfg.get("plate_thickness_m", 0.0))
+        self._squeeze = float(cfg.get("squeeze_m", 0.005))
         self._pre_clearance = float(cfg.get("pre_clearance_m", 0.10))
         self._grasp_z_off = float(cfg.get("grasp_z_offset_m", 0.0))
         self._lift_z = float(cfg.get("lift_offset_z", 0.12))
-        self._claw_effort = float(cfg.get("claw_effort", 1.2))
-        self._claw_velocity = float(cfg.get("claw_velocity", 50.0))
-        self._grabbed_timeout = float(cfg.get("claw_grabbed_timeout_s", 3.0))
         self._arm_timeout = float(cfg.get("arm_timeout_s", 8.0))
         self._verify_s = float(cfg.get("lift_verify_s", 0.6))
-        self._drive = cfg.get("post_lift_base_drive") or {}
         self._arrival_tol_m = float(cfg.get("arrival_tolerance_m", 0.03))
         self._arrival_tol_rad = float(cfg.get("arrival_tolerance_rad", 0.20))
         self._arrival_stable_s = float(cfg.get("arrival_stable_s", 0.3))
         self._arrival_timeout = float(cfg.get("arm_arrival_timeout_s", 6.0))
         self._retries = max(0, int(cfg.get("retry_attempts", 1)))
-        self._retry_delta = float(cfg.get("retry_close_delta_m", 0.01))
-        self._grabbed_mode = str(cfg.get("grabbed_mode", "both"))
+        self._retry_delta = float(cfg.get("retry_squeeze_delta_m", 0.005))
+        self._release_open = float(cfg.get("release_open_m", 0.03))
+        self._retract_z = float(cfg.get("retract_z_m", 0.10))
+        self._place_depth = float(cfg.get("place_depth_m", 0.03))
+        self._auto_save_squeeze = bool(cfg.get("auto_save_squeeze", True))
+        station_cfg = cfg.get("station") or {}
+        self._station_require = bool(station_cfg.get("require", False))
+        self._station_tol_xy = float(station_cfg.get("tolerance_xy_m", 0.08))
+        self._station_tol_yaw = float(station_cfg.get("tolerance_yaw_rad", 0.10))
+        self._station_file = str(station_cfg.get("file") or os.path.join(
+            os.environ.get("KUAVO_STATE_DIR")
+            or os.environ.get("KUAVO_DATA_DIR")
+            or "/config", "grasp_station.json"))
         self._left_orientation = None
         self._right_orientation = None
         try:
@@ -1331,39 +1418,32 @@ class GraspPlugin(_KuavoPlugin):
         self._lock = threading.Lock()
         self._busy = False
         self._cancel = threading.Event()
-        self._claw_states = []
-        self._claw_at = 0.0
-        self._claw_gen = None
+        self._holding = None
         self._ee = {"left": None, "right": None}
         self._ee_at = {"left": 0.0, "right": 0.0}
         self._ee_gen = None
 
     def tool(self):
-        actions = dict(self.ACTIONS)
-        actions.update({
-            "open": (["side"], "打开夹爪"),
-            "close": (["side"], "闭合夹爪"),
-            "set": (["side", "position"], "设置归一化开合位置：0=全开 1=全闭"),
-        })
         return self.schema(
-            "双臂对夹视觉抓取卡（含夹爪）：open/close/set 直接控爪；detect 拍RGB-D测箱体位姿；grasp 用双臂把两片末端平面摆到箱子两侧，靠 /leju_claw_command close+effort 压紧，确认两侧 grabbed 后双臂一起抬升→可选底盘→张开→归零。需标定手眼与左右臂抓取朝向。",
+            "双臂对夹视觉抓取卡（固定板，无开合爪）：detect 拍RGB-D测箱体位姿；grasp 用双臂把两片固定板摆到箱子两侧，靠腕/臂内收压紧并抬升，结束时保持 holding（不松手不回零）；put 在当前位置下降→两臂外移松开→回撤。需标定手眼与左右臂抓取朝向。",
             {"source": {"type": "string", "enum": ["depth", "manual"], "description": "检测来源；manual 需 box_center_base/camera"},
              "box_center_base": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "manual：箱心 base_link 坐标(m)"},
              "box_center_camera": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "manual：箱心相机坐标(m)"},
-             "box_size": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "可选：箱体尺寸(m)"},
-             "side": {"type": "string", "enum": ["left", "right", "both"], "default": "both", "description": "夹爪左右"},
-             "position": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "[0,1]；0=全开 1=全闭"},
-             "effort": {"type": "number", "description": "夹持力(1~2A)，默认取配置"},
-             "velocity": {"type": "number", "description": "开合速度(0~100)，默认取配置"},
-             "frame": {"type": "string", "enum": ["world", "local"], "default": "world", "description": "move_pose 的末端位姿参考系"},
+              "box_size": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "可选：箱体尺寸(m)"},
+              "op": {"type": "string", "enum": ["teach", "info", "capture", "save", "clear"],
+                     "description": "station：teach/info/clear；calibrate：capture/save/info/clear"},
+              "fields": {"type": "object", "description": "calibrate save：要写入 /config 的标定键值"},
+              "place_depth_m": {"type": "number", "minimum": 0.0, "description": "put：从当前夹持高度下降多少(m)，默认取配置"},
+              "release_open_m": {"type": "number", "minimum": 0.0, "description": "put：两臂沿夹持轴外移多少(m)松开，默认取配置"},
+              "frame": {"type": "string", "enum": ["world", "local"], "default": "world", "description": "move_pose 的末端位姿参考系"},
              "left_position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "move_pose：左臂末端位置(m)"},
              "left_quaternion": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "move_pose：左臂末端四元数 xyzw"},
              "right_position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "move_pose：右臂末端位置(m)"},
              "right_quaternion": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "move_pose：右臂末端四元数 xyzw"},
              "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "read_depth：ROI 像素 [x0,y0,x1,y1]，缺省仅全幅"}},
-            actions,
-            resource=["arm_r", "arm_l", "hand_l", "hand_r"],
-            async_actions=("grasp", "move_pose"),
+             self.ACTIONS,
+             resource=["arm_r", "arm_l"],
+             async_actions=("grasp", "put", "move_pose"),
         )
 
     # ---- lifecycle / feedback ----
@@ -1371,28 +1451,14 @@ class GraspPlugin(_KuavoPlugin):
         if action in ("stop", "stop_move"):
             self._cancel.set()
         if action == "stop" and self._busy:
-            # A grasp/move_pose trajectory may be in flight: physically pause and
-            # never report idle. An idle lifecycle stop stays a no-op.
+            # A grasp/put/move_pose trajectory may be in flight: physically pause
+            # and never report idle.
             return self.bundle.pause('stopped_by_request')
+        if action == "stop" and self._holding:
+            # No trajectory in flight but an object is held: keep the grip
+            # instead of reporting idle (idle would imply the box was released).
+            return {'state': 'holding'}
         return super().dispatch(action, args)
-
-    def _subscribe_claw(self):
-        generation = self.ros1.connection
-        if generation[0] and self._claw_gen != generation[1]:
-            try:
-                self.ros1.subscribe('/leju_claw_state', 'kuavo_msgs/lejuClawState', self._on_claw)
-                self._claw_gen = generation[1]
-            except Exception:
-                return
-
-    def _on_claw(self, message):
-        try:
-            states = message.get('state')
-            if isinstance(states, list) and all(isinstance(s, int) for s in states):
-                self._claw_states = list(states)
-                self._claw_at = time.monotonic()
-        except (TypeError, ValueError):
-            pass
 
     def _subscribe_ee(self):
         generation = self.ros1.connection
@@ -1428,25 +1494,22 @@ class GraspPlugin(_KuavoPlugin):
         if self._cancel.is_set():
             raise RuntimeError('grasp_cancelled')
 
-    def _grabbed_now(self):
-        if time.monotonic() - self._claw_at > 1.0 or not self._claw_states:
+    def _hold_stable(self):
+        """A fixed-plate grip is proven by EE not drifting after the lift."""
+        self._subscribe_ee()
+        if not self._ee_available():
             return False
-        states = self._claw_states
-        if self._grabbed_mode == 'any' or len(states) < 2:
-            return 3 in states
-        # Bimanual clamp: both end planes must be in contact (grabbed=3).
-        return states[0] == 3 and states[1] == 3
+        start = {side: list(self._ee[side][0]) for side in ('left', 'right')}
+        time.sleep(self._verify_s)
+        self._check_cancel()
+        for side in ('left', 'right'):
+            if not self._ee_fresh(side):
+                return False
+            if graspgeo.dist3(self._ee[side][0], start[side]) > self._arrival_tol_m:
+                return False
+        return True
 
-    def _wait_grabbed(self):
-        deadline = time.monotonic() + self._grabbed_timeout
-        while time.monotonic() < deadline:
-            self._check_cancel()
-            if self._grabbed_now():
-                return True
-            time.sleep(0.05)
-        return False
-
-    def _wait_ee(self, pair):
+    def _wait_ee(self, pair, start):
         deadline = time.monotonic() + self._arrival_timeout
         stable_since = None
         while time.monotonic() < deadline:
@@ -1457,12 +1520,10 @@ class GraspPlugin(_KuavoPlugin):
                 if not self._ee_fresh(side):
                     ok = False
                     break
-                measured, quat = self._ee[side]
-                target = pair[side]
-                if graspgeo.dist3(measured, target['position']) > self._arrival_tol_m:
-                    ok = False
-                    break
-                if graspgeo.quat_angle(quat, target['quaternion']) > self._arrival_tol_rad:
+                measured = self._ee[side][0]
+                got = [measured[i] - start[side][i] for i in range(3)]
+                want = [pair[side]['position'][i] - start[side][i] for i in range(3)]
+                if graspgeo.dist3(got, want) > self._arrival_tol_m:
                     ok = False
                     break
             if ok:
@@ -1525,12 +1586,16 @@ class GraspPlugin(_KuavoPlugin):
         box = self._detect(args)
         return {'box': box, 'poses': self._poses(box)}
 
-    def _poses(self, box, clearance=None):
+    def _poses(self, box, squeeze=None):
         if self._left_orientation is None or self._right_orientation is None:
             raise RuntimeError('bimanual_grasp_orientation_not_calibrated')
         if not box.get('size'):
             raise RuntimeError('box_size_required_for_bimanual_grasp')
-        common = dict(clearance_m=self._clearance if clearance is None else clearance,
+        squeeze = self._squeeze if squeeze is None else float(squeeze)
+        # Fixed plates: the TCP sits at the plate face, so touching the box is
+        # gap = plate_thickness, and squeezing moves inward by squeeze_m.
+        gap = self._plate_thickness - squeeze
+        common = dict(clearance_m=gap,
                       pre_clearance_m=self._pre_clearance,
                       grasp_z_offset_m=self._grasp_z_off, lift_offset_z=self._lift_z)
         if box.get('clamp_dir') and box.get('clamp_extent'):
@@ -1550,16 +1615,19 @@ class GraspPlugin(_KuavoPlugin):
 
     def _arm_move(self, pair, frame=None):
         self._check_cancel()
+        self._subscribe_ee()
+        start = ({side: list(self._ee[side][0]) for side in ('left', 'right')}
+                 if self._ee_available() else None)
         result = self.bundle.dispatch('arm', self._arm_args(pair, frame))
         if not isinstance(result, dict) or result.get('state') == 'error':
             raise RuntimeError('arm_move_failed: ' + str((result or {}).get('error')))
         aid = result.get('action_id')
         if aid:
             self._wait_arm(aid)
-        # Prefer measured EE convergence; fall back to the vendor estimate when
-        # the EE FK stream is unavailable.
-        self._subscribe_ee()
-        if self._ee_available() and not self._wait_ee(pair):
+        # Confirm the measured EE displacement (frame-agnostic); orientation is
+        # left to the vendor tracker because the EE stream frame may differ from
+        # the command frame.
+        if start and not self._wait_ee(pair, start):
             raise RuntimeError('arm_arrival_timeout')
 
     def _wait_arm(self, action_id):
@@ -1575,37 +1643,131 @@ class GraspPlugin(_KuavoPlugin):
             time.sleep(0.05)
         raise RuntimeError('arm_move_timeout')
 
-    def _claw(self, action):
-        result = self._gripper.dispatch(action, {
-            'side': 'both',
-            'effort': self._claw_effort, 'velocity': self._claw_velocity})
-        if not isinstance(result, dict) or result.get('state') == 'error':
-            raise RuntimeError('gripper_failed: ' + str((result or {}).get('error')))
-        return result
-
-    def _optional_base_drive(self):
-        duration = float(self._drive.get('duration_s', 0.0) or 0.0)
-        if duration <= 0:
-            return
-        linear = float(self._drive.get('linear_x', 0.0) or 0.0)
-        # base_drive.move expects vx + duration (duration is required).
-        result = self.bundle.dispatch('base_drive', {
-            'action': 'move', 'vx': linear, 'vy': 0.0, 'vyaw': 0.0, 'duration': duration})
-        if not isinstance(result, dict) or result.get('state') == 'error':
-            raise RuntimeError('base_drive_failed: ' + str((result or {}).get('error')))
-        time.sleep(min(duration, 10.0) + 0.3)
+    @staticmethod
+    def _shift(pair, dz=0.0, spread=0.0):
+        """Move both arms down by ``dz`` and apart by ``spread`` each along the
+        current left-right clamp axis (fixed plates release by opening the arms)."""
+        left = pair['left']['position']
+        right = pair['right']['position']
+        dx, dy = left[0] - right[0], left[1] - right[1]
+        norm = (dx * dx + dy * dy) ** 0.5
+        ux, uy = (0.0, 1.0) if norm < 1e-6 else (dx / norm, dy / norm)
+        return {
+            'left': {'position': [left[0] + ux * spread, left[1] + uy * spread, left[2] + dz],
+                     'quaternion': pair['left']['quaternion']},
+            'right': {'position': [right[0] - ux * spread, right[1] - uy * spread, right[2] + dz],
+                      'quaternion': pair['right']['quaternion']},
+        }
 
     # ---- calibration helpers (read_pose / move_pose) ----
+    def _current_pair(self, wait_s=1.0):
+        """Held-pose reference in the EE stream frame (world/odom), so a put
+        after base_drive lowers where the box actually is, not where it was."""
+        self._subscribe_ee()
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and not (
+                self._ee_fresh('left') and self._ee_fresh('right')):
+            time.sleep(0.05)
+        if not (self._ee_fresh('left') and self._ee_fresh('right')):
+            raise RuntimeError('ee_fk_unavailable_for_put')
+        return {side: {'position': list(self._ee[side][0]),
+                       'quaternion': list(self._ee[side][1])}
+                for side in ('left', 'right')}
+
+    @staticmethod
+    def _wrap_angle(angle):
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def _current_base_pose(self):
+        display = self.bundle.sensors.loco_display() or {}
+        if not display.get('pose_valid'):
+            raise RuntimeError('base_pose_unavailable; need fresh localization/odometry')
+        age = display.get('pose_age_ms')
+        if age is not None and float(age) > 1000.0:
+            raise RuntimeError('base_pose_stale')
+        return {'x_m': float(display['x_m']), 'y_m': float(display['y_m']),
+                'yaw_rad': float(display['yaw_rad']),
+                'frame_id': display.get('frame_id'),
+                'pose_source': display.get('pose_source')}
+
+    def _load_station(self):
+        try:
+            with open(self._station_file, encoding='utf-8') as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            return {'x_m': float(data['x_m']), 'y_m': float(data['y_m']),
+                    'yaw_rad': float(data['yaw_rad']),
+                    'frame_id': data.get('frame_id'),
+                    'pose_source': data.get('pose_source'),
+                    'taught_at': data.get('taught_at')}
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _station_error(self, taught, current):
+        xy = math.hypot(current['x_m'] - taught['x_m'], current['y_m'] - taught['y_m'])
+        yaw = abs(self._wrap_angle(current['yaw_rad'] - taught['yaw_rad']))
+        return xy, yaw
+
+    def _station_action(self, args):
+        op = str(args.get('op') or 'info')
+        if op == 'teach':
+            pose = self._current_base_pose()
+            pose['taught_at'] = time.time()
+            directory = os.path.dirname(self._station_file) or '.'
+            os.makedirs(directory, exist_ok=True)
+            temp = self._station_file + '.tmp'
+            with open(temp, 'w', encoding='utf-8') as stream:
+                json.dump(pose, stream, ensure_ascii=False, indent=2)
+            os.replace(temp, self._station_file)
+            return {'state': 'completed', 'op': 'teach', 'taught': pose,
+                    'path': self._station_file}
+        if op == 'clear':
+            try:
+                os.remove(self._station_file)
+            except FileNotFoundError:
+                pass
+            return {'state': 'completed', 'op': 'clear', 'path': self._station_file}
+        if op != 'info':
+            raise ValueError('station op must be teach/info/clear')
+        taught = self._load_station()
+        current = self._current_base_pose()
+        result = {'state': 'completed', 'op': 'info', 'taught': taught, 'current': current,
+                  'tolerances': {'xy_m': self._station_tol_xy, 'yaw_rad': self._station_tol_yaw},
+                  'path': self._station_file}
+        if taught:
+            xy, yaw = self._station_error(taught, current)
+            result['error'] = {'xy_m': xy, 'yaw_rad': yaw}
+            result['within'] = xy <= self._station_tol_xy and yaw <= self._station_tol_yaw
+        return result
+
+    def _require_station(self):
+        if not self._station_require:
+            return
+        taught = self._load_station()
+        if not taught:
+            raise RuntimeError('station_not_taught; teach a base pose first or disable station.require')
+        current = self._current_base_pose()
+        for key in ('pose_source', 'frame_id'):
+            if taught.get(key) and current.get(key) and taught[key] != current[key]:
+                raise RuntimeError(f"station_frame_mismatch: taught {key}={taught[key]} "
+                                   f"current {key}={current[key]}")
+        xy, yaw = self._station_error(taught, current)
+        if xy > self._station_tol_xy or yaw > self._station_tol_yaw:
+            raise RuntimeError(
+                f"station_mismatch: xy={xy:.3f}m (tol {self._station_tol_xy:.3f}) "
+                f"yaw={yaw:.3f}rad (tol {self._station_tol_yaw:.3f})")
+
     def _read_pose_result(self, wait_s=1.0):
         self._subscribe_ee()
-        self._subscribe_claw()
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline and not (
                 self._ee_fresh('left', 1.0) and self._ee_fresh('right', 1.0)):
             time.sleep(0.05)
-        result = {'state': 'completed', 'ee_ready': False,
-                  'claw_states': list(self._claw_states),
-                  'claw_age_s': round(time.monotonic() - self._claw_at, 3) if self._claw_at else None}
+        result = {'state': 'completed', 'ee_ready': False, 'holding': bool(self._holding)}
         for side in ('left', 'right'):
             if self._ee[side] is not None:
                 position, quaternion = self._ee[side]
@@ -1659,12 +1821,12 @@ class GraspPlugin(_KuavoPlugin):
             if frame not in ('world', 'local'):
                 raise ValueError('frame must be world or local')
             self._arm_move(pair, frame=frame)
-            _acp_complete(action_id, self.PREFIX, 'completed',
-                          {'state': 'completed', 'targets': pair, 'frame': frame})
+            self._complete(action_id, 'move_pose', 'completed',
+                           {'state': 'completed', 'targets': pair, 'frame': frame})
         except Exception as exc:
             status = 'cancelled' if self._cancel.is_set() else 'error'
-            _acp_complete(action_id, self.PREFIX, status,
-                          {'state': status, 'error': _safe_log(str(exc))})
+            self._complete(action_id, 'move_pose', status,
+                           {'state': status, 'error': _safe_log(str(exc))})
         finally:
             with self._lock:
                 self._busy = False
@@ -1672,12 +1834,18 @@ class GraspPlugin(_KuavoPlugin):
 
     # ---- entry points ----
     def _dispatch(self, action, args):
-        if action in ("open", "close", "set"):
-            return self._gripper.dispatch(action, args)
         if action == 'read_pose':
             return self._read_pose_result()
         if action == 'read_depth':
             return self._read_depth_result(args)
+        if action == 'station':
+            return self._station_action(args)
+        if action == 'calibrate':
+            return self._calibrate_action(args)
+        if action == 'status':
+            return self._status_result()
+        if action in ('grasp', 'move_pose') and self._holding:
+            raise RuntimeError('holding_object; put it down first')
         if action == 'move_pose':
             with self._lock:
                 if self._busy:
@@ -1706,51 +1874,86 @@ class GraspPlugin(_KuavoPlugin):
             threading.Thread(target=self._run_grasp, args=(action_id, dict(args)),
                              daemon=True, name='kuavo-grasp').start()
             return {'state': 'grasping', 'action_id': action_id}
-        raise ValueError(f"unknown action: {action}; use detect or grasp")
+        if action == 'put':
+            with self._lock:
+                if self._busy:
+                    raise RuntimeError('grasp_busy')
+                if not self._holding:
+                    raise RuntimeError('not_holding')
+                self._busy = True
+                self._cancel.clear()
+            action_id = f"put_{uuid4().hex[:12]}"
+            threading.Thread(target=self._run_put, args=(action_id, dict(args)),
+                             daemon=True, name='kuavo-put').start()
+            return {'state': 'putting', 'action_id': action_id}
+        raise ValueError(f"unknown action: {action}; use detect/grasp/put/read_pose/read_depth/move_pose")
 
     def _run_grasp(self, action_id, args):
         try:
-            self._subscribe_claw()
+            self._require_station()
             self._subscribe_ee()
             plan = self._plan(args)
             box = plan['box']
-            self._arm_move(plan['poses']['pre_grasp'])
-            grabbed_plan = None
+            held = None
+            used_squeeze = None
             attempts_used = 0
             for attempt in range(self._retries + 1):
                 self._check_cancel()
-                clearance = max(0.0, self._clearance - attempt * self._retry_delta)
-                attempt_plan = self._poses(box, clearance=clearance)
+                squeeze = self._squeeze + attempt * self._retry_delta
+                attempt_plan = self._poses(box, squeeze=squeeze)
+                self._arm_move(plan['poses']['pre_grasp'])
                 self._arm_move(attempt_plan['grasp'])
-                self._claw('close')
+                self._arm_move(attempt_plan['lift'])
                 attempts_used = attempt + 1
-                if self._wait_grabbed():
-                    grabbed_plan = attempt_plan
+                if self._hold_stable():
+                    held = attempt_plan
+                    used_squeeze = squeeze
                     break
-                self._claw('open')            # not grabbed: open and retry closer
-            if grabbed_plan is None:
-                raise RuntimeError('claw_not_grabbed')
-            self._arm_move(grabbed_plan['lift'])
-            time.sleep(self._verify_s)
-            self._check_cancel()
-            if not self._grabbed_now():
-                raise RuntimeError('object_lost_after_lift')
-            self._optional_base_drive()
-            self._claw('open')
-            home = self.bundle.dispatch('arm', {'action': 'zero'})
-            if isinstance(home, dict) and home.get('action_id'):
-                self._wait_arm(home['action_id'])
-            _acp_complete(action_id, self.PREFIX, 'completed',
-                          {'state': 'completed', 'box': box, 'poses': grabbed_plan,
-                           'grasp_attempts': attempts_used})
+            if held is None:
+                raise RuntimeError('object_not_held')
+            saved_squeeze = {}
+            if self._auto_save_squeeze and used_squeeze is not None \
+                    and abs(used_squeeze - self._squeeze) > 1e-9:
+                try:
+                    saved_squeeze = self._persist_calibration({'squeeze_m': used_squeeze})
+                except Exception as exc:
+                    saved_squeeze = {'error': _safe_log(str(exc))}
+            self._holding = {'box': box, 'plan': held, 'frame': self._frame}
+            self._complete(action_id, 'grasp', 'completed',
+                           {'state': 'holding', 'box': box, 'poses': held,
+                            'grasp_attempts': attempts_used,
+                            'squeeze_m': used_squeeze,
+                            'squeeze_saved': saved_squeeze})
         except Exception as exc:
-            try:
-                self._claw('open')
-            except Exception:
-                pass
             status = 'cancelled' if self._cancel.is_set() else 'error'
-            _acp_complete(action_id, self.PREFIX, status,
-                          {'state': status, 'error': _safe_log(str(exc))})
+            self._complete(action_id, 'grasp', status,
+                           {'state': status, 'error': _safe_log(str(exc))})
+        finally:
+            with self._lock:
+                self._busy = False
+            self._cancel.clear()
+
+    def _run_put(self, action_id, args):
+        try:
+            hold = self._holding
+            if not hold:
+                raise RuntimeError('not_holding')
+            place_depth = abs(float(args.get('place_depth_m', self._place_depth) or 0.0))
+            release = abs(float(args.get('release_open_m', self._release_open) or 0.0))
+            current = self._current_pair()
+            place = self._shift(current, dz=-place_depth)
+            self._arm_move(place, frame='world')
+            released = self._shift(place, spread=release)
+            self._arm_move(released, frame='world')
+            retract = self._shift(released, dz=abs(self._retract_z))
+            self._arm_move(retract, frame='world')
+            self._holding = None
+            self._complete(action_id, 'put', 'completed',
+                           {'state': 'placed', 'box': hold['box']})
+        except Exception as exc:
+            status = 'cancelled' if self._cancel.is_set() else 'error'
+            self._complete(action_id, 'put', status,
+                           {'state': status, 'error': _safe_log(str(exc))})
         finally:
             with self._lock:
                 self._busy = False

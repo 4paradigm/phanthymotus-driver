@@ -65,52 +65,51 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
-  # 双臂对夹视觉抓取卡（夹爪能力并入本卡：open/close/set 与 detect/grasp）。
-  # 每臂末端一片平面指，抓取=两臂把两片平面摆到箱子两侧，靠 /leju_claw_command
-  # close+effort 压紧（夹紧力来自爪执行器）。状态 /leju_claw_state 两侧 3=grabbed。
-  # 完整 grasp 需标定手眼与左右臂抓取朝向，缺一拒绝运动；open/close/set/detect 不需要。
+  # 双臂对夹视觉抓取卡（固定板，无开合爪）。
+  # 每臂末端是一片固定平面板，抓取=两臂把板摆到箱子两侧，靠腕/臂内收压紧；
+  # 松开=两臂外移。grasp 结束保持 holding（不松手不回零），put 在当前位置放下。
+  # 完整 grasp/put 需标定手眼与左右臂抓取朝向，缺一拒绝运动；detect/read_* 不需要。
   grasp:
     enabled: true
-    claw:                        # 原 gripper 卡，已并入
-      open_position: 0.0
-      closed_position: 1.0
-      settle_s: 0.8
-      cmd:
-        type: topic
-        msg_type: kuavo_msgs/lejuClawCommand
-        topic: /leju_claw_command
-        velocity: 50.0
-        effort: 1.0
-        name_map: {left: left_claw, right: right_claw}
     source: depth              # depth | manual
-    frame: world               # arm set_pose frame：world | local
+    frame: local               # arm set_pose frame：local=base_link（规划坐标所在系）
+    calibration_file: null     # 默认 $KUAVO_STATE_DIR/grasp_calibration.json（calibrate 写入/覆盖）
+    # 站点示教（可选）：先用 station/teach 记录当前底盘位姿，再把 require 设 true；
+    # grasp 前若不在站点容差内直接拒绝，避免站歪了硬抓。
+    station:
+      require: false           # 示教完成后设为 true
+      file: null               # 默认 $KUAVO_STATE_DIR/grasp_station.json（持久化）
+      tolerance_xy_m: 0.08
+      tolerance_yaw_rad: 0.10
     clamp_axis: y              # 仅 manual/回退用；depth 已自动用点云 OBB 短边（支持斜放）
-    approach_clearance_m: 0.02     # 夹持位：平面与箱面间距
-    pre_clearance_m: 0.10          # 预抓取位：在两臂再向外张开的额外间距
-    grasp_z_offset_m: 0.0          # 抓取高度相对箱心的偏移
-    lift_offset_z: 0.12            # 抬升高度
+    plate_thickness_m: 0.0     # 标定：末端固定板厚度/接触面到 TCP 的距离
+    squeeze_m: 0.005           # 内收过盈量：贴住后再往箱内压多少米
+    auto_save_squeeze: true    # 抓取成功后把实际生效的 squeeze_m 写回 calibration_file
+    pre_clearance_m: 0.10      # 预抓取位：在两臂再向外张开的额外间距
+    grasp_z_offset_m: 0.0      # 抓取高度相对箱心的偏移
+    lift_offset_z: 0.12        # 抬升高度（holding 高度）
     grasp_orientation_left_xyzw: null   # 标定：左臂末端朝内的抓取姿态 [x,y,z,w]
     grasp_orientation_right_xyzw: null  # 标定：右臂末端朝内的抓取姿态 [x,y,z,w]
-    claw_effort: 1.2
-    claw_velocity: 50.0
-    claw_grabbed_timeout_s: 3.0
     arm_timeout_s: 8.0
     # 到位判据：优先用 /sensors_data_raw/ee_fk 实测收敛；不可用时回退厂商估时
     arrival_tolerance_m: 0.03
     arrival_tolerance_rad: 0.20
     arrival_stable_s: 0.3
     arm_arrival_timeout_s: 6.0
-    # 未夹住时缩小间隙重试（attempts 次，每次减 delta 米）
-    retry_attempts: 1
-    retry_close_delta_m: 0.01
-    grabbed_mode: both         # both=两侧都 3；any=任一侧 3（固件只报单侧时用）
+    # 抬升后保持验证：EE 需稳定在抬升目标容差内，否则视为滑落
     lift_verify_s: 0.6
+    # 未夹住时增加内收过盈重试（attempts 次，每次加 delta 米）
+    retry_attempts: 1
+    retry_squeeze_delta_m: 0.005
+    # put：在当前位置下降 place_depth_m → 两臂各外移 release_open_m 松开 → 回撤 retract_z_m
+    place_depth_m: 0.03
+    release_open_m: 0.03
+    retract_z_m: 0.10
     roi: null                  # [x0,y0,x1,y1] 像素；null=全图
     near_min_m: 0.10
     near_max_m: 1.50
     table_z_m: null            # 相机系桌面深度(m)；给了才按“桌面上方”过滤
     above_table_m: [0.01, 0.6]
-    post_lift_base_drive: {linear_x: 0.0, duration_s: 0.0}
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}
