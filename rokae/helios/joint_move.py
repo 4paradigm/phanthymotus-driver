@@ -156,7 +156,8 @@ class HeliosJointMove:
                                 "相对关节角度（度），留空按 0，最终目标须在软限位内；加速度由珞石控制器配置决定"),
             "reset": (["confirm_move"],
                       "以 10% 速度复位双臂，先右臂 (-90°, 90°, 0°, 0°, 0°, 0°, 0°)，"
-                      "到位停稳后再左臂 (90°, 90°, 0°, 0°, 0°, 0°, 0°)"),
+                      "到位停稳后再左臂 (90°, 90°, 0°, 0°, 0°, 0°, 0°)。"
+                      "复位使用固定参数，画布保留的选臂、关节和速度值不影响本次复位"),
             "stop_motion": (["side", "confirm_move"], "停止运动并确认停稳；留空停止当前动作；不下使能"),
             "pause": (["side", "confirm_move"], "暂停当前运动并确认停稳"),
             "resume": (["side", "confirm_move"], "继续已暂停且仍可恢复的同一任务"),
@@ -245,9 +246,14 @@ class HeliosJointMove:
             if args.get("detect_collision", False) is not False:
                 raise ValueError("Dobot SafeSkin is not supported on Helios")
         elif action == "reset":
-            unexpected = sorted(args.keys() - {"confirm_move", "_tool_name"})
+            # The canvas can send hidden fields from a previous single-arm action.
+            canvas_fields = {"side", *ANGLES, *OFFSETS, "velocity", "detect_collision"}
+            unexpected = sorted(args.keys() - canvas_fields - {"confirm_move", "_tool_name"})
             if unexpected:
-                raise ValueError(f"reset only accepts confirm_move; unexpected fields: {', '.join(unexpected)}")
+                raise ValueError(f"reset received unsupported fields: {', '.join(unexpected)}")
+            detect_collision = args.get("detect_collision")
+            if detect_collision is not None and detect_collision is not False:
+                raise ValueError("Dobot SafeSkin is not supported on Helios")
         if self.control is None:
             raise RuntimeError("Helios iNex joint-motion adapter is not configured")
         try:

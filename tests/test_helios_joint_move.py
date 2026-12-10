@@ -261,14 +261,16 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertIsNone(self.bundle.dispatch("arm_control", {"action": "unknown"}))
         self.assertEqual(self.control.commands, [])
 
-    def test_reset_rejects_extra_fields_without_acquiring_control(self):
-        extra = {"side": "left", "joint1_deg": 15, "joint7_offset_deg": 0, "velocity": 50}
-        with self.assertRaisesRegex(ValueError, r"reset only accepts confirm_move.*joint1_deg, joint7_offset_deg, side, velocity"):
-            self.call("reset", confirm_move=True, **extra)
+    def test_reset_rejects_unsupported_fields_without_acquiring_control(self):
+        with self.assertRaisesRegex(ValueError, "reset received unsupported fields: acceleration"):
+            self.call("reset", confirm_move=True, side="left", acceleration=15)
+        with self.assertRaisesRegex(ValueError, "SafeSkin"):
+            self.call("reset", confirm_move=True, detect_collision=True)
         self.assertEqual(self.control.commands, [])
 
-    def test_reset_waits_for_right_arm_before_moving_left(self):
-        receipt = self.call("reset", confirm_move=True)
+    def test_reset_ignores_hidden_canvas_fields_and_waits_for_right_arm_before_moving_left(self):
+        receipt = self.call("reset", confirm_move=True, side="left", joint1_deg=15, joint2_deg=30,
+                            joint7_offset_deg=5, velocity=50, detect_collision=False)
         self.assertTrue(self.control.submitted.wait(1))
         right = (-90, 90, 0, 0, 0, 0, 0)
         left = (90, 90, 0, 0, 0, 0, 0)
