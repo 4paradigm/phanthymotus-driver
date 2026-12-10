@@ -698,7 +698,6 @@ class HeadServoPlugin:
         snap = self._state.dispatch("joints", {})
         if not isinstance(snap, dict):
             return None, None, True
-        positions = snap.get("positions")
         age = snap.get("age_sec")
         stale = bool(snap.get("stale", True))
         if age is not None and isinstance(age, (int, float)) and math.isfinite(age):
@@ -708,14 +707,45 @@ class HeadServoPlugin:
         else:
             age_val = None
             stale = True
-        if not isinstance(positions, list) or len(positions) <= HEAD_YAW_INDEX:
-            return None, age_val, True
-        try:
-            pitch = float(positions[HEAD_PITCH_INDEX])
-            yaw = float(positions[HEAD_YAW_INDEX])
-        except (TypeError, ValueError):
-            return None, age_val, True
-        if not (math.isfinite(pitch) and math.isfinite(yaw)):
+
+        pitch: float | None = None
+        yaw: float | None = None
+
+        # Real T800 StatePlugin.dispatch("joints", {}) returns:
+        # {"joints": [{"idx": 0, "name": "...", "q": ..., "dq": ..., "tau": ...}, ...], ...}
+        joints_list = snap.get("joints")
+        if isinstance(joints_list, list):
+            for entry in joints_list:
+                if not isinstance(entry, dict):
+                    continue
+                idx = entry.get("idx")
+                q = entry.get("q")
+                if idx == HEAD_PITCH_INDEX and q is not None:
+                    try:
+                        pitch = float(q)
+                    except (TypeError, ValueError):
+                        return None, age_val, True
+                elif idx == HEAD_YAW_INDEX and q is not None:
+                    try:
+                        yaw = float(q)
+                    except (TypeError, ValueError):
+                        return None, age_val, True
+
+        # Fallback for flat positions list format (e.g. direct array snapshots).
+        if pitch is None or yaw is None:
+            positions = snap.get("positions")
+            if isinstance(positions, list) and len(positions) > HEAD_YAW_INDEX:
+                try:
+                    pitch = float(positions[HEAD_PITCH_INDEX])
+                    yaw = float(positions[HEAD_YAW_INDEX])
+                except (TypeError, ValueError):
+                    return None, age_val, True
+
+        if (
+            pitch is None
+            or yaw is None
+            or not (math.isfinite(pitch) and math.isfinite(yaw))
+        ):
             return None, age_val, True
         return {HEAD_PITCH_INDEX: pitch, HEAD_YAW_INDEX: yaw}, age_val, stale
 

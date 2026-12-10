@@ -71,7 +71,22 @@ class FakeState:
             }
         if name == "joints":
             return {
-                "positions": list(self.positions),
+                "joints": [
+                    {
+                        "idx": idx,
+                        "name": (
+                            "J23_HEAD_PITCH"
+                            if idx == HS.HEAD_PITCH_INDEX
+                            else "J24_HEAD_YAW"
+                            if idx == HS.HEAD_YAW_INDEX
+                            else f"J{idx:02d}"
+                        ),
+                        "q": q,
+                        "dq": 0.0,
+                        "tau": 0.0,
+                    }
+                    for idx, q in enumerate(self.positions)
+                ],
                 "age_sec": self.joints_age,
                 "stale": self.joints_stale,
             }
