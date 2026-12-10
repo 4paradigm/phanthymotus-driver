@@ -8,3 +8,8 @@ services:
       - /dev:/dev:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - /run/udev:/run/udev:ro
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

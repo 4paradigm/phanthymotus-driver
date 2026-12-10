@@ -40,7 +40,9 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`。Driver 和卡片启动
 
 标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
 
-在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config/machine_id` 只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。宿主机须存在这两个路径，缺少时部署不会创建空目录。可显式设置 `HELIOS_INEX_NATIVE_MOTION=0` 选择旧 WebSocket 通道。
+在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config/machine_id` 只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。宿主机须存在这两个路径，缺少时部署不会创建空目录。
+
+设置 `HELIOS_INEX_NATIVE_MOTION=0` 后，手臂运动指令改走旧 WebSocket 通道。标准 `deploy/service.yml` 在创建容器时仍要求 iNex SDK 目录、机身标识文件和 Core 回执证书全部存在。缺少这些文件时，可用下方的禁用手臂运动覆盖文件进行表单联调。
 
 原生接口的核对基线为 aarch64 的 iNexus Client SDK 1.0.3。宿主机应固定使用与控制器固件和 Driver Python 兼容、经现场验证的版本。SDK 包需同时提供配套的 `env.sh`、`inex` Python 绑定、`libinex_client.so` 和 `robot_wire.py`。替换 SDK 或升级固件前，核对路点请求、运动及取消响应和规划状态的二进制布局与单位，再复测非抢占租约、到位、停止和取消。按版本及 SHA-256 保存已验证的 SDK 包，并通过 `HELIOS_INEX_SDK_DIR` 指向对应目录。若厂商许可允许团队内部托管，可将归档放入受访问控制的 COS，以固定版本和 SHA-256 分发，校验后安装。机身标识由目标机器人提供。
 

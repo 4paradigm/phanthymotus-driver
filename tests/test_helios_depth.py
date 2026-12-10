@@ -69,29 +69,32 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
         monkeypatch.setenv(variable, source)
         expected_sources[target] = source
 
-    def resolve(*overrides):
+    def resolve(compose_yaml, *overrides):
         result = subprocess.run(
             [*config, *overrides, "config", "--format", "json"],
-            input=base, capture_output=True, text=True, timeout=10,
+            input=compose_yaml, capture_output=True, text=True, timeout=10,
         )
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)["services"]["rokae-helios"]
 
     monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
-    defaults = resolve()
+    defaults = resolve(base)
     assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
     default_sources = {mount["target"]: mount["source"] for mount in defaults["volumes"]}
     assert set(artifact_targets.values()) <= default_sources.keys()
     assert {target: default_sources[target] for target in artifact_targets.values()} == expected_sources
 
     monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "1")
-    disabled = resolve("-f", str(deploy / "compose.no-arm-motion.yml"))
+    base_without_logging = yaml.safe_load(base)
+    del base_without_logging["services"]["rokae-helios"]["logging"]
+    disabled = resolve(yaml.safe_dump(base_without_logging), "-f", str(deploy / "compose.no-arm-motion.yml"))
     assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
     assert {mount["target"] for mount in disabled["volumes"]} == {
         "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
     }
     assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
     assert disabled["device_cgroup_rules"] == defaults["device_cgroup_rules"]
+    assert disabled["logging"] == {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
 
 
 def test_depth_encodes_millimetres_and_preserves_invalid_pixels():
