@@ -122,11 +122,11 @@ class VisualFollowPlugin:
             {"stop": ([], "停止跟随并立即释放力矩"), "pause": ([], "暂停跟随并释放力矩；保留绑定"),
              "execute": (["confirm_motion"], "开始跟随；确认 true 后上电，需先启动画布"), "resume": (["confirm_motion"], "仅恢复已暂停的跟随"),
              "info": ([], "只读查看绑定、检测到的手、最近目标与拒绝原因"), "config": (["bound_side"], "绑定到左手或右手；保存配置不会运动")},
-            {"confirm_motion": {"type": "boolean", "enum": [True], "description": "确认为 true 才可运动；start/resume 需要"},
+            {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
         schema["properties"]["action"].update({"title": "Servo", "enum": ["execute", "pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "start"), ("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
-        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True], "description": "确认为 true 才可运动；start/resume 需要"})
+        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：订阅带时间戳的 pose2d 骨架（pose 需开 hands），计算五指弯曲量，按已标定姿态映射到 L20 Lite 关节；确认后运动，丢失数据自动松手。",
                           schema, topic_in=[{"format": "sensor/pose2d", "desc": "Timestamped pose2d only: Unix capture timestamp required, hands:true", "contract": dict(POSE_INPUT_CONTRACT)}])
