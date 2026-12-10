@@ -48,4 +48,10 @@ Read-only fan RPM and raw PWM values exposed through the Driver-visible Linux hw
 
 For M20 Pro deployment, set `M20_MODEL_VARIANT=pro`; the deployment environment overrides packaged YAML while preserving Standard/Pro capability isolation.
 
-Dockerfile copies only the necessary new Python modules and disables ROS colour escapes per the existing log-safety convention; no new package dependency or large artifact is introduced. The driver.yaml entry enables resource-center discovery without an additional metadata file. Official image and Card-specific hardware/Canvas acceptance are pending.
+Dockerfile copies only the necessary Python modules and deployment fragment and disables ROS colour escapes per the existing log-safety convention; no new package dependency or large artifact is introduced. The driver.yaml entry enables resource-center discovery without an additional metadata file.
+
+## DDS deployment isolation
+
+The service fragment uses host networking, the fleet's read-only loopback profile, Core domain 42 and bounded local log rotation. Following the dual-domain publisher approach in PR #797, the entry point selects a separate process-wide robot-interface profile before ROS starts; the Core publishers use the mounted loopback profile in a spawned process. The robot source address must belong to the configured M20 robot subnet; missing profile or invalid route prevents startup. Existing topic names, message types and publisher QoS are preserved, with bounded telemetry IPC. No extra control path is introduced. Legacy deployments without the dedicated profile environment retain their previous behavior; use the supplied service fragment for isolated deployments.
+
+The official checker and offline contract tests validate this configuration. Actual DDS discovery, delivery on both domains, shutdown, and the fan Card hardware/Canvas acceptance remain pending for this version.

@@ -27,11 +27,19 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        self.core_bridge = None
+        if core_profile:
+            from domain_bridge import CoreBridge
+            self.core_bridge = CoreBridge(core_profile, config.get("ros", {}).get("core_domain_id", 42), self.robot.get_clock())
+            self.core = self.core_bridge
+        else:
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -319,6 +327,9 @@ class M20Nodes:
         return values
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         self.stop_velocity(reason="driver_shutdown")
         with self._motion_condition:
             self._motion_shutdown = True
@@ -563,4 +574,6 @@ def build_plugins(config, namespace, ros2):
     if fan_cfg["enabled"] is True:
         from fan import build as build_fan
         plugins.append(build_fan(nodes, namespace, fan_cfg))
+    if getattr(nodes, "core_bridge", None) is not None:
+        nodes.core_bridge.start()
     return plugins
