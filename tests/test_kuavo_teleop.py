@@ -603,6 +603,17 @@ class LiveExecutorTest(unittest.TestCase):
     def preview(self, value=0.5):
         return {"arms": {side: {"joints": [value] * 7} for side in SIDES}}
 
+    def test_uncalibrated_executor_previews_but_never_publishes(self):
+        from kuavo_teleop.live import LiveExecutor
+        bundle = FakeBundle()
+        executor = LiveExecutor(bundle, {})
+        self.assertFalse(executor.calibrated)
+        executor.tick(self.preview(.2), True, now_mono=1.)
+        self.assertEqual(bundle.ros1.published, [])
+        self.assertEqual(bundle.motions, [])
+        self.assertFalse(executor.status()["calibrated"])
+        self.assertTrue(executor.calibrate(0, .03, settle_s=0.)["joint"] == 0)
+
     def test_slew_limit_caps_each_period(self):
         executor, _ = self.make(max_joint_speed_rad_s=.6)
         executor._last = [0.] * 14

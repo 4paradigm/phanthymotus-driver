@@ -44,7 +44,12 @@ class LiveExecutor:
         self.rate_hz = float(cfg.get("rate_hz", 20.))
         self.max_speed = float(cfg.get("max_joint_speed_rad_s", .6))
         self.max_jump = float(cfg.get("max_engage_jump_rad", 1.2))
-        self.signs = _numbers(cfg.get("joint_signs"), TORSO_JOINTS, "joint_signs")
+        # Signs may be absent on purpose: that is the state you calibrate from.
+        # Output stays blocked until they are supplied, so an uncalibrated card
+        # can still preview and still run calibrate, but never drives a joint.
+        signs = cfg.get("joint_signs")
+        self.calibrated = signs is not None
+        self.signs = _numbers(signs, TORSO_JOINTS, "joint_signs") if self.calibrated else None
         self.offsets = _numbers(cfg.get("joint_offsets_rad", [0.] * TORSO_JOINTS),
                                 TORSO_JOINTS, "joint_offsets_rad")
         if self.rate_hz <= 0 or not math.isfinite(self.rate_hz):
@@ -65,7 +70,8 @@ class LiveExecutor:
 
     def status(self):
         with self._lock:
-            return {"enabled": True, "rate_hz": self.rate_hz,
+            return {"enabled": True, "calibrated": self.calibrated,
+                    "rate_hz": self.rate_hz,
                     "max_joint_speed_rad_s": self.max_speed, "published": self._published,
                     "refused": self._refused, "leased": self._lease is not None,
                     "error": self._error}
@@ -73,6 +79,8 @@ class LiveExecutor:
     # -- mapping ---------------------------------------------------------
     def command(self, preview):
         """URDF radians -> controller radians, in left-then-right order."""
+        if not self.calibrated:
+            raise RuntimeError("live_output_needs_calibrated_joint_signs")
         raw = list(preview["arms"]["left"]["joints"]) + list(preview["arms"]["right"]["joints"])
         if len(raw) != TORSO_JOINTS:
             raise ValueError("preview_joint_count_changed")
@@ -118,6 +126,9 @@ class LiveExecutor:
         with self._lock:
             if not engaged or preview is None:
                 self.stop_publishing("disengaged")
+                return
+            if not self.calibrated:
+                self.stop_publishing("not_calibrated")
                 return
             now_mono = time.monotonic() if now_mono is None else now_mono
             dt = min(now_mono - self._last_mono, .2) if self._last_mono else 1. / self.rate_hz
