@@ -24,18 +24,22 @@ def test_tts(monkeypatch, action, args, status, success, volume, error):
     services = {name: NS(Request=Mock(return_value=request if key == action else None))
                 for key, name in tts.SERVICES.items()}
     monkeypatch.setitem(sys.modules, "aimdk_msgs", NS(srv=NS(**services)))
-    ros, client, event = Mock(), Mock(), Mock()
+    kind = services[tts.SERVICES[action]]
+    ros, client, event = Mock(), Mock(srv_type=kind), Mock()
     monkeypatch.setattr(tts.threading, "Event", lambda: event)
-    ros.rclpy.create_node.return_value.configure_mock(**{
-        "create_client.return_value": client, "get_clock.return_value.now.return_value.to_msg.return_value": "stamp"})
+    node = ros.rclpy.create_node.return_value
+    node.create_client.side_effect = lambda service, _: client if service is kind else Mock(srv_type=service)
+    node.get_clock.return_value.now.return_value.to_msg.return_value = "stamp"
     client.wait_for_service.return_value = error != "service_unavailable"
     event.wait.return_value = error != "response_timeout"
     header = NS(header=NS(code=0), status=NS(value=status), message="")
     future = client.call_async.return_value
+    future.done.return_value = action == "get_volume"
     future.add_done_callback.side_effect = lambda cb: cb(None) if event.wait.return_value else None
     future.result.return_value = NS(header=header, response=header, audio_volume=volume,
                                     tts_resp=NS(is_success=success, error_message="no"))
     card = tts.NativeTtsCard(ros)
+    assert card.PREFIX == card.get_tool()["name"] == "tts"
     assert card.dispatch("start", {}) == {"state": "ready"}
     result = card.dispatch(action, args)
     assert result.get("error") == error
@@ -45,7 +49,7 @@ def test_tts(monkeypatch, action, args, status, success, volume, error):
     assert client.call_async.call_count == int(error != "service_unavailable")
     if client.call_async.called:
         client.call_async.assert_called_once_with(request)
-        event.wait.assert_called_once_with(8)
+        assert event.wait.call_args_list == ([] if action == "get_volume" else [((8,), {})])
         assert future.cancel.call_count == int(error == "response_timeout")
         if speech:
             assert (request.header.header.stamp, request.tts_req.text, request.tts_req.priority_level.value) == ("stamp", "Hi", 6)

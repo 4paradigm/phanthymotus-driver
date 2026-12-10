@@ -13,6 +13,8 @@ def failure(code, message, action, **extra):
 
 
 class NativeTtsCard:
+    PREFIX = "tts"
+
     def __init__(self, ros2):
         self.ros2, self._lock, self.node = ros2, threading.Lock(), None
 
@@ -21,7 +23,7 @@ class NativeTtsCard:
                                 "set_volume": (["volume"], "Set volume 0-100")},
                                {"text": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}})
         schema.update({"x-resource": "mouth", "x-hooks": {"on_notify": {"action": "speak"}}})
-        return tool("tts", "actuator", "Q1 native speech and volume; speech reports vendor acceptance.", schema)
+        return tool(self.PREFIX, "actuator", "Q1 native speech and volume; speech reports vendor acceptance.", schema)
 
     def start(self):
         with self._lock:
@@ -31,8 +33,7 @@ class NativeTtsCard:
             node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
                                                start_parameter_services=False)
             try:
-                self._kinds = {action: getattr(srv, name) for action, name in SERVICES.items()}
-                self._clients = {a: node.create_client(self._kinds[a], "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
+                self._clients = {a: node.create_client(getattr(srv, s), "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
                 self.ros2.executor_robot.add_node(node)
             except Exception:
                 node.destroy_node()
@@ -47,15 +48,12 @@ class NativeTtsCard:
                 self.node = None
 
     def dispatch(self, action, args):
-        lifecycle = {"start": (self.start, "ready"), "stop": (self.stop, "idle")}
-        if action in lifecycle:
-            transition, state = lifecycle[action]
-            transition()
-            return {"state": state}
+        if action in ("start", "stop"):
+            (self.start if action == "start" else self.stop)()
+            return {"state": "ready" if action == "start" else "idle"}
         if action == "speak" and (not isinstance(args.get("text"), str) or not args["text"].strip()):
             raise ValueError("text must be a non-empty string")
-        volume = args.get("volume")
-        if action == "set_volume" and (type(volume) is not int or not 0 <= volume <= 100):
+        if action == "set_volume" and (type(volume := args.get("volume")) is not int or not 0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
         try:
             return self._call(action, args) if action in SERVICES else None
@@ -69,7 +67,7 @@ class NativeTtsCard:
             client = self._clients[action]
             if not client.wait_for_service(timeout_sec=5):
                 return failure("service_unavailable", "Q1 service not found", action, execution_uncertain=False)
-            request, stamp = self._kinds[action].Request(), self.node.get_clock().now().to_msg()
+            request, stamp = client.srv_type.Request(), self.node.get_clock().now().to_msg()
             if action == "speak":
                 request.header.header.stamp, req = stamp, request.tts_req
                 req.text, req.priority_level.value, req.priority_weight = args["text"], 6, 0
@@ -78,10 +76,9 @@ class NativeTtsCard:
                 request.request.header.stamp = stamp
             if action == "set_volume":
                 request.audio_volume = args["volume"]
-            future = client.call_async(request)
-            done = threading.Event()
+            done, future = threading.Event(), client.call_async(request)
             future.add_done_callback(lambda _: done.set())
-            if not done.wait(8):
+            if not future.done() and not done.wait(8) and not future.done():
                 future.cancel()
                 return failure("response_timeout", "Q1 request timed out; it will not be retried", action)
             response = future.result()

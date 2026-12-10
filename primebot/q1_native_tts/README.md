@@ -1,6 +1,6 @@
 # PrimeBot Q1 Native TTS
 
-Standalone `tts` actuator: `speak(text)`, `get_volume()`, `set_volume(volume)` (integer 0–100), `mouth` and `on_notify → speak`. Q1 always uses its default voice; an extra `voice` argument is ignored. `accepted` means vendor acceptance, not playback completion; uncertain requests are not retried.
+Standalone `tts` actuator: `speak(text)`, `get_volume()`, `set_volume(volume)` (integer 0–100), `mouth` and `on_notify → speak`. Q1 uses its default voice and ignores any extra `voice` argument. Like G1's `NativeTtsPlugin`, this card has no playback-completion barrier: AIMDK `PlayTts` confirms queue admission and has no playback-end notification. Uncertain requests are not retried.
 
 Core uses loopback HTTP (15795). Robot DDS binds to the direct Ethernet route to `Q1_ROBOT_IP` (default `10.1.1.100`); startup fails without it. The fleet loopback DDS profile would cut that link. Discovery and reply timeouts are 5 and 8 seconds.
 
