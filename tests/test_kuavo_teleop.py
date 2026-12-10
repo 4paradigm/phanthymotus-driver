@@ -384,9 +384,20 @@ class PluginTest(unittest.TestCase):
     def make(self, factory=None):
         return KuavoTeleopPlugin({}, "test", None, bus_factory=factory)
 
-    def test_live_mode_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "live_not_implemented"):
-            KuavoTeleopPlugin({"mode": "live"}, "test", None)
+    def test_live_without_bundle_reports_an_error_instead_of_raising(self):
+        plugin = KuavoTeleopPlugin({"mode": "live"}, "test", None)
+        self.assertFalse(plugin.get_tool()["inputSchema"]["x-is-dangerous"])
+        result = plugin.dispatch("start", {"input_topic": "/teleop/command"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("live_output_requires_the_robot_bundle", result["error"])
+        self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
+        self.assertEqual(plugin.dispatch("calibrate", {"joint": 0})["state"], "error")
+
+    def test_unknown_mode_is_reported_not_raised(self):
+        plugin = KuavoTeleopPlugin({"mode": "turbo"}, "test", None)
+        result = plugin.dispatch("start", {"input_topic": "/teleop/command"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("teleop_mode_must_be_preview_or_live", result["error"])
 
     def test_discovery_and_bundle_start_are_inert(self):
         plugin = self.make()
@@ -531,3 +542,125 @@ class WireAndOfflineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeTracker:
+    def __init__(self):
+        self.active = set()
+        self.finished = []
+
+    def current(self, channel, aid):
+        return aid in self.active
+
+    def finish(self, channel, aid, tool, state, details=None):
+        self.active.discard(aid)
+        self.finished.append((channel, aid, tool, state, details))
+
+
+class FakeSensors:
+    def __init__(self, q=None):
+        self.q = list(q or [0.1] * 20)
+        self.validated = 0
+
+    def joint_positions(self):
+        return (list(self.q), [], 0.)
+
+    def validate_joint_target(self, card, target):
+        if len(target) != 14:
+            raise ValueError("bad target size")
+        self.validated += 1
+
+
+class FakeROS1:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, topic, message_type, payload):
+        self.published.append((topic, message_type, payload))
+
+
+class FakeBundle:
+    def __init__(self, q=None):
+        self.sensors, self.ros1, self.tracker = FakeSensors(q), FakeROS1(), FakeTracker()
+        self.motions = []
+
+    def start_motion(self, channel, tool, modes, publish, validate=None, notify=True):
+        validate and validate()
+        publish()
+        aid = len(self.motions) + 1
+        self.motions.append((channel, tool, modes))
+        self.tracker.active.add(aid)
+        return (aid, False, 1, time.monotonic(), {})
+
+
+class LiveExecutorTest(unittest.TestCase):
+    def make(self, bundle=None, **live):
+        from kuavo_teleop.live import LiveExecutor
+        bundle = bundle or FakeBundle()
+        config = {"joint_signs": [1.] * 14, **live}
+        return LiveExecutor(bundle, config), bundle
+
+    def preview(self, value=0.5):
+        return {"arms": {side: {"joints": [value] * 7} for side in SIDES}}
+
+    def test_slew_limit_caps_each_period(self):
+        executor, _ = self.make(max_joint_speed_rad_s=.6)
+        executor._last = [0.] * 14
+        self.assertEqual(executor.slew([1.] * 14, 1 / 20),
+                         [.03] * 14)
+
+    def test_signs_and_offsets_are_applied_per_joint(self):
+        executor, _ = self.make(joint_signs=[-1.] * 7 + [1.] * 7,
+                                joint_offsets_rad=[.1] * 14)
+        command = executor.command(self.preview(.5))
+        self.assertAlmostEqual(command[0], -.4)
+        self.assertAlmostEqual(command[13], .6)
+
+    def test_engage_jump_guard_refuses_a_pose_mismatch(self):
+        executor, bundle = self.make(max_engage_jump_rad=.2)
+        executor._last = [1.] * 14
+        bundle.sensors.q = [0.1] * 20
+        with self.assertRaisesRegex(RuntimeError, "live_output_refused_joint_jump"):
+            executor.tick(self.preview(1.), True, now_mono=1.)
+
+    def test_tick_publishes_degrees_and_holds_a_lease(self):
+        executor, bundle = self.make()
+        executor.tick(self.preview(.2), True, now_mono=1.)
+        topic, message_type, payload = bundle.ros1.published[-1]
+        self.assertEqual(topic, "/kuavo_arm_traj")
+        self.assertEqual(message_type, "sensor_msgs/JointState")
+        self.assertEqual(len(payload["position"]), 14)
+        self.assertAlmostEqual(payload["position"][0], math.degrees(.2))
+        self.assertEqual(len(bundle.motions), 1)
+
+    def test_disengage_stops_publishing_and_finishes_the_lease(self):
+        executor, bundle = self.make()
+        executor.tick(self.preview(.2), True, now_mono=1.)
+        published = len(bundle.ros1.published)
+        executor.tick(None, False, now_mono=1.1)
+        self.assertEqual(len(bundle.ros1.published), published)
+        self.assertEqual(len(bundle.tracker.finished), 1)
+        self.assertEqual(bundle.tracker.finished[0][4]["reason"], "disengaged")
+
+    def test_unreachable_preview_never_publishes(self):
+        executor, bundle = self.make()
+        executor.tick(self.preview(.2), True, now_mono=1.)
+        executor.tick(None, True, now_mono=1.1)
+        self.assertEqual(bundle.tracker.finished[-1][4]["reason"], "disengaged")
+
+    def test_calibration_reports_the_measured_sign(self):
+        executor, bundle = self.make()
+        calls = {"n": 0}
+
+        def positions():
+            calls["n"] += 1
+            q = [.0] * 20
+            if calls["n"] > 1:
+                q[4] = .03
+            return (q, [], 0.)
+
+        bundle.sensors.joint_positions = positions
+        result = executor.calibrate(0, .03, settle_s=0.)
+        self.assertEqual(result["joint"], 0)
+        self.assertTrue(result["same_sign"])
+        self.assertEqual(bundle.ros1.published[-1][2]["position"][0], math.degrees(.03))

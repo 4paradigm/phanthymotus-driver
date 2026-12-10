@@ -38,6 +38,7 @@ class PreviewBus:
         if self.context.get_domain_id() != 42:
             raise ValueError("teleop_requires_domain_42")
         self.topic = session.input_topic
+        self.executor = None
         self._closed = threading.Event()
         self._ready = threading.Event()
         self._status_lock = threading.Lock()
@@ -105,6 +106,12 @@ class PreviewBus:
                 if time.monotonic() >= next_step and not self._closed.is_set():
                     next_step = time.monotonic()+1/30
                     self.session.step(self.run_id)
+                    if self.executor is not None:
+                        preview, engaged = self.session.output()
+                        try:
+                            self.executor.tick(preview, engaged)
+                        except Exception as exc:
+                            self.session.reject(f"live_output_failed: {exc}", self.run_id)
                     feedback = self.session.feedback(self.run_id)
                     if feedback is not None:
                         message = String()
@@ -116,6 +123,8 @@ class PreviewBus:
             self.session.reject("teleop_transport_error", self.run_id)
             logging.getLogger(__name__).exception("Kuavo preview transport failed")
         finally:
+            if self.executor is not None:
+                self.executor.stop_publishing("transport_stopped")
             try:
                 if executor is not None:
                     if node is not None:

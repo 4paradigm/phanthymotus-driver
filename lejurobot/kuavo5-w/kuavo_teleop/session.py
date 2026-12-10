@@ -250,6 +250,11 @@ class PreviewSession:
                             "received_monotonic_ns": frame["received_monotonic_ns"]}
             self.state, self.reason = "ready", "preview_only_no_motion"
 
+    def output(self):
+        """Latest preview for an output stage; caller must not mutate it."""
+        with self.lock:
+            return copy.deepcopy(self.preview), self.engaged
+
     def info(self):
         with self.lock:
             if self.running and self.latest is not None and not self._fresh():

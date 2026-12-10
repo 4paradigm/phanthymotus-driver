@@ -25,7 +25,47 @@
 | 输入中断 | 超过 300 ms、跟踪丢失、非法输入或 IK 失败时清除预览，要求松握重握 |
 | 重连与空间重置 | 清除映射，重新长按 X+A；来源设备或实例切换要求 stop/start |
 | 反馈 | `/teleop/state`，`motus.teleop.feedback/1`；仅 IK 骨架，实测骨架为空，对齐状态 unavailable；`feedback_fresh` 随预览有效性变化 |
-| 执行 | 未实现双臂、头部电机下发、控制权交接、轨迹录制或回放 |
+| 执行 | 双臂可下发（`mode: live`，需标定）；头部仍只做预览；未实现轨迹录制或回放 |
+
+## 真机输出（mode: live）
+
+默认 `preview`，不会驱动电机。真机输出需要同时满足：`mode: live` 与 14 个已标定的
+`live.joint_signs`。符号缺失时卡片启动直接报错，不会猜测方向——URDF、卡片约定和控制器
+约定是三套坐标系，猜错就是关节顶着限位冲。
+
+```yaml
+plugins:
+  teleop_control:
+    enabled: true
+    mode: live
+    live:
+      joint_signs: [1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1, 1, 1]
+      joint_offsets_rad: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      max_joint_speed_rad_s: 0.6
+      max_engage_jump_rad: 1.2
+      rate_hz: 20
+```
+
+首次上机流程：
+
+1. 保持 `mode: preview`，让机器人双臂自然下垂，启动项目并完成基准确认，确认预览目标合理。
+2. 逐关节标定符号：`calibrate` 动作传 `joint`（0–13，左臂 0–6、右臂 7–13）与
+   `delta_rad`（0.005–0.1）。返回的 `measured_change_rad` 与指令同向记 `+1`，反向记 `-1`。
+3. 把 14 个符号写入配置，重启容器。
+4. 改 `mode: live`，先单手小幅移动，再双手；每次只增加一档幅度。
+
+输出门控（任一条不满足即停止下发并交还控制权）：
+
+| 门 | 行为 |
+| --- | --- |
+| 双握未接通，或输入超过 300 ms、跟踪丢失、IK 不可达 | 停止下发，控制器保持最后指令 |
+| 单周期增量 | 限制在 `max_joint_speed_rad_s × dt`，默认 0.6 rad/s |
+| 接通瞬间模型与实测差 | 超过 `max_engage_jump_rad` 拒绝输出并报错 |
+| 关节限位 | 每次发布前用实时模型限位校验，越界拒绝 |
+| 控制权 | 抢占 `arms` 通道租约；`arm` 卡或官方 VR 模式占用时启动失败 |
+
+头部仍是预览值，不参与 live 输出。测试覆盖符号/偏移映射、限速、跳变拒绝、松握停止与
+标定符号推断。
 
 `plugins.teleop_control` 显式配置优先；该键缺失时按 `{enabled: true, mode: preview}` 启用并打印
 `[bundle] plugins.teleop_control absent: enabling preview default`，因此旧部署无需手改 `config.yaml`

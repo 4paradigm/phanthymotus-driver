@@ -1222,7 +1222,8 @@ class KuavoBundle:
         self._teleop_loaded = bool(teleop_config.get('enabled', False))
         if self._teleop_loaded:
             from kuavo_teleop import KuavoTeleopPlugin
-            self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node))
+            self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node,
+                                                 bundle=self))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
