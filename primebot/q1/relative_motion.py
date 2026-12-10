@@ -1,5 +1,6 @@
 """Relative translation and rotation using the Q1 base odometry."""
 import math
+import os
 import time
 from collections import deque
 from statistics import median
@@ -64,6 +65,17 @@ class RelativeMotion:
         self.imu = None
         self.last_stamp = None
         self.coast = {1: deque(maxlen=3), -1: deque(maxlen=3)}
+        # Seed only forward travel with the installation's measured stopping distance.
+        # Subsequent qualifying runs replace it in the same rolling window.
+        self.forward_coast_left = float(os.environ.get("Q1_FORWARD_COAST_LEFT_M", "0"))
+        if not math.isfinite(self.forward_coast_left):
+            raise ValueError("Q1_FORWARD_COAST_LEFT_M must be finite")
+        forward_coast = os.environ.get("Q1_FORWARD_COAST_M")
+        if forward_coast is not None:
+            value = float(forward_coast)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Q1_FORWARD_COAST_M must be a finite nonnegative distance")
+            self.coast[1].append(value)
 
     def observe(self, stamp, pose, twist):
         if pose is None or stamp <= 0:
@@ -208,7 +220,14 @@ class RelativeMotion:
                 else:
                     if abs(turned) > 25 or abs(cross_track) > 0.12:
                         return {**result, "message": "直行方向偏离目标"}
-                    velocity = translation_velocity(forward, lateral, turned, measured, target, ux, uy, last_velocity[1])
+                    steering_y = lateral
+                    if longitudinal and ux > 0:
+                        # Build an offset along the approach so lateral drift during
+                        # the final zero can carry the base back toward the line.
+                        brake_at = target - min(target / 2, coast_estimate)
+                        fraction = min(1.0, max(0.0, measured / brake_at))
+                        steering_y += self.forward_coast_left * fraction
+                    velocity = translation_velocity(forward, steering_y, turned, measured, target, ux, uy, last_velocity[1])
             with controller.lock:
                 if controller.cancel.is_set():
                     break

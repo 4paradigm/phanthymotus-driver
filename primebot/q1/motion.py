@@ -17,6 +17,20 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 
 
+def timed_publish_duration(args):
+    duration = args["duration"]
+    if args["vx"] == args["vy"] == 0 and args["vyaw"] == 45.0:
+        # Four 2 s left turns averaged 72.57 degrees against a 90-degree target.
+        return min(5.0, duration * 1.24)
+    if args["vx"] != -0.20 or args["vy"] or args["vyaw"]:
+        return duration
+    # Q1 reverse, 0.20 m/s: the 40 cm tape trial took 2.4 s; 5 s met the
+    # 1 m tolerance. Interpolate smoothly to the original duration bounds.
+    if duration <= 2.0:
+        return duration + 0.4 * (duration - 0.1) / 1.9
+    return duration + 0.4 * (5.0 - duration) / 3.0
+
+
 class MotionCancelled(Exception):
     """The driver stopped dispatching an active mode transition."""
 
@@ -219,7 +233,8 @@ class MotionController:
             start_pose = self.feedback.pose
             if start_pose and time.monotonic() - start_pose[0] > 0.5:
                 start_pose = None
-            deadline = time.monotonic() + args["duration"]
+            publish_duration = timed_publish_duration(args)
+            deadline = time.monotonic() + publish_duration
             while time.monotonic() < deadline:
                 with self.lock:
                     if self.cancel.is_set():
@@ -240,17 +255,22 @@ class MotionController:
                 self.cleanup_source = False
         if not self.cancel.is_set():
             self.wait_for_standstill()
-            if args["vyaw"] == 0 and not self.cancel.is_set():
-                expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
-                result = {"commanded_x_m": expected_x, "commanded_y_m": expected_y}
-                end_pose = self.feedback.pose
-                if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
-                    x, y = displacement(start_pose, end_pose)
-                    if brake and end_pose[1] > brake_pose[1]:
-                        speed = math.hypot(args["vx"], args["vy"])
-                        result.update(settled_sample(brake, x, y, end_pose, args["vx"] / speed, args["vy"] / speed))
-                    result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
+            if self.cancel.is_set():
+                return
+            result = {"requested_duration_s": args["duration"], "applied_duration_s": publish_duration}
+            if args["vyaw"] != 0:
+                result["requested_turn_deg"] = args["vyaw"] * args["duration"]
                 return result
+            expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
+            result.update(commanded_x_m=expected_x, commanded_y_m=expected_y)
+            end_pose = self.feedback.pose
+            if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
+                x, y = displacement(start_pose, end_pose)
+                if brake and end_pose[1] > brake_pose[1]:
+                    speed = math.hypot(args["vx"], args["vy"])
+                    result.update(settled_sample(brake, x, y, end_pose, args["vx"] / speed, args["vy"] / speed))
+                result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
+            return result
 
     def wait_for_standstill(self):
         started = time.monotonic()

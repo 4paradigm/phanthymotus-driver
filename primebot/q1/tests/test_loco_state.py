@@ -162,8 +162,8 @@ class LocoStateTest(unittest.TestCase):
             self.assertEqual(call("stop")["state"], "idle")
             time.sleep(0.2)
             counts = tuple(map(len, frames))
-            stamp = call("info")["data"]["stamp_ms"]
-            self.assertTrue(send_until(lambda: call("info")["data"]["stamp_ms"] > stamp, 4))
+            paused_ms = time.time_ns() // 1_000_000
+            self.assertTrue(send_until(lambda: (call("info")["data"] or {}).get("stamp_ms", 0) > paused_ms, 4))
             self.assertEqual(tuple(map(len, frames)), counts)
             time.sleep(MAX_AGE_MS / 1000 + 0.2)
             self.assertEqual(call("info")["source_state"], "stale")
