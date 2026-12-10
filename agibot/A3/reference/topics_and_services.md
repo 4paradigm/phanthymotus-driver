@@ -95,14 +95,14 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
 | MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
-| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `motion_id` is the motion file's **absolute path**; `cmd_end` auto-returns to initial pose |
+| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` (`execute`/`reset`) | `motion_id` is the motion file's **absolute path**, taken from the motion catalog; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
 | TTSService@HDU:59301 | PlayMediaFile | `tts` (`play_media`) | |
 | TTSService@HDU:59301 | GetAudioStatus | `tts` (`status`) | by `trace_id` |
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
 | AgentControlService@HDU:59301 | SetVoiceEnable / GetVoiceEnable | `interaction` | |
 | AgentControlService@HDU:59301 | SetAgentPropertiesRequest | `interaction` (`mode_*`) | properties `{"2": "normal"\|"only_voice"}` — needs reboot |
-| HalAudioService@HDU:59301 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 0=internal (v3.2 hardware BUG — avoid), 1=external |
+| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 2026-12-02 实测：在 56666（与音量同一端口），59301 返回 404；0=internal, 1=external |
 | HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
 | HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |

@@ -8,6 +8,7 @@ Read-only: nothing here publishes to the robot.
 """
 import os
 import selectors
+from pathlib import Path
 import struct
 import subprocess
 import time
@@ -80,10 +81,16 @@ def reader_due(present, retry_at, now):
     return (not present) and now >= retry_at
 
 
+def configure_robot_dds():
+    from ament_index_python.packages import get_package_share_directory
+    profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+    for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
+        os.environ[key] = os.environ.get("Q1_FASTDDS_PROFILE", str(profile))
+
+
 def read_dual(domain, output, stopping, expected):
     from common import logsafe
     logsafe.install(check_fd=False)
-    from q1_dds import configure_robot_dds
 
     import rclpy
     from rclpy.qos import qos_profile_sensor_data

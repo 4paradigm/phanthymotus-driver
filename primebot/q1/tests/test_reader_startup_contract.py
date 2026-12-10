@@ -11,13 +11,12 @@ HERE = Path(__file__).resolve().parent.parent
 class ReaderStartup(unittest.TestCase):
     def test_reader_calls_shared_dds_setup(self):
         import inspect
-        import q1_dds
         import joints_dual
-        self.assertTrue(callable(getattr(q1_dds, 'configure_robot_dds', None)))
+        self.assertTrue(callable(getattr(joints_dual, 'configure_robot_dds', None)))
         self.assertIn('configure_robot_dds', inspect.getsource(joints_dual.read_dual))
 
     def test_configure_helper_sets_profiles_with_stubbed_ament(self):
-        import q1_dds
+        import joints_dual
         share = types.ModuleType('ament_index_python.packages')
         share.get_package_share_directory = lambda name: '/stub/' + name
         ament = types.ModuleType('ament_index_python')
@@ -27,7 +26,7 @@ class ReaderStartup(unittest.TestCase):
         sys.modules['ament_index_python'] = ament
         sys.modules['ament_index_python.packages'] = share
         try:
-            q1_dds.configure_robot_dds()
+            joints_dual.configure_robot_dds()
             self.assertTrue(os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'].endswith(
                 'aimdk_msgs/config/fastdds_profiles.xml'))
             self.assertTrue(os.environ['FASTDDS_DEFAULT_PROFILES_FILE'].endswith(

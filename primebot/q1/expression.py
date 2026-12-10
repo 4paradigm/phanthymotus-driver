@@ -53,7 +53,7 @@ def expression_worker(domain, channel, stopping):
     from common import logsafe
     logsafe.install(check_fd=False)
     import rclpy
-    from q1_dds import configure_robot_dds
+    from joints_dual import configure_robot_dds
     from aimdk_msgs.srv import PlayEmotion
 
     node = None

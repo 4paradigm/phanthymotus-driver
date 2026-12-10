@@ -13,7 +13,7 @@ ARG ICEORYX_VERSION
 ARG ICEORYX_COMMIT=c616c3bd0f4147af6d5b33e89f66136da50d7902
 ARG ICEORYX_SHA256=9ad711fd38aae47dd49ee5c0c18266bb8ba2fc4170e493f50fbf128f8788ff3a
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl libacl1-dev build-essential cmake \
+      ca-certificates curl libacl1-dev build-essential cmake pulseaudio-utils \
       python3-colcon-common-extensions python3-yaml \
       ros-humble-rosidl-default-generators ros-humble-nav-msgs \
       ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
@@ -48,13 +48,13 @@ RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
     echo "29d14627da375b30da308fc82c9fdd454e9393ab6b97ca8b51aa6229afffcae8  /tmp/q1-sdk.zip" | sha256sum -c - && \
     python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
-RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && \
-    rm -rf src build log
+COPY motion_msgs/*.msg src/aimdk_msgs/msg/
+RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf src build log
 
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3-yaml ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
+      pulseaudio-utils python3-yaml ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
     rm -rf /var/lib/apt/lists/*
 # iceoryx resolves the numeric uid; service.yml runs as 1000:1000.
 RUN groupadd -g 1000 run && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin run
@@ -71,10 +71,11 @@ COPY --from=builder /iox_reader /work/primebot/q1/iox_reader
 COPY --from=builder /q1_ws/install /q1_ws/install
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py robot.py joints.py joints_dual.py skeleton_model.py expression.py q1_dds.py config.yaml primebot/q1/
+COPY main.py battery.py vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py \
+     joints.py joints_dual.py skeleton_model.py expression.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 EXPOSE 15748
 ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
