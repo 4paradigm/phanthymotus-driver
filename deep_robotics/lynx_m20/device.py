@@ -328,7 +328,9 @@ class M20Nodes:
 
 
 class M20StatePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes, graph_source=None):
+        self.nodes = nodes
+        self.graph_source = graph_source
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
@@ -338,13 +340,22 @@ class M20StatePlugin:
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
-            tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
+            tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"),
+            self.graph_source.get_tool() if self.graph_source is not None else
+            tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
         return result
     def start(self): self.nodes.native.start()
-    def stop(self): self.nodes.close()
+    def stop(self):
+        try:
+            if self.graph_source is not None:
+                self.graph_source.stop()
+        finally:
+            self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "ros_graph" and self.graph_source is not None:
+            return self.graph_source.dispatch(action, args)
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
@@ -548,6 +559,21 @@ class M20ProNavigationPlugin:
 
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    pro_cards = []
+    graph_source = None
+    if nodes.is_pro:
+        from graph_checks import GraphCheck
+        from graph_source import GraphSource
+        graph_source = GraphSource(nodes, namespace)
+        pro_cards.append(M20ProNavigationPlugin(nodes))
+        # Compare against the configured SDK names, including relative/private
+        # expansion. A ROS remap away from a configured name is worth reporting.
+        expected_topics = {
+            key: nodes.robot.resolve_topic_name(nodes.streams[key]["robot_topic"], only_expand=True)
+            for key in ("imu", "gps", "joints", "odometry")
+        }
+        for name in ("graph_sdk_contract", "graph_topic_changes"):
+            pro_cards.append(GraphCheck(nodes.core, namespace, name, expected_topics))
+    plugins = [M20StatePlugin(nodes, graph_source), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins.extend(pro_cards)
     return plugins
