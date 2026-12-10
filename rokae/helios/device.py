@@ -20,6 +20,7 @@ class HeliosJoints:
         self._config = config
         self._ros2 = ros2
         self._node = None
+        self._running = False
         self._publishers = []
         self._lock = threading.RLock()
         self._hz = positive_number(config.get("publish_hz", 10), "publish_hz")
@@ -74,9 +75,11 @@ class HeliosJoints:
                     raise
             self.client.start()
             self.scope_client.start()
+            self._running = True
 
     def stop(self):
         with self._lock:
+            self._running = False
             self.client.stop()
             self.scope_client.stop()
             if self._node is not None:
@@ -122,8 +125,9 @@ class HeliosJoints:
         self.client.stop()
         self.scope_client.stop()
         self.client, self.scope_client = replacement, scope_replacement
-        self.client.start()
-        self.scope_client.start()
+        if self._running:
+            self.client.start()
+            self.scope_client.start()
 
     def dispatch(self, action, args):
         name = args.get("_tool_name", action)
@@ -147,10 +151,12 @@ class HeliosJoints:
                 if "state_url" in args:
                     self._configure_state_url(args["state_url"])
                 if action == "start":
+                    self._running = True
                     self.client.start()
                     self.scope_client.start()
                 return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
             if action == "stop":
+                self._running = False
                 self.client.stop()
                 self.scope_client.stop()
                 self._publish()  # Explicit idle + empty joints, never an invented zero pose.

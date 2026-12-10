@@ -209,12 +209,15 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_overri
             await dispatch("stop")
             await dispatch("config", tool_name="joints", state_url="default")
             assert joints.client.url == joints.scope_client.url == primary
+            assert joints.client.snapshot()["state"] == "idle"
+            assert joints.scope_client.snapshot()["state"] == "idle"
             assert card.payload()["state"] == "idle"
             await dispatch("start")
             await expect_source("primary", "alternate", False, 120)
 
             await dispatch("stop")
             await dispatch("start", tool_name="joints", state_url=alternate)
+            assert joints.client.snapshot()["state"] != "idle"
             assert card.payload()["state"] == "idle"
             await dispatch("start")
             await expect_source("alternate", "primary", True, 220)

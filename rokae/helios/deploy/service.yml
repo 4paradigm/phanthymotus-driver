@@ -13,19 +13,25 @@ rokae-helios:
   # per-node `devices:` entries. Per-node entries make Docker refuse to start the
   # whole container when a node is missing; on Helios the sensor nodes appear a
   # few seconds after dockerd at boot, which left joints/battery down as well.
-  # Access control is the cgroup allowlist, not the bind: only the five colour
-  # V4L2 nodes (81:26 chest, 81:38 head, 81:44/46/48 SHW3H fisheyes) can be
-  # opened. Tegra VI derives these minors from the device-tree channel, so they
-  # are stable across reboots even when /dev/videoN numbering changes; the code
-  # also requires the same numbers (camera_capture.SOURCES). Depth, IR, metadata
-  # and every other V4L2 node stay denied.
+  # The cgroup allowlist keeps the five RGB nodes (81:26/38/44/46/48).
+  # For depth and IMU, Orbbec enumerates the two Gemini cameras through their RGB nodes
+  # and opens the depth, metadata and subdevice nodes for each camera:
+  # 81:29/30/31 for the chest and 81:41/42/43 for the head.
+  # No other V4L2 nodes are allowed. Tegra VI minors are tied to the
+  # device-tree channel even if /dev/videoN numbering changes.
   # capture-vi-channel (major 504 on this kernel, /proc/devices): the VI driver
   # opens a free /dev/capture-vi-channelN by path in the caller's mount namespace
   # when streaming starts, and the kernel picks N; without them no frames arrive.
   # No privileged mode, no extra capabilities, MKNOD stays dropped (cap_drop ALL).
   device_cgroup_rules:
     - "c 81:26 rw"
+    - "c 81:29 rw"
+    - "c 81:30 rw"
+    - "c 81:31 rw"
     - "c 81:38 rw"
+    - "c 81:41 rw"
+    - "c 81:42 rw"
+    - "c 81:43 rw"
     - "c 81:44 rw"
     - "c 81:46 rw"
     - "c 81:48 rw"
@@ -33,6 +39,8 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # The Orbbec SDK reads device properties from the udev database.
+    - /run/udev:/run/udev:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -42,7 +50,7 @@ rokae-helios:
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
-    - HELIOS_STATE_URL
+    - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
   logging:
     driver: local
