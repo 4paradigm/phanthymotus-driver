@@ -1,0 +1,9 @@
+CommonRequest header
+
+string trace_id
+
+# ---------------------------------------------------- req
+---
+# ---------------------------------------------------  resp
+
+CommonResponse header

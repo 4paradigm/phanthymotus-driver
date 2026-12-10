@@ -4,11 +4,14 @@ Runs inside the driver image (needs the compiled aimdk_msgs):
     Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_dds_link.py
 """
 import os
+import io
+import json
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -21,18 +24,26 @@ class DdsLinkTest(unittest.TestCase):
         from nav_msgs.msg import Odometry
         from aimdk_msgs.msg import McCommonState
         from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcPresetMotion, SetMcMotion
-        from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume
+        from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId
+        from aimdk_msgs.msg import TtsStatus
         from rclpy.callback_groups import ReentrantCallbackGroup
         from rclpy.task import Future
         from preset_postures import PLAYER_IDLE, PLAYER_PLAYING, PresetPosturesCard
         from preset_robot import MC_STATE, TORSO_ORIENTATION
         from vendor_link import VendorLink
-        from tts import NativeTtsCard
+        from tts import DOMAIN, NativeTtsCard
 
         rclpy.init(domain_id=93)
         node = rclpy.create_node("q1_fake_controller", start_parameter_services=False)
         robot = {"mode": 1002, "player": PLAYER_IDLE, "task": 0, "until": 0.0, "after": 1002}
         calls = []
+        completions = []
+        def callback(req, **kw):
+            completions.append(json.loads(req.data))
+            return io.BytesIO(b'{"ok":true}')
+        mock_http = patch('acp.urllib.request.urlopen', side_effect=callback)
+        mock_http.start()
+        self.addCleanup(mock_http.stop)
         lock = threading.Lock()
 
         def query(req, response):
@@ -71,15 +82,24 @@ class DdsLinkTest(unittest.TestCase):
                                 query if typ is GetMcAction else command(typ.__name__))
         audio = {"volume": 30, "held": None}
         speech_calls, first_received = [], threading.Event()
+        status_pub = node.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
+        def report(trace, code):
+            msg = TtsStatus()
+            msg.domain, msg.trace_id, msg.tts_status.value = DOMAIN, trace, code
+            status_pub.publish(msg)
 
         async def speak(req, response):
             speech_calls.append((req.tts_req.text, req.tts_req.is_interrupted))
             if req.tts_req.text == "hold first response":
                 audio["held"] = Future()
+                audio["trace"] = req.tts_req.trace_id
                 first_received.set()
                 await audio["held"]
             elif req.tts_req.is_interrupted and audio["held"] is not None:
+                report(audio["trace"], 4)
                 audio["held"].set_result(None)
+            else:
+                audio["end"] = (req.tts_req.trace_id, time.monotonic() + .2)
             response.header.header.code = 0
             response.header.status.value = 0
             response.tts_resp.is_success = True
@@ -98,12 +118,19 @@ class DdsLinkTest(unittest.TestCase):
                             callback_group=ReentrantCallbackGroup())
         for typ in (GetVolume, SetVolume):
             node.create_service(typ, "/aimdk_5Fmsgs/srv/" + typ.__name__, volume)
+        def stop_speech(req, response):
+            report(req.trace_id, 4)
+            response.header.header.code = 0
+            return response
+        node.create_service(StopTtsTraceId, "/aimdk_5Fmsgs/srv/StopTtsTraceId", stop_speech)
         torso = node.create_publisher(Odometry, TORSO_ORIENTATION, qos_profile_sensor_data)
         state_pub = node.create_publisher(McCommonState, MC_STATE, qos_profile_sensor_data)
         upright = Odometry()
         upright.pose.pose.orientation.w = 1.
 
         def publish():
+            if "end" in audio and time.monotonic() >= audio["end"][1]:
+                report(audio.pop("end")[0], 3)
             with lock:
                 if robot["player"] == PLAYER_PLAYING and time.monotonic() > robot["until"]:
                     robot.update(player=PLAYER_IDLE, mode=robot["after"])
@@ -172,7 +199,18 @@ class DdsLinkTest(unittest.TestCase):
             first_thread.join(3)
             self.assertFalse(first_thread.is_alive())
             self.assertEqual(first_result[0]["ret"], 0)
-            self.assertEqual(speech_calls, [("hold first response", False), ("replacement", True)])
+            tts.response_sent(first_result[0]["action_id"])
+            tts.response_sent(replacement["action_id"])
+            wait(lambda: any(e["action_id"] == str(first_result[0]["action_id"]) for e in completions), 5)
+            self.assertEqual(completions[-1]["status"], "cancelled")
+            self.assertEqual(tts.dispatch("interrupt", {})["ret"], 0)
+            wait(lambda: len(completions) == 2, 5)
+            natural = tts.dispatch("speak", {"text": "natural end"})
+            tts.response_sent(natural["action_id"])
+            wait(lambda: len(completions) == 3, 5)
+            self.assertEqual(completions[-1]["status"], "completed")
+            self.assertTrue(completions[-1]["result"]["execution_confirmed"])
+            self.assertEqual(speech_calls[:2], [("hold first response", False), ("replacement", True)])
             tts.stop()  # Local TTS lifecycle never stops the tracked factory motion.
             self.assertEqual(robot["player"], PLAYER_PLAYING)
             time.sleep(.5)

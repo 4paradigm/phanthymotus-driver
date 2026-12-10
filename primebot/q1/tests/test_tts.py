@@ -1,5 +1,6 @@
 """Native speech contract and concurrent vendor RPCs, without ROS or hardware."""
 import importlib.util
+import multiprocessing
 import sys
 import threading
 import time
@@ -12,7 +13,7 @@ from unittest.mock import ANY, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from common.vendor_runtime import DriverBundle
-from tts import NativeTtsCard, SERVICES, TtsSession
+from tts import DOMAIN, NativeTtsCard, SERVICES, SpeechAction, TtsSession
 
 
 def common(code=0, status=1):
@@ -21,7 +22,8 @@ def common(code=0, status=1):
 
 def request(action):
     return (NS(header=NS(header=NS(stamp=None)), tts_req=NS(priority_level=NS(value=0)))
-            if action == "speak" else NS(request=NS(header=NS(stamp=None))))
+            if action == "speak" else NS(header=NS(header=NS(stamp=None))) if action == "interrupt"
+            else NS(request=NS(header=NS(stamp=None))))
 
 
 def response(action, volume=30, success=True):
@@ -55,10 +57,11 @@ class TtsTest(unittest.TestCase):
         bundle = DriverBundle([card])
         schema = bundle.get_all_tools()[0]["inputSchema"]
         self.assertEqual(schema["x-resource"], "mouth")
-        self.assertEqual(schema["x-hooks"], {"on_notify": {"action": "speak"}})
+        self.assertEqual(schema["x-hooks"]["on_notify"], {"action": "speak"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_speak"], {"action": "interrupt"})
         self.assertEqual(set(schema["properties"]["action"]["enum"]), set(SERVICES))
         self.assertNotIn("voice", schema["properties"])
-        self.assertNotIn("x-completion", schema)
+        self.assertEqual(schema["x-completion"]["actions"], ["speak"])
         self.assertFalse(schema["properties"]["interrupt"]["default"])
         for action, args in [("speak", {"text": t}) for t in (None, "", "  ", [], "a" * 4097)] + [
                 ("speak", {"text": "x", "interrupt": v}) for v in (1, "true", None)] + [
@@ -71,11 +74,12 @@ class TtsTest(unittest.TestCase):
         link.request.assert_not_called()
         link.close.assert_not_called()
         link.cancel.assert_not_called()
-        self.assertIsNone(card.dispatch("interrupt", {}))  # SDK has no standalone stop service.
+        self.assertIsNone(card.dispatch("unknown", {}))
 
     def test_card_stop_does_not_wait_for_rpc_or_revive_it_on_restart(self):
         entered, result = threading.Event(), []
         link = Mock()
+        link.mp = multiprocessing.get_context("spawn")
         def wait(kind, payload, timeout, cancelled):
             entered.set()
             self.assertTrue(cancelled.wait(1))
@@ -95,6 +99,7 @@ class TtsTest(unittest.TestCase):
         thread.join(1)
         self.assertFalse(thread.is_alive())
         self.assertTrue(result[0]["execution_uncertain"])
+        result[0]["action_id"].report.completion[0].close()
 
     def test_bundle_uses_the_existing_vendor_link(self):
         spec = importlib.util.spec_from_file_location("q1_entry", Path(__file__).resolve().parents[1] / "main.py")
@@ -168,6 +173,14 @@ class TtsTest(unittest.TestCase):
         self.session.tick()
         self.assertEqual(len(self.sent), 1)
 
+    def test_missing_completion_publisher_prevents_untrackable_playback(self):
+        self.node.count_publishers.return_value = 0
+        self.begin()
+        self.clients["speak"].call_async.assert_not_called()
+        self.session.pending["r1"]["until"] = 0
+        self.session.tick()
+        self.assertFalse(self.sent[-1][2]["execution_uncertain"])
+
     def test_response_timeout_cleans_future_without_resending(self):
         item = self.begin()
         future = item["future"]
@@ -206,6 +219,93 @@ class TtsTest(unittest.TestCase):
         self.session.tick()
         self.assertTrue(self.sent[-1][2]["execution_uncertain"])
         self.clients["speak"].call_async.assert_called_once()
+
+    def tracked(self, trace="owned"):
+        receiver, writer = multiprocessing.Pipe(duplex=False)
+        self.addCleanup(receiver.close)
+        self.addCleanup(writer.close)
+        self.session.handle(trace, ("speak", {"text": "test", "_trace": trace,
+                            "_completion": writer}), time.monotonic() + 13)
+        self.session.tick()
+        return receiver
+
+    def status(self, trace="owned", value=3, domain=DOMAIN):
+        self.session.observe(NS(trace_id=trace, domain=domain, tts_status=NS(value=value), error_message=""))
+
+    def test_only_matching_vendor_terminal_state_completes_speech_once(self):
+        receiver = self.tracked()
+        for trace, domain, value in [("other", DOMAIN, 3), ("owned", "other", 3),
+                                     *(('owned', DOMAIN, i) for i in (0, 1, 2, 6, 7))]:
+            self.status(trace, value, domain)
+            self.assertFalse(receiver.poll())
+        self.status()
+        self.assertEqual(receiver.recv()["state"], "completed")
+        self.status()
+        self.assertNotIn("owned", self.session.playing)
+
+    def test_stop_error_and_missing_state_never_report_completed(self):
+        for code, expected in ((4, "stopped"), (5, "failed")):
+            receiver = self.tracked(str(code))
+            self.status(str(code), code)
+            self.assertEqual(receiver.recv()["state"], expected)
+        receiver = self.tracked("timeout")
+        self.session.playing["timeout"] = (self.session.playing["timeout"][0], 0)
+        self.session.tick()
+        self.assertEqual(receiver.recv()["state"], "failed")
+        receiver = self.tracked("shutdown")
+        self.session.close()
+        self.assertEqual(receiver.recv()["state"], "failed")
+
+    def test_acceptance_is_not_completion_and_uncertain_rpc_keeps_tracking(self):
+        receiver = self.tracked()
+        item = self.session.pending["owned"]
+        item["future"].set_result(response("speak"))  # wrong trace -> uncertain, still tracked
+        self.session.tick()
+        self.assertEqual(self.sent[-1][2]["error"], "trace_mismatch")
+        self.assertFalse(receiver.poll())
+        self.status()
+        self.assertEqual(receiver.recv()["state"], "completed")
+
+    def test_interrupt_stops_only_owned_traces_and_waits_for_status(self):
+        receiver = self.tracked()
+        self.session.handle("stop", ("interrupt", {}), time.monotonic() + 13)
+        self.session.tick()
+        client = self.clients["interrupt"]
+        self.assertEqual(client.call_async.call_args.args[0].trace_id, "owned")
+        self.session.pending["stop"]["future"].set_result(NS(header=common()))
+        self.session.tick()
+        self.assertEqual(self.sent[-1][2]["state"], "stop_requested")
+        self.assertFalse(receiver.poll())
+        self.status(value=4)
+        self.assertEqual(receiver.recv()["state"], "stopped")
+        self.session.handle("again", ("interrupt", {}), time.monotonic() + 13)
+        self.assertEqual(self.sent[-1][2]["state"], "idle")
+        client.call_async.assert_called_once()
+
+    def test_interrupt_removes_unsent_speech_instead_of_replaying_later(self):
+        self.clients["speak"].service_is_ready.return_value = False
+        receiver = self.tracked()
+        self.session.handle("stop", ("interrupt", {}), time.monotonic() + 13)
+        self.clients["speak"].service_is_ready.return_value = True
+        self.session.tick()
+        self.clients["speak"].call_async.assert_not_called()
+        self.assertEqual(receiver.recv()["state"], "failed")
+
+    def test_acp_uses_existing_reporter_only_after_mcp_response(self):
+        link = Mock(mp=multiprocessing.get_context("spawn"))
+        writer = []
+        def accept(kind, payload, timeout, cancelled):
+            writer.append(payload[1]["_completion"])
+            return {"ret": 0, "accepted": True}
+        link.request.side_effect = accept
+        card = NativeTtsCard(link)
+        with patch("acp.Thread") as thread:
+            result = card.dispatch("speak", {"text": "test"})
+            self.assertIsInstance(result["action_id"], SpeechAction)
+            thread.assert_not_called()
+            card.response_sent(result["action_id"])
+            self.assertEqual(thread.call_args.kwargs["args"][2:], ("tts", "speak"))
+            result["action_id"].report.completion[0].close()
 
 
 if __name__ == "__main__":

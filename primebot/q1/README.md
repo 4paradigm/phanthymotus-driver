@@ -101,12 +101,19 @@ card or starting the driver sends no speech or volume-setting request.
 
 Select `speak(text, interrupt=false)`, `get_volume()` or `set_volume(volume)` (0–100).
 `interrupt=true` requests that the **new text replace same-priority speech**, using
-the SDK's `is_interrupted` flag at priority 6, weight 0. It is not a standalone stop:
-SDK v1.1.8.0 supplies no `StopTtsTraceId` service type. The card therefore declares
-no `on_interrupt_speak`/`on_interrupt_all` stop hook. Lifecycle `stop` disables new
-calls and cancels local waits; speech already accepted by the vendor may continue.
+the SDK's `is_interrupted` flag at priority 6, weight 0. The separate `interrupt()`
+action sends `StopTtsTraceId` only for this card's tracked utterances; speech/all
+interrupt hooks use it. It never calls the global `StopAudioPlay`. Lifecycle
+`stop` disables new calls and local waits; use `interrupt` to request playback stop.
 
-Replies report vendor acceptance, never playback completion or a fabricated ACP event.
+`speak` declares `x-completion` and returns an `action_id` on acceptance (also when
+the send outcome is uncertain). After the MCP response is written, the existing Q1
+ACP reporter waits for a matching domain/trace event on `/interaction/tts_status`:
+END reports completed, STOP cancelled, and ERROR error. Unknown/absent-queue states
+never imply completion. Missing terminal state expires after 120 seconds as error;
+connection loss also reports error. Stop RPC acceptance alone does not release ACP.
+The [firmware interface definitions](tts_interfaces/README.md) are compiled alongside
+the pinned SDK; the public SDK archive alone does not contain these bindings.
 Timeouts and link loss are not retried. Concurrent RPC replies are correlated by id,
 so a replacement can be sent while the previous speech acknowledgement is pending.
 TTS cancellation does not cancel motion requests or close the shared link.

@@ -178,6 +178,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                 if closing:
                     for rid in list(speech.pending):
                         speech.cancel(rid)
+                    speech.close()
                 else:
                     speech.tick()
 
@@ -204,6 +205,8 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                 rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
                 session.tick()
         finally:
+            if 'speech' in locals():
+                speech.close()
             if motion is not None:
                 motion.close()
             context.__exit__(None, None, None)
@@ -305,7 +308,7 @@ class VendorLink:
                 if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队任何动作"}
-                if speech and len(self._pending) >= 16:
+                if speech and payload[0] != "interrupt" and len(self._pending) >= 16:
                     return {"state": "busy", **none_sent, "message": "请求过多，本次未发送"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
