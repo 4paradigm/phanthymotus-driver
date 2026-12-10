@@ -6,7 +6,7 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Read-only 20-axis joints, dual-battery status, upper-body RGB cameras, head and chest depth and IMU, and vendor odometry with chassis velocity feedback, plus closed-loop relative base motion
+description: Helios telemetry, RGB and depth cameras, closed-loop relative base motion, and iNex arm control
 build_context_extras:
   - ../../common
 cards:
@@ -18,3 +18,4 @@ cards:
   - {name: loco_state, type: sensor}
   - {name: loco_relative_move, type: actuator}
   - {name: model, type: resource}
+  - {name: arm_control, type: actuator}
