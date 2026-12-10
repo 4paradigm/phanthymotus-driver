@@ -1,0 +1,117 @@
+"""Q1 microphone card contract and capture lifecycle without ROS or hardware."""
+import struct
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.vendor_runtime import DriverBundle
+from mic import CAPTURE_BYTES, CHUNK_SAMPLES, PCM_FORMAT, PULSE_SOURCE, MicCard, mix_onboard_pcm
+
+
+class MicTest(unittest.TestCase):
+    def setUp(self):
+        self.publish = Mock()
+        self.card = MicCard("primebot_q1", self.publish, "tcp:q1.test:4713", PULSE_SOURCE)
+        self.bundle = DriverBundle([self.card])
+        self.addCleanup(self.bundle.stop_all)
+
+    def call(self, action):
+        return self.bundle.dispatch("mic", {"action": action})
+
+    @staticmethod
+    def fake_recorder(script):
+        return subprocess.Popen([sys.executable, "-u", "-c", script], stdout=subprocess.PIPE, bufsize=0)
+
+    def test_canvas_contract_and_unconfigured_endpoint(self):
+        definition, = self.bundle.get_all_tools()
+        self.assertEqual((definition["name"], definition["type"]), ("mic", "sensor"))
+        self.assertFalse(definition["multiInstance"])
+        self.assertEqual(definition["topic_out"], [{"topic": "/primebot_q1/mic/audio", "format": PCM_FORMAT}])
+        self.assertNotIn("topic_in", definition)
+        self.assertEqual(set(definition["inputSchema"]["properties"]["action"]["enum"]), {"start", "stop", "info"})
+        self.card.pulse_server = ""
+        with patch("mic.Popen") as spawn:
+            self.bundle.start_all()
+            self.assertEqual(self.call("info")["state"], "idle")
+            start = self.call("start")
+            self.assertEqual(start["state"], "error")
+            self.assertIn("Q1_MIC_PULSE_SERVER", start["error"])
+            self.assertEqual(self.call("stop")["state"], "idle")
+            spawn.assert_not_called()
+
+    def test_mix_selects_channels_and_clips_gain(self):
+        frames = [(30_000, -10_000, 200, 300, 300, -50, 400, 500),
+                  (0, 0, 0, 0, -6000, -7500, 0, 0), (0, 0, 0, 0, 6000, 7500, 0, 0)]
+        raw = b"".join(struct.pack("<8h", *frame) for frame in frames).ljust(CAPTURE_BYTES, b"\0")
+        samples = struct.unpack(f"<{CHUNK_SAMPLES}h", mix_onboard_pcm(raw))
+        self.assertEqual(samples, (1250, -32768, 32767) + (0,) * (CHUNK_SAMPLES - 3))
+
+    def test_split_frame_capture_stop_and_restart(self):
+        spawned = []
+        frame = struct.pack("<8h", 1000, 2000, 1, 2, 25, 15, 3, 4)
+        script = (f"import sys, time; pcm = {frame!r} * {CHUNK_SAMPLES}; "
+                  "sys.stdout.buffer.write(pcm[:19]); time.sleep(0.03); "
+                  "sys.stdout.buffer.write(pcm[19:]); time.sleep(30)")
+
+        def spawn(args, **kwargs):
+            self.assertIn("--channels=8", args)
+            self.assertIn("--rate=16000", args)
+            self.assertIn(f"--device={PULSE_SOURCE}", args)
+            self.assertEqual(kwargs["env"]["PULSE_SERVER"], "tcp:q1.test:4713")
+            spawned.append(self.fake_recorder(script))
+            return spawned[-1]
+
+        with patch("mic.Popen", side_effect=spawn):
+            for attempt in (1, 2):
+                self.assertEqual(self.call("start")["state"], "running")
+                self.assertEqual(self.call("info")["chunks_published"], 1)
+                self.publish.assert_called_with(struct.pack("<h", 200) * CHUNK_SAMPLES)
+                self.assertEqual(self.call("start")["state"], "running")
+                self.assertEqual(len(spawned), attempt)
+                self.assertEqual(self.call("stop")["state"], "idle")
+                self.assertIsNotNone(spawned[-1].poll())
+            self.assertEqual(self.publish.call_count, 2)
+
+    def test_timeout_cleans_up_capture(self):
+        with patch("mic.START_TIMEOUT_S", 0.1), patch("mic.Popen") as spawn:
+            process = spawn.return_value = self.fake_recorder("import time; time.sleep(30)")
+            result = self.call("start")
+        self.assertEqual(result["state"], "error")
+        self.assertIn("No audio", result["error"])
+        self.assertIsNotNone(process.poll())
+        self.publish.assert_not_called()
+
+    def test_stop_cancels_concurrent_start(self):
+        launched = threading.Event()
+        responses = []
+        process = self.fake_recorder("import time; time.sleep(30)")
+
+        def spawn(*args, **kwargs):
+            launched.set()
+            return process
+
+        with patch("mic.Popen", side_effect=spawn):
+            starter = threading.Thread(target=lambda: responses.append(self.call("start")))
+            starter.start()
+            self.assertTrue(launched.wait(2))
+            self.assertEqual(self.call("stop")["state"], "idle")
+            starter.join(2)
+        self.assertEqual(responses, [{"state": "idle"}])
+        self.assertIsNotNone(process.poll())
+        self.publish.assert_not_called()
+
+    def test_recorder_exit_reports_failure(self):
+        with patch("mic.Popen") as spawn:
+            spawn.return_value = self.fake_recorder("raise SystemExit(1)")
+            result = self.call("start")
+        self.assertEqual(result["state"], "error")
+        self.assertIn("capture ended", result["error"])
+        self.publish.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

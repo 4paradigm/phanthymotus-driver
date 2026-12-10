@@ -16,8 +16,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
 COPY requirements.txt /driver/rokae/helios/requirements.txt
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /driver/rokae/helios/requirements.txt
-# Official Orbbec SDK v2.9.3 arm64 release, re-hosted on COS. The IMU card needs
-# only the core library and its device configuration.
+# The depth and IMU cards share the Orbbec SDK core library and device configuration.
 ARG ORBBEC_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/orbbec/OrbbecSDK_v2.9.3_202607151523_2f6561c_linux_arm64.tar.gz
 ARG ORBBEC_SDK_SHA256=ce2c476c283b932181b04daf44debadff9e4a743344bd69eecf34f8c18009ac1
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ORBBEC_SDK_URL}', '/tmp/orbbec-sdk.tar.gz')" \
@@ -25,14 +24,16 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ORBBEC_SDK_
     && mkdir -p /opt/orbbec-sdk \
     && tar -xzf /tmp/orbbec-sdk.tar.gz -C /opt/orbbec-sdk --strip-components=2 --wildcards \
        '*/lib/libOrbbecSDK.so.2.9.3' '*/lib/OrbbecSDKConfig.xml' \
-    && rm /tmp/orbbec-sdk.tar.gz
-# The VMR odometry bindings need CPython 3.12 on arm64; the ROS process keeps the base
+    && rm /tmp/orbbec-sdk.tar.gz \
+    && sed -i -E 's#<FileLogLevel>[0-9]+</FileLogLevel>#<FileLogLevel>5</FileLogLevel>#' \
+       /opt/orbbec-sdk/OrbbecSDKConfig.xml
+# The VMR bindings (odometry, localization, exception, nav speed control) need CPython 3.12 on arm64; the ROS process keeps the base
 # interpreter. Both archives are re-hosted on COS: python-build-standalone 20261110 and
 # the vendor VMR client runtime.
 ARG SDK_PYTHON_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/cpython-3.12.16-20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
 ARG SDK_PYTHON_SHA256=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab
-ARG VMR_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/vmr-runtime-linux-aarch64-cp312.tar.gz
-ARG VMR_SDK_SHA256=a3e880509086ef4624eb0156e4ab7f90ca5f3a0115c8e3bf5c9eefa2319de630
+ARG VMR_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/vmr-runtime-2.1.51-linux-aarch64-cp312.tar.gz
+ARG VMR_SDK_SHA256=ff0cbf6eaa12c1ff8e57e1eddc6b163a7ee83054907830014a6b32c9e813054c
 RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '/tmp/sdk-python.tar.gz'); u.urlretrieve('${VMR_SDK_URL}', '/tmp/vmr-sdk.tar.gz')" \
     && printf '%s  %s\n' "${SDK_PYTHON_SHA256}" /tmp/sdk-python.tar.gz "${VMR_SDK_SHA256}" /tmp/vmr-sdk.tar.gz | sha256sum -c - \
     && mkdir -p /opt/sdk-python /opt/vmr-sdk \
@@ -40,16 +41,18 @@ RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '
     && tar -xzf /tmp/vmr-sdk.tar.gz -C /opt/vmr-sdk \
     && rm /tmp/sdk-python.tar.gz /tmp/vmr-sdk.tar.gz \
     && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
-       -c 'from odometry import has_odom_dev, odom_state; from py_client_common import ClientConfig, init_client'
+       -c 'import exception, localization, nav, odometry, py_client_common'
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py /driver/common/
 COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
-COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py /driver/rokae/helios/
+COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py /driver/rokae/helios/
+COPY depth.py orbbec.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null \
-    && test -f /opt/orbbec-sdk/libOrbbecSDK.so.2.9.3 && test -f /opt/orbbec-sdk/OrbbecSDKConfig.xml \
+    && test -s /opt/orbbec-sdk/OrbbecSDKConfig.xml \
+    && python3 -c "import ctypes; ctypes.CDLL('/opt/orbbec-sdk/libOrbbecSDK.so.2.9.3')" \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rokae.helios.main; import rclpy"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m rokae.helios.main"]
