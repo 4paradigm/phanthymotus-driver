@@ -21,9 +21,13 @@ class DdsLinkTest(unittest.TestCase):
         from nav_msgs.msg import Odometry
         from aimdk_msgs.msg import McCommonState
         from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcPresetMotion, SetMcMotion
+        from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume
+        from rclpy.callback_groups import ReentrantCallbackGroup
+        from rclpy.task import Future
         from preset_postures import PLAYER_IDLE, PLAYER_PLAYING, PresetPosturesCard
         from preset_robot import MC_STATE, TORSO_ORIENTATION
         from vendor_link import VendorLink
+        from tts import NativeTtsCard
 
         rclpy.init(domain_id=93)
         node = rclpy.create_node("q1_fake_controller", start_parameter_services=False)
@@ -65,6 +69,35 @@ class DdsLinkTest(unittest.TestCase):
         for typ in (GetMcAction, SetMcAction, SetMcPresetMotion, SetMcMotion):
             node.create_service(typ, "/aimdk_5Fmsgs/srv/" + typ.__name__,
                                 query if typ is GetMcAction else command(typ.__name__))
+        audio = {"volume": 30, "held": None}
+        speech_calls, first_received = [], threading.Event()
+
+        async def speak(req, response):
+            speech_calls.append((req.tts_req.text, req.tts_req.is_interrupted))
+            if req.tts_req.text == "hold first response":
+                audio["held"] = Future()
+                first_received.set()
+                await audio["held"]
+            elif req.tts_req.is_interrupted and audio["held"] is not None:
+                audio["held"].set_result(None)
+            response.header.header.code = 0
+            response.header.status.value = 0
+            response.tts_resp.is_success = True
+            response.tts_resp.trace_id = req.tts_req.trace_id
+            return response
+
+        def volume(req, response):
+            if hasattr(req, "audio_volume"):
+                audio["volume"] = req.audio_volume
+            response.response.header.code = 0
+            response.response.status.value = 1
+            response.audio_volume = audio["volume"]
+            return response
+
+        node.create_service(PlayTts, "/aimdk_5Fmsgs/srv/PlayTts", speak,
+                            callback_group=ReentrantCallbackGroup())
+        for typ in (GetVolume, SetVolume):
+            node.create_service(typ, "/aimdk_5Fmsgs/srv/" + typ.__name__, volume)
         torso = node.create_publisher(Odometry, TORSO_ORIENTATION, qos_profile_sensor_data)
         state_pub = node.create_publisher(McCommonState, MC_STATE, qos_profile_sensor_data)
         upright = Odometry()
@@ -92,6 +125,8 @@ class DdsLinkTest(unittest.TestCase):
 
         link = VendorLink(93)
         card = PresetPosturesCard(link)
+        tts = NativeTtsCard(link)
+        first_thread = None
         notified = []
         card._notify = lambda action_id, status, result, tool, **kw: notified.append((action_id, status, result))
 
@@ -123,6 +158,23 @@ class DdsLinkTest(unittest.TestCase):
             notified.clear()
             boxing = run("boxing")
             wait(lambda: robot["player"] == PLAYER_PLAYING, 5)
+            self.assertEqual(tts.dispatch("get_volume", {})["volume"], 30)
+            self.assertEqual(tts.dispatch("set_volume", {"volume": 40})["volume"], 40)
+            self.assertEqual(tts.dispatch("get_volume", {})["volume"], 40)
+            first_result = []
+            first_thread = threading.Thread(target=lambda: first_result.append(
+                tts.dispatch("speak", {"text": "hold first response"})))
+            first_thread.start()
+            self.assertTrue(first_received.wait(5))
+            self.assertTrue(first_thread.is_alive())
+            replacement = tts.dispatch("speak", {"text": "replacement", "interrupt": True})
+            self.assertEqual(replacement["ret"], 0)
+            first_thread.join(3)
+            self.assertFalse(first_thread.is_alive())
+            self.assertEqual(first_result[0]["ret"], 0)
+            self.assertEqual(speech_calls, [("hold first response", False), ("replacement", True)])
+            tts.stop()  # Local TTS lifecycle never stops the tracked factory motion.
+            self.assertEqual(robot["player"], PLAYER_PLAYING)
             time.sleep(.5)
             self.assertEqual(card.dispatch("cheer", {"confirm": True})["state"], "busy")
             self.assertEqual(card.dispatch("stop_motion", {})["state"], "accepted")
@@ -138,7 +190,10 @@ class DdsLinkTest(unittest.TestCase):
                                      ("SetMcAction", 1002), ("SetMcMotion", "BOXING"),
                                      ("SetMcAction", 1002), ("SetMcAction", 1010)])
         finally:
+            tts.stop()
             card.close()
+            if first_thread is not None:
+                first_thread.join(2)
             stopping.set()
             spinner.join(timeout=3)
             node.destroy_node()

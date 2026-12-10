@@ -9,6 +9,7 @@ child when it dies and never replays a request.
 import multiprocessing
 import threading
 import time
+from collections import deque
 from uuid import uuid4
 
 BMS_TOPIC = "/aima/hal/bms/state"
@@ -130,6 +131,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
             from rclpy.qos import qos_profile_sensor_data
             from aimdk_msgs.msg import Bms
             from preset_robot import RobotTransport
+            from tts import TtsSession
 
             node.create_subscription(
                 Bms, BMS_TOPIC,
@@ -157,26 +159,48 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
             session = LinkSession(transport, conn.send, motion)
+            speech = TtsSession(node, conn.send)
+            inbox, closing = deque(), False
+
+            def receive():
+                nonlocal closing
+                while not closing and conn.poll():
+                    message = conn.recv()
+                    if message is None:
+                        closing = True
+                        cancelled.set()
+                    elif message[0] == "tts":
+                        speech.handle(*message[1:])
+                    elif message[0] == "cancel_tts":
+                        speech.cancel(message[1])
+                    else:
+                        inbox.append(message)
+                if closing:
+                    for rid in list(speech.pending):
+                        speech.cancel(rid)
+                else:
+                    speech.tick()
+
+            # Motion RPCs spin this same node while waiting. The timer keeps
+            # speech/preemption and cancellation responsive during those waits.
+            node.create_timer(.02, receive)
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
             # Nothing but a close (None) can arrive before "initialized".
             end = time.monotonic() + DISCOVERY_S
             while not all(transport.services().values()) and time.monotonic() < end and rclpy.ok():
-                if conn.poll() and conn.recv() is None:
+                if closing:
                     return
                 rclpy.spin_once(node, timeout_sec=.05)
             end = time.monotonic() + 1
             while time.monotonic() < end and rclpy.ok():
-                if conn.poll() and conn.recv() is None:
+                if closing:
                     return
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
-            while rclpy.ok():
-                if conn.poll():
-                    message = conn.recv()
-                    if message is None:
-                        break
-                    session.handle(*message)
+            while rclpy.ok() and not closing:
+                if inbox:
+                    session.handle(*inbox.popleft())
                 rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
                 session.tick()
         finally:
@@ -194,7 +218,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
 
 
 class VendorLink:
-    """Driver-side handle: one request at a time, events routed by a reader thread."""
+    """One motion RPC at a time; bounded, concurrent speech RPCs share its pipe."""
 
     def __init__(self, domain, target=run_link):
         self.domain, self.target = domain, target
@@ -202,11 +226,12 @@ class VendorLink:
         self._cancel = self.mp.Event()
         self._lock = threading.Lock()
         self._call = threading.Lock()
+        self._send_lock = threading.Lock()
         self._closing = threading.Event()
         self._thread = None
         self._process = self._conn = None
         self._ready = False
-        self._pending = None
+        self._pending = {}
         self._tracked = set()
         self._battery = None
         self._unreachable = None
@@ -230,7 +255,7 @@ class VendorLink:
             conn, process, thread = self._conn, self._process, self._thread
             if conn is not None:
                 try:
-                    conn.send(None)
+                    self._send(conn, None)
                 except (BrokenPipeError, OSError):
                     pass
         if process is not None:
@@ -257,37 +282,62 @@ class VendorLink:
 
     # -- requests --------------------------------------------------------------
 
-    def request(self, kind, payload, timeout):
+    def _send(self, conn, message, cancelled=None):
+        # Connection.send is not safe with multiple writers. Serialize only
+        # the small IPC writes, never discovery, a ROS reply or a caller wait.
+        with self._send_lock:
+            if cancelled is not None and cancelled.is_set():
+                return False
+            conn.send(message)
+            return True
+
+    def request(self, kind, payload, timeout, cancelled=None):
         deadline = time.monotonic() + timeout
         none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-        if not self._call.acquire(timeout=timeout):
+        speech = kind == "tts"
+        if not speech and not self._call.acquire(timeout=timeout):
             return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
+        rid = uuid4().hex
         try:
             with self._lock:
+                if cancelled is not None and cancelled.is_set():
+                    return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}
                 if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队任何动作"}
+                if speech and len(self._pending) >= 16:
+                    return {"state": "busy", **none_sent, "message": "请求过多，本次未发送"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
-                rid = uuid4().hex
-                self._pending = (rid, slot)
-                self._cancel.clear()
+                self._pending[rid] = slot
+                if not speech:
+                    self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
-                    conn.send((kind, rid, payload, deadline - 0.1 * timeout))
+                    if not self._send(conn, (kind, rid, payload, deadline - 0.1 * timeout), cancelled):
+                        return {"state": "cancelled", **none_sent, "message": "卡片已停止，本次未发送"}
                 except (BrokenPipeError, OSError) as exc:
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}
-            if slot["done"].wait(max(0, deadline - time.monotonic())):
-                return slot["result"]
+            while time.monotonic() < deadline:
+                if slot["done"].wait(min(.05, max(0, deadline - time.monotonic()))):
+                    return slot["result"]
+                if cancelled is not None and cancelled.is_set():
+                    break
+            if speech:
+                try:
+                    self._send(conn, ("cancel_tts", rid))
+                except (BrokenPipeError, OSError):
+                    pass
             if kind == "status":
                 return {"state": "unavailable", **none_sent, "message": "状态查询超时，机身状态暂不可用"}
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
-                    "message": "请求超时，结果未知；不自动重试"}
+                    "message": "请求超时或等待已取消，结果未知；不自动重试"}
         finally:
             with self._lock:
-                self._pending = None
-            self._call.release()
+                self._pending.pop(rid, None)
+            if not speech:
+                self._call.release()
 
     # -- reader thread ---------------------------------------------------------
 
@@ -328,10 +378,9 @@ class VendorLink:
             print("[q1] vendor link ready", flush=True)
         elif kind in ("reply", "progress"):
             with self._lock:
-                pending = self._pending
-            if pending is None or pending[0] != event[1]:
+                slot = self._pending.get(event[1])
+            if slot is None:
                 return  # a reply to a request that already timed out
-            slot = pending[1]
             if kind == "progress":
                 slot["progress"].update(event[2])
             else:
@@ -355,13 +404,12 @@ class VendorLink:
         with self._lock:
             self._ready = False
             self._conn = self._process = None
-            pending, self._pending = self._pending, None
+            pending, self._pending = self._pending, {}
             tracked, self._tracked = self._tracked, set()
         if not self._closing.is_set() and self._unreachable is None:
             print(f"[q1] vendor link exited ({process.exitcode}); restarting in {RESTART_DELAY_S}s",
                   flush=True)
-        if pending is not None:
-            rid, slot = pending
+        for slot in pending.values():
             slot["result"] = {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                               "message": "厂家连接进程退出，结果未知；不自动重试"}
             slot["done"].set()

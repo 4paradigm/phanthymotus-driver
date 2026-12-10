@@ -8,10 +8,11 @@ from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
+from tts import NativeTtsCard
 
 
 def build_plugins(config, namespace, ros):
-    # One process on the Q1's vendor DDS network serves battery and postures.
+    # One vendor DDS process serves battery, postures, locomotion, state and TTS.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
@@ -20,6 +21,7 @@ def build_plugins(config, namespace, ros):
         state,
         BatteryCard(namespace, ros, link),
         PresetPosturesCard(link),
+        NativeTtsCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
         LocoCard(link),
     ]
