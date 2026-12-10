@@ -29,6 +29,7 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_reset_means_calm_not_device_reset(self):
         self.assertEqual(playback_spec("reset", {})["emotion_ids"], [3001])
+        self.assertEqual(playback_spec("reset", {})["emotion"], "calm")
 
     def test_invalid_selection_rejected_before_transport(self):
         for value in (None, "", "跳舞", 3001, [], {}):
@@ -65,10 +66,10 @@ class ExpressionContracts(unittest.TestCase):
         schema = card.get_tool()["inputSchema"]
         self.assertNotIn("x-completion", schema)
         # Acceptance is reported synchronously and never claims completion.
-        result = card.dispatch("play", {"emotion": "开心"})
+        result = card.dispatch("play", {"emotion": "happy"})
         self.assertEqual(result["state"], "accepted")
         self.assertIsNone(result.get("playback_completed"))
-        card._request.assert_called_once_with("play", {"emotion": "开心"})
+        card._request.assert_called_once_with("play", {"emotion": "happy"})
 
     def test_play_and_info_use_separate_operations(self):
         card = self.card()
@@ -98,7 +99,7 @@ class ExpressionContracts(unittest.TestCase):
         self.assertFalse(result["request_sent"])
 
     def test_both_response_codes_required_and_no_false_completion(self):
-        spec = playback_spec("play", {"emotion": "开心"})
+        spec = playback_spec("play", {"emotion": "happy"})
         self.assertTrue(interpret_response(0, 1, "", spec)["accepted"])
         for code, status in [(1, 1), (0, 2), (0, 0)]:
             result = interpret_response(code, status, "拒绝", spec)

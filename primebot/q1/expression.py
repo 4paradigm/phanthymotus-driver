@@ -16,14 +16,24 @@ import threading
 import time
 
 EMOTIONS = {
-    "平静": 3001, "耍酷": 3002, "开心": 3003, "好奇": 3004, "困惑": 3005,
-    "调皮": 3006, "崇拜": 3007, "撒娇": 3008, "困倦": 3009, "眨眼": 3010,
-    "闭眼": 3011, "左右环顾": 3012, "好奇-2": 3013, "沮丧": 3014, "害羞": 3015,
-    "生气": 3016, "无语": 3017, "难过": 3018, "震惊": 3019, "睁眼": 3020,
-    "断网": 3021, "空表情": 3022, "静音": 3023, "思考": 3025, "聆听": 3026,
-    "说话": 3027, "低电量": 3028, "极低电量": 3029, "充电中": 3030,
-    "识别扫描": 3035, "拍照录像": 3036, "QQ音乐听歌": 3045, "喜马拉雅听书": 3046,
+    "calm": 3001, "cool": 3002, "happy": 3003, "curious": 3004, "confused": 3005,
+    "playful": 3006, "admire": 3007, "cute": 3008, "sleepy": 3009, "blink": 3010,
+    "close_eyes": 3011, "look_around": 3012, "curious_alt": 3013, "depressed": 3014,
+    "shy": 3015, "angry": 3016, "speechless": 3017, "sad": 3018, "shocked": 3019,
+    "open_eyes": 3020, "disconnected": 3021, "blank": 3022, "mute": 3023,
+    "thinking": 3025, "listening": 3026, "speaking": 3027, "low_battery": 3028,
+    "critical_battery": 3029, "charging": 3030, "scanning": 3035,
+    "camera_recording": 3036, "qq_music": 3045, "ximalaya": 3046,
 }
+# Legacy Chinese labels remain accepted, but the tool schema advertises English.
+LEGACY = {"平静": 3001, "耍酷": 3002, "开心": 3003, "好奇": 3004, "困惑": 3005,
+          "调皮": 3006, "崇拜": 3007, "撒娇": 3008, "困倦": 3009, "眨眼": 3010,
+          "闭眼": 3011, "左右环顾": 3012, "好奇-2": 3013, "沮丧": 3014,
+          "害羞": 3015, "生气": 3016, "无语": 3017, "难过": 3018, "震惊": 3019,
+          "睁眼": 3020, "断网": 3021, "空表情": 3022, "静音": 3023, "思考": 3025,
+          "聆听": 3026, "说话": 3027, "低电量": 3028, "极低电量": 3029,
+          "充电中": 3030, "识别扫描": 3035, "拍照录像": 3036,
+          "QQ音乐听歌": 3045, "喜马拉雅听书": 3046}
 SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion")
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
@@ -33,9 +43,12 @@ WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 def playback_spec(action, args):
     if action not in ("play", "reset"):
         raise ValueError("未知表情动作")
-    emotion = "平静" if action == "reset" else args.get("emotion")
+    emotion = "calm" if action == "reset" else args.get("emotion")
     if not isinstance(emotion, str) or emotion not in EMOTIONS:
-        raise ValueError("请选择有效的内置表情")
+        if isinstance(emotion, str) and emotion in LEGACY:
+            emotion = next(k for k, v in EMOTIONS.items() if v == LEGACY[emotion])
+        else:
+            raise ValueError("请选择有效的内置表情")
     return {"type": "emotion", "emotion_ids": [EMOTIONS[emotion]], "file_paths": [],
             "priority": 0, "loop_count": 1, "emotion": emotion}
 
