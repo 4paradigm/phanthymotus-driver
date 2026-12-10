@@ -11,7 +11,6 @@ from http.server import ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from ament_index_python.packages import get_package_share_directory
 from common.vendor_runtime import DualDomainROS2, DriverBundle, load_config, make_handler, start_registration
 from tts import NativeTtsCard
 
@@ -24,12 +23,17 @@ FASTRTPS_NS = "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"
 def vendor_profile(default):
     peer = str(IPv4Address(os.environ.get("Q1_ROBOT_IP", "10.1.1.100")))
     route, = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "get", peer], text=True, timeout=5))
+    if route.get("type") == "local" and route.get("dev") == "lo":
+        yield str(default)  # The bundle runs on the Q1 itself.
+        return
+    if route.get("type", "unicast") != "unicast" or "gateway" in route or "dev" not in route:
+        raise RuntimeError(f"No direct wired route to Q1 {peer} (route {route})")
     dev = Path("/sys/class/net") / route["dev"]
     wired = ((dev / "device").exists() and (dev / "type").read_text().strip() == "1"
              and (dev / "carrier").read_text().strip() == "1"
              and not any((dev / name).exists() for name in ("wireless", "phy80211", "master"))
              and not any(dev.glob("upper_*")))
-    if route.get("type", "unicast") != "unicast" or "gateway" in route or not wired:
+    if not wired:
         raise RuntimeError(f"No direct wired route to Q1 {peer} (selected {route['dev']})")
     ET.register_namespace("", FASTRTPS_NS)
     tree = ET.parse(default)
@@ -48,6 +52,7 @@ def vendor_profile(default):
 
 
 def run():
+    from ament_index_python.packages import get_package_share_directory
     from common import logsafe
     logsafe.install()
     config = load_config(__file__)

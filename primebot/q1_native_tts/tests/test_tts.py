@@ -1,4 +1,4 @@
-import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -6,9 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("q1_native_tts", Path(__file__).parents[1] / "tts.py")
-tts = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tts)
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import main, tts  # noqa: E402
 
 
 @pytest.fixture
@@ -32,15 +31,16 @@ def test_contract_and_lifecycle(card):
     plugin, clients, _ = card
     schema = plugin.get_tool()["inputSchema"]
     assert schema["x-resource"] == "mouth" and schema["x-hooks"] == {"on_notify": {"action": "speak"}}
-    assert "voice" not in schema["properties"]
+    assert schema["properties"]["voice"]["type"] == ["integer", "string"]
+    assert schema["x-action-params"]["speak"]["params"] == ["text", "voice"]
     assert plugin.dispatch("start", {}) == {"state": "ready"}
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
-    assert plugin.dispatch("speak", {"text": "Hi"})["error"] == "stopped"
+    assert plugin.dispatch("speak", {"text": "Hi", "voice": "0"})["error"] == "stopped"
     assert all(not client.call_async.called for client in clients)
 
 
 @pytest.mark.parametrize("action,args,index,status,success,volume,error,uncertain", [
-    ("speak", {"text": "Hi"}, 0, 0, True, 0, None, None),
+    ("speak", {"text": "Hi", "voice": "0"}, 0, 0, True, 0, None, None),
     ("speak", {"text": "Hi"}, 0, 0, False, 0, "vendor_rejected", False),
     ("speak", {"text": "Hi"}, 0, 2, True, 0, "inconsistent_vendor_response", True),
     ("get_volume", {}, 1, 1, True, 33, None, None),
@@ -85,3 +85,31 @@ def test_service_and_response_timeout_never_retry(card, monkeypatch):
     event.wait.assert_called_once_with(8)
     client.call_async.assert_called_once()
     client.call_async.return_value.cancel.assert_called_once()
+
+
+@pytest.mark.parametrize("route,wired,error", [
+    ({"dev": "eno1", "prefsrc": "10.1.1.99"}, True, None),
+    ({"dev": "eno1", "prefsrc": "10.1.1.99"}, False, "No direct wired route"),
+    ({"dev": "eno1", "prefsrc": "10.1.1.99", "gateway": "10.1.1.1"}, True, "No direct wired route"),
+    ({"type": "unreachable"}, True, "No direct wired route"),
+    ({"type": "local", "dev": "lo"}, True, None),
+])
+def test_vendor_profile(monkeypatch, tmp_path, route, wired, error):
+    xml = tmp_path / "vendor.xml"
+    xml.write_text(f'<profiles xmlns="{main.FASTRTPS_NS}"><transport_descriptors><transport_descriptor>'
+                   '<transport_id>aimdk_udp_transport</transport_id></transport_descriptor>'
+                   '</transport_descriptors></profiles>')
+    nic = tmp_path / "net" / "eno1"
+    (nic / "device").mkdir(parents=True)
+    (nic / "type").write_text("1" if wired else "0")
+    (nic / "carrier").write_text("1")
+    monkeypatch.setattr(main.subprocess, "check_output", lambda *a, **k: json.dumps([route]))
+    monkeypatch.setattr(main, "Path", lambda p: tmp_path / "net" if p == "/sys/class/net" else Path(p))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            with main.vendor_profile(xml):
+                pass
+    else:
+        with main.vendor_profile(xml) as profile:
+            assert ("10.1.1.99" in Path(profile).read_text()) is (route.get("type") != "local" and wired)
+

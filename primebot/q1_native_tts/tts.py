@@ -23,9 +23,11 @@ class NativeTtsCard:
                     "properties": {"action": {"type": "string", "enum": list(SERVICES),
                                                 "description": "Action to perform"},
                                    "text": {"type": "string", "description": "Text to speak"},
+                                   "voice": {"type": ["integer", "string"],
+                                             "description": "G1 compatibility only; Q1 has no voice selector"},
                                    "volume": {"type": "integer", "description": "Volume 0-100",
                                               "minimum": 0, "maximum": 100}},
-                    "x-action-params": {"speak": {"params": ["text"], "description": "Speak text"},
+                    "x-action-params": {"speak": {"params": ["text", "voice"], "description": "Speak text"},
                         "get_volume": {"params": [], "description": "Read speaker volume"},
                         "set_volume": {"params": ["volume"], "description": "Set speaker volume 0-100"}},
                     "x-hooks": {"on_notify": {"action": "speak"}}}}
