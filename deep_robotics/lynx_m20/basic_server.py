@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._fault_report_received_at = None
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,12 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            if key == "1002:3":
+                self._fault_report_received_at = time.monotonic()
+
+    def latest_fault_report(self) -> tuple[dict | None, float | None]:
+        with self._state_lock:
+            return self.latest.get("1002:3"), self._fault_report_received_at
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:

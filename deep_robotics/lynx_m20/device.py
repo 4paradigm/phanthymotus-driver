@@ -19,6 +19,11 @@ GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agil
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 TELEMETRY_STREAMS = ("motion_info", "imu", "joints")
 TELEMETRY_MAX_AGE_SEC = 3.0
+DIAGNOSTIC_CARDS = {
+    "errors": "查询设备异常列表（Type=1002 Cmd=3）",
+    "capabilities": "查询按 M20/M20 Pro 区分的能力",
+    "ros_graph": "查看 M20 实时 ROS 2 图",
+}
 MODEL_PATH = Path(__file__).with_name("resource") / "M20_kinematic.urdf"
 # The M20 SDK actuator order matches the numeric names in real JointsData.
 JOINT_NAMES = tuple(
@@ -113,6 +118,14 @@ class M20Nodes:
         self.values = {}
         self._telemetry_received_at = {}
         self.streams = {}
+        self.diagnostic_topics = {
+            name: [{"topic": f"/{namespace}/lynx_m20/{name}", "format": "data/json"}]
+            for name in DIAGNOSTIC_CARDS
+        }
+        self.diagnostic_publishers = {
+            name: self.core.create_publisher(String, outputs[0]["topic"], 10)
+            for name, outputs in self.diagnostic_topics.items()
+        }
         self.frame_id = 0
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
@@ -463,7 +476,10 @@ class M20Nodes:
 
 
 class M20StatePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._diagnostic_timer = None
+
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
@@ -473,18 +489,31 @@ class M20StatePlugin:
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
-            tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
-            tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
+        result.extend(tool(name, "sensor", description, topic_out=self.nodes.diagnostic_topics[name])
+                      for name, description in DIAGNOSTIC_CARDS.items())
         return result
-    def start(self): self.nodes.native.start()
-    def stop(self): self.nodes.close()
+
+    def start(self):
+        self.nodes.native.start()
+        if self._diagnostic_timer is None:
+            self._diagnostic_timer = self.nodes.robot.create_timer(1.0, self._publish_diagnostics)
+
+    def stop(self):
+        if self._diagnostic_timer is not None:
+            self.nodes.robot.destroy_timer(self._diagnostic_timer)
+            self._diagnostic_timer = None
+        self.nodes.close()
 
     def _read_errors(self):
         try:
             reply = self.nodes.native.request(1002, 3)
         except (OSError, ValueError) as exc:
             return {"state": "unavailable", "error": str(exc)}
+        return self._fault_result(reply)
+
+    @staticmethod
+    def _fault_result(reply):
         if reply.get("state") == "disabled":
             return reply
         report = reply.get("PatrolDevice")
@@ -495,10 +524,64 @@ class M20StatePlugin:
             return {**reply, "state": "invalid"}
         return {**reply, "state": "received"}
 
+    def _fault_snapshot(self):
+        if not self.nodes.native.enabled:
+            return {"state": "disabled"}
+        reply, received_at = self.nodes.native.latest_fault_report()
+        if received_at is None:
+            error = self.nodes.native.last_error
+            return {"state": "unavailable", "error": error} if error else {"state": "waiting"}
+        age = time.monotonic() - received_at
+        result = {"state": "stale"} if age > TELEMETRY_MAX_AGE_SEC else self._fault_result(reply)
+        return {**result, "sample_age_sec": round(age, 3)}
+
+    def _ros_graph(self, sources):
+        return {
+            "topics": self.nodes.robot.get_topic_names_and_types(),
+            "nodes": self.nodes.robot.get_node_names_and_namespaces(),
+            "telemetry_sources": sources,
+        }
+
+    def _capabilities(self, sources):
+        return {
+            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+            "model_source": "configuration",
+            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
+            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
+            "hardware_validated": False,
+            "telemetry_sources": sources,
+        }
+
+    def _publish_diagnostics(self):
+        from std_msgs.msg import String
+
+        sources = self.nodes.telemetry_sources()
+        snapshots = {
+            "errors": self._fault_snapshot(),
+            "capabilities": self._capabilities(sources),
+            "ros_graph": self._ros_graph(sources),
+        }
+        for name, snapshot in snapshots.items():
+            message = String()
+            message.data = json.dumps(snapshot, ensure_ascii=False)
+            self.nodes.diagnostic_publishers[name].publish(message)
+
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "model":
             return {"urdf": MODEL_PATH.read_text(encoding="utf-8")}
+        if name in DIAGNOSTIC_CARDS:
+            if action in ("info", "start", "stop"):
+                return {
+                    "state": {"info": "ready", "start": "running", "stop": "idle"}[action],
+                    "topic_out": self.nodes.diagnostic_topics[name],
+                }
+            if name == "errors":
+                return self._read_errors()
+            sources = self.nodes.telemetry_sources()
+            return self._ros_graph(sources) if name == "ros_graph" else self._capabilities(sources)
         if name in TELEMETRY_STREAMS:
             stream = self.nodes.streams[name]
             topic_out = [{"topic": stream["topic"], "format": stream["format"]}]
@@ -527,26 +610,8 @@ class M20StatePlugin:
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        if name == "errors":
-            return self._read_errors()
         native_queries = {"native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
-        if name == "ros_graph":
-            return {
-                "topics": self.nodes.robot.get_topic_names_and_types(),
-                "nodes": self.nodes.robot.get_node_names_and_namespaces(),
-                "telemetry_sources": self.nodes.telemetry_sources(),
-            }
-        if name == "capabilities": return {
-            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-            "model_source": "configuration",
-            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-            "hardware_validated": False,
-            "telemetry_sources": self.nodes.telemetry_sources(),
-        }
 
 
 class M20MotionPlugin:

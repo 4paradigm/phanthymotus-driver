@@ -163,6 +163,10 @@ class LynxM20ContractTests(unittest.TestCase):
             rtsp_streams = {
                 "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
             }
+            diagnostic_topics = {
+                name: [{"topic": f"/host/lynx_m20/{name}", "format": "data/json"}]
+                for name in m20.DIAGNOSTIC_CARDS
+            }
 
             def telemetry_status(self, name, *, include_sample=False):
                 return {"data_status": "waiting"}
@@ -273,12 +277,9 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(["odometry", "localization", "navigation"], capabilities["pro_only_enabled"])
         self.assertFalse(capabilities["hardware_validated"])
 
-    def test_joints_card_keeps_raw_topic_and_publishes_named_skeleton(self):
-        from common.vendor_runtime import DriverBundle
-
+    def _mock_ros_nodes(self):
         robot, core = Mock(), Mock()
         robot.count_publishers.return_value = 1
-        core_topic = "/host/lynx_m20/state/joints"
         publishers = {}
         def create_publisher(msg_type, topic, depth):
             publishers[topic] = Mock()
@@ -302,7 +303,14 @@ class LynxM20ContractTests(unittest.TestCase):
             {"/IMU", "/JOINTS_DATA", "/MOTION_INFO"},
             {call.args[1] for call in robot.create_subscription.call_args_list if call.args[3] is sensor_qos},
         )
-        callback = next(call.args[2] for call in robot.create_subscription.call_args_list
+        return nodes, publishers
+
+    def test_joints_card_keeps_raw_topic_and_publishes_named_skeleton(self):
+        from common.vendor_runtime import DriverBundle
+
+        nodes, publishers = self._mock_ros_nodes()
+        core_topic = "/host/lynx_m20/state/joints"
+        callback = next(call.args[2] for call in nodes.robot.create_subscription.call_args_list
                         if call.args[1] == "/JOINTS_DATA")
         raw_publisher = publishers["/host/lynx_m20/joints"]
         skeleton_publisher = publishers[core_topic]
@@ -339,6 +347,58 @@ class LynxM20ContractTests(unittest.TestCase):
         callback({"data": {"joints_data": []}})
         self.assertEqual(1, skeleton_publisher.publish.call_count)
         self.assertEqual("invalid", bundle.dispatch("joints", {})["data_status"])
+
+    def test_diagnostic_cards_have_distinct_canvas_streams_and_publish_their_own_data(self):
+        from common.vendor_runtime import DriverBundle
+
+        nodes, publishers = self._mock_ros_nodes()
+        nodes.robot.get_topic_names_and_types.return_value = [("/IMU", ["sensor_msgs/msg/Imu"])]
+        nodes.robot.get_node_names_and_namespaces.return_value = [("imu_publisher", "/")]
+        plugin = m20.M20StatePlugin(nodes)
+        bundle = DriverBundle([plugin])
+        definitions = {tool["name"]: tool for tool in bundle.get_all_tools()}
+        expected_topics = {
+            "errors": "/host/lynx_m20/errors",
+            "capabilities": "/host/lynx_m20/capabilities",
+            "ros_graph": "/host/lynx_m20/ros_graph",
+        }
+        for name, topic in expected_topics.items():
+            with self.subTest(card=name):
+                outputs = [{"topic": topic, "format": "data/json"}]
+                self.assertEqual(outputs, definitions[name]["topic_out"])
+                for action in ("info", "start", "stop"):
+                    self.assertEqual(outputs, bundle.dispatch(name, {"action": action})["topic_out"])
+        self.assertEqual("/host/lynx_m20/motion_info", definitions["motion_info"]["topic_out"][0]["topic"])
+
+        with patch.object(nodes.native, "start"), patch.object(nodes.native, "request") as request, \
+             patch.object(nodes, "close") as close, \
+             patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            plugin.start()
+            period, tick = nodes.robot.create_timer.call_args.args
+            self.assertEqual(1.0, period)
+
+            def frame(name):
+                return json.loads(publishers[expected_topics[name]].publish.call_args.args[0].data)
+
+            with patch.object(m20.time, "monotonic", return_value=10) as clock:
+                tick()
+                self.assertEqual({"state": "waiting"}, frame("errors"))
+                self.assertEqual("configuration", frame("capabilities")["model_source"])
+                self.assertEqual([["/IMU", ["sensor_msgs/msg/Imu"]]], frame("ros_graph")["topics"])
+
+                fault = {"Type": 1002, "Command": 3, "Items": {"ErrorList": []}}
+                nodes.native._remember({"PatrolDevice": fault})
+                tick()
+                self.assertEqual({"state": "received", "sample_age_sec": 0, "PatrolDevice": fault}, frame("errors"))
+
+                clock.return_value = 14
+                tick()
+                self.assertEqual({"state": "stale", "sample_age_sec": 4}, frame("errors"))
+
+            plugin.stop()
+            request.assert_not_called()
+            nodes.robot.destroy_timer.assert_called_once_with(nodes.robot.create_timer.return_value)
+            close.assert_called_once_with()
 
     def test_errors_card_distinguishes_empty_fault_list_from_missing_or_failed_reply(self):
         request = Mock()
