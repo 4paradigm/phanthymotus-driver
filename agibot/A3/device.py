@@ -5186,6 +5186,9 @@ class FacePlayPlugin:
     def get_tool(self):
         expression = {"type": "string", "description": "表情 ID（list 返回的 id，如 default:144、custom:2）"}
         if self._emoticons:
+            # 画布执行器卡只在有 enum 时画下拉框，oneOf 只用来取显示名
+            # （agent-core web/js/canvas.js 的 actuator 分支），所以两个都给。
+            expression["enum"] = [e["id"] for e in self._emoticons]
             expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in self._emoticons]
         schema = action_schema(
             {"list": ([], "列出机器人表情库里可播放的表情（ID、名称、风格、时长）"),

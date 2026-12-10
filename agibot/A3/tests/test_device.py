@@ -5868,6 +5868,7 @@ class FacePlayWiringTests(unittest.TestCase):
                          ["expression", "repeat", "e_path", "e_id"])
         # 还没读到表情库时不给下拉选项（get_tool 不能自己查机器人）。
         self.assertNotIn("oneOf", schema["properties"]["expression"])
+        self.assertNotIn("enum", schema["properties"]["expression"])
         self.assertEqual(schema["x-action-params"]["list"]["params"], [])
         self.assertEqual(schema["x-action-params"]["cancel"]["params"], [])
         self.assertEqual(schema["x-hooks"], {
@@ -6011,9 +6012,12 @@ class FacePlayWiringTests(unittest.TestCase):
                           ("custom:1", "error_dizzy（自建）", "自建")])
         self.assertEqual(out["emoticons"][0]["duration_ms"], 8000)
         self.assertEqual(len(out["resources"]), 5)  # 原始资源照旧返回
-        options = face.get_tool()["inputSchema"]["properties"]["expression"]["oneOf"]
+        field = face.get_tool()["inputSchema"]["properties"]["expression"]
+        options = field["oneOf"]
         self.assertEqual(options[0], {"const": "default:144", "title": "wake_up（拟人风）"})
         self.assertEqual(len(options), 3)
+        # 画布执行器卡只认 enum 才画下拉框；enum 与 oneOf 的值一一对应。
+        self.assertEqual(field["enum"], [o["const"] for o in options])
 
     def test_custom_and_factory_row_ids_do_not_collide(self):
         # A3 实测（2026-12-10）：自建资源的行 id 从 1 重新编号，custom 的 2/3/4
