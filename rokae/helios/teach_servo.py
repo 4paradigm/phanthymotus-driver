@@ -166,9 +166,9 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
                 sequence += 1
                 data = struct.pack(wire.FMT_SERVO_CMD, sequence, part, wire.PLAN_SERVO_CMD_J, 0,
                                    *([0.] * 12), *command, *([0.] * 7), PERIOD, 0., 0.)
-                ack["published_ns"] = time.monotonic_ns()
                 if client.publish("plan/servo_cmd", data) != 0:
                     raise RuntimeError("ServoJ 目标发布失败")
+                ack["published_ns"] = time.monotonic_ns()
                 client.spin_once()
             else:
                 raise ValueError("无效的 ServoJ 指令或状态")

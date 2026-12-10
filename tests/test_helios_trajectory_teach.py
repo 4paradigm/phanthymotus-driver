@@ -663,3 +663,55 @@ with patch.object(Path, 'read_text', return_value='simulated-machine-id'):
     startup, diagnostic = child.stderr.splitlines()
     assert startup == "SDK startup"
     assert diagnostic.startswith("diagnostic:") and "[truncated " in diagnostic
+
+
+def test_servo_records_published_ns_after_publish_completes(monkeypatch, tmp_path):
+    from rokae.helios import teach_servo
+
+    wire = SimpleNamespace(
+        FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
+        FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
+        FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_MODE_SERVO_J=4, PLAN_SERVO_CMD_J=0,
+    )
+    params = tmp_path / "motion_params.yaml"
+    params.write_text("right_arm_joint_max_vel_deg_s: [40,40,70,80,60,60,60]\n")
+    clock = [1_000_000_000]
+    monkeypatch.setattr(teach_servo.time, "monotonic_ns", lambda: clock[0])
+    monkeypatch.setattr(teach_servo.time, "sleep", lambda _: None)
+    monkeypatch.setattr(teach_servo.select, "select", lambda *args: ([1], [], []))
+
+    def run_serve(commands, publish_rc, calls, lines):
+        def rpc(name, data, timeout):
+            calls.append((name, data))
+            if name == "robot/get_soft_limits":
+                return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0, 0, 7, *pose(-90), *pose(90), 0)
+            if name == "plan/get_servo_tune":
+                return 0, struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
+            if name == "robot/set_mode":
+                return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0, 0, 0)
+            return 0, struct.pack(wire.FMT_MOTION_REP, 0, 0, 0, 0, 0) + bytes(4)
+
+        def publish(_channel, _data):
+            clock[0] += 35_000_000
+            return publish_rc
+
+        client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None,
+                                 call_rpc=rpc, spin_once=lambda: None, publish=publish)
+        monkeypatch.setattr(teach_servo.sys, "stdin",
+                            io.StringIO("".join(json.dumps(x) + "\n" for x in commands)))
+        out = io.StringIO()
+        try:
+            serve(client, wire, 2, params, reply_stream=out)
+        finally:
+            lines.extend(json.loads(line) for line in out.getvalue().splitlines())
+
+    ok_calls, ok_lines = [], []
+    run_serve(["start", pose(5), "halt"], 0, ok_calls, ok_lines)
+    acks = {entry["ack"]: entry for entry in ok_lines if "ack" in entry}
+    assert acks[2] == {"ack": 2, "published_ns": 1_035_000_000}
+
+    fail_calls, fail_lines = [], []
+    with pytest.raises(RuntimeError, match="ServoJ 目标发布失败"):
+        run_serve(["start", pose(5)], 1, fail_calls, fail_lines)
+    assert ("robot/halt", struct.pack("<II", 2, 0)) in fail_calls
+    assert all(entry.get("ack") != 2 for entry in fail_lines)
