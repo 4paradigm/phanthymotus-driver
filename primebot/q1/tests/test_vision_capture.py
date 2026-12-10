@@ -29,6 +29,27 @@ class VisionCaptureTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, {"Q1_VISION_RTSP_URL": value}):
                 self.assertEqual(vision.VisionCaptureCard(config).rtsp_url, expected)
 
+    def test_recording_uses_onboard_microphone_for_both_modes(self):
+        for duration in (None, 5):
+            with self.subTest(duration=duration), patch.object(
+                vision.subprocess, "Popen"
+            ) as parec, patch.object(vision, "RecordingProcess") as ffmpeg:
+                parec.return_value.stdout.fileno.return_value = 9
+                vision.start_video_process(
+                    self.card.rtsp_url, self.card.output_dir / "video.mp4", duration,
+                    pulse_server="tcp:robot:4713", pulse_source="onboard",
+                )
+                self.assertIn("--device=onboard", parec.call_args.args[0])
+                self.assertEqual(parec.call_args.kwargs["env"]["PULSE_SERVER"], "tcp:robot:4713")
+                command = ffmpeg.call_args.args[0]
+                self.assertIn("pipe:9", command)
+                self.assertIn("0:v:0", command)
+                self.assertIn("1:a:0", command)
+                self.assertIn("aac", command)
+                self.assertEqual("-t" in command, duration is not None)
+                self.assertEqual(ffmpeg.call_args.kwargs["pass_fds"], (9,))
+                parec.return_value.stdout.close.assert_called_once()
+
     def test_capture_image_returns_path_before_publishing_jpeg(self):
         jpeg = b"jpeg fixture"
         release = Event()
@@ -103,7 +124,7 @@ class VisionCaptureTests(unittest.TestCase):
         mp4 = b"mp4 fixture"
         temporary_paths = []
 
-        def start(url, path, duration):
+        def start(url, path, duration, **_audio):
             self.assertEqual(url, self.card.rtsp_url)
             self.assertIsNone(duration)
             temporary_paths.append(path)
@@ -153,7 +174,7 @@ class VisionCaptureTests(unittest.TestCase):
                 completed = Event()
                 request = MagicMock()
 
-                def start(_url, path, _duration):
+                def start(_url, path, _duration, **_audio):
                     path.write_bytes(b"mp4 fixture")
                     process = MagicMock()
                     process.wait.return_value = returncode

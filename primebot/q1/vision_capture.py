@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+from mic import CHANNELS, SAMPLE_RATE
 
 
 BEIJING_TIME = timezone(timedelta(hours=8), name="UTC+08:00")
@@ -50,22 +51,69 @@ def capture_image(rtsp_url: str, output_path: Path) -> None:
     )
 
 def start_video_process(
-    rtsp_url: str, output_path: Path, duration: float | None = None
+    rtsp_url: str, output_path: Path, duration: float | None = None,
+    *, pulse_server: str = "", pulse_source: str = "",
 ) -> subprocess.Popen:
-    """Run FFmpeg with an optional recording duration."""
+    """Record the camera and, when configured, the Q1 microphone."""
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-n",
-        "-rtsp_transport", "tcp", "-i", rtsp_url, "-map", "0:v:0",
+        "-abort_on", "empty_output_stream",
+        "-thread_queue_size", "512",
+        "-rtsp_transport", "tcp", "-i", rtsp_url,
     ]
-    if duration is not None:
-        command.extend(["-t", str(duration)])
-    command.extend(["-c:v", "copy", "-movflags", "+faststart", str(output_path)])
-    return subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE if duration is None else subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    audio = None
+    try:
+        if pulse_server:
+            audio = subprocess.Popen(
+                [
+                    "parec", "--raw", "--format=s16le", f"--rate={SAMPLE_RATE}",
+                    f"--channels={CHANNELS}", f"--device={pulse_source}",
+                    "--channel-map=" + ",".join(f"aux{i}" for i in range(CHANNELS)),
+                    "--latency-msec=32",
+                ],
+                stdout=subprocess.PIPE,
+                env={**os.environ, "PULSE_SERVER": pulse_server},
+            )
+            command.extend([
+                "-thread_queue_size", "256", "-f", "s16le", "-ar", str(SAMPLE_RATE),
+                "-ac", str(CHANNELS), "-i", f"pipe:{audio.stdout.fileno()}",
+                "-map", "1:a:0", "-af", "pan=mono|c0=0.5*c4+0.5*c5,volume=10",
+                "-c:a", "aac", "-shortest",
+            ])
+        command.extend(["-map", "0:v:0", "-c:v", "copy"])
+        if duration is not None:
+            command.extend(["-t", str(duration)])
+        command.extend(["-movflags", "+faststart", str(output_path)])
+        return RecordingProcess(
+            command, audio=audio,
+            stdin=subprocess.PIPE if duration is None else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            pass_fds=(audio.stdout.fileno(),) if audio else (),
+        )
+    except BaseException:
+        if audio is not None:
+            audio.kill()
+            audio.wait()
+        raise
+    finally:
+        if audio is not None:
+            audio.stdout.close()
+
+
+class RecordingProcess(subprocess.Popen):
+    """Tie the microphone process to the lifetime of its FFmpeg consumer."""
+
+    def __init__(self, command, *, audio, **kwargs):
+        self.audio = audio
+        super().__init__(command, **kwargs)
+
+    def wait(self, timeout=None):
+        returncode = super().wait(timeout)
+        if self.audio is not None:
+            if self.audio.poll() is None:
+                self.audio.kill()
+            self.audio.wait()
+        return returncode
 
 
 @dataclass
@@ -146,8 +194,10 @@ class VisionCaptureCard:
         definition["inputSchema"]["x-completion"] = {"actions": ["capture_image", "record_video"], "timeout": 85}
         return definition
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, *, pulse_server: str = "", pulse_source: str = "") -> None:
         self.rtsp_url = os.environ.get("Q1_VISION_RTSP_URL") or config["rtsp_url"]
+        self.pulse_server = pulse_server
+        self.pulse_source = pulse_source
         self.default_video_seconds = config.get("default_video_seconds", 5)
         self.output_dir = Path(config.get("output_dir", MEDIA_ROOT / "images"))
         channel_dir = os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or config.get("channel_output_dir")
@@ -360,7 +410,10 @@ class VisionCaptureCard:
         directory = TemporaryDirectory(dir=self.output_dir)
         temporary_path = Path(directory.name) / "video.mp4"
         try:
-            process = start_video_process(self.rtsp_url, temporary_path, duration)
+            process = start_video_process(
+                self.rtsp_url, temporary_path, duration,
+                pulse_server=self.pulse_server, pulse_source=self.pulse_source,
+            )
         except OSError:
             directory.cleanup()
             raise

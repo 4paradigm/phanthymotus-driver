@@ -125,6 +125,13 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Vision capture audio
+
+Timed and manual recordings include mono AAC audio when the Q1 microphone endpoint
+is configured. They reuse `Q1_MIC_PULSE_SERVER` and `Q1_MIC_SOURCE` from the Q1 driver.
+Without a microphone endpoint, recordings contain only video. Verify the audio track
+and audio/video sync by playing the exported MP4 after deployment.
+
 ## Tests
 
 The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
