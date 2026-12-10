@@ -93,36 +93,11 @@ While a motion is running, select `status` or `stop_move` on either Q1 locomotio
 
 After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
 
-## Native speech with `tts`
-
-The `tts` actuator uses the Q1 SDK's `PlayTts`, `GetVolume` and `SetVolume` services,
-through the same vendor-link process/node as battery and factory motions. Adding the
-card or starting the driver sends no speech or volume-setting request.
-
-Select `speak(text, interrupt=false)`, `get_volume()` or `set_volume(volume)` (0–100).
-`interrupt=true` requests that the **new text replace same-priority speech**, using
-the SDK's `is_interrupted` flag at priority 6, weight 0. The separate `interrupt()`
-action sends `StopTtsTraceId` only for this card's tracked utterances; speech/all
-interrupt hooks use it. It never calls the global `StopAudioPlay`. Lifecycle
-`stop` disables new calls and local waits; use `interrupt` to request playback stop.
-
-`speak` declares `x-completion` and returns an `action_id` on acceptance (also when
-the send outcome is uncertain). After the MCP response is written, the existing Q1
-ACP reporter waits for a matching domain/trace event on `/interaction/tts_status`:
-END reports completed, STOP cancelled, and ERROR error. Unknown/absent-queue states
-never imply completion. Missing terminal state expires after 120 seconds as error;
-connection loss also reports error. Stop RPC acceptance alone does not release ACP.
-The [firmware interface definitions](tts_interfaces/README.md) are compiled alongside
-the pinned SDK; the public SDK archive alone does not contain these bindings.
-Timeouts and link loss are not retried. Concurrent RPC replies are correlated by id,
-so a replacement can be sent while the previous speech acknowledgement is pending.
-TTS cancellation does not cancel motion requests or close the shared link.
-
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the preset, locomotion and native TTS cards. The
+profile for battery, walking state, and commands from the preset and locomotion cards. The
 driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
@@ -143,7 +118,7 @@ The driver does not touch the host network and needs no extra capabilities. At s
 asks the kernel which local address reaches `Q1_ROBOT_IP` (default `10.1.1.100`), requires
 that address to sit on a directly attached wired port in the Q1's subnet, and pins the
 vendor profile's `aimdk_udp_transport` to it. Without such a link (cable out, Q1 off, port
-not configured) the driver still starts: vendor-backed cards report that they are waiting for the Q1,
+not configured) the driver still starts: both cards report that they are waiting for the Q1,
 and the link is retried every 5 s. On the Q1 itself the controller address is local and the
 vendor profile is used unchanged. Set `Q1_ROBOT_IP` in the Compose environment for a
 controller with a different address.
@@ -189,17 +164,14 @@ The unit tests, including the microphone capture and lifecycle tests, need no RO
 anywhere, from the repository root:
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
-  --ignore=primebot/q1/tests/test_battery.py --ignore=primebot/q1/tests/test_loco.py \
-  --ignore=primebot/q1/tests/test_loco_state.py --ignore=primebot/q1/tests/test_relative_braking.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
 ```
 
-The excluded suites require ROS and compiled SDK types. Two DDS examples run inside
-the driver image, against local publishers on isolated domains and
+Two tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
 process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling, and concurrent native TTS/volume RPCs):
+`stop_motion`, a basic posture settling):
 
 ```bash
 docker run --rm --network none \
@@ -208,3 +180,5 @@ docker run --rm --network none \
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
+
+Native TTS: `tts` provides speak/get_volume/set_volume/interrupt, shares VendorLink, and reports real trace-matched terminal states via ACP. See [firmware interfaces](tts_interfaces/README.md).

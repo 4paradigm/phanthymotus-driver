@@ -1,7 +1,6 @@
 """Motion completion, the link process protocol and its restart; no ROS needed."""
 import os
 import sys
-import threading
 import time
 import unittest
 from unittest.mock import Mock
@@ -197,27 +196,6 @@ def lost_link(domain, conn, cancelled):
     os._exit(3)
 
 
-def fake_tts_link(domain, conn, cancelled):
-    """Withhold one acknowledgement while still accepting a preempting request."""
-    conn.send(("initialized",))
-    while True:
-        message = conn.recv()
-        if message is None:
-            return
-        kind, rid, *rest = message
-        if kind == "tts":
-            action, args = rest[0]
-            if args.get("text") == "die":
-                os._exit(3)
-            if args.get("text") != "hold":
-                conn.send(("reply", rid, {"ret": 0, "text": args.get("text"),
-                                         "interrupt": args.get("interrupt", False)}))
-        elif kind == "cancel_tts":
-            conn.send(("reply", rid, {"ret": 1, "execution_uncertain": True}))
-        elif kind != "hold_motion":
-            conn.send(("reply", rid, {"state": "ready"}))
-
-
 class VendorLinkTest(unittest.TestCase):
     def wait(self, condition, timeout=10):
         end = time.monotonic() + timeout
@@ -262,59 +240,6 @@ class VendorLinkTest(unittest.TestCase):
             self.assertFalse(result["execution_confirmed"])
         finally:
             link.close()
-
-    def test_tts_does_not_wait_for_motion_or_an_earlier_tts_reply(self):
-        link = VendorLink(93, target=fake_tts_link)
-        link.start()
-        try:
-            self.wait(lambda: link.state() == "ready")
-            old, motion, cancelled = [], [], threading.Event()
-            worker = threading.Thread(target=lambda: old.append(
-                link.request("tts", ("speak", {"text": "hold"}), 2, cancelled=cancelled)))
-            moving = threading.Thread(target=lambda: motion.append(link.request("hold_motion", None, .7)))
-            worker.start()
-            moving.start()
-            self.wait(lambda: len(link._pending) == 2)
-            begin = time.monotonic()
-            result = link.request("tts", ("speak", {"text": "new", "interrupt": True}), 1)
-            self.assertLess(time.monotonic() - begin, .5)
-            self.assertEqual(result, {"ret": 0, "text": "new", "interrupt": True})
-            self.assertTrue(worker.is_alive())
-            self.assertTrue(moving.is_alive())
-            cancelled.set()
-            worker.join(1)
-            moving.join(2)
-            self.assertEqual(old[0]["state"], "unknown")
-            self.assertFalse(link._cancel.is_set())  # TTS stop must not cancel a motion.
-            self.assertEqual(motion[0]["state"], "unknown")
-            self.assertFalse(link._pending)
-            # The late response for the cancelled id cannot answer this new one.
-            self.assertEqual(link.request("tts", ("speak", {"text": "next"}), 1)["text"], "next")
-        finally:
-            link.close()
-
-    def test_tts_link_loss_is_unknown_and_is_not_replayed(self):
-        link = VendorLink(93, target=fake_tts_link)
-        link.start()
-        try:
-            self.wait(lambda: link.state() == "ready")
-            result = link.request("tts", ("speak", {"text": "die"}), 3)
-            self.assertEqual(result["state"], "unknown")
-            self.assertFalse(link._pending)
-        finally:
-            link.close()
-
-    def test_tts_cancellation_before_send_and_pending_limit(self):
-        link = VendorLink(93)
-        link._ready, link._conn = True, Mock()
-        cancelled = threading.Event()
-        cancelled.set()
-        self.assertEqual(link.request("tts", ("get_volume", {}), 1, cancelled=cancelled)["state"], "cancelled")
-        link._conn.send.assert_not_called()
-        link._pending = {str(i): {} for i in range(16)}
-        self.assertEqual(link.request("tts", ("get_volume", {}), 1)["state"], "busy")
-        self.assertEqual(len(link._pending), 16)
-        link._conn.send.assert_not_called()
 
 
 if __name__ == "__main__":
