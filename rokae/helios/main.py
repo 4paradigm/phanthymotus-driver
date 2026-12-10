@@ -16,8 +16,10 @@ from .trajectory_teach import TrajectoryTeach
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
+from .relative_move import HeliosRelativeMove
 
 
 def main():
@@ -32,12 +34,15 @@ def main():
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     motion_gate = threading.Lock()
     namespace = resolve_namespace(config)
+    depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
+               depth_card,
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosRelativeMove(config),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -57,11 +62,12 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] sensors and arm teaching MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move/arm-teach MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
-        executor.shutdown()
         bundle.stop_all()
+        depth_card.join()
+        executor.shutdown()
         server.server_close()
         rclpy.shutdown(context=context)
 
