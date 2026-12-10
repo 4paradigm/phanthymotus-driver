@@ -33,10 +33,11 @@ def battery_state(msg):
 class LinkSession:
     """Child-side command handling, separate from ROS so it can be tested with a fake transport."""
 
-    def __init__(self, transport, send):
+    def __init__(self, transport, send, motion=None):
         from preset_postures import PresetController, MotionTracker
         self._controller, self._tracker_type = PresetController, MotionTracker
         self.transport, self.send = transport, send
+        self.motion = motion
         self.tracker = self.tracker_id = self.outcome = None
         transport.on_common = self.observe
 
@@ -45,6 +46,30 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "locomotion":
+            action, args = payload
+            completion = args.pop("_completion", None)
+            try:
+                if time.monotonic() >= deadline:
+                    result = {"error": "移动卡请求已超时"}
+                elif completion is not None and self.tracker is not None:
+                    result = {"error": "姿态动作仍在执行，请等机器人站稳"}
+                else:
+                    result = self.motion.handle(action, args, completion)
+                    if result.get("accepted"):
+                        # The motion worker owns the writer until completion.
+                        completion = None
+                self.send(("reply", rid, result))
+            finally:
+                if completion is not None:
+                    completion.close()
+            return
+        if self.motion is not None and self.motion.state["busy"]:
+            # A preset RPC must not occupy the link while stop_move is needed.
+            self.send(("reply", rid, {"state": "busy", "accepted": False,
+                                     "execution_confirmed": False,
+                                     "message": "移动指令仍在执行，请先停止移动"}))
+            return
         t = self.transport
         t.deadline = deadline
         controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
@@ -87,9 +112,10 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled, *, loco_state_output=None):
+def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=False):
     from common import logsafe
     logsafe.install(check_fd=False)
+    motion = None
     from sdk_network import vendor_node
     try:
         try:
@@ -109,15 +135,28 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None):
                 Bms, BMS_TOPIC,
                 lambda msg: conn.send(("battery", (time.monotonic(), battery_state(msg)))),
                 qos_profile_sensor_data)
+            if locomotion:
+                from motion import MotionController
+                from nav_msgs.msg import Odometry
+
+                motion = MotionController()
+                node.create_subscription(Odometry, "/torso_imu_orientation", motion.feedback.observe_imu,
+                                         qos_profile_sensor_data)
             if loco_state_output is not None:
                 from aimdk_msgs.msg import McCommonState
                 from loco_state import LocoStateReader
 
-                state = LocoStateReader(node, loco_state_output)
+                state = LocoStateReader(node, loco_state_output, motion.feedback.observe if motion else None)
+
+                def observe_motion(msg):
+                    state.observe_motion(msg)
+                    if motion is not None:
+                        motion.observe(msg)
+
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
-                                         state.observe_motion, qos_profile_sensor_data)
+                                         observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send)
+            session = LinkSession(transport, conn.send, motion)
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
             # Nothing but a close (None) can arrive before "initialized".
@@ -138,9 +177,11 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None):
                     if message is None:
                         break
                     session.handle(*message)
-                rclpy.spin_once(node, timeout_sec=.05)
+                rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
                 session.tick()
         finally:
+            if motion is not None:
+                motion.close()
             context.__exit__(None, None, None)
     except (EOFError, BrokenPipeError):
         pass
@@ -181,16 +222,19 @@ class VendorLink:
             self._thread.start()
 
     def close(self):
-        self._closing.set()
         with self._lock:
+            if self._closing.is_set():
+                return
+            self._closing.set()
+            self._cancel.set()
             conn, process, thread = self._conn, self._process, self._thread
-        if conn is not None:
-            try:
-                conn.send(None)
-            except (BrokenPipeError, OSError):
-                pass
+            if conn is not None:
+                try:
+                    conn.send(None)
+                except (BrokenPipeError, OSError):
+                    pass
         if process is not None:
-            process.join(timeout=2)
+            process.join(timeout=7)
             if process.is_alive():
                 process.terminate()
                 process.join(timeout=2)
@@ -220,20 +264,20 @@ class VendorLink:
             return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
         try:
             with self._lock:
-                if not self._ready:
+                if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队任何动作"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
                 rid = uuid4().hex
                 self._pending = (rid, slot)
-            self._cancel.clear()
-            try:
-                # Leave the child time to answer its own timeout through the pipe.
-                conn.send((kind, rid, payload, deadline - 0.1 * timeout))
-            except (BrokenPipeError, OSError) as exc:
-                return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
-                        "message": f"厂家连接已断开：{exc}"}
+                self._cancel.clear()
+                try:
+                    # Leave the child time to answer its own timeout through the pipe.
+                    conn.send((kind, rid, payload, deadline - 0.1 * timeout))
+                except (BrokenPipeError, OSError) as exc:
+                    return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
+                            "message": f"厂家连接已断开：{exc}"}
             if slot["done"].wait(max(0, deadline - time.monotonic())):
                 return slot["result"]
             if kind == "status":
@@ -249,15 +293,17 @@ class VendorLink:
 
     def _run(self):
         while not self._closing.is_set():
-            conn, child = self.mp.Pipe()
-            process = self.mp.Process(target=self.target, args=(self.domain, child, self._cancel),
-                                      daemon=True)
-            process.start()
-            child.close()
             with self._lock:
+                if self._closing.is_set():
+                    return
+                conn, child = self.mp.Pipe()
+                process = self.mp.Process(target=self.target, args=(self.domain, child, self._cancel),
+                                          daemon=True)
+                process.start()
+                child.close()
                 self._conn, self._process = conn, process
             try:
-                while not self._closing.is_set():
+                while True:
                     if conn.poll(.2):
                         self._route(conn.recv())
                     elif not process.is_alive():
