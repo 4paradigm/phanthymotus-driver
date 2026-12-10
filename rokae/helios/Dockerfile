@@ -43,7 +43,7 @@ RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '
     && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
        -c 'import exception, localization, nav, odometry, py_client_common'
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py /driver/common/
-COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
+COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py head.py config.yaml driver.yaml /driver/rokae/helios/
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py /driver/rokae/helios/
 COPY depth.py orbbec.py /driver/rokae/helios/
