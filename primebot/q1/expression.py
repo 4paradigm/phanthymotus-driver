@@ -1,15 +1,4 @@
-"""Q1 built-in facial expressions with a warm, long-lived ROS client.
-
-The worker process is started once by the card lifecycle and keeps one DDS
-participant and one PlayEmotion client alive. Discovery therefore happens in
-the background instead of inside the user's click: only the service call
-itself runs after the first warm-up.
-
-PlayEmotion has no vendor completion event, so calls are synchronous: the reply
-reports whether the service accepted the request, not that the animation
-finished. No ACP terminal event is emitted, because request admission is not a
-physical completion.
-"""
+"""Q1 built-in screen expressions; replies confirm admission only."""
 import multiprocessing
 import os
 import threading
@@ -30,7 +19,6 @@ CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 
-
 def playback_spec(action, args):
     if action not in ("play", "reset"):
         raise ValueError("未知表情动作")
@@ -40,7 +28,6 @@ def playback_spec(action, args):
     return {"type": "emotion", "emotion_ids": [EMOTIONS[emotion]], "file_paths": [],
             "priority": 0, "loop_count": 1, "emotion": emotion}
 
-
 def interpret_response(code, status, message, spec):
     accepted = code == 0 and status == 1
     return {"state": "accepted" if accepted else "rejected", "accepted": accepted,
@@ -48,7 +35,6 @@ def interpret_response(code, status, message, spec):
             "emotion": spec["emotion"], "emotion_id": spec["emotion_ids"][0],
             "response_code": code, "response_status": status,
             "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "表情请求被拒绝")}
-
 
 def expression_worker(domain, channel, stopping):
     from common import logsafe
@@ -115,7 +101,6 @@ def expression_worker(domain, channel, stopping):
         if rclpy.ok():
             rclpy.try_shutdown()
         channel.close()
-
 
 class ExpressionCard:
     PREFIX = "expression"

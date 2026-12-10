@@ -1,11 +1,4 @@
-"""Dual-source Q1 joint telemetry: iceoryx and ROS 2, whichever is live.
-
-Official high-level mode publishes joint/IMU on iceoryx; low-level development
-mode publishes the same data on ROS 2. Listening to both and forwarding the
-freshest sample makes a mode switch transparent, without restarting the card.
-
-Read-only: nothing here publishes to the robot.
-"""
+"""Read-only Q1 joint/IMU telemetry: freshest iceoryx or ROS 2 sample wins."""
 import os
 import selectors
 from pathlib import Path
@@ -18,7 +11,6 @@ STAMP_STALE_AFTER = 1.5
 STAMP_MAX_FUTURE = 5.0
 LOOP = 0.05
 READER = "/work/primebot/q1/iox_reader"
-
 
 def _packet(raw):
     if len(raw) < 6 or struct.unpack_from("<I", raw)[0] != len(raw):
@@ -41,18 +33,14 @@ def _packet(raw):
         raise ValueError("Unsupported serialization: " + encoding)
     return raw[pos:]
 
-
 def stamp_fresh(data, now_wall):
-    """True when the vendor header stamp is valid and recent."""
     if not isinstance(data, dict) or not data.get("stamp_valid", False):
         return False
     stamp = data.get("stamp") or {}
     age = now_wall - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
     return -STAMP_MAX_FUTURE <= age <= STAMP_STALE_AFTER
 
-
 def select_source(latest, now, now_wall, stale=STALE_SOURCE):
-    """Freshest source whose receive time AND vendor stamp are fresh."""
     fresh = []
     for name, (received, data) in latest.items():
         if not 0 <= now - received <= stale:
@@ -64,9 +52,7 @@ def select_source(latest, now, now_wall, stale=STALE_SOURCE):
         return None
     return max(fresh)[1]
 
-
 def newest_attitude(samples, now, max_age=0.5):
-    """Pick the freshest attitude sample, ignoring stale ones."""
     newest = None
     for received, quat in samples.values():
         if newest is None or received > newest[0]:
@@ -75,18 +61,14 @@ def newest_attitude(samples, now, max_age=0.5):
         return None
     return newest
 
-
 def reader_due(present, retry_at, now):
-    """Whether a missing iceoryx reader should be started now."""
     return (not present) and now >= retry_at
-
 
 def configure_robot_dds():
     from ament_index_python.packages import get_package_share_directory
     profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
     for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
         os.environ[key] = os.environ.get("Q1_FASTDDS_PROFILE", str(profile))
-
 
 def read_dual(domain, output, stopping, expected):
     from common import logsafe

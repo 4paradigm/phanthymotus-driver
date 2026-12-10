@@ -5,7 +5,6 @@ import math
 import multiprocessing
 import os
 import time
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
@@ -16,7 +15,6 @@ IMU_SOURCE = os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state")
 IMU_STALE_AFTER = 0.5
 STAMP_STALE_AFTER = 1.5
 STAMP_MAX_FUTURE = 5.0
-
 
 def decode_orientation(msg):
     """Return a normalized body-to-reference quaternion, in renderer wxyz order."""
@@ -30,7 +28,6 @@ def decode_orientation(msg):
         return None
     return [v / norm for v in q]
 
-
 def attach_orientation(data, now):
     """Keep attitude freshness independent from the joint stream."""
     result = dict(data)
@@ -42,7 +39,6 @@ def attach_orientation(data, now):
     result["imu_age_s"] = round(age, 3) if age is not None else None
     result["imu_state"] = "live" if valid else "stale" if sample else "waiting"
     return result
-
 
 # Joint names come from the vendor SDK interface. No URDF is redistributed.
 JOINT_NAMES = [
@@ -57,35 +53,15 @@ JOINT_NAMES = [
     "right_shoulder_yaw_joint", "right_elbow_joint",
 ]
 
-# Positions in the full kinematic joint list, fixed joints included. Q1 has a
-# fixed left_wrist_yaw_joint between the arms (index 18), hence the gap.
-JOINT_INDEX = {
-    "left_hip_pitch_joint": 0, "left_hip_roll_joint": 1, "left_hip_yaw_joint": 2,
-    "left_knee_joint": 3, "left_ankle_pitch_joint": 4, "left_ankle_roll_joint": 5,
-    "right_hip_pitch_joint": 6, "right_hip_roll_joint": 7, "right_hip_yaw_joint": 8,
-    "right_knee_joint": 9, "right_ankle_pitch_joint": 10, "right_ankle_roll_joint": 11,
-    "waist_roll_joint": 12, "waist_yaw_joint": 13,
-    "left_shoulder_pitch_joint": 14, "left_shoulder_roll_joint": 15,
-    "left_shoulder_yaw_joint": 16, "left_elbow_joint": 17,
-    "right_shoulder_pitch_joint": 19, "right_shoulder_roll_joint": 20,
-    "right_shoulder_yaw_joint": 21, "right_elbow_joint": 22,
-}
-
+# Full kinematic index; fixed left_wrist_yaw_joint sits at 18, so arms shift by one.
+JOINT_INDEX = {name: i if i < 18 else i + 1 for i, name in enumerate(JOINT_NAMES)}
 
 def model_joint_names():
     return list(JOINT_NAMES)
 
-
-@lru_cache(maxsize=1)
 def joint_index_map():
-    """Full kinematic joint index for each movable joint.
-
-    Telemetry only carries movable joints, but a renderer indexes the full
-    kinematic list: Q1 has a fixed left_wrist_yaw_joint between the arms, so
-    movable ordinals would shift the whole right arm by one.
-    """
+    """Full kinematic index, including the fixed wrist joint."""
     return dict(JOINT_INDEX)
-
 
 def decode_joints(msg, expected):
     """Match by name, never by the vendor array's changing order."""
@@ -115,7 +91,6 @@ def decode_joints(msg, expected):
             "stamp": {"sec": sec, "nanosec": nanosec},
             "stamp_valid": sec > 0 and 0 <= nanosec < 1_000_000_000,
             "frame_id": msg.header.frame_id}
-
 
 def read_joints(domain, output, stopping, expected):
     """Forward joint/IMU samples from whichever vendor transport is live."""

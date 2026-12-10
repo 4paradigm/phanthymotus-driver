@@ -1,7 +1,6 @@
-"""Serve operator-installed kinematics to the stock Core skeleton renderer."""
+"""Strip a mounted URDF down to kinematics for skeleton rendering."""
 import xml.etree.ElementTree as ET
 from pathlib import Path
-
 
 def skeleton_model(path, expected):
     model = Path(path)
