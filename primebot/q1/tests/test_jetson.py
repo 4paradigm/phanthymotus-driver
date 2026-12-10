@@ -16,6 +16,10 @@ class JetsonContract(unittest.TestCase):
         root = ET.Element("robot", name="test")
         ET.SubElement(root, "link", name="base")
         for i, name in enumerate(JOINT_NAMES):
+            if i == 18:
+                fixed = ET.SubElement(root, "joint", name="left_wrist_yaw_joint", type="fixed")
+                ET.SubElement(fixed, "parent", link="link17")
+                ET.SubElement(fixed, "child", link="link17")
             link = ET.SubElement(root, "link", name=f"link{i}")
             visual = ET.SubElement(link, "visual")
             geometry = ET.SubElement(visual, "geometry")
@@ -31,7 +35,7 @@ class JetsonContract(unittest.TestCase):
             path.write_text(ET.tostring(root, encoding="unicode"))
             result = skeleton_model(path, JOINT_NAMES)
             parsed = ET.fromstring(result["urdf"])
-            self.assertEqual(len(parsed.findall("joint")), 22)
+            self.assertEqual(len(parsed.findall("joint")), 23)
             self.assertFalse(parsed.findall(".//visual"))
             self.assertFalse(parsed.findall(".//mesh"))
             self.assertFalse(parsed.findall(".//inertial"))
@@ -40,6 +44,19 @@ class JetsonContract(unittest.TestCase):
             card.expected = JOINT_NAMES
             card.model_path = path
             self.assertIn("urdf", card.dispatch("model", {}))
+
+    def test_model_rejects_missing_fixed_slot(self):
+        root = ET.Element("robot")
+        ET.SubElement(root, "link", name="base")
+        for i, name in enumerate(JOINT_NAMES):
+            joint = ET.SubElement(root, "joint", name=name, type="revolute")
+            ET.SubElement(joint, "parent", link="base")
+            ET.SubElement(joint, "child", link=f"link{i}")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "q1.urdf"
+            path.write_text(ET.tostring(root, encoding="unicode"))
+            with self.assertRaises(ValueError):
+                skeleton_model(path, JOINT_NAMES)
 
     def test_missing_and_wrong_model(self):
         self.assertEqual(skeleton_model("/no-such-q1-model.urdf", JOINT_NAMES)["error"], "missing_skeleton_model")

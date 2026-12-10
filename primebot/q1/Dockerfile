@@ -18,10 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-humble-rosidl-default-generators ros-humble-nav-msgs \
       ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
     rm -rf /var/lib/apt/lists/*
+# No COS mirror exists yet; the URL is overridable so deployments can switch
+# to a COS copy without editing this file. The archive stays SHA-256 pinned.
+ARG ICEORYX_URL="https://codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/${ICEORYX_COMMIT}"
 RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
-      --connect-timeout 10 --max-time 600 \
-      "https://codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/${ICEORYX_COMMIT}" \
-      -o /tmp/iceoryx.tar.gz && \
+      --connect-timeout 10 --max-time 600 "$ICEORYX_URL" -o /tmp/iceoryx.tar.gz && \
     echo "${ICEORYX_SHA256}  /tmp/iceoryx.tar.gz" | sha256sum -c - && \
     mkdir -p /tmp/iceoryx && \
     tar -xzf /tmp/iceoryx.tar.gz -C /tmp/iceoryx --strip-components=1 && \

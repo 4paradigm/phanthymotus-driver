@@ -12,11 +12,12 @@ def skeleton_model(path, expected):
         raise ValueError("骨架文件必须是 URDF robot")
     joints = root.findall("joint")
     names = [j.get("name") for j in joints]
-    if len(names) != len(set(names)):
-        raise ValueError("骨架模型含重复关节名")
-    movable = {j.get("name") for j in joints if j.get("type") in ("revolute", "continuous", "prismatic")}
-    if movable != set(expected):
-        raise ValueError("骨架活动关节与 Q1 SDK 接口不匹配")
+    movable = [j.get("name") for j in joints
+               if j.get("type") in ("revolute", "continuous", "prismatic")]
+    if len(names) != len(set(names)) or movable != list(expected):
+        raise ValueError("骨架关节顺序与 Q1 SDK 接口不匹配")
+    if len(names) <= 18 or joints[18].get("type") in ("revolute", "continuous", "prismatic"):
+        raise ValueError("骨架第 19 个关节必须是固定的 left_wrist_yaw_joint")
     # Return only kinematics. No mesh, material, collision or inertia is served.
     clean = ET.Element("robot", {"name": "q1_kinematic_skeleton"})
     for link in root.findall("link"):
