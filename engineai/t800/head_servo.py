@@ -787,7 +787,13 @@ class HeadServoPlugin:
         """Read current J23/J24 angles and freshness from StatePlugin."""
         if self._state is None:
             return None, None, True
-        snap = self._state.dispatch("joints", {})
+        try:
+            return self._parse_head_snapshot(self._state.dispatch("joints", {}))
+        except Exception:  # noqa: BLE001 - 遥测异常按反馈不可用处理，释放仍可走缓存。
+            return None, None, True
+
+    @staticmethod
+    def _parse_head_snapshot(snap) -> tuple[dict[int, float] | None, float | None, bool]:
         if not isinstance(snap, dict):
             return None, None, True
         age = snap.get("age_sec")
@@ -871,7 +877,10 @@ class HeadServoPlugin:
             )
             current_motion = ""
             if self._state is not None and hasattr(self._state, "current_motion"):
-                current_motion, _ = self._state.current_motion()
+                try:
+                    current_motion, _ = self._state.current_motion()
+                except Exception:  # noqa: BLE001 - 状态源不可读时仍需返回覆盖和故障状态。
+                    current_motion = ""
             return {
                 "state": state,
                 "input_topic": self._input_topic,
@@ -1308,16 +1317,17 @@ class HeadServoPlugin:
             self._target_rad[HEAD_YAW_INDEX] + wz * dt, yaw_min, yaw_max
         )
 
-        for index, velocity in zip(HEAD_INDICES, (wy, wz)):
-            if abs(velocity) < 1e-6:
+        # 只有请求停轴时才锚定实测角；换向斜坡经过零速时沿用上一拍的目标角。
+        for index, velocity, desired in zip(HEAD_INDICES, (wy, wz), self._desired_command[4:6]):
+            if abs(velocity) < 1e-6 and abs(desired) < 1e-6:
                 if index not in self._held_axes and has_status:
                     self._target_rad[index] = measured[index]
                 self._held_axes.add(index)
             else:
                 self._held_axes.discard(index)
-        if abs(wy) < 1e-6:
+        if HEAD_PITCH_INDEX in self._held_axes:
             next_pitch = self._target_rad[HEAD_PITCH_INDEX]
-        if abs(wz) < 1e-6:
+        if HEAD_YAW_INDEX in self._held_axes:
             next_yaw = self._target_rad[HEAD_YAW_INDEX]
 
         if has_status:
@@ -1404,6 +1414,9 @@ class HeadServoPlugin:
             actual, _, stale = self._read_head_snapshot()
             if actual is not None and not stale:
                 pos = [actual[HEAD_PITCH_INDEX], actual[HEAD_YAW_INDEX]]
+            elif self._last_published is not None:
+                # stop 重试时积分目标可能已清空，上次成功发布的位置仍可填入零权重包。
+                pos = list(self._last_published["position_rad"])
             elif self._target_rad is not None:
                 pos = [
                     self._target_rad[HEAD_PITCH_INDEX],

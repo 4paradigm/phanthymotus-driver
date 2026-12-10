@@ -72,6 +72,45 @@ def test_sparse_input_generates_continuous_acceleration_limited_output(servo_clo
     assert info["last_published"]["position_rad"] == s.published[-1].position
 
 
+def test_reversal_integrates_through_zero_with_lagging_feedback(servo_clock):
+    s = servo_clock
+    # 反馈停在原位，目标角保持在前瞻范围内。两轴以相反方向开始换向。
+    s.send(wy=-0.3, wz=0.3, ttl_ms=300)
+    for _ in range(10):
+        s.advance()
+    assert s.published[-1].velocity == pytest.approx([-0.3, 0.3])
+
+    s.send(wy=0.3, wz=-0.3, ttl_ms=300)
+    for step in range(1, 13):
+        previous = s.published[-1]
+        s.advance()
+        current = s.published[-1]
+        yaw_speed = 0.3 - step * 0.03
+        assert current.velocity == pytest.approx([-yaw_speed, yaw_speed], abs=1e-9)
+        for axis in (0, 1):
+            assert current.position[axis] - previous.position[axis] == pytest.approx(
+                current.velocity[axis] * 0.01, abs=1e-9
+            )
+
+
+def test_explicit_stop_anchors_one_axis_while_the_other_keeps_moving(servo_clock):
+    s = servo_clock
+    s.send(wy=0.3, wz=0.3)
+    s.advance()
+    s.state.positions[23] = 0.0001
+    s.send(wy=0.0, wz=0.3)
+    s.advance()
+    held = s.published[-1]
+    assert held.position[0] == pytest.approx(0.0001)
+    assert held.velocity[0] == 0.0
+
+    s.state.positions[23] = 0.0002
+    s.advance()
+    assert s.published[-1].position[0] == held.position[0]
+    assert s.published[-1].velocity[0] == 0.0
+    assert s.published[-1].position[1] > held.position[1]
+
+
 def test_lease_expiry_stops_at_boundary_without_replaying_velocity(servo_clock):
     s = servo_clock
     s.send(ttl_ms=120)
@@ -159,6 +198,54 @@ def test_malformed_large_timestamp_is_rejected_without_staging(servo_clock):
     assert s.plugin._counts["rejected"] == 1
     assert s.plugin._lease_expires_at_ms is None
     assert s.plugin._desired_command == [0.0] * 6
+
+
+@pytest.mark.parametrize("trigger", ["control_tick", "lease_expiry", "stop", "retry_stop"])
+def test_release_during_joint_telemetry_error(servo_clock, monkeypatch, trigger):
+    s = servo_clock
+    s.send(ttl_ms=120)
+    s.advance()
+    moving = s.published[-1]
+    assert moving.weight == 1.0 and moving.velocity[1] > 0
+    dispatch = s.state.dispatch
+
+    def unreadable_joints(action, args):
+        if action == "joints":
+            raise RuntimeError("关节遥测中断")
+        return dispatch(action, args)
+
+    monkeypatch.setattr(s.state, "dispatch", unreadable_joints)
+    if trigger == "retry_stop":
+        publisher = s.plugin._cmd_pub
+        s.plugin._cmd_pub = None
+        assert s.plugin.stop()["state"] == "error"
+        assert s.plugin.reserves_head()
+        s.plugin._cmd_pub = publisher
+    if trigger in {"stop", "retry_stop"}:
+        assert s.plugin.stop()["state"] == "idle"
+    else:
+        s.advance(0.12 if trigger == "lease_expiry" else 0.01)
+
+    release = s.published[-1]
+    assert release.weight == 0.0 and release.joint_indices == [23, 24]
+    assert release.position == moving.position
+    assert release.velocity == release.stiffness == release.damping == [0.0, 0.0]
+
+    def unreadable_motion():
+        raise RuntimeError("运动状态遥测中断")
+
+    monkeypatch.setattr(s.state, "current_motion", unreadable_motion)
+    info = s.plugin.dispatch("info", {})
+    assert info["actual_deg"] is None and info["head_status_age_s"] is None
+    assert info["current_motion_state"] == "unknown"
+    assert not info["override_active"] and not info["release_failed"]
+    assert info["lease_remaining_ms"] == 0
+    if trigger in {"control_tick", "lease_expiry"}:
+        assert info["last"]["verdict"] == "BLOCKED"
+        assert info["last_error"]
+    before = len(s.published)
+    s.advance()
+    assert len(s.published) == before
 
 
 @pytest.mark.parametrize("field", ["joints_stale", "battery_stale", "faults_stale", "motion_stale"])
