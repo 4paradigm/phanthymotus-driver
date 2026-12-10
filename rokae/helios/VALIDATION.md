@@ -14,9 +14,10 @@
 
 截至 2026-12-10，现场测试人员已确认珞石 Helios-2.1 的 `arm_control` 通过真机画布验证。标准部署默认启用原生 iNex 运动通道。
 
+现场使用的 ARM64 镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/rokae/helios-2.1:release.261210.425daeb`，构建提交为 `425daeb`。[PR #703 Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/703#issuecomment-7573523997)
+
 ## 正式验收记录项
 
-- 记录现场使用的 Bot ARM64 镜像号或摘要。
 - 评审 bridge Core 的共享网络覆盖配置，并使用 bot 指定镜像替换旧实例。
 - 配套 Core 前端分支评审和部署。
 - 真机画布截图，分别核对关节、双电池、过期、重连及独立开始 / 停止。

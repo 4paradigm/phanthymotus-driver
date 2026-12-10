@@ -256,8 +256,19 @@ class HeliosJointMoveTests(unittest.TestCase):
             default.dispatch("arm_control", {"action": "move_j", "side": "left", "joint1_deg": 1,
                                               "confirm_move": True})
 
+    def test_plugin_uses_bundle_unsupported_action_handling(self):
+        self.assertEqual(self.card.PREFIX, "arm_control")
+        self.assertIsNone(self.bundle.dispatch("arm_control", {"action": "unknown"}))
+        self.assertEqual(self.control.commands, [])
+
+    def test_reset_rejects_extra_fields_without_acquiring_control(self):
+        extra = {"side": "left", "joint1_deg": 15, "joint7_offset_deg": 0, "velocity": 50}
+        with self.assertRaisesRegex(ValueError, r"reset only accepts confirm_move.*joint1_deg, joint7_offset_deg, side, velocity"):
+            self.call("reset", confirm_move=True, **extra)
+        self.assertEqual(self.control.commands, [])
+
     def test_reset_waits_for_right_arm_before_moving_left(self):
-        receipt = self.call("reset", side="left", joint1_deg=15, velocity=50, confirm_move=True)
+        receipt = self.call("reset", confirm_move=True)
         self.assertTrue(self.control.submitted.wait(1))
         right = (-90, 90, 0, 0, 0, 0, 0)
         left = (90, 90, 0, 0, 0, 0, 0)
@@ -399,19 +410,55 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(self.control.commands[-2:], [("stop", "left"), ("release", "left")])
 
     def test_pause_resume_keeps_one_controller_task_and_lease(self):
+        reading_feedback = threading.Event()
+        return_feedback = threading.Event()
+        self.addCleanup(return_feedback.set)
+        completion_feedback = self.control.completion_feedback
+
+        def wait_during_first_feedback(side):
+            if not reading_feedback.is_set():
+                reading_feedback.set()
+                if not return_feedback.wait(2):
+                    raise TimeoutError("test did not unblock the motion worker")
+            return completion_feedback(side)
+
+        self.control.completion_feedback = wait_during_first_feedback
         move = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
-        self.assertTrue(self.control.submitted.wait(1))
+        self.assertTrue(reading_feedback.wait(1))
+        motion_id = self.control.motion_id
         with self.assertRaisesRegex(RuntimeError, "active"):
             self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
         pause = self.call("pause", side="left", confirm_move=True)
+        self.assertEqual([command[0] for command in self.control.commands], ["acquire", "move"])
+        return_feedback.set()
         self.result(move, "cancelled")
         self.assertEqual(self.result(pause, "completed")["reason"], "paused")
-        self.assertNotIn(("release", "left"), self.control.commands)
+        self.assertEqual(self.card._paused_id, motion_id)
+        self.assertEqual([command[0] for command in self.control.commands], ["acquire", "move", "pause"])
         resume = self.call("resume", side="left", confirm_move=True)
         self.control.arrive.set()
         self.result(resume, "completed")
         self.assertEqual([command[0] for command in self.control.commands],
                          ["acquire", "move", "pause", "resume", "release"])
+
+    def test_pause_cleans_up_unconfirmed_start_instead_of_preserving_a_queue(self):
+        waypoint_loaded = threading.Event()
+
+        def load_without_starting(side, target, velocity, cancel):
+            self.control.commands.append(("load", side))
+            waypoint_loaded.set()
+            if not cancel.wait(2):
+                raise TimeoutError("test did not interrupt the waypoint load")
+            raise RuntimeError("iNex start was not confirmed")
+
+        self.control.move = load_without_starting
+        move = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
+        self.assertTrue(waypoint_loaded.wait(1))
+        pause = self.call("pause", side="left", confirm_move=True)
+        self.assertEqual(self.result(move, "error")["reason"], "iNex start was not confirmed")
+        self.assertEqual(self.result(pause, "error")["reason"], "no submitted motion to pause")
+        self.assertEqual(self.control.commands,
+                         [("acquire", "left"), ("load", "left"), ("stop", "left"), ("release", "left")])
 
     def test_interrupt_hook_can_stop_current_side_with_fresh_feedback(self):
         move = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)

@@ -58,6 +58,10 @@ class MotionNotSubmitted(RuntimeError):
     """The adapter failed before sending a waypoint load or motion command."""
 
 
+class _MotionInterrupted(RuntimeError):
+    """A queued request interrupted the current action."""
+
+
 class JointController(Protocol):
     """Bounded vendor adapter. Owns the iNex lease, interlocks and SDK units.
 
@@ -116,6 +120,8 @@ def joint_target(action, args, actual, limits):
 
 
 class HeliosJointMove:
+    PREFIX = TOOL_NAME
+
     def __init__(self, config, controller: JointController | None = None, notify=None):
         settings = config.get("joint_move", {})
         self.timeout = settings.get("motion_timeout_s", 300)
@@ -189,6 +195,7 @@ class HeliosJointMove:
             self._accepting = False
             pool, self._pool = self._pool, None
             if self._job is not None:
+                self._job["interrupted_by"] = "shutdown"
                 self._job["cancel"].set()
             if pool is not None:
                 pool.submit(self._shutdown_motion)
@@ -215,7 +222,7 @@ class HeliosJointMove:
                 self._accepting = False
             return {"state": "idle"}
         if action not in ACTIONS:
-            raise ValueError(f"unsupported joint motion action: {action}")
+            return None
         return self._start_action(action, args)
 
     def response_sent(self, action_id):
@@ -237,6 +244,10 @@ class HeliosJointMove:
                 raise ValueError("velocity must be an integer between 1 and 100")
             if args.get("detect_collision", False) is not False:
                 raise ValueError("Dobot SafeSkin is not supported on Helios")
+        elif action == "reset":
+            unexpected = sorted(args.keys() - {"confirm_move", "_tool_name"})
+            if unexpected:
+                raise ValueError(f"reset only accepts confirm_move; unexpected fields: {', '.join(unexpected)}")
         if self.control is None:
             raise RuntimeError("Helios iNex joint-motion adapter is not configured")
         try:
@@ -279,6 +290,7 @@ class HeliosJointMove:
             job = {"action": action, "side": side, "cancel": threading.Event(),
                    "action_id": action_id}
             if prior is not None:
+                prior["interrupted_by"] = action
                 prior["cancel"].set()
             self._job = job
             self._pool.submit(self._run, job, dict(args), context)
@@ -338,7 +350,7 @@ class HeliosJointMove:
                     return result
             cancel.wait(0.05)
         if cancel.is_set():
-            raise RuntimeError("motion interrupted")
+            raise _MotionInterrupted("motion interrupted")
         raise TimeoutError("did not receive fresh feedback confirming the requested terminal state")
 
     def _release(self, side):
@@ -353,7 +365,7 @@ class HeliosJointMove:
         # Once stopping has been requested, never allow the old task to resume,
         # even if the cancellation or its confirmation fails.
         with self._lock:
-            self._paused_id = None
+            self._motion_id = self._paused_id = None
         # A feedback failure should not prevent issuing stop, but such a reply
         # cannot be verified as stopped until feedback is available again.
         try:
@@ -388,7 +400,7 @@ class HeliosJointMove:
             raise RuntimeError("arm is not stationary and idle")
         target = joint_target(action, args, sample.angles_deg, limits)
         if cancel.is_set():
-            raise RuntimeError("motion interrupted")
+            raise _MotionInterrupted("motion interrupted")
         if target == sample.angles_deg:
             self._release(side)
             return {"reason": "already_at_target", "max_error_deg": 0}
@@ -409,7 +421,7 @@ class HeliosJointMove:
         for side, target in RESET_TARGETS_DEG.items():
             with self._lock:
                 if cancel.is_set():
-                    raise RuntimeError("motion interrupted")
+                    raise _MotionInterrupted("motion interrupted")
                 job["side"] = side
             self._acquire(side)
             if side == "right":
@@ -427,7 +439,7 @@ class HeliosJointMove:
     def _execute(self, job, args):
         action, side, cancel = job["action"], job["side"], job["cancel"]
         if cancel.is_set():
-            raise RuntimeError("motion interrupted")
+            raise _MotionInterrupted("motion interrupted")
         if action == "stop_motion":
             return self._stop_owned(side, cancel) if self._side == side else {"reason": "no_active_motion"}
         if action == "reset":
@@ -438,7 +450,9 @@ class HeliosJointMove:
         if action == "pause":
             if not self._motion_id or self._side != side:
                 raise RuntimeError("no submitted motion to pause")
-            sample = self._sample(side)
+            sample = self._sample(side, self.control.completion_feedback)
+            if sample.state == "paused" and sample.motion_id == self._paused_id == self._motion_id:
+                return {"reason": "paused"}
             if sample.state != "running" or sample.motion_id != self._motion_id:
                 raise RuntimeError("the submitted motion is no longer running")
             self.control.pause(side)
@@ -461,20 +475,28 @@ class HeliosJointMove:
             status = "completed"
         except Exception as exc:
             side = job["side"]
-            status = "cancelled" if cancel.is_set() else "error"
+            with self._lock:
+                interrupted_by = job.get("interrupted_by")
+            interrupted = isinstance(exc, _MotionInterrupted)
+            stop_queued = interrupted_by in ("stop_motion", "shutdown")
+            status = "cancelled" if interrupted or stop_queued else "error"
             result = {"reason": str(exc) or type(exc).__name__}
             if action == "reset":
                 result["active_side"] = side
-            if self._side == side and action != "stop_motion" and not self._needs_stop:
-                try:
-                    self._release(side)
-                except Exception as release_error:
-                    result["release_error"] = str(release_error)
-            elif status == "error" and self._side == side and action != "stop_motion":
-                try:
-                    self._stop_owned(side, threading.Event())
-                except Exception as stop_error:
-                    result["stop_error"] = str(stop_error)
+            if self._side == side and action != "stop_motion":
+                # A queued pause needs the identified controller task and its lease.
+                # Any fault or unacknowledged start still needs normal stop cleanup.
+                pause_handoff = interrupted_by == "pause" and interrupted and self._motion_id is not None
+                if not self._needs_stop:
+                    try:
+                        self._release(side)
+                    except Exception as release_error:
+                        result["release_error"] = str(release_error)
+                elif not stop_queued and not pause_handoff:
+                    try:
+                        self._stop_owned(side, threading.Event())
+                    except Exception as stop_error:
+                        result["stop_error"] = str(stop_error)
         finally:
             with self._lock:
                 if self._job is job:
