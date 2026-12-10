@@ -21,6 +21,20 @@ bash build.sh --mirror tuna deep_robotics/lynx_m20
 
 Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `LICENSE`，更新依赖时必须同时更新提交版本、文件名和 SHA256。
 
+## PR 镜像试运行
+
+与 Bumi 一样，本目录提供 `deploy/service.yml`，Dockerfile 将其复制到镜像的 `/deploy/service.yml`。现有 `run-pr-image.sh` 从该位置提取 Compose 服务片段，用于 PR 镜像试运行和 Web Console 部署。片段保留 `image: __IMAGE__`，由部署工具替换为本次测试的镜像号。
+
+推送包含该模板的新提交后，在 PR 中评论 `/request_bot_review`，检查构建回复的 `Try it` 段落。若同一提交已审核，需要重新执行时使用 `/request_bot_review force`。试运行命令使用已有的公共脚本；把 `<image-ref>` 替换为本次构建回复中的完整镜像号，在连接机器人的 Linux 主机执行：
+
+```bash
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- <image-ref>
+```
+
+部署模板使用 host 网络、现有 MCP 端口 15716 和 `restart: always`，不额外映射设备或授予特权。默认型号仍由 `config.yaml` 的 `model_variant: standard` 决定；M20 Pro 部署需提供 `model_variant: pro` 的配置。
+
+**DDS 隔离待修复：** 当前 `M20Nodes` 在同一进程创建机器人域 0 与 Core 域 42 的 FastDDS 节点，不能照搬 Bumi 的全进程 loopback-only 配置，否则外接主机订阅不到机器人 `/LIDAR/POINTS`。本片段保留现有传输，`scripts/check_service_yml.py` 会明确报告 `GAP`；它不代表 DDS 隔离验收通过。严格隔离需另行采用独立进程桥接。部署前须在隔离的实验网络核对两个域的发现、前雷达输入和画布输出，且不能把生成 curl 命令视为真机链路已验证。
+
 ## 已实现接口
 
 - `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。

@@ -1,0 +1,23 @@
+deep-robotics-lynx-m20:
+  image: __IMAGE__
+  container_name: embodied-deep-robotics-lynx-m20
+  network_mode: host
+  ipc: host
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - ROS_LOCALHOST_ONLY=0
+    - PYTHONUNBUFFERED=1
+    - RCUTILS_COLORIZED_OUTPUT=0
+    - AGENT_CORE_URL=https://localhost:15678
+  # M20Nodes creates robot-domain-0 and core-domain-42 FastDDS nodes in one
+  # process. The fleet loopback-only profile would also isolate the robot
+  # subscriber and cut /LIDAR/POINTS on an external host. Keep the existing
+  # transport until the two domains have process-isolated profiles.
+  # This is a known DDS isolation gap, tracked by check_service_yml.py.
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always
