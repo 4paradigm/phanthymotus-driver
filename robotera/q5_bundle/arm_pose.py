@@ -1,8 +1,8 @@
-"""Single-arm Cartesian moves through the vendor Q5 MPC."""
+"""Single-arm Cartesian IK with direct Q5 joint commands."""
 
 from __future__ import annotations
 
-from copy import deepcopy
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import islice
@@ -16,7 +16,6 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from body_command import get_router
-from control_contract import q5_is_control_ready
 from joint_limits import URDF_PATH
 from q5_acp import notify
 
@@ -26,8 +25,18 @@ FRAME = "base_link"
 ACTION_TIMEOUT_S = 60.0
 SETTLE_TIMEOUT_S = 3.0
 ACP_RESERVE_S = 6.0
-MPC_STOP_RESERVE_S = 11.0
+FEEDBACK_MAX_AGE_S = 0.5
+CONTROL_STATE_MAX_AGE_S = 2.5
+MAX_CARTESIAN_STEP_M = 0.008
+MAX_CARTESIAN_SPEED_M_S = 0.08
+MAX_JOINT_SPEED_RAD_S = 0.15
+MAX_JOINT_TRACKING_GAP_RAD = 0.02
+NON_TARGET_POSITION_LIMIT_M = 0.02
+NON_TARGET_JOINT_LIMIT_RAD = 0.02
+FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint",
+                     "neck_yaw_joint", "neck_pitch_joint")
 IK_PREFLIGHT_TIMEOUT_S = 5.0
+IK_POSITION_TOLERANCE_M = 0.00002
 DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
 CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
 DEPTH_MAX_AGE_S = 0.5
@@ -163,6 +172,7 @@ def _depth_point(depth, info, image_x, image_y):
 
 class _RosTransport:
     def __init__(self, executor, feedback):
+        from lifecycle_msgs.srv import GetState
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
@@ -172,10 +182,11 @@ class _RosTransport:
 
         self.node = Node("q5_arm_pose")
         self.service_type = StringMessage
-        self.publisher = self.node.create_publisher(ServoPose, "/servo_poses", 1)
         self.subscription = self.node.create_subscription(
             ServoPose, "/get_pose", feedback, qos_profile_sensor_data)
         self.service = self.node.create_client(StringMessage, "/teleoperation/service")
+        self.lifecycle_service = self.node.create_client(GetState, "/motion_manager/get_state")
+        self.lifecycle_request = GetState.Request
         self._camera_data = threading.Condition()
         self._depth = None
         self._camera_info = None
@@ -264,32 +275,33 @@ class _RosTransport:
                 "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),
                 "depth_stamp_ns": stamp.nanoseconds, "transform_source": transform_source}
 
-    def request(self, command):
+    def query_mpc(self):
         if not self.service.wait_for_service(timeout_sec=1.0):
             raise MotionError("MPC_UNAVAILABLE", "MPC service is unavailable")
         request = self.service_type.Request()
-        request.data = json.dumps({"type": "mpc", "message": json.dumps({"command": command})})
-        future = self.service.call_async(request)
+        request.data = json.dumps({"type": "mpc", "message": json.dumps({"command": "query"})})
+        return self._service_result(self.service, request, 2.0, "MPC_REQUEST_TIMEOUT", "MPC status query timed out")
+
+    def query_motion_manager(self):
+        if not self.lifecycle_service.service_is_ready():
+            raise MotionError("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager state service is unavailable")
+        response = self._service_result(self.lifecycle_service, self.lifecycle_request(), 0.5,
+                                        "LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager state query timed out")
+        return response.current_state.label
+
+    @staticmethod
+    def _service_result(service, request, timeout, code, message):
+        future = service.call_async(request)
         # The bundle's executor handles the response. Never spin its node here.
         finished = threading.Event()
         future.add_done_callback(lambda _: finished.set())
-        if not finished.wait(2.0):
+        if not finished.wait(timeout):
             future.cancel()
-            raise MotionError("MPC_REQUEST_TIMEOUT", f"MPC {command} outcome is unknown")
+            raise MotionError(code, message)
         try:
             return future.result()
         except Exception as exc:
-            raise MotionError("MPC_REQUEST_TIMEOUT", f"MPC {command} outcome is unknown") from exc
-
-    def publish(self, baseline, channel, waypoint):
-        message = deepcopy(baseline)
-        pose = getattr(message, channel).pose
-        pose.position.x, pose.position.y, pose.position.z = waypoint.position
-        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = waypoint.orientation
-        stamp = self.node.get_clock().now().to_msg()
-        for name in CHANNELS:
-            getattr(message, name).header.stamp = stamp
-        self.publisher.publish(message)
+            raise MotionError(code, message) from exc
 
 
 class Plugin:
@@ -319,12 +331,11 @@ class Plugin:
         self._active = None
         self._cancel = threading.Event()
         self._latest = None
-        self._cleanup_fault = None
         self._rate = 10.0
         self._tolerance = 0.01
-        self._speed = float(config.get("max_cartesian_speed_m_s", 0.08))
-        self._max_step = float(config.get("max_cartesian_step_m", 0.008))
-        self._joint_speed = float(config.get("max_joint_speed_rad_s", 0.15))
+        self._speed = float(config.get("max_cartesian_speed_m_s", MAX_CARTESIAN_SPEED_M_S))
+        self._max_step = float(config.get("max_cartesian_step_m", MAX_CARTESIAN_STEP_M))
+        self._joint_speed = float(config.get("max_joint_speed_rad_s", MAX_JOINT_SPEED_RAD_S))
         self._tracking_timeout = float(config.get("tracking_timeout_s", 1.0))
         self._depth_max_age_s = float(config.get("depth_max_age_s", DEPTH_MAX_AGE_S))
         for name, value in (
@@ -336,6 +347,9 @@ class Plugin:
         ):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"arm_pose {name} must be finite and positive")
+        self._max_step = min(self._max_step, MAX_CARTESIAN_STEP_M)
+        self._speed = min(self._speed, MAX_CARTESIAN_SPEED_M_S)
+        self._joint_speed = min(self._joint_speed, MAX_JOINT_SPEED_RAD_S)
 
     def get_tool(self):
         return {
@@ -387,7 +401,7 @@ class Plugin:
                     "stop": {"params": []}, "info": {"params": []},
                 },
                 "x-completion": {"actions": ["move", "jog"], "timeout": ACTION_TIMEOUT_S},
-                "x-resource": ["arm_l", "arm_r", "head"],
+                "x-resource": ["arm_l", "arm_r", "head", "waist", "leg", "base"],
             },
         }
 
@@ -410,7 +424,7 @@ class Plugin:
     def _info(self):
         return {"state": "moving" if self._active else "idle",
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
-                "action_id": self._active, "mpc_cleanup_fault": self._cleanup_fault}
+                "action_id": self._active, "mpc_cleanup_fault": None}
 
     def dispatch(self, action, args):
         if action == "start":
@@ -467,8 +481,8 @@ class Plugin:
                 return _error("BUSY", "Another arm_pose move is in progress")
             if not self._hardware_enable:
                 return _error("ARM_POSE_DISABLED", "arm_pose hardware_enable is disabled")
-            if self._transport is None or self._cleanup_fault:
-                return _error("MPC_UNAVAILABLE", self._cleanup_fault or "Q5 ROS interfaces unavailable")
+            if self._transport is None:
+                return _error("ROS_UNAVAILABLE", "Q5 ROS interfaces unavailable")
             action_id = f"{CARD}_{uuid4().hex}"
             self._active = action_id
             self._cancel.clear()
@@ -495,45 +509,55 @@ class Plugin:
     def _guard(self):
         if self._cancel.is_set():
             raise MotionError("CANCELLED", "Move cancelled")
-        if not q5_is_control_ready(self._client)[0]:
-            raise MotionError("NOT_READY", "Q5 FSM must report fresh READY or ACTIVE")
-        if self._client.get_lifecycle_state() != "active":
-            raise MotionError("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must be active")
+        fsm = self._client.sensor_snapshot("robot_status")
+        age_ms = fsm.get("age_ms")
+        if not (fsm.get("available") and fsm.get("fresh") and fsm.get("state") == 4
+                and age_ms is not None and 0 <= age_ms <= CONTROL_STATE_MAX_AGE_S * 1000):
+            raise MotionError("NOT_READY", "Q5 FSM must report fresh ACTIVE")
 
-    def _feedback(self, newer_than=None):
+    def _require_active_motion_manager(self):
+        if self._transport.query_motion_manager() != "active":
+            raise MotionError("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must report active")
+
+    def _feedback(self):
         with self._state_lock:
             latest = self._latest
-        if not latest or time.monotonic() - latest[1] > 0.5:
-            return None
-        if newer_than is not None and latest[1] <= newer_than:
+        if not latest or time.monotonic() - latest[1] > FEEDBACK_MAX_AGE_S:
             return None
         return latest
 
-    def _query(self):
-        response = self._transport.request("query")
+    def _require_mpc_idle(self):
+        response = self._transport.query_mpc()
         try:
             status = json.loads(response.message)["status"]
         except (ValueError, TypeError, KeyError):
             status = None
         if not response.result or type(status) is not int or status not in (0, 1):
             raise MotionError("MPC_UNAVAILABLE", "MPC query did not return status 0 or 1")
-        return status
+        if status != 0:
+            raise MotionError("MPC_ACTIVE", "Stop the Q5 MPC before issuing direct arm commands")
 
-    def _await_mpc(self, expected):
-        deadline = time.monotonic() + 4.0
-        while self._query() != expected:
-            if expected == 1:
-                self._guard()
-            if time.monotonic() >= deadline:
-                raise MotionError("MPC_UNAVAILABLE", f"MPC did not reach status {expected}")
-            time.sleep(0.1)
+    def _require_exclusive_publisher(self):
+        status = self._router.status()
+        if not (status["ros_publisher_available"] and status["endpoint_query_available"]):
+            raise MotionError("ROS_UNAVAILABLE", "Cannot verify the Q5 body command publisher")
+        if status["other_publishers"] or status["same_name_publisher_count"] > 1:
+            raise MotionError("COMMAND_IN_PROGRESS", "Another publisher can command Q5 body joints")
+        if status["same_name_publisher_count"] != 1:
+            raise MotionError("ROS_UNAVAILABLE", "Q5 body command publisher is missing from the ROS graph")
 
-    def _check_reach(self, channel, target):
+    def _joint_feedback(self, names=()):
         snapshot = self._client.snapshot()
-        if not snapshot.get("fresh"):
-            raise MotionError("NOT_READY", "Fresh joint feedback is required for reach checking")
+        age_ms = snapshot.get("age_ms")
+        joints = snapshot.get("joints", {})
+        if (not snapshot.get("fresh") or age_ms is None or not 0 <= age_ms <= FEEDBACK_MAX_AGE_S * 1000
+                or any(name not in joints or not math.isfinite(joints[name]) for name in names)):
+            raise MotionError("NOT_READY", "Fresh, complete Q5 joint feedback is required")
+        return joints
+
+    def _check_reach(self, channel, target, joints):
         try:
-            shoulder, radius = reach_bound(channel.removesuffix("_pose"), snapshot["joints"])
+            shoulder, radius = reach_bound(channel.removesuffix("_pose"), joints)
         except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
             raise MotionError("NOT_READY", "Unable to determine the current shoulder position") from exc
         # Allow for model error and reject only points beyond the generous bound.
@@ -551,12 +575,11 @@ class Plugin:
 
     def _move(self, action_id, channel, target, *, relative=False):
         action_deadline = time.monotonic() + ACTION_TIMEOUT_S
-        owned = False
-        cleanup_fault = None
         acquired = False
         status = "error"
         try:
             self._guard()
+            self._require_active_motion_manager()
             acquired = self._router.acquire(CARD)
             if not acquired:
                 raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
@@ -573,33 +596,15 @@ class Plugin:
                 target = tuple(position + delta for position, delta in zip(start, target))
             result = self._already_at_target(start, target, tolerance)
             if result is None:
-                self._check_reach(channel, target)
-                # Reject infeasible paths before requesting MPC. Once ready, plan
-                # from fresh feedback because its starting configuration can shift.
-                preflight_deadline = action_deadline - ACP_RESERVE_S - SETTLE_TIMEOUT_S
-                self._plan(channel, feedback[0], start, target, motion_deadline=preflight_deadline, speed=speed)
-                self._guard()
-                running = self._query()
-                self._guard()
-                if not running:
-                    try:
-                        response = self._transport.request("start")
-                    except MotionError as exc:
-                        if exc.code == "MPC_REQUEST_TIMEOUT":
-                            cleanup_fault = "MPC start outcome unknown; verify MPC state before retrying"
-                        raise
-                    if not response.result:
-                        raise MotionError("MPC_UNAVAILABLE", "MPC rejected start; check algorithm control authorization")
-                    owned = True
-                    self._await_mpc(1)
-                ready_at = time.monotonic()
-                reserve = ACP_RESERVE_S + (MPC_STOP_RESERVE_S if owned else 0)
-                result = self._follow(channel, target, ready_at, action_deadline - reserve, tolerance, speed)
+                self._require_mpc_idle()
+                self._require_exclusive_publisher()
+                result = self._follow(channel, target, feedback[0], action_deadline - ACP_RESERVE_S,
+                                      tolerance, speed)
             status = "completed"
         except MotionError as exc:
             result = _error(exc.code, str(exc))
             if exc.details is not None:
-                result["details"] = {**exc.details, "mpc_started_here": owned}
+                result["details"] = {**exc.details, "mpc_started_here": False}
                 print(f"[{CARD}] action_id={action_id} {exc.code} {json.dumps(result['details'])}", flush=True)
             if exc.code == "CANCELLED":
                 status = "cancelled"
@@ -607,40 +612,24 @@ class Plugin:
         except Exception as exc:
             result = _error("INTERNAL_ERROR", str(exc))
         finally:
-            if owned:
-                try:
-                    stopped = self._transport.request("stop")
-                    if not stopped.result:
-                        raise MotionError("MPC_UNAVAILABLE", "MPC rejected stop")
-                    self._await_mpc(0)
-                except Exception:
-                    cleanup_fault = "MPC stop could not be confirmed"
-            if cleanup_fault:
-                status = "error"
-                result = {**_error("MPC_CLEANUP_UNCONFIRMED", cleanup_fault), "move_result": result}
             with self._state_lock:
-                self._cleanup_fault = cleanup_fault
                 if acquired:
                     self._router.release(CARD)
                 self._active = None
         notify(action_id, status, result, CARD)
 
-    def _follow(self, channel, target, ready_at, settle_deadline, tolerance, speed):
-        deadline = ready_at + 2.0
-        while (feedback := self._feedback(ready_at)) is None:
-            self._guard()
-            if time.monotonic() >= deadline:
-                raise MotionError("NOT_READY", "No new /get_pose frame after MPC became ready")
-            self._cancel.wait(0.02)
-        baseline = feedback[0]
+    def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed):
+        side = channel.removesuffix("_pose")
+        other_side = "right" if side == "left" else "left"
+        names = _arm_joint_names(side)
+        non_target_names = FIXED_BODY_JOINTS + _arm_joint_names(other_side)
+        joints = self._joint_feedback(names + non_target_names)
+        stationary = {name: joints[name] for name in non_target_names}
         start = _xyz(getattr(baseline, channel))
-        self._guard()
-        already = self._already_at_target(start, target, tolerance)
-        if already is not None:
-            return already
-        self._check_reach(channel, target)
+        self._check_reach(channel, target, joints)
         motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
-        points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline, speed=speed)
+        points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
+                            speed=speed, joints=joints)
         period = 1.0 / self._rate
         if time.monotonic() + len(points) * period > motion_deadline:
             raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
@@ -655,16 +644,16 @@ class Plugin:
         for point in points:
             if time.monotonic() + period > motion_deadline:
                 raise MotionError("ACTION_TIMEOUT", "Motion exceeded the action deadline")
-            self._send(baseline, channel, point, tracking, deadline=motion_deadline - period)
+            self._send(baseline, channel, names, stationary, point, tracking, deadline=motion_deadline - period)
             self._cancel.wait(period)
 
         deadline = min(settle_deadline, time.monotonic() + SETTLE_TIMEOUT_S)
         last_stamp = None
         settled = 0
         residual = math.dist(start, target)
-        final = points[-1] if points else Waypoint(target, _xyzw(getattr(baseline, channel)))
+        final = points[-1]
         while time.monotonic() < deadline:
-            current, _, stamps = self._send(baseline, channel, final, tracking, deadline=deadline,
+            current, _, stamps = self._send(baseline, channel, names, stationary, final, tracking, deadline=deadline,
                                              deadline_code="TIMEOUT")
             reached = _xyz(getattr(current, channel))
             residual = math.dist(reached, target)
@@ -677,62 +666,47 @@ class Plugin:
             self._cancel.wait(1.0 / self._rate)
         raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")
 
-    def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None):
-        snapshot = self._client.snapshot()
-        if not snapshot.get("fresh"):
-            raise MotionError("NOT_READY", "Fresh joint feedback is required for flange IK")
+    def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None, joints=None):
+        if joints is None:
+            joints = self._joint_feedback()
         try:
-            chain = FlangeChain(channel.removesuffix("_pose"), snapshot["joints"])
+            chain = FlangeChain(channel.removesuffix("_pose"), joints)
         except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
             raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
         quaternion = _xyzw(getattr(baseline, channel))
         now = time.monotonic()
         if motion_deadline is None:
-            # Offline callers have not spent time starting MPC. Reserve room for
-            # settling, worst-case cleanup, and the completion callback anyway.
-            motion_deadline = now + ACTION_TIMEOUT_S - SETTLE_TIMEOUT_S - MPC_STOP_RESERVE_S - ACP_RESERVE_S
+            motion_deadline = now + ACTION_TIMEOUT_S - SETTLE_TIMEOUT_S - ACP_RESERVE_S
         deadline = min(now + IK_PREFLIGHT_TIMEOUT_S, motion_deadline)
         speed = self._speed if speed is None else speed
         try:
-            # Smaller spatial steps also give the solver more chances to stay
-            # on a continuous joint branch around a saturation.
-            speed_factors = (1.0, 0.5, 0.375, 0.25)
-            for attempt, factor in enumerate(speed_factors, 1):
-                self._guard()
-                frame_budget = math.floor((motion_deadline - time.monotonic()) * self._rate)
-                if frame_budget < 0:
-                    raise MotionError("ACTION_TIMEOUT", "No time left to send motion and settle before cleanup")
-                points = list(islice(trajectory(start, target, speed * factor,
-                                                self._rate, self._max_step), frame_budget + 1))
-                if len(points) > frame_budget:
-                    raise MotionError("ACTION_TIMEOUT",
-                                      "Joint-limited trajectory does not fit the remaining action time")
-                samples = []
-                last_attempt = attempt == len(speed_factors)
-                try:
-                    checked_points(chain, start, quaternion, points, self._rate,
-                                   self._joint_speed, deadline, joint_samples=samples,
-                                   keep_orientation=False, diagnose=last_attempt)
-                except UnsolvedWaypoint:
-                    if last_attempt:
-                        raise
-                    continue
-                except StepRateExceeded as exc:
-                    raise MotionError("JOINT_SPEED_LIMIT", str(exc)) from exc
-                plan = []
-                previous = quaternion
-                for point, values in zip(points, samples):
-                    if time.monotonic() >= deadline:
-                        raise PlanningTimeout("Flange IK exceeded the preflight time budget")
-                    _, rotation, _ = chain.forward(values)
-                    orientation = quaternion_from_matrix(rotation)
-                    if sum(a * b for a, b in zip(previous, orientation)) < 0:
-                        orientation = -orientation
-                    previous = tuple(float(v) for v in orientation)
-                    plan.append(Waypoint(point, previous, tuple(float(v) for v in values)))
-                return plan
+            self._guard()
+            frame_budget = math.floor((motion_deadline - time.monotonic()) * self._rate)
+            if frame_budget < 1:
+                raise MotionError("ACTION_TIMEOUT", "No time left to execute the trajectory")
+            points = list(islice(trajectory(start, target, speed, self._rate, self._max_step),
+                                 frame_budget + 1))
+            samples = []
+            retimed_points = []
+            checked_points(chain, start, quaternion, points, self._rate, self._joint_speed, deadline,
+                           joint_samples=samples, keep_orientation=False, retimed_points=retimed_points,
+                           frame_budget=frame_budget, guard=self._guard)
+            plan = []
+            previous = quaternion
+            for point, values in zip(retimed_points, samples, strict=True):
+                if time.monotonic() >= deadline:
+                    raise PlanningTimeout("Flange IK exceeded the preflight time budget")
+                _, rotation, _ = chain.forward(values)
+                orientation = quaternion_from_matrix(rotation)
+                if sum(a * b for a, b in zip(previous, orientation)) < 0:
+                    orientation = -orientation
+                previous = tuple(float(v) for v in orientation)
+                plan.append(Waypoint(point, previous, tuple(float(v) for v in values)))
+            return plan
         except PlanningTimeout as exc:
             raise MotionError("PLANNING_TIMEOUT", str(exc)) from exc
+        except StepRateExceeded as exc:
+            raise MotionError("IK_PATH_UNRESOLVED", str(exc)) from exc
         except WaypointJump as exc:
             raise MotionError("IK_JOINT_JUMP", str(exc)) from exc
         except UnsolvedWaypoint as exc:
@@ -754,43 +728,67 @@ class Plugin:
             return MotionError("IK_PATH_UNRESOLVED", f"{failed_point}; endpoint alone has a solution")
         return MotionError("TARGET_IK_FAILED", f"{failed_point}; endpoint search found no solution")
 
-    def _motion_feedback(self, baseline, channel):
-        self._guard()
+    def _motion_feedback(self, baseline, channel, stationary, joints, tracking):
         feedback = self._feedback()
         if feedback is None:
             raise MotionError("NOT_READY", "Pose feedback became stale")
+        joint_changes = {name: joints[name] - start for name, start in stationary.items()}
         for other in CHANNELS:
-            if other != channel and math.dist(_xyz(getattr(baseline, other)),
-                                              _xyz(getattr(feedback[0], other))) > 0.02:
-                raise MotionError("NON_TARGET_MOVED", f"{other} moved from its starting position")
+            if other == channel:
+                continue
+            start = _xyz(getattr(baseline, other))
+            actual = _xyz(getattr(feedback[0], other))
+            displacement = math.dist(start, actual)
+            if displacement > NON_TARGET_POSITION_LIMIT_M:
+                raise MotionError("NON_TARGET_MOVED", f"{other} moved from its starting position",
+                                  details={**tracking, "non_target": other, "non_target_start_m": start,
+                                           "non_target_actual_m": actual, "non_target_displacement_m": displacement,
+                                           "non_target_joint_delta_rad": joint_changes})
+        moved = max(joint_changes, key=lambda name: abs(joint_changes[name]))
+        if abs(joint_changes[moved]) > NON_TARGET_JOINT_LIMIT_RAD:
+            raise MotionError("NON_TARGET_MOVED", f"{moved} moved from its starting position",
+                              details={**tracking, "non_target": moved, "non_target_joint_delta_rad": joint_changes})
         return feedback
 
-    def _send(self, baseline, channel, waypoint, tracking, *, deadline, deadline_code="ACTION_TIMEOUT"):
+    def _send(self, baseline, channel, names, stationary, waypoint, tracking, *,
+              deadline, deadline_code="ACTION_TIMEOUT"):
+        positions = dict(zip(names, waypoint.joints, strict=True))
         tracking_deadline = time.monotonic() + self._tracking_timeout
         while True:
-            feedback = self._motion_feedback(baseline, channel)
+            self._guard()
+            self._require_mpc_idle()
+            self._require_active_motion_manager()
+            self._require_exclusive_publisher()
+            self._guard()
+            joints = self._joint_feedback(names + tuple(stationary))
+            feedback = self._motion_feedback(baseline, channel, stationary, joints, tracking)
             now = time.monotonic()
             if now >= deadline:
                 raise MotionError(deadline_code, "Ran out of time waiting for the flange to track")
             actual_pose = getattr(feedback[0], channel)
             actual = _xyz(actual_pose)
             gap = math.dist(actual, waypoint.position)
-            if gap <= self._max_step + 1e-9:
-                self._transport.publish(baseline, channel, waypoint)
-                tracking["published_frames"] += 1
-                tracking["last_published_m"] = waypoint.position
-                return feedback
+            joint_gap = max(abs(positions[name] - joints[name]) for name in names)
+            joint_limit = min(self._joint_speed / self._rate, MAX_JOINT_TRACKING_GAP_RAD)
             if now >= tracking_deadline:
                 details = {
                     **tracking,
                     "actual_m": actual, "next_setpoint_m": waypoint.position,
                     "actual_displacement_m": math.dist(tracking["start_m"], actual),
                     "next_setpoint_gap_m": gap, "max_setpoint_gap_m": self._max_step,
+                    "max_joint_gap_rad": joint_gap, "joint_gap_limit_rad": joint_limit,
                     "feedback_stamp_ns": _stamp(actual_pose), "feedback_age_s": now - feedback[1],
                 }
                 raise MotionError("TRACKING_LOST",
-                                  f"Actual flange is {gap * 1000:.1f} mm from next setpoint; "
-                                  f"limit is {self._max_step * 1000:.1f} mm", details=details)
+                                  "Tracking deadline expired before the next point could be sent", details=details)
+            if gap <= self._max_step + 1e-9 and joint_gap <= joint_limit + 1e-9:
+                with self._state_lock:
+                    self._guard()
+                    if not self._router.publish(positions):
+                        raise MotionError("ROS_UNAVAILABLE", "Q5 arm command could not be published")
+                tracking["published_frames"] += 1
+                tracking["last_published_m"] = waypoint.position
+                return feedback
             self._cancel.wait(min(1.0 / self._rate, tracking_deadline - now, deadline - now))
 
 
@@ -874,6 +872,10 @@ def _flange_model(side):
         chain.append((joint.get("name"), offset, rotations[2] @ rotations[1] @ rotations[0], axis, limits))
         flange = joint.find("parent").get("link")
     return tuple(reversed(chain))
+
+
+def _arm_joint_names(side):
+    return tuple(name for name, _, _, _, limits in _flange_model(side) if limits is not None)
 
 
 def reach_bound(side, joints):
@@ -1015,15 +1017,16 @@ class FlangeChain:
             else:
                 break
 
-        position_ok = np.linalg.norm(residual[:3]) <= 0.00002
+        position_ok = np.linalg.norm(residual[:3]) <= IK_POSITION_TOLERANCE_M
         if position_ok and (orientation is None or np.linalg.norm(residual[3:6]) <= 0.00005):
             return values
         raise InvalidPath("Q5 flange IK did not converge within joint limits")
 
 
 def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline, *,
-                   joint_samples=None, keep_orientation=True, diagnose=True):
-    """Verify samples within the joint travel budget or request a slower path."""
+                   joint_samples=None, keep_orientation=True, diagnose=True,
+                   retimed_points=None, frame_budget=None, guard=None):
+    """Validate the path, optionally adding frames wherever the arm needs more time."""
     orientation = _quaternion_matrix(quaternion)
     point, rotation, _ = chain.forward(chain.initial)
     if np.linalg.norm(point - start) > 0.01 or _rotation_angle(orientation @ rotation.T) > 0.05:
@@ -1033,10 +1036,25 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
     values = chain.initial
     step_budget = np.minimum(np.minimum(chain.velocity, joint_speed) / rate, 0.10)
     target_orientation = orientation if keep_orientation else None
-    for index, target in enumerate(points, 1):
+    pending = deque(enumerate(points, 1))
+    previous = start
+    accepted = 0
+    while pending:
+        if frame_budget is not None and accepted + len(pending) > frame_budget:
+            raise MotionError("ACTION_TIMEOUT", "Trajectory cannot fit within the remaining time at safe joint speeds")
+        if guard is not None:
+            guard()
+        index, target = pending.popleft()
         try:
             new_values = chain.solve(target, target_orientation, values, deadline, max_delta=step_budget)
         except InvalidPath as exc:
+            # Keep the same Cartesian segment and give its joints another frame.
+            # Below the solver's position tolerance, subdivision adds no useful resolution.
+            if retimed_points is not None and math.dist(previous, target) > 2 * IK_POSITION_TOLERANCE_M:
+                midpoint = tuple((a + b) / 2 for a, b in zip(previous, target))
+                pending.appendleft((index, target))
+                pending.appendleft((index, midpoint))
+                continue
             if not diagnose:
                 raise UnsolvedWaypoint(index, len(points), values) from exc
             # A wider solve is diagnostic only. Its result is never published.
@@ -1050,6 +1068,10 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
                 raise WaypointJump(f"Joint step would jump at waypoint {index}/{len(points)}") from exc
             raise StepRateExceeded(f"Waypoint {index}/{len(points)} needs more time under joint-speed limits") from exc
         values = new_values
+        previous = target
+        accepted += 1
+        if retimed_points is not None:
+            retimed_points.append(target)
         if joint_samples is not None:
             joint_samples.append(values)
 

@@ -14,6 +14,8 @@ import arm_pose
 
 # A stationary Q5 snapshot in base_link; joints are expressed in radians.
 START_JOINTS = {
+    "neck_yaw_joint": 0.0,
+    "neck_pitch_joint": 0.0,
     "ankle_joint": 0.2481422424,
     "knee_joint": -0.4573891461,
     "hip_joint": 0.3213024735,
@@ -26,6 +28,7 @@ START_JOINTS = {
     "right_wrist_pitch_joint": 0.1002687961,
     "right_wrist_roll_joint": -0.0244573075,
 }
+START_JOINTS.update({name: 0.0 for name in arm_pose._arm_joint_names("left")})
 START_POSITION = (0.0009118624, -0.1809196106, 0.7425525609)
 START_ORIENTATION = (0.9950449254, -0.0542946966, 0.0829054502, 0.0080230100)
 GOAL = (START_POSITION[0] + 0.02, *START_POSITION[1:])
@@ -33,33 +36,46 @@ GOAL = (START_POSITION[0] + 0.02, *START_POSITION[1:])
 
 class FakeClient:
     lifecycle_state = "active"
-
-    def get_lifecycle_state(self):
-        return self.lifecycle_state
+    fsm_state = 4
+    fsm_age_ms = 0
 
     def sensor_snapshot(self, name):
-        return {"available": True, "fresh": True, "state": 4} if name == "robot_status" else {}
+        return ({"available": True, "fresh": True, "age_ms": self.fsm_age_ms, "state": self.fsm_state}
+                if name == "robot_status" else {})
+
+    def __init__(self, motion):
+        self.motion = motion
 
     def snapshot(self):
-        return {"fresh": True, "joints": START_JOINTS}
+        joints = dict(START_JOINTS)
+        if self.motion.follow and self.motion.commands:
+            joints.update(self.motion.commands[-1])
+        joints.update(self.motion.joint_overrides)
+        return {"fresh": True, "age_ms": 0, "joints": joints}
 
 
-class FakeMpc:
+class FakeMotion:
     def __init__(self, *, running=False, follow=True):
         self.running = running
         self.follow = follow
         self.requests = []
         self.waypoints = []
+        self.commands = []
+        self.joint_overrides = {}
+        self.head_position = (0.0, 0.0, 1.4)
+        self.chain = arm_pose.FlangeChain("right", START_JOINTS)
 
-    def request(self, command):
-        self.requests.append(command)
-        if command == "query":
-            return SimpleNamespace(result=True, message=json.dumps({"status": int(self.running)}))
-        self.running = command == "start"
-        return SimpleNamespace(result=True, message="")
+    def query_mpc(self):
+        self.requests.append("query")
+        return SimpleNamespace(result=True, message=json.dumps({"status": int(self.running)}))
 
-    def publish(self, baseline, channel, waypoint):
-        self.waypoints.append((channel, waypoint))
+    def publish(self, positions):
+        self.commands.append(positions)
+        angles = [positions[name] for name in self.chain.names]
+        position, rotation, _ = self.chain.forward(angles)
+        point = arm_pose.Waypoint(tuple(position), tuple(arm_pose.quaternion_from_matrix(rotation)))
+        self.waypoints.append(("right_pose", point))
+        return True
 
     def feedback(self, index):
         def pose(position, orientation):
@@ -77,14 +93,14 @@ class FakeMpc:
         return SimpleNamespace(
             left_pose=pose((0.0, 0.18, 0.74), (0.0, 0.0, 0.0, 1.0)),
             right_pose=pose(right.position, right.orientation),
-            head_pose=pose((0.0, 0.0, 1.4), (0.0, 0.0, 0.0, 1.0)),
+            head_pose=pose(self.head_position, (0.0, 0.0, 0.0, 1.0)),
         )
 
 
 class ArmPoseTests(unittest.TestCase):
     def setUp(self):
-        self.mpc = FakeMpc()
-        self.client = FakeClient()
+        self.mpc = FakeMotion()
+        self.client = FakeClient(self.mpc)
 
     def start_card(self, *, hardware_enable=False):
         card = arm_pose.make_plugin({"hardware_enable": hardware_enable}, "", object(), self.client)
@@ -92,6 +108,12 @@ class ArmPoseTests(unittest.TestCase):
             self.assertEqual(card.dispatch("start", {}), {"state": "ready"})
             self.assertEqual(card.dispatch("start", {}), {"state": "ready"})
         transport.assert_called_once()
+        self.client.motion = self.mpc
+        self.mpc.query_motion_manager = lambda: self.client.lifecycle_state
+        card._router.status = Mock(return_value={"active_owner": None, "ros_publisher_available": True,
+                                                "endpoint_query_available": True, "other_publishers": [],
+                                                "same_name_publisher_count": 1})
+        card._router.publish = Mock(side_effect=self.mpc.publish)
         return card
 
     def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, direction=None, distance_m=None):
@@ -146,7 +168,7 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(schema["x-action-params"]["locate_xy"]["params"], ["image_x", "image_y"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
-        self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head"})
+        self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head", "waist", "leg", "base"})
         self.assertEqual(schema["x-completion"]["actions"], ["move", "jog"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         reply = card.dispatch("move", {"side": "right", **dict(zip("xyz", GOAL))})
@@ -290,7 +312,7 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual(card.dispatch("move", args)["error_code"], "BAD_ARGUMENT")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
-    def test_move_and_jog_require_active_motion_manager_before_mpc(self):
+    def test_move_and_jog_require_active_motion_manager(self):
         for lifecycle_state in ("unconfigured", "inactive", "unknown"):
             self.client.lifecycle_state = lifecycle_state
             for direction in (None, "up"):
@@ -301,21 +323,22 @@ class ArmPoseTests(unittest.TestCase):
                     self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
                     self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
-    def test_stale_feedback_and_unreachable_target_never_start_mpc(self):
+    def test_stale_feedback_and_unreachable_target_block_commands(self):
         for target, age, error in ((GOAL, 0.6, "NOT_READY"), ((5.0, 0.0, 0.0), 0.0, "UNREACHABLE")):
             with self.subTest(error=error):
                 status, result = self.run_move(self.start_card(hardware_enable=True), target, feedback_age=age)
                 self.assertEqual((status, result["error_code"]), ("error", error))
-                self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+                self.assertFalse(self.mpc.commands)
+                self.assertTrue(all(command == "query" for command in self.mpc.requests))
 
-    def test_failed_ik_preflight_never_starts_mpc(self):
+    def test_failed_ik_preflight_blocks_commands(self):
         card = self.start_card(hardware_enable=True)
         error = arm_pose.MotionError("TARGET_IK_FAILED", "No endpoint solution")
         with patch.object(card, "_plan", side_effect=error):
             status, result = self.run_move(card)
         self.assertEqual((status, result["error_code"]), ("error", "TARGET_IK_FAILED"))
-        self.assertEqual(self.mpc.requests, [])
-        self.assertEqual(self.mpc.waypoints, [])
+        self.assertEqual(self.mpc.requests, ["query"])
+        self.assertEqual(self.mpc.commands, [])
 
     def test_real_preflight_respects_joint_and_cartesian_limits(self):
         card = self.start_card()
@@ -341,21 +364,53 @@ class ArmPoseTests(unittest.TestCase):
         status, result = self.run_move(card, direction="up", distance_m=0.005)
         expected = (*START_POSITION[:2], START_POSITION[2] + 0.005)
         self.assertEqual((status, result["state"], result["target"]), ("completed", "done", expected))
-        self.assertEqual(self.mpc.waypoints[-1][1].position, expected)
+        self.assertLess(math.dist(self.mpc.waypoints[-1][1].position, expected), 0.00002)
+
+    def test_reachable_trajectory_adds_frames_to_respect_joint_speed(self):
+        card = self.start_card(hardware_enable=True)
+        target = (START_POSITION[0] + 0.03, *START_POSITION[1:])
+        nominal = list(arm_pose.trajectory(START_POSITION, target, card._speed, card._rate, card._max_step))
+        chain = arm_pose.FlangeChain("right", START_JOINTS)
+        with self.assertRaises(arm_pose.StepRateExceeded):
+            arm_pose.checked_points(chain, START_POSITION, START_ORIENTATION, nominal, card._rate,
+                                    card._joint_speed, time.monotonic() + 2.0, keep_orientation=False)
+        plan = card._plan("right_pose", self.mpc.feedback(1), START_POSITION, target)
+        self.assertGreater(len(plan), len(nominal))
+        self.assertEqual(plan[-1].position, target)
+        previous_joints = chain.initial
+        previous_position = START_POSITION
+        for point in plan:
+            self.assertLessEqual(math.dist(previous_position, point.position), card._max_step + 1e-9)
+            self.assertEqual(point.position[1:], START_POSITION[1:])
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(previous_joints, point.joints)),
+                                 card._joint_speed / card._rate + 1e-9)
+            previous_joints, previous_position = point.joints, point.position
+        status, result = self.run_move(card, target)
+        self.assertEqual((status, result["state"]), ("completed", "done"))
+
+    def test_reachable_trajectory_that_needs_more_time_reports_action_timeout(self):
+        card = self.start_card()
+        target = (START_POSITION[0] + 0.03, *START_POSITION[1:])
+        with self.assertRaises(arm_pose.MotionError) as failure:
+            card._plan("right_pose", self.mpc.feedback(1), START_POSITION, target,
+                       motion_deadline=time.monotonic() + 1.1)
+        self.assertEqual(failure.exception.code, "ACTION_TIMEOUT")
+        self.assertFalse(self.mpc.commands)
 
     def test_tracking_loss_reports_sent_points_and_actual_displacement(self):
-        self.mpc = FakeMpc(follow=False)
+        self.mpc = FakeMotion(follow=False)
         status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
         self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
         details = result["details"]
-        self.assertTrue(details["mpc_started_here"])
+        self.assertFalse(details["mpc_started_here"])
         self.assertGreater(details["published_frames"], 0)
         self.assertEqual(details["published_frames"], len(self.mpc.waypoints))
-        self.assertEqual(details["last_published_m"], self.mpc.waypoints[-1][1].position)
+        self.assertLess(math.dist(details["last_published_m"], self.mpc.waypoints[-1][1].position), 0.00002)
         self.assertEqual(details["start_m"], START_POSITION)
         self.assertEqual(details["actual_m"], START_POSITION)
         self.assertEqual(details["actual_displacement_m"], 0)
-        self.assertGreater(details["next_setpoint_gap_m"], details["max_setpoint_gap_m"])
+        self.assertTrue(details["next_setpoint_gap_m"] > details["max_setpoint_gap_m"]
+                        or details["max_joint_gap_rad"] > details["joint_gap_limit_rad"])
         self.assertEqual(self.mpc.requests[-1], "query")
         self.assertFalse(self.mpc.running)
 
@@ -379,15 +434,143 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual((status, result["state"]), ("completed", "already_at_target"))
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
-    def test_completes_against_existing_mpc_without_stopping_it(self):
+    def test_running_mpc_blocks_direct_commands(self):
         self.mpc.running = True
         status, result = self.run_move(self.start_card(hardware_enable=True))
-        self.assertEqual((status, result["state"], result["frame_id"]), ("completed", "done", "base_link"))
-        self.assertLessEqual(result["residual_m"], 0.01)
+        self.assertEqual((status, result["error_code"]), ("error", "MPC_ACTIVE"))
         self.assertEqual(self.mpc.requests, ["query"])
-        self.assertTrue(self.mpc.running)
-        self.assertTrue(self.mpc.waypoints)
-        self.assertEqual({channel for channel, _ in self.mpc.waypoints}, {"right_pose"})
+        self.assertFalse(self.mpc.commands)
+
+    def test_unknown_mpc_status_blocks_motion(self):
+        card = self.start_card(hardware_enable=True)
+        with patch.object(self.mpc, "query_mpc", return_value=SimpleNamespace(result=True, message="{}")):
+            status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "MPC_UNAVAILABLE"))
+        self.assertFalse(self.mpc.commands)
+
+    def test_stale_or_incomplete_joint_feedback_blocks_motion(self):
+        for overrides in ({"age_ms": 501}, {"joints": {}}):
+            with self.subTest(overrides=overrides):
+                card = self.start_card(hardware_enable=True)
+                snapshot = {**self.client.snapshot(), **overrides}
+                with patch.object(self.client, "snapshot", return_value=snapshot):
+                    status, result = self.run_move(card)
+                self.assertEqual((status, result["error_code"]), ("error", "NOT_READY"))
+                self.assertFalse(self.mpc.commands)
+
+    def test_move_publishes_only_target_arm_joint_positions(self):
+        card = self.start_card(hardware_enable=True)
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["state"], result["frame_id"]), ("completed", "done", "base_link"))
+        self.assertTrue(self.mpc.commands)
+        for command in self.mpc.commands:
+            self.assertEqual(tuple(command), arm_pose._arm_joint_names("right"))
+        self.assertEqual(set(self.mpc.requests), {"query"})
+
+    def test_ready_fsm_blocks_motion(self):
+        self.client.fsm_state = 3
+        status, result = self.run_move(self.start_card(hardware_enable=True))
+        self.assertEqual((status, result["error_code"]), ("error", "NOT_READY"))
+        self.assertFalse(self.mpc.requests or self.mpc.commands)
+
+    def test_stale_active_fsm_blocks_motion(self):
+        self.client.fsm_age_ms = 2501
+        status, result = self.run_move(self.start_card(hardware_enable=True))
+        self.assertEqual((status, result["error_code"]), ("error", "NOT_READY"))
+        self.assertFalse(self.mpc.commands)
+
+    def test_motion_manager_leaving_active_blocks_next_frame(self):
+        card = self.start_card(hardware_enable=True)
+        publish = self.mpc.publish
+
+        def deactivate(positions):
+            self.client.lifecycle_state = "inactive"
+            return publish(positions)
+
+        card._router.publish.side_effect = deactivate
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
+        self.assertEqual(len(self.mpc.commands), 1)
+
+    def test_tracking_deadline_blocks_publication_even_after_feedback_recovers(self):
+        card = self.start_card(hardware_enable=True)
+        baseline = self.mpc.feedback(1)
+        names = arm_pose._arm_joint_names("right")
+        point = arm_pose.Waypoint(START_POSITION, START_ORIENTATION, tuple(START_JOINTS[name] for name in names))
+        tracking = {"start_m": START_POSITION, "published_frames": 0}
+        with (patch.object(arm_pose.time, "monotonic", side_effect=[1.0, 2.01]),
+              patch.object(card, "_feedback", return_value=(baseline, 2.0, (1, 1, 1)))):
+            with self.assertRaises(arm_pose.MotionError) as failure:
+                card._send(baseline, "right_pose", names, {"knee_joint": START_JOINTS["knee_joint"]}, point,
+                           tracking, deadline=3.0)
+        self.assertEqual(failure.exception.code, "TRACKING_LOST")
+        self.assertFalse(self.mpc.commands)
+
+    def test_other_body_publisher_blocks_motion(self):
+        card = self.start_card(hardware_enable=True)
+        card._router.status.return_value["other_publishers"] = [{"node_name": "external"}]
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
+        self.assertFalse(self.mpc.commands)
+
+    def test_missing_or_duplicate_body_publisher_blocks_motion(self):
+        for count, error in ((0, "ROS_UNAVAILABLE"), (2, "COMMAND_IN_PROGRESS")):
+            with self.subTest(count=count):
+                card = self.start_card(hardware_enable=True)
+                card._router.status.return_value["same_name_publisher_count"] = count
+                status, result = self.run_move(card)
+                self.assertEqual((status, result["error_code"]), ("error", error))
+                self.assertFalse(self.mpc.commands)
+
+    def test_config_cannot_raise_cartesian_or_joint_limits(self):
+        card = arm_pose.make_plugin({"max_cartesian_step_m": 0.1, "max_cartesian_speed_m_s": 1.0,
+                                     "max_joint_speed_rad_s": 1.0}, "", object(), self.client)
+        self.assertEqual((card._max_step, card._speed, card._joint_speed), (0.008, 0.08, 0.15))
+
+    def test_non_target_joint_motion_aborts_even_when_head_pose_is_unchanged(self):
+        card = self.start_card(hardware_enable=True)
+        publish = self.mpc.publish
+
+        def move_knee(positions):
+            self.mpc.joint_overrides["knee_joint"] = START_JOINTS["knee_joint"] + 0.03
+            return publish(positions)
+
+        card._router.publish.side_effect = move_knee
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "NON_TARGET_MOVED"))
+        self.assertEqual(result["details"]["non_target"], "knee_joint")
+        self.assertEqual(result["details"]["published_frames"], 1)
+        self.assertEqual(len(self.mpc.commands), 1)
+
+    def test_head_displacement_reports_poses_and_frames(self):
+        card = self.start_card(hardware_enable=True)
+        publish = self.mpc.publish
+
+        def move_head(positions):
+            self.mpc.head_position = (0.03, 0.0, 1.4)
+            return publish(positions)
+
+        card._router.publish.side_effect = move_head
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "NON_TARGET_MOVED"))
+        details = result["details"]
+        self.assertEqual(details["non_target"], "head_pose")
+        self.assertEqual(details["non_target_start_m"], (0.0, 0.0, 1.4))
+        self.assertEqual(details["non_target_actual_m"], self.mpc.head_position)
+        self.assertEqual(details["published_frames"], 1)
+
+    def test_mpc_activation_during_move_aborts_before_next_command(self):
+        card = self.start_card(hardware_enable=True)
+        publish = self.mpc.publish
+
+        def activate_mpc(positions):
+            self.mpc.running = True
+            return publish(positions)
+
+        card._router.publish.side_effect = activate_mpc
+        status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "MPC_ACTIVE"))
+        self.assertEqual(len(self.mpc.commands), 1)
 
     def test_direct_arm_owner_blocks_pose_move_and_jog(self):
         card = self.start_card(hardware_enable=True)
@@ -398,29 +581,17 @@ class ArmPoseTests(unittest.TestCase):
                 status, result = self.run_move(card, direction=direction, distance_m=0.01)
                 self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
                 self.assertFalse(self.mpc.requests or self.mpc.waypoints)
-                self.assertEqual(router.status()["active_owner"], "arm_control")
+                self.assertFalse(router.acquire("arm_gesture"))
 
-    def test_cancel_stops_only_mpc_started_by_card(self):
-        for already_running, requests in ((False, ["query", "start", "query", "stop", "query"]),
-                                           (True, ["query"])):
-            with self.subTest(already_running=already_running):
-                self.mpc = FakeMpc(running=already_running)
-                card = self.start_card(hardware_enable=True)
-                router = self.client._q5_body_command_router
-                request = self.mpc.request
-
-                def request_with_lease(command):
-                    self.assertFalse(router.acquire("arm_gesture"))
-                    return request(command)
-
-                self.mpc.request = request_with_lease
-                status, result = self.run_move(card, cancel=True)
-                self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
-                self.assertEqual(len(self.mpc.waypoints), 1)
-                self.assertEqual(self.mpc.requests, requests)
-                self.assertEqual(self.mpc.running, already_running)
-                self.assertTrue(router.acquire("arm_gesture"))
-                router.release("arm_gesture")
+    def test_cancel_stops_sending_and_releases_body_command_lease(self):
+        card = self.start_card(hardware_enable=True)
+        router = self.client._q5_body_command_router
+        status, result = self.run_move(card, cancel=True)
+        self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
+        self.assertEqual(len(self.mpc.commands), 1)
+        self.assertEqual(set(self.mpc.requests), {"query"})
+        self.assertTrue(router.acquire("arm_gesture"))
+        router.release("arm_gesture")
 
 
 if __name__ == "__main__":
