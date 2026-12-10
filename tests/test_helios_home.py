@@ -193,6 +193,28 @@ def test_go_home_rejects_motor_disabled(home):
     assert fake.charged is None
 
 
+def test_register_dock_rejects_stale_localization(home):
+    plugin, fake, _, _ = home
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 5000,
+    }
+    with pytest.raises(RuntimeError, match="stale"):
+        plugin.dispatch("register_dock", {"name": "main"})
+    assert plugin.dispatch("get_dock", {})["dock"] is None
+
+
+def test_action_parameter_map_keeps_descriptions(home):
+    plugin, _, _, _ = home
+    mapping = plugin.get_tool()["inputSchema"]["x-action-params"]
+    assert mapping["go_home"]["description"]
+    assert mapping["register_dock"]["description"]
+    assert mapping["relay"]["description"]
+
+
 def test_go_home_rejects_unhealthy_localization(home):
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})
@@ -249,7 +271,7 @@ def test_charger_sensor_dispatches_lifecycle_and_status():
     assert sensor.dispatch("info", {})["name"] == "charger"
     assert sensor.dispatch("start", {})["state"] == "unavailable"
     assert sensor.dispatch("status", {})["reading"]["motor_enable"] == "1"
-    assert sensor.dispatch("stop", {})["state"] == "stopped"
+    assert sensor.dispatch("stop", {})["state"] == "idle"
 
 
 def test_store_is_map_scoped(tmp_path):

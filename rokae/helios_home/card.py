@@ -102,22 +102,6 @@ class HomeCard:
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {"actions": ["go_home"], "timeout": self.charge_timeout + 60}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
-        schema["x-action-params"] = {
-            "info": {"params": []},
-            "status": {"params": []},
-            "list_docks": {"params": []},
-            "register_dock": {"params": ["name"]},
-            "set_dock": {"params": ["name"]},
-            "delete_dock": {"params": ["name"]},
-            "get_dock": {"params": []},
-            "go_home": {"params": ["name", "timeout", "dock_type", "confirm_move"]},
-            "cancel": {"params": []},
-            "start": {"params": []},
-            "stop": {"params": []},
-            "set_dock_type": {"params": ["dock_type"]},
-            "relay": {"params": ["state", "confirm_move"]},
-            "undock": {"params": ["distance_m", "angle_deg", "confirm_move"]},
-        }
         return tool(
             "home",
             "actuator",
@@ -247,6 +231,7 @@ class HomeCard:
     def _register_dock(self, args):
         name = args.get("name", self.default_dock)
         map_name, snapshot = self._map_and_snapshot()
+        self._require_localization(snapshot)
         pose = snapshot.get("pose")
         if not isinstance(pose, dict):
             raise RuntimeError("no current VMR pose")

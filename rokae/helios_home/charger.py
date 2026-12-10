@@ -192,10 +192,10 @@ class ChargerSensor:
             topic_out=[{"topic": f"/{self.namespace}/state/charger", "format": "data/json"}],
         )
         definition["x-action-params"] = {
-            "info": {"params": []},
-            "start": {"params": []},
-            "stop": {"params": []},
-            "status": {"params": []},
+            "info": {"params": [], "description": "查看充电遥测传感器接口"},
+            "start": {"params": [], "description": "启动充电遥测发布"},
+            "stop": {"params": [], "description": "停止充电遥测发布"},
+            "status": {"params": [], "description": "读取当前充电遥测快照"},
         }
         return definition
 
@@ -237,7 +237,7 @@ class ChargerSensor:
             except Exception:
                 pass
             self.node = self.publisher = None
-        return {"state": "stopped"}
+        return {"state": "idle"}
 
     def status(self):
         return {
