@@ -157,10 +157,11 @@ left/right wheel travel (see `odometry_source` above). The goal is a point
 The sequence is fixed: rotate in place to face the point, translate along the
 straight line to it, settle, then rotate to `angle` measured from the
 **initial** heading, not from the translation bearing. The translation phase
-holds the heading and does not steer while driving. It is an atomic motion
-card, not navigation: no map, no absolute coordinates, no obstacle avoidance,
-and no sideways strafe. The target chassis is **Bunker Mini 2.0** (24 V
-system).
+holds the heading and applies only a bounded cross-track correction (at most
+20 degrees) to stay on the line; it never re-aims at the target. It is an
+atomic motion card, not navigation: no map, no absolute coordinates, no
+obstacle avoidance, and no sideways strafe. The target chassis is
+**Bunker Mini 2.0** (24 V system).
 
 The sign of `x` chooses the translation direction once, at the start: `x >= 0`
 points the nose at the point and drives forward; `x < 0` points the **rear**
