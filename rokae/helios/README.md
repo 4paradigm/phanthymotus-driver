@@ -59,6 +59,8 @@ image='<Bot 构建的 Helios 镜像完整名称>'
   -f rokae/helios/deploy/compose.no-arm-motion.yml up -d --no-deps rokae-helios
 ```
 
+旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-machine-id` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
+
 ## 数据与单位
 
 ### 里程计

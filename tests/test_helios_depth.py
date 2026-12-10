@@ -58,13 +58,16 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     base = "services:\n" + indent(fragment.replace("__IMAGE__", "helios:compose-test"), "  ")
     config = [*compose, "-p", "helios-compose-test", "-f", "-"]
 
-    missing_artifacts = {
+    artifact_targets = {
         "HELIOS_CORE_CA_FILE": "/run/helios-core-ca/cert.pem",
         "HELIOS_INEX_SDK_DIR": "/opt/helios-inex-sdk",
         "HELIOS_INEX_MACHINE_ID_FILE": "/opt/helios-machine-id",
     }
-    for variable in missing_artifacts:
-        monkeypatch.setenv(variable, str(tmp_path / variable))
+    expected_sources = {}
+    for variable, target in artifact_targets.items():
+        source = str((tmp_path / variable).resolve())
+        monkeypatch.setenv(variable, source)
+        expected_sources[target] = source
 
     def resolve(*overrides):
         result = subprocess.run(
@@ -77,7 +80,9 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
     defaults = resolve()
     assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
-    assert set(missing_artifacts.values()) <= {mount["target"] for mount in defaults["volumes"]}
+    default_sources = {mount["target"]: mount["source"] for mount in defaults["volumes"]}
+    assert set(artifact_targets.values()) <= default_sources.keys()
+    assert {target: default_sources[target] for target in artifact_targets.values()} == expected_sources
 
     monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "1")
     disabled = resolve("-f", str(deploy / "compose.no-arm-motion.yml"))
@@ -85,6 +90,7 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     assert {mount["target"] for mount in disabled["volumes"]} == {
         "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
     }
+    assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
     assert disabled["device_cgroup_rules"] == defaults["device_cgroup_rules"]
 
 
