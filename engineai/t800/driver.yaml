@@ -62,3 +62,4 @@ cards:
   - { name: depth,                   type: sensor }
   - { name: gait,                    type: actuator }
   - { name: motion_recorder,         type: actuator }
+  - { name: vision_capture,          type: actuator }
