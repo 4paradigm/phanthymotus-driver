@@ -2,6 +2,7 @@ ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
 WORKDIR /driver
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN mkdir -p /run/helios-core-ca
 COPY requirements.txt /driver/rokae/helios_home/requirements.txt
 RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /driver/rokae/helios_home/requirements.txt
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py /driver/common/
