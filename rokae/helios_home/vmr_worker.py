@@ -20,6 +20,51 @@ def _finite(*values):
                for v in values)
 
 
+def _optional_module(name):
+    try:
+        return __import__(name)
+    except Exception:
+        return None
+
+
+def _task_error(result, label):
+    """Map an SDK task result to an error string, or None when it succeeded."""
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        err_code = result.get("err_code")
+        err_message = result.get("err_message") or ""
+        data = result.get("data")
+        plain_result = result.get("result")
+    else:
+        err_code = getattr(result, "err_code", None)
+        err_message = getattr(result, "err_message", "") or ""
+        data = getattr(result, "data", None)
+        plain_result = getattr(result, "result", None)
+    try:
+        code = int(err_code) if err_code is not None else 0
+    except (TypeError, ValueError):
+        code = -1
+    if code != 0:
+        return f"{label} failed: err_code={code} {err_message}".strip()
+    if data is None:
+        data = plain_result
+    else:
+        if isinstance(data, dict):
+            plain_result = data.get("result")
+        else:
+            plain_result = getattr(data, "result", None)
+    if plain_result is None:
+        return None
+    try:
+        result_code = int(plain_result)
+    except (TypeError, ValueError):
+        result_code = -1
+    if result_code != 0:
+        return f"{label} failed: result={result_code}"
+    return None
+
+
 def _jsonable(value, depth=0):
     if depth > 4:
         return str(value)
@@ -56,12 +101,20 @@ class Worker:
         self.map_manager = map_manager
         self.robot_task = robot_task
         self.rpc = rpc
+        self.dock = _optional_module("dock")
+        self.charge_point_service = _optional_module("charge_point_service")
+        self.obstacle_avoidance = _optional_module("obstacle_avoidance")
+        self.laser_2d = _optional_module("laser_2d")
+        self.point_cloud = _optional_module("point_cloud")
         self.output = output
         self.write_lock = threading.Lock()
         self.latest = None
         self.latest_lock = threading.Lock()
         self.jobs = {}
         self.jobs_lock = threading.Lock()
+        self.sensors = {"point_cloud": None, "obstacle": None,
+                        "virtual_obstacle_count": None, "received_at": None}
+        self.sensors_lock = threading.Lock()
 
         config = rpc.ClientConfig()
         config.ip = host
@@ -70,14 +123,128 @@ class Worker:
         config.call_timeout_ms = 3000
         if not rpc.init_client(config):
             raise RuntimeError("VMR client could not connect")
-        if not localization.has_location_dev():
-            raise RuntimeError("VMR localization device is unavailable")
+        required = [
+            ("localization", localization, "has_location_dev"),
+            ("robot_task", robot_task, "has_robot_task_dev"),
+            ("nav", nav, "has_nav_dev"),
+            ("map_manager", map_manager, "has_map_manager"),
+        ]
+        missing = []
+        for name, module, check in required:
+            probe = getattr(module, check, None)
+            try:
+                if probe is None or not probe():
+                    missing.append(name)
+            except Exception:
+                missing.append(name)
+        if missing:
+            raise RuntimeError("VMR required devices unavailable: " + ", ".join(missing))
         localization.loc_state(self._receive_location)
+        # Subscribe to the live sensor channels used by obstacle avoidance.
+        # The 2D laser channel is often absent; the point-cloud channel is the
+        # one that actually feeds avoidance on Helios.
+        if self.point_cloud is not None:
+            try:
+                self.point_cloud.point_cloud_pub(self._receive_point_cloud)
+            except Exception:
+                pass
+        if self.obstacle_avoidance is not None:
+            try:
+                self.obstacle_avoidance.obstacle_avoidance_info(self._receive_obstacle)
+            except Exception:
+                pass
+
+    def _receive_point_cloud(self, cloud):
+        try:
+            points = getattr(cloud, "points", None)
+            reading = {
+                "points": len(points) if points is not None else 0,
+                "timestamp_ns": _jsonable(getattr(cloud, "timestamp_ns", None)),
+                "received_at": time.monotonic(),
+            }
+            from . import dock_align
+            # Only the rear sensor (charger side) matters for docking.
+            if getattr(cloud, "location", None) in (None, -1) and points:
+                xyz = [(p.x, p.y, p.z) for p in points
+                       if _finite(p.x, p.y, p.z)]
+                reading["alignment"] = dock_align.estimate_alignment(xyz)
+        except Exception:
+            return
+        with self.sensors_lock:
+            self.sensors["point_cloud"] = reading
+            self.sensors["received_at"] = time.monotonic()
+
+    def _latest_alignment(self, max_age_s=0.5):
+        with self.sensors_lock:
+            value = self.sensors.get("point_cloud") or {}
+            age = (time.monotonic() - value.get("received_at", 0)
+                   if value.get("received_at") else 999)
+            if age > max_age_s:
+                return None
+            return value.get("alignment")
+
+    def _receive_obstacle(self, info):
+        try:
+            reading = {
+                "is_blocked": bool(getattr(info, "is_blocked", False)),
+                "is_slowed_down": bool(getattr(info, "is_slowed_down", False)),
+                "nearest_obstacle": [
+                    _jsonable(getattr(info, "nearest_obstacle_x", None)),
+                    _jsonable(getattr(info, "nearest_obstacle_y", None)),
+                ],
+                "blocked_reason": _jsonable(getattr(info, "blocked_reason", None)),
+                "received_at": time.monotonic(),
+            }
+        except Exception:
+            return
+        with self.sensors_lock:
+            self.sensors["obstacle"] = reading
+
+    def capabilities(self):
+        """Report optional VMR modules so callers know what docking/avoidance exists."""
+        result = {}
+        probes = [
+            ("dock", self.dock, "has_dock_dev"),
+            ("charge_point_service", self.charge_point_service,
+             "has_charge_point_service"),
+            ("obstacle_avoidance", self.obstacle_avoidance,
+             "has_obstacle_avoidance_dev"),
+            ("point_cloud", self.point_cloud, "has_point_cloud_dev"),
+        ]
+        for name, module, check in probes:
+            probe = getattr(module, check, None) if module is not None else None
+            try:
+                result[name] = bool(probe()) if probe else False
+            except Exception:
+                result[name] = False
+        if self.laser_2d is not None:
+            try:
+                ids = self.laser_2d.get_all_laser2_d_dev()
+                result["laser_2d"] = bool(ids) and all(i >= 0 for i in ids)
+            except Exception:
+                result["laser_2d"] = False
+        else:
+            result["laser_2d"] = False
+        if self.obstacle_avoidance is not None:
+            try:
+                obs = self.obstacle_avoidance.query_virtual_obstacle()
+                items = getattr(obs, "virtual_obstacle_list", None)
+                result["virtual_obstacle_count"] = len(items) if items is not None else 0
+            except Exception:
+                result["virtual_obstacle_count"] = 0
+        else:
+            result["virtual_obstacle_count"] = 0
+        return result
 
     def _receive_location(self, info):
         try:
             values = (info.x, info.y, info.theta)
-            if not _finite(*values):
+            stamp = getattr(info, "timestamp_ns", 0) or 0
+            # Hard gate: SDK timestamp must be present and all values finite.
+            if not _finite(*values) or not _finite(stamp) or stamp <= 0:
+                return
+            conf = getattr(info, "confidence", None)
+            if not _finite(conf):
                 return
             reading = {
                 "x": float(info.x),
@@ -115,7 +282,22 @@ class Worker:
             "status": reading["status"],
             "source_stamp_ns": reading["source_stamp_ns"],
             "age_ms": round((time.monotonic() - reading["received_at"]) * 1000, 1),
+            "capabilities": self.capabilities(),
+            "sensors": self._sensor_snapshot(),
         }
+
+    def _sensor_snapshot(self):
+        with self.sensors_lock:
+            sensors = dict(self.sensors)
+        now = time.monotonic()
+        for key in ("point_cloud", "obstacle"):
+            value = sensors.get(key)
+            if isinstance(value, dict) and value.get("received_at") is not None:
+                value["age_ms"] = round((now - value["received_at"]) * 1000, 1)
+        sensors["received_at"] = (
+            round((now - sensors["received_at"]) * 1000, 1)
+            if sensors.get("received_at") is not None else None)
+        return sensors
 
     def _emit(self, message):
         line = json.dumps(message, ensure_ascii=False, allow_nan=False) + "\n"
@@ -130,6 +312,19 @@ class Worker:
         if self.robot_task.set_charge_docktype(enum) is not True:
             raise RuntimeError("VMR rejected the charge dock type")
 
+    def _configure_avoidance(self, stop_dist, slow_dist):
+        """Apply runtime obstacle-avoidance distances before any motion."""
+        applied = {}
+        if stop_dist is not None:
+            if not _finite(stop_dist) or stop_dist < 0.01:
+                raise ValueError("stop_dist must be >= 0.01 m")
+            applied["stop_dist"] = bool(self.nav.set_stop_dist(float(stop_dist)))
+        if slow_dist is not None:
+            if not _finite(slow_dist) or (slow_dist != -1 and slow_dist < 0):
+                raise ValueError("slow_dist must be -1 or >= 0")
+            applied["slow_dist"] = bool(self.nav.set_slow_dist(float(slow_dist)))
+        return applied
+
     def charge(self, args):
         x, y, theta = args.get("x"), args.get("y"), args.get("theta")
         if not _finite(x, y, theta):
@@ -137,24 +332,109 @@ class Worker:
         dock_type = args.get("dock_type")
         if dock_type is not None:
             self._set_dock_type(dock_type)
+        avoidance = self._configure_avoidance(args.get("stop_dist"), args.get("slow_dist"))
         pose = self.robot_task.RobotPose()
         pose.x, pose.y, pose.theta = float(x), float(y), float(theta)
         job_id = uuid.uuid4().hex
         timeout = float(args.get("timeout", 900))
+        approach = bool(args.get("approach", True))
+        coarse_dock = bool(args.get("coarse_dock", True))
         with self.jobs_lock:
             self.jobs[job_id] = {"handle": None, "loop": None,
                                  "cancel": threading.Event(),
                                  "done": threading.Event()}
         threading.Thread(target=self._run_charge,
-                         args=(job_id, pose, timeout),
+                         args=(job_id, pose, timeout, approach, avoidance, coarse_dock),
                          name="helios-home-charge", daemon=True).start()
-        return {"job_id": job_id, "accepted": True}
+        return {"job_id": job_id, "accepted": True, "avoidance": avoidance}
 
-    async def _charge_async(self, job_id, pose, timeout):
+    async def _navigate_async(self, job, pose, timeout):
+        """Explicit free-space leg: auto-plan a path that avoids obstacles."""
+        params = self.nav.NavigateParams()
+        params.target_position.x = pose.x
+        params.target_position.y = pose.y
+        params.target_position.theta = pose.theta
+        handle = self.nav.async_NavigateTo(params)
+        with self.jobs_lock:
+            if job is None:
+                handle.cancel()
+                raise RuntimeError("charge job disappeared")
+            job["handle"] = handle
+            job["loop"] = asyncio.get_running_loop()
+        if job["cancel"].is_set():
+            handle.cancel()
+        try:
+            result = await asyncio.wait_for(handle.future, timeout)
+        except asyncio.TimeoutError:
+            handle.cancel()
+            raise TimeoutError("free-space approach did not finish within timeout")
+        error = _task_error(result, "VMR free-space approach")
+        if error:
+            raise RuntimeError(error)
+        return result
+
+    async def _reverse_align(self, job, timeout, reverse_speed=0.12,
+                             max_duration=20.0, tick=0.05):
+        """Last-30cm closed-loop reverse, correcting from the rear point cloud.
+
+        Uses SDK third-party speed control (20 Hz) so the chassis keeps its own
+        obstacle stopping active.  Stops as soon as the corridor leaves view or
+        the budget expires; the chassis then performs the final V-block dock.
+        """
+        from . import dock_align
+        nav = self.nav
+        if not getattr(nav, "has_nav_dev", lambda: True)():
+            return {"state": "skipped", "reason": "nav device unavailable"}
+        bound = nav.async_set_third_speed_ctrl()
+        result = _task_error(bound, "VMR speed-control bind")
+        if result:
+            return {"state": "skipped", "reason": result}
+        started = time.monotonic()
+        corrections = 0
+        try:
+            while time.monotonic() - started < max_duration:
+                if job["cancel"].is_set():
+                    break
+                alignment = self._latest_alignment()
+                if alignment is None:
+                    break
+                omega = dock_align.reverse_correction(alignment)
+                twist = nav.Twist()
+                twist.linear.x = -abs(reverse_speed)
+                twist.angular.z = omega
+                sent = nav.async_send_third_expected_speed(twist)
+                if _task_error(sent, "VMR speed command"):
+                    break
+                corrections += 1
+                await asyncio.sleep(tick)
+        finally:
+            try:
+                nav.async_close_third_speed_ctrl()
+            except Exception:
+                pass
+        return {"state": "completed", "corrections": corrections,
+                "duration_s": round(time.monotonic() - started, 2)}
+
+    async def _charge_async(self, job_id, pose, timeout, approach=True,
+                            avoidance=None, coarse_dock=True):
+        with self.jobs_lock:
+            job = self.jobs.get(job_id)
+        if job is None:
+            raise RuntimeError("charge job disappeared")
+        coarse = None
+        if approach and self.nav is not None:
+            await self._navigate_async(job, pose, timeout)
+            if job["cancel"].is_set():
+                raise RuntimeError("charge task cancelled")
+            if coarse_dock and self.point_cloud is not None:
+                coarse = await self._reverse_align(job, min(timeout, 30.0))
+                if job["cancel"].is_set():
+                    raise RuntimeError("charge task cancelled")
         handle = self.robot_task.async_charge_task(pose)
         with self.jobs_lock:
             job = self.jobs.get(job_id)
             if job is None:
+                handle.cancel()
                 raise RuntimeError("charge job disappeared")
             job["handle"] = handle
             job["loop"] = asyncio.get_running_loop()
@@ -168,11 +448,27 @@ class Worker:
             raise TimeoutError(f"charge task did not finish within {timeout:g}s")
         if job["cancel"].is_set():
             raise RuntimeError("charge task cancelled")
+        error = _task_error(result, "VMR charge task")
+        if error:
+            raise RuntimeError(error)
+        extras = {}
+        if avoidance is not None:
+            extras["avoidance"] = avoidance
+        if coarse is not None:
+            extras["coarse_dock"] = coarse
+        if extras:
+            if isinstance(result, dict):
+                result = dict(result)
+                result.update(extras)
+            else:
+                result = {"result": _jsonable(result), **extras}
         return result
 
-    def _run_charge(self, job_id, pose, timeout):
+    def _run_charge(self, job_id, pose, timeout, approach=True, avoidance=None,
+                    coarse_dock=True):
         try:
-            result = asyncio.run(self._charge_async(job_id, pose, timeout))
+            result = asyncio.run(self._charge_async(job_id, pose, timeout,
+                                                    approach, avoidance, coarse_dock))
             self._emit({"event": "charge_done", "job_id": job_id,
                         "ok": True, "result": _jsonable(result)})
         except Exception as exc:
@@ -215,10 +511,14 @@ class Worker:
         move.move_angle = float(angle)
         handle = self.nav.async_moveRelative(move)
         try:
-            return await asyncio.wait_for(handle.future, 45)
+            result = await asyncio.wait_for(handle.future, 45)
         except asyncio.TimeoutError:
             handle.cancel()
             raise TimeoutError("undock did not finish within 45s")
+        error = _task_error(result, "VMR undock")
+        if error:
+            raise RuntimeError(error)
+        return result
 
     def undock(self, args):
         distance = args.get("distance_m", 0.4)

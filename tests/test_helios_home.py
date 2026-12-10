@@ -80,8 +80,11 @@ class FakeClient:
             "age_ms": 10,
         }
 
-    def charge(self, x, y, theta, *, dock_type=None, timeout=900):
+    def charge(self, x, y, theta, *, dock_type=None, timeout=900,
+               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True):
         self.charged = (x, y, theta, dock_type, timeout)
+        self.avoidance = (stop_dist, slow_dist, approach)
+        self.coarse_dock = coarse_dock
         return self.job
 
     def cancel(self, job_id):
@@ -516,3 +519,203 @@ def test_restart_clears_stale_job(home):
     assert plugin._job is None
     assert plugin.dispatch("start", {})["state"] in ("ready", "unavailable")
     assert plugin._job is None
+
+
+def test_settled_stale_job_is_cleared_without_new_motion(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    settled = FakeJob()
+    settled.event = threading.Event()
+    settled.event.set()
+    plugin._job = {"action_id": "old", "job_id": "job-1",
+                   "cancel": threading.Event(), "response_sent": threading.Event(),
+                   "charge_job": settled}
+    result = plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert result["state"] == "running"
+    assert fake.charged is not None
+
+
+def test_task_error_rejects_failed_sdk_result():
+    from rokae.helios_home.vmr_worker import _task_error
+
+    ok = {"err_code": 0, "err_message": "", "data": {"result": 0}}
+    assert _task_error(ok, "VMR charge task") is None
+    assert _task_error({"err_code": 7, "err_message": "bad", "data": {"result": 0}},
+                       "VMR charge task") == "VMR charge task failed: err_code=7 bad"
+    assert _task_error({"err_code": 0, "err_message": "", "data": {"result": 3}},
+                       "VMR charge task") == "VMR charge task failed: result=3"
+    assert _task_error(None, "VMR charge task") is None
+
+
+def test_status_reports_capabilities(home):
+    plugin, fake, _, _ = home
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 10,
+        "capabilities": {"dock": False, "laser_2d": False, "obstacle_avoidance": True},
+    }
+    status = plugin.dispatch("status", {})
+    assert status["capabilities"]["dock"] is False
+    assert status["capabilities"]["laser_2d"] is False
+
+
+def test_worker_capabilities_handles_missing_modules():
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.dock = None
+    worker.charge_point_service = None
+    worker.obstacle_avoidance = None
+    worker.point_cloud = None
+    worker.laser_2d = None
+    caps = worker.capabilities()
+    assert caps["dock"] is False
+    assert caps["laser_2d"] is False
+    assert caps["charge_point_service"] is False
+
+
+def test_vmr_client_fail_all_releases_waiters():
+    import threading as _threading
+    from rokae.helios_home.vmr_client import ChargeJob, VmrClient
+
+    client = object.__new__(VmrClient)
+    client._lock = _threading.RLock()
+    client._error = None
+    client._ready = True
+    client._responses = {}
+    client._jobs = {}
+    client._socket = None
+    job = ChargeJob(client, "job-x")
+    client._jobs[job.job_id] = job
+    client._fail_all("worker died", None)
+    assert job.error == "worker died"
+    assert job.event.is_set()
+    with pytest.raises(RuntimeError, match="worker died"):
+        job.wait(0.1)
+
+
+def test_go_home_passes_avoidance_params(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.stop_dist = 0.4
+    plugin.slow_dist = 1.2
+    plugin.approach_first = True
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.avoidance == (0.4, 1.2, True)
+
+
+def test_worker_configure_avoidance_applies_distances():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Nav:
+        def __init__(self):
+            self.applied = []
+
+        def set_stop_dist(self, v):
+            self.applied.append(("stop", v))
+            return True
+
+        def set_slow_dist(self, v):
+            self.applied.append(("slow", v))
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    applied = worker._configure_avoidance(0.35, 0.8)
+    assert applied == {"stop_dist": True, "slow_dist": True}
+    assert worker.nav.applied == [("stop", 0.35), ("slow", 0.8)]
+    with pytest.raises(ValueError, match="stop_dist"):
+        worker._configure_avoidance(0, None)
+
+
+def test_worker_snapshot_reports_sensor_channels():
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.sensors = {"point_cloud": None, "obstacle": None,
+                      "virtual_obstacle_count": 0, "received_at": None}
+    worker.sensors_lock = __import__("threading").Lock()
+    # Two parallel rear-side walls of a dock corridor.
+    points = []
+    for i in range(12):
+        x = -0.15 - i * 0.08
+        points.append(type("P", (), {"x": x, "y": 0.35, "z": 0.0})())
+        points.append(type("P", (), {"x": x, "y": -0.35, "z": 0.0})())
+    worker._receive_point_cloud(type("C", (), {
+        "points": points, "timestamp_ns": 123, "location": -1})())
+    snap = worker._sensor_snapshot()
+    assert snap["point_cloud"]["points"] == 24
+    assert snap["point_cloud"]["alignment"] is not None
+    assert snap["virtual_obstacle_count"] == 0
+
+
+def test_dock_align_detects_lateral_offset_and_heading():
+    from rokae.helios_home import dock_align
+
+    # Corridor centred at y=0, robot at origin -> no correction needed.
+    straight = [(x, side, 0.0) for x in (-0.2 - i * 0.1 for i in range(10))
+                for side in (0.35, -0.35)]
+    aligned = dock_align.estimate_alignment(straight)
+    assert aligned is not None
+    assert abs(aligned["lateral"]) < 0.05
+    assert abs(aligned["heading_error"]) < 0.1
+    assert dock_align.reverse_correction(aligned) == pytest.approx(0.0, abs=0.1)
+
+    # Corridor shifted to +y: robot is left of centre -> steer accordingly.
+    shifted = [(x, side + 0.15, z) for x, side, z in straight]
+    off = dock_align.estimate_alignment(shifted)
+    assert off is not None
+    assert off["lateral"] > 0.05
+    assert dock_align.reverse_correction(off) != 0
+
+    # No structure -> no alignment.
+    assert dock_align.estimate_alignment([(-0.3, 0.1, 0)]) is None
+
+
+def test_rear_sector_filters_front_and_height():
+    from rokae.helios_home import dock_align
+
+    pts = [(-0.5, 0.2, 0.0), (0.5, 0.2, 0.0), (-0.5, 0.2, 1.5)]
+    selected = dock_align.rear_sector(pts)
+    assert len(selected) == 1
+    assert selected[0] == (-0.5, 0.2, 0.0)
+
+
+def test_worker_rejects_locations_without_timestamp():
+    from rokae.helios_home.vmr_worker import Worker
+    import threading
+
+    worker = object.__new__(Worker)
+    worker.latest = None
+    worker.latest_lock = threading.Lock()
+    worker._receive_location(type("I", (), {
+        "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
+        "status": 0, "timestamp_ns": 0})())
+    assert worker.latest is None
+    worker._receive_location(type("I", (), {
+        "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
+        "status": 0, "timestamp_ns": 12345})())
+    assert worker.latest["x"] == 1.0
+
+
+def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
+    from rokae.helios_home import vmr_client
+
+    calls = []
+
+    class DeadProcess:
+        def poll(self):
+            return 1
+
+    client = object.__new__(vmr_client.VmrClient)
+    client._lock = threading.RLock()
+    client._process = DeadProcess()
+    client._ready = True
+    client._error = None
+    monkeypatch.setattr(vmr_client.VmrClient, "restart",
+                        lambda self: calls.append("restart"))
+    client.ensure_alive()
+    assert calls == ["restart"]

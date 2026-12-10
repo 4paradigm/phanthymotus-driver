@@ -59,6 +59,10 @@ class HomeCard:
         self.min_confidence = float(config.get("min_localization_confidence", 0.5))
         self.max_age_ms = float(config.get("max_localization_age_ms", 2000))
         self.localization_statuses = set(config.get("localization_ok_statuses", [0]))
+        self.stop_dist = config.get("nav_stop_dist_m")
+        self.slow_dist = config.get("nav_slow_dist_m")
+        self.approach_first = bool(config.get("navigate_approach", True))
+        self.coarse_dock = bool(config.get("coarse_dock", True))
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
@@ -179,6 +183,8 @@ class HomeCard:
             pool.shutdown(wait=False, cancel_futures=True)
         self.client.close()
         self.store.close()
+        self._available = False
+        self._start_error = None
         return {"state": "idle"}
 
     def dispatch(self, action, args):
@@ -213,14 +219,41 @@ class HomeCard:
         return None
 
     def _require_available(self):
+        if not self._accepting:
+            raise RuntimeError("home card is stopped")
         if not self._available:
             raise RuntimeError(self._start_error or "VMR home backend is unavailable")
+        # A dead VMR worker must not leave the card permanently unavailable.
+        ensure_alive = getattr(self.client, "ensure_alive", None)
+        if callable(ensure_alive):
+            try:
+                ensure_alive()
+            except Exception as exc:
+                self._available = False
+                self._start_error = str(exc) or type(exc).__name__
+                raise RuntimeError(self._start_error) from exc
+
+    def _clear_stale_job_locked(self):
+        """Drop a job whose VMR future already settled but whose worker thread lagged."""
+        job = self._job
+        if job is None:
+            return
+        charge_job = job.get("charge_job")
+        if charge_job is None:
+            return
+        event = getattr(charge_job, "event", None)
+        if event is not None and event.is_set() and self._job is job:
+            self._job = None
 
     def _snapshot(self):
         self._require_available()
         return self.client.snapshot()
 
     def _status(self):
+        if not self._accepting:
+            return {"state": "stopped", "accepted": False,
+                    "active_job": self._job is not None,
+                    "charger": self.charger.snapshot() if self.charger is not None else None}
         try:
             snapshot = self._snapshot()
         except Exception as exc:
@@ -238,6 +271,7 @@ class HomeCard:
             "dock": dock,
             "charger": self.charger.snapshot() if self.charger is not None else None,
             "active_job": self._job is not None,
+            "capabilities": snapshot.get("capabilities"),
         }
 
     def _map_and_snapshot(self):
@@ -300,6 +334,7 @@ class HomeCard:
 
     def _require_no_active_job(self, action):
         with self._lock:
+            self._clear_stale_job_locked()
             if self._job is not None:
                 raise RuntimeError(
                     f"{action} rejected while a go_home task is active; cancel first")
@@ -352,6 +387,7 @@ class HomeCard:
         with self._lock:
             if not self._accepting:
                 raise RuntimeError("home card is stopped")
+            self._clear_stale_job_locked()
             if self._job is not None:
                 raise RuntimeError("another go_home action is active")
             job = {
@@ -361,15 +397,19 @@ class HomeCard:
                 "response_sent": threading.Event(),
                 "map_name": map_name,
                 "dock": dock,
+                "charge_job": None,
             }
             self._job = job
         try:
             charge_job = self.client.charge(
                 dock["x"], dock["y"], dock["theta"],
                 dock_type=dock_type, timeout=int(timeout),
+                stop_dist=self.stop_dist, slow_dist=self.slow_dist,
+                approach=self.approach_first, coarse_dock=self.coarse_dock,
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id
+                job["charge_job"] = charge_job
                 cancelled = job["cancel"].is_set()
             if cancelled:
                 try:

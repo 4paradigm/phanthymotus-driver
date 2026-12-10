@@ -52,14 +52,65 @@ class VmrClient:
         self._pending_events = {}
         self._ready = False
         self._error = None
+        self._watchdog = None
 
     @property
     def installed(self):
         return self.python.is_file() and self.lib.is_dir()
 
+    @property
+    def healthy(self):
+        """True only when the worker process is alive and the channel is usable."""
+        with self._lock:
+            return bool(
+                self._process is not None
+                and self._process.poll() is None
+                and self._ready
+                and not self._error
+            )
+
+    def ensure_alive(self):
+        """Restart the worker if it died, so callers never use a stale channel."""
+        if not self.healthy:
+            self.restart()
+
+    def restart(self):
+        self.close()
+        self.start()
+
+    def _fail_all(self, message, sock=None):
+        """Fail every pending request/job so waiters never hang on a dead worker."""
+        error = str(message) or "VMR worker failed"
+        with self._lock:
+            if sock is not None and self._socket is not sock:
+                return
+            if self._error is None:
+                self._error = error
+            self._ready = False
+            for waiter in self._responses.values():
+                waiter[1] = {"error": error}
+                waiter[0].set()
+            self._responses.clear()
+            for job in self._jobs.values():
+                if not job.error:
+                    job.error = error
+                job.event.set()
+            self._jobs.clear()
+
+    def _watchdog_loop(self, process):
+        while True:
+            with self._lock:
+                if self._process is not process:
+                    return
+            if process.poll() is not None:
+                self._fail_all("VMR worker exited unexpectedly")
+                return
+            time.sleep(0.2)
+
     def start(self):
         with self._lock:
-            if self._process is not None:
+            if (self._process is not None and self._process.poll() is None
+                    and self._ready and not self._error):
                 return
             if not self.installed:
                 raise VmrUnavailable(f"VMR runtime is not installed under {self.python.parents[1]}")
@@ -89,6 +140,10 @@ class VmrClient:
                 self._reader = threading.Thread(target=self._read_loop,
                                                 name="helios-home-vmr", daemon=True)
                 self._reader.start()
+                self._watchdog = threading.Thread(target=self._watchdog_loop,
+                                                  args=(self._process,),
+                                                  name="helios-home-vmr-watchdog", daemon=True)
+                self._watchdog.start()
             except BaseException:
                 parent.close()
                 raise
@@ -103,8 +158,10 @@ class VmrClient:
             time.sleep(0.05)
 
     def _read_loop(self):
+        with self._lock:
+            sock = self._socket
         try:
-            with self._socket.makefile("r", encoding="utf-8") as stream:
+            with sock.makefile("r", encoding="utf-8") as stream:
                 for line in stream:
                     try:
                         message = json.loads(line)
@@ -131,16 +188,10 @@ class VmrClient:
                             else:
                                 self._finish_job(job, message)
         except Exception as exc:
-            with self._lock:
-                self._error = str(exc) or type(exc).__name__
-                for waiter in self._responses.values():
-                    waiter[1] = {"error": self._error}
-                    waiter[0].set()
-                self._responses.clear()
-                for job in self._jobs.values():
-                    job.error = self._error
-                    job.event.set()
-                self._jobs.clear()
+            self._fail_all(str(exc) or type(exc).__name__, sock)
+        finally:
+            # A clean EOF means the worker exited; never leave jobs pending.
+            self._fail_all("VMR worker closed the connection", sock)
 
     def _finish_job(self, job, message):
         if message.get("ok") is True:
@@ -154,6 +205,9 @@ class VmrClient:
         with self._lock:
             if self._process is None or self._error:
                 raise VmrUnavailable(self._error or "VMR worker is not running")
+            if self._process.poll() is not None:
+                self._error = "VMR worker exited unexpectedly"
+                raise VmrUnavailable(self._error)
             self._serial += 1
             request_id = self._serial
             waiter = [threading.Event(), None]
@@ -189,10 +243,16 @@ class VmrClient:
     def relay(self, state):
         return self._request("relay", {"state": bool(state)})
 
-    def charge(self, x, y, theta, *, dock_type=None, timeout=900):
-        args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout}
+    def charge(self, x, y, theta, *, dock_type=None, timeout=900,
+               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True):
+        args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout,
+                "approach": bool(approach), "coarse_dock": bool(coarse_dock)}
         if dock_type is not None:
             args["dock_type"] = int(dock_type)
+        if stop_dist is not None:
+            args["stop_dist"] = float(stop_dist)
+        if slow_dist is not None:
+            args["slow_dist"] = float(slow_dist)
         response = self._request("charge", args, timeout=10)
         job = ChargeJob(self, response["job_id"])
         with self._lock:
@@ -217,8 +277,12 @@ class VmrClient:
     def close(self):
         with self._lock:
             process = self._process
+            sock = self._socket
             self._process = None
             self._ready = False
+        # Intentional shutdown still has to release every waiter/job.
+        self._fail_all("VMR worker stopped", sock)
+        with self._lock:
             if self._socket is not None:
                 try:
                     self._socket.close()
