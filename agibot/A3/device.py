@@ -194,6 +194,9 @@ def _check_joint_limits(joints: dict, limits: dict):
         _clamp(value, low, high, name)
 ARM_COMMAND_RATE_HZ = 100.0          # docs: 100 Hz, gap <= 30 ms
 ARM_MAX_VELOCITY = 4.0               # docs: joint velocity must be <= 4 rad/s
+ARM_COMMAND_TOPIC = "/motion/control/arm_joint_command"
+TELEOP_ARM_FEEDBACK_MAX_NS = 150_000_000
+TELEOP_ESTOP_FEEDBACK_MAX_NS = 500_000_000
 
 # Waist (docs §7.1.7): pitch/yaw in rad, height in m.
 WAIST_LIMITS = {
@@ -724,6 +727,10 @@ class A3Nodes:
         self.streams = {}
         self._joint_cache = {}
         self._joint_cache_lock = threading.RLock()
+        self._arm_received_at = None
+        self._teleop_emergency = None
+        teleop_enabled = bool(config.get("plugins", {}).get("teleop_control", {}).get("enabled"))
+        self._arm_command_lock = threading.Lock() if teleop_enabled else None
         # Joint feedback can be high-rate. Give it a separate mutually
         # exclusive group so it cannot serialize IMU/BMS/estop callbacks on
         # the robot executor's default group.
@@ -816,6 +823,8 @@ class A3Nodes:
                 if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
                     with self._joint_cache_lock:
                         self._joint_cache[key] = jsonable(msg)
+                        if key == "arm_state":
+                            self._arm_received_at = time.monotonic_ns()
                         self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
@@ -1048,7 +1057,17 @@ class A3Nodes:
             self.face_play_pub = None
             print("[warn] ros2_plugin_proto not importable — loco/waist_control/face_play "
                   "command publishers withheld (install the AimDK dev-kit prebuilt)")
-        self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
+        arm_qos = 10
+        if teleop_enabled:
+            from rclpy.duration import Duration
+
+            # 连续控臂只保留最新目标，避免接收端在恢复后执行积压的旧命令。
+            arm_qos = QoSProfile(depth=1, lifespan=Duration(nanoseconds=30_000_000))
+            # Discovery Server 可能只向客户端通报与本机订阅匹配的发布者。
+            # 只观察命令主题的端点，让独占检查能看见其他写入端。
+            observer_qos = QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+            self.robot.create_subscription(JointState, ARM_COMMAND_TOPIC, lambda _msg: None, observer_qos)
+        self.arm_command_pub = self.robot.create_publisher(JointState, ARM_COMMAND_TOPIC, arm_qos)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
         self.hand_command_pub = self.robot.create_publisher(JointState, "/motion/control/hand_joint_command", 10)
 
@@ -1556,6 +1575,14 @@ class A3Nodes:
         velocity/effort must be zero. A single dispatch call therefore repeats
         the same frame for the requested hold window on a background thread.
         """
+        release = None
+        if pub_attr == "arm_command_pub" and self._arm_command_lock is not None:
+            if not self._arm_command_lock.acquire(blocking=False):
+                raise RuntimeError("双臂已有遥操会话或关节命令正在执行")
+            release = self._arm_command_lock.release
+        self._publish_joint_command(pub_attr, positions, duration_ms, frame_id, release)
+
+    def _publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id="", release=None):
         publisher = getattr(self, pub_attr)
         JointState = self._JointState
 
@@ -1575,20 +1602,82 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
-        publisher.publish(frame())
-        if duration_ms:
-            total = max(int(duration_ms), 0)
-
-            def hold():
+        def hold(total):
+            try:
                 deadline = time.monotonic() + total / 1000.0
                 while time.monotonic() < deadline:
                     time.sleep(0.01)
-                    try:
-                        publisher.publish(frame())
-                    except Exception:
-                        break
+                    publisher.publish(frame())
+            except Exception:
+                pass
+            finally:
+                if release is not None:
+                    release()
 
-            threading.Thread(target=hold, daemon=True).start()
+        started = False
+        try:
+            publisher.publish(frame())
+            if duration_ms:
+                total = max(int(duration_ms), 0)
+                threading.Thread(target=hold, args=(total,), daemon=True).start()
+                started = True
+        finally:
+            if release is not None and not started:
+                release()
+
+    def claim_teleop_arms(self):
+        if self._arm_command_lock is None:
+            raise RuntimeError("双臂实时遥操未启用")
+        if not self._arm_command_lock.acquire(blocking=False):
+            raise RuntimeError("双臂已有遥操会话或关节命令正在执行")
+
+    def release_teleop_arms(self):
+        self._arm_command_lock.release()
+
+    def teleop_guard(self):
+        info = _mc_info(self.rpc, timeout=0.08)
+        if info["action"] != "MOTION" or info["status"] != "RUNNING":
+            return "robot_not_in_motion"
+        local_endpoint = self.robot.get_name(), self.robot.get_namespace()
+        publishers = self.robot.get_publishers_info_by_topic(ARM_COMMAND_TOPIC)
+        if (len(publishers) != 1
+                or (publishers[0].node_name, publishers[0].node_namespace) != local_endpoint):
+            return "arm_command_channel_not_exclusive"
+        subscribers = self.robot.get_subscriptions_info_by_topic(ARM_COMMAND_TOPIC)
+        if (self.arm_command_pub.get_subscription_count() <= 1
+                or not any((item.node_name, item.node_namespace) != local_endpoint for item in subscribers)):
+            return "arm_command_subscriber_missing"
+        return None
+
+    def teleop_joint_feedback(self):
+        with self._joint_cache_lock:
+            arm = self._joint_cache.get("arm_state", {})
+            received_at = self._arm_received_at
+        if received_at is None or time.monotonic_ns() - received_at >= TELEOP_ARM_FEEDBACK_MAX_NS:
+            raise ValueError("arm_feedback_stale")
+        names, positions = arm.get("name", ()), arm.get("position", ())
+        if len(names) != len(positions) or len(set(names)) != len(names):
+            raise ValueError("invalid_arm_feedback")
+        by_name = dict(zip(names, positions))
+        if any(name not in by_name for joints in ARM_JOINTS.values() for name in joints):
+            raise ValueError("incomplete_arm_feedback")
+        feedback = {side: tuple(float(by_name[name]) for name in joints)
+                    for side, joints in ARM_JOINTS.items()}
+        if not all(math.isfinite(value) for values in feedback.values() for value in values):
+            raise ValueError("non_finite_arm_feedback")
+        return feedback
+
+    def publish_teleop_arms(self, positions):
+        with self.lock:
+            emergency = self._teleop_emergency
+        if emergency is None or time.monotonic_ns() - emergency[0] >= TELEOP_ESTOP_FEEDBACK_MAX_NS:
+            raise ValueError("estop_feedback_stale")
+        if emergency[1]:
+            raise ValueError("emergency_stop_active")
+        if tuple(positions) != tuple(ARM_JOINTS["left"] + ARM_JOINTS["right"]):
+            raise ValueError("incomplete_arm_command")
+        _check_joint_limits(positions, ARM_JOINT_LIMITS)
+        self._publish_joint_command("arm_command_pub", positions)
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -1626,8 +1715,16 @@ class A3Nodes:
         try:
             channel.ParseFromString(self._wrapper_bytes(msg))
         except Exception:
+            with self.lock:
+                self._teleop_emergency = None
             self._log_pb_decode_failure("estop", msg)
             return self._wrapper_json(msg)
+        with self.lock:
+            if channel.HasField("data"):
+                active = any(value is True for _, value in channel.data.ListFields())
+                self._teleop_emergency = (time.monotonic_ns(), active)
+            else:
+                self._teleop_emergency = None
         return self._protobuf_flat_json(channel)
 
     def _log_pb_decode_failure(self, key, msg):
@@ -6167,6 +6264,23 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
+    if enabled("teleop_control"):
+        from teleop_control import TeleopControlPlugin
+        from teleop_motion import ArmFollower
+
+        def motion_factory():
+            try:
+                from teleop_kinematics import DualArmKinematics
+            except ImportError as error:
+                raise RuntimeError("双臂运动学需要镜像中的 NumPy") from error
+            model_path = Path(__file__).parent / "resource" / "a3_ultra.urdf"
+            limits = {joint: _joint_limit(joint, ARM_JOINT_LIMITS)
+                      for joints in ARM_JOINTS.values() for joint in joints}
+            return ArmFollower(DualArmKinematics(model_path, ARM_JOINTS, limits), ARM_JOINTS, nodes)
+
+        plugins["teleop_control"] = TeleopControlPlugin(
+            nodes.core, nodes._String, namespace, motion_factory=motion_factory,
+        )
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)

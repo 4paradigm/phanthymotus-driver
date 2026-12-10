@@ -68,6 +68,8 @@ plugins:
     enabled: true
   estop:
     enabled: true
+  teleop_control:
+    enabled: true
   vision_capture:
     enabled: true
     # 拍照/录像卡（胸前 D457 RGB）：照片存 photos/（JPEG），录像存 videos/

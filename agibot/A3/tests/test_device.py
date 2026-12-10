@@ -120,10 +120,11 @@ class FakeNode:
 
 
 class FakeQoSProfile:
-    def __init__(self, depth=10, reliability=None, durability=None):
+    def __init__(self, depth=10, reliability=None, durability=None, lifespan=None):
         self.depth = depth
         self.reliability = reliability
         self.durability = durability
+        self.lifespan = lifespan
 
 
 class FakeQoSReliabilityPolicy:
@@ -166,6 +167,7 @@ def _install_ros_stubs():
     rclpy = module("rclpy")
     module("rclpy.node", Node=FakeNode)
     module("rclpy.qos", QoSProfile=FakeQoSProfile, QoSReliabilityPolicy=FakeQoSReliabilityPolicy)
+    module("rclpy.duration", Duration=types.SimpleNamespace)
     rclpy.node = sys.modules["rclpy.node"]
     rclpy.qos = sys.modules["rclpy.qos"]
 
@@ -234,6 +236,7 @@ FULL_PLUGINS = {
     "skill_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
+    "teleop_control": {"enabled": True},
 }
 
 
@@ -349,6 +352,19 @@ def run_concurrently(fn_a, fn_b):
 # ---------------------------------------------------------------------------
 
 class ToolInventoryTests(unittest.TestCase):
+    def test_teleop_control_registers_with_real_bundle_factory(self):
+        config = {
+            "plugins": {"teleop_control": {"enabled": True}},
+        }
+        plugins, _ = build_bundle_plugins(config)
+        card = find_plugin(plugins, "teleop_control")
+        card.start()
+        self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertEqual(
+            card.get_tool()["topic_out"][0]["topic"],
+            "/test_ns/teleop_control/state",
+        )
+
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]
