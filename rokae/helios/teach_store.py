@@ -99,11 +99,6 @@ class TeachStore:
         return {"side": side, "deleted": name, "kind": kind}
 
     @contextmanager
-    def recording(self, side, name):
-        with self._recording_batches(side, name) as write:
-            yield lambda t, angles: write([(t, angles)])
-
-    @contextmanager
     def buffered_recording(self, side, name):
         frames = queue.Queue(maxsize=1024)
         closing_writer = threading.Event()

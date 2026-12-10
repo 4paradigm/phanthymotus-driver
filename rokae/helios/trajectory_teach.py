@@ -58,12 +58,9 @@ class TrajectoryTeach(TeachingCard):
         return tool(self.PREFIX, "actuator", "Helios 单臂拖动轨迹录制、预览、回起点及节奏回放。", schema)
 
     def dispatch(self, action, args):
-        if action in (self.PREFIX, "info"):
-            return self.get_tool()
-        if action in ("start", "config"):
-            return {"state": "ready" if action == "start" else "configured"}
-        if action == "status":
-            return self.status()
+        common = self._common_dispatch(action)
+        if common is not None:
+            return common
         if action == "pause":
             with self.lock:
                 if not self.allowed_rates or self.result["state"] not in ("playing", "pausing"):

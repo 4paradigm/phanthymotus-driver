@@ -62,7 +62,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move/arm-teach MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move/point2point_teach/trajectory_teach MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         bundle.stop_all()

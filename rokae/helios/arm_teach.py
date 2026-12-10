@@ -232,13 +232,22 @@ class TeachingCard:
                            "on_interrupt_motion": {"action": "stop_motion"}, "on_interrupt_all": {"action": "stop_motion"}}})
         return schema
 
+    def _common_dispatch(self, action):
+        if action in (self.PREFIX, "info"):
+            return self.get_tool()
+        if action in ("start", "config"):
+            return {"state": "ready" if action == "start" else "configured"}
+        if action == "status":
+            return self.status()
+        return None
+
 
 class ArmTeach(TeachingCard):
     PREFIX = "point2point_teach"
 
     def get_tool(self):
         props = {
-            "side": {"type": "string", "enum": ["left", "right"], "description": "选择单臂"},
+            "side": {"type": "string", "enum": list(PART), "description": "选择单臂"},
             "confirm": {"type": "boolean", "enum": [False, True], "default": False,
                         "description": "确认本次进入单臂拖动或开始回放"},
             "kind": {"type": "string", "enum": ["point", "sequence"], "default": "point"},
@@ -260,14 +269,9 @@ class ArmTeach(TeachingCard):
         return {"state": "drag_ended"}
 
     def dispatch(self, action, args):
-        if action in (self.PREFIX, "info"):
-            return self.get_tool()
-        if action == "start":
-            return {"state": "ready"}
-        if action == "config":
-            return {"state": "configured"}
-        if action == "status":
-            return self.status()
+        common = self._common_dispatch(action)
+        if common is not None:
+            return common
         if action in ("end_drag", "stop_motion", "stop"):
             return self.end(expected="begin_drag" if action == "end_drag" else None)
         if action not in ACTIONS:

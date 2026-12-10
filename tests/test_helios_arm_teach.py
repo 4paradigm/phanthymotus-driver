@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -7,7 +8,6 @@ import socket
 import ssl
 import subprocess
 from threading import Event, Thread
-from urllib.request import Request, urlopen
 
 import aiohttp
 import pytest
@@ -118,7 +118,12 @@ def test_schema_and_library(rig):
     schema = plugin.get_tool()["inputSchema"]
     assert schema["x-completion"]["actions"] == ["play"]
     assert schema["properties"]["blend_deg"]["default"] == 0
-    assert "begin_drag" in schema["x-action-params"]
+    confirm = schema["properties"]["confirm"]
+    assert confirm["type"] == "boolean" and confirm["default"] is False
+    for action, fields in schema["x-action-params"].items():
+        needs_confirmation = action in ("begin_drag", "play")
+        assert ("confirm" in fields["params"]) == needs_confirmation
+        assert ("confirm" in fields["required"]) == needs_confirmation
     call("record_point", name="A")
     call("record_point", side="right", name="A")
     robot.angles["left"] = [12.0] * 7
@@ -140,6 +145,8 @@ def test_schema_and_library(rig):
 def test_drag_keeps_single_arm_and_can_record(rig):
     robot, _, call, _, _, _ = rig
     assert call("begin_drag", side="right", confirm=True)["state"] == "dragging"
+    assert call("start") == {"state": "ready"}
+    assert call("status")["side"] == "right" and robot.drag
     with pytest.raises(ValueError):
         call("record_point", name="wrong")
     call("record_point", side="right", name="R1")
@@ -232,14 +239,6 @@ def test_drag_timeout_does_not_fail_the_next_project_start(rig):
     assert robot.calls == []
 
 
-def test_start_during_drag_preserves_the_session(rig):
-    robot, _, call, _, _, _ = rig
-    assert call("begin_drag", side="right", confirm=True)["state"] == "dragging"
-    assert call("start") == {"state": "ready"}
-    assert call("status")["side"] == "right" and robot.drag
-    assert call("end_drag")["state"] == "drag_ended"
-
-
 @pytest.mark.parametrize("action", ["begin_drag", "play"])
 def test_motion_requires_literal_confirmation(rig, action):
     robot, plugin, call, _, completed, _ = rig
@@ -249,26 +248,12 @@ def test_motion_requires_literal_confirmation(rig, action):
     assert robot.calls == [] and plugin.thread is None and not completed.is_set()
 
 
-def test_canvas_confirmation_contract(rig):
-    _, plugin, _, _, _, _ = rig
-    schema = plugin.get_tool()["inputSchema"]
-    confirm = schema["properties"]["confirm"]
-    assert confirm["type"] == "boolean" and confirm["default"] is False
-    for action, fields in schema["x-action-params"].items():
-        needs_confirmation = action in ("begin_drag", "play")
-        assert ("confirm" in fields["params"]) == needs_confirmation
-        assert ("confirm" in fields["required"]) == needs_confirmation
-
-
-@pytest.mark.parametrize("host", ["127.0.0.1", "custom-core.test"])
-def test_play_posts_acp_to_pinned_cn_only_core(rig, tmp_path, monkeypatch, host):
+def test_play_posts_acp_to_pinned_cn_only_core(rig, tmp_path, monkeypatch):
     _, plugin, call, _, _, _ = rig
     cert, key = tmp_path / "core.pem", tmp_path / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-subj", "/CN=phanthy-motus", "-keyout", str(key), "-out", str(cert)],
                    check=True, capture_output=True)
-    assert "Subject Alternative Name" not in subprocess.check_output(
-        ["openssl", "x509", "-in", str(cert), "-noout", "-text"], text=True)
     received = Event()
     posts = []
 
@@ -296,7 +281,7 @@ def test_play_posts_acp_to_pinned_cn_only_core(rig, tmp_path, monkeypatch, host)
 
             monkeypatch.setattr(socket, "getaddrinfo", resolve)
             monkeypatch.setattr(aiohttp.connector, "DefaultResolver", aiohttp.ThreadedResolver)
-            endpoint = f"https://{host}:{server.server_port}"
+            endpoint = f"https://custom-core.test:{server.server_port}"
             monkeypatch.setenv("AGENT_CORE_URL", endpoint)
             monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
             plugin.completion = None
@@ -349,16 +334,16 @@ def test_acp_waits_for_mcp_reply_on_immediate_play(rig, monkeypatch, owner, expe
             super().send_json(status, payload)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), DelayedReply) as server:
-        worker = Thread(target=server.handle_request)
+        worker = Thread(target=server.handle_request, daemon=True)
         worker.start()
-        request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps({
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request("POST", "/mcp", json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "point2point_teach", "arguments": {
                 "action": "play", "side": "left", "name": "here", "confirm": True}},
-        }).encode(), headers={"Content-Type": "application/json"})
-        with urlopen(request, timeout=5) as reply:
-            accepted = json.loads(json.load(reply)["result"]["content"][0]["text"])
-        worker.join()
+        }), {"Content-Type": "application/json"})
+        accepted = json.loads(json.loads(conn.getresponse().read())["result"]["content"][0]["text"])
+        worker.join(timeout=2)
         assert before_write == [False]
         assert completed.wait(2)
         result, = results

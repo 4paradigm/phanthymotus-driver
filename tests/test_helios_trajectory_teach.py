@@ -5,6 +5,8 @@ import json
 import math
 import sqlite3
 import struct
+import subprocess
+import sys
 from threading import Event, Lock
 import time
 from types import SimpleNamespace
@@ -12,11 +14,12 @@ from types import SimpleNamespace
 import pytest
 
 from common.vendor_runtime import DriverBundle, marked_strings
+from rokae.helios import teach_servo
 from rokae.helios.arm_teach import ArmTeach
 from rokae.helios.teach_inex import JOINT, PLAN, TOPICS, TeachSession
 from rokae.helios.teach_servo import decode_reply, serve, servo_velocity_limits
 from rokae.helios.teach_store import TeachStore
-from rokae.helios.teach_tracking import SCOPE, ServoTracking
+from rokae.helios.teach_tracking import SCOPE, RecordingFrames, ServoTracking
 from rokae.helios.trajectory_data import Trajectory, trim_edges
 from rokae.helios.trajectory_teach import TrajectoryTeach
 from test_helios_arm_teach import Robot, Wire
@@ -29,6 +32,58 @@ def pose(value):
 def channel_catalog():
     return [{"name": f"state.joint.{side}_arm.jnt_pos_fb_{i}", "id": j*7+i+1}
             for j, side in enumerate(("left", "right")) for i in range(7)]
+
+
+def wait_for_state(call, state="playing"):
+    deadline = time.monotonic() + 2
+    while call("status")["state"] != state:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+def run_servo_serve(monkeypatch, tmp_path, commands, *, publish_rc=0, publish_delay_ns=0,
+                    watchdog_after_packet=False, expect=None, clock_ns=1_000_000_000):
+    wire = SimpleNamespace(
+        FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
+        FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
+        FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_MODE_SERVO_J=4, PLAN_SERVO_CMD_J=0,
+    )
+    calls, packets = [], []
+    clock = [clock_ns]
+
+    def rpc(name, data, timeout):
+        calls.append((name, data))
+        if name == "robot/get_soft_limits":
+            return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0, 0, 7, *pose(-90), *pose(90), 0)
+        if name == "plan/get_servo_tune":
+            return 0, struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
+        if name == "robot/set_mode":
+            return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0, 0, 0)
+        return 0, struct.pack(wire.FMT_MOTION_REP, 0, 0, 0, 0, 0) + bytes(4)
+
+    def publish(channel, data):
+        packets.append((channel, data))
+        clock[0] += publish_delay_ns
+        return publish_rc
+
+    client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None,
+                             call_rpc=rpc, spin_once=lambda: None, publish=publish)
+    params = tmp_path / "motion_params.yaml"
+    params.write_text("left_arm_joint_max_vel_deg_s: [1,1,1,1,1,1,1]\n"
+                      "right_arm_joint_max_vel_deg_s: [40,40,70,80,60,60,60]\n")
+    monkeypatch.setattr(teach_servo.time, "monotonic_ns", lambda: clock[0])
+    monkeypatch.setattr(teach_servo.time, "sleep", lambda _: None)
+    monkeypatch.setattr(teach_servo.sys, "stdin", io.StringIO("".join(json.dumps(x) + "\n" for x in commands)))
+    monkeypatch.setattr(teach_servo.select, "select",
+                        lambda *args: ([1] if not watchdog_after_packet or not packets else [], [], []))
+    out = io.StringIO()
+    if expect is not None:
+        with pytest.raises(**expect):
+            serve(client, wire, 2, params, reply_stream=out)
+    else:
+        serve(client, wire, 2, params, reply_stream=out)
+    lines = [json.loads(line) for line in out.getvalue().splitlines()]
+    return wire, calls, packets, lines
 
 
 class SimWire(Wire):
@@ -278,51 +333,23 @@ def test_failed_or_cancelled_playback(rig, failure):
 
 
 @pytest.mark.parametrize("command", ["eof", "watchdog", "disown", "halt", "invalid"])
-def test_native_selected_arm_wire_and_shutdown(monkeypatch, tmp_path, capsys, command):
-    from rokae.helios import teach_servo
-    wire = SimpleNamespace(FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
-                           FMT_GET_MOTION_REP="<III4x42di4x", FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
-                           FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_MODE_SERVO_J=4, PLAN_SERVO_CMD_J=0)
-    calls, packets = [], []
-    def rpc(name, data, timeout):
-        calls.append((name, data))
-        if name == "robot/get_soft_limits":
-            return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0,0,7,*pose(-90),*pose(90),0)
-        if name == "plan/get_servo_tune":
-            return 0, struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
-        if name == "robot/get_motion_limits":
-            return 0, struct.pack(wire.FMT_GET_MOTION_REP, 0,0,7,*([2]*42),0)
-        if name == "robot/set_mode":
-            return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0,0,0)
-        return 0, struct.pack(wire.FMT_MOTION_REP, 0,0,0,0,0) + bytes(4)
-    def publish(channel, data):
-        packets.append((channel, data))
-        return 0
-    client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None, call_rpc=rpc,
-                             spin_once=lambda: None, publish=publish)
-    params = tmp_path / "motion_params.yaml"
-    params.write_text("left_arm_joint_max_vel_deg_s: [1,1,1,1,1,1,1]\n"
-                      "right_arm_joint_max_vel_deg_s: [40,40,70,80,60,60,60]\n")
+def test_native_selected_arm_wire_and_shutdown(monkeypatch, tmp_path, command):
     values = ["start", pose(5)]
     if command == "invalid":
         values.append(pose(99))
     elif command in ("disown", "halt"):
         values.append(command)
-    monkeypatch.setattr(teach_servo.sys, "stdin", io.StringIO("".join(json.dumps(x)+"\n" for x in values)))
-    monkeypatch.setattr(teach_servo.select, "select", lambda *args: ([1] if command != "watchdog" or not packets else [], [], []))
-    if command in ("watchdog", "invalid"):
-        with pytest.raises((TimeoutError, ValueError)):
-            serve(client, wire, 2, params)
-    else:
-        serve(client, wire, 2, params)
-    assert json.loads(capsys.readouterr().out.splitlines()[0])["velocity_deg_s"] == [40,40,70,75,60,60,60]
-    assert calls[:3] == [("robot/get_soft_limits", struct.pack("<I",2)),
-                         ("plan/get_servo_tune", struct.pack("<I",2)),
-                         ("robot/set_mode", struct.pack("<IIQ",2,4,0))]
-    assert calls[3:] == ([] if command == "disown" else [("robot/halt", struct.pack("<II",2,0))])
+    expect = {"expected_exception": (TimeoutError, ValueError)} if command in ("watchdog", "invalid") else None
+    wire, calls, packets, lines = run_servo_serve(
+        monkeypatch, tmp_path, values, watchdog_after_packet=(command == "watchdog"), expect=expect)
+    assert lines[0]["velocity_deg_s"] == [40, 40, 70, 75, 60, 60, 60]
+    assert calls[:3] == [("robot/get_soft_limits", struct.pack("<I", 2)),
+                         ("plan/get_servo_tune", struct.pack("<I", 2)),
+                         ("robot/set_mode", struct.pack("<IIQ", 2, 4, 0))]
+    assert calls[3:] == ([] if command == "disown" else [("robot/halt", struct.pack("<II", 2, 0))])
     [(topic, buf)] = packets
     decoded = struct.unpack(wire.FMT_SERVO_CMD, buf)
-    assert topic == "plan/servo_cmd" and decoded[:4] == (1,2,0,0)
+    assert topic == "plan/servo_cmd" and decoded[:4] == (1, 2, 0, 0)
     assert list(decoded[16:23]) == pose(5) and decoded[-3] == .01
 
 
@@ -343,10 +370,7 @@ def test_interrupt_during_servoj(rig, end):
     robot, card, _, call, done, results = rig
     card.store.save_trajectory("left", "demo", [(0, pose(1)), (1, pose(9))])
     call("play", confirm=True)
-    deadline = time.monotonic() + 2
-    while call("status")["state"] != "playing":
-        assert time.monotonic() < deadline
-        time.sleep(.005)
+    wait_for_state(call)
     if end == "stop":
         call("stop_motion")
     elif end == "takeover":
@@ -362,6 +386,12 @@ def test_interrupt_during_servoj(rig, end):
 
 def test_failed_recording_restores_profile_and_preserves_partial_data(rig):
     robot, card, _, call, _, _ = rig
+    robot.missing_axis = True
+    refused = call("start_recording", confirm=True)
+    assert refused["state"] == "error" and "jnt_pos_fb_2" in refused["message"]
+    assert not any(m == "robot/set_motion_profile" for m, _ in robot.calls)
+    assert not call("list")["trajectories"]
+    robot.missing_axis = False
     call("start_recording", confirm=True)
     robot.angles["left"] = pose(8)
     robot.powered = 0
@@ -408,13 +438,10 @@ def test_bad_sdk_stop_ack_uses_confirmed_hmi_stop(rig, primary_failure):
         assert results[0]["state"] == "completed"
 
 
-@pytest.mark.parametrize("payload", [b"", bytes(16), bytes(19)])
-def test_short_native_motion_reply_is_not_a_stop_ack(payload):
-    with pytest.raises(RuntimeError, match="robot/halt"):
-        decode_reply("robot/halt", "<IIIII", payload)
-
-
-def test_extended_halt_reply_preserves_rejection():
+def test_decode_reply_prefix_and_truncation():
+    for payload in (b"", bytes(16), bytes(19)):
+        with pytest.raises(RuntimeError, match="robot/halt"):
+            decode_reply("robot/halt", "<IIIII", payload)
     reply = struct.pack("<IIIII", 4, 1, 1, 9, 0) + bytes(8)
     assert decode_reply("robot/halt", "<IIIII", reply)[2:4] == (1, 9)
 
@@ -445,25 +472,22 @@ def test_tracking_matches_each_sample_to_held_target_and_checks_transients():
         fb.position(1.17)
 
 
-def test_tracking_repeated_packet_cannot_keep_a_missing_axis_fresh():
+def test_tracking_stale_axis_and_clock_guards():
     fb = ServoTracking("left", channel_catalog(), range(1, 15))
     events = [{"channel_id": i, "t_us": 1_000_000, "value": 0} for i in range(1, 8)]
     fb.ingest(events, 1.01)
     fb.position(1.02)
     fb.begin()
     fb.ingest(events, 1.18)
-    fb.ingest([dict(e,t_us=1_195_000) for e in events if e["channel_id"] != 3], 1.20)
+    fb.ingest([dict(e, t_us=1_195_000) for e in events if e["channel_id"] != 3], 1.20)
     with pytest.raises(TimeoutError, match="J3.*过期"):
         fb.position(1.201)
-
-
-@pytest.mark.parametrize("stamp", [999_000, 1_100_000, 0])
-def test_tracking_rejects_invalid_device_clock(stamp):
-    fb = ServoTracking("left", channel_catalog(), range(1, 15))
-    fb.ingest([{"channel_id": 1, "t_us": 1_000_000, "value": 0}], 1.01)
-    fb.ingest([{"channel_id": 1, "t_us": stamp, "value": 0}], 1.02)
-    with pytest.raises(RuntimeError, match="J1"):
-        fb.position(1.03)
+    for bad_stamp in (999_000, 1_100_000, 0):
+        clock_fb = ServoTracking("left", channel_catalog(), range(1, 15))
+        clock_fb.ingest([{"channel_id": 1, "t_us": 1_000_000, "value": 0}], 1.01)
+        clock_fb.ingest([{"channel_id": 1, "t_us": bad_stamp, "value": 0}], 1.02)
+        with pytest.raises(RuntimeError, match="J1"):
+            clock_fb.position(1.03)
 
 
 @pytest.mark.parametrize("failure", ["missing", "stale"])
@@ -488,10 +512,7 @@ def test_live_rate_and_resume_from_paused_sample(rig, moved):
     robot, card, bundle, call, done, results = rig
     card.store.save_trajectory("left", "demo", [(0, pose(1)), (1.4, pose(8))])
     started = call("play", confirm=True)
-    deadline = time.monotonic() + 2
-    while call("status")["state"] != "playing":
-        assert time.monotonic() < deadline
-        time.sleep(.005)
+    wait_for_state(call)
     with pytest.raises(ValueError, match="confirm"):
         call("set_rate", rate="2x")
     assert call("set_rate", rate="1.5x", confirm=True)["rate"] == "1.5x"
@@ -520,8 +541,6 @@ def test_live_rate_and_resume_from_paused_sample(rig, moved):
 
 
 def test_draft_after_process_interruption_is_readable(tmp_path):
-    import subprocess
-    import sys
     database = tmp_path / "points.db"
     script = """
 import os,sys,time
@@ -553,10 +572,7 @@ def test_rate_request_over_limit_keeps_previous_rate_and_stop_clears_pause(rig):
     robot.velocity_limit = 6
     card.store.save_trajectory("left", "demo", [(0, pose(1)), (1.6, pose(9))])
     call("play", confirm=True)
-    deadline = time.monotonic() + 2
-    while call("status")["state"] != "playing":
-        assert time.monotonic() < deadline
-        time.sleep(.005)
+    wait_for_state(call)
     with pytest.raises(ValueError, match="上限"):
         call("set_rate", confirm=True, rate="2x")
     assert call("status")["rate"] == "1x"
@@ -567,8 +583,7 @@ def test_rate_request_over_limit_keeps_previous_rate_and_stop_clears_pause(rig):
     assert bundle.dispatch("point2point_teach", dict(action="begin_drag", side="left", confirm=True))["state"] == "dragging"
 
 
-def test_recording_uses_device_time_with_bursts_and_staggered_axes():
-    from rokae.helios.teach_tracking import RecordingFrames
+def test_recording_frames_device_time_alignment_and_gap_guard():
     frames = []
     recording = RecordingFrames(1.0, lambda t, q: frames.append((t, q)))
     tracking = ServoTracking("left", channel_catalog(), list(range(1, 8)))
@@ -579,28 +594,16 @@ def test_recording_uses_device_time_with_bursts_and_staggered_axes():
               for axis in range(7) for us in (1000000, 1100000, 1200000)]
     tracking.ingest(events, 1.22)
     assert tracking.error is None
-    assert [t for t,_ in frames] == pytest.approx([1.1, 1.2])
+    assert [t for t, _ in frames] == pytest.approx([1.1, 1.2])
     assert frames[0][1] == pytest.approx(pose(3))
-    recorded = Trajectory([(t-frames[0][0], q) for t,q in frames])
+    recorded = Trajectory([(t - frames[0][0], q) for t, q in frames])
     assert recorded.peak_speed() == pytest.approx(pose(30))
 
-
-def test_recording_missing_axis_refuses_before_drag(rig):
-    robot, _, _, call, _, _ = rig
-    robot.missing_axis = True
-    result = call("start_recording", confirm=True)
-    assert result["state"] == "error" and "jnt_pos_fb_2" in result["message"]
-    assert not any(m == "robot/set_motion_profile" for m, _ in robot.calls)
-    assert not call("list")["trajectories"]
-
-
-def test_recording_gap_preserves_per_axis_gap_guard():
-    from rokae.helios.teach_tracking import RecordingFrames
-    recorder = RecordingFrames(1.0, lambda *_: None)
+    gap_recorder = RecordingFrames(1.0, lambda *_: None)
     for axis in range(7):
-        recorder.ingest(axis, 1.1, 3., 1.2)
+        gap_recorder.ingest(axis, 1.1, 3., 1.2)
     with pytest.raises(ValueError, match="J3"):
-        recorder.ingest(2, 2.11, 3., 2.12)
+        gap_recorder.ingest(2, 2.11, 3., 2.12)
 
 
 def test_servo_feedback_releases_socket_before_stop_verification():
@@ -637,9 +640,6 @@ def test_servo_feedback_releases_socket_before_stop_verification():
 
 
 def test_servo_child_keeps_json_replies_separate_from_sdk_logs(tmp_path):
-    import subprocess
-    import sys
-
     # A startup failure runs the actual child entry point without connecting to an arm.
     (tmp_path / "inex.py").write_text(
         "import sys\n"
@@ -666,52 +666,13 @@ with patch.object(Path, 'read_text', return_value='simulated-machine-id'):
 
 
 def test_servo_records_published_ns_after_publish_completes(monkeypatch, tmp_path):
-    from rokae.helios import teach_servo
-
-    wire = SimpleNamespace(
-        FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
-        FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
-        FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_MODE_SERVO_J=4, PLAN_SERVO_CMD_J=0,
-    )
-    params = tmp_path / "motion_params.yaml"
-    params.write_text("right_arm_joint_max_vel_deg_s: [40,40,70,80,60,60,60]\n")
-    clock = [1_000_000_000]
-    monkeypatch.setattr(teach_servo.time, "monotonic_ns", lambda: clock[0])
-    monkeypatch.setattr(teach_servo.time, "sleep", lambda _: None)
-    monkeypatch.setattr(teach_servo.select, "select", lambda *args: ([1], [], []))
-
-    def run_serve(commands, publish_rc, calls, lines):
-        def rpc(name, data, timeout):
-            calls.append((name, data))
-            if name == "robot/get_soft_limits":
-                return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0, 0, 7, *pose(-90), *pose(90), 0)
-            if name == "plan/get_servo_tune":
-                return 0, struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
-            if name == "robot/set_mode":
-                return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0, 0, 0)
-            return 0, struct.pack(wire.FMT_MOTION_REP, 0, 0, 0, 0, 0) + bytes(4)
-
-        def publish(_channel, _data):
-            clock[0] += 35_000_000
-            return publish_rc
-
-        client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None,
-                                 call_rpc=rpc, spin_once=lambda: None, publish=publish)
-        monkeypatch.setattr(teach_servo.sys, "stdin",
-                            io.StringIO("".join(json.dumps(x) + "\n" for x in commands)))
-        out = io.StringIO()
-        try:
-            serve(client, wire, 2, params, reply_stream=out)
-        finally:
-            lines.extend(json.loads(line) for line in out.getvalue().splitlines())
-
-    ok_calls, ok_lines = [], []
-    run_serve(["start", pose(5), "halt"], 0, ok_calls, ok_lines)
+    _, _, _, ok_lines = run_servo_serve(
+        monkeypatch, tmp_path, ["start", pose(5), "halt"], publish_delay_ns=35_000_000)
     acks = {entry["ack"]: entry for entry in ok_lines if "ack" in entry}
     assert acks[2] == {"ack": 2, "published_ns": 1_035_000_000}
 
-    fail_calls, fail_lines = [], []
-    with pytest.raises(RuntimeError, match="ServoJ 目标发布失败"):
-        run_serve(["start", pose(5)], 1, fail_calls, fail_lines)
+    _, fail_calls, _, fail_lines = run_servo_serve(
+        monkeypatch, tmp_path, ["start", pose(5)], publish_rc=1, publish_delay_ns=35_000_000,
+        expect={"expected_exception": RuntimeError, "match": "ServoJ 目标发布失败"})
     assert ("robot/halt", struct.pack("<II", 2, 0)) in fail_calls
     assert all(entry.get("ack") != 2 for entry in fail_lines)
