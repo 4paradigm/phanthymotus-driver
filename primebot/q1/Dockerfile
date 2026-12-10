@@ -30,7 +30,7 @@ COPY main.py battery.py vendor_link.py sdk_network.py preset_postures.py preset_
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN command -v parec >/dev/null && command -v pactl >/dev/null \
     && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')" \
-    && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk; from aimdk_msgs.srv import GetVolume, SetVolume; from primebot.q1 import speaker"'
+    && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && PYTHONPATH="/work/primebot/q1:${PYTHONPATH}" /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk; from aimdk_msgs.srv import GetVolume, SetVolume; import main, speaker"'
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
