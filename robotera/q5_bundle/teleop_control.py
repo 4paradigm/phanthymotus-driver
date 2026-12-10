@@ -474,6 +474,11 @@ class Plugin:
             robot_poses = self._robot_anchor_poses(snap)
             self._mapping.calibrate(frame, robot_poses)
             self._calibrated = True
+            if self._mode == "live" and self._sink is not None:
+                # 用真实关节建立 slew 基线，首帧也受步长/速度限制，不会大跳变。
+                joints = snap.get("joints", {})
+                baseline = [float(joints[n]) for n in self._joint_order]
+                self._sink.rebase(baseline)
         return {"ok": True, "state": "calibrated"}
 
     def submit_frame(self, frame):
@@ -541,7 +546,7 @@ class Plugin:
             self._calibrated = False
             self._watchdog_held = False
             self._escalated = False
-        return {"ok": True, "state": "stopped"}
+        return {"ok": True, "state": "idle"}
 
     def dispatch(self, action, args):
         try:
