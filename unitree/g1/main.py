@@ -209,9 +209,6 @@ class G1DeviceBundle:
             self._plugins.append(control)
             from teaching import teaching_plugin
             self._plugins.append(teaching_plugin(control))
-            from dance import DanceCard
-            self._plugins.append(DanceCard(control,
-                notify=lambda ident, status, result: _loco_acp_notify(ident, status, result, tool='g1_dance')))
             from playback_speed import PlaybackSpeedCard
             self._plugins.append(PlaybackSpeedCard(control))
 
@@ -472,7 +469,7 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'g1_dance', 'motion_speed_control'):
+                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:
                             err(-32600, 'teleop control requires loopback')

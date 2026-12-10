@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from dance import DanceCard
+from skill_workbench import TeachingPlugin
+from teaching import G1TeachingAdapter
 from playback_speed import PlaybackSpeedCard
 
 
@@ -18,13 +19,13 @@ def load_functions(path, names, namespace):
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), 'exec'), namespace)
 
 
-def test_speed_dispatch_passes_core_barrier_while_dance_owns_arms(monkeypatch):
+def test_speed_dispatch_passes_core_barrier_while_teaching_owns_arms(monkeypatch, tmp_path):
     root = os.environ.get('TEACHING_CORE_ROOT')
     if not root:
         pytest.skip('set TEACHING_CORE_ROOT to run against the actual Core checkout')
     source = Path(root) / 'agent-core/src'
-    pending = {'dance-action': object()}
-    resources = {'dance-action': frozenset({'arm_l', 'arm_r'})}
+    pending = {'teaching-action': object()}
+    resources = {'teaching-action': frozenset({'arm_l', 'arm_r'})}
     core = {'_pending_actions': pending, '_pending_resources': resources}
     load_functions(source / 'mcp_client.py',
                    ('parse_resources', 'resources_conflict', 'conflicting_pending'), core)
@@ -34,12 +35,12 @@ def test_speed_dispatch_passes_core_barrier_while_dance_owns_arms(monkeypatch):
         set_speed=lambda value: calls.append(value) or {'speed_scale': value})
     control = SimpleNamespace(trajectory=trajectory)
     speed = PlaybackSpeedCard(control)
-    dance = DanceCard(control, None)
+    teaching = TeachingPlugin(SimpleNamespace(title='G1', resources=G1TeachingAdapter.resources),
+                              tmp_path, 'g1_teaching')
     speed_name = 'mcp__g1__motion_speed_control'
-    dance_name = 'mcp__g1__g1_dance'
+    teaching_name = 'mcp__g1__g1_teaching'
     meta = {}
-    for name, card in ((speed_name, speed), (dance_name, dance)):
-        tool = card.get_tool()
+    for name, tool in ((speed_name, speed.get_tool()), (teaching_name, teaching.get_tools()[0])):
         meta[name] = {'type': tool['type'],
                       'resource': core['parse_resources'](tool['inputSchema'].get('x-resource'))}
     registry = {'g1': {'tool_meta': meta}}
@@ -56,8 +57,8 @@ def test_speed_dispatch_passes_core_barrier_while_dance_owns_arms(monkeypatch):
     for action, args in (('set_speed', {'speed_scale': .5}), ('preset', {'preset': '1x'})):
         result = dispatch(speed_name, {'action': action, **args})
         assert result['speed_scale'] in (.5, 1.)
-        assert 'dance-action' in pending
+        assert 'teaching-action' in pending
     assert calls == [.5, 1.]
-    assert dispatch(dance_name, {'action': 'play'}) == {'blocked': True}
+    assert dispatch(teaching_name, {'action': 'run'}) == {'blocked': True}
     meta[speed_name]['resource'] = None
     assert dispatch(speed_name, {'action': 'set_speed', 'speed_scale': .5}) == {'blocked': True}

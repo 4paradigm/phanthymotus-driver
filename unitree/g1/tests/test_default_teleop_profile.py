@@ -28,7 +28,6 @@ def test_default_registration_and_packaged_geometry_are_complete():
     assert config['teleop_control']['calibration_path'] == '/work/motion/body23_fixed_hand.json'
     market = yaml.safe_load((DRIVER/'driver.yaml').read_text())
     assert {'name': 'teleop_control', 'type': 'actuator'} in market['cards']
-    assert {'name': 'g1_dance', 'type': 'actuator'} in market['cards']
     assert {'name': 'motion_speed_control', 'type': 'actuator'} in market['cards']
     profile = json.loads(PROFILE.read_text())
     assert 'acceptance' not in profile and 'locked_joints' not in profile
@@ -97,8 +96,8 @@ def test_bundle_can_register_teleop_with_servo_cards(monkeypatch, legacy, teleop
         def __init__(self, *args): pass
     class Stub:
         def __init__(self, *args, **kwargs): pass
-    class Dance(Stub):
-        PREFIX = 'g1_dance'
+    class Speed(Stub):
+        PREFIX = 'motion_speed_control'
     for name, attrs in {
         'device': {'ArmActionPlugin': Arm, '_loco_acp_notify': lambda *a, **k: None},
         'arm_stream': {'ArmStreamExecutor': Stub},
@@ -106,8 +105,7 @@ def test_bundle_can_register_teleop_with_servo_cards(monkeypatch, legacy, teleop
         'teleop_control': {'TeleopControl': Stub},
         'teleop_bus': {'TeleopBus': Stub},
         'teaching': {'teaching_plugin': lambda control: Stub()},
-        'dance': {'DanceCard': Dance},
-        'playback_speed': {'PlaybackSpeedCard': Stub},
+        'playback_speed': {'PlaybackSpeedCard': Speed},
         'servo': {'G1ServoPlugin': Stub},
         'servo_eef': {'G1ServoEefPlugin': Stub},
     }.items():
@@ -120,9 +118,9 @@ def test_bundle_can_register_teleop_with_servo_cards(monkeypatch, legacy, teleop
             namespace['G1DeviceBundle'](config, 'offline', None, None, None, None, None)
         return
     bundle = namespace['G1DeviceBundle'](config, 'offline', None, None, None, None, None)
-    assert len(bundle._plugins) == 7
+    assert len(bundle._plugins) == 6
     assert bundle._plugins[0]._teleop_control is bundle._plugins[1]
-    assert bundle._plugins[3].PREFIX == 'g1_dance'
+    assert bundle._plugins[3].PREFIX == 'motion_speed_control'
 
 
 @pytest.mark.parametrize('failure', [None, 'cards', 'bus', 'safety', 'loco', 'executor'])
@@ -183,7 +181,6 @@ def test_bundle_owns_one_source_independent_of_display_and_arm(monkeypatch, stat
         'teleop_control': {'TeleopControl':Plugin},
         'teleop_bus': {'TeleopBus':Plugin},
         'teaching': {'teaching_plugin':lambda control: Plugin()},
-        'dance': {'DanceCard':Plugin},
         'playback_speed': {'PlaybackSpeedCard':Plugin},
     }.items(): monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
     cfg = {'plugins':{'state':{'enabled':state}, 'loco':{'enabled':loco}, 'arm':{'enabled':teleop},

@@ -109,7 +109,7 @@ class TrajectoryControl:
                 or self.control._reset_operation): raise ValueError('motion_busy')
         if state['state'] == 'fault': raise ValueError('driver_fault')
 
-    def play(self, args, *, load_recording=None, notify=None):
+    def play(self, args):
         # Never turn an older client's explicit dry run into motion.
         if args.get('execute') is False: raise ValueError('use_inspect_before_replay')
         with self.lock:
@@ -124,16 +124,13 @@ class TrajectoryControl:
                 self.arm.configure_profile(self.motion.cfg['calibration_path'],
                     velocity=self.motion.cfg.get('joint_velocity_rad_s', 1.))
             self.arm.start()
-            if load_recording is None:
-                recording = read_recording(self.directory, args.get('filename'), self.arm.limits)
-                self._check_binding(recording)
-                if args.get('expected_sha256', recording['sha256']) != recording['sha256']:
-                    raise ValueError('recording_changed_after_preview')
-                bounds = recording_speed_bounds(recording, self.arm.velocity)
-                if bounds is not None:
-                    recording['min_speed_scale'], recording['max_speed_scale'] = bounds
-            else:
-                recording = load_recording(self.arm)
+            recording = read_recording(self.directory, args.get('filename'), self.arm.limits)
+            self._check_binding(recording)
+            if args.get('expected_sha256', recording['sha256']) != recording['sha256']:
+                raise ValueError('recording_changed_after_preview')
+            bounds = recording_speed_bounds(recording, self.arm.velocity)
+            if bounds is not None:
+                recording['min_speed_scale'], recording['max_speed_scale'] = bounds
             if recording['frames'][0]['kind'] != 'target': raise ValueError('recording_initial_target_missing')
             ident = secrets.token_hex(16)
             with self.control._lock:
@@ -143,7 +140,7 @@ class TrajectoryControl:
                 self.control._generation += 1
                 self.cancel.clear()
                 self.last_action = {'action_id': ident, 'status': 'running', 'phase': 'moving_to_start', 'result': {}}
-                self.thread = threading.Thread(target=self._run, args=(ident, recording, notify),
+                self.thread = threading.Thread(target=self._run, args=(ident, recording),
                                                name='g1-replay', daemon=True)
                 self.thread.start()
             return {'action_id': ident, 'status': 'running'}
@@ -185,7 +182,7 @@ class TrajectoryControl:
             seq += 1
         return seq
 
-    def _run(self, ident, recording, notify=None):
+    def _run(self, ident, recording):
         status, result = 'error', {}
         trajectory_completed = False
         try:
@@ -262,7 +259,7 @@ class TrajectoryControl:
                 status = 'cancelled'
             with self.arm.lock: self.arm.replay_deadline_ns = None
             self.last_action = {'action_id': ident, 'status': status, 'result': result}
-            (notify or self.notify)(ident, status, result)
+            self.notify(ident, status, result)
 
     def stop(self):
         self.cancel.set()
@@ -282,17 +279,6 @@ class TrajectoryControl:
                 raise ValueError('no_adjustable_replay')
             return {'active': True, 'action_id': self.last_action['action_id'],
                     'requested_speed_scale': requested, **self.tempo.set_speed(requested, self.control.clock)}
-
-    def stop_action(self, action_id):
-        # Use the same lock as replay admission so a stale card cannot cancel
-        # a newer run submitted by another caller.
-        with self.control._lock:
-            if self.last_action and self.last_action['action_id'] == action_id:
-                if self.last_action['status'] == 'running':
-                    self.stop()
-                    return {**self.last_action, 'status': 'stopping'}
-                return copy.deepcopy(self.last_action)
-            return {'status': 'idle'}
 
     def dispatch(self, action, args):
         if action == 'record_start': return self.record_start()
