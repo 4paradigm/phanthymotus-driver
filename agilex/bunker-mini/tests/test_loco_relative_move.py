@@ -429,6 +429,30 @@ class ControllerTests(unittest.TestCase):
         self.assertLessEqual(math.hypot(sim.x + 0.8, sim.y - 0.4), 0.02)
         self.assertAlmostEqual(math.degrees(sim.yaw), 0.0, delta=2.0)
 
+    def test_reverse_travel_steers_toward_the_line_not_away(self):
+        sim = Sim()
+        controller = make_controller(sim, -1.0, 0.0)
+        align_controller(controller, sim)
+        # 3 cm off the line with 20 cm left: 8.5 deg, above the steering
+        # dead band, so the sign of the correction is observable.
+        sim.x, sim.y = -0.8, 0.03
+        vx, vyaw, _done = controller.step(sim.pose(), sim.stamp)
+        self.assertLessEqual(vx, 0.0)  # steers in place first at 8.5 deg error
+        # Velocity direction in reverse is heading+pi, so a positive body yaw
+        # moves the chassis toward -y, i.e. back to the line.
+        self.assertGreater(vyaw, 0.0)
+        run(controller, sim)
+        self.assertLessEqual(math.hypot(sim.x + 1.0, sim.y), 0.02)
+
+    def test_forward_overshoot_steers_back_toward_the_line(self):
+        sim = Sim()
+        controller = make_controller(sim, 1.0, 0.0)
+        controller.phase = "translate"
+        overshot = pose(1.05, 0.03, 0.0, stamp=0.0)
+        vx, vyaw, _done = controller.step(overshot, 0.0)
+        self.assertLessEqual(vx, 0.0)  # backing out of the overshoot
+        self.assertGreater(vyaw, 0.0)  # and reversing toward -y, not away
+
     def test_reverse_overshoot_is_corrected_forward(self):
         controller = make_controller(Sim(), -0.5, 0)
         stopped = pose(-0.55, 0, 0)
@@ -702,8 +726,7 @@ def make_device(can=None, **settings):
     device._response_hook_supported = True
     device.bridge = types.SimpleNamespace(
         _state_topic="/s", _battery_topic="/b", _remote_controller_topic="/r",
-        _odom_topic="/o", _odom_summary_topic="/os",
-        publish_odom_summary=lambda value: None, bind_control=lambda topic, cb: object(),
+        _odom_topic="/o", bind_control=lambda topic, _cb: object(),
         unbind_control=lambda handle: None)
     device.config = {"max_linear_m_s": 1.0, "max_angular_deg_s": 60,
                      "loco_relative_move": {"wheel_track_m": TRACK, "settle_s": 0.1,
@@ -781,7 +804,7 @@ def test_mcp_handler_releases_gate_after_the_reply():
             return [{"name": "loco_relative_move", "type": "actuator",
                      "inputSchema": {"type": "object"}}]
 
-        def dispatch(self, name, arguments):
+        def dispatch(self, name, _arguments):
             return {"state": "moving",
                     "action_id": device_module.RelativeActionId("bunker_relative_aid")}
 

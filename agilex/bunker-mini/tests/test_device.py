@@ -1,4 +1,3 @@
-import math
 import sys
 import threading
 import types
@@ -55,16 +54,7 @@ def _bare_device():
         _battery_topic="/bunker_mini/state/battery",
         _remote_controller_topic="/bunker_mini/state/remote_controller",
         _odom_topic="/bunker_mini/state/odom",
-        _odom_summary_topic="/bunker_mini/state/odom_summary",
-        publish_odom_summary=lambda value: None,
     )
-    device._last_odom_summary = None
-    device._last_odom_summary_publish = 0.0
-    device._odom_summary_state = {
-        "seq": None, "left_m": None, "right_m": None, "at": 0.0,
-        "distance_m": 0.0, "yaw_rad": 0.0, "rebases": 0,
-        "rate_m_s": None, "yaw_rate_rad_s": None,
-    }
     device.config = {}
     device.can = FakeCAN()
     from bunker_servo import BunkerServo
@@ -207,57 +197,7 @@ def test_sensor_cards_expose_one_navi_compatible_odometry_port():
     assert set(cards) == {"motor_state", "battery", "remote_controller", "odom", "base_drive",
                           "loco_relative_move", "bunker_servo"}
     odom_ports = cards["odom"]["topic_out"]
-    assert odom_ports[0] == {"topic": "/bunker_mini/state/odom", "format": "state/odom",
-                             "desc": "motus.odom/1 stream for navigation consumers"}
-    assert odom_ports[1]["topic"] == "/bunker_mini/state/odom_summary"
-    assert odom_ports[1]["format"] == "data/json"
-
-
-def _odom_snapshot(left_mm, right_mm, seq, rebases=0, age_ms=10, speed=0.0,
-                   motion_age_ms=12):
-    return {
-        "wheel_odometry_raw": {"left_wheel_mm": left_mm, "right_wheel_mm": right_mm},
-        "wheel_odometry_age_ms": age_ms,
-        "wheel_odometry_seq": seq,
-        "wheel_pulse_rebases": rebases,
-        "odometry_source": "pulse",
-        "motion_state": {"linear_velocity_m_s": speed, "steering_angle_deg": 2.5},
-        "motion_state_age_ms": motion_age_ms,
-    }
-
-
-def test_odom_summary_is_flat_and_tracks_speed_distance_heading():
-    device = _bare_device()
-    device.config = {"loco_relative_move": {"wheel_track_m": 0.5}}
-    first = device._odom_summary(_odom_snapshot(0, 0, seq=1, speed=0.3), now=10.0)
-    assert first["speed_m_s"] == 0.3 and first["fresh"] is True
-    assert first["distance_m"] == 0.0 and first["heading_deg"] == 0.0
-    assert first["steering_deg"] == 2.5 and first["source"] == "pulse"
-    assert set(first) == {"source", "fresh", "speed_m_s", "yaw_rate_deg_s",
-                          "distance_m", "heading_deg", "steering_deg",
-                          "left_m", "right_m", "resets", "odom_age_ms"}
-
-    second = device._odom_summary(_odom_snapshot(100, 300, seq=2, speed=0.2), now=10.2)
-    # 0.1 m left + 0.3 m right: 0.2 m forward, 0.2 m differential on a 0.5 m track.
-    assert second["distance_m"] == pytest.approx(0.2)
-    assert second["heading_deg"] == pytest.approx(math.degrees(0.4), abs=0.05)
-    assert second["left_m"] == pytest.approx(0.1)
-    assert second["right_m"] == pytest.approx(0.3)
-
-
-def test_odom_summary_restarts_on_counter_reset_and_marks_stale_feedback():
-    device = _bare_device()
-    device.config = {"loco_relative_move": {"wheel_track_m": 0.5}}
-    device._odom_summary(_odom_snapshot(0, 0, seq=1), now=10.0)
-    device._odom_summary(_odom_snapshot(1000, 1000, seq=2), now=10.2)
-    reset = device._odom_summary(_odom_snapshot(0, 0, seq=3, rebases=1), now=10.4)
-    assert reset["distance_m"] == 0.0 and reset["heading_deg"] == 0.0
-    assert reset["resets"] == 1
-
-    stale = device._odom_summary(_odom_snapshot(0, 0, seq=3, rebases=1, age_ms=900,
-                                                motion_age_ms=900), now=10.6)
-    assert stale["fresh"] is False
-    assert stale["speed_m_s"] is None and stale["left_m"] is None
+    assert odom_ports == [{"topic": "/bunker_mini/state/odom", "format": "state/odom"}]
 
 
 def test_motor_state_fields_are_flat_and_freshness_aware():
@@ -335,7 +275,6 @@ def test_publish_loop_drops_stale_remote_and_keeps_odom_receive_timestamp():
 
 def test_actuator_start_and_stop_follow_lifecycle_contract():
     device = _bare_device()
-    calls = []
     assert device.dispatch("start", {"_tool_name": "base_drive"}) == {"state": "ready"}
     assert device.dispatch("stop", {"_tool_name": "base_drive"}) == {
         "state": "idle"}

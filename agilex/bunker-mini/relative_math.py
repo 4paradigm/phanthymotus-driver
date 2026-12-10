@@ -530,11 +530,8 @@ class BunkerRelativeController:
         e_fwd = c * ex + s * ey
         e_lat = -s * ex + c * ey
         distance = math.hypot(e_fwd, e_lat)
-        psi = wrap(pose["yaw"] - self.yaw0)
 
-        if self.phase == "align":
-            heading_error = wrap(self.translation_heading - pose["yaw"])
-        elif self.phase == "translate":
+        if self.phase in ("align", "translate"):
             heading_error = wrap(self.translation_heading - pose["yaw"])
         else:
             heading_error = 0.0
@@ -650,16 +647,17 @@ class BunkerRelativeController:
     def _translate_command(self, e_fwd: float, e_lat: float,
                            heading_error: float, distance: float,
                            pose: dict) -> tuple[float, float]:
-        psi = wrap(pose["yaw"] - self.yaw0)
-        body_error = wrap(self.translation_heading - (self.yaw0 + psi))
         tb = self.travel_bearing
         along = e_fwd * math.cos(tb) + e_lat * math.sin(tb)
         cross = -e_fwd * math.sin(tb) + e_lat * math.cos(tb)
-        # Small cross-track correction around the selected diagonal. Unlike
-        # re-choosing the target bearing every tick, this cannot flip the
-        # chassis direction after a small overshoot.
+        # Steer the *velocity* toward the line, not the body: in reverse the
+        # body moves backwards, so the lateral correction keeps its sign while
+        # driving to the point and flips only once the point is behind (an
+        # overshoot being backed out of). Using travel_sign here instead would
+        # steer the chassis away from the line whenever x < 0.
         cross_heading = clamp(math.atan2(cross, max(abs(along), 0.3)), -0.35, 0.35)
-        aim_heading = self.translation_heading + self.travel_sign * cross_heading
+        factor = 1.0 if along >= 0 else -1.0
+        aim_heading = self.translation_heading + factor * cross_heading
         body_error = wrap(aim_heading - pose["yaw"])
         vx_sign = self.travel_sign if along >= 0 else -self.travel_sign
         requested_direction = vx_sign == self.travel_sign

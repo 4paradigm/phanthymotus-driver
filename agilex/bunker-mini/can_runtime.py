@@ -35,10 +35,9 @@ def find_gs_usb_interface(sys_class_net: str = "/sys/class/net") -> str:
 
 
 class BunkerCAN:
-    def __init__(self, config: dict, interface: str, on_odom=None):
+    def __init__(self, config: dict, interface: str):
         self.config = config
         self.interface = interface
-        self._on_odom = on_odom
         self._bus = None
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()

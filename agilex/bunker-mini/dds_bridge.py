@@ -21,21 +21,16 @@ class BunkerDDSBridge:
         self._battery_topic = f"{prefix}/state/battery"
         self._remote_controller_topic = f"{prefix}/state/remote_controller"
         self._odom_topic = f"{prefix}/state/odom"
-        self._odom_summary_topic = f"{prefix}/state/odom_summary"
         self._robot_state = self._robot.create_publisher(String, self._state_topic, 10)
         self._robot_battery = self._robot.create_publisher(String, self._battery_topic, 10)
         self._robot_remote_controller = self._robot.create_publisher(
             String, self._remote_controller_topic, 10)
         self._robot_odom = self._robot.create_publisher(String, self._odom_topic, 10)
-        self._robot_odom_summary = self._robot.create_publisher(
-            String, self._odom_summary_topic, 10)
         self._core_state = self._core.create_publisher(String, self._state_topic, 10)
         self._core_battery = self._core.create_publisher(String, self._battery_topic, 10)
         self._core_remote_controller = self._core.create_publisher(
             String, self._remote_controller_topic, 10)
         self._core_odom = self._core.create_publisher(String, self._odom_topic, 10)
-        self._core_odom_summary = self._core.create_publisher(
-            String, self._odom_summary_topic, 10)
         self._robot_state_sub = self._robot.create_subscription(
             String, self._state_topic, self._forward(self._core_state), 10)
         self._robot_battery_sub = self._robot.create_subscription(
@@ -45,9 +40,6 @@ class BunkerDDSBridge:
             self._forward(self._core_remote_controller), 10)
         self._robot_odom_sub = self._robot.create_subscription(
             String, self._odom_topic, self._forward(self._core_odom), 10)
-        self._robot_odom_summary_sub = self._robot.create_subscription(
-            String, self._odom_summary_topic,
-            self._forward(self._core_odom_summary), 10)
 
     def _forward(self, publisher):
         def callback(message):
@@ -72,9 +64,6 @@ class BunkerDDSBridge:
 
     def publish_odom(self, sample: dict) -> None:
         self._publish(self._robot_odom, sample)
-
-    def publish_odom_summary(self, summary: dict) -> None:
-        self._publish(self._robot_odom_summary, summary)
 
     def bind_control(self, topic: str, callback):
         # Navi publishes in the Core domain. BEST_EFFORT also matches reliable
