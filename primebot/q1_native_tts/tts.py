@@ -1,53 +1,59 @@
-"""G1-compatible entry points for the Q1 manufacturer's native speech service."""
-from __future__ import annotations
+"""Q1 native TTS card matching the G1 actuator contract."""
+import threading
+import uuid
 
-from tts_transport import TtsTransport
+SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume"}
+
+
+def failure(code, message, action, **extra):
+    return {"ret": 1, "error": code, "message": message,
+            "execution_uncertain": action in ("speak", "set_volume"), **extra}
 
 
 class NativeTtsCard:
     PREFIX = "tts"
 
-    def __init__(self, robot_domain: int, transport=None, *, enable_notifications: bool = True):
-        if type(enable_notifications) is not bool:
-            raise ValueError("enable_notifications must be a boolean")
-        self.transport = transport if transport is not None else TtsTransport(robot_domain)
-        self.enable_notifications = enable_notifications
+    def __init__(self, ros2):
+        self.ros2, self._lock, self.node = ros2, threading.Lock(), None
 
     def get_tool(self):
-        definition = {
-            "name": self.PREFIX,
-            "type": "actuator",
-            "multiInstance": False,
-            "description": "Q1 native text-to-speech and speaker volume. A successful speak "
-                           "means the vendor accepted the request, not that playback finished.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["speak", "get_volume", "set_volume"]},
-                    "text": {"type": "string", "description": "Non-empty text to speak"},
-                    "volume": {"type": "integer", "minimum": 0, "maximum": 100,
-                               "description": "Speaker volume 0-100"},
-                },
-                "required": ["action"],
-                "x-resource": "mouth",
-                "x-action-params": {
-                    "speak": {"params": ["text"], "description": "Speak using the Q1 native service"},
-                    "get_volume": {"params": [], "description": "Read speaker volume"},
-                    "set_volume": {"params": ["volume"], "description": "Set speaker volume (0-100)"},
-                },
-                "x-hooks": {"on_notify": {"action": "speak"}},
-            },
-        }
-        if not self.enable_notifications:
-            definition["inputSchema"].pop("x-hooks", None)
-        return definition
+        return {"name": "tts", "type": "actuator", "multiInstance": False,
+                "description": "Q1 native TTS and speaker volume; speech reports vendor acceptance, not playback completion.",
+                "inputSchema": {"type": "object", "required": ["action"], "x-resource": "mouth",
+                    "properties": {"action": {"type": "string", "enum": list(SERVICES),
+                                                "description": "Action to perform"},
+                                   "text": {"type": "string", "description": "Text to speak"},
+                                   "volume": {"type": "integer", "description": "Volume 0-100",
+                                              "minimum": 0, "maximum": 100}},
+                    "x-action-params": {"speak": {"params": ["text"], "description": "Speak text"},
+                        "get_volume": {"params": [], "description": "Read speaker volume"},
+                        "set_volume": {"params": ["volume"], "description": "Set speaker volume 0-100"}},
+                    "x-hooks": {"on_notify": {"action": "speak"}}}}
 
     def start(self):
-        # Loading a card must not play audio, set volume or create a ROS participant.
-        self.transport.resume()
+        with self._lock:
+            if self.node:
+                return
+            from aimdk_msgs import srv
+            node = None
+            try:
+                node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
+                                                   start_parameter_services=False)
+                clients = {a: node.create_client(getattr(srv, s), "/aimdk_5Fmsgs/srv/" + s)
+                           for a, s in SERVICES.items()}
+                self.ros2.executor_robot.add_node(node)
+                self._srv, self.node, self._clients = srv, node, clients
+            except Exception:
+                if node:
+                    node.destroy_node()
+                raise
 
     def stop(self):
-        self.transport.close()
+        with self._lock:
+            if self.node:
+                self.ros2.executor_robot.remove_node(self.node)
+                self.node.destroy_node()
+                self.node = None
 
     def dispatch(self, action, args):
         if action == "start":
@@ -55,21 +61,57 @@ class NativeTtsCard:
             return {"state": "ready"}
         if action == "stop":
             self.stop()
-            return {"state": "idle", "playback_cancelled": False,
-                    "message": "Client stopped; already accepted vendor speech may still play"}
-        if action == "info":
-            return {"state": "idle" if self.transport.closed else "ready",
-                    "completion_level": "vendor_acceptance", "playback_completion_supported": False}
-        if action == "speak":
-            text = args.get("text", "")
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError("text must be a non-empty string")
-            return self.transport.call(action, {"text": text})
-        if action == "get_volume":
-            return self.transport.call(action, {})
-        if action == "set_volume":
-            volume = args.get("volume")
-            if type(volume) is not int or not 0 <= volume <= 100:
-                raise ValueError("volume must be an integer between 0 and 100")
-            return self.transport.call(action, {"volume": volume})
-        return None
+            return {"state": "idle"}
+        if action not in SERVICES:
+            return None
+        if action == "speak" and (not isinstance(args.get("text"), str) or not args["text"].strip()):
+            raise ValueError("text must be a non-empty string")
+        volume = args.get("volume")
+        if action == "set_volume" and (type(volume) is not int or not 0 <= volume <= 100):
+            raise ValueError("volume must be an integer between 0 and 100")
+        try:
+            return self._call(action, args)
+        except Exception as exc:
+            return failure("sdk_error", type(exc).__name__ + ": " + str(exc), action)
+
+    def _call(self, action, args):
+        with self._lock:
+            if not self.node:
+                return failure("stopped", "Start this card before calling it", action, execution_uncertain=False)
+            client = self._clients[action]
+            if not client.wait_for_service(timeout_sec=5):
+                return failure("service_unavailable", "Q1 vendor service was not discovered", action,
+                               execution_uncertain=False)
+            request, stamp = self._srv.Request(), self.node.get_clock().now().to_msg()
+            if action == "speak":
+                request.header.header.stamp = stamp
+                req = request.tts_req
+                req.text, req.priority_level.value, req.priority_weight = args["text"], 6, 0
+                req.domain, req.trace_id, req.is_interrupted = "motus_q1_native_tts", "q1-tts-" + uuid.uuid4().hex, False
+            else:
+                request.request.header.stamp = stamp
+                if action == "set_volume":
+                    request.audio_volume = args["volume"]
+            future = client.call_async(request)
+            done = threading.Event()
+            future.add_done_callback(lambda _: done.set())
+            if not done.wait(8):
+                return failure("response_timeout", "Q1 request timed out; it will not be retried", action)
+            response = future.result()
+            if response is None:
+                return failure("empty_response", "Q1 returned no response; request will not be retried", action)
+            if action == "speak":
+                result, header = response.tts_resp, response.header
+                if not result.is_success:
+                    return failure("vendor_rejected", result.error_message or header.message or "Q1 rejected speech",
+                                   action, execution_uncertain=False, accepted=False)
+                if header.status.value not in (0, 1) or header.header.code != 0:
+                    return failure("inconsistent_vendor_response", "Q1 speech status is inconsistent; do not retry", action)
+                return {"ret": 0, "text": args["text"], "accepted": True, "completion_level": "vendor_acceptance"}
+            result = response.response
+            if result.status.value != 1 or result.header.code != 0:
+                return failure("vendor_error", result.message or "Q1 volume service failed", action)
+            volume = response.audio_volume
+            if not 0 <= volume <= 100 or (action == "set_volume" and volume != args["volume"]):
+                return failure("volume_not_applied", "Q1 reported an unexpected volume", action, volume=volume)
+            return {"ret": 0, "volume": volume}
