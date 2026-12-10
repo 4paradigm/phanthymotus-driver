@@ -6,9 +6,12 @@ import json
 import math
 import xml.etree.ElementTree as ET
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -78,8 +81,12 @@ class _FakePantherDevice:
         self.arm_cmds: list[list[float]] = []
         self.gripper_cmds: list[tuple[str, float]] = []
 
-    def arm_joint_positions(self) -> list[float]:
+    def arm_joint_positions(self, *, max_age_s: float = 2.0) -> list[float]:
         return list(self.q16)
+
+    def teleop_replay_positions(self) -> list[float]:
+        assert self.teleop_active
+        return self.arm_joint_positions()
 
     def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
@@ -319,6 +326,244 @@ class TestPicoSource(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "pico_device_info_unavailable"):
                 _read_pico_source()
             connection.close.assert_called_once_with()
+
+
+class TestPantherTeleopTrajectory(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        source = mock.patch("teleop_control._read_pico_source", return_value=("teleop_device", "pico-4ultra-01"))
+        source.start()
+        self.addCleanup(source.stop)
+        self.clock = _FakeClock()
+        self.sequence = 0
+
+    def make_plugin(self, *, mode="live", notify=None, enable_gripper=True):
+        device = _FakePantherDevice()
+        plugin = TeleopControlPlugin(device, {"mode": mode, "data_dir": self.directory,
+                                              "enable_gripper": enable_gripper},
+                                     clock=self.clock, clock_id="test-boot-id", use_bus=False, notify=notify)
+        self.addCleanup(plugin.stop)
+        return plugin, device
+
+    def send(self, plugin, *, advance_ms=20, **kwargs):
+        self.sequence += 1
+        self.clock.advance_ms(advance_ms)
+        self.assertTrue(plugin.receive(_make_frame(seq=self.sequence, received_ns=self.clock.now_ns, **kwargs)))
+        plugin.step()
+
+    def calibrate(self, plugin):
+        self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["state"], "ready")
+        for _ in range(7):
+            self.send(plugin, advance_ms=200, x_pressed=True, a_pressed=True)
+        self.assertTrue(plugin.info()["mapped"])
+
+    def record(self, plugin):
+        self.calibrate(plugin)
+        self.assertTrue(plugin.dispatch("record_start")["recording"])
+        for step in range(1, 4):
+            self.send(plugin, left_grip=0.9, right_grip=0.9, left_trigger=0.75, right_trigger=0.25,
+                      left_pos=(0.2 + 0.01 * step, 0.25, 1.0), right_pos=(0.2 + 0.01 * step, -0.25, 1.0))
+        self.send(plugin)
+        self.send(plugin, left_grip=0.9, right_grip=0.9, left_trigger=0.75, right_trigger=0.25,
+                  left_pos=(0.24, 0.25, 1.0), right_pos=(0.24, -0.25, 1.0))
+
+    def finish(self, plugin):
+        result = plugin.dispatch("record_stop")
+        self.assertTrue(result["complete"], result)
+        return result["filename"]
+
+    def await_replay(self, plugin, action_id):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            status = plugin.dispatch("action_status", {"action_id": action_id})
+            if status["status"] != "running":
+                return status
+            time.sleep(0.01)
+        self.fail("replay did not terminate")
+
+    def test_canvas_fields_follow_g1_trajectory_actions(self):
+        plugin, _ = self.make_plugin(mode="shadow")
+        tool = plugin.get_tool()
+        schema = tool["inputSchema"]
+        self.assertEqual(set(schema["properties"]), {"action", "filename", "input_topic", "action_id"})
+        self.assertEqual(schema["properties"]["action"]["enum"],
+                         ["info", "config", "start", "stop", "record_start", "record_stop", "recordings",
+                          "inspect", "start_difference", "play", "action_status"])
+        self.assertEqual(schema["x-action-params"]["record_start"]["params"], [])
+        self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename"])
+        self.assertEqual(schema["x-action-params"]["action_status"]["params"], ["action_id"])
+        self.assertEqual(tool["configSchema"]["properties"]["mode"]["default"], "shadow")
+        self.assertEqual(tool["configSchema"]["properties"]["mode"]["scope"], "instance")
+
+    def test_records_published_targets_and_pause_then_replays_saved_clip(self):
+        controller, device = self.make_plugin()
+        self.record(controller)
+        filename = self.finish(controller)
+        self.assertTrue(controller.info()["mapped"])
+        self.assertEqual(controller.dispatch("play", {"filename": filename})["code"], "release_teleop_before_replay")
+        self.assertEqual(controller.dispatch("recordings")["recordings"][0]["filename"], filename)
+        preview = controller.dispatch("inspect", {"filename": filename})
+        self.assertEqual(len(preview["joint_names"]), 16)
+        self.assertEqual([pose["kind"] for pose in preview["preview"]], ["target", "target", "target", "hold", "target"])
+        self.assertEqual([pose["target_q"] for pose in preview["preview"] if pose["kind"] == "target"], device.arm_cmds)
+        self.assertEqual(preview["preview"][0]["grippers"], {"left": 0.75, "right": 0.25})
+        self.assertEqual(controller.dispatch("start_difference", {"filename": filename})["current_q"], device.q16)
+        controller.stop()
+
+        notified = threading.Event()
+        calls = []
+
+        def notify(*args):
+            calls.append(args)
+            notified.set()
+
+        replay, robot = self.make_plugin(notify=notify)
+        robot.q16 = list(device.q16)
+        started = replay.dispatch("play", {"filename": filename})
+        self.assertEqual(started["status"], "running", started)
+        action_id = started["action_id"]
+        replay.response_sent(action_id)
+        self.assertTrue(notified.wait(2.0))
+        result = replay.dispatch("action_status", {"action_id": action_id})
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], (action_id, "completed", result["result"], "teleop_control"))
+        self.assertFalse(robot.teleop_active)
+        self.assertFalse(robot.grippers_owned)
+        self.assertEqual(robot.arm_cmds[-1], preview["preview"][-1]["target_q"])
+        self.assertEqual(robot.gripper_cmds, [("left", 0.75), ("right", 0.25)])
+
+    def test_yb_finishes_recording_and_releases_control(self):
+        plugin, device = self.make_plugin()
+        self.record(plugin)
+        for _ in range(7):
+            self.send(plugin, advance_ms=200, y_pressed=True, b_pressed=True)
+        self.assertFalse(device.teleop_active)
+        filename = self.finish(plugin)
+        self.assertEqual(plugin.dispatch("recordings")["recordings"][0]["filename"], filename)
+        self.assertEqual(plugin.info()["reason"], "waiting_baseline_confirmation")
+
+    def test_replay_refuses_shadow_corrupt_or_out_of_limit_track_before_claiming(self):
+        plugin, _ = self.make_plugin()
+        self.record(plugin)
+        filename = self.finish(plugin)
+        plugin.stop()
+
+        shadow, robot = self.make_plugin(mode="shadow")
+        self.calibrate(shadow)
+        self.assertEqual(shadow.dispatch("record_start")["code"], "live_mapped_teleop_required")
+        self.assertEqual(shadow.dispatch("play", {"filename": filename})["code"], "live_mode_required_for_replay")
+        self.assertEqual(robot.arm_cmds, [])
+
+        replay, robot = self.make_plugin()
+        self.assertEqual(replay.dispatch("play", {"filename": filename, "execute": False})["code"],
+                         "use_inspect_before_replay")
+        self.assertEqual(replay.dispatch("inspect", {"filename": "../" + filename})["code"], "invalid_recording_filename")
+        path = self.directory / "recordings" / filename
+        original = path.read_bytes()
+        lines = original.splitlines()
+        frame = json.loads(lines[1])
+        frame["target_q"][0] = 10.0
+        lines[1] = json.dumps(frame).encode()
+        path.write_bytes(b"\n".join(lines) + b"\n")
+        self.assertEqual(replay.dispatch("play", {"filename": filename})["code"], "trajectory_joint_limit")
+        path.write_bytes(original[:-3])
+        self.assertEqual(replay.dispatch("play", {"filename": filename})["state"], "error")
+        self.assertEqual(robot.prepared_live, [])
+        self.assertEqual(robot.arm_cmds, [])
+
+    def test_replay_stops_and_releases_if_joint_feedback_unavailable(self):
+        plugin, _ = self.make_plugin()
+        self.record(plugin)
+        filename = self.finish(plugin)
+        plugin.stop()
+        replay, robot = self.make_plugin()
+        robot.teleop_replay_positions = mock.Mock(side_effect=RuntimeError("replay_joint_feedback_unavailable"))
+        result = replay.dispatch("play", {"filename": filename})
+        finished = self.await_replay(replay, result["action_id"])
+        self.assertEqual(finished["status"], "error")
+        self.assertEqual(finished["result"]["reason"], "replay_joint_feedback_unavailable")
+        self.assertTrue(finished["result"]["authority_released"])
+        self.assertFalse(robot.teleop_active)
+        self.assertEqual(robot.arm_cmds, [])
+
+    def test_device_replay_requires_fresh_joints_and_active_forward_controller(self):
+        from device import PantherDevice
+
+        robot = PantherDevice.__new__(PantherDevice)
+        robot._ensure_motion_ready = mock.Mock()
+        joints = SimpleNamespace(name=list((*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)), position=[0.0] * 16)
+        states = {"dual_arm_forward_position_controller": "inactive"}
+        snapshots = {"joints": (joints, time.monotonic()), "controllers": (states, time.monotonic())}
+        robot._get = snapshots.__getitem__
+        with self.assertRaisesRegex(RuntimeError, "replay_forward_controller_not_active"):
+            robot.teleop_replay_positions()
+        states["dual_arm_forward_position_controller"] = "active"
+        self.assertEqual(robot.teleop_replay_positions(), [0.0] * 16)
+        snapshots["joints"] = (joints, time.monotonic() - 1.0)
+        with self.assertRaisesRegex(RuntimeError, "replay_joint_feedback_unavailable"):
+            robot.teleop_replay_positions()
+
+    def test_stop_cancels_replay_and_prevents_pico_from_taking_arms(self):
+        plugin, device = self.make_plugin()
+        self.record(plugin)
+        filename = self.finish(plugin)
+        for _ in range(7):
+            self.send(plugin, advance_ms=200, y_pressed=True, b_pressed=True)
+
+        device.q16[0] += 0.08
+        initial = device.q16.copy()
+        prior_writes = len(device.arm_cmds)
+        sent = threading.Event()
+        publish = device.teleop_publish_arms
+
+        def signal_publish(q16):
+            publish(q16)
+            sent.set()
+
+        device.teleop_publish_arms = signal_publish
+        started = plugin.dispatch("play", {"filename": filename})
+        self.assertTrue(sent.wait(1.0))
+        first = device.arm_cmds[prior_writes]
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(first, initial)), 0.005001)
+        extra = _make_frame(seq=self.sequence + 1, received_ns=self.clock.now_ns, x_pressed=True, a_pressed=True)
+        self.assertFalse(plugin.receive(extra))
+        self.assertEqual(plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})["code"], "teleop_already_started")
+        self.assertEqual(plugin.stop()["state"], "idle")
+        stopped = plugin.dispatch("action_status", {"action_id": started["action_id"]})
+        self.assertEqual(stopped["status"], "cancelled", stopped)
+        self.assertFalse(device.teleop_active)
+        self.assertFalse(device.grippers_owned)
+
+    def test_stop_fences_replay_while_file_is_being_read(self):
+        plugin, _ = self.make_plugin()
+        self.record(plugin)
+        filename = self.finish(plugin)
+        plugin.stop()
+        replay, robot = self.make_plugin()
+        reading, resume = threading.Event(), threading.Event()
+        load = replay._load_recording
+        responses = []
+
+        def load_when_resumed(path):
+            reading.set()
+            if not resume.wait(1.0):
+                raise RuntimeError("test did not resume file read")
+            return load(path)
+
+        with mock.patch.object(replay, "_load_recording", side_effect=load_when_resumed):
+            worker = threading.Thread(target=lambda: responses.append(replay.dispatch("play", {"filename": filename})))
+            worker.start()
+            try:
+                self.assertTrue(reading.wait(1.0))
+                self.assertEqual(replay.stop()["state"], "idle")
+            finally:
+                resume.set()
+                worker.join(2.0)
+        self.assertEqual(responses[0]["code"], "replay_cancelled")
+        self.assertEqual(robot.prepared_live, [])
 
 
 class TestPantherTeleopControl(unittest.TestCase):

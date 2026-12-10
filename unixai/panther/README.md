@@ -17,6 +17,7 @@ required for discovery.
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -438,6 +439,32 @@ The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
 put the degree range first so narrow cards show the safety limit. The old
 `j0_deg`/`la0_deg`/`ra0_deg`-style keys remain accepted as hidden API aliases.
+
+## PICO teleoperation and trajectory teaching
+
+Connect `teleop_device` to `teleop_control` in Canvas. Connect the paired PICO
+app before starting the project. Shadow is the default. After checking shadow,
+stop the project and select `live` in the `teleop_control` gear before recording
+or replay. The Canvas form exposes the same trajectory actions as G1.
+
+1. In a live project, lower both sets of arms, release both grips, then hold
+   left `X` and right `A` for one second to calibrate.
+2. Select `record_start`, then squeeze both grips to demonstrate the motion.
+   Releasing either grip adds a pause. Use `record_stop` to save the trajectory.
+3. Release both grips and hold left `Y` and right `B` for one second to hand
+   back control. `recordings` lists saved files. Use `inspect` for the timeline
+   and `start_difference` to compare the current pose with the first target.
+4. With the robot's motion space clear, select `play` and enter the filename.
+   The robot approaches the first target at up to 0.1 rad/s per joint, then
+   follows the recorded targets and pauses. A speed limit can lengthen a segment.
+   Query `action_status` with the returned ID, or stop the project to cancel.
+
+Clips persist in `/opt/phanthy-motus/data/panther/recordings` within the existing
+data mount. They contain the sent targets for all 16 arm joints, available
+measured positions, and enabled gripper commands. Playback uses the live and
+bundled joint limit intersection and rejects an active PICO session. Completion
+reports that the command sequence finished and the Driver released its arm and
+gripper reservations. Physical tracking accuracy is assessed on the robot.
 
 ## Deliberately deferred
 

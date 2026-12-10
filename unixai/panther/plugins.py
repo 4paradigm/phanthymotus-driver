@@ -449,8 +449,9 @@ def build_plugins(config, namespace, device):
         )
         plugins.append(ActuatorPlugin(device, "arm_control", "Safe P2P arm control with verified controller switching", schema, device.arm))
     if on("teleop_control"):
+        from device import _notify_completion
         from teleop_control import TeleopControlPlugin
-        plugins.append(TeleopControlPlugin(device, enabled["teleop_control"]))
+        plugins.append(TeleopControlPlugin(device, enabled["teleop_control"], notify=_notify_completion))
     if on("gripper"):
         schema = _action_schema(
             ["start", "info", "set", "open", "close", "stop"],

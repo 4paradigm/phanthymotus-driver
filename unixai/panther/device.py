@@ -1580,15 +1580,26 @@ class PantherDevice:
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
 
-    def arm_joint_positions(self) -> list[float] | None:
+    def arm_joint_positions(self, *, max_age_s: float = 2.0) -> list[float] | None:
         joint_msg, received = self._get("joints")
-        if not fresh(received):
+        if joint_msg is None or not fresh(received, max_age_s):
             return None
         by_name = {name: float(val) for name, val in zip(joint_msg.name, joint_msg.position)}
         ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
         if any(name not in by_name for name in ordered):
             return None
-        return [by_name[name] for name in ordered]
+        result = [by_name[name] for name in ordered]
+        return result if all(map(math.isfinite, result)) else None
+
+    def teleop_replay_positions(self) -> list[float]:
+        self._ensure_motion_ready()
+        states, received = self._get("controllers")
+        if not fresh(received, 3.0) or (states or {}).get("dual_arm_forward_position_controller") != "active":
+            raise RuntimeError("replay_forward_controller_not_active")
+        positions = self.arm_joint_positions(max_age_s=0.2)
+        if positions is None:
+            raise RuntimeError("replay_joint_feedback_unavailable")
+        return positions
 
     def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
         with self._arm_lock:
@@ -1639,7 +1650,10 @@ class PantherDevice:
         from std_msgs.msg import Float64MultiArray
         msg = Float64MultiArray()
         msg.data = [float(v) for v in positions_16]
-        self._dual_arm_pub.publish(msg)
+        with self._arm_lock:
+            if not self._teleop_active:
+                raise RuntimeError("teleop_control does not own the Panther arms")
+            self._dual_arm_pub.publish(msg)
 
     def teleop_publish_gripper(self, side: str, position: float) -> None:
         with self._arm_lock:

@@ -12,6 +12,7 @@ controller triggers to Panther's OmniPicker grippers.
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
 import json
 import math
@@ -26,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from common.snapshot_archive import AdmittedAction, CompletionGate
 from common.teleop_contract import (
     COMMAND_FORMAT,
     COMMAND_TOPIC,
@@ -38,6 +40,7 @@ from common.teleop_contract import (
     validate_input,
 )
 from teleop_kinematics import DEFAULT_URDF_PATH, PantherArmKinematics, RelativeMapping
+from teleop_trajectory import JOINT_NAMES, MAX_DURATION_S, TrajectoryRecorder, list_recordings, read_recording
 
 
 DEFAULT_DDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -49,6 +52,10 @@ GRIP_ENGAGE_THRESHOLD = 0.5
 GRIPPER_DEADBAND = 0.03
 GRIPPER_MIN_INTERVAL_S = 0.1
 FEEDBACK_INTERVAL_S = 0.05  # 20 Hz state feedback for Canvas & PICO HUD
+REPLAY_START_SPEED_RAD_S = 0.1
+REPLAY_WATCHDOG_S = 0.2
+REPLAY_MAX_STEP_S = 0.05
+REPLAY_START_TIMEOUT_S = 120.0
 
 
 def host_clock_id() -> str:
@@ -189,6 +196,7 @@ class TeleopControlPlugin:
         clock=time.monotonic_ns,
         clock_id: str | None = None,
         use_bus: bool = True,
+        notify=None,
     ):
         self.device = device
         self._cfg = dict(config or {})
@@ -197,6 +205,9 @@ class TeleopControlPlugin:
         self._use_bus = bool(use_bus)
         self._urdf_path = Path(urdf_path)
         self._kinematics: PantherArmKinematics | None = None
+        self._recording_dir = Path(self._cfg.get("data_dir", "/opt/phanthy-motus/data/panther")) / "recordings"
+        self._notify = notify
+        self._completion_gate = CompletionGate()
 
         self._mode = str(self._cfg.get("mode", "shadow"))
         self._position_scale = float(self._cfg.get("position_scale", 0.7))
@@ -250,6 +261,10 @@ class TeleopControlPlugin:
         self._last_gripper_cmd: dict[str, tuple[float, float]] = {}
         self._authority_reserved = False
         self._last_ik_err_m = {"left": 0.0, "right": 0.0}
+        self._generation = 0
+        self._recorder: TrajectoryRecorder | None = None
+        self._replay: dict | None = None
+        self._last_action: dict | None = None
 
     @staticmethod
     def _validate_settings(mode: str, position_scale: float, enable_gripper: bool) -> None:
@@ -288,7 +303,7 @@ class TeleopControlPlugin:
                 "title": "运行模式",
                 "enum": ["live", "shadow"],
                 "default": self._mode,
-                "description": "live 下发真机控制；shadow 仅解算 IK 与回显状态不下发",
+                "description": "shadow 仅预览。live 可遥操、录制和回放。切换前先停止遥操。",
                 "scope": "instance",
             },
             "position_scale": {
@@ -299,6 +314,7 @@ class TeleopControlPlugin:
                 "default": self._position_scale,
                 "description": "手柄相对位移到机械臂末端的缩放系数 [0.1, 1.0]",
                 "scope": "instance",
+                "advanced": True,
             },
             "enable_gripper": {
                 "type": "boolean",
@@ -306,7 +322,25 @@ class TeleopControlPlugin:
                 "default": self._enable_gripper,
                 "description": "启用左右手柄扳机 (trigger) 控制 Panther 左右夹爪",
                 "scope": "instance",
+                "advanced": True,
             },
+        }
+        actions = {
+            "info": {"params": [], "readOnly": True},
+            "config": {"params": []},
+            "start": {"params": ["input_topic"]},
+            "stop": {"params": []},
+            "record_start": {"params": [], "description": "开始录制已标定的 live 遥操"},
+            "record_stop": {"params": [], "description": "结束录制并保存轨迹"},
+            "recordings": {"params": [], "description": "查看已保存的轨迹", "readOnly": True},
+            "inspect": {"params": ["filename"], "required": ["filename"],
+                        "description": "检查轨迹并预览关节位置", "readOnly": True},
+            "start_difference": {"params": ["filename"], "required": ["filename"],
+                                 "description": "查看双臂当前位置和轨迹起点的差值", "readOnly": True},
+            "play": {"params": ["filename"], "required": ["filename"],
+                     "description": "低速移到录制起点并回放；执行前确认机械臂活动空间"},
+            "action_status": {"params": ["action_id"], "required": ["action_id"],
+                              "description": "查询回放进度和结果", "readOnly": True},
         }
         return {
             "name": self.PREFIX,
@@ -316,7 +350,8 @@ class TeleopControlPlugin:
                 "Panther PICO 双臂遥操：在画布连接 teleop_device → teleop_control。"
                 "先连接已配对的 PICO 头显，再启动项目。双臂自然下垂，松开双握把长按 X+A 一秒标定基准；"
                 "松键后按住双 Grip 握把接通双臂实时跟随，扳机控制左右夹爪；"
-                "松开任一 Grip 立即暂停保持；长按 Y+B 一秒清除基准并交还控制权。"
+                "松开任一 Grip 暂停；松握后长按 Y+B 一秒清除基准并交还控制权。"
+                "live 模式可录制和回放。回放前先结束录制并交还遥操控制权。"
             ),
             "configSchema": {
                 "type": "object",
@@ -329,21 +364,15 @@ class TeleopControlPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["info", "config", "start", "stop"],
+                        "enum": list(actions),
                     },
                     "input_topic": {"type": "string"},
-                    "instance_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["live", "shadow"]},
-                    "position_scale": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                    "enable_gripper": {"type": "boolean"},
+                    "filename": {"type": "string", "description": "从录制列表复制完整文件名"},
+                    "action_id": {"type": "string", "description": "回放返回的 action_id"},
                 },
+                "x-completion": {"actions": ["play"], "timeout": 750},
                 "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
-                "x-action-params": {
-                    "info": {"params": []},
-                    "config": {"params": ["mode", "position_scale", "enable_gripper"]},
-                    "start": {"params": ["input_topic"]},
-                    "stop": {"params": []},
-                },
+                "x-action-params": actions,
             },
             "topic_in": [
                 {
@@ -366,9 +395,23 @@ class TeleopControlPlugin:
         return None
 
     def stop(self) -> dict:
-        """Stop teleop loop, close Domain-42 bridge, and release device arm lock."""
+        """Cancel replay, end recording, and stop the teleop input session."""
         with self._lifecycle_lock:
             self._stop_event.set()
+            with self._lock:
+                self._generation += 1
+                recorder = self._recorder
+                if recorder:
+                    recorder.finish()
+                replay = self._replay
+                if replay:
+                    replay["cancel"].set()
+            if replay:
+                replay["thread"].join(timeout=2.0)
+                with self._lock:
+                    if self._replay is replay:
+                        return {"state": "error", "code": "replay_stop_timeout",
+                                "error": "replay is still stopping", "authority_released": False}
             thread = self._thread
             if thread is not None:
                 if thread is not threading.current_thread():
@@ -397,10 +440,13 @@ class TeleopControlPlugin:
                 self._last_step_ns = None
                 self._state = "idle"
                 self._reason = None
-            if hasattr(self.device, "teleop_release"):
-                self.device.teleop_release()
-            self._authority_reserved = False
-            return {"state": "idle", "authority_released": True}
+                if self._authority_reserved:
+                    self.device.teleop_release()
+                    self._authority_reserved = False
+            result = {"state": "idle", "authority_released": True}
+            if recorder:
+                result["recording"] = recorder.wait()
+            return result
 
     def dispatch(self, action: str, args: dict | None = None) -> dict:
         args = args or {}
@@ -413,9 +459,242 @@ class TeleopControlPlugin:
                 return self._start_session(args)
             if action == "stop":
                 return self.stop()
+            if action == "record_start":
+                return self._record_start()
+            if action == "record_stop":
+                return self._record_stop()
+            if action == "recordings":
+                return {"recordings": list_recordings(self._recording_dir)}
+            if action in ("inspect", "start_difference"):
+                recording, limits = self._load_recording(args.get("filename"))
+                if action == "inspect":
+                    return self._inspect_recording(recording)
+                current = self.device.arm_joint_positions(max_age_s=REPLAY_WATCHDOG_S)
+                if current is None:
+                    raise ValueError("replay_joint_feedback_unavailable")
+                target = recording["frames"][0]["target_q"]
+                ready = all(lo <= q <= hi for q, (lo, hi) in zip(current, limits))
+                return {"ready": ready, "target_q": target, "current_q": current,
+                        "joint_delta_rad": [actual - goal for actual, goal in zip(current, target)]}
+            if action == "play":
+                return self._play(args)
+            if action == "action_status":
+                with self._lock:
+                    if not self._last_action or args.get("action_id") != self._last_action["action_id"]:
+                        raise ValueError("unknown_action_id")
+                    return copy.deepcopy(self._last_action)
             return {"state": "error", "code": "unsupported_action", "error": f"unsupported action: {action}"}
-        except (ValueError, RuntimeError, OSError) as exc:
+        except (ValueError, RuntimeError, OSError, OverflowError) as exc:
             return {"state": "error", "code": str(exc), "error": str(exc)}
+
+    def _can_record(self) -> bool:
+        frame = self._latest
+        return bool(self.live and not self._stop_event.is_set() and self._replay is None
+                    and self._authority_reserved and self._operator_session_id and self.mapping.anchor
+                    and not self._needs_calibration and self._state in ("ready", "active")
+                    and frame and 0 <= self._clock() - frame["received_monotonic_ns"] <= MAX_INPUT_AGE_NS
+                    and all(frame[part]["tracked"] for part in ("head_reference", "left", "right")))
+
+    def _recording_binding(self) -> dict:
+        return {"model_sha256": hashlib.sha256(self._urdf_path.read_bytes()).hexdigest()}
+
+    @staticmethod
+    def _recording_limits(kinematics):
+        return tuple((joint.lower, joint.upper)
+                     for side in ("left", "right") for joint in kinematics.chains[side])
+
+    def _record_start(self) -> dict:
+        with self._lock:
+            if self._recorder and self._recorder.thread.is_alive():
+                raise ValueError("recording_busy")
+            if not self._can_record():
+                raise ValueError("live_mapped_teleop_required")
+            if self.device.arm_joint_positions(max_age_s=REPLAY_WATCHDOG_S) is None:
+                raise ValueError("recording_joint_feedback_unavailable")
+            self._recorder = TrajectoryRecorder(self._recording_dir, self._recording_binding(),
+                                                self._recording_limits(self._get_kinematics()), self._clock)
+            return self._recorder.status()
+
+    def _record_stop(self) -> dict:
+        with self._lock:
+            recorder = self._recorder
+            if not recorder:
+                return {"recording": False, "complete": False, "reason": "no_recording"}
+            recorder.finish()
+        return recorder.wait()
+
+    def _live_arm_limits(self):
+        limits = getattr(self.device, "_joint_limits", {}) or {}
+        return tuple(limits.get(name) for name in JOINT_NAMES)
+
+    def _load_recording(self, filename):
+        limits = self._recording_limits(self._build_kinematics())
+        return read_recording(self._recording_dir, filename, self._recording_binding(), limits), limits
+
+    @staticmethod
+    def _inspect_recording(recording):
+        frames = recording["frames"]
+        sampled = frames[::max(1, (len(frames) + 179) // 180)]
+        if sampled[-1] is not frames[-1]:
+            sampled.append(frames[-1])
+        return {**{key: recording[key] for key in ("filename", "sha256", "binding", "joint_names")},
+                "duration_seconds": recording["duration_ns"] / 1e9, "frames": len(frames), "complete": True,
+                "preview": [{"t": pose["t_ns"] / 1e9, "kind": pose["kind"], "target_q": pose["target_q"],
+                             "feedback_q": pose["feedback_q"], "grippers": pose["grippers"]} for pose in sampled]}
+
+    def _check_replay_idle(self):
+        if not self.live:
+            raise ValueError("live_mode_required_for_replay")
+        if self._replay is not None:
+            raise ValueError("replay_active")
+        if self._operator_session_id is not None:
+            raise ValueError("release_teleop_before_replay")
+        if self._recorder and self._recorder.thread.is_alive():
+            raise ValueError("recording_busy")
+        if self._stop_event.is_set() and self._state != "idle":
+            raise ValueError("teleop_stopping")
+
+    def _play(self, args) -> dict:
+        if args.get("execute") is False:
+            raise ValueError("use_inspect_before_replay")
+        with self._lock:
+            self._check_replay_idle()
+            generation = self._generation
+        live_limits = self._live_arm_limits()
+        recording, limits = self._load_recording(args.get("filename"))
+        grippers = any(pose["grippers"] for pose in recording["frames"])
+        with self._lifecycle_lock, self._lock:
+            if generation != self._generation:
+                raise ValueError("replay_cancelled")
+            self._check_replay_idle()
+            if grippers and not self._enable_gripper:
+                raise ValueError("recording_requires_gripper_enabled")
+            action_id = "panther_replay_" + secrets.token_hex(8)
+            replay = {"action_id": action_id, "cancel": threading.Event(), "live_limits": live_limits,
+                      "grippers": grippers, "deadline": time.monotonic() + MAX_DURATION_S + 135}
+            worker = threading.Thread(target=self._run_replay, args=(replay, recording, limits),
+                                      name="panther_trajectory_replay", daemon=True)
+            replay["thread"] = worker
+            if self._notify:
+                self._completion_gate.open(action_id)
+            self._replay = replay
+            try:
+                worker.start()
+            except RuntimeError:
+                self._replay = None
+                self._completion_gate.close(action_id)
+                raise
+            self._last_action = {"action_id": action_id, "status": "running", "phase": "moving_to_start", "result": {}}
+            self._state, self._reason = "replay", "moving_to_start"
+            self._latest = None
+            self._buttons.clear()
+            return {"state": "replay", "status": "running", "action_id": AdmittedAction(action_id)}
+
+    def response_sent(self, action_id):
+        self._completion_gate.release(action_id)
+
+    def _wait_replay(self, replay, deadline):
+        while True:
+            if replay["cancel"].is_set():
+                raise RuntimeError("replay_cancelled")
+            now = time.monotonic()
+            if now > replay["deadline"]:
+                raise RuntimeError("replay_timeout")
+            if now - replay["checked_at"] > REPLAY_WATCHDOG_S:
+                raise RuntimeError("replay_watchdog_timeout")
+            if self._live_arm_limits() != replay["live_limits"]:
+                raise RuntimeError("replay_joint_limits_changed")
+            current = self.device.teleop_replay_positions()
+            checked = time.monotonic()
+            if checked - now > REPLAY_WATCHDOG_S:
+                raise RuntimeError("replay_watchdog_timeout")
+            replay["checked_at"] = checked
+            if checked >= deadline:
+                return current
+            replay["cancel"].wait(min(REPLAY_MAX_STEP_S, deadline - checked))
+
+    def _replay_move(self, replay, current, target, last_write, speed, *, timeout_at=None):
+        period = max(0.005, min(REPLAY_MAX_STEP_S, 1.0 / self._rate_hz))
+        target = np.asarray(target)
+        while not np.array_equal(current, target):
+            self._wait_replay(replay, last_write + period)
+            now = time.monotonic()
+            if timeout_at is not None and now > timeout_at:
+                raise RuntimeError("replay_start_timeout")
+            max_step = speed * min(REPLAY_MAX_STEP_S, now - last_write)
+            delta = target - current
+            distance = float(np.max(np.abs(delta)))
+            current = target if distance <= max_step else current + delta * (max_step / distance)
+            with self._lock:
+                if replay["cancel"].is_set():
+                    raise RuntimeError("replay_cancelled")
+                self.device.teleop_publish_arms(current.tolist())
+                self._applied_sequence += 1
+                last_write = time.monotonic()
+        return current, last_write
+
+    def _run_replay(self, replay, recording, limits):
+        status = "error"
+        result = {"filename": recording["filename"], "sha256": recording["sha256"]}
+        try:
+            if replay["cancel"].is_set():
+                raise RuntimeError("replay_cancelled")
+            self.device.teleop_prepare(live=True, enable_gripper=replay["grippers"])
+            with self._lock:
+                self._authority_reserved = True
+            replay["checked_at"] = time.monotonic()
+            current = np.asarray(self._wait_replay(replay, replay["checked_at"]))
+            if any(not lo <= q <= hi for q, (lo, hi) in zip(current, limits)):
+                raise ValueError("replay_start_outside_joint_limits")
+
+            frames = recording["frames"]
+            current, last_write = self._replay_move(
+                replay, current, frames[0]["target_q"], time.monotonic(),
+                min(REPLAY_START_SPEED_RAD_S, self._max_joint_speed_rad_s),
+                timeout_at=time.monotonic() + REPLAY_START_TIMEOUT_S,
+            )
+            with self._lock:
+                self._last_action["phase"] = self._reason = "replaying"
+
+            due, last_stamp, grippers = time.monotonic(), 0, {}
+            for frame in frames:
+                due += (frame["t_ns"] - last_stamp) / 1e9
+                self._wait_replay(replay, due)
+                if frame["kind"] == "target":
+                    current, last_write = self._replay_move(replay, current, frame["target_q"], last_write,
+                                                            self._max_joint_speed_rad_s)
+                    with self._lock:
+                        if replay["cancel"].is_set():
+                            raise RuntimeError("replay_cancelled")
+                        for side, value in frame["grippers"].items():
+                            if grippers.get(side) != value:
+                                self.device.teleop_publish_gripper(side, value)
+                                grippers[side] = value
+                # Serialize any necessary speed-limited transition without catching up.
+                due = max(due, time.monotonic())
+                last_stamp = frame["t_ns"]
+            self._wait_replay(replay, due + (recording["duration_ns"] - last_stamp) / 1e9)
+            status = "completed"
+            result["frames"] = len(frames)
+        except Exception as exc:
+            status = "cancelled" if replay["cancel"].is_set() else "error"
+            result["reason"] = str(exc)
+        finally:
+            with self._lock:
+                if self._authority_reserved:
+                    self.device.teleop_release()
+                    self._authority_reserved = False
+                if status == "completed" and replay["cancel"].is_set():
+                    status = "cancelled"
+                result["authority_released"] = True
+                self._replay = None
+                if self._binding is not None and not self._stop_event.is_set():
+                    self._state, self._reason = "ready", "waiting_baseline_confirmation"
+                else:
+                    self._state, self._reason = "idle", None
+                self._last_action = {"action_id": replay["action_id"], "status": status, "result": result}
+            if self._notify and self._completion_gate.wait(replay["action_id"], 2.0):
+                self._notify(replay["action_id"], status, result, self.PREFIX)
 
     def _configure(self, args: dict) -> dict:
         with self._lifecycle_lock:
@@ -429,6 +708,10 @@ class TeleopControlPlugin:
                         "cannot switch teleop mode while session is running; stop teleop_control first"
                     )
                 if gripper != self._enable_gripper:
+                    if self._replay is not None:
+                        raise ValueError("cannot change gripper settings during replay")
+                    if self._recorder:
+                        self._recorder.finish()
                     if self._authority_reserved:
                         self.device.teleop_set_gripper_enabled(mode == "live" and gripper)
                     self._last_gripper_cmd.clear()
@@ -479,6 +762,7 @@ class TeleopControlPlugin:
                 raise
 
             with self._lock:
+                self._generation += 1
                 self._binding = {
                     "command_topic": COMMAND_TOPIC,
                     "feedback_topic": STATE_TOPIC,
@@ -586,7 +870,7 @@ class TeleopControlPlugin:
     def receive(self, value: dict) -> bool:
         """Validate and admit one incoming motus.teleop.command/1 frame."""
         with self._lock:
-            if self._binding is None or self._stop_event.is_set():
+            if self._binding is None or self._stop_event.is_set() or self._replay is not None:
                 return False
             try:
                 frame = validate_input(
@@ -616,6 +900,8 @@ class TeleopControlPlugin:
             if epochs != self._input_epochs:
                 self._buttons.clear()
             if self._mapping_epochs is not None and epochs != self._mapping_epochs:
+                if self._recorder:
+                    self._recorder.finish()
                 self._mapping_epochs = None
                 self._needs_calibration = True
                 self.mapping.anchor = None
@@ -682,6 +968,9 @@ class TeleopControlPlugin:
         left_q, right_q = joints
         left_pose = kin.ee_pose_7("left", left_q)
         right_pose = kin.ee_pose_7("right", right_q)
+        if self._recorder:
+            self._recorder.finish()
+        self._generation += 1
         self.mapping.calibrate(frame, (left_pose, right_pose))
         self._mapping_epochs = frame["connection_epoch"], frame["space_epoch"]
         self._needs_calibration = False
@@ -697,6 +986,9 @@ class TeleopControlPlugin:
         self._reason = "release_buttons_then_regrip"
 
     def _reset_session(self) -> None:
+        self._generation += 1
+        if self._recorder:
+            self._recorder.finish()
         self._operator_session_id = None
         self._mapping_epochs = None
         self._needs_calibration = True
@@ -725,10 +1017,14 @@ class TeleopControlPlugin:
             self.device.teleop_publish_gripper(side, target)
             self._last_gripper_cmd[side] = (target, now)
 
+    def _pause_recording(self, stamp):
+        if self._recorder:
+            self._recorder.pause(stamp)
+
     def step(self) -> None:
         """Advance teleop state machine and emit one rate-limited IK command when active."""
         with self._lock:
-            if self._stop_event.is_set() or self._binding is None:
+            if self._stop_event.is_set() or self._binding is None or self._replay is not None:
                 return
             frame = self._latest
             now_ns = self._clock()
@@ -740,6 +1036,7 @@ class TeleopControlPlugin:
                     self._state = "hold"
                     self._reason = "input_stale"
                 self._last_step_ns = None
+                self._pause_recording(now_ns)
                 return
 
             both_grips = (
@@ -768,6 +1065,7 @@ class TeleopControlPlugin:
                 self._state = "hold"
                 self._reason = "tracking_lost"
                 self._last_step_ns = None
+                self._pause_recording(now_ns)
                 return
 
             if not both_grips:
@@ -776,6 +1074,7 @@ class TeleopControlPlugin:
                     self._state = "hold"
                     self._reason = "operator_pause"
                 self._last_step_ns = None
+                self._pause_recording(now_ns)
                 return
 
             if not self._release_seen:
@@ -814,16 +1113,33 @@ class TeleopControlPlugin:
                 next_q[side] = kin.clamp(side, q_prev + delta)
                 self._last_ik_err_m[side] = round(pos_err, 4)
 
+            if self.live:
+                q16 = [*next_q["left"].tolist(), *next_q["right"].tolist()]
+                if self._stop_event.is_set():
+                    return
+                try:
+                    self.device.teleop_publish_arms(q16)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self._state, self._reason = "hold", "teleop_output_error"
+                    self._last_error = str(exc)
+                    self._last_step_ns = None
+                    self._pause_recording(self._clock())
+                    return
+
             self._cmd_q = next_q
             self._last_step_ns = now_ns
-            self._state = "active"
-            self._reason = None
+            self._state, self._reason = "active", None
             self._applied_sequence += 1
 
             if self.live:
-                q16 = [*next_q["left"].tolist(), *next_q["right"].tolist()]
-                self.device.teleop_publish_arms(q16)
-            self._maybe_update_grippers(frame)
+                try:
+                    self._maybe_update_grippers(frame)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self._last_error = str(exc)
+                if self._recorder and self._recorder.recording:
+                    measured = self.device.arm_joint_positions(max_age_s=REPLAY_WATCHDOG_S)
+                    self._recorder.capture(self._clock(), q16, measured,
+                                           {side: value for side, (value, _) in self._last_gripper_cmd.items()})
 
     def input_status(self) -> dict:
         with self._lock:
@@ -854,7 +1170,7 @@ class TeleopControlPlugin:
         with self._lock:
             self._feedback_sequence += 1
             in_status = self.input_status()
-            output_active = bool(self.live and self._state == "active")
+            output_active = bool(self.live and self._state in ("active", "replay"))
             instance_id = (
                 self._binding["source_instance_id"]
                 if self._binding is not None
@@ -894,26 +1210,36 @@ class TeleopControlPlugin:
                     "applied_sequence": self._applied_sequence,
                     "ik_pos_error_m": dict(self._last_ik_err_m),
                 },
+                "recording": self._recorder.status() if self._recorder else None,
+                "replay_active": self._replay is not None,
                 "receipts": [],
             }
 
     def info(self) -> dict:
         with self._lock:
             tool = self.get_tool()
+            input_status = self.input_status()
             return {
                 "state": self._state,
                 "reason": self._reason,
                 "mode": self._mode,
                 "position_scale": self._position_scale,
                 "enable_gripper": self._enable_gripper,
+                "effective_config": {"mode": self._mode, "position_scale": self._position_scale,
+                                     "enable_gripper": self._enable_gripper},
                 "binding": copy.deepcopy(self._binding),
-                "input_status": self.input_status(),
+                "input_status": input_status,
+                "input_fresh": input_status["state"] == "fresh",
                 "mapping_epoch": self.mapping.epoch,
                 "operator_session_id": self._operator_session_id,
                 "mapped": bool(self.mapping.anchor and not self._needs_calibration),
                 "applied_sequence": self._applied_sequence,
                 "ik_pos_error_m": dict(self._last_ik_err_m),
                 "capabilities": list(self.CAPABILITIES),
+                "can_record": self._can_record(),
+                "recording": self._recorder.status() if self._recorder else None,
+                "replay_active": self._replay is not None,
+                "last_action": copy.deepcopy(self._last_action),
                 "feedback": self.feedback() if self._binding else None,
                 "topic_in": tool["topic_in"],
                 "topic_out": tool["topic_out"],
