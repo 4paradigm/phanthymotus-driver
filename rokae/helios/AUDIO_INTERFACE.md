@@ -10,7 +10,7 @@
 | Card | Type | Stream | Notes |
 |---|---|---|---|
 | `mic` | sensor | out `/<ns>/audio/mic`, `audio/pcm-16k` | `arecord -D plughw:CARD=AIUIUSBMC,DEV=0 -c 8 -r 16000`, one channel published per 512-sample frame |
-| `speaker` | actuator | in `audio/pcm-16k` (`input_topic` from Core) | `aplay -D plughw:CARD=APE,DEV=0 -c 2 -r 16000` (mono input duplicated to L/R, see below); bounded queue (`speaker_queue_ms`, default 400 ms) drops oldest audio instead of blocking ROS; `aplay --buffer-time` = `speaker_buffer_ms` (default 96 ms) |
+| `speaker` | actuator | in `audio/pcm-16k` (`input_topic` from Core) | `aplay -D plughw:CARD=APE,DEV=0 -c 2 -r 16000` (mono input duplicated to L/R, see below); bounded queue (`speaker_queue_ms`, default 400 ms) drops oldest audio instead of blocking ROS; `aplay --buffer-time` = `speaker_buffer_ms` (default 64 ms) |
 
 - Devices open only when a card starts; stopping releases them. Capture and playback failures (busy device, missing card) are reported in `info.last_error`.
 - The speaker switches `CVB-RT OUT` on only if it was off and restores it on stop, and also when `aplay` dies or its pipe breaks during playback (the card then drops its subscription, goes `idle` and reports `last_error`).
@@ -34,7 +34,7 @@ duplicates each sample to L/R before `aplay -c 2` (`speaker_channels: 2`, defaul
 ## Speaker latency
 
 ALSA's default `aplay` buffer is several hundred ms and the original queue held ~2 s, which made
-browser-mic → speaker tests feel slow. Defaults are now `speaker_buffer_ms: 96` (period = buffer/4)
+browser-mic → speaker tests feel slow. Defaults are now `speaker_buffer_ms: 64` (period = buffer/4)
 and `speaker_queue_ms: 400`. The queue must stay above the largest upstream burst: Core's browser mic
 (`remote_mic`) captures 4096 samples (256 ms) and publishes them as eight 32 ms frames at once, and
 Perception TTS sends a 5-frame (160 ms) prebuffer then paces in real time. Raise `speaker_buffer_ms`

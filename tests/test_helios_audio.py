@@ -404,6 +404,27 @@ def test_speaker_cleans_up_when_aplay_breaks_during_playback():
     assert mixer.on is False
 
 
+def test_speaker_without_keep_alive_cleans_up_when_aplay_exits_while_idle():
+    # Without keep-alive nothing is written while the queue is empty, so no write fails when
+    # aplay dies: the writer must notice the exit itself and release the subscription and the
+    # line-out, instead of waiting for the next audio message.
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        return processes[-1]
+
+    ros, mixer = FakeRos(), FakeMixer(on=False)
+    spk = HeliosSpeaker({"speaker_keep_alive": False}, ros=ros, popen=popen, mixer=mixer)
+    spk.dispatch("start", {"input_topic": "/tts"})
+    assert mixer.on is True
+    processes[0].returncode = 1  # aplay exits; no audio arrives
+    assert wait_for(lambda: mixer.on is False and "/tts" not in ros.subscriptions)
+    info = spk.dispatch("info", {})
+    assert info["state"] == "idle" and "aplay exited with code 1" in info["last_error"]
+    assert processes[0].stdin.getvalue() == b""  # no silence written with keep-alive off
+
+
 def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
     spk, ros, processes = speaker(FakeMixer())
     spk.dispatch("start", {"input_topic": "/tts"})

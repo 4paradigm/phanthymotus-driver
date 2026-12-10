@@ -66,6 +66,7 @@ SPEAKER_IDLE_GAP_S = 0.25  # longer than the amplifier's off delay: treat as a n
 # aplay's stdin pipe is a buffer of its own (64 KiB by default: ~1 s of 16 kHz stereo) that the
 # queue depth never shows. Shrink it to four output frames so at most 128 ms can wait there.
 SPEAKER_PIPE_FRAMES = 4
+IDLE_POLL_S = 0.1  # without keep-alive: how often an idle writer checks that aplay still runs
 PIPE_POLL_S = 0.004  # how often the writer checks whether aplay has read the last frame
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)  # Linux
 
@@ -593,11 +594,19 @@ class HeliosSpeaker:
                     return
             try:
                 waited = time.monotonic()
-                data = q.get(timeout=timeout) if self._keep_alive else q.get()
+                data = q.get(timeout=timeout if self._keep_alive else IDLE_POLL_S)
             except queue.Empty:
                 # Thread wake-up lateness: GIL or scheduler stalls show up here.
                 late_ms = (time.monotonic() - waited - timeout) * 1000
-                self._max_wake_late_ms = max(self._max_wake_late_ms, late_ms)
+                if self._keep_alive:
+                    self._max_wake_late_ms = max(self._max_wake_late_ms, late_ms)
+                if process.poll() is not None:
+                    # aplay died while nothing was being written (without keep-alive no write
+                    # would ever fail): clean up as stop would, so the line-out goes back off.
+                    self._playback_failed(process, f"aplay exited with code {process.poll()}")
+                    return
+                if not self._keep_alive:
+                    continue
                 data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
             else:
                 filler = False
