@@ -43,7 +43,7 @@ class Tests(unittest.TestCase):
 
 class IntegrationTests(unittest.TestCase):
     def test_registration_and_image(self):
-        self.assertIn("plugins.append(GasSensorPlugin(", (DRIVER/"device.py").read_text(encoding="utf-8"))
+        # Actual registration and explicit disable are covered by DeploymentTests.
         self.assertIn("name: gas_sensor,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn("gas_sensor.py", (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn("gas_sensor:", (DRIVER/"config.yaml").read_text(encoding="utf-8"))

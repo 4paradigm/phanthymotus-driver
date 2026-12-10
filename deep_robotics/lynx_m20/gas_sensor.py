@@ -95,6 +95,11 @@ class GasSensorPlugin:
     def get_tool(self):
         return tool("gas_sensor", "sensor", "Six gas concentrations and verified optional environment fields; alarm meanings unknown, not a safety determination.", topic_out=[{"topic": self.topic, "format": "data/json"}])
 
+    def prepare_publisher(self):
+        from std_msgs.msg import String
+        if self.publisher is None:
+            self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
+
     def start(self):
         pass  # Explicit card start only: the relay has a single receiver.
 
@@ -163,9 +168,7 @@ class GasSensorPlugin:
             if not self.exclusive_authorized:
                 return {"state":"error", "error":"exclusive relay registration not authorized; ask the deployment operator to set M20_GAS_RELAY_EXCLUSIVE=true after confirming sole receiver use",
                         "exclusive_registration_authorized": False}
-            from std_msgs.msg import String
-            if self.publisher is None:
-                self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
+            self.prepare_publisher()
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.settimeout(0.25)
