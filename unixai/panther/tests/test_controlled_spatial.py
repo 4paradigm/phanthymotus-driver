@@ -2344,6 +2344,8 @@ class StraightPlanTests(unittest.TestCase):
         self.assertGreater(seen_plans[0].start_x, plan.start_x)
         self.assertAlmostEqual(seen_plans[0].target_x, 2.0)
         self.assertAlmostEqual(seen_plans[0].target_y, 0.0)
+        self.assertTrue(nav["probe_executed"])
+        self.assertEqual(nav["obstacle_probe_attempts"], 1)
 
     def test_straight_executor_cancel_stops_before_motion(self):
         import threading
@@ -2642,7 +2644,8 @@ class StraightPlanTests(unittest.TestCase):
         result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
         self.assertEqual(starts, [True])
         self.assertTrue(result["recovery_pending"])
-        self.assertTrue(result["recovery_starts_before_motion"])
+        self.assertTrue(result["initial_probe_authorized"])
+        self.assertNotIn("recovery_starts_before_motion", result)
         self.assertTrue(result["straight_check"]["probe_start_rotation_clear"])
 
     def test_straight_mode_start_probe_requires_clear_rotation_sweep(self):

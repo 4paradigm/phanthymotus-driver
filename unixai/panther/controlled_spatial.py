@@ -1641,6 +1641,8 @@ class ControlledSpatialPlugin:
                 'navigator': navigator,
                 'plan': plan,
                 'initial_probe': bool(initial_probe),
+                'initial_probe_authorized': bool(initial_probe),
+                'probe_executed': False,
             }
             thread = threading.Thread(
                 target=self._run_straight_nav,
@@ -1832,6 +1834,7 @@ class ControlledSpatialPlugin:
                             probe_left_clearance_m=safety['probe_left_clearance_m'],
                             probe_right_clearance_m=safety['probe_right_clearance_m'],
                             obstacle_probe_attempts=navigator.obstacle_probe_attempts,
+                            probe_executed=bool(navigator.obstacle_probe_attempts),
                             probe_side=navigator.probe_side,
                             cross_track_retries=navigator.cross_track_retries,
                         )
@@ -3236,7 +3239,7 @@ class ControlledSpatialPlugin:
                 mode='straight',
                 straight_check=check,
                 recovery_pending=bool(allow_initial_probe),
-                recovery_starts_before_motion=start_blocked_probe,
+                initial_probe_authorized=start_blocked_probe,
                 plan={
                     'distance_m': round(plan.distance_m, 3),
                     'travel_yaw': plan.travel_yaw,
