@@ -112,8 +112,11 @@ class TeleopControlPlugin:
         elif action == "stop":
             self.stop()
         elif action != "info":
-            raise ValueError(f"teleop_control 不支持操作 {action!r}")
-        return {**self._status(), "topic_out": self.get_tool()["topic_out"]}
+            return None
+        status = self._status()
+        if action == "start" and status["state"] == "running":
+            status["state"] = "ready"
+        return {**status, "topic_out": self.get_tool()["topic_out"]}
 
     def _start_session(self, input_topic):
         if input_topic != COMMAND_TOPIC:
