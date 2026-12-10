@@ -174,6 +174,37 @@ def test_go_home_uses_selected_dock_when_name_omitted(home):
     assert fake.charged == (1.5, -2.0, 0.3, None, 60)
 
 
+def test_cancel_during_charge_rpc_cancels_returned_job(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    original_charge = fake.charge
+    charge_started = threading.Event()
+    release_charge = threading.Event()
+
+    def slow_charge(*args, **kwargs):
+        charge_started.set()
+        assert release_charge.wait(3)
+        return original_charge(*args, **kwargs)
+
+    fake.charge = slow_charge
+    result = {}
+
+    def run_go_home():
+        result["value"] = plugin.dispatch(
+            "go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+
+    thread = threading.Thread(target=run_go_home)
+    thread.start()
+    assert charge_started.wait(3)
+    assert plugin.dispatch("cancel", {})["state"] == "cancelling"
+    release_charge.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert result["value"]["state"] == "cancelled"
+    assert fake.cancelled == ["job-1"]
+    assert plugin.dispatch("status", {})["active_job"] is False
+
+
 def test_cancel_active_go_home(home):
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})

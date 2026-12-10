@@ -370,6 +370,18 @@ class HomeCard:
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id
+                cancelled = job["cancel"].is_set()
+            if cancelled:
+                try:
+                    self.client.cancel(job["job_id"])
+                except Exception as exc:
+                    self._pool.submit(self._run_job, job, charge_job, int(timeout))
+                    raise RuntimeError(
+                        f"cancelled before job id was assigned but VMR stop failed: {exc}") from exc
+                with self._lock:
+                    if self._job is job:
+                        self._job = None
+                return {"state": "cancelled", "action_id": job["action_id"], "dock": dock}
             self._pool.submit(self._run_job, job, charge_job, int(timeout))
         except Exception:
             with self._lock:
