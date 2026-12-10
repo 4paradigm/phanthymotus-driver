@@ -95,7 +95,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
 | MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
-| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `motion_id` is the motion file's **absolute path**; `cmd_end` auto-returns to initial pose |
+| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` (`execute`/`reset`) | `motion_id` is the motion file's **absolute path**, taken from the motion catalog; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
 | TTSService@HDU:59301 | PlayMediaFile | `tts` (`play_media`) | |
 | TTSService@HDU:59301 | GetAudioStatus | `tts` (`status`) | by `trace_id` |
@@ -135,7 +135,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | `/hal/neck_middle_livox_lidar/pointcloud` | sensor_msgs/PointCloud2 | `lidar_cloud` | neck Livox |
 | `/ros2/body_drive/pelvis_imu/data` | sensor_msgs/Imu | `imu` | pelvis IMU |
 | `/ros2/body_drive/torso_imu/data` | sensor_msgs/Imu | `imu` | torso IMU (merged into one card) |
-| 9× camera topics (see `device.py` `CAMERA_TOPICS`) | sensor_msgs/Image | `camera` | head×3 fisheye, chest D457 rgb+depth, waist D415 rgb+depth, wrist×2 D405; config picks the streams (default includes chest depth) — RGB re-encoded to `image/jpeg`, depth to `image/depth-zlib` (README_dev renderer formats; raw mirror would be 614KB/frame) |
+| 10× camera streams (see `cameras.py` `STREAMS`) | sensor_msgs/Image | `ext_camera` | head left/right/rear fisheye, head stereo left/right, right armpit fisheye, chest D457 rgb+depth, waist D415 rgb+depth. Wrist D405×2 advertised but emit no frames, not wired. `plugins.camera.streams` picks the mirrored streams; each `ext_camera` instance selects one and declares its `camera_info`. RGB re-encoded to `image/jpeg` (relay default: long side ≤ 384 px, q30, ~6 FPS, configurable), depth stretched to 640×480 and compressed to `image/depth-zlib` |
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 

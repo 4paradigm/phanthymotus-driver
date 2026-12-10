@@ -58,7 +58,8 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
     assert descriptor["mcp_url"] == "http://localhost:15747/mcp"
     assert {card["name"]: card["type"] for card in descriptor["cards"]} == {
         "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
-        "imu": "sensor", "loco_state": "sensor", "model": "resource",
+        "camera_depth": "sensor", "imu": "sensor", "loco_state": "sensor",
+        "loco_relative_move": "actuator", "model": "resource", "arm_control": "actuator",
     }
 
 
@@ -71,7 +72,7 @@ def test_main_service_grants_the_required_camera_nodes_without_per_node_binds():
     assert "/run/udev:/run/udev:ro" in service["volumes"]
     assert "devices" not in service
     # The SDK ships in the image; nothing about it is host- or site-specific.
-    assert not any("orbbec" in mount.lower() for mount in service["volumes"])
+    assert not any("orbbec" in str(mount).lower() for mount in service["volumes"])
     assert not any("ORBBEC" in entry for entry in service["environment"])
 
 

@@ -24,6 +24,7 @@ import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import Future
 from contextlib import contextmanager
 from io import BytesIO
@@ -94,6 +95,7 @@ class FakeNode:
         self.context = context
         self.publishers = {}
         self.subscriptions = []
+        self.destroyed_subscriptions = []
         self.callback_groups = {}
         self.timers = []
 
@@ -103,9 +105,19 @@ class FakeNode:
         return pub
 
     def create_subscription(self, msg_type, topic, callback, qos, callback_group=None):
-        self.subscriptions.append((topic, callback))
+        entry = (topic, callback)
+        handle = types.SimpleNamespace(topic=topic, callback=callback, _entry=entry)
+        self.subscriptions.append(entry)
         self.callback_groups[topic] = callback_group
-        return object()
+        return handle
+
+    def destroy_subscription(self, subscription):
+        entry = getattr(subscription, "_entry", None)
+        if entry in self.subscriptions:
+            self.subscriptions.remove(entry)
+            self.destroyed_subscriptions.append(entry[0])
+            return True
+        return False
 
     def create_timer(self, period, callback):
         timer = types.SimpleNamespace(period=period, callback=callback)
@@ -142,6 +154,9 @@ class FakeExecutor:
 
     def spin(self):
         pass
+
+    def spin_once(self, timeout_sec=None):
+        raise SystemExit  # ends a spin thread quietly; callers fall back to inline
 
 
 class FakeROS2:
@@ -221,6 +236,11 @@ FULL_PLUGINS = {
                            "waist_front_d415_depth"]},
     "lidar_cloud": {"enabled": True}, "battery": {"enabled": True},
     "estop": {"enabled": True},
+    # A path that never exists: inventory tests must not read or write the
+    # robot's state file. Tests that exercise persistence pass their own.
+    "ext_camera": {"enabled": True,
+                   "state_file": str(Path(tempfile.gettempdir()) / "a3-ext-camera-unused" /
+                                     f"{os.getpid()}" / "state.json")},
     "vision_capture": {"enabled": True},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
@@ -485,7 +505,7 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected = load_driver_yaml_cards()
         # Legacy test configuration enables the multiplexed compatibility card;
-        # production config uses the three fixed camera cards instead.
+        # production config uses the ext_camera card instead.
         expected.pop("camera", None)
         if "camera" in by_name:
             by_name.pop("camera")
@@ -584,10 +604,26 @@ class ToolInventoryTests(unittest.TestCase):
     def test_jazzy_relay_camera_subscriptions_use_media_executor(self):
         from unittest.mock import patch
 
+        class InvalidHandle(Exception):
+            pass
+
+        class SpinningExecutor(FakeExecutor):
+            """Spins like rclpy; the first step raises like a take on a destroyed sub."""
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.running, self.raised = True, False
+                self.context = types.SimpleNamespace(ok=lambda: self.running)
+
+            def spin_once(self, timeout_sec=None):
+                if not self.raised:
+                    self.raised = True
+                    raise InvalidHandle("destruction was requested")
+                time.sleep(0.005)
+
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         executors = types.ModuleType("rclpy.executors")
-        executors.MultiThreadedExecutor = FakeExecutor
+        executors.MultiThreadedExecutor = SpinningExecutor
         with tempfile.TemporaryDirectory() as temp_dir, \
                 patch.dict(os.environ, {
                     "A3_JAZZY_RELAY": "1",
@@ -597,11 +633,26 @@ class ToolInventoryTests(unittest.TestCase):
                 patch.object(sys.modules["rclpy"], "executors", executors, create=True):
             plugins, _ = build_bundle_plugins(config)
             nodes = next(iter(plugins.values())).nodes
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+            nodes.set_active_camera_streams({"head_left_fisheye"})
+        try:
+            media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
+            robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
+            self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
 
-        media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
-        robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
-        self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
-        self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
+            destroyed_on = []
+            destroy = nodes.media_robot.destroy_subscription
+            nodes.media_robot.destroy_subscription = lambda sub: (
+                destroyed_on.append(threading.current_thread().name), destroy(sub))[1]
+            nodes.set_active_camera_streams(set())
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+            # Released on the spin thread, which survived the InvalidHandle step.
+            self.assertEqual(destroyed_on, ["a3-media-ros-executor"])
+            self.assertTrue(nodes._media_ros_thread.is_alive())
+        finally:
+            nodes._media_ros_executor.running = False
+            nodes._media_ros_thread.join(1)
 
     def test_microphone_callbacks_do_not_share_the_reentrant_media_group(self):
         """HAL PCM arrives in bursts; re-entrant callbacks could reorder a burst
@@ -631,6 +682,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy/cv2 not installed on this host")
 
         import numpy as np
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -664,6 +716,7 @@ class ToolInventoryTests(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy/cv2 not installed on this host")
 
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -684,6 +737,7 @@ class ToolInventoryTests(unittest.TestCase):
         config["plugins"] = FULL_PLUGINS
         plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        nodes.set_active_camera_streams({"chest_front_d457_depth"})
         depth_cb = dict(nodes.robot.subscriptions)["/hal/chest_front_d457_camera/depth"]
         finished = Future()
         finished.set_result(None)
@@ -708,6 +762,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy not installed on this host")
 
         import zlib
+        nodes.set_active_camera_streams({"chest_front_d457_depth"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         depth_cb = subs["/hal/chest_front_d457_camera/depth"]
         depth_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_chest_front_d457_depth"]
@@ -722,14 +777,17 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
-        self.assertEqual(zlib.decompress(out.data), depth.tobytes())
-        self.assertLess(len(out.data), len(depth.tobytes()))
+        # image/depth-zlib is a fixed 640x480 payload: any other size is stretched.
+        expected = device.a3_cameras.depth_to_contract(depth.reshape(h, w))
+        self.assertEqual(zlib.decompress(out.data), np.ascontiguousarray(expected).tobytes())
+        self.assertEqual(len(zlib.decompress(out.data)), 640 * 480 * 2)
 
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
 
@@ -886,6 +944,94 @@ class StartStopLifecycleTests(unittest.TestCase):
                 else:
                     os.environ["A3_RELAY_ACTIVE_STREAMS"] = previous_active
 
+class RelayControlTests(unittest.TestCase):
+    def test_camera_sync_preserves_non_camera_controls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            control = Path(temp_dir) / "active_streams"
+            control.write_text("head_right_fisheye\nmap_cloud\nother_consumer\n")
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control)}):
+                self.assertIsNone(device._sync_relay_streams({"head_left_fisheye"}))
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"head_left_fisheye", "map_cloud", "other_consumer"})
+                self.assertIsNone(device._sync_relay_streams(set()))
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"map_cloud", "other_consumer"})
+                device._set_relay_stream("head_left_fisheye", True)
+                device._set_relay_stream("map_cloud", False)
+                self.assertEqual(set(control.read_text().splitlines()),
+                                 {"head_left_fisheye", "other_consumer"})
+
+    def test_camera_sync_and_map_toggle_serialize_entire_update(self):
+        for camera_first in (True, False):
+            for enable_map in (True, False):
+                with self.subTest(camera_first=camera_first, enable_map=enable_map), \
+                        tempfile.TemporaryDirectory() as temp_dir:
+                    control = Path(temp_dir) / "active_streams"
+                    initial = {"head_right_fisheye"}
+                    if not enable_map:
+                        initial.add("map_cloud")
+                    control.write_text("".join(f"{key}\n" for key in sorted(initial)))
+                    replacing = threading.Event()
+                    release = threading.Event()
+                    second_started = threading.Event()
+                    second_finished = threading.Event()
+                    errors = []
+                    replace = os.replace
+
+                    def paused_replace(source, target):
+                        if not replacing.is_set():
+                            replacing.set()
+                            if not release.wait(3):
+                                raise RuntimeError("timed out releasing first writer")
+                        return replace(source, target)
+
+                    def sync_camera():
+                        result = device._sync_relay_streams({"head_left_fisheye"})
+                        if result is not None:
+                            raise RuntimeError(result)
+
+                    def toggle_map():
+                        device._set_relay_stream("map_cloud", enable_map)
+
+                    first, second = ((sync_camera, toggle_map) if camera_first
+                                     else (toggle_map, sync_camera))
+
+                    def run(operation, is_second=False):
+                        if is_second:
+                            second_started.set()
+                        try:
+                            operation()
+                        except Exception as exc:
+                            errors.append(exc)
+                        finally:
+                            if is_second:
+                                second_finished.set()
+
+                    with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control)}), \
+                            patch.object(device.os, "replace", side_effect=paused_replace):
+                        writer1 = threading.Thread(target=run, args=(first,), daemon=True)
+                        writer2 = threading.Thread(target=run, args=(second, True), daemon=True)
+                        writer1.start()
+                        try:
+                            self.assertTrue(replacing.wait(2))
+                            writer2.start()
+                            self.assertTrue(second_started.wait(2))
+                            self.assertFalse(second_finished.wait(0.1),
+                                             "second writer bypassed the control lock")
+                        finally:
+                            release.set()
+                            writer1.join(3)
+                            if writer2.ident is not None:
+                                writer2.join(3)
+                        self.assertFalse(writer1.is_alive())
+                        self.assertFalse(writer2.is_alive())
+                    self.assertEqual(errors, [])
+                    expected = {"head_left_fisheye"}
+                    if enable_map:
+                        expected.add("map_cloud")
+                    self.assertEqual(set(control.read_text().splitlines()), expected)
+
+
 # ---------------------------------------------------------------------------
 # vision_capture: latest-frame cache + snapshot card wiring
 # ---------------------------------------------------------------------------
@@ -980,6 +1126,7 @@ class VisionCaptureTests(unittest.TestCase):
     def test_relay_callback_stashes_compressed_frame(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             plugins, nodes = self._build(temp_dir, relay=True)
+            nodes.set_active_camera_streams({"chest_front_d457_rgb"})
             subs = {topic: cb for topic, cb in nodes.media_robot.subscriptions}
             callback = subs["/test_ns/camera_chest_front_d457_rgb"]
             pub = nodes.core.publishers["/test_ns/camera_chest_front_d457_rgb"]
@@ -2275,6 +2422,22 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             head.dispatch("send", {"yaw": 1.2})
 
+    def test_head_control_presets_ignore_retained_position_fields(self):
+        head = find_plugin(self.plugins, "head_control")
+        args = {"yaw": -1, "pitch": 0, "duration_ms": 0}
+        for action, expected in (
+            ("look_left", {"head_yaw_joint": 0.6, "head_pitch_joint": 0.0}),
+            ("look_right", {"head_yaw_joint": -0.6, "head_pitch_joint": 0.0}),
+            ("look_up", {"head_yaw_joint": 0.0, "head_pitch_joint": 0.15}),
+            ("look_down", {"head_yaw_joint": 0.0, "head_pitch_joint": -0.3}),
+            ("center", {"head_yaw_joint": 0.0, "head_pitch_joint": 0.0}),
+            ("set_position", {"head_yaw_joint": -1.0, "head_pitch_joint": 0.0}),
+        ):
+            with self.subTest(action=action):
+                self.assertEqual(head.dispatch(action, args)["joints"], expected)
+                msg = self.nodes.neck_command_pub.published[-1]
+                self.assertEqual(dict(zip(msg.name, msg.position)), expected)
+
     def test_hand_control_publishes_with_hand_type(self):
         hand = find_plugin(self.plugins, "hand_control")
         hand.dispatch("send", {"right": [100, 200], "hand_type": "O10Hand"})
@@ -2730,7 +2893,6 @@ class RpcDispatchTests(unittest.TestCase):
         # query as a `list` action (ResourceService @ HDU :51049).
         self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
         cases = [
-            (find_plugin(self.plugins, "motion_play"), "list", "RESOURCE_TYPE_MOTION"),
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
             (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
             (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
@@ -2746,29 +2908,104 @@ class RpcDispatchTests(unittest.TestCase):
 
     # -- MDU motion_play / arm_compliance --
 
-    def test_motion_play_play_posts_path(self):
-        motion = find_plugin(self.plugins, "motion_play")
-        motion.dispatch("play", {"motion_id": "/agibot/data/resources/default/motion/woshou.mcap",
-                                 "duration_ms": 5000})
-        (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-        self.assertIn("10.42.10.12:56444", url)
-        self.assertEqual(body["motion_id"], "/agibot/data/resources/default/motion/woshou.mcap")
-        self.assertEqual(body["duration_ms"], 5000)
-        self.assertTrue(body["cmd_end"])
-        self.assertFalse(body["cmd_pause"])
-        # 1ms of playback — the completion worker settles immediately instead of
-        # outliving the test: a 5 s survivor polls on into later tts tests and
-        # its ACP post lands inside their monkeypatched _acp_notify windows.
-        motion.dispatch("stop_play", {})
+    # -- MDU motion_play: catalog-driven playback --
 
-    def test_motion_play_stop_play_uses_cmd_end(self):
+    def test_motion_play_lists_only_playable_motions(self):
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": 12, "resource_name": "finger_heart", "duration": 1800.5,
+             "resource_path": "/agibot/motions/heart.mcap",
+             "motion_extra_info": {"display_name": {"zh_CN": "手指比心"}}},
+            {"resource_id": 13, "resource_name": "无时长", "resource_path": "/agibot/motions/x.mcap"},
+            {"resource_id": 14, "resource_name": "相对路径", "resource_path": "x.mcap", "duration": 100},
+            {"resource_id": 15, "resource_name": "超长", "resource_path": "/agibot/motions/y.mcap",
+             "duration": device.MOTION_PLAY_MAX_DURATION_MS + 1},
+            {"resource_name": "无 ID", "resource_path": "/agibot/motions/z.mcap", "duration": 100},
+        ]}
         motion = find_plugin(self.plugins, "motion_play")
-        motion.dispatch("stop_play", {})
+        self.assertEqual(motion.dispatch("list", {}),
+                         {"motions": [{"id": "12", "name": "手指比心", "duration_ms": 1801}]})
+        (url, body), = self.transport.calls_to("ResourceService", "GetResourceList")
+        self.assertIn("10.42.10.10:51049", url)
+        self.assertEqual(body["resource_type"], "RESOURCE_TYPE_MOTION")
+
+    def test_motion_play_accepts_the_legacy_data_envelope(self):
+        self.transport.responses["ResourceService"] = {"data": {"resources": [
+            {"resource_id": 7, "resource_name": "wave", "resource_path": "/m/wave.mcap", "duration": 50}]}}
+        motion = find_plugin(self.plugins, "motion_play")
+        self.assertEqual(motion.dispatch("list", {})["motions"][0]["id"], "7")
+
+    def test_motion_play_dropdown_comes_from_the_last_catalog_read(self):
+        motion = self._motion_with_test_catalog()
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertNotIn("oneOf", skill)  # nothing read yet: free-form ID
+        self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
+        motion.dispatch("list", {})
+        skill = motion.get_tool()["inputSchema"]["properties"]["skill"]
+        self.assertEqual(skill["oneOf"][0], {"const": "a", "title": "a"})
+        self.assertEqual([o["const"] for o in skill["oneOf"]], ["a", "b", "dance", "long", "wave"])
+
+    def test_motion_play_start_loads_the_catalog_in_the_background(self):
+        motion = self._motion_with_test_catalog()
+        motion.start()
+        self._wait_until(lambda: len(motion._motions) == 5)
+
+    def test_motion_play_executes_by_resource_id(self):
+        motion = self._motion_with_test_catalog(wave=1800.5)
+        with patch.object(device, "_acp_notify") as notify:
+            started = motion.dispatch("execute", {"skill": "wave"})
+            self.assertEqual(started["state"], "playing")
+            self.assertEqual(started["duration_ms"], 1801)
+            (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertIn("10.42.10.12:56444", url)
+            self.assertEqual(body, {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 1801,
+                                    "cmd_end": True, "cmd_pause": False, "cmd_reset": False,
+                                    "cmd_repeat": False})
+            busy = motion.dispatch("execute", {"skill": "dance"})
+            self.assertEqual(busy["reason"], "motion_busy")
+            motion.dispatch("stop", {})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+
+    def test_motion_play_rejects_unknown_or_unplayable_skills(self):
+        motion = self._motion_with_test_catalog(wave=0)
+        for skill in ("", "nope", "wave"):
+            with self.subTest(skill=skill), self.assertRaises(ValueError):
+                motion.dispatch("execute", {"skill": skill})
+        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
+
+    def test_motion_play_robot_refusal_raises_without_arming(self):
+        motion = self._motion_with_test_catalog()
+        self.transport.responses["MotionCommandService"] = {
+            "header": {"code": "0"}, "state": "CommonState_FAILURE"}
+        with self.assertRaises(device.RpcError):
+            motion.dispatch("execute", {"skill": "wave"})
+        self.assertIsNone(motion._play_action_id)
+
+    def test_motion_play_schema_has_no_pause_or_raw_path_actions(self):
+        motion = find_plugin(self.plugins, "motion_play")
+        schema = motion.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["list", "execute", "reset"])
+        self.assertEqual(set(schema["properties"]) - {"action"}, {"skill"})
+        for action in ("play", "stop_play", "pause", "resume"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "unknown action"):
+                motion.dispatch(action, {})
+
+    def _motion_with_test_catalog(self, **durations):
+        self.transport.responses["ResourceService"] = {"resources": [
+            {"resource_id": name, "resource_name": name, "resource_path": f"/agibot/motions/{name}.mcap",
+             "duration": durations.get(name, 5000)}
+            for name in ("a", "b", "dance", "long", "wave")
+        ]}
+        return find_plugin(self.plugins, "motion_play")
+
+    def test_motion_play_reset_uses_cmd_reset(self):
+        motion = find_plugin(self.plugins, "motion_play")
+        motion.dispatch("reset", {})
         (_, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-        self.assertTrue(body["cmd_end"])
+        self.assertTrue(body["cmd_reset"])
+        self.assertFalse(body["cmd_end"])
         self.assertEqual(body["motion_id"], "")
 
-    def test_motion_play_play_reports_acp_completion(self):
+    def test_motion_play_execute_reports_acp_completion(self):
         # A3 exposes no motion-status topic/RPC, so play is async: dispatch returns
         # immediately with an action_id and a daemon worker POSTs the ACP completion
         # once duration_ms elapses. Stub _acp_notify and wait for the callback.
@@ -2777,9 +3014,8 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 50})
+            motion = self._motion_with_test_catalog(wave=50)
+            result = motion.dispatch("execute", {"skill": "wave"})
             self.assertEqual(result["state"], "playing")
             self.assertTrue(result["action_id"].startswith("motion_play_"))
             deadline = time.time() + 5
@@ -2819,219 +3055,24 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_motion_play_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "motion_play").get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
+        self.assertEqual(schema["x-completion"], {"actions": ["execute"], "timeout": 600})
+        self.assertEqual(schema["x-action-params"]["execute"]["required"], ["skill"])
 
-    def test_motion_play_rejects_out_of_bounds_duration(self):
-        # duration_ms bounds must match the 600 s x-completion timeout: a zero
-        # or negative value would report completion instantly while the RPC
-        # still runs (zero is rejected: with no motion-status feedback the A3
-        # cannot observe an open-ended playback); >600000 would outlive the
-        # Agent Core waiter.
-        motion = find_plugin(self.plugins, "motion_play")
-        for bad in (0, -1, device.MOTION_PLAY_MAX_DURATION_MS + 1):
-            with self.assertRaises(ValueError):
-                motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                         "duration_ms": bad})
-        # Nothing was sent to the robot for the rejected calls.
-        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
-
-    def test_motion_play_second_play_settles_previous(self):
-        # 9th PR review: ThreadingHTTPServer serves MCP calls concurrently, so a
-        # second play can arrive while the first is still running. The first
-        # action must be settled — immediate cancelled post + cmd_end for the
-        # robot — never orphaned on a silent id mismatch.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                             "duration_ms": 5000})
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/dance.mcap",
-                                              "duration_ms": 5000})
-            self.assertNotEqual(first["action_id"], second["action_id"])
-            time.sleep(0.5)
-            # exactly one post so far: the first action cancelled immediately
-            self.assertEqual([(c[0], c[1], c[3]) for c in captured],
-                             [(first["action_id"], "cancelled", "motion_play")])
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            # the replacement ended the first motion physically before arming
-            calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            end_calls = [c for c in calls if c[1]["cmd_end"] and not c[1]["motion_id"]]
-            self.assertEqual(len(end_calls), 1)  # cmd_end for the first motion only
-            self.assertEqual([c[1]["motion_id"] for c in calls],
-                             ["/agibot/motions/wave.mcap", "",
-                              "/agibot/motions/dance.mcap"])
-            self.assertTrue(calls[1][1]["cmd_end"])
-            # the second worker is the only one left armed and must not be able
-            # to report the first action's completion
-            self.assertEqual(motion._play_action_id, second["action_id"])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_suspends_completion_countdown(self):
-        # cmd_pause freezes the robot-side player, so wall-clock time no longer
-        # maps to playback progress: the completion countdown must freeze too,
-        # otherwise Agent Core is told "completed" while the motion is paused,
-        # and after resume the robot keeps moving with no waiter armed.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            motion.dispatch("pause", {})
-            # the original 100 ms deadline passes while paused
-            time.sleep(0.4)
-            self.assertEqual(captured, [])  # countdown frozen, no completed post
-            motion.dispatch("resume", {})
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-            # pause/resume reached the robot-side player
-            pause_calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual([c[1]["cmd_pause"] for c in pause_calls[1:]], [True, False])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_while_idle_then_play_completes(self):
-        # 11th PR review: pause with no active play must not latch the pause flag —
-        # a stale _paused with no armed worker would freeze the NEXT play's
-        # countdown forever and hang Agent Core's barrier to the 600 s timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            # pause while idle → no-op, no cmd_pause RPC leaves the driver
-            self.assertEqual(motion.dispatch("pause", {}), {"state": "idle"})
-            self.assertFalse(motion._paused.is_set())
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_then_stop_clears_flag_for_next_play(self):
-        # 11th PR review companion: pause an ACTIVE play, stop it, then a fresh
-        # play must complete even though nobody ever sent resume — the settle
-        # path clears the flag that belonged to the cancelled action.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = find_plugin(self.plugins, "motion_play")
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/a.mcap",
-                                             "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(motion._paused.is_set())
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/b.mcap",
-                                              "duration_ms": 100})
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(captured[-1][:2], (second["action_id"], "completed"))
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_paused_worker_does_not_busy_spin(self):
-        # 12th PR review: Event.wait(timeout) returns IMMEDIATELY while set, so the
-        # old paused loop (`self._paused.wait(tick); if paused: continue`) ran a
-        # tight no-sleep spin for up to 600 s — pegging a CPU core for the whole
-        # pause. While paused the worker must sleep at the tick instead: during a
-        # paused window the worker calls time.sleep (the tick) and never calls
-        # Event.wait. NB: device.py does `import time`, so patching time.sleep
-        # patches the GLOBAL time module — the wrapper delegates to the real
-        # sleep so the test's own polling and other workers keep working.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        real_sleep = time.sleep
-        sleep_calls, wait_calls = [], []
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.05
-        paused_event = motion._paused
-        real_wait = paused_event.wait
-        try:
-            def counting_wait(timeout=None):
-                if paused_event.is_set():
-                    wait_calls.append(timeout)
-                return real_wait(timeout)
-
-            def counting_sleep(seconds):
-                if paused_event.is_set():
-                    sleep_calls.append(seconds)
-                return real_sleep(seconds)
-
-            paused_event.wait = counting_wait
-            time.sleep = counting_sleep
-            motion.dispatch("play", {"motion_id": "/agibot/motions/long.mcap",
-                                     "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(paused_event.is_set())
-            # hold the pause ~0.4 s: the buggy worker would spin thousands of
-            # instant wait() returns, the fixed one sleeps ~8 single ticks.
-            real_sleep(0.4)
-            self.assertGreaterEqual(len(sleep_calls), 4)
-            self.assertEqual(wait_calls, [])  # Event.wait is never the paused wait
-            # the worker's own paused sleeps are exactly one tick each; other
-            # plugins' poll workers may also be sleeping during this window
-            # (e.g. 1.0 s alert polls), so exclude foreign intervals instead of
-            # pinning an exact multiset.
-            own = [s for s in sleep_calls
-                   if abs(s - motion._PLAY_WORKER_TICK_S) < 1e-9]
-            self.assertGreaterEqual(own, [motion._PLAY_WORKER_TICK_S] * 4)
-            self.assertLess(max(own), motion._PLAY_WORKER_TICK_S + 1e-9)
-        finally:
-            paused_event.wait = real_wait
-            time.sleep = real_sleep
-            motion.dispatch("stop_play", {})
-            device._acp_notify = original_notify
-        self.assertEqual([(c[0], c[1]) for c in captured],
-                         [(captured[0][0], "cancelled")])
-        self.assertEqual(captured[0][0], captured[0][0])
-
-    def test_motion_play_completion_vs_stop_race_posts_exactly_one_terminal(self):
+    def test_motion_play_completion_vs_reset_race_posts_exactly_one_terminal(self):
         # 10th PR review: natural completion and a concurrent stop race for the
         # same action — whoever wins the lock claims the terminal, the loser
         # stays silent. Exactly one post per action_id, status either completed
         # or cancelled but never both, never a double post.
-        motion = find_plugin(self.plugins, "motion_play")
+        motion = self._motion_with_test_catalog(wave=60)
         motion._PLAY_WORKER_TICK_S = 0.02
         captured = []
         original_notify = device._acp_notify
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 60})
-            # fire stop_play the instant the 60 ms countdown is about to expire
-            stopper = threading.Timer(0.05, lambda: motion.dispatch("stop_play", {}))
+            result = motion.dispatch("execute", {"skill": "wave"})
+            # fire reset the instant the 60 ms countdown is about to expire
+            stopper = threading.Timer(0.05, lambda: motion.dispatch("reset", {}))
             stopper.start()
             stopper.join()
             deadline = time.time() + 5
@@ -3045,110 +3086,47 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_simultaneous_plays_never_overlap(self):
-        # 10th PR review: two barrier-released plays must serialise through the
-        # lock-held settle→arm transition — distinct action ids (no overwrite),
-        # the loser cancelled exactly once, the survivor armed, and the robot
-        # sees cmd_end for the first motion BEFORE the second starts.
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            first, second = run_concurrently(
-                lambda: motion.dispatch("play", {"motion_id": "/agibot/motions/a.mcap",
-                                                 "duration_ms": 5000}),
-                lambda: motion.dispatch("play", {"motion_id": "/agibot/motions/b.mcap",
-                                                 "duration_ms": 5000}))
-            self.assertEqual(len({first["action_id"], second["action_id"]}), 2)
-            loser = captured[0][0]
-            self.assertIn(loser, (first["action_id"], second["action_id"]))
-            survivor = second["action_id"] if loser == first["action_id"] else first["action_id"]
-            self.assertEqual(captured[0][1], "cancelled")
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            self.assertEqual(motion._play_action_id, survivor)
-            # the lock serialises the two dispatches into exactly one shape:
-            # [play(lock-winner), cmd_end(settle), play(survivor)] — the robot
-            # never receives two overlapping plays without an end between.
-            motions = [c[1]["motion_id"] for c in
-                       self.transport.calls_to("MotionCommandService", "SendMotionCommand")]
-            self.assertEqual(len(motions), 3)
-            self.assertEqual(motions.count(""), 1)  # exactly one cmd_end separator
-            self.assertEqual(motions[1], "")        # it sits between the two plays
-            loser_motion = motions[0]
-            expected_loser_motion = ("/agibot/motions/a.mcap"
-                                     if loser == first["action_id"]
-                                     else "/agibot/motions/b.mcap")
-            self.assertEqual(loser_motion, expected_loser_motion)
-            self.assertEqual(motions[2], ("/agibot/motions/b.mcap"
-                                          if loser == first["action_id"]
-                                          else "/agibot/motions/a.mcap"))
-            motion.dispatch("stop_play", {})
-            time.sleep(0.3)
-            for action_id in (first["action_id"], second["action_id"]):
-                self.assertEqual(len([c for c in captured if c[0] == action_id]), 1)
-        finally:
-            device._acp_notify = original_notify
+    def test_motion_play_simultaneous_executes_start_only_one_motion(self):
+        motion = self._motion_with_test_catalog()
+        with patch.object(device, "_acp_notify") as notify:
+            results = run_concurrently(
+                lambda: motion.dispatch("execute", {"skill": "a"}),
+                lambda: motion.dispatch("execute", {"skill": "b"}),
+            )
+            self.assertCountEqual([result["state"] for result in results], ["playing", "rejected"])
+            started, = (result for result in results if result["state"] == "playing")
+            rejected, = (result for result in results if result["state"] == "rejected")
+            self.assertEqual(rejected["reason"], "motion_busy")
+            (_, payload), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertEqual(payload["motion_id"], started["motion_id"])
+            self.assertEqual(motion._play_action_id, started["action_id"])
+            notify.assert_not_called()
+            motion.dispatch("reset", {})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
-    def test_motion_play_pause_stop_then_new_play_completes_without_resume(self):
-        # 10th PR review (pause-state leak): pause belongs to the settled
-        # action only. pause → stop_play → a fresh play with NO resume must
-        # complete — before the fix the stale _paused flag froze the second
-        # worker at _paused.wait() forever.
-        motion = find_plugin(self.plugins, "motion_play")
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            first = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                             "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            self.assertEqual(captured[0][2]["reason"], "cancelled_by_request")
-            second = motion.dispatch("play", {"motion_id": "/agibot/motions/dance.mcap",
-                                              "duration_ms": 100})
-            # no resume() — the fresh play must run to completion on its own
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled"),
-                              (second["action_id"], "completed")])
-            self.assertEqual(motion._play_action_id, None)
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_play_rejected_outside_motion_state(self):
+    def test_motion_play_execute_rejected_outside_motion_state(self):
         # 7th PR review: motion_player is a MOTION-mode application (dev guide
         # §7.1) — a full-body motion in DAMPING would command unpowered joints.
         # The gate matches loco/arm: reject before SendMotionCommand fires.
         self.transport.responses["MotionControlActionService/GetAction"] = {
             "info": {"current_action": "MotionControlAction_DAMPING"}}
-        motion = find_plugin(self.plugins, "motion_play")
-        result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                          "duration_ms": 5000})
+        motion = self._motion_with_test_catalog()
+        result = motion.dispatch("execute", {"skill": "wave"})
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["current"], "DAMPING")
         self.assertIn("stand", result["suggestion"])
         # rejected before any RPC reached the robot
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-    def test_motion_play_play_nonzero_header_code_raises_without_arming(self):
+    def test_motion_play_execute_nonzero_header_code_raises_without_arming(self):
         # 8th PR review: a rejected SendMotionCommand (nonzero vendor header.code)
         # must raise instead of returning state=playing — otherwise the ACP
         # worker later reports completed for a motion the robot never started.
         self.transport.responses["MotionCommandService/SendMotionCommand"] = {
             "header": {"code": "3001", "msg": "motion not found"}}
-        motion = find_plugin(self.plugins, "motion_play")
+        motion = self._motion_with_test_catalog()
         with self.assertRaises(device.RpcError) as ctx:
-            motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                     "duration_ms": 5000})
+            motion.dispatch("execute", {"skill": "wave"})
         self.assertIn("3001", str(ctx.exception))
         # no completion worker armed → framework stop reports idle, nothing posted
         captured = []
@@ -3162,19 +3140,18 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_play_unparseable_state_is_rejected(self):
+    def test_motion_play_execute_unparseable_state_is_rejected(self):
         # Unknown controller state must fail closed for motion commands.
         self.transport.responses["MotionControlActionService/GetAction"] = {"header": {"code": "0"}}
-        motion = find_plugin(self.plugins, "motion_play")
-        result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                          "duration_ms": 100})
+        motion = self._motion_with_test_catalog()
+        result = motion.dispatch("execute", {"skill": "wave"})
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["current"], "UNKNOWN")
         self.assertIn("mc_mode stand", result["suggestion"])
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-    def test_motion_play_stop_play_settles_pending_waiter(self):
-        # stop_play (and reset) must invalidate the duration-based completion
+    def test_motion_play_reset_settles_pending_waiter(self):
+        # reset must invalidate the duration-based completion
         # worker AND post an immediate cancelled to Agent Core — merely clearing
         # the id would leave the ACP barrier pending until its 600 s timeout.
         captured = []
@@ -3182,24 +3159,24 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
+            motion = self._motion_with_test_catalog()
             motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 5000})
-            motion.dispatch("stop_play", {})
+            result = motion.dispatch("execute", {"skill": "wave"})
+            motion.dispatch("reset", {})
             time.sleep(0.5)
             (action_id, status, _, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
             self.assertEqual(status, "cancelled")
             self.assertEqual(tool_name, "motion_play")
             calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual(calls[-1][1]["cmd_end"], True)
+            self.assertTrue(calls[-1][1]["cmd_reset"])
+            self.assertFalse(calls[-1][1]["cmd_end"])
         finally:
             device._acp_notify = original_notify
 
-    def test_motion_play_framework_stop_sends_cmd_end_and_settles(self):
+    def test_motion_play_framework_stop_sends_cmd_reset_and_settles(self):
         # 6th PR review: the framework "stop" action must physically halt the
-        # motion (cmd_end) and settle the ACP waiter — not just return idle
+        # motion (cmd_reset) and settle the ACP waiter — not just return idle
         # while the robot keeps moving and the worker POSTs a phantom completed.
         # 7th PR review: settling also means an immediate cancelled post.
         captured = []
@@ -3207,13 +3184,13 @@ class RpcDispatchTests(unittest.TestCase):
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
             (action_id, status, result, tool))
         try:
-            motion = find_plugin(self.plugins, "motion_play")
+            motion = self._motion_with_test_catalog()
             motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap",
-                                              "duration_ms": 5000})
+            result = motion.dispatch("execute", {"skill": "wave"})
             motion.dispatch("stop", {})
             calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual(calls[-1][1]["cmd_end"], True)
+            self.assertTrue(calls[-1][1]["cmd_reset"])
+            self.assertFalse(calls[-1][1]["cmd_end"])
             time.sleep(0.5)
             (action_id, status, _, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
@@ -5371,6 +5348,640 @@ class SpatialMapTests(unittest.TestCase):
         buf = bytes(msg.data)
         *_, point_count = struct.unpack_from("<fffBI", buf, 0)
         self.assertEqual(point_count, 0)
+
+
+class ExtCameraTests(unittest.TestCase):
+    """ext_camera: one multi-instance card, one selected stream per instance."""
+
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.state_file = Path(self._temp.name) / "data" / "ext-camera.json"
+        self.plugins, _ = self._build()
+        self.card = self.plugins["ext_camera"]
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _build(self, extra_cfg=None):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        ext_cfg = {"enabled": True, "state_file": str(self.state_file)}
+        if extra_cfg:
+            ext_cfg.update(extra_cfg)
+        config["plugins"] = dict(FULL_PLUGINS, ext_camera=ext_cfg)
+        return build_bundle_plugins(config)
+
+    def _configure(self, instance_id, stream, card=None):
+        return (card or self.card).dispatch(
+            "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "ext_camera"})
+
+    def test_tool_definition_bundle_routing_and_unconfigured_state(self):
+        tool = self.card.get_tool()
+        self.assertEqual((tool["name"], tool["multiInstance"], tool["type"]), ("ext_camera", True, "sensor"))
+        stream = tool["configSchema"]["properties"]["stream"]
+        self.assertEqual(stream["scope"], "instance")
+        self.assertEqual([o["const"] for o in stream["oneOf"]], FULL_PLUGINS["camera"]["streams"])
+        self.assertEqual(tool["configSchema"]["required"], ["stream"])
+
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual((info["state"], info["topic_out"][0]["topic"], len(info["available_streams"])), ("idle", "", 10))
+        start_err = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(start_err["state"], "error")
+        self.assertIn("选择相机流", start_err["error"])
+
+        bundle = DriverBundle(self.plugins)
+        result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a", "stream": "head_rear_fisheye"})
+        self.assertEqual(result["stream"], "head_rear_fisheye")
+
+    def test_info_is_answerable_while_a_start_reconciles_subscriptions(self):
+        # README § Plugin Concurrency: the card lock must not be held across
+        # subscription create/destroy. A camera whose subscription is slow to
+        # come up would otherwise make every other call on this card — `info`
+        # here, but `stop` just the same — wait for it.
+        self._configure("card-a", "head_rear_fisheye")
+        inside, release = threading.Event(), threading.Event()
+        reconcile = self.card.nodes.set_active_camera_streams
+
+        def slow_reconcile(streams):
+            inside.set()
+            release.wait(5)
+            reconcile(streams)
+
+        self.card.nodes.set_active_camera_streams = slow_reconcile
+        answered = []
+        starter = threading.Thread(target=self.card.dispatch,
+                                   args=("start", {"instance_id": "card-a"}))
+        asker = threading.Thread(target=lambda: answered.append(
+            self.card.dispatch("info", {"instance_id": "card-a"})))
+        starter.start()
+        try:
+            self.assertTrue(inside.wait(5), "start never reached the reconciliation")
+            asker.start()
+            asker.join(2)
+            # Read it here: releasing the reconciliation first would let the
+            # blocked call finish and the measurement would always look good.
+            blocked = asker.is_alive()
+        finally:
+            release.set()
+            starter.join(5)
+            asker.join(5)
+        self.assertFalse(blocked, "info waited for the in-flight reconciliation")
+        self.assertEqual(answered[0]["stream"], "head_rear_fisheye")
+        # And the reconciliation it was waiting on still took effect.
+        self.assertTrue(self.card.nodes.is_camera_stream_active("camera_head_rear_fisheye"))
+
+    def test_configured_instance_reports_topic_format_output_params_and_camera_info(self):
+        self._configure("card-a", "chest_front_d457_depth")
+        started = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual((started["state"], started["camera"], started["channel"], started["encoding"],
+                          started["unit"], started["depth_scale_m"], started["jpeg_quality"], started["max_dimension"]),
+                         ("running", "chest_front_d457", "depth", "16UC1", "mm", 0.001, None, None))
+        stream = self.card.nodes.streams["camera_chest_front_d457_depth"]
+        self.assertEqual(started["topic_out"][0]["topic"], stream["topic"])
+        self.assertEqual(started["topic_out"][0]["format"], "image/depth-zlib")
+        from common.camera_info import parse
+        info = parse(started["camera_info"][0])
+        self.assertEqual((info.topic, info.id, info.width, info.height),
+                         (stream["topic"], "agibot/a3/chest_front_d457/depth", 640, 480))
+
+        self._configure("card-b", "chest_front_d457_rgb")
+        self.card.nodes.camera_frame_sizes["camera_chest_front_d457_rgb"] = (384, 240)
+        rgb_info = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info["width"], rgb_info["height"], rgb_info["half_fov_rad"], rgb_info["source"]),
+                         (384, 240, None, "unknown"))
+        self.card.nodes.camera_source_sizes["camera_chest_front_d457_rgb"] = (1280, 800)
+        rgb_info2 = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info2["width"], rgb_info2["height"], rgb_info2["source"]), (384, 240, "vendor-spec"))
+
+    def test_stream_reservation_release_reconfigure_and_multi_instance(self):
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        with self.assertRaises(ValueError) as ctx:
+            self._configure("card-b", "head_left_fisheye")
+        self.assertIn("card-a", str(ctx.exception))
+        self.assertIn("card-a", self.card.dispatch("info", {"instance_id": "card-b"})["error"])
+
+        # Reconfiguring own running stream is not a conflict.
+        self.assertEqual(self._configure("card-a", "head_left_fisheye")["state"], "running")
+        self.assertEqual(self._configure("card-a", "head_rear_fisheye")["stream"], "head_rear_fisheye")
+
+        # Stopped instance releases its stream; starting while another runs fails.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self._configure("card-b", "head_rear_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        blocked = self.card.dispatch("start", {"instance_id": "card-b"})
+        self.assertEqual(blocked["state"], "error")
+        self.assertIn("card-a", blocked["error"])
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.assertEqual(self.card.dispatch("start", {"instance_id": "card-b"})["state"], "running")
+
+        # Two instances on distinct streams run concurrently.
+        self._configure("card-a", "chest_front_d457_rgb")
+        a = self.card.dispatch("start", {"instance_id": "card-a"})
+        b = self.card.dispatch("info", {"instance_id": "card-b"})
+        self.assertNotEqual(a["topic_out"][0]["topic"], b["topic_out"][0]["topic"])
+        aggregate = self.card.dispatch("info", {})
+        self.assertEqual((len(aggregate["topic_out"]), aggregate["active_instances"]), (2, ["card-a", "card-b"]))
+
+    def test_rejects_unknown_stream_and_missing_instance(self):
+        for fn in (lambda: self._configure("card-a", "wrist_left_d405_rgb"),
+                   lambda: self.card.dispatch("config", {"stream": "head_left_fisheye"}),
+                   lambda: self._configure("../etc", "head_left_fisheye")):
+            with self.assertRaises(ValueError):
+                fn()
+        self.assertEqual(self.card.dispatch("start", {})["state"], "error")
+        self.assertIsNone(self.card.dispatch("unknown_action", {"instance_id": "card-a"}))
+
+    def test_state_file_persistence_and_error_fallback(self):
+        self._configure("card-a", "waist_front_d415_rgb")
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb", "running": False}})
+        restored = self._build()[0]["ext_camera"]
+        info = restored.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual((info["stream"], info["state"]), ("waist_front_d415_rgb", "idle"))
+
+        self.state_file.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self._build()[0]["ext_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
+
+        unwritable = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
+        self._configure("card-a", "head_left_fisheye", card=unwritable)
+        self.assertEqual(unwritable.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
+
+    def test_driver_restart_resumes_running_instances_without_canvas_start(self):
+        # Review blocker: lifecycle callbacks are not reliably redelivered, so
+        # a driver restart must bring running cards back by itself.
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control_file),
+                                     "A3_RELAY_ACTIVE_STREAMS": ""}):
+            self._configure("card-a", "head_left_fisheye")
+            self._configure("card-b", "chest_front_d457_depth")
+            self._configure("card-c", "waist_front_d415_rgb")
+            self.card.dispatch("start", {"instance_id": "card-a"})
+            self.card.dispatch("start", {"instance_id": "card-b"})
+            self.card.dispatch("start", {"instance_id": "card-c"})
+            self.card.dispatch("stop", {"instance_id": "card-c"})
+            # Driver shutdown (DriverBundle.stop_all) must not forget the running set.
+            self.card.stop()
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))["instances"]
+            self.assertEqual({k: v["running"] for k, v in saved.items()},
+                             {"card-a": True, "card-b": True, "card-c": False})
+
+            plugins, _ = self._build()
+            restarted = plugins["ext_camera"]
+            nodes = restarted.nodes
+            nodes._jazzy_relay = True
+            restarted._sync_streams()
+            self.assertEqual(set(control_file.read_text(encoding="utf-8").split()),
+                             {"head_left_fisheye", "chest_front_d457_depth"})
+            self.assertTrue(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+            self.assertFalse(nodes.is_camera_stream_active("camera_waist_front_d415_rgb"))
+            nodes._jazzy_relay = False  # no relay heartbeat in unit tests
+            info = restarted.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(info["state"], "running")
+            self.assertEqual(restarted.dispatch("info", {"instance_id": "card-c"})["state"], "idle")
+
+    def test_resumed_instance_yields_its_stream_to_another_card(self):
+        # A card deleted while the driver was down must not block its stream.
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        self.card.stop()
+        restarted = self._build()[0]["ext_camera"]
+        self.assertEqual(restarted.dispatch("info", {"instance_id": "card-a"})["state"], "running")
+
+        self._configure("card-new", "head_left_fisheye", card=restarted)
+        started = restarted.dispatch("start", {"instance_id": "card-new"})
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(restarted.dispatch("info", {"instance_id": "card-a"})["state"], "idle")
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))["instances"]
+        self.assertEqual((saved["card-a"]["running"], saved["card-new"]["running"]), (False, True))
+
+        # A confirmed (re-started) instance blocks again as usual.
+        with self.assertRaisesRegex(ValueError, "card-new"):
+            self._configure("card-b", "head_left_fisheye", card=restarted)
+
+    def test_frame_observation_relay_and_local(self):
+        nodes = self.card.nodes
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy/cv2 not installed")
+        ok, jpeg = cv2.imencode(".jpg", np.zeros((240, 384, 3), np.uint8))
+        relay_msg = FakeMsg()
+        relay_msg.data = jpeg.tobytes()
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            nodes._observe_camera_frame("camera_chest_front_d457_rgb", relay_msg)
+            self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_rgb"], (384, 240))
+            nodes._observe_camera_frame("camera_head_left_fisheye", FakeMsg())  # garbage: no raise
+            self.assertNotIn("camera_head_left_fisheye", nodes.camera_frame_sizes)
+        finally:
+            nodes._jazzy_relay = previous
+
+        raw = FakeMsg()
+        raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
+        nodes.set_active_camera_streams({"head_rear_fisheye"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/head_rear_fisheye_camera/rgb"](raw)
+        self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
+        self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
+
+    def test_lifecycle_creates_on_start_and_releases_on_stop(self):
+        """README_dev: a multiInstance sensor's stop must release its capture resource."""
+        from agibot.A3 import jazzy_relay
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        left_topic = "/hal/head_left_fisheye_camera/rgb"
+        depth_topic = "/hal/chest_front_d457_camera/depth"
+        subscribed = lambda: {topic for topic, _ in nodes.robot.subscriptions}
+
+        self.assertEqual(nodes._camera_subs, {})
+        self.assertNotIn(left_topic, subscribed())
+        self.assertNotIn(depth_topic, subscribed())
+
+        relay_node, relay_subs = FakeNode("fake_relay"), {}
+
+        def sync_relay():
+            active = jazzy_relay._active_streams()
+            jazzy_relay._sync_camera_subscriptions(
+                relay_node, relay_subs, active,
+                lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+            )
+            return active
+
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control_file)}), \
+                    patch.object(jazzy_relay, "_control_file", str(control_file)):
+                self._configure("card-a", "head_left_fisheye")
+                self._configure("card-b", "chest_front_d457_depth")
+                self.assertEqual(nodes._camera_subs, {})
+
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye"})
+                self.assertIn(left_topic, subscribed())
+                self.assertNotIn(depth_topic, subscribed())
+                self.assertEqual(sync_relay(), {"head_left_fisheye"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
+
+                self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
+
+                self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
+                self.assertEqual(nodes.robot.destroyed_subscriptions, [left_topic])
+                self.assertEqual(sync_relay(), {"chest_front_d457_depth"})
+                self.assertEqual(relay_node.destroyed_subscriptions, [left_topic])
+
+                # Start after stop subscribes again; rapid churn as the canvas does it.
+                for _ in range(3):
+                    self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                    self.assertIn(left_topic, subscribed())
+                    self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
+                    self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                    self.assertNotIn(left_topic, subscribed())
+                    sync_relay()
+                self.assertEqual(relay_node.destroyed_subscriptions, [left_topic] * 4)
+
+                self.card.stop()
+                self.assertEqual((nodes._camera_subs, jazzy_relay._active_streams(), sync_relay()), ({}, set(), set()))
+                self.assertEqual(relay_node.subscriptions, [])
+        finally:
+            nodes._jazzy_relay = previous_relay
+
+    def test_service_yml_defaults_start_with_no_active_camera_streams(self):
+        """deploy/service.yml must not pre-activate camera streams before ext_camera start."""
+        from agibot.A3 import jazzy_relay
+        service = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+        env_entries = service["agibot-a3"].get("environment", [])
+        service_env = dict(item.split("=", 1) for item in env_entries if "=" in item)
+        self.assertEqual(service_env.get("A3_RELAY_ACTIVE_STREAMS", ""), "")
+        self.assertEqual(service_env.get("ROS_DISCOVERY_SERVER"), "10.42.10.10:11811;10.42.10.12:11811")
+
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        control_file.parent.mkdir(parents=True, exist_ok=True)
+        control_file.write_text("head_left_fisheye\n", encoding="utf-8")
+        default_active = {item.strip() for item in service_env.get("A3_RELAY_ACTIVE_STREAMS", "").split(",")
+                          if item.strip()}
+        with patch.dict(os.environ, {
+            "A3_RELAY_ACTIVE_STREAMS": service_env.get("A3_RELAY_ACTIVE_STREAMS", ""),
+            "A3_RELAY_CONTROL_FILE": str(control_file),
+        }), patch.object(jazzy_relay, "_control_file", str(control_file)), \
+                patch.object(jazzy_relay, "_default_active", default_active):
+            device._ensure_relay_defaults()
+            self.assertEqual(control_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(jazzy_relay._active_streams(), set())
+            control_file.unlink()
+            self.assertEqual(jazzy_relay._active_streams(), set())
+
+    def test_relay_mode_reads_native_size_from_relay_file(self):
+        nodes = self.card.nodes
+        sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        sizes_file.parent.mkdir(parents=True)
+        sizes_file.write_text(json.dumps({"version": 1, "sizes": {
+            "chest_front_d457_depth": [848, 480], "bad": [0, "x"]}}), encoding="utf-8")
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file)}):
+                self.assertEqual(nodes.camera_source_size("camera_chest_front_d457_depth"), (848, 480))
+                self.assertIsNone(nodes.camera_source_size("camera_head_left_fisheye"))
+                self._configure("card-a", "chest_front_d457_depth")
+                info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+                self.assertEqual((info["width"], info["height"]), (640, 480))
+                self.assertEqual(info["vendor"]["source_size"], [848, 480])
+                self.assertEqual(info["source"], "vendor-spec")
+                self.assertIn("agibot/a3/jazzy_relay", info["pipeline"])
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file) + ".missing"}):
+                self.assertIsNone(nodes.camera_source_size("camera_chest_front_d457_depth"))
+        finally:
+            nodes._jazzy_relay = previous
+
+    def test_freshness_startup_timeout_stale_and_recovery(self):
+        self._configure("card-a", "head_left_fisheye")
+        now = [100.0]
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]):
+            started = self.card.dispatch("start", {"instance_id": "card-a"})
+            self.assertEqual(started["state"], "running")
+            self.assertEqual(started["readiness"], "starting")
+            self.assertFalse(started["fresh"])
+            self.assertIsNone(started["last_frame_age_s"])
+            self.assertIsNone(started["error"])
+
+            # Exceed startup timeout without frames -> error.
+            now[0] = 100.0 + device.EXT_CAMERA_STARTUP_SECONDS + 0.1
+            timed_out = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(timed_out["state"], "error")
+            self.assertEqual(timed_out["readiness"], "error")
+            self.assertFalse(timed_out["fresh"])
+            self.assertIn("启动超时", timed_out["error"])
+
+            # A frame is published -> recovers to running + fresh.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            now[0] += 0.5
+            live = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(live["state"], "running")
+            self.assertEqual(live["readiness"], "running")
+            self.assertTrue(live["fresh"])
+            self.assertEqual(live["frames_published"], 1)
+            self.assertAlmostEqual(live["last_frame_age_s"], 0.5, places=3)
+            self.assertIsNone(live["error"])
+
+            # No new frames for STALE_SECONDS -> stalled error.
+            now[0] += device.EXT_CAMERA_STALE_SECONDS
+            stalled = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(stalled["state"], "error")
+            self.assertEqual(stalled["readiness"], "error")
+            self.assertFalse(stalled["fresh"])
+            self.assertIn("断流", stalled["error"])
+
+            # New frame arrives -> auto-recovers.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            recovered = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(recovered["state"], "running")
+            self.assertEqual(recovered["readiness"], "running")
+            self.assertTrue(recovered["fresh"])
+            self.assertEqual(recovered["frames_published"], 2)
+            self.assertIsNone(recovered["error"])
+
+    def test_encode_and_relay_errors_surface_and_separate_published_count(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        pub = FakePublisher(FakeMsg, "/agibot_a3/camera_head_left_fisheye", 5)
+
+        # Encoder returns None -> records media error and does not increment published.
+        nodes._media_received["camera_head_left_fisheye"] = 1
+        nodes._encode_and_publish_frame(
+            lambda _m: None, FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(info["state"], "error")
+        self.assertEqual(info["frames_received"], 1)
+        self.assertEqual(info["frames_published"], 0)
+        self.assertIn("未产生有效帧", info["error"])
+
+        # Encoder succeeds -> clears error and increments frames_published.
+        nodes._media_received["camera_head_left_fisheye"] = 2
+        nodes._encode_and_publish_frame(
+            lambda _m: FakeMsg(), FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        ok_info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(ok_info["state"], "running")
+        self.assertEqual(ok_info["readiness"], "running")
+        self.assertTrue(ok_info["fresh"])
+        self.assertEqual(ok_info["frames_received"], 2)
+        self.assertEqual(ok_info["frames_published"], 1)
+        self.assertIsNone(ok_info["error"])
+
+        # Relay control file failure surfaces in instance info and aggregate info.
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": "/proc/forbidden/active_streams"}):
+                self.card._sync_streams()
+            err_info = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(err_info["state"], "error")
+            self.assertIn("relay", err_info["error"])
+            agg = self.card.dispatch("info", {})
+            self.assertIn("relay", agg["relay_error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_relay_heartbeat_detection_and_preview_output_params(self):
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        status_file = Path(self._temp.name) / "a3-relay" / "status.json"
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {
+                "A3_RELAY_CONTROL_FILE": str(control_file),
+                "A3_RELAY_STATUS_FILE": str(status_file),
+            }):
+                self._configure("card-a", "chest_front_d457_rgb")
+                self.card.dispatch("start", {"instance_id": "card-a"})
+
+                # Missing heartbeat file -> relay not running error.
+                missing = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(missing["state"], "error")
+                self.assertFalse(missing["relay_alive"])
+                self.assertIn("relay 未运行", missing["error"])
+
+                # Fresh heartbeat -> relay alive and preview params reported.
+                status_file.parent.mkdir(parents=True, exist_ok=True)
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time(),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "preview": {"max_dimension": 640, "jpeg_quality": 45, "max_fps": 10.0},
+                    "streams": {"chest_front_d457_rgb": {"emitted": 7, "failures": 1}},
+                }), encoding="utf-8")
+                alive = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(alive["state"], "running")
+                self.assertTrue(alive["relay_alive"])
+                self.assertEqual(alive["relay_emitted"], 7)
+                self.assertEqual(alive["relay_failures"], 1)
+                self.assertEqual(alive["fps"], 10.0)
+                self.assertEqual(alive["jpeg_quality"], 45)
+                self.assertEqual(alive["max_dimension"], 640)
+                self.assertEqual(alive["encoding"], "jpeg")
+                self.assertEqual(alive["unit"], "color")
+                self.assertIsNone(alive["depth_scale_m"])
+
+                # Stale heartbeat -> relay timeout error.
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time() - (device.RELAY_HEARTBEAT_TIMEOUT_SECONDS + 2.0),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "streams": {},
+                }), encoding="utf-8")
+                stale = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(stale["state"], "error")
+                self.assertFalse(stale["relay_alive"])
+                self.assertIn("心跳超时", stale["error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_preview_config_from_yaml_and_env_overrides(self):
+        plugins, _ = self._build(extra_cfg={
+            "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+        })
+        card = plugins["ext_camera"]
+        self.assertEqual(card.nodes.camera_preview_config, {
+            "max_dimension": 512, "jpeg_quality": 40, "max_fps": 8.0, "local_jpeg_quality": 65,
+        })
+        with patch.dict(os.environ, {
+            "A3_RELAY_MAX_DIMENSION": "720",
+            "A3_RELAY_JPEG_QUALITY": "55",
+            "A3_RELAY_MAX_FPS": "12",
+            "A3_LOCAL_JPEG_QUALITY": "75",
+        }):
+            plugins_env, _ = self._build(extra_cfg={
+                "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+            })
+            self.assertEqual(plugins_env["ext_camera"].nodes.camera_preview_config, {
+                "max_dimension": 720, "jpeg_quality": 55, "max_fps": 12.0, "local_jpeg_quality": 75,
+            })
+
+    def test_mode_change_and_reactivation_update_dimensions_immediately(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "chest_front_d457_rgb")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        cb = subs["/hal/chest_front_d457_camera/rgb"]
+
+        def raw_frame(width, height):
+            msg = FakeMsg()
+            msg.width, msg.height, msg.encoding, msg.data = width, height, "rgb8", b""
+            return msg
+
+        # First 5 frames at native 1280x800 (16:10 -> datasheet FOV applies).
+        for _ in range(5):
+            cb(raw_frame(1280, 800))
+        info1 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info1["width"], info1["height"]), (1280, 800))
+        self.assertEqual(info1["source"], "vendor-spec")
+
+        # Mode changes on frame 6 (neither first 3 nor 300th) to 1280x720 (16:9 -> unknown).
+        cb(raw_frame(1280, 720))
+        info2 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info2["width"], info2["height"]), (1280, 720))
+        self.assertEqual(info2["source"], "unknown")
+        self.assertIsNone(info2["half_fov_rad"])
+
+        # Stop and restart card, then switch back to 1280x800 -> reflected on first new frame.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/chest_front_d457_camera/rgb"](raw_frame(1280, 800))
+        info3 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info3["width"], info3["height"]), (1280, 800))
+        self.assertEqual(info3["source"], "vendor-spec")
+
+
+class LegacyCameraInfoTests(unittest.TestCase):
+    """README_dev: every camera tool's info() carries camera_info, not only ext_camera."""
+
+    def test_fixed_camera_cards_are_removed(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        removed = (
+            "camera_head_left", "camera_head_right", "camera_head_rear",
+            "camera_head_stereo_left", "camera_head_stereo_right", "camera_armpit_right",
+            "camera_chest_rgb", "camera_chest_depth", "camera_waist_rgb", "camera_waist_depth",
+        )
+        config["plugins"] = dict(FULL_PLUGINS, **{name: {"enabled": True} for name in removed})
+        plugins, _ = build_bundle_plugins(config)
+        for name in removed:
+            self.assertNotIn(name, plugins)
+        self.assertIn("ext_camera", plugins)
+
+    def test_multiplexed_camera_card_declares_selected_stream(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = dict(FULL_PLUGINS)
+        plugins, _ = build_bundle_plugins(config)
+        camera = find_plugin(plugins, "camera")
+        info = camera.dispatch("info", {"stream": "waist_front_d415_depth"})
+        self.assertEqual(info["camera_info"][0]["id"], "agibot/a3/waist_front_d415/depth")
+        self.assertEqual(info["camera_info"][0]["topic"], info["topic_out"][0]["topic"])
+
+
+class RelayDepthContractTests(unittest.TestCase):
+    """The relay publishes depth at 640x480 whatever the HAL mode, and reports the native size."""
+
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from agibot.A3 import jazzy_relay
+        self.relay = jazzy_relay
+        self._temp = tempfile.TemporaryDirectory()
+        self.sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        self._patches = [patch.object(jazzy_relay, "_source_sizes_file", str(self.sizes_file)),
+                         patch.object(jazzy_relay, "_source_sizes", {})]
+        for item in self._patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self._patches:
+            item.stop()
+        self._temp.cleanup()
+
+    def test_non_contract_depth_is_published_at_640x480(self):
+        import numpy as np
+        width, height = 848, 480
+        depth = np.random.default_rng(2).integers(1, 9000, (height, width), dtype=np.uint16)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, width * 2, depth.tobytes()
+        out = self.relay._encode_image(msg, "chest_front_d457_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertEqual(out.format, "16UC1; compressedDepth zlib")
+        self.assertTrue(np.array_equal(payload.reshape(480, 640),
+                                       device.a3_cameras.depth_to_contract(depth)))
+        saved = json.loads(self.sizes_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sizes"], {"chest_front_d457_depth": [848, 480]})
+
+    def test_padded_rows_are_handled(self):
+        import numpy as np
+        width, height, step = 6, 4, 16          # 4 bytes of row padding
+        rows = np.zeros((height, step), dtype=np.uint8)
+        rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
+        out = self.relay._encode_image(msg, "waist_front_d415_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertLess(int(payload.max()), width * height)
 
 
 if __name__ == "__main__":
