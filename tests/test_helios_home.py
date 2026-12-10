@@ -23,6 +23,22 @@ class FakeJob:
         self.cancelled = True
 
 
+class FakeCharger:
+    def __init__(self):
+        self.state = {
+            "available": True,
+            "state": "idle",
+            "motor_enable": "1",
+            "charge_confirmed": True,
+        }
+
+    def snapshot(self):
+        return dict(self.state)
+
+    def wait_charging(self, timeout):
+        return dict(self.state)
+
+
 class FakeClient:
     def __init__(self, job=None):
         self.job = job or FakeJob()
@@ -41,7 +57,7 @@ class FakeClient:
             "map_name": "helioslab",
             "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
             "confidence": 0.9,
-            "status": 1,
+            "status": 0,
             "age_ms": 10,
         }
 
@@ -78,7 +94,7 @@ def home(tmp_path, monkeypatch):
         "db_path": str(tmp_path / "docks.db"),
         "charge_timeout_s": 120,
         "default_dock": "home",
-    }, notify=notify)
+    }, notify=notify, charger=FakeCharger())
     plugin.start()
     yield plugin, fake, received, done
     plugin.stop()
@@ -157,6 +173,83 @@ def test_relay_and_undock_require_confirmation(home):
         "distance_m": 0.3, "angle_deg": 180, "confirm_move": True,
     })
     assert result["state"] == "completed"
+
+
+def test_go_home_rejects_unavailable_charger_telemetry(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state.update({"available": False, "state": "stale"})
+    with pytest.raises(RuntimeError, match="telemetry unavailable"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_motor_disabled(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state["motor_enable"] = "0"
+    with pytest.raises(RuntimeError, match="motor_enable=0"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_unhealthy_localization(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 2,
+        "age_ms": 10,
+    }
+    with pytest.raises(RuntimeError, match="status 2 is not healthy"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_stale_localization(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 5000,
+    }
+    with pytest.raises(RuntimeError, match="stale"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_low_confidence(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.2,
+        "status": 0,
+        "age_ms": 10,
+    }
+    with pytest.raises(RuntimeError, match="confidence"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_charger_sensor_dispatches_lifecycle_and_status():
+    from rokae.helios_home import charger
+
+    class Reader:
+        def snapshot(self):
+            return {"available": True, "motor_enable": "1"}
+
+    sensor = charger.ChargerSensor({"ros_namespace": "rokae_helios"}, Reader())
+    assert sensor.dispatch("info", {})["name"] == "charger"
+    assert sensor.dispatch("start", {})["state"] == "unavailable"
+    assert sensor.dispatch("status", {})["reading"]["motor_enable"] == "1"
+    assert sensor.dispatch("stop", {})["state"] == "stopped"
 
 
 def test_store_is_map_scoped(tmp_path):

@@ -18,7 +18,8 @@ Standalone MCP actuator card for charging-point management and VMR auto-charging
 
 Docks are stored per map in a SQLite database. The card uses the vendor VMR
 `robot_task.async_charge_task`; final V-block/radar docking is performed by the
-base. `go_home` requires `confirm_move=true`.
+base. `go_home` requires `confirm_move=true`, live charger telemetry with `motor_enable=1`,
+and localized pose health (`localization_ok_statuses`, confidence and age limits).
 
 ## Deployment
 

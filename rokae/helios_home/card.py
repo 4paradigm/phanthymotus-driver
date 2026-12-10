@@ -52,6 +52,9 @@ class HomeCard:
         self.charge_timeout = float(config.get("charge_timeout_s", 900))
         self.charge_confirm_timeout = float(config.get("charge_confirm_timeout_s", 30))
         self.require_charge_confirmation = bool(config.get("require_charge_confirmation", True))
+        self.min_confidence = float(config.get("min_localization_confidence", 0.5))
+        self.max_age_ms = float(config.get("max_localization_age_ms", 2000))
+        self.localization_statuses = set(config.get("localization_ok_statuses", [0]))
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
@@ -274,6 +277,47 @@ class HomeCard:
             raise ValueError("dock_type must be 0, 1 or 2")
         return {"state": "set", "result": self.client.set_dock_type(dock_type)}
 
+    def _require_motor_enabled(self):
+        if self.charger is None:
+            raise RuntimeError(
+                "charger telemetry is not configured; cannot verify motor_enable")
+        charger = self.charger.snapshot()
+        if not charger.get("available"):
+            raise RuntimeError(
+                "chassis charger telemetry unavailable; cannot verify motor_enable")
+        motor = str(charger.get("motor_enable", "")).strip().lower()
+        if motor not in ("1", "true"):
+            raise RuntimeError(
+                "chassis motor_enable=0; switch the chassis to auto mode before go_home")
+
+    def _require_localization(self, snapshot):
+        status = snapshot.get("status")
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            raise RuntimeError("VMR localization status is unavailable") from None
+        if status not in self.localization_statuses:
+            raise RuntimeError(
+                f"VMR localization status {status} is not healthy; relocalize before go_home")
+        confidence = snapshot.get("confidence")
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            raise RuntimeError("VMR localization confidence is unavailable") from None
+        if not math.isfinite(confidence) or confidence < self.min_confidence:
+            raise RuntimeError(
+                f"VMR localization confidence {confidence:.3f} is below "
+                f"{self.min_confidence:.3f}; relocalize before go_home")
+        age_ms = snapshot.get("age_ms")
+        try:
+            age_ms = float(age_ms)
+        except (TypeError, ValueError):
+            raise RuntimeError("VMR localization age is unavailable") from None
+        if not math.isfinite(age_ms) or age_ms > self.max_age_ms:
+            raise RuntimeError(
+                f"VMR localization sample is stale ({age_ms:.1f} ms > "
+                f"{self.max_age_ms:.1f} ms); retry after localization updates")
+
     def _go_home(self, args):
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for go_home")
@@ -282,12 +326,9 @@ class HomeCard:
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 30 <= timeout <= 1800:
             raise ValueError("timeout must be between 30 and 1800 seconds")
         dock_type = _dock_type(args.get("dock_type"))
-        if self.charger is not None:
-            charger = self.charger.snapshot()
-            if charger.get("available") and str(charger.get("motor_enable", "")).lower() not in ("1", "true"):
-                raise RuntimeError(
-                    "chassis motor_enable=0; switch the chassis to auto mode before go_home")
+        self._require_motor_enabled()
         map_name, snapshot = self._map_and_snapshot()
+        self._require_localization(snapshot)
         dock = self.store.get(map_name, name)
         if dock is None:
             raise RuntimeError(f"no charging point {name!r} on map {map_name!r}")

@@ -183,7 +183,7 @@ class ChargerSensor:
         self.namespace = str(config.get("ros_namespace", "rokae_helios"))
 
     def get_tool(self):
-        return tool(
+        definition = tool(
             "charger",
             "sensor",
             "Helios 充电遥测：充电电流、电压、SOC、charge_arrive、是否在桩、是否充电中、是否充满。"
@@ -191,10 +191,19 @@ class ChargerSensor:
             {"type": "object", "properties": {}},
             topic_out=[{"topic": f"/{self.namespace}/state/charger", "format": "data/json"}],
         )
+        definition["x-action-params"] = {
+            "info": {"params": []},
+            "start": {"params": []},
+            "stop": {"params": []},
+            "status": {"params": []},
+        }
+        return definition
 
     def start(self):
+        if self.node is not None:
+            return {"state": "running"}
         if self.ros2 is None:
-            return
+            return {"state": "unavailable", "error": "ROS is not available"}
         try:
             import rclpy
             from std_msgs.msg import String
@@ -203,8 +212,11 @@ class ChargerSensor:
                 String, f"/{self.namespace}/state/charger", 10)
             self.node.create_timer(1.0, self._tick)
             self.ros2.executor_core.add_node(self.node)
+            return {"state": "running"}
         except Exception as exc:
             print(f"[charger] ROS sensor unavailable: {exc}", flush=True)
+            self.node = self.publisher = None
+            return {"state": "unavailable", "error": str(exc) or type(exc).__name__}
 
     def _tick(self):
         if self.publisher is None:
@@ -225,3 +237,21 @@ class ChargerSensor:
             except Exception:
                 pass
             self.node = self.publisher = None
+        return {"state": "stopped"}
+
+    def status(self):
+        return {
+            "state": "running" if self.node is not None else "stopped",
+            "reading": self.reader.snapshot(),
+        }
+
+    def dispatch(self, action, args):
+        if action in ("info", "charger"):
+            return self.get_tool()
+        if action == "start":
+            return self.start()
+        if action == "stop":
+            return self.stop()
+        if action == "status":
+            return self.status()
+        raise ValueError(f"unsupported charger action: {action}")
