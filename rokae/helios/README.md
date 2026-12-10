@@ -1,15 +1,67 @@
-# ROKAE Helios-2.1 状态卡片
+# ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
-| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+
+## 手臂控制 `arm_control`
+
+卡片名沿用仓库人形机器人的 `arm_control`。已有画布中的 `joint_move` 卡片需替换为 `arm_control`。
+
+`move_j` 填绝对关节角，留空轴保持当前角度。`rel_joint_mov_j` 填关节偏移，留空按零。单臂动作通过 `side=left/right` 选择手臂。各轴输入框下方标注经机载 iNex SDK 核对的软限位，按 J1 至 J7 两臂均为 −178°～178°、−120°～120°、−178°～178°、−60°～145°、−178°～178°、−60°～60°、−90°～90°。相对动作按当前角度加偏移后的最终目标校验，执行时以控制器返回的软限位为准。
+
+`reset` 需设置 `confirm_move=true`，以 10% 速度执行双臂固定姿态。画布可能保留上一次动作的选臂、关节值和速度，复位会忽略这些字段。校验双臂目标后先运行右臂 `[-90, 90, 0, 0, 0, 0, 0]`，确认到位停稳后再运行左臂 `[90, 90, 0, 0, 0, 0, 0]`，单位为度。复位可通过 `stop_motion` 中断，`side` 留空时由卡片选择当前手臂。
+
+画布生命周期 `stop` 将卡片置为 `idle` 并停止接收新的运动请求。已接受的动作仍会执行到终态，也可在停卡后通过显式确认的 `stop_motion` 停动。调用 `start` 恢复卡片的动作入口。`pause`、`resume` 与 `stop_motion` 等运动业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。单臂运动的速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
+
+越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
+
+`joint_controller.py` 使用 iNex WebSocket 获取非抢占控制权和实时状态，默认用原生 SDK 下发单臂运动。卡片要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
+
+iNex 后端默认启用，备齐宿主机文件时单卡 `start` 返回 `ready`，否则返回 `unavailable` 并列出缺失的文件。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
+
+标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，并用 `https://127.0.0.1:15678` 回传动作结果。Core 的自签证书没有 SAN，ACP 使用挂载的证书验证对端链路、跳过主机名校验，因此不需要额外的主机名别名。这份证书由同一台主机上的 Core 首次启动时生成，是唯一必需的挂载；缺少它时部署会报错。自定义部署可用 `HELIOS_CORE_CA_FILE` 和 `HELIOS_AGENT_CORE_URL` 覆盖，挂载目标 Core 的公共证书并确保回调地址可达。`ready` 只表示后端已启用，首次动作回执时才建立 TLS 连接。
+
+就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
+
+`arm_control` 已通过 Helios-2.1 真机画布验证。验证状态见 [VALIDATION.md](VALIDATION.md)。
+
+### 默认原生 SDK 运动通道
+
+标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
+
+在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识所在目录默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config` 只读挂载（容器内为 `/opt/helios-inex-sdk` 和 `/opt/helios-inex-config/machine_id`），路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_CONFIG_DIR` 覆盖。**这两个挂载在部署上是可选的**：宿主机没有时 Docker 只会建出空目录，Driver 其余卡片（关节、相机、深度、里程计）照常服务，只有 `arm_control` 的 `start` 返回 `unavailable` 并指出缺哪个文件。两个挂载源都是目录而不是文件，所以缺失的路径不会在厂家自己的文件位置上留下一个同名目录。Docker 在创建容器时就固定挂载内容：补装 SDK 或机身标识后要**重建容器**，`restart` 仍会用那个空挂载。
+
+设置 `HELIOS_INEX_NATIVE_MOTION=0` 后，手臂运动指令改走旧 WebSocket 通道，此时不需要 SDK 和机身标识。标准 `deploy/service.yml` 在创建容器时只要求 Core 回执证书存在；缺少 iNex SDK 或机身标识不影响部署，只让 `arm_control` 不可用。下方的禁用手臂运动覆盖文件用于**主动**关掉这张卡片（例如表单联调），不是缺少厂家文件时的救急手段。
+
+原生接口的核对基线为 aarch64 的 iNexus Client SDK 1.0.3。宿主机应固定使用与控制器固件和 Driver Python 兼容、经现场验证的版本。SDK 包需同时提供配套的 `env.sh`、`inex` Python 绑定、`libinex_client.so` 和 `robot_wire.py`。替换 SDK 或升级固件前，核对路点请求、运动及取消响应和规划状态的二进制布局与单位，再复测非抢占租约、到位、停止和取消。按版本及 SHA-256 保存已验证的 SDK 包，并通过 `HELIOS_INEX_SDK_DIR` 指向对应目录。若厂商许可允许团队内部托管，可将归档放入受访问控制的 COS，以固定版本和 SHA-256 分发，校验后安装。机身标识由目标机器人提供。
+
+### 禁用手臂运动
+
+需要静态查看表单，或宿主机缺少手臂 SDK、机身标识或 Core 回执证书时，将 [deploy/compose.no-arm-motion.yml](deploy/compose.no-arm-motion.yml) 加在基础 Compose 后面。覆盖文件要求 Docker Compose v2.24.4 或以上，强制 `HELIOS_JOINT_MOVE_ENABLED=0`，只保留相机、udev 和 DDS 使用的挂载。标准部署文件中的三个手臂专用挂载在容器创建前被替换。单独设置环境变量只能关闭卡片运动，Compose 仍会检查基础文件中的挂载。
+
+已有 Compose 项目在原来的 `docker compose` 命令中追加这份覆盖文件，并用原项目名更新 `rokae-helios` 服务。首次部署到缺少这些文件的机器时，从对应 PR 的仓库根目录执行，先把 `image` 换成 Bot 构建结果里的镜像完整名称。
+
+```bash
+image='<Bot 构建的 Helios 镜像完整名称>'
+{
+  printf 'services:\n'
+  sed -e "s|__IMAGE__|${image}|" -e 's/^/  /' rokae/helios/deploy/service.yml
+} | docker compose -p pr-image-rokae-helios -f - \
+  -f rokae/helios/deploy/compose.no-arm-motion.yml up -d --no-deps rokae-helios
+```
+
+旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-inex-config` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
 
 ## 数据与单位
 
@@ -66,6 +118,22 @@
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+### 相对移动
+
+`move` 保持起始朝向平移 `x_m`（前）/ `y_m`（左），停稳并把位置修正到 3 cm 内，再转 `yaw_deg`（逆时针为正，最多 ±360°），停稳并把角度修正到 1.5° 内。修正合计最多 5 次；只有转向本身使位置偏出 3 cm 时，转完才会再平移。每段沿固定方向逼近，不在段内反向；超调先停稳，再由下一次修正补回。
+
+起步时线速度限制为 0.06 m/s、角速度为 6°/s（仍受配置上限约束），观察到运动后再逐渐提速。接近目标时，指令速度只随实际剩余距离平滑下降，加速和减速均限制变化率；最低运行指令恢复为 0.02 m/s / 2°/s（配置上限更低时服从配置）。不再用滞后的实测速度反复扣减制动距离，避免“测得快 → 指令骤降至近零 → 测得慢 → 又加速”的段内停走。只有实际位姿进入到位容差，才结合观测速度在容差内选择发零速的位置：平移瞄准离目标约 1 cm 处发零速（实测零速后滑行 0–6 mm，此前停在差 2–2.5 cm 的容差边缘）；若停稳后测得的滑行超过 1 cm，之后的修正按该滑行距离提前发零速。完成仍以停稳后的 3 cm / 1.5° 判定，必要时做有界修正。
+
+电机唤醒、车轮转向和反馈量化都会增加“首次发令到首次运动”的时间，不能把这段时间内的指令积分当作已走距离。唤醒期间底盘短暂报 1 级的唤醒码（电机休眠、未使能、刹车，如 2/2）：起步后 2 s 内容忍；若底盘尚未开始动，最多容忍到 4 s。起步前底盘在 0 级时已存在的提示码（例如未定位时的 0/1、4/1、311/1）在唤醒期间一并容忍；其他新出现的异常码仍立即停车。上一个动作刚停车时底盘会保持刹车（1 级、2/2）超过 4 s：这与唤醒前的状态相同，只要异常码都在唤醒码和已知静止提示码之内就直接起步，按上面的唤醒规则处理。卡片把上一个动作最后一次 0 级时的提示码交给下一个动作，所以连续发令不会被拒绝；只有出现其他 1 级异常码且不知道静止提示码时，才最多等 4 s 让底盘回到 0 级（期间不发运动指令）。结果中的 `startup_time_s` 记录这段起步时间，`response_delay_s` 保留为兼容别名；它仅用于诊断和保守的静止观察窗口，不用于预测到位。仿真另外覆盖低速死区和低频、量化位姿反馈，检查非零指令期间的实际停顿；死区数值是测试假设，真实速度响应仍需用最终镜像测量。
+
+`stop_move` 发送取消信号，打断（`on_interrupt_all` / `on_interrupt_motion`）也调用它。没有在走的动作时直接返回 `idle`；否则立即返回 `stopping` 和 `action_id`，停止在后台完成后经 ACP 上报（`x-completion` 包含 `stop_move`）。只有收到子进程确认 SDK 接受零速和释放控速的结果，完成结果才是 `idle`；仅进程退出不代表确认停车。停止最多留 10 s 给在途 RPC、零速和释放调用，仍未退出则强制结束，完成结果为 `error`。零速/释放失败、缺失结果或被强制结束后，卡片保留未确认停车故障，拒绝新 `move`；再次调用 `stop_move` 会启动只发送零速并释放控速的恢复进程，确认成功后才解除故障。恢复过程不获取运动控制、不发送非零速度，也不依赖定位或异常状态订阅。SDK 拒绝零速或释放时（本进程未持有控速，例如 `set_third_speed_ctrl` 被拒），改由底盘自身确认：里程计（无则定位）1 s 内位移不超过 5 mm、航向变化不超过 0.5° 即视为已停车，结果中 `stop_basis` 为 `at_rest`（正常释放为 `released`）。获取控速失败的 `move` 同样如此，因此一次被拒的获取只返回 `speed control not acquired`，不会锁住卡片。
+
+`move` 和 `stop_move` 的 ACP 完成只在带 `action_id` 的 MCP 回复发出之后才上报：卡片把 `action_id` 作为带标记的字符串（`ActionId`，序列化后仍是普通字符串）返回，公共 MCP 处理器（main 的 `marked_strings`）在回复写出后对它调用 `response_sent(action_id)`。Agent Core 只从这条回复登记待完成动作，提前到达的完成会被丢弃，Core 会一直等到 300 s 超时。没收到该回调（宿主不支持）时，最多等 5 s 后照常上报。
+
+位姿优先使用激光定位（状态正常且置信度 ≥ 0.5）：初始化在原有 3 s 窗口内等待健康激光反馈，窗口结束仍不可用才回退到轮式里程计；一次动作内不切换来源。反馈超过 0.3 s 未更新、整车异常、5 s 无进展或超时都会停车并返回 `error`。相邻两帧位姿相差超过 20 cm 或 10° 视为跳变：该来源在本次动作内不再采用，停车并返回 `feedback_jump`，不会把跳变后的位姿当作新基准；置信度不足的帧只丢弃当前位姿，之后的帧仍与最后一帧正常位姿比较。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。反馈误差不是卷尺测量误差，尤其回退到轮式里程计时，需要同时记录实测距离和角度。
+
+每次动作在已有 SDK 的 Python 3.12 子进程中执行，连接与获取控速都计入时间预算。通过 `nav.set_third_speed_ctrl` 获取控速（被拒时每 0.5 s 重试，最长约 8 s，每次被拒连同当时的底盘异常码写入日志，仍失败才返回 `speed control not acquired` 和 `acquire_refusals`）后按 50 Hz 目标周期下发速度（周期包含 RPC 耗时，不在调用后另加完整 20 ms），结束时发送零速并释放控速；父进程另设超时兜底。结果经专用管道返回，stdout/stderr 原样留给容器日志，Python 输出经 `common.logsafe` 保持整行。每段逼近和最终结果各写一行 `[loco_relative_move pid=…]` 日志，运动中每 0.5 s 另写一行 `drive`：`kind` 区分平移/转向，`left` 和 `observed` 分别是剩余量及观测速度（平移用 m、m/s，转向用 rad、rad/s），`vx/vy/wz` 是下发速度，`send_ms/gap_ms` 是 RPC 耗时与相邻调用间隔。结果包含 `max_command_gap_s`，用于区分速度指令与通信间隙造成的停顿。巡航上限由 `relative_max_linear_m_s`（默认 0.3）和 `relative_max_angular_deg_s`（默认 30）设置，必须是大于 0 的有限数；纠偏的合成速度和低速接近也遵守上限。
+
 ## 画布与 Core 前端
 
 在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
@@ -82,7 +150,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 
@@ -92,7 +160,7 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
 
 ## 相机 IMU
 
@@ -117,7 +185,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_odom_format.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -133,6 +201,6 @@ python scripts/check_service_yml.py rokae/helios
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
+正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
