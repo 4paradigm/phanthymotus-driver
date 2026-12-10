@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -547,9 +548,18 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    # Match the deployment contract used by #774; keep the standard default.
+    variant = str(os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))).strip().lower()
+    if variant not in ("standard", "pro"):
+        raise ValueError("model_variant must be standard or pro")
+    config["model_variant"] = variant
+    if config.get("name") in (None, "云深处山猫 M20", "云深处山猫 M20 Pro"):
+        config["name"] = "云深处山猫 M20 Pro" if variant == "pro" else "云深处山猫 M20"
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    from gas_sensor import GasSensorPlugin
-    plugins.append(GasSensorPlugin(nodes, namespace, config.get("gas_sensor", {})))
+    gas_cfg = {"enabled": True, **config.get("gas_sensor", {})}
+    if gas_cfg["enabled"] is True:
+        from gas_sensor import GasSensorPlugin
+        plugins.append(GasSensorPlugin(nodes, namespace, gas_cfg))
     return plugins

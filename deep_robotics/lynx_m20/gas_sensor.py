@@ -66,9 +66,13 @@ def decode_frame(raw, verified_extensions=None):
             raise ValueError("invalid raw alarm code")
         key = name.lower()
         result.update({key: value, key+"_unit": UNITS[name], key+"_alarm": str(alarm)})
+    if not set(UNITS).issubset(seen):
+        raise ValueError("missing required gas channel")
     return result
 
 class GasSensorPlugin:
+    PREFIX = "gas_sensor"
+
     def __init__(self, nodes, namespace, cfg):
         self.nodes, self.cfg = nodes, cfg
         self.topic = f"/{namespace}/lynx_m20/gas_sensor"
@@ -195,5 +199,5 @@ class GasSensorPlugin:
         if action == "start":
             with self.lifecycle_lock: return self._open()
         if action == "stop": return self.stop()
-        if action in ("info", "gas_sensor"): return self._info()
+        if action in ("info", "query", self.PREFIX): return self._info()
         return None

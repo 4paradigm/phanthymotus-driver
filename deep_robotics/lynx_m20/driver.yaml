@@ -24,7 +24,7 @@ cards:
   - { name: hard_estop,            type: sensor }
   - { name: charge_status,         type: sensor }
   - { name: gps,                   type: sensor }
-  - { name: gas_sensor, type: sensor }
+  - { name: gas_sensor,           type: sensor }
   - { name: joints,                type: sensor }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }

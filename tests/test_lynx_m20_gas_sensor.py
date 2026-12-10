@@ -71,4 +71,44 @@ class RelayTests(unittest.TestCase):
             self.assertEqual("idle",card.dispatch("stop",{})["state"])
             fake.close.assert_called()
 
+class DeploymentTests(unittest.TestCase):
+    def test_required_gases_cannot_be_replaced_by_extension(self):
+        rows=json.loads(packet()[6:])
+        rows.pop()
+        rows.append({"name":"fixture_T","unit":"C","value":"27.7"})
+        with self.assertRaises(ValueError):
+            decode_frame(packet(rows), {"temperature_c":{"name":"fixture_T","unit":"C"}})
+
+    def test_prefix_and_query(self):
+        card=GasSensorPlugin(None,"test",{})
+        self.assertEqual("gas_sensor",type(card).PREFIX)
+        self.assertEqual(card.get_tool()["name"],card.PREFIX)
+        self.assertFalse(card.dispatch("query",{})["fresh"])
+
+    def test_registration_defaults_and_model_variant(self):
+        import importlib.util, os
+        from unittest.mock import patch
+        from common.vendor_runtime import DriverBundle, load_config
+        spec=importlib.util.spec_from_file_location("gas_test_device",DRIVER/"device.py")
+        device=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(device)
+        with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER/"config.yaml")}):
+            config=load_config(str(DRIVER/"main.py"))
+        self.assertIs(config["gas_sensor"]["enabled"],True)
+        self.assertIs(config["gas_sensor"]["allow_exclusive_registration"],False)
+        def make_nodes(cfg, namespace, ros2):
+            pro=cfg.get("model_variant")=="pro"
+            streams={"odometry":{"robot_topic":"/ODOM","topic":"/test/odom","format":"data/odometry"}} if pro else {}
+            return types.SimpleNamespace(is_pro=pro,streams=streams,rtsp_streams={},motion_event_topic="/test/events")
+        for mode, expected_gas, extra in [("pro",True,None),("pro",True,config["gas_sensor"]),("standard",True,{}),("pro",False,{"enabled":False})]:
+            cfg={**config}
+            if extra is not None: cfg["gas_sensor"]=extra
+            else: cfg.pop("gas_sensor",None)
+            with patch.dict(os.environ,{"M20_MODEL_VARIANT":mode}),patch.object(device,"M20Nodes",side_effect=make_nodes):
+                bundle=DriverBundle(device.build_plugins(cfg,"test",None))
+            names={t["name"] for t in bundle.get_all_tools()}
+            self.assertEqual(expected_gas,"gas_sensor" in names)
+            self.assertEqual(mode=="pro","navigation" in names)
+            self.assertEqual(mode=="pro","odometry" in names)
+
 if __name__=="__main__": unittest.main()
