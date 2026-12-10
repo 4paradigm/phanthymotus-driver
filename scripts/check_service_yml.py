@@ -56,6 +56,7 @@ DOMAIN = '42'
 # for the process — and the fleet's loopback-only one cuts the body link. These drivers ship their
 # own, so they do not need the mount either: requiring it would only suggest it is in use.
 OWN_PROFILE = {
+    'primebot/q1_native_tts': 'robot-only DDS bound to the direct Ethernet link by main.py; Core uses loopback HTTP.',
     'x-humanoid/tianyi2.0': 'two FastDDS contexts in one process (DualDomainROS2 in main.py, '
                             'BridgeROS2 in joints_bridge.py); runs the vendor profile '
                             '/work/dds_profile.xml process-wide, whose whitelist excludes the '
