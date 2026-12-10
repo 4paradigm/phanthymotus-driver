@@ -87,7 +87,7 @@ class LinkSession:
             self.tracker = self.tracker_id = self.outcome = None
 
 
-def run_link(domain, conn, cancelled):
+def run_link(domain, conn, cancelled, *, loco_state_output=None):
     from common import logsafe
     logsafe.install(check_fd=False)
     from sdk_network import vendor_node
@@ -109,6 +109,13 @@ def run_link(domain, conn, cancelled):
                 Bms, BMS_TOPIC,
                 lambda msg: conn.send(("battery", (time.monotonic(), battery_state(msg)))),
                 qos_profile_sensor_data)
+            if loco_state_output is not None:
+                from aimdk_msgs.msg import McCommonState
+                from loco_state import LocoStateReader
+
+                state = LocoStateReader(node, loco_state_output)
+                node.create_subscription(McCommonState, "/aima/mc/common/state",
+                                         state.observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
             session = LinkSession(transport, conn.send)
             # Discovery and RPC endpoint matching happen before any request is

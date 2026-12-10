@@ -20,6 +20,16 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Walking state and odometry
+
+Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
+and the latest walking mode, switch readiness, movement, fall and lift flags.
+The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
+`motus.odom/1` stream is `/primebot_q1/state/odom` (`state/odom`) and carries native
+`odom → base_link` measurements. The two sources are checked independently for
+freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
+with `loco_state` and reconnect its display stream.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
