@@ -1,10 +1,14 @@
+import json
 import math
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
 import zlib
 from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +43,49 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     }
     assert all(mount["type"] == "bind" and mount["read_only"] is True for mount in read_only_binds)
     assert not svc.get("privileged")
+
+
+def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, monkeypatch):
+    standalone = shutil.which("docker-compose")
+    compose = [standalone] if standalone else ["docker", "compose"]
+    if not shutil.which(compose[0]) or subprocess.run(
+        [*compose, "version"], capture_output=True, timeout=10
+    ).returncode:
+        pytest.skip("Docker Compose is required to resolve the deployment override")
+
+    deploy = DRIVER / "deploy"
+    fragment = (deploy / "service.yml").read_text(encoding="utf-8")
+    base = "services:\n" + indent(fragment.replace("__IMAGE__", "helios:compose-test"), "  ")
+    config = [*compose, "-p", "helios-compose-test", "-f", "-"]
+
+    missing_artifacts = {
+        "HELIOS_CORE_CA_FILE": "/run/helios-core-ca/cert.pem",
+        "HELIOS_INEX_SDK_DIR": "/opt/helios-inex-sdk",
+        "HELIOS_INEX_MACHINE_ID_FILE": "/opt/helios-machine-id",
+    }
+    for variable in missing_artifacts:
+        monkeypatch.setenv(variable, str(tmp_path / variable))
+
+    def resolve(*overrides):
+        result = subprocess.run(
+            [*config, *overrides, "config", "--format", "json"],
+            input=base, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["services"]["rokae-helios"]
+
+    monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
+    defaults = resolve()
+    assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
+    assert set(missing_artifacts.values()) <= {mount["target"] for mount in defaults["volumes"]}
+
+    monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "1")
+    disabled = resolve("-f", str(deploy / "compose.no-arm-motion.yml"))
+    assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
+    assert {mount["target"] for mount in disabled["volumes"]} == {
+        "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
+    }
+    assert disabled["device_cgroup_rules"] == defaults["device_cgroup_rules"]
 
 
 def test_depth_encodes_millimetres_and_preserves_invalid_pixels():

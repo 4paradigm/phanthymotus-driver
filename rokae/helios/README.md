@@ -28,7 +28,7 @@
 
 `joint_controller.py` 使用 iNex WebSocket 获取非抢占控制权和实时状态，默认用原生 SDK 下发单臂运动。卡片要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
 
-iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动本身不连接运动会话，不会让手臂运动。仅做静态联调时，可在部署环境显式设置 `HELIOS_JOINT_MOVE_ENABLED=0`，此时仍可查看表单，`start` 返回 `unavailable`。
+iNex 后端默认启用，单卡 `start` 返回 `ready`。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
 
 标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，在容器内将 `phanthy-motus` 解析到 `127.0.0.1`，并用 `https://phanthy-motus:15678` 回传动作结果。标准主机不再需要手动追加运动或 TLS 覆盖文件；旧测试 Compose 重新生成后只需用新的基础文件。Core 须已安装并生成证书，缺少文件时部署会报错，不会把缺失路径创建成目录。自定义部署可用 `HELIOS_CORE_CA_FILE`、`HELIOS_CORE_HOSTNAME`、`HELIOS_CORE_ADDRESS` 和 `HELIOS_AGENT_CORE_URL` 覆盖，确保回调地址匹配证书。`ready` 只表示后端已启用，不代表回执的证书或连接已验证。
 
@@ -41,6 +41,23 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动�
 标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
 
 在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config/machine_id` 只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。宿主机须存在这两个路径，缺少时部署不会创建空目录。可显式设置 `HELIOS_INEX_NATIVE_MOTION=0` 选择旧 WebSocket 通道。
+
+原生接口的核对基线为 aarch64 的 iNexus Client SDK 1.0.3。宿主机应固定使用与控制器固件和 Driver Python 兼容、经现场验证的版本。SDK 包需同时提供配套的 `env.sh`、`inex` Python 绑定、`libinex_client.so` 和 `robot_wire.py`。替换 SDK 或升级固件前，核对路点请求、运动及取消响应和规划状态的二进制布局与单位，再复测非抢占租约、到位、停止和取消。按版本及 SHA-256 保存已验证的 SDK 包，并通过 `HELIOS_INEX_SDK_DIR` 指向对应目录。若厂商许可允许团队内部托管，可将归档放入受访问控制的 COS，以固定版本和 SHA-256 分发，校验后安装。机身标识由目标机器人提供。
+
+### 禁用手臂运动
+
+需要静态查看表单，或宿主机缺少手臂 SDK、机身标识或 Core 回执证书时，将 [deploy/compose.no-arm-motion.yml](deploy/compose.no-arm-motion.yml) 加在基础 Compose 后面。覆盖文件要求 Docker Compose v2.24.4 或以上，强制 `HELIOS_JOINT_MOVE_ENABLED=0`，只保留相机、udev 和 DDS 使用的挂载。标准部署文件中的三个手臂专用挂载在容器创建前被替换。单独设置环境变量只能关闭卡片运动，Compose 仍会检查基础文件中的挂载。
+
+已有 Compose 项目在原来的 `docker compose` 命令中追加这份覆盖文件，并用原项目名更新 `rokae-helios` 服务。首次部署到缺少这些文件的机器时，从对应 PR 的仓库根目录执行，先把 `image` 换成 Bot 构建结果里的镜像完整名称。
+
+```bash
+image='<Bot 构建的 Helios 镜像完整名称>'
+{
+  printf 'services:\n'
+  sed -e "s|__IMAGE__|${image}|" -e 's/^/  /' rokae/helios/deploy/service.yml
+} | docker compose -p pr-image-rokae-helios -f - \
+  -f rokae/helios/deploy/compose.no-arm-motion.yml up -d --no-deps rokae-helios
+```
 
 ## 数据与单位
 
