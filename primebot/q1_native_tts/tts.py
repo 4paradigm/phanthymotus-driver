@@ -2,8 +2,6 @@
 import threading
 import uuid
 
-from common.vendor_runtime import action_schema, tool
-
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume"}
 
 
@@ -19,26 +17,36 @@ class NativeTtsCard:
         self.ros2, self._lock, self.node = ros2, threading.Lock(), None
 
     def get_tool(self):
-        schema = action_schema({"speak": (["text"], "Speak text"), "get_volume": ([], "Read volume"),
-                                "set_volume": (["volume"], "Set volume 0-100")},
-                               {"text": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}})
-        schema.update({"x-resource": "mouth", "x-hooks": {"on_notify": {"action": "speak"}}})
-        return tool(self.PREFIX, "actuator", "Q1 native speech and volume; speech reports vendor acceptance.", schema)
+        return {"name": "tts", "type": "actuator", "multiInstance": False,
+                "description": "Q1 native TTS and speaker volume; speech reports vendor acceptance, not playback completion.",
+                "inputSchema": {"type": "object", "required": ["action"], "x-resource": "mouth",
+                    "properties": {"action": {"type": "string", "enum": list(SERVICES),
+                                                "description": "Action to perform"},
+                                   "text": {"type": "string", "description": "Text to speak"},
+                                   "volume": {"type": "integer", "description": "Volume 0-100",
+                                              "minimum": 0, "maximum": 100}},
+                    "x-action-params": {"speak": {"params": ["text"], "description": "Speak text"},
+                        "get_volume": {"params": [], "description": "Read speaker volume"},
+                        "set_volume": {"params": ["volume"], "description": "Set speaker volume 0-100"}},
+                    "x-hooks": {"on_notify": {"action": "speak"}}}}
 
     def start(self):
         with self._lock:
             if self.node:
                 return
             from aimdk_msgs import srv
-            node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
-                                               start_parameter_services=False)
+            node = None
             try:
-                self._clients = {a: node.create_client(getattr(srv, s), "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
+                node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
+                                                   start_parameter_services=False)
+                kinds = {action: getattr(srv, name) for action, name in SERVICES.items()}
+                clients = {a: node.create_client(kinds[a], "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
                 self.ros2.executor_robot.add_node(node)
+                self._kinds, self.node, self._clients = kinds, node, clients
             except Exception:
-                node.destroy_node()
+                if node:
+                    node.destroy_node()
                 raise
-            self.node = node
 
     def stop(self):
         with self._lock:
@@ -48,17 +56,23 @@ class NativeTtsCard:
                 self.node = None
 
     def dispatch(self, action, args):
-        if action in ("start", "stop"):
-            (self.start if action == "start" else self.stop)()
-            return {"state": "ready" if action == "start" else "idle"}
+        if action == "start":
+            self.start()
+            return {"state": "ready"}
+        if action == "stop":
+            self.stop()
+            return {"state": "idle"}
+        if action not in SERVICES:
+            return None
         if action == "speak" and (not isinstance(args.get("text"), str) or not args["text"].strip()):
             raise ValueError("text must be a non-empty string")
-        if action == "set_volume" and (type(volume := args.get("volume")) is not int or not 0 <= volume <= 100):
+        volume = args.get("volume")
+        if action == "set_volume" and (type(volume) is not int or not 0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
         try:
-            return self._call(action, args) if action in SERVICES else None
+            return self._call(action, args)
         except Exception as exc:
-            return failure("sdk_error", str(exc), action)
+            return failure("sdk_error", type(exc).__name__ + ": " + str(exc), action)
 
     def _call(self, action, args):
         with self._lock:
@@ -66,19 +80,21 @@ class NativeTtsCard:
                 return failure("stopped", "Start this card before calling it", action, execution_uncertain=False)
             client = self._clients[action]
             if not client.wait_for_service(timeout_sec=5):
-                return failure("service_unavailable", "Q1 service not found", action, execution_uncertain=False)
-            request, stamp = client.srv_type.Request(), self.node.get_clock().now().to_msg()
+                return failure("service_unavailable", "Q1 vendor service was not discovered", action,
+                               execution_uncertain=False)
+            request, stamp = self._kinds[action].Request(), self.node.get_clock().now().to_msg()
             if action == "speak":
                 request.header.header.stamp, req = stamp, request.tts_req
                 req.text, req.priority_level.value, req.priority_weight = args["text"], 6, 0
                 req.domain, req.trace_id, req.is_interrupted = "motus_q1_native_tts", "q1-tts-" + uuid.uuid4().hex, False
             else:
                 request.request.header.stamp = stamp
-            if action == "set_volume":
-                request.audio_volume = args["volume"]
-            done, future = threading.Event(), client.call_async(request)
+                if action == "set_volume":
+                    request.audio_volume = args["volume"]
+            future = client.call_async(request)
+            done = threading.Event()
             future.add_done_callback(lambda _: done.set())
-            if not future.done() and not done.wait(8) and not future.done():
+            if not done.wait(8):
                 future.cancel()
                 return failure("response_timeout", "Q1 request timed out; it will not be retried", action)
             response = future.result()
