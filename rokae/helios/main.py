@@ -14,6 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
@@ -32,6 +33,7 @@ def main():
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
+    depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
@@ -39,6 +41,7 @@ def main():
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
+               depth_card,
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
@@ -66,8 +69,9 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        executor.shutdown()
         bundle.stop_all()
+        depth_card.join()
+        executor.shutdown()
         server.server_close()
         rclpy.shutdown(context=context)
 
