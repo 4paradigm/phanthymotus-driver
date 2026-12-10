@@ -17,6 +17,10 @@
 
 保存的是一段固定轨迹的回放，物体位置变了不会自己适应。
 
+### 指定执行倍速
+
+`g1_teaching` 的 `preview` / `run` 支持可选 `speed_scale` 参数，范围 0.5～2，不填按 1 倍执行。例如预览时传 `{"action":"preview","asset_id":"<资产ID>","speed_scale":2}`，随后按返回的 `execution_arguments` 完成原有确认流程并执行。预览会报告实际允许的倍速；改变倍速须重新预览，不能沿用旧编号。此参数适用于连续双臂录制，不改变移向起点和交权速度。执行期间需要动态调整时，使用 `motion_speed_control`。
+
 ![设备检查](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/resource-center/uploads/docs-g1-teaching-g1-01-check.png)
 
 ![遥操录制](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/resource-center/uploads/docs-g1-teaching-g1-02-record.png)

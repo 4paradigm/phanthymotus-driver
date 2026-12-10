@@ -28,6 +28,8 @@
 
 ## 实时动作调速
 
+`g1_teaching` 的 `preview` 和 `run` 也支持可选参数 `speed_scale`（0.5～2，默认 1）。例如先调用 `{"action":"preview","asset_id":"<资产ID>","speed_scale":2}`，确认返回的请求倍速、实际倍速和限速范围后，使用预览返回的 `execution_arguments` 执行。预览与执行的倍速必须相同；修改倍速需要重新预览。动作从指定倍速开始执行，移向起点和交权阶段仍使用原流程。
+
 先通过 `g1_teaching` 的预览和执行流程，或 `teleop_control.play`，开始执行已验证的录制。动作进入轨迹执行阶段后，可调用 `motion_speed_control`：
 
 ```json
