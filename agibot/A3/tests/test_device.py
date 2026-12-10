@@ -5896,6 +5896,34 @@ class FacePlayWiringTests(unittest.TestCase):
         self.assertFalse(info["screen_owned"])
         self.assertFalse(info["loop_active"])
 
+    def test_idle_hold_keeps_neutral_on_screen(self):
+        # 睿君 12-10：空闲时停在中性表情，不再回原厂画面。
+        face, transport = self._face({"effects": self.EFFECTS,
+                                      "idle_e_path": "/emo/neutral",
+                                      "idle_hold": True})
+        face.dispatch("effect", {"hook_id": "on_thinking"})
+        face.dispatch("effect", {"hook_id": "on_idle"})
+        calls = [(method, body.get("e_path"), body.get("repeat"), body["priority"])
+                 for method, body in self._emoticon_calls(transport)]
+        self.assertEqual(calls, [("PlayEmoticon", "/emo/think", -1, 440),
+                                 ("PlayEmoticon", "/emo/neutral", -1, 440)])
+        info = face.dispatch("info", {})
+        self.assertFalse(info["screen_owned"])
+        self.assertTrue(info["idle_active"])
+        # 下一轮结束：已经停在中性脸上，不再发 RPC。
+        before = len(transport.calls)
+        face.dispatch("effect", {"hook_id": "on_idle"})
+        self.assertEqual(len(transport.calls), before)
+        self.assertTrue(face.dispatch("info", {})["idle_active"])
+
+    def test_bad_idle_hold_fails_startup(self):
+        with self.assertRaises(ValueError):
+            self._face({"idle_hold": "yes"})
+
+    def test_idle_hold_requires_idle_path(self):
+        with self.assertRaises(ValueError):
+            self._face({"idle_hold": True})
+
     def test_hooks_skip_when_not_standing(self):
         face, transport = self._face(
             {"effects": self.EFFECTS},

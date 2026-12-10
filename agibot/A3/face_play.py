@@ -58,18 +58,24 @@ class SkillPilotFaceScreen:
     单次表情只调 ``StopEmoticon``，它自己会播完；屏幕空出来后再重发会多播一遍。
     顺序不能反：先 Stop 的话，Stop 生效的固件上屏幕已空，重发会再播一遍。
 
-    ``idle_e_path``（可选）：机器人平时的原厂画面文件（例如关语音时的
-    ``current_style/disable_voice``）。配了以后，收尾循环表情时直接播它
+    ``idle_e_path``（可选）：收尾时接的画面文件。默认填机器人平时的原厂画面
+    （例如关语音时的 ``current_style/disable_voice``），收尾循环表情时直接播它
     ``repeat=1``：换文件会立刻替换循环，播完接上的原厂画面就是同一个动画，
     不用等循环的当前一遍播完（拟人风片段 9–10 s）。没配时按上面的重发收尾。
+
+    ``idle_hold``（可选）：空闲时停在 ``idle_e_path``。打开后收尾改为循环播
+    ``idle_e_path``（``repeat=-1``）且不调 ``StopEmoticon``，屏幕停在这张脸上，
+    直到下一个状态表情或手动播放替换它；``idle_active`` 记录当前是否已经停住。
+    这里一般填自制的中性表情。需要 ``idle_e_path``，没配时按原行为收尾。
 
     ``rpc`` 需要提供 ``play_emoticon(e_path, e_id, repeat, priority)`` 和
     ``stop_emoticon(priority)``（device.py 的 ``A3Rpc``），拒绝时抛异常。
     """
 
-    def __init__(self, rpc, idle_e_path: str | None = None):
+    def __init__(self, rpc, idle_e_path: str | None = None, idle_hold: bool = False):
         self.rpc = rpc
         self.idle_e_path = idle_e_path or None
+        self.idle_hold = bool(idle_hold) and self.idle_e_path is not None
         # 本卡最后播出、还没收尾的循环表情 {e_path, e_id}。播单次表情时清空：
         # 不同文件会立刻替换循环，同一文件会把循环改成播完即止。
         self._loop: dict | None = None
@@ -77,6 +83,12 @@ class SkillPilotFaceScreen:
     @property
     def loop_active(self) -> bool:
         return self._loop is not None
+
+    @property
+    def idle_active(self) -> bool:
+        """屏幕上是本卡循环播出的 ``idle_e_path``（空闲态已经停住）。"""
+        return (self.idle_hold and self._loop is not None
+                and self._loop["e_path"] == self.idle_e_path)
 
     def show(self, e_path: str, e_id: int | None, repeat: int) -> dict:
         robot_repeat = ROBOT_LOOP_REPEAT if repeat == 0 else int(repeat)
@@ -86,6 +98,16 @@ class SkillPilotFaceScreen:
         return {"robot_state": response.get("state"), "e_id": robot_e_id, "priority": PRIORITY}
 
     def clear(self) -> dict:
+        if self.idle_hold:
+            # 空闲时停在 idle_e_path：换文件会立刻替换当前循环，再以循环方式播下去。
+            # 已经停在这张脸上时不重复发（每轮结束都调 clear，重复发会重启动画）。
+            if self.idle_active:
+                return {"robot_state": None, "priority": PRIORITY,
+                        "loop_ended": False, "idle_held": True}
+            response = self.rpc.play_emoticon(self.idle_e_path, -1, ROBOT_LOOP_REPEAT, PRIORITY)
+            self._loop = {"e_path": self.idle_e_path, "e_id": -1}
+            return {"robot_state": response.get("state"), "priority": PRIORITY,
+                    "loop_ended": False, "idle_held": True}
         loop = self._loop
         if loop is not None:
             if self.idle_e_path:
@@ -112,7 +134,9 @@ class FaceArbiter:
         不调用 ``standing``，也不碰屏幕。
       - 机器人不在站立状态时，三个状态钩子只计跳过；``on_idle`` 不受影响。
       - ``on_idle`` 在 agent-core 里每轮对话结束都会触发，只在屏幕由本卡占用时
-        调 ``clear``；配置全空的部署不产生任何屏幕调用。
+        调 ``clear``；配置全空的部署不产生任何屏幕调用。打开 ``idle_hold`` 后，
+        屏幕没被本卡占用时也调 ``clear``，让空闲画面回到 ``idle_e_path``（屏幕
+        已经停在那张脸上时 ``clear`` 不发 RPC）。
       - 报错表情至少保留 ``error_hold_sec``：窗口内的 ``on_idle`` 跳过。
         agent-core 并发发出同一轮的 ``on_error`` 和 ``on_idle``，到达顺序不定；
         在锁的保护下两种顺序都能把报错表情完整显示出来。
@@ -140,6 +164,7 @@ class FaceArbiter:
     def __init__(self, screen, effects: dict | None = None, *,
                  manual_hold_sec: float = DEFAULT_MANUAL_HOLD_SEC,
                  error_hold_sec: float = DEFAULT_ERROR_HOLD_SEC,
+                 idle_hold: bool = False,
                  standing: Callable[[], bool] = lambda: True,
                  clock: Callable[[], float] = time.monotonic):
         self._screen = screen
@@ -148,6 +173,8 @@ class FaceArbiter:
         self._effects = self._parse_effects(effects)
         self.manual_hold_sec = max(float(manual_hold_sec), 1.0)
         self.error_hold_sec = max(float(error_hold_sec), 0.0)
+        # 空闲时停在 idle_e_path（一般填中性表情）；实际收尾方式由 face screen 实现。
+        self.idle_hold = bool(idle_hold)
 
         self._lock = threading.Lock()
         self._manual_until: float | None = None  # 手动模式截止时间；None = 不在手动模式
@@ -164,6 +191,7 @@ class FaceArbiter:
         return cls(screen, config.get("effects"),
                    manual_hold_sec=config.get("manual_hold_sec", cls.DEFAULT_MANUAL_HOLD_SEC),
                    error_hold_sec=config.get("error_hold_sec", cls.DEFAULT_ERROR_HOLD_SEC),
+                   idle_hold=config.get("idle_hold") is True and bool(config.get("idle_e_path")),
                    **kwargs)
 
     @classmethod
@@ -310,8 +338,10 @@ class FaceArbiter:
         # 手动窗口内也不交回：skill 在同一轮调 play 后，on_idle 不能把表情停掉。
         in_manual = (self._showing == "manual" and self._manual_until is not None
                      and now < self._manual_until)
-        if (now < self._error_hold_until or not self._screen_owned
-                or self._showing == "on_speaking" or in_manual):
+        # idle_hold 打开时，屏幕没被本卡占用也要把空闲画面拉回 idle_e_path；
+        # 已经停在那张脸上时 clear 是空操作，不会每轮重启动画。
+        if (now < self._error_hold_until or self._showing == "on_speaking"
+                or in_manual or (not self._screen_owned and not self.idle_hold)):
             self._skipped += 1
             return {"state": "skipped"}
         return self._release()

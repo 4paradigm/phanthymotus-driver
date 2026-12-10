@@ -141,6 +141,14 @@ class ConfigTests(ArbiterCase):
         info = FaceArbiter.from_config(MemoryFaceScreen(), {"enabled": True}).info()
         self.assertEqual((info["manual_hold_sec"], info["error_hold_sec"]), (10.0, 3.0))
 
+    def test_from_config_reads_idle_hold(self):
+        self.assertFalse(FaceArbiter.from_config(MemoryFaceScreen(), {"enabled": True}).idle_hold)
+        self.assertTrue(FaceArbiter.from_config(
+            MemoryFaceScreen(), {"idle_hold": True, "idle_e_path": "/emo/neutral"}).idle_hold)
+        # 没有 idle_e_path 时没有可停的画面，按关处理。
+        self.assertFalse(FaceArbiter.from_config(
+            MemoryFaceScreen(), {"idle_hold": True}).idle_hold)
+
 
 class StateHookTests(ArbiterCase):
     def test_bound_hooks_show_configured_effects(self):
@@ -242,6 +250,23 @@ class TurnEndTests(ArbiterCase):
     def test_zero_error_hold_clears_immediately(self):
         arbiter = self.make(error_hold_sec=0)
         arbiter.on_hook("on_error")
+        arbiter.on_hook("on_idle")
+        self.assertEqual(self.screen.calls, [SHOW_ERROR, CLEAR])
+
+    def test_idle_hold_settles_free_screen(self):
+        # idle_hold：屏幕没被本卡占用时，回合结束也把空闲画面拉回 idle_e_path。
+        # 真实 adapter 在已经停住时不发 RPC，这里用内存 adapter 只看 clear 调用。
+        arbiter = self.make(idle_hold=True)
+        out = arbiter.on_hook("on_idle")
+        self.assertEqual(out["state"], "stopped")
+        self.assertEqual(self.screen.calls, [CLEAR])
+        self.assertEqual(arbiter.info()["skipped"], 0)
+
+    def test_idle_hold_still_respects_error_hold(self):
+        arbiter = self.make(idle_hold=True)
+        arbiter.on_hook("on_error")
+        self.assertEqual(arbiter.on_hook("on_idle"), {"state": "skipped"})
+        self.clock.advance(3.1)
         arbiter.on_hook("on_idle")
         self.assertEqual(self.screen.calls, [SHOW_ERROR, CLEAR])
 
@@ -622,6 +647,56 @@ class SkillPilotFaceScreenTests(unittest.TestCase):
         screen.show("/emo/wake", None, 1)
         screen.clear()
         self.assertEqual(self.rpc.calls[1:], [("stop", 440)])
+
+    def test_idle_hold_loops_idle_clip_and_keeps_it(self):
+        # idle_hold：收尾把 idle_e_path 循环播下去，不调 Stop、不回原厂画面。
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/neutral", idle_hold=True)
+        screen.show("/emo/think", None, 0)
+        out = screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("play", "/emo/neutral", -1, -1, 440)])
+        self.assertTrue(out["idle_held"])
+        self.assertFalse(out["loop_ended"])
+        self.assertTrue(screen.idle_active)
+        self.assertTrue(screen.loop_active)
+
+    def test_idle_hold_after_one_shot_still_switches(self):
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/neutral", idle_hold=True)
+        screen.show("/emo/wake", None, 1)
+        screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("play", "/emo/neutral", -1, -1, 440)])
+        self.assertTrue(screen.idle_active)
+
+    def test_idle_hold_clear_when_already_resting_is_idempotent(self):
+        # 每轮结束都会调 clear；已经停在中性脸上时不能再发一次，否则动画重启。
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/neutral", idle_hold=True)
+        screen.show("/emo/think", None, 0)
+        screen.clear()
+        before = list(self.rpc.calls)
+        out = screen.clear()
+        self.assertEqual(self.rpc.calls, before)
+        self.assertTrue(out["idle_held"])
+        self.assertTrue(screen.idle_active)
+
+    def test_idle_hold_without_idle_path_falls_back(self):
+        screen = SkillPilotFaceScreen(self.rpc, idle_hold=True)
+        self.assertFalse(screen.idle_hold)
+        screen.show("/emo/think", None, 0)
+        screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("play", "/emo/think", -1, 1, 440), ("stop", 440)])
+        self.assertFalse(screen.idle_active)
+
+    def test_idle_hold_rejected_switch_keeps_state_for_retry(self):
+        screen = SkillPilotFaceScreen(self.rpc, idle_e_path="/emo/neutral", idle_hold=True)
+        screen.show("/emo/think", None, 0)
+        self.rpc.reject = lambda call: call[0] == "play"
+        with self.assertRaises(Rejected):
+            screen.clear()
+        self.assertFalse(screen.idle_active)
+        self.assertTrue(screen.loop_active)
+        self.rpc.reject = None
+        screen.clear()
+        self.assertEqual(self.rpc.calls[1:], [("play", "/emo/neutral", -1, -1, 440)])
+        self.assertTrue(screen.idle_active)
 
     def test_rejected_stop_after_resend_retries_stop_only(self):
         self.screen.show("/emo/think", None, 0)

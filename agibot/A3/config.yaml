@@ -141,9 +141,12 @@ plugins:
       on_speaking:   {e_path: "", repeat: 0}   # 说话（tts 卡 speak 开始到结束）：0 = 循环
       on_error:      {e_path: "", repeat: 1}   # 报错：播一次
       on_idle:       {cancel: true}            # 回合结束：屏幕被本卡占用时交回原厂，不可配
-    # 机器人平时的原厂画面文件（如 .../emoticon/current_style/disable_voice/emoticon.mp4）。
-    # 配了以后收尾循环表情时直接切过去；留空则重发循环文件、等当前一遍播完。
+    # 收尾时接的画面文件：原厂默认画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4）
+    # 或自制表情。配了以后收尾循环表情时直接切过去；留空则重发循环文件、等当前一遍播完。
     idle_e_path: ""
+    # 空闲时停在 idle_e_path（一般填中性表情）：收尾时循环播下去，不交回原厂画面。
+    # 需要同时配置 idle_e_path；默认关。
+    idle_hold: false
     speech_end_grace_sec: 1                    # 说完后等多久再收尾（句间不闪回）
     manual_hold_sec: 10                        # 手动 play 后状态表情让路的秒数（乘遍数）
     error_hold_sec: 3                          # 报错表情最短显示秒数

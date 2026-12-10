@@ -5126,7 +5126,9 @@ class FacePlayPlugin:
     - 说话：同一驱动的 tts 卡在 speak 开始、结束时调 on_speech（不经 agent-core），
       按 effects.on_speaking 播放；结束后等 speech_end_grace_sec，免得一段话分
       几句播时脸在句间闪回原厂。
-    - idle_e_path（可选）：机器人平时的原厂画面文件；收尾循环表情时直接切过去。
+    - idle_e_path（可选）：收尾时接的画面文件；默认填原厂画面，收尾循环表情时直接切过去。
+    - idle_hold（可选）：空闲时停在 idle_e_path（一般填中性表情），循环播下去、
+      不交回原厂画面；需要 idle_e_path，默认关。
 
     谁能占屏、何时交回原厂由 face_play.FaceArbiter 决定，固件细节在
     face_play.SkillPilotFaceScreen 里；本类只做 schema、参数校验和站立检查。
@@ -5141,9 +5143,15 @@ class FacePlayPlugin:
         idle_e_path = config.get("idle_e_path") or None
         if idle_e_path is not None and not isinstance(idle_e_path, str):
             raise ValueError("plugins.face_play.idle_e_path 必须是字符串")
+        idle_hold = config.get("idle_hold", False)
+        if not isinstance(idle_hold, bool):
+            raise ValueError("plugins.face_play.idle_hold 必须是布尔值")
+        if idle_hold and not idle_e_path:
+            raise ValueError("plugins.face_play.idle_hold 需要同时配置 idle_e_path")
         self.speech_end_grace_sec = max(
             float(config.get("speech_end_grace_sec", self.SPEECH_END_GRACE_SEC)), 0.0)
-        self.screen = SkillPilotFaceScreen(nodes.rpc, idle_e_path=idle_e_path)
+        self.screen = SkillPilotFaceScreen(nodes.rpc, idle_e_path=idle_e_path,
+                                           idle_hold=idle_hold)
         # 表情库缓存，给画布下拉框用。get_tool() 每次分派都会调，不能自己查机器人。
         self._emoticons = []
         self.arbiter = FaceArbiter.from_config(
@@ -5283,7 +5291,8 @@ class FacePlayPlugin:
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready", **self.arbiter.info(),
-                    "loop_active": self.screen.loop_active}
+                    "loop_active": self.screen.loop_active,
+                    "idle_active": self.screen.idle_active}
         if action == "effect":
             return self.arbiter.on_hook(args.get("hook_id"))
         if action == "list":
