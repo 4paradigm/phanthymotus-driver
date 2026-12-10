@@ -784,39 +784,11 @@ def test_aplay_pipe_is_shrunk_and_audio_waits_in_the_queue_not_the_pipe():
         _release(spk, reads)
 
 
-def test_latency_can_be_switched_at_run_time_like_the_q1_speaker():
-    import os
-    spk, reads = _pipe_speaker()
-    tool_def = spk.get_tools()[0]
-    assert tool_def["inputSchema"]["x-action-params"]["set_latency"]["params"] == ["live_queue_ms", "buffer_ms"]
-    assert spk.dispatch("info", {})["live_queue_ms"] == 288
-    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
-    try:
-        assert wait_for(lambda: _unread(reads[-1]) > 0)
-        cb = spk._ros.subscriptions["/remote_control/mic"]
-        for i in range(8):  # one browser burst while aplay has not read the keep-alive frame
-            cb(AUDIO_FORMAT, array.array("h", [1000 + i] * FRAME_SAMPLES).tobytes())
-        assert wait_for(lambda: spk.dispatch("info", {})["queue_ms"] == 8 * FRAME_MS)
-        info = spk.dispatch("set_latency", {"live_queue_ms": 96})
-        assert info["queue_limit_ms"] == 96 and info["queue_ms"] == 96 and info["dropped"] == 5
-        assert info["live_queue_ms"] == 96
-        for bad in ({"live_queue_ms": 10}, {"live_queue_ms": 4000}, {"live_queue_ms": "96"},
-                    {"live_queue_ms": 96.0}, {"live_queue_ms": True}, {}, {"buffer_ms": 20},
-                    {"buffer_ms": "64"}):
-            with pytest.raises(ValueError):
-                spk.dispatch("set_latency", bad)
-        spk.dispatch("stop", {})
-        spk.dispatch("start", {"input_topic": "/remote_control/mic"})  # the setting stays
-        assert spk.dispatch("info", {})["queue_limit_ms"] == 96
-        # A new ALSA buffer restarts aplay on the same input; the live cap is kept.
-        info = spk.dispatch("set_latency", {"buffer_ms": 96})
-        assert len(reads) == 3 and info["playing"] and info["alsa_buffer_ms"] == 96
-        assert info["topic_in"][0]["topic"] == "/remote_control/mic" and info["queue_limit_ms"] == 96
-        assert "--buffer-time=96000" in spk._command()
-        spk.dispatch("set_latency", {"buffer_ms": 96})  # unchanged: no restart
-        assert len(reads) == 3
-    finally:
-        _release(spk, reads)
+def test_speaker_offers_no_run_time_latency_action():
+    spk, _ = _pipe_speaker()
+    params = spk.get_tools()[0]["inputSchema"]["x-action-params"]
+    assert set(params) == {"start", "stop", "info", "get_volume", "set_volume"}
+    assert spk.dispatch("set_latency", {"live_queue_ms": 96}) is None
 
 
 def test_aplay_stderr_is_drained_and_underruns_are_counted():

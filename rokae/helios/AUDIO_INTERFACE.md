@@ -76,17 +76,16 @@ in the pipe), `underruns` (aplay's underrun reports, read from its stderr so tha
 blocks aplay) and `max_wake_late_ms` (worst lateness of the writer thread waking from a 16 ms wait: a
 GIL or scheduler stall shows up here; it should stay well below `speaker_buffer_ms`).
 
-`set_latency` changes the delay settings at run time, so both can be compared by ear on one image:
-`live_queue_ms` (live cap, applied at once) and `buffer_ms` (ALSA buffer; restarts aplay on the same
-input if it is playing). Simulated with an aplay stand-in that reads in real time and Core's 256 ms
+The delay is set in `config.yaml` with `speaker_live_queue_ms` (live cap) and `speaker_buffer_ms`
+(ALSA buffer); the card has no run-time action for it. Simulated with an aplay stand-in that reads in real time and Core's 256 ms
 browser bursts, delay counted from browser capture:
 
 | Setting | Audio played | Delay |
 |---|---|---|
 | 8976a85 (before the pipe fix) | all | ~1.4 s |
-| `live_queue_ms` 288, `buffer_ms` 96 | all | ~390 ms |
-| `live_queue_ms` 288, `buffer_ms` 64 (default) | all | ~320 ms |
-| `live_queue_ms` 96, `buffer_ms` 64 | newest ~37% of each burst | ~160 ms |
+| `speaker_live_queue_ms` 288, `speaker_buffer_ms` 96 | all | ~390 ms |
+| `speaker_live_queue_ms` 288, `speaker_buffer_ms` 64 (default) | all | ~320 ms |
+| `speaker_live_queue_ms` 96, `speaker_buffer_ms` 64 | newest ~37% of each burst | ~160 ms |
 | PrimeBot Q1 speaker (PR #637), same input | newest ~37% of each burst | ~100 ms |
 
 In live mode a quiet frame (peak below `speaker_live_quiet_peak`, default 800 of 32767) is skipped

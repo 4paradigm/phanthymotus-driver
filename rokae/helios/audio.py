@@ -453,23 +453,9 @@ class HeliosSpeaker:
                                     "stop": ([], "Stop playback"),
                                     "info": ([], "Playback state, queue delay and counters"),
                                     "get_volume": ([], "Read the speaker volume (0-100)"),
-                                    "set_volume": (["volume"], "Set the speaker volume (0-100)"),
-                                    "set_latency": (["live_queue_ms", "buffer_ms"],
-                                                    "Tune delay (either or both): live_queue_ms 288 + "
-                                                    "buffer_ms 64 plays every frame (default); 96 + 64 "
-                                                    "keeps only the newest audio of each browser burst, "
-                                                    "like the PrimeBot Q1 speaker (lower delay, choppier)")},
+                                    "set_volume": (["volume"], "Set the speaker volume (0-100)")},
                                    {"volume": {"type": "integer", "minimum": 0, "maximum": 100,
-                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"},
-                                    "live_queue_ms": {"type": "integer", "minimum": FRAME_MS,
-                                                      "maximum": self._queue_frames * FRAME_MS,
-                                                      "description": "Most live (remote_mic) audio allowed to "
-                                                                     "wait, ms (288 default: no loss; 96: like "
-                                                                     "the PrimeBot Q1 speaker)"},
-                                    "buffer_ms": {"type": "integer", "minimum": 40, "maximum": 2000,
-                                                  "description": "aplay (ALSA) buffer, ms (64 default; 96 "
-                                                                 "if underruns grows). "
-                                                                 "Restarts playback if it is running"}}),
+                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"}}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
         # Speaker actions hold only the "mouth" channel, not every physical resource
         # (same as unitree/g1 and deep_robotics/s10_pro).
@@ -782,36 +768,6 @@ class HeliosSpeaker:
         self._topic = None
         self._live = False
 
-    def _set_latency(self, live_queue_ms=None, buffer_ms=None):
-        limit = self._queue_frames * FRAME_MS
-        if live_queue_ms is None and buffer_ms is None:
-            raise ValueError("give live_queue_ms and/or buffer_ms")
-        if live_queue_ms is not None and (type(live_queue_ms) is not int
-                                          or not FRAME_MS <= live_queue_ms <= limit):
-            raise ValueError(f"live_queue_ms must be an integer {FRAME_MS}-{limit}")
-        if buffer_ms is not None and (type(buffer_ms) is not int or not 40 <= buffer_ms <= 2000):
-            raise ValueError("buffer_ms must be an integer 40-2000")
-        restart = None
-        with self._lock:
-            if live_queue_ms is not None:
-                self._live_frames = max(1, live_queue_ms // FRAME_MS)
-                q = self._queue
-                if q is not None and self._live:
-                    # Applies at once to a running live input: the oldest frames beyond the cap go.
-                    with q.mutex:
-                        q.maxsize = self._live_frames
-                        while len(q.queue) > q.maxsize:
-                            q.queue.popleft()
-                            self._dropped += 1
-            if buffer_ms is not None and buffer_ms != self._buffer_ms:
-                self._buffer_ms = buffer_ms
-                if self._process is not None and self._process.poll() is None:
-                    restart = self._topic  # aplay takes its buffer size only when it opens the device
-        if restart:
-            self._stop_playback()
-            return self._start_playback(restart)
-        return self._status()
-
     def _stop_playback(self):
         with self._lock:
             self._cleanup_locked()
@@ -845,8 +801,6 @@ class HeliosSpeaker:
             return {**self._status(), "state": "idle"}
         if action == "info":
             return self._status()
-        if action == "set_latency":
-            return self._set_latency(args.get("live_queue_ms"), args.get("buffer_ms"))
         if action in ("get_volume", "set_volume"):
             if self._mixer is None or not hasattr(self._mixer, "set_volume"):
                 raise ValueError("no speaker volume control is configured (speaker_line_out_control)")
