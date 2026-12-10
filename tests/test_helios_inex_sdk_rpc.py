@@ -156,7 +156,7 @@ set_levels = []
 read_text = Path.read_text
 
 def read_test_text(path, *args, **kwargs):
-    if path == Path("/opt/helios-machine-id"):
+    if path == Path("/opt/helios-inex-config/machine_id"):
         return "inex-test"
     return read_text(path, *args, **kwargs)
 

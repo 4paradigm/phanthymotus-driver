@@ -37,11 +37,20 @@ def test_depth_ships_with_existing_helios_cards_and_service():
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
     }
-    read_only_binds = [mount for mount in svc["volumes"] if isinstance(mount, dict)]
-    assert {mount["target"] for mount in read_only_binds} == {
-        "/run/helios-core-ca/cert.pem", "/opt/helios-inex-sdk", "/opt/helios-machine-id",
+    read_only_binds = {mount["target"]: mount for mount in svc["volumes"] if isinstance(mount, dict)}
+    assert set(read_only_binds) == {
+        "/run/helios-core-ca/cert.pem", "/opt/helios-inex-sdk", "/opt/helios-inex-config",
     }
-    assert all(mount["type"] == "bind" and mount["read_only"] is True for mount in read_only_binds)
+    assert all(mount["type"] == "bind" and mount["read_only"] is True
+               for mount in read_only_binds.values())
+    # The vendor artefacts are optional: a missing bind source must not stop
+    # the container, or joints, cameras, depth and odometry go down with the
+    # arm. Both are directories, so Docker cannot materialise a missing path as
+    # a directory standing where the vendor's own file belongs. The Core
+    # certificate stays required -- Agent Core writes it on this same host.
+    assert read_only_binds["/opt/helios-inex-sdk"]["bind"]["create_host_path"] is True
+    assert read_only_binds["/opt/helios-inex-config"]["bind"]["create_host_path"] is True
+    assert read_only_binds["/run/helios-core-ca/cert.pem"]["bind"]["create_host_path"] is False
     assert not svc.get("privileged")
 
 
@@ -61,7 +70,7 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     artifact_targets = {
         "HELIOS_CORE_CA_FILE": "/run/helios-core-ca/cert.pem",
         "HELIOS_INEX_SDK_DIR": "/opt/helios-inex-sdk",
-        "HELIOS_INEX_MACHINE_ID_FILE": "/opt/helios-machine-id",
+        "HELIOS_INEX_CONFIG_DIR": "/opt/helios-inex-config",
     }
     expected_sources = {}
     for variable, target in artifact_targets.items():
@@ -93,6 +102,10 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
         "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
     }
     assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
+    assert defaults["environment"]["AGENT_CORE_URL"] == "https://127.0.0.1:15678"
+    # `check_hostname` is off for Core's SAN-less certificate, so the callback
+    # needs no host alias to resolve.
+    assert "extra_hosts" not in defaults
     assert disabled["device_cgroup_rules"] == defaults["device_cgroup_rules"]
     assert disabled["logging"] == {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
 

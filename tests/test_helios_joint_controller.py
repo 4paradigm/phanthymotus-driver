@@ -425,3 +425,46 @@ def test_controller_releases_nonpreemptive_session_before_switching_arms(monkeyp
         assert control._session is None
 
     asyncio.run(check())
+
+
+def test_missing_motion_artifacts_names_each_absent_host_file(tmp_path, monkeypatch):
+    """The deployment reports the missing artefact instead of refusing to start.
+
+    The SDK and the machine ID are the robot's, not the image's, so a Helios
+    host or a test rig without them has to keep serving joints, cameras, depth
+    and odometry; `arm_control` is the only card that goes unavailable.
+    """
+    from pathlib import Path
+
+    from rokae.helios import joint_controller as jc
+
+    monkeypatch.setattr(jc, "INEX_SDK_DIR", tmp_path / "sdk")
+    monkeypatch.setattr(jc, "INEX_MACHINE_ID_FILE", tmp_path / "config" / "machine_id")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    missing = jc.missing_motion_artifacts()
+    assert len(missing) == 3
+    assert "iNex SDK" in missing[0] and "machine ID" in missing[1]
+    assert "AGENT_CORE_CA_CERT unset" in missing[2]
+
+    # A directory where the file belongs is what Docker leaves behind when the
+    # bind source is absent, and it counts as missing, not as present.
+    (tmp_path / "sdk" / "env.sh").mkdir(parents=True)
+    (tmp_path / "config" / "machine_id").mkdir(parents=True)
+    certificate = tmp_path / "cert.pem"
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(certificate))
+    assert len(jc.missing_motion_artifacts()) == 3
+
+    (tmp_path / "sdk" / "env.sh").rmdir()
+    (tmp_path / "sdk" / "env.sh").write_text("", encoding="utf-8")
+    (tmp_path / "config" / "machine_id").rmdir()
+    (tmp_path / "config" / "machine_id").write_text("inex-test", encoding="utf-8")
+    certificate.write_text("", encoding="utf-8")
+    assert jc.missing_motion_artifacts() == []
+
+    # The websocket backend needs none of them.
+    monkeypatch.setenv("HELIOS_INEX_NATIVE_MOTION", "0")
+    control = jc.InexJointController("ws://127.0.0.1:8888/ws")
+    assert control.motion_artifacts() == []
+    monkeypatch.setattr(jc, "INEX_SDK_DIR", Path(tmp_path / "absent"))
+    monkeypatch.setenv("HELIOS_INEX_NATIVE_MOTION", "1")
+    assert jc.InexJointController("ws://127.0.0.1:8888/ws").motion_artifacts()

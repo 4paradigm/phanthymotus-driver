@@ -65,6 +65,13 @@ def main():
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
         motion = "disabled" if arm_control is None else ("native-sdk" if arm_control.native else "websocket")
+        if arm_control is not None:
+            missing = arm_control.motion_artifacts()
+            if missing:
+                # Not fatal: a host without the vendor artefacts still serves
+                # joints, cameras, depth and odometry.
+                print(f"[helios] {TOOL_NAME} unavailable, host artefacts missing: "
+                      f"{', '.join(missing)}", flush=True)
         print(f"[helios] MCP listening on 127.0.0.1:{port}; {TOOL_NAME} enabled={arm_control is not None}; "
               f"motion_transport={motion}", flush=True)
         server.serve_forever()

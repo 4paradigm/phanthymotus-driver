@@ -22,6 +22,12 @@ from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, fi
 
 
 PARTS = {"left": 1, "right": 2}
+#: Host artefacts the native motion backend needs, mounted read-only by
+#: `deploy/service.yml`. Both are optional at deployment: a host without them
+#: brings up every other card and `arm_control` says which one is missing,
+#: instead of the whole container failing to start on a missing bind source.
+INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
+INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
 SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_SAMPLES = 3
@@ -39,6 +45,24 @@ def _vector(values):
     if not isinstance(values, list) or len(values) != 7 or not all(map(finite, values)):
         raise RuntimeError("invalid iNex seven-axis data")
     return values
+
+
+def missing_motion_artifacts():
+    """Name the host artefacts motion needs and does not have, for `info()`.
+
+    A deployment reports this instead of refusing to start: the vendor SDK and
+    the machine ID belong to the robot, not to the image, so a Helios host or
+    test rig without them must still run joints, cameras, depth and odometry.
+    """
+    missing = []
+    if not (INEX_SDK_DIR / "env.sh").is_file():
+        missing.append(f"iNex SDK ({INEX_SDK_DIR}/env.sh)")
+    if not INEX_MACHINE_ID_FILE.is_file():
+        missing.append(f"machine ID ({INEX_MACHINE_ID_FILE})")
+    certificate = os.environ.get("AGENT_CORE_CA_CERT")
+    if not certificate or not Path(certificate).is_file():
+        missing.append(f"Agent Core certificate ({certificate or 'AGENT_CORE_CA_CERT unset'})")
+    return missing
 
 
 class InexSession:
@@ -62,9 +86,11 @@ class InexSession:
 
     async def open_native(self, url, side):
         self.require_lease()
-        root = Path("/opt/helios-inex-sdk")
-        if not (root / "env.sh").is_file() or not Path("/opt/helios-machine-id").is_file():
-            raise RuntimeError("native iNex SDK and machine ID must be mounted")
+        root = INEX_SDK_DIR
+        missing = missing_motion_artifacts()
+        if missing:
+            raise RuntimeError("native motion needs host artefacts that are not mounted: "
+                               + ", ".join(missing))
         host = urlsplit(url).hostname
         host = f"[{host}]" if ":" in host else host
         parent, child = socket.socketpair()
@@ -433,6 +459,10 @@ class InexJointController:
         self.url = validate_url(url)
         self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION", "1") == "1"
         self._session = self._loop = self._thread = self._side = None
+
+    def motion_artifacts(self):
+        """Host artefacts this backend is missing; empty when motion can run."""
+        return [] if not self.native else missing_motion_artifacts()
 
     def acquire(self, side):
         if self._session is not None:

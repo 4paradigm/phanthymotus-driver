@@ -498,3 +498,29 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertNotIn(("release", "right"), self.control.commands)
         self.control.freeze = False
         self.result(self.call("stop_motion", confirm_move=True), "completed")
+
+    def test_start_reports_missing_host_artifacts_without_failing_the_driver(self):
+        """A host without the vendor SDK must still serve every other card.
+
+        The deployment used to bind the SDK, the machine ID and the Core
+        certificate with `create_host_path: false`, so a missing artefact kept
+        the whole container from starting -- joints, cameras, depth and
+        odometry went down with the arm. The bind sources are optional now, so
+        the card is the one that has to say what is missing.
+        """
+        self.control.motion_artifacts = lambda: ["iNex SDK (/opt/helios-inex-sdk/env.sh)"]
+        reply = self.call("start")
+        self.assertEqual(reply["state"], "unavailable")
+        self.assertIn("/opt/helios-inex-sdk/env.sh", reply["reason"])
+
+        self.control.motion_artifacts = lambda: []
+        self.assertEqual(self.call("start"), {"state": "ready"})
+
+    def test_start_survives_a_failing_artifact_probe(self):
+        def explode():
+            raise OSError("permission denied")
+
+        self.control.motion_artifacts = explode
+        reply = self.call("start")
+        self.assertEqual(reply["state"], "unavailable")
+        self.assertIn("permission denied", reply["reason"])

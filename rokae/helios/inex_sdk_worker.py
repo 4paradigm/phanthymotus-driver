@@ -67,7 +67,7 @@ def main():
 
         try:
             os.environ["INEX_CONNECT"] = f"tcp/{host}:7447"
-            os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-machine-id").read_text().strip()
+            os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-inex-config/machine_id").read_text().strip()
             os.environ["RUST_LOG"] = "off"
             from inex import Client
             import robot_wire

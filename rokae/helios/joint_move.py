@@ -83,6 +83,7 @@ class JointController(Protocol):
     def pause(self, side: str) -> None: ...
     def resume(self, side: str) -> str: ...
     def stop(self, side: str) -> None: ...
+    def motion_artifacts(self) -> list[str]: ...
 
 
 def finite(value):
@@ -213,6 +214,14 @@ class HeliosJointMove:
             self.start()
             if self.control is None:
                 return {"state": "unavailable", "reason": "iNex joint-motion adapter is not configured"}
+            # The vendor SDK and the machine ID belong to the robot, not to the
+            # image, so a host without them still runs every other card. Say
+            # which artefact is missing here rather than only when somebody
+            # requests a motion and the native session cannot open.
+            missing = self._missing_artifacts()
+            if missing:
+                return {"state": "unavailable",
+                        "reason": "缺少宿主机上的运动所需文件：" + "、".join(missing)}
             return {"state": "ready"}
         if action == "config":
             return {"state": "configured"}
@@ -223,6 +232,15 @@ class HeliosJointMove:
         if action not in ACTIONS:
             return None
         return self._start_action(action, args)
+
+    def _missing_artifacts(self):
+        probe = getattr(self.control, "motion_artifacts", None)
+        if probe is None:
+            return []
+        try:
+            return list(probe())
+        except Exception as exc:                              # noqa: BLE001
+            return [f"artefact probe failed: {exc}"]
 
     def response_sent(self, action_id):
         """Allow the receipt for this action to be posted after the MCP reply."""

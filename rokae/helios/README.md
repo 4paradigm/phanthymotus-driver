@@ -28,9 +28,9 @@
 
 `joint_controller.py` 使用 iNex WebSocket 获取非抢占控制权和实时状态，默认用原生 SDK 下发单臂运动。卡片要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
 
-iNex 后端默认启用，单卡 `start` 返回 `ready`。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
+iNex 后端默认启用，备齐宿主机文件时单卡 `start` 返回 `ready`，否则返回 `unavailable` 并列出缺失的文件。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
 
-标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，在容器内将 `phanthy-motus` 解析到 `127.0.0.1`，并用 `https://phanthy-motus:15678` 回传动作结果。Core 的自签证书没有 SAN，ACP 使用挂载的证书验证对端，跳过主机名校验。Core 须已安装并生成证书，缺少文件时部署会报错。自定义部署可用 `HELIOS_CORE_CA_FILE`、`HELIOS_CORE_HOSTNAME`、`HELIOS_CORE_ADDRESS` 和 `HELIOS_AGENT_CORE_URL` 覆盖，挂载目标 Core 的公共证书并确保回调地址可达。`ready` 只表示后端已启用，首次动作回执时才建立 TLS 连接。
+标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，并用 `https://127.0.0.1:15678` 回传动作结果。Core 的自签证书没有 SAN，ACP 使用挂载的证书验证对端链路、跳过主机名校验，因此不需要额外的主机名别名。这份证书由同一台主机上的 Core 首次启动时生成，是唯一必需的挂载；缺少它时部署会报错。自定义部署可用 `HELIOS_CORE_CA_FILE` 和 `HELIOS_AGENT_CORE_URL` 覆盖，挂载目标 Core 的公共证书并确保回调地址可达。`ready` 只表示后端已启用，首次动作回执时才建立 TLS 连接。
 
 就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
 
@@ -40,9 +40,9 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`。Driver 和卡片启动
 
 标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
 
-在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config/machine_id` 只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。宿主机须存在这两个路径，缺少时部署不会创建空目录。
+在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识所在目录默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config` 只读挂载（容器内为 `/opt/helios-inex-sdk` 和 `/opt/helios-inex-config/machine_id`），路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_CONFIG_DIR` 覆盖。**这两个挂载在部署上是可选的**：宿主机没有时 Docker 只会建出空目录，Driver 其余卡片（关节、相机、深度、里程计）照常服务，只有 `arm_control` 的 `start` 返回 `unavailable` 并指出缺哪个文件。两个挂载源都是目录而不是文件，所以缺失的路径不会在厂家自己的文件位置上留下一个同名目录。Docker 在创建容器时就固定挂载内容：补装 SDK 或机身标识后要**重建容器**，`restart` 仍会用那个空挂载。
 
-设置 `HELIOS_INEX_NATIVE_MOTION=0` 后，手臂运动指令改走旧 WebSocket 通道。标准 `deploy/service.yml` 在创建容器时仍要求 iNex SDK 目录、机身标识文件和 Core 回执证书全部存在。缺少这些文件时，可用下方的禁用手臂运动覆盖文件进行表单联调。
+设置 `HELIOS_INEX_NATIVE_MOTION=0` 后，手臂运动指令改走旧 WebSocket 通道，此时不需要 SDK 和机身标识。标准 `deploy/service.yml` 在创建容器时只要求 Core 回执证书存在；缺少 iNex SDK 或机身标识不影响部署，只让 `arm_control` 不可用。下方的禁用手臂运动覆盖文件用于**主动**关掉这张卡片（例如表单联调），不是缺少厂家文件时的救急手段。
 
 原生接口的核对基线为 aarch64 的 iNexus Client SDK 1.0.3。宿主机应固定使用与控制器固件和 Driver Python 兼容、经现场验证的版本。SDK 包需同时提供配套的 `env.sh`、`inex` Python 绑定、`libinex_client.so` 和 `robot_wire.py`。替换 SDK 或升级固件前，核对路点请求、运动及取消响应和规划状态的二进制布局与单位，再复测非抢占租约、到位、停止和取消。按版本及 SHA-256 保存已验证的 SDK 包，并通过 `HELIOS_INEX_SDK_DIR` 指向对应目录。若厂商许可允许团队内部托管，可将归档放入受访问控制的 COS，以固定版本和 SHA-256 分发，校验后安装。机身标识由目标机器人提供。
 
@@ -61,7 +61,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
   -f rokae/helios/deploy/compose.no-arm-motion.yml up -d --no-deps rokae-helios
 ```
 
-旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-machine-id` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
+旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-inex-config` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
 
 ## 数据与单位
 
