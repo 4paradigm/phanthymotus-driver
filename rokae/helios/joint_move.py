@@ -162,7 +162,7 @@ class HeliosJointMove:
             "pause": (["side", "confirm_move"], "暂停当前运动并确认停稳"),
             "resume": (["side", "confirm_move"], "继续已暂停且仍可恢复的同一任务"),
             "start": ([], "启动关节运动卡，不发送运动指令"),
-            "stop": ([], "停止卡片；活动动作请先调用 stop_motion"),
+            "stop": ([], "停用卡片，已接受的动作继续执行；物理停动请使用 stop_motion"),
             "config": ([], "确认卡片配置"),
         }, {
             "side": {"type": "string", "enum": ["left", "right"], "description": "选择一条手臂"},
@@ -218,8 +218,6 @@ class HeliosJointMove:
             return {"state": "configured"}
         if action == "stop":
             with self._lock:
-                if self._job is not None or self._side is not None:
-                    raise RuntimeError("stop the active arm operation before stopping the card")
                 self._accepting = False
             return {"state": "idle"}
         if action not in ACTIONS:
@@ -269,7 +267,9 @@ class HeliosJointMove:
                 raise
             context = None  # A missing callback certificate must not block a stop.
         with self._lock:
-            if not self._accepting:
+            # A lifecycle stop still allows an explicit physical stop on the
+            # existing worker. Process shutdown detaches the worker itself.
+            if not self._accepting and (action != "stop_motion" or self._pool is None):
                 raise RuntimeError(f"{TOOL_NAME} is stopped")
             prior = self._job
             side = next(iter(RESET_TARGETS_DEG)) if action == "reset" else args.get("side")

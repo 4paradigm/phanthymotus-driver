@@ -22,7 +22,7 @@
 
 `reset` 需设置 `confirm_move=true`，以 10% 速度执行双臂固定姿态。画布可能保留上一次动作的选臂、关节值和速度，复位会忽略这些字段。校验双臂目标后先运行右臂 `[-90, 90, 0, 0, 0, 0, 0]`，确认到位停稳后再运行左臂 `[90, 90, 0, 0, 0, 0, 0]`，单位为度。复位可通过 `stop_motion` 中断，`side` 留空时由卡片选择当前手臂。
 
-`pause`、`resume` 与 `stop_motion` 是业务动作，与画布生命周期 `stop` 分开。所有运动业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。单臂运动的速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
+画布生命周期 `stop` 将卡片置为 `idle` 并停止接收新的运动请求。已接受的动作仍会执行到终态，也可在停卡后通过显式确认的 `stop_motion` 停动。调用 `start` 恢复卡片的动作入口。`pause`、`resume` 与 `stop_motion` 等运动业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。单臂运动的速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
 
 越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
 

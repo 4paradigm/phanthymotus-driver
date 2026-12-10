@@ -462,11 +462,27 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(self.control.commands,
                          [("acquire", "left"), ("load", "left"), ("stop", "left"), ("release", "left")])
 
-    def test_interrupt_hook_can_stop_current_side_with_fresh_feedback(self):
+    def test_lifecycle_stop_returns_idle_and_active_motion_can_complete(self):
+        self.card.timeout = 2
         move = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
         self.assertTrue(self.control.submitted.wait(1))
-        with self.assertRaisesRegex(RuntimeError, "stop the active"):
-            self.call("stop")
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        with self.assertRaisesRegex(RuntimeError, "arm_control is stopped"):
+            self.call("move_j", side="right", joint7_deg=45, confirm_move=True)
+
+        self.control.arrive.set()
+        self.assertEqual(self.result(move, "completed")["reason"], "target_reached")
+        self.assertEqual([command[0] for command in self.control.commands], ["acquire", "move", "release"])
+        self.assertEqual(self.call("start"), {"state": "ready"})
+        receipt = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
+        self.assertEqual(self.result(receipt, "completed")["reason"], "already_at_target")
+
+    def test_interrupt_hook_can_stop_current_side_after_lifecycle_stop(self):
+        move = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
+        self.assertTrue(self.control.submitted.wait(1))
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        with self.assertRaisesRegex(ValueError, "confirm_move"):
+            self.call("stop_motion")
         stop = self.call("stop_motion", confirm_move=True)
         self.result(move, "cancelled")
         self.assertEqual(self.result(stop, "completed")["reason"], "stopped")
