@@ -1211,9 +1211,16 @@ class KuavoBundle:
         self._stop_epoch = 0
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
-        teleop_config = config.get('plugins', {}).get('teleop_control',
-                                                    {'enabled': 'plugins' not in config})
-        if teleop_config.get('enabled', False):
+        plugins_cfg = config.get('plugins', {})
+        teleop_config = plugins_cfg.get('teleop_control')
+        if teleop_config is None:
+            # The card ships in this image, so a deployment whose config.yaml
+            # predates it must not need a manual edit to see it. An explicit
+            # plugins.teleop_control entry always wins, including enabled: false.
+            teleop_config = {'enabled': True, 'mode': 'preview'}
+            print('[bundle] plugins.teleop_control absent: enabling preview default', flush=True)
+        self._teleop_loaded = bool(teleop_config.get('enabled', False))
+        if self._teleop_loaded:
             from kuavo_teleop import KuavoTeleopPlugin
             self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
@@ -1234,6 +1241,10 @@ class KuavoBundle:
             self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "teleop_control", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
+        if self._teleop_loaded:
+            # Loaded either from an explicit config entry or the shipped default;
+            # _enabled is built from config alone, so add it back here.
+            self._enabled.add('teleop_control')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
 

@@ -110,8 +110,8 @@ def main():
         send()
         for _ in range(6):
             send(grip=1., move=True)
-        wait_for(lambda: any(f.get("preview") is not None for f in received))
-        feedback = next(f for f in reversed(received) if f.get("preview") is not None)
+        wait_for(lambda: any(f["visualization"]["available"] for f in received))
+        feedback = next(f for f in reversed(received) if f["visualization"]["available"])
         validate_feedback(feedback, instance_id="offline_pico", clock_id=plugin.session.clock_id,
                           now_ns=time.monotonic_ns())
         display.validate_display(feedback)
@@ -147,8 +147,8 @@ def main():
             send(confirm=True)
         send()
         send(grip=1., move=True)
-        wait_for(lambda: any(f.get("preview") is not None for f in received))
-        feedback = next(f for f in reversed(received) if f.get("preview") is not None)
+        wait_for(lambda: any(f["visualization"]["available"] for f in received))
+        feedback = next(f for f in reversed(received) if f["visualization"]["available"])
         validate_feedback(feedback, instance_id="offline_pico", clock_id=plugin.session.clock_id,
                           now_ns=time.monotonic_ns())
         display.validate_display(feedback)

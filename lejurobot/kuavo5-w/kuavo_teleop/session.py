@@ -275,6 +275,7 @@ class PreviewSession:
             self.feedback_sequence += 1
             frame = self.latest
             preview = info["preview"]
+            fresh = preview is not None and info["input_fresh"]
             return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
                     "control_instance_id": self.instance_id, "server_epoch": self.server_epoch,
                     "sequence": self.feedback_sequence, "emitted_monotonic_ns": self.clock(),
@@ -284,11 +285,10 @@ class PreviewSession:
                     "state": info["state"], "reason": info["reason"], "capabilities": ["dual_arm", "head_preview"],
                     "execution": {"mode": "shadow", "armed": False, "started": False,
                                   "actuation_enabled": False}, "receipts": [],
-                    "visualization": {"available": preview is not None, "stale": False,
-                                      "feedback_fresh": False, "measured": [],
+                    "visualization": {"available": preview is not None, "stale": not fresh,
+                                      "feedback_fresh": fresh, "measured": [],
                                       "intent_age_ms": max(0, (self.clock()-frame["received_monotonic_ns"])/1e6),
                                       "shoulder_height": sum(preview["arms"][s]["points"][0][2] for s in SIDES)/2 if preview else 0.,
                                       "targets": [preview["targets"][s][:3] for s in SIDES] if preview else [],
                                       "ik": [preview["arms"][s]["points"] for s in SIDES] if preview else []},
-                    "alignment": {"state": "unavailable", "ready": False},
-                    "preview": preview}
+                    "alignment": {"state": "unavailable", "ready": False}}

@@ -1,6 +1,7 @@
 """Independent Kuavo teleop card: input and kinematic preview milestone."""
 from __future__ import annotations
 
+import logging
 import threading
 
 from common.teleop_contract import COMMAND_FORMAT, FEEDBACK_FORMAT, STATE_TOPIC
@@ -107,5 +108,11 @@ class KuavoTeleopPlugin:
                 if generation != self._generation:
                     raise ValueError("teleop_start_cancelled")
             return self.dispatch("info", {})
-        except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        except (ValueError, RuntimeError) as exc:
             return {"state": "error", "error": str(exc), "mode": "preview", "actuation_enabled": False}
+        except Exception as exc:
+            # A transport or ROS entity failure must surface as a card error with a
+            # reason, not as an opaque 500 from the MCP server.
+            logging.getLogger(__name__).exception("teleop_control dispatch failed")
+            return {"state": "error", "error": f"{type(exc).__name__}: {exc}",
+                    "mode": "preview", "actuation_enabled": False}

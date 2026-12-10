@@ -252,11 +252,22 @@ class SessionTest(unittest.TestCase):
         spec.loader.exec_module(module)
         module.validate_display(feedback)
         self.assertEqual(feedback["visualization"]["measured"], [])
+        self.assertTrue(feedback["visualization"]["feedback_fresh"])
+        self.assertFalse(feedback["visualization"]["stale"])
+        self.assertNotIn("preview", feedback)
         self.assertFalse(feedback["execution"]["armed"])
         self.assertAlmostEqual(feedback["visualization"]["shoulder_height"], 1.19601)
         self.assertEqual(len(feedback["visualization"]["targets"]), 2)
-        feedback["preview"]["head"]["radians"][0] = 99
-        self.assertNotEqual(self.session.preview["head"]["radians"][0], 99)
+        feedback["visualization"]["targets"][0][0] = 99.
+        self.assertNotEqual(self.session.preview["targets"]["left"][0], 99.)
+
+    def test_feedback_marks_itself_stale_once_the_input_ages_out(self):
+        self.engage()
+        self.clock.now += 301_000_000
+        feedback = self.session.feedback()
+        self.assertFalse(feedback["visualization"]["feedback_fresh"])
+        self.assertTrue(feedback["visualization"]["stale"])
+        self.assertFalse(feedback["visualization"]["available"])
 
     def test_info_alone_detects_expired_input(self):
         self.engage()

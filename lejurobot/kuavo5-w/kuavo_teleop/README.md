@@ -24,8 +24,12 @@
 | 头部 | 相对头显朝向，输出 yaw/pitch 两轴 `zhead_1_joint` / `zhead_2_joint`；roll 仅保留为诊断值 |
 | 输入中断 | 超过 300 ms、跟踪丢失、非法输入或 IK 失败时清除预览，要求松握重握 |
 | 重连与空间重置 | 清除映射，重新长按 X+A；来源设备或实例切换要求 stop/start |
-| 反馈 | `/teleop/state`，`motus.teleop.feedback/1`；仅 IK 骨架，实测骨架为空，对齐状态 unavailable |
+| 反馈 | `/teleop/state`，`motus.teleop.feedback/1`；仅 IK 骨架，实测骨架为空，对齐状态 unavailable；`feedback_fresh` 随预览有效性变化 |
 | 执行 | 未实现双臂、头部电机下发、控制权交接、轨迹录制或回放 |
+
+`plugins.teleop_control` 显式配置优先；该键缺失时按 `{enabled: true, mode: preview}` 启用并打印
+`[bundle] plugins.teleop_control absent: enabling preview default`，因此旧部署无需手改 `config.yaml`
+也能看到卡片。写下 `enabled: false` 仍然可以彻底关闭。`mode` 目前只接受 `preview`。
 
 模型来自随仓库保存的 v63 监控用 `resource/kuavo5w_model.urdf`，根坐标系为 `base_link`。
 该文件保留官方关节几何，来源和用途限制见 [模型说明](../resource/README.md)。
