@@ -1,0 +1,156 @@
+# ROKAE Helios-2.1 驱动
+
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
+
+| 工具 | 类型 | 输出 |
+|---|---|---|
+| `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
+| `battery` | sensor | 两块电池状态，默认 1 Hz |
+| `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
+| `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
+| `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+
+## 数据与单位
+
+### 里程计
+
+- `/{namespace}/loco/state`（`data/json`）显示原厂 `position=[x,y,null]`、
+  `rpy=[null,null,yaw]`、`velocity=[vx,vy,null]` 和 `yaw_speed`。位置采用米，
+  yaw 采用弧度。`position` 和 `rpy` 来自 VMR SDK 的 `odometry.odom_state`。
+- `/{namespace}/state/odom`（`state/odom`）提供 `motus.odom/1`。`pose` 采用同一原厂位姿，
+  参考系为 `/{namespace}` 命名空间下的 `odom → chassis_planar`。标准报文用平面模型
+  的 `z=0` 和 yaw 四元数表达。`twist=[vx,vy,null,null,null,wz]` 仍来自底盘 WebSocket。
+- 卡片持续采样。画布停卡或启动时保留原厂坐标，Driver 退出时关闭两路订阅。
+  断线、过期或 SDK 缺失时相应数据为空，两路反馈独立判断状态和接收时间。
+
+### 关节与电池
+
+`joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
+
+| iNex `joint/state` 分组 | URDF 关节 | 轴数 |
+|---|---|---|
+| `pos.left_arm` | `left_joint_1..7` | 7 |
+| `pos.right_arm` | `right_joint_1..7` | 7 |
+| `pos.waist` | `body_joint_1..4` | 4 |
+| `pos.head` | `head_joint_1..2` | 2 |
+
+位置保持厂家原始弧度值，不改零位、符号或限位。独立 `joint/scope` 流提供电机反馈力矩和模型重力矩，单位 Nm；头部未报告重力矩时为 null。两路流分别判断过期，不宣称同步采样。电机反馈不是关节力矩传感器读数，尚未通过实际加载校验，详见 [TORQUE_INTERFACE.md](TORQUE_INTERFACE.md)。
+
+`battery` 发布 `/rokae_helios/state/battery`（`data/json`），从底盘 `UiDatagram.robot_base.data_pool.multi_battery_info` 解码。输出采用与 G1 电池卡相同的扁平写法：所有值都是顶层字段，每块电池以 `battery_1_` / `battery_2_` 为前缀。官方 Core 的日志视图每个字段一行，监控页"最新"模式每个字段一格。示例（数值仅作格式说明）：
+
+```json
+{"battery_1_soc": 98, "battery_1_voltage": 53.26, "battery_1_current": 0,
+ "battery_1_cell_vol_min": 3.515, "battery_1_cell_vol_max": 3.589,
+ "battery_1_temperature_min": 25, "battery_1_temperature_max": 25, "battery_1_cycle": 10,
+ "battery_1_remaining_capacity": 17346, "battery_1_full_charge_capacity": 17700, "battery_1_state": "online",
+ "battery_2_soc": 98, "...": "battery_2_* 同上",
+ "state": "online", "message": "两块电池状态正常", "age_ms": 250, "timestamp_ms": 1795165967411}
+```
+
+| 字段 | 单位 / 含义 |
+|---|---|
+| `battery_1_*` / `battery_2_*` | 前缀为厂家编号 1 / 2，尚未核对物理左右位置 |
+| `battery_N_soc` | %；0 是有效数值 |
+| `battery_N_voltage` | 总电压 V，由原始 mV 换算 |
+| `battery_N_current` | 原始电流 mA，保留符号；不据此推断充放电 |
+| `battery_N_cell_vol_min` / `_max` | 单体电压范围，V |
+| `battery_N_temperature_min` / `_max` | 当前帧 BMS 最低 / 最高传感器温度，°C |
+| `battery_N_cycle` | 循环次数 |
+| `battery_N_remaining_capacity` / `battery_N_full_charge_capacity` | 剩余 / 当前满充容量，mAh，不是设计容量 |
+| `battery_N_state` | `online`、`not_reported`、`invalid_soc`，或整体停止/过期状态 |
+| `state` / `message` | 整体状态：`online`（两块有效）、`partial`（仅一块）、`idle`、`stale`、`reconnecting` 等 |
+| `age_ms` | 距离最近一次有效电池报文的毫秒数 |
+
+缺失值保留 null，不补零。不推断 SOH、设计容量或充电状态。单体电压尺度依据实机原始值和总压一致性，仍需厂家明确单位确认。BMS 版本字符串仍会解析校验，但不再发布。协议、来源及限制见 [BATTERY_INTERFACE.md](BATTERY_INTERFACE.md)。
+
+关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
+
+### 相对移动
+
+`move` 保持起始朝向平移 `x_m`（前）/ `y_m`（左），停稳并把位置修正到 3 cm 内，再转 `yaw_deg`（逆时针为正，最多 ±360°），停稳并把角度修正到 1.5° 内。修正合计最多 5 次；只有转向本身使位置偏出 3 cm 时，转完才会再平移。每段沿固定方向逼近，不在段内反向；超调先停稳，再由下一次修正补回。
+
+起步时线速度限制为 0.06 m/s、角速度为 6°/s（仍受配置上限约束），观察到运动后再逐渐提速。接近目标时，指令速度只随实际剩余距离平滑下降，加速和减速均限制变化率；最低运行指令恢复为 0.02 m/s / 2°/s（配置上限更低时服从配置）。不再用滞后的实测速度反复扣减制动距离，避免“测得快 → 指令骤降至近零 → 测得慢 → 又加速”的段内停走。只有实际位姿进入到位容差，才结合观测速度在容差内选择发零速的位置：平移瞄准离目标约 1 cm 处发零速（实测零速后滑行 0–6 mm，此前停在差 2–2.5 cm 的容差边缘）；若停稳后测得的滑行超过 1 cm，之后的修正按该滑行距离提前发零速。完成仍以停稳后的 3 cm / 1.5° 判定，必要时做有界修正。
+
+电机唤醒、车轮转向和反馈量化都会增加“首次发令到首次运动”的时间，不能把这段时间内的指令积分当作已走距离。唤醒期间底盘短暂报 1 级的唤醒码（电机休眠、未使能、刹车，如 2/2）：起步后 2 s 内容忍；若底盘尚未开始动，最多容忍到 4 s。起步前底盘在 0 级时已存在的提示码（例如未定位时的 0/1、4/1、311/1）在唤醒期间一并容忍；其他新出现的异常码仍立即停车。上一个动作刚停车时底盘会保持刹车（1 级、2/2）超过 4 s：这与唤醒前的状态相同，只要异常码都在唤醒码和已知静止提示码之内就直接起步，按上面的唤醒规则处理。卡片把上一个动作最后一次 0 级时的提示码交给下一个动作，所以连续发令不会被拒绝；只有出现其他 1 级异常码且不知道静止提示码时，才最多等 4 s 让底盘回到 0 级（期间不发运动指令）。结果中的 `startup_time_s` 记录这段起步时间，`response_delay_s` 保留为兼容别名；它仅用于诊断和保守的静止观察窗口，不用于预测到位。仿真另外覆盖低速死区和低频、量化位姿反馈，检查非零指令期间的实际停顿；死区数值是测试假设，真实速度响应仍需用最终镜像测量。
+
+`stop_move` 发送取消信号，打断（`on_interrupt_all` / `on_interrupt_motion`）也调用它。没有在走的动作时直接返回 `idle`；否则立即返回 `stopping` 和 `action_id`，停止在后台完成后经 ACP 上报（`x-completion` 包含 `stop_move`）。只有收到子进程确认 SDK 接受零速和释放控速的结果，完成结果才是 `idle`；仅进程退出不代表确认停车。停止最多留 10 s 给在途 RPC、零速和释放调用，仍未退出则强制结束，完成结果为 `error`。零速/释放失败、缺失结果或被强制结束后，卡片保留未确认停车故障，拒绝新 `move`；再次调用 `stop_move` 会启动只发送零速并释放控速的恢复进程，确认成功后才解除故障。恢复过程不获取运动控制、不发送非零速度，也不依赖定位或异常状态订阅。SDK 拒绝零速或释放时（本进程未持有控速，例如 `set_third_speed_ctrl` 被拒），改由底盘自身确认：里程计（无则定位）1 s 内位移不超过 5 mm、航向变化不超过 0.5° 即视为已停车，结果中 `stop_basis` 为 `at_rest`（正常释放为 `released`）。获取控速失败的 `move` 同样如此，因此一次被拒的获取只返回 `speed control not acquired`，不会锁住卡片。
+
+`move` 和 `stop_move` 的 ACP 完成只在带 `action_id` 的 MCP 回复发出之后才上报：卡片把 `action_id` 作为带标记的字符串（`ActionId`，序列化后仍是普通字符串）返回，公共 MCP 处理器（main 的 `marked_strings`）在回复写出后对它调用 `response_sent(action_id)`。Agent Core 只从这条回复登记待完成动作，提前到达的完成会被丢弃，Core 会一直等到 300 s 超时。没收到该回调（宿主不支持）时，最多等 5 s 后照常上报。
+
+位姿优先使用激光定位（状态正常且置信度 ≥ 0.5）：初始化在原有 3 s 窗口内等待健康激光反馈，窗口结束仍不可用才回退到轮式里程计；一次动作内不切换来源。反馈超过 0.3 s 未更新、整车异常、5 s 无进展或超时都会停车并返回 `error`。相邻两帧位姿相差超过 20 cm 或 10° 视为跳变：该来源在本次动作内不再采用，停车并返回 `feedback_jump`，不会把跳变后的位姿当作新基准；置信度不足的帧只丢弃当前位姿，之后的帧仍与最后一帧正常位姿比较。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。反馈误差不是卷尺测量误差，尤其回退到轮式里程计时，需要同时记录实测距离和角度。
+
+每次动作在已有 SDK 的 Python 3.12 子进程中执行，连接与获取控速都计入时间预算。通过 `nav.set_third_speed_ctrl` 获取控速（被拒时每 0.5 s 重试，最长约 8 s，每次被拒连同当时的底盘异常码写入日志，仍失败才返回 `speed control not acquired` 和 `acquire_refusals`）后按 50 Hz 目标周期下发速度（周期包含 RPC 耗时，不在调用后另加完整 20 ms），结束时发送零速并释放控速；父进程另设超时兜底。结果经专用管道返回，stdout/stderr 原样留给容器日志，Python 输出经 `common.logsafe` 保持整行。每段逼近和最终结果各写一行 `[loco_relative_move pid=…]` 日志，运动中每 0.5 s 另写一行 `drive`：`kind` 区分平移/转向，`left` 和 `observed` 分别是剩余量及观测速度（平移用 m、m/s，转向用 rad、rad/s），`vx/vy/wz` 是下发速度，`send_ms/gap_ms` 是 RPC 耗时与相邻调用间隔。结果包含 `max_command_gap_s`，用于区分速度指令与通信间隙造成的停顿。巡航上限由 `relative_max_linear_m_s`（默认 0.3）和 `relative_max_angular_deg_s`（默认 30）设置，必须是大于 0 的有限数；纠偏的合成速度和低速接近也遵守上限。
+
+## 画布与 Core 前端
+
+在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
+
+官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
+
+- 官方骨架把 URDF 中全部连杆画成线段，包括头部 4 个相机、胸部深度相机和 4 个轮子的固定安装坐标；关节姿态本身取自实时数据。
+- 厂家模型中 `head_link_2` 的坐标原点偏离头部中线 33 mm，使对称安装的头部相机连线看起来不对称。`model` 下发前把该原点沿 `head_joint_2` 的转轴（y）平移回中线，并对其子连杆和自身 visual/collision/inertial 做同量补偿：转轴、各相机的实际位置和运动学均不变。头部显示为正面上下两个相机（眼部深度相机、下巴 RGB）在中线、背面两个相机左右对称。模型不满足"绕 y 轴、无旋转偏置"条件时原样下发。
+- 配置页"查看数据流"面板在官方 Core 中不读取 Driver 模型，显示的是通用默认人形，应以监控页为准。
+
+`4paradigm/phanthymotus` 中另有可选的 Helios 显示适配分支（MCP ID 传递、URDF RPY 顺序修复、取景和人形外观），需单独评审，不是本 Driver 运行的前提。通用骨架可能保留失联前姿态，应结合骨架消息中的 `available` / `state` 判断在线状态。
+
+## 配置
+
+默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
+
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+
+## RGB 相机
+
+`camera_rgb` 复用 G1 使用的 `image/jpeg` 通用渲染器，无需新 Core 补丁。在每张卡的实例配置中选择 `Camera`；可添加多张卡同时查看不同相机。五路上半身相机已通过短时并发采集测试，按现场确认的安装位置命名：胸部 RGB、头部 RGB（G300，640×400）与头前鱼眼、头后左鱼眼、头后右鱼眼（SHW3H，640×512），保持原始宽高比。
+
+相机不随 Driver 启动自动打开，第一张引用该通道的卡启动时创建采集进程，最后一张停止时释放。相同通道的多张卡共享一个采集进程，停止一张不影响其他卡。每张卡使用独立且稳定的 ROS topic，切换相机后订阅地址不变。首帧校验通过才返回运行成功；设备被占用、无彩色帧或启动超时明确报错。
+
+底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
+
+部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 相机 IMU
+
+Drag `imu` from `ROKAE Helios-2.1 Driver` onto the canvas, start the project and open "View data stream". The card reads the head and chest Gemini 335Lg IMUs at 50 Hz each and publishes about 10 Hz `data/json` on `/rokae_helios/state/imu/head` and `/rokae_helios/state/imu/chest`, with the same fields as the other robots' `state/imu`:
+
+| Field | Meaning |
+| --- | --- |
+| `quaternion` | Estimated orientation `[w, x, y, z]`; null until initialised |
+| `gyroscope` | Angular velocity `[x, y, z]`, rad/s, camera frame |
+| `accelerometer` | Acceleration `[x, y, z]`, m/s², camera frame |
+| `rpy` | Roll, pitch, yaw from `quaternion`, rad |
+| `frame_id`, `device_stamp_us`, `state`, `error` | Camera frame, device time and stream status |
+
+The two cameras sample and time independently. Gravity corrects roll and pitch. Yaw starts at zero and can drift. While the card is running, a stale camera keeps publishing `state: stale` with null measurements. Stopping the card ends publication on both topics. The `info` action then reports both cameras as `idle` with null measurements.
+
+Set each camera's GMSL2 link (`uid`) and coordinate frame (`frame_id`) in `config.yaml` under `imu_cameras`. The default links are `gmsl2-0` for the head and `gmsl2-2` for the chest. Custom configurations must define both fields for both cameras.
+
+The card starts the accelerometer and gyroscope streams. The Orbbec SDK also opens each camera's RGB, depth, metadata and subdevice nodes, so the cgroup allows 81:41/42/43 (head) and 81:29/30/31 (chest) in addition to the RGB nodes. The image includes Orbbec SDK 2.9.3.
+
+## 本地验证
+
+仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py tests/test_odom_format.py
+python scripts/check_service_yml.py rokae/helios
+```
+
+测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
+
+## 构建与部署
+
+使用仓库标准构建入口 `./build.sh rokae/helios`。Dockerfile 使用仓库通用的 `ros-base` 驱动基础镜像，使用系统 Python3 安装 aiohttp、PyYAML 和 Protobuf；不再携带 Core 应用及其虚拟环境。依赖安装使用 `--no-cache-dir`，源文件放在依赖层之后以便复用缓存。镜像只运行 Driver。
+
+`deploy/service.yml` 为 bot 提取的标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置；只改变 HTTP 地址不能解决 DDS 隔离。
+
+部署片段通过 `/run/udev:/run/udev:ro` 将机器人宿主机的 udev 数据库只读挂载到容器内，供镜像内的 Orbbec SDK 枚举相机时读取设备属性。
+
+当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
+
+正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
+
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。

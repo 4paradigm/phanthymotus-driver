@@ -95,7 +95,7 @@ class LocoStateTest(unittest.TestCase):
         battery = next(card for card in plugins if card.PREFIX == "battery")
         bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
-        self.assertEqual(set(tools), {"battery", "loco_state"})
+        self.assertTrue({"battery", "loco_state", "mic", "preset_postures"} <= tools.keys())
         self.assertEqual(tools["loco_state"]["type"], "sensor")
         ports = tools["loco_state"]["topic_out"]
         self.assertEqual(ports, [{"topic": "/test_q1/loco/state", "format": "data/json"},
@@ -176,16 +176,14 @@ class LocoStateTest(unittest.TestCase):
             self.assertTrue(send_until(lambda: all(len(stream) > count for stream, count in zip(frames, counts)), 4))
 
             with self.subTest("all telemetry resumes after the shared reader exits"):
-                with battery.lock:
-                    previous_reader = battery.reader
-                    previous_reader.kill()
-                    previous_reader.join()
+                previous_reader = battery.link._process
+                previous_reader.kill()
                 exited_ms = time.time_ns() // 1_000_000
                 bms.remaining_capacity_percentage = 74
                 motion.is_moving = False
 
                 def recovered():
-                    return (battery.reader is not previous_reader
+                    return (battery.link._process is not previous_reader
                             and battery_frames
                             and battery_frames[-1].get("percentage") == 74
                             and battery_frames[-1]["state"] == "live"
