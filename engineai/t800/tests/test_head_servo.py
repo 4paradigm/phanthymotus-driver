@@ -466,14 +466,26 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
 
 def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
     rclpy_mod = types.ModuleType("rclpy")
+    rclpy_mod.__path__ = []
     exec_mod = types.ModuleType("rclpy.executors")
     ctx_mod = types.ModuleType("rclpy.context")
     ctx_mod.Context = object
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = object
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     rclpy_mod.executors = exec_mod
     rclpy_mod.context = ctx_mod
+    rclpy_mod.node = node_mod
+    rclpy_mod.qos = qos_mod
     monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
     monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
     monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
 
     sys.modules.pop("main", None)
     MAIN = importlib.import_module("main")
@@ -562,14 +574,26 @@ def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
 
 def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
     rclpy_mod = types.ModuleType("rclpy")
+    rclpy_mod.__path__ = []
     exec_mod = types.ModuleType("rclpy.executors")
     ctx_mod = types.ModuleType("rclpy.context")
     ctx_mod.Context = object
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = object
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     rclpy_mod.executors = exec_mod
     rclpy_mod.context = ctx_mod
+    rclpy_mod.node = node_mod
+    rclpy_mod.qos = qos_mod
     monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
     monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
     monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
 
     sys.modules.pop("main", None)
     MAIN = importlib.import_module("main")
@@ -611,6 +635,139 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
     assert paused["state"] == "idle"
     stopped = bundle.dispatch("head_servo", {"action": "stop"})
     assert stopped["state"] == "idle"
+
+
+def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams(monkeypatch):
+    """Regression: _JointStreamBase._status() always reports state='ready'; detect active stream."""
+    from dataclasses import asdict
+
+    from control import RepeatingCommand
+
+    rclpy_mod = types.ModuleType("rclpy")
+    rclpy_mod.__path__ = []
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = object
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    rclpy_mod.node = node_mod
+    rclpy_mod.qos = qos_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+
+    std_pkg = types.ModuleType("std_msgs")
+    std_pkg.__path__ = []
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = object
+    std_msg.UInt8MultiArray = object
+    std_pkg.msg = std_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+    sys.modules.pop("device", None)
+    DEVICE = importlib.import_module("device")
+
+    class RealStreamPlugin(DEVICE._JointStreamBase):
+        def __init__(self):
+            self._stream = RepeatingCommand(
+                lambda _payload: None,
+                lambda: None,
+                rate_hz=20.0,
+            )
+
+    class StatusOnlyStreamPlugin:
+        """Uses the exact real _JointStreamBase._status() shape without motion_active()."""
+
+        def __init__(self):
+            self._stream = RepeatingCommand(
+                lambda _payload: None,
+                lambda: None,
+                rate_hz=20.0,
+            )
+
+        def _status(self):
+            return {"state": "ready", "stream": asdict(self._stream.snapshot())}
+
+        def stop(self):
+            self._stream.stop()
+
+    override_plugin = RealStreamPlugin()
+    bridge_plugin = StatusOnlyStreamPlugin()
+
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = None
+    bundle._head_command_lock = threading.RLock()
+
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True},
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=FakeState(),
+        conflict=bundle._head_motion_problem,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+
+    bundle._head_servo = servo
+    bundle._head_instances = {
+        "joint_override": override_plugin,
+        "joint_bridge": bridge_plugin,
+    }
+    bundle._active_plugins = [servo]
+
+    try:
+        # 1) Continuous joint_override stream (joints 23/24): _status() has state="ready"
+        #    and stream.active=True; head_servo start must be blocked.
+        override_plugin._stream.start({"indices": [23, 24], "position": [0.1, 0.2]}, duration=-1.0)
+        status_override = override_plugin._status()
+        assert status_override["state"] == "ready"
+        assert status_override["stream"]["active"] is True
+        assert override_plugin.motion_active() is True
+
+        blocked_override = bundle.dispatch("head_servo", {"action": "start"})
+        assert blocked_override["state"] == "error"
+        assert "joint_override" in blocked_override["error"]
+        assert not servo.reserves_head()
+
+        # Releasing joint_override lets head_servo start.
+        override_plugin.stop()
+        assert override_plugin._status()["stream"]["active"] is False
+        started = bundle.dispatch("head_servo", {"action": "start"})
+        assert started["state"] == "running"
+
+        # 2) Pause head_servo, start continuous joint_bridge stream (real status shape only)
+        #    -> resume must be blocked until bridge stream stops.
+        bundle.dispatch("head_servo", {"action": "pause"})
+        bridge_plugin._stream.start({"position": [0.0] * 25}, duration=-1.0)
+        status_bridge = bridge_plugin._status()
+        assert status_bridge["state"] == "ready"
+        assert status_bridge["stream"]["active"] is True
+
+        blocked_resume = bundle.dispatch("head_servo", {"action": "resume"})
+        assert blocked_resume["state"] == "error"
+        assert "joint_bridge" in blocked_resume["error"]
+
+        bridge_plugin.stop()
+        assert bridge_plugin._status()["stream"]["active"] is False
+        resumed = bundle.dispatch("head_servo", {"action": "resume"})
+        assert resumed["state"] == "running"
+    finally:
+        override_plugin.stop()
+        bridge_plugin.stop()
+        servo.stop()
 
 
 def test_driver_metadata_config_and_dockerfile_include_head_servo():

@@ -5124,6 +5124,9 @@ class _JointStreamBase:
     def halt(self) -> None:
         self.stop()
 
+    def motion_active(self) -> bool:
+        return bool(self._stream.snapshot().active)
+
     def _status(self) -> dict:
         return {"state": "ready", "stream": asdict(self._stream.snapshot())}
 

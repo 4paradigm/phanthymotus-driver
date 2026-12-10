@@ -589,12 +589,21 @@ class T800DeviceBundle:
                 )
         for key in ("joint_override", "joint_bridge"):
             plugin = instances.get(key)
-            if plugin is not None and callable(getattr(plugin, "_status", None)):
-                if (plugin._status() or {}).get("state") == "running":
-                    return (
-                        f"{key} stream is active; release/stop {key} before "
-                        "starting/resuming head_servo"
-                    )
+            if plugin is None:
+                continue
+            active = False
+            motion_active = getattr(plugin, "motion_active", None)
+            if callable(motion_active):
+                active = bool(motion_active())
+            elif callable(getattr(plugin, "_status", None)):
+                status = plugin._status() or {}
+                stream = status.get("stream")
+                active = bool(stream.get("active")) if isinstance(stream, dict) else False
+            if active:
+                return (
+                    f"{key} stream is active; release/stop {key} before "
+                    "starting/resuming head_servo"
+                )
         return ""
 
 
