@@ -14,13 +14,14 @@
 
 - Devices open only when a card starts; stopping releases them. Capture and playback failures (busy device, missing card) are reported in `info.last_error`.
 - The speaker switches `CVB-RT OUT` on only if it was off and restores it on stop, and also when `aplay` dies or its pipe breaks during playback (the card then drops its subscription, goes `idle` and reports `last_error`).
+- `set_volume` / `get_volume` (0-100) drive the codec's DAC1 digital volume (`speaker_volume_control`, default `CVB-RT DAC1`) on the perceptual scale (`amixer -M`): 100 = 0 dB (full level, the factory setting), 50 ≈ -16 dB, 20 ≈ -35 dB. It cannot go louder than the factory level. The mixer on the robot routes DAC L1/R1 straight into the line-out (`LOUT MIX DAC L1/R1` on); the `CVB-RT OUT` volume sits behind an OUT mixer whose inputs are all off, so changing it (the first implementation) made no audible difference. Checked on site: DAC1 at 100 %, 50 %, 20 % is clearly louder to quieter. The value stays set after the card stops; an optional `speaker_volume` is applied on every start.
 - Compose binds `/dev` read-only and the container cgroup allows only ALSA devices (char major 116); no `devices:` entry, privileged mode or capability. A `devices:` mapping of `/dev/snd` is copied when the container is created, so a USB mic array that enumerates later would stay missing until a restart; with the directory bind new ALSA nodes appear immediately. Devices are addressed by card name because card indices change across reboots (seen on the robot: `AIUIUSBMC` moved from card 2 to card 1).
 - `audio_msgs` (`AudioChunk`: header, format, data) is built in a separate Dockerfile stage like deep_robotics/s10_pro.
 
 ## Not yet verified
 
 - Which mic channel gives the best ASR result; whether the array performs AEC so the robot does not hear itself (Perception's echo-cancellation card can be used otherwise).
-- Comfortable speaker volume with real TTS output; the factory mixer volume is left unchanged.
+- Comfortable speaker volume with real TTS output; volume is left at the factory 0 dB unless `speaker_volume` or `set_volume` sets it.
 - Coexistence with the host PulseAudio/PipeWire session: the devices were idle (suspended) when checked; if a host application holds them, the card reports "device busy".
 
 ## Speaker output channels

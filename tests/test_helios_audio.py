@@ -608,19 +608,32 @@ def test_audio_cards_return_none_for_unknown_actions():
     assert spk.dispatch("stop", {})["playing"] is False
 
 
-def test_amixer_reads_and_sets_the_line_out_volume():
+def test_amixer_sets_the_volume_on_dac1_not_on_the_line_out_switch():
+    # On the robot LOUT takes DAC L1/R1 directly; the CVB-RT OUT volume sits behind an OUT
+    # mixer whose inputs are all off, so set_volume on it changed nothing audible.
     from types import SimpleNamespace
     from rokae.helios.audio import Amixer
     calls = []
-    out = "Simple mixer control 'CVB-RT OUT',0\n  Front Left: Playback 31 [79%] [0.00dB] [on]\n"
+    out = "Simple mixer control 'CVB-RT DAC1',0\n  Front Left: Playback 132 [50%] [-16.13dB]\n"
 
     def run(cmd, **kwargs):
         calls.append(cmd)
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
-    mixer = Amixer("APE", "CVB-RT OUT", run=run)
-    assert mixer.get_volume() == {"volume": 79, "volume_db": 0.0}
+    mixer = Amixer("APE", "CVB-RT OUT", "CVB-RT DAC1", run=run)
+    assert mixer.get_volume() == {"volume": 50, "volume_db": -16.13}
     mixer.set_volume(50)
-    assert ["amixer", "-q", "-c", "APE", "sset", "CVB-RT OUT", "50%"] in calls
+    assert ["amixer", "-q", "-M", "-c", "APE", "sset", "CVB-RT DAC1", "50%"] in calls
+    assert ["amixer", "-M", "-c", "APE", "sget", "CVB-RT DAC1"] in calls
+    assert not any("CVB-RT OUT" in cmd and "sset" in cmd and "50%" in cmd for cmd in calls)
+    mixer.set(True)  # the switch stays on the line-out control
+    assert ["amixer", "-q", "-c", "APE", "sset", "CVB-RT OUT", "on"] in calls
+
+
+def test_speaker_uses_dac1_for_volume_by_default():
+    from rokae.helios.audio import Amixer
+    spk = HeliosSpeaker({}, ros=FakeRos())
+    assert isinstance(spk._mixer, Amixer)
+    assert spk._mixer.control == "CVB-RT OUT" and spk._mixer.volume_control == "CVB-RT DAC1"
 
 
 def test_ros_audio_spins_its_own_executor(monkeypatch):

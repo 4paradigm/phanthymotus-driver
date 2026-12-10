@@ -31,7 +31,8 @@ mic_channels: 8
 mic_channel: 2
 speaker_device: plughw:CARD=APE,DEV=0
 speaker_card: APE
-speaker_line_out_control: CVB-RT OUT
+speaker_line_out_control: CVB-RT OUT  # line-out switch, on only while playing
+speaker_volume_control: CVB-RT DAC1  # set_volume/get_volume: DAC1 digital volume, on the LOUT path (100 = 0 dB)
 speaker_channels: 2  # speaker sits on one side of the line-out; mono input is duplicated to L/R
 speaker_buffer_ms: 64   # aplay hardware buffer (lower = less delay, more risk of underrun)
 speaker_queue_ms: 3000  # TTS and other paced inputs: holds a 500 ms prebuffer and 2 s catch-up bursts; oldest dropped beyond
@@ -41,4 +42,4 @@ speaker_live_quiet_peak: 800  # live input: a frame quieter than this (peak of 3
 speaker_live_queue_ms: 288  # live queue cap: one 256 ms browser burst + one frame; lower only once Core sends smaller frames
 speaker_keep_alive: true  # feed silence while started: PCM and auto-switched amplifier stay on, no pre-roll delay
 speaker_preroll_ms: 300  # only with keep-alive off: silence before audio after a pause, so the amplifier is on in time
-# speaker_volume: 79     # optional 0-100 line-out volume applied on start (79 = 0 dB); set_volume changes it live
+# speaker_volume: 100    # optional 0-100 volume applied on start (100 = 0 dB, full level); set_volume changes it live

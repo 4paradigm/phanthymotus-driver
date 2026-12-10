@@ -9,8 +9,10 @@ audio.py, unitree): ALSA `arecord` / `aplay`, 16 kHz mono S16_LE, 32 ms frames
 * Speaker: the Orin onboard codec (card `APE`, CVB-RT) line-out drives the
   amplifier, which `audio-amp.service` switches on while ALSA playback runs.
   The line-out switch (`CVB-RT OUT`) is muted in the factory state, so it is
-  switched on only while the card plays and restored afterwards. Its playback
-  volume (0-39, 31 = 0 dB) is the card's `set_volume` / `get_volume`.
+  switched on only while the card plays and restored afterwards. The card's
+  `set_volume` / `get_volume` drive the DAC1 digital volume (`CVB-RT DAC1`, 0 dB
+  at 100), which is on the line-out path: LOUT mixes DAC L1/R1 directly, while the
+  `CVB-RT OUT` volume sits behind an OUT mixer whose inputs are all off.
 
 Latency: capture uses 32 ms ALSA periods, so each frame is published as soon as
 it is recorded. Playback keeps the PCM running with silence while the card is
@@ -302,10 +304,14 @@ class HeliosMic:
 
 
 class Amixer:
-    """Reads and sets one playback switch on an ALSA card."""
+    """Reads and sets the line-out playback switch and the speaker volume on an ALSA card.
 
-    def __init__(self, card, control, run=subprocess.run):
+    The volume is read and set on the perceptual (`-M`) scale, so 50 % sounds about half
+    as loud rather than being half of the raw register range."""
+
+    def __init__(self, card, control, volume_control=None, run=subprocess.run):
         self.card, self.control, self._run = card, control, run
+        self.volume_control = volume_control or control
 
     def get(self):
         result = self._run(["amixer", "-c", self.card, "sget", self.control],
@@ -321,22 +327,22 @@ class Amixer:
             raise RuntimeError(result.stderr.strip() or f"cannot set {self.control}")
 
     def get_volume(self):
-        """Playback volume as {volume: 0-100 %, volume_db}; amixer reports e.g. "Playback 31 [79%] [0.00dB]"."""
-        result = self._run(["amixer", "-c", self.card, "sget", self.control],
+        """Playback volume as {volume: 0-100 %, volume_db}; amixer reports e.g. "Playback 132 [50%] [-16.13dB]"."""
+        result = self._run(["amixer", "-M", "-c", self.card, "sget", self.volume_control],
                            capture_output=True, text=True, timeout=5)
         if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or f"cannot read {self.control}")
+            raise RuntimeError(result.stderr.strip() or f"cannot read {self.volume_control}")
         match = re.search(r"Playback \d+ \[(\d+)%\](?: \[(-?[\d.]+)dB\])?", result.stdout)
         if match is None:
-            raise RuntimeError(f"{self.control} reports no playback volume")
+            raise RuntimeError(f"{self.volume_control} reports no playback volume")
         db = float(match.group(2)) if match.group(2) is not None else None
         return {"volume": int(match.group(1)), "volume_db": db}
 
     def set_volume(self, percent):
-        result = self._run(["amixer", "-q", "-c", self.card, "sset", self.control, f"{percent}%"],
+        result = self._run(["amixer", "-q", "-M", "-c", self.card, "sset", self.volume_control, f"{percent}%"],
                            capture_output=True, text=True, timeout=5)
         if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or f"cannot set {self.control} volume")
+            raise RuntimeError(result.stderr.strip() or f"cannot set {self.volume_control} volume")
         return self.get_volume()
 
 
@@ -418,7 +424,8 @@ class HeliosSpeaker:
         self._last_write = None
         card = config.get("speaker_card", "APE")
         control = config.get("speaker_line_out_control", "CVB-RT OUT")
-        self._mixer = mixer if mixer is not None else (Amixer(card, control) if control else None)
+        volume_control = config.get("speaker_volume_control", "CVB-RT DAC1")
+        self._mixer = mixer if mixer is not None else (Amixer(card, control, volume_control) if control else None)
         self._ros = ros or RosAudio(ros2, "helios_speaker")
         self._popen = popen
         self._lock = threading.Lock()
@@ -455,7 +462,7 @@ class HeliosSpeaker:
                                     "get_volume": ([], "Read the speaker volume (0-100)"),
                                     "set_volume": (["volume"], "Set the speaker volume (0-100)")},
                                    {"volume": {"type": "integer", "minimum": 0, "maximum": 100,
-                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"}}),
+                                               "description": "Speaker volume 0-100 (codec DAC1 digital volume, perceptual scale; 100 = 0 dB, full level)"}}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
         # Speaker actions hold only the "mouth" channel, not every physical resource
         # (same as unitree/g1 and deep_robotics/s10_pro).
