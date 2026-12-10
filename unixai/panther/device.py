@@ -48,6 +48,7 @@ from contracts import (
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
+from collision import PantherCollision
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
@@ -197,6 +198,9 @@ class PantherDevice:
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
+        # Kinematic collision checker for arm/lifting cards (no mesh dependency).
+        self._collision_checker: PantherCollision | None = None
+        self._collision_enabled = bool(self._cfg.get("plugins", {}).get("collision", {}).get("enabled", True))
         # The live control URDF can have fixed lift and finger joints. Keep the
         # articulated display model separate from live motion validation.
         self._render_urdf, self._render_mimics = render_model(self._model_urdf)
@@ -928,6 +932,29 @@ class PantherDevice:
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
 
+    def _collision_checker(self) -> PantherCollision | None:
+        """Lazily build the kinematic collision checker from the live URDF.
+
+        Returns None when the collision gate is disabled in config.yaml.
+        """
+        if not self._collision_enabled:
+            return None
+        if self._collision_checker is None:
+            urdf_text = (Path(__file__).resolve().parent / "resource" / "panther.urdf").read_text(
+                encoding="utf-8")
+            self._collision_checker = PantherCollision(urdf_text)
+        return self._collision_checker
+
+    def _check_collision(self, joints: dict, lifting_m: float) -> list[dict] | None:
+        """Return collision violations for the given configuration, or None if clear."""
+        try:
+            checker = self._collision_checker()
+            if checker is None:
+                return None
+            return checker.check_state(joints, lifting_m)
+        except Exception:
+            return None
+
     def _ensure_motion_ready(self) -> None:
         status = self.robot_state()
         if not status["ready_for_motion"]:
@@ -1457,6 +1484,24 @@ class PantherDevice:
                 f"moving {math.degrees(distance):.1f} deg at no more than {max_speed:g} deg/s "
                 f"needs {duration:.1f} s, above max_duration_s {max_duration:g}; split the move"
             )
+        # Collision gate: check the target configuration before moving.
+        checker = self._collision_checker()
+        lifting_m = 0.0
+        lifting_msg, _ = self._get("lifting")
+        if lifting_msg is not None and lifting_msg.position:
+            lifting_m = float(lifting_msg.position[0])
+        merged: dict[str, float] = dict(current)
+        for arm_side, values in targets.items():
+            names = LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS
+            for name, value in zip(names, values):
+                merged[name] = float(value)
+        violations = self._check_collision(merged, lifting_m)
+        if violations:
+            raise RuntimeError(
+                f"arm move rejected: collision clearance violated; first violation(s):\n  "
+                + "\n  ".join(f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m < {checker.clearance:.4f} m"
+                              for v in violations[:3])
+            )
 
         with self._arm_lock:
             if self._arm_active:
@@ -1648,6 +1693,18 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
+        # Collision gate: check the target configuration before moving.
+        joint_msg, _ = self._get("joints")
+        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)} if joint_msg is not None else {}
+        violations = self._check_collision(current, position)
+        if violations:
+            checker = self._collision_checker()
+            raise RuntimeError(
+                f"lifting to {position:.3f} m rejected: collision clearance violated; "
+                f"first violation(s):\n  "
+                + "\n  ".join(f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m < {checker.clearance:.4f} m"
+                              for v in violations[:3])
+            )
         message = JointState()
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.name = [""]; message.position = [position]
