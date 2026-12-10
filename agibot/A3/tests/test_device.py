@@ -556,14 +556,14 @@ class ToolInventoryTests(unittest.TestCase):
             config["plugins"] = FULL_PLUGINS
             plugins, _ = build_bundle_plugins(config)
             names = {d["name"] for d in tool_definitions(plugins)}
-            for hidden in ("loco", "waist_control", "face_play"):
+            for hidden in ("loco", "waist_control"):
                 self.assertNotIn(hidden, names,
                                  f"{hidden} must be withheld without ros2_plugin_proto")
             nodes = next(iter(plugins.values())).nodes
             self.assertFalse(nodes.wrapper_available)
             self.assertTrue(nodes.locomotion_pub is None)
             self.assertTrue(nodes.waist_pub is None)
-            self.assertTrue(nodes.face_play_pub is None)
+            self.assertIn("face_play", names)
             # non-wrapper cards all still present
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
                          "motion_play", "tts", "skill_play"):
@@ -1107,6 +1107,20 @@ class CommandEncodingTests(unittest.TestCase):
             self.assertEqual(self.nodes._encode_pb(topic, payload), b"\x00\x01\xff")
         fill.assert_called_once_with(message, payload)
 
+    def test_face_play_remote_mqtt_frame(self):
+        try:
+            from aimdk.protocol.aim_master.am_channel_pb2 import HFAEmoction
+        except ImportError:
+            self.skipTest("AimDK wheel unavailable")
+        frame = device.FacePlayPlugin._mqtt_frame({
+            "header": {}, "e_path": "/smile.mp4", "e_id": -1, "repeat": -1,
+            "priority": 440, "is_stop": False,
+        })
+        self.assertEqual(frame[:4], b"\x02pb\x00")
+        command = HFAEmoction.FromString(frame[4:])
+        self.assertEqual((command.e_path, command.e_id, command.repeat, command.priority),
+                         ("/smile.mp4", -1, -1, 440))
+
     def test_loco_frame_round_trips_through_aimdk_protobuf(self):
         try:
             from aimdk.protocol.motion_control.motion.mc_motion_channel_pb2 import MotionControlLocomotionVelocityChannel
@@ -1160,6 +1174,15 @@ class RpcDispatchTests(unittest.TestCase):
                                json.dumps(payload).encode())
         encoder.start()
         self.addCleanup(encoder.stop)
+        face = find_plugin(self.plugins, "face_play")
+        self.face_messages = []
+        self.face_sender = Mock(side_effect=self.face_messages.append)
+        sender_patch = patch.object(face, "_send_mqtt", self.face_sender)
+        sender_patch.start()
+        self.addCleanup(sender_patch.stop)
+        frame = patch.object(face, "_mqtt_frame", side_effect=lambda payload: payload.copy())
+        frame.start()
+        self.addCleanup(frame.stop)
         self.addCleanup(find_plugin(self.plugins, "loco").stop)
         self.addCleanup(find_plugin(self.plugins, "mc_mode").stop)
         self.addCleanup(find_plugin(self.plugins, "motion_play").stop)
@@ -2244,28 +2267,26 @@ class RpcDispatchTests(unittest.TestCase):
         face = find_plugin(self.plugins, "face_play")
         self._face_library()
         face.dispatch("play", {"index": 1, "repeat": 1})
-        (play_msg,) = self.nodes.face_play_pub.published
-        play_payload = json.loads(b"".join(play_msg.data))
-        self.assertEqual((play_payload["e_path"], play_payload["e_id"]), (self.FACE_SMILE, 0))
+        (play_payload,) = self.face_messages
+        self.assertEqual((play_payload["e_path"], play_payload["e_id"]), (self.FACE_SMILE, -1))
         self.assertFalse(play_payload["is_stop"])
         face.dispatch("cancel", {})
-        cancel_msg = self.nodes.face_play_pub.published[-1]
-        cancel_payload = json.loads(b"".join(cancel_msg.data))
+        cancel_payload = self.face_messages[-1]
         self.assertTrue(cancel_payload["is_stop"])
 
-    def test_face_play_reports_missing_dds_subscriber(self):
+    def test_face_play_reports_mqtt_publish_failure(self):
         face = find_plugin(self.plugins, "face_play")
         self._face_library()
-        publisher = self.nodes.face_play_pub
-        publisher.matched_subscribers = 0
+        publisher = self.face_sender
+        publisher.side_effect = ConnectionError("broker unavailable")
         commands = [("play", {"index": 1, "repeat": 1}), ("cancel", {})]
         for action, args in commands:
             with self.subTest(action=action):
                 result = face.dispatch(action, args)
                 self.assertEqual(result["state"], "rejected")
-                self.assertEqual(result["code"], "NO_SUBSCRIBER")
-                self.assertEqual(result["topic"], publisher.topic_name)
-        self.assertEqual(publisher.published, [])
+                self.assertEqual(result["code"], "MQTT_PUBLISH_FAILED")
+                self.assertEqual(result["topic"], face.MQTT_TOPIC)
+        self.assertEqual(self.face_messages, [])
 
     def test_face_play_reports_estimated_completion_through_acp(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2283,7 +2304,7 @@ class RpcDispatchTests(unittest.TestCase):
             face.response_sent(accepted["action_id"])
             self.assertAlmostEqual(timer_class.call_args.args[0], 2.5, delta=0.25)
             timer_class.return_value.start.assert_called_once_with()
-            self.assertEqual(len(self.nodes.face_play_pub.published), 1)
+            self.assertEqual(len(self.face_messages), 1)
             notify.assert_not_called()
             callback = timer_class.call_args.args[1]
             callback_args = timer_class.call_args.kwargs["args"]
@@ -2302,13 +2323,13 @@ class RpcDispatchTests(unittest.TestCase):
         with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
             playing = face.dispatch("play", {"index": 1, "repeat": 1})
             face.response_sent(playing["action_id"])
-            publisher = self.nodes.face_play_pub
-            publisher.matched_subscribers = 0
-            self.assertEqual(face.dispatch("cancel", {})["code"], "NO_SUBSCRIBER")
+            publisher = self.face_sender
+            publisher.side_effect = ConnectionError("broker unavailable")
+            self.assertEqual(face.dispatch("cancel", {})["code"], "MQTT_PUBLISH_FAILED")
             timer_class.return_value.cancel.assert_not_called()
             notify.assert_not_called()
 
-            publisher.matched_subscribers = 1
+            publisher.side_effect = self.face_messages.append
             cancelled = face.dispatch("cancel", {})
             self.assertEqual(cancelled["state"], "published")
             self.assertEqual(cancelled["cancelled_action_id"], playing["action_id"])
@@ -2373,7 +2394,7 @@ class RpcDispatchTests(unittest.TestCase):
         playing = face.dispatch("play", {"index": 1, "repeat": 1})
         face.response_failed(playing["action_id"])
         self.assertIsNone(face._active_play)
-        play_msg, stop_msg = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
+        play_msg, stop_msg = self.face_messages
         self.assertFalse(play_msg["is_stop"])
         self.assertTrue(stop_msg["is_stop"])
 
@@ -2415,9 +2436,9 @@ class RpcDispatchTests(unittest.TestCase):
         looping = bundle.dispatch("face_play", {"action": "play", "index": "1"})
         self.assertEqual((by_index["state"], by_index["duration_ms"]), ("playing", 2000))
         self.assertEqual((looping["state"], looping["expression"]["index"]), ("looping", 1))
-        play_msgs = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
+        play_msgs = self.face_messages
         self.assertEqual([(msg["e_path"], msg["repeat"], msg["is_stop"]) for msg in play_msgs],
-                         [(path, 2, False), ("", 0, True), (path, 0, False)])
+                         [(path, 2, False), ("", 0, True), (path, -1, False)])
 
     def test_face_play_rejects_unresolvable_selection(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2439,7 +2460,7 @@ class RpcDispatchTests(unittest.TestCase):
                            ({"index": 1, "repeat": 2}, "DURATION_TOO_LONG")]:
             with self.subTest(args=args):
                 self.assertEqual(face.dispatch("play", args)["code"], code)
-        self.assertEqual(self.nodes.face_play_pub.published, [])
+        self.assertEqual(self.face_messages, [])
 
         # Null optional fields fall back to defaults. A loop needs no duration and
         # is not bounded by the ACP timeout.
@@ -2449,9 +2470,9 @@ class RpcDispatchTests(unittest.TestCase):
 
         self.transport.responses["ResourceService"] = {"header": {"code": "1"}}
         face.dispatch("cancel", {})
-        published = len(self.nodes.face_play_pub.published)
+        published = len(self.face_messages)
         self.assertEqual(face.dispatch("play", {"index": 1})["code"], "NOT_READY")
-        self.assertEqual(len(self.nodes.face_play_pub.published), published)
+        self.assertEqual(len(self.face_messages), published)
 
     def test_face_play_loops_on_the_device_until_replaced_or_cancelled(self):
         face = find_plugin(self.plugins, "face_play")
@@ -2469,23 +2490,23 @@ class RpcDispatchTests(unittest.TestCase):
             timer_class.assert_not_called()
             notify.assert_not_called()
 
-        published = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
+        published = self.face_messages
         self.assertEqual([(msg["e_path"], msg["is_stop"], msg["repeat"]) for msg in published],
-                         [(self.FACE_SMILE, False, 0), ("", True, 0),
-                          (self.FACE_BLINK, False, 0), ("", True, 0)])
+                         [(self.FACE_SMILE, False, -1), ("", True, 0),
+                          (self.FACE_BLINK, False, -1), ("", True, 0)])
 
     def test_face_play_keeps_tracking_a_loop_whose_stop_was_rejected(self):
         face = find_plugin(self.plugins, "face_play")
         self._face_library()
         self.assertEqual(face.dispatch("play", {"index": 1})["state"], "looping")
-        publisher = self.nodes.face_play_pub
-        publisher.matched_subscribers = 0
-        self.assertEqual(face.dispatch("cancel", {})["code"], "NO_SUBSCRIBER")
+        publisher = self.face_sender
+        publisher.side_effect = ConnectionError("broker unavailable")
+        self.assertEqual(face.dispatch("cancel", {})["code"], "MQTT_PUBLISH_FAILED")
         self.assertIsInstance(face._active_play, device._FaceLoop)
-        publisher.matched_subscribers = 1
+        publisher.side_effect = self.face_messages.append
         face.stop()
         self.assertIsNone(face._active_play)
-        stop_msg = json.loads(b"".join(publisher.published[-1].data))
+        stop_msg = self.face_messages[-1]
         self.assertTrue(stop_msg["is_stop"])
 
     def test_face_play_replacement_keeps_pending_acp_for_original_action(self):

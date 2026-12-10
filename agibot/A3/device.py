@@ -969,11 +969,6 @@ class A3Nodes:
                 })
             except (ImportError, AttributeError):
                 pass
-            try:
-                from aimdk.protocol.aim_master import am_channel_pb2
-                self._pb.setdefault("commands", {})["HFAEmoction"] = am_channel_pb2.HFAEmoction
-            except (ImportError, AttributeError):
-                pass
         # ProcessedAudioOutput is optional across A3 SDK wheel revisions. It
         # must never disable the independent BMS/emergency decoders.
         if self._pb is not None:
@@ -1039,14 +1034,10 @@ class A3Nodes:
                 self._wrapper_msg_type, "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel", 10)
             self.waist_pub = self.robot.create_publisher(
                 self._wrapper_msg_type, "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel", 10)
-            self.face_play_pub = self.robot.create_publisher(
-                self._wrapper_msg_type,
-                "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction", 10)
         else:
             self.locomotion_pub = None
             self.waist_pub = None
-            self.face_play_pub = None
-            print("[warn] ros2_plugin_proto not importable — loco/waist_control/face_play "
+            print("[warn] ros2_plugin_proto not importable — loco/waist_control "
                   "command publishers withheld (install the AimDK dev-kit prebuilt)")
         self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
@@ -1523,7 +1514,6 @@ class A3Nodes:
     _PB_TOPIC_MESSAGES = {
         "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel": "MotionControlLocomotionVelocityChannel",
         "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel": "MotionControlMoveWaistChannel",
-        "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction": "HFAEmoction",
     }
 
     def _encode_pb(self, topic, proto_dict):
@@ -4512,12 +4502,12 @@ class _FaceLoop:
 class FacePlayPlugin:
     """face_play 卡片：表情播放 + 表情资源列表。
 
-    对应 /skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction 话题
-    （RosMsgWrapper + HFAEmoction）+ HDU
+    对应遥控器 MQTT /aimmaster/face/play（AimRT 封装的 HFAEmoction）+ HDU
     ResourceService/GetResourceList（emoticon 类）。is_stop=true 可取消所有
     正在播放的表情（此场景其余字段可空）。
     """
 
+    MQTT_TOPIC = "/channel/%2Faimmaster%2Fface%2Fplay/pb%3Aaimdk.protocol.HFAEmoction"
     PLAY_TIMEOUT_S = 600
 
     def __init__(self, nodes):
@@ -4679,7 +4669,7 @@ class FacePlayPlugin:
         self._cancel("driver_stopped", only_if_active=True)
 
     def _publish_stop(self):
-        return self._publish({"header": create_header(), "e_path": "", "e_id": 0,
+        return self._publish({"header": create_header(), "e_path": "", "e_id": -1,
                               "repeat": 0, "priority": 440, "is_stop": True})
 
     def _cancel(self, reason, *, only_if_active=False):
@@ -4696,17 +4686,55 @@ class FacePlayPlugin:
             result["cancelled_action_id"] = action_id
         return result
 
+    @staticmethod
+    def _mqtt_frame(payload):
+        from aimdk.protocol.aim_master.am_channel_pb2 import HFAEmoction
+
+        message = HFAEmoction()
+        _fill_protobuf(message.header, payload["header"])
+        message.e_path = payload["e_path"]
+        message.e_id = payload["e_id"]
+        message.repeat = payload["repeat"]
+        message.priority = payload["priority"]
+        message.is_stop = payload["is_stop"]
+        # AimRT channel envelope: length-prefixed "pb", zero context pairs, then protobuf.
+        return b"\x02pb\x00" + message.SerializeToString()
+
+    def _send_mqtt(self, frame):
+        import paho.mqtt.client as mqtt
+
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        client.connect_timeout = 3.0
+
+        def poll(deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MQTT broker acknowledgment timed out")
+            rc = client.loop(timeout=min(remaining, 0.25))
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(mqtt.error_string(rc))
+
+        try:
+            client.connect(self.nodes.rpc.mdu_port, 1883)
+            deadline = time.monotonic() + 3.0
+            while not client.is_connected():
+                poll(deadline)
+            receipt = client.publish(self.MQTT_TOPIC, frame, qos=1, retain=False)
+            if receipt.rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(mqtt.error_string(receipt.rc))
+            while not receipt.is_published():
+                poll(deadline)
+        finally:
+            client.disconnect()
+
     def _publish(self, payload):
-        publisher = self.nodes.face_play_pub
-        if publisher is None:
-            return _rejected("NOT_READY", "表情 ROS 2 发布器未创建，请检查 ros2_plugin_proto")
-        if publisher.get_subscription_count() == 0:
-            return _rejected(
-                "NO_SUBSCRIBER", "A3 表情播放话题没有匹配的 ROS 2 订阅者",
-                "检查 MDU skillpilot 的 /skill/pilot/face/play 是否启用了 ros2，并确认 DDS 域和网络",
-                topic=publisher.topic_name,
-            )
-        self.nodes.publish_wrapper("face_play_pub", payload)
+        try:
+            self._send_mqtt(self._mqtt_frame(payload))
+        except ImportError as exc:
+            return _rejected("NOT_READY", f"表情 MQTT 依赖未就绪: {exc}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _rejected("MQTT_PUBLISH_FAILED", f"未能确认表情 MQTT 发布: {exc}",
+                             topic=self.MQTT_TOPIC)
 
     def dispatch(self, action, args):
         if action == "start":
@@ -4750,9 +4778,8 @@ class FacePlayPlugin:
             payload = {
                 "header": create_header(),
                 "e_path": expression["e_path"],
-                "e_id": 0,
-                # repeat=0 makes the device loop the clip seamlessly until is_stop.
-                "repeat": repeat,
+                "e_id": -1,
+                "repeat": repeat or -1,
                 "priority": 440,
                 "is_stop": False,
             }
@@ -4769,7 +4796,7 @@ class FacePlayPlugin:
                     # No action_id keeps the loop outside the ACP barrier, so the
                     # agent can keep using other tools while the face plays.
                     self._active_play = _FaceLoop(selected)
-                    return {"state": "looping", "expression": selected, **payload}
+                    return {"state": "looping", "expression": selected, **payload, "repeat": repeat}
                 action_id = f"face_play_{uuid4().hex[:8]}"
                 timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
                 detail = {"expression": selected, "e_path": payload["e_path"],
@@ -6348,7 +6375,7 @@ def build_plugins(config, namespace, ros2):
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
-    without audio access). loco/waist_control/face_play need ros2_plugin_proto
+    without audio access). loco/waist_control need ros2_plugin_proto
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
     entirely when it is not importable.
     """
@@ -6410,7 +6437,7 @@ def build_plugins(config, namespace, ros2):
             # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
             print(f"[vision_capture] disabled: camera stream {stream} not selected",
                   flush=True)
-    # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
+    # loco/waist_control publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
@@ -6444,7 +6471,7 @@ def build_plugins(config, namespace, ros2):
         plugins["interaction"] = InteractionPlugin(nodes)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
-    if enabled("face_play") and wrapper_cmds:
+    if enabled("face_play"):
         plugins["face_play"] = FacePlayPlugin(nodes)
     if enabled("skill_play"):
         plugins["skill_play"] = SkillPlayPlugin(nodes)
