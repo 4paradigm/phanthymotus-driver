@@ -169,6 +169,7 @@ class TeleopForwarder:
         self._instance_id = None
         self._input_identity = None
         self._input_sequence = -1
+        self._handled_requests = {}
 
     def sync_mode(self):
         """以卡片 config 的 mode 为唯一真相源，显式覆盖值不一致则拒绝。"""
@@ -251,22 +252,32 @@ class TeleopForwarder:
     def handle_operation(self, value):
         self.operations += 1
         action = value.get("action")
+        request_id = value.get("request_id")
+        if request_id and request_id in self._handled_requests:
+            # 重复 DDS 投递不重跑 lifecycle 动作
+            return self._handled_requests[request_id]
         if action == "begin":
-            self.started = True
-            self.calibrated = False
-            return self._call_card("start")
-        if action == "calibrate":
-            frame = self._pending_frame or value
-            result = self._call_card("calibrate", frame)
-            self.calibrated = True
-            return result
-        if action in ("finish", "stop"):
+            result = self._call_card("start")
+            if result.get("ok"):
+                self.started = True
+                self.calibrated = False
+        elif action == "calibrate":
+            # 校准必须基于已缓存的真实输入帧，operation 本身不是 pose
+            if self._pending_frame is None:
+                raise ValueError("no_pending_input_for_calibration")
+            result = self._call_card("calibrate", self._pending_frame)
+            if result.get("ok"):
+                self.calibrated = True
+        elif action in ("finish", "stop"):
             result = self._call_card("stop")
             self.started = False
             self.calibrated = False
             self._pending_frame = None
-            return result
-        return {"ignored_operation": action}
+        else:
+            result = {"ignored_operation": action}
+        if request_id:
+            self._handled_requests[request_id] = result
+        return result
 
     def handle_input(self, value):
         self.inputs += 1
@@ -276,12 +287,16 @@ class TeleopForwarder:
             if self._mode == "live":
                 # live：只缓存，等显式 begin，不自动建立会话。
                 return {"waiting_begin": True}
-            self._call_card("start")
+            result = self._call_card("start")
+            if not result.get("ok"):
+                return result
             self.started = True
         if not self.calibrated:
             if self._auto_calibrate:
-                self.calibrated = True
-                return self._call_card("calibrate", stamped)
+                result = self._call_card("calibrate", stamped)
+                if result.get("ok"):
+                    self.calibrated = True
+                return result
             # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
         return self._call_card("submit_frame", stamped)

@@ -44,6 +44,17 @@ class MockMcp:
         return {"ok": True, "echo": arguments.get("action")}
 
 
+class ScriptedMcp:
+    def __init__(self, responses):
+        self._responses = responses
+        self.calls = []
+
+    def call_tool(self, name, arguments):
+        action = arguments.get("action")
+        self.calls.append((name, action))
+        return self._responses.get(action, {"ok": True})
+
+
 def pose(tracked=True, controller=False):
     p = {"tracked": tracked}
     if tracked:
@@ -70,14 +81,14 @@ def make_frame(seq, now, *, clock_id="boot-1"):
     }
 
 
-def make_operation(action, now):
+def make_operation(action, now, request_id="req-1"):
     return {
         "schema": COMMAND_SCHEMA, "kind": "operation",
         "instance_id": "vr_1", "device_id": "pico-device",
         "clock_id": "boot-1", "sequence": 100,
         "connection_epoch": 10, "space_epoch": 20,
         "received_monotonic_ns": now,
-        "request_id": "req-1", "action": action,
+        "request_id": request_id, "action": action,
         "expires_monotonic_ns": now + 1_000_000_000,
     }
 
@@ -181,7 +192,7 @@ def t_live_explicit():
     fwd.handle_message(make_frame(1, CLOCK[0]))
     assert not fwd.calibrated
     CLOCK[0] += 33_000_000
-    fwd.handle_message(make_operation("calibrate", CLOCK[0]))
+    fwd.handle_message(make_operation("calibrate", CLOCK[0], "req-2"))
     assert fwd.calibrated
     assert ("teleop_control", "calibrate") in mcp.calls
 
@@ -331,6 +342,48 @@ def t_ik_unsolved_rejected():
     assert r.get("code") == "IK_UNSOLVED", r
 
 
+# 失败 start 不推进会话
+def t_failed_start():
+    mcp = ScriptedMcp({"start": {"ok": False, "code": "X"}})
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    r = fwd.handle_input(make_frame(1, 1_000_000_000))
+    assert fwd.started is False and r.get("ok") is False
+
+
+# 失败 calibrate 不标记已校准
+def t_failed_calibrate():
+    mcp = ScriptedMcp(
+        {"start": {"ok": True},
+         "calibrate": {"ok": False, "code": "JOINT_STATE_UNAVAILABLE"}})
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_input(make_frame(1, 1_000_000_000))
+    assert fwd.started is True and fwd.calibrated is False
+
+
+# 无 pending 输入时 calibrate 拒绝
+def t_calibrate_no_pending():
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                          clock_id="boot-1", clock=fake_clock)
+    try:
+        fwd.handle_operation(make_operation("calibrate", 1_000_000_000))
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+
+
+# 同 request_id 重复投递不重跑
+def t_operation_dedup():
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                          clock_id="boot-1", clock=fake_clock)
+    op = make_operation("begin", 1_000_000_000)
+    fwd.handle_operation(op)
+    before = len(mcp.calls)
+    fwd.handle_operation(op)
+    assert len(mcp.calls) == before
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -349,6 +402,10 @@ CASES = [
     ("看门狗 hold 与升级", t_watchdog),
     ("stand-down 后可恢复", t_recover_after_standdown),
     ("IK 残差超差拒绝", t_ik_unsolved_rejected),
+    ("失败 start 不推进", t_failed_start),
+    ("失败校准不推进", t_failed_calibrate),
+    ("无输入校准拒绝", t_calibrate_no_pending),
+    ("operation 重复去重", t_operation_dedup),
 ]
 
 for name, fn in CASES:

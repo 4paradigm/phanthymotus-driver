@@ -531,6 +531,9 @@ class Plugin:
                 result["reason"] = outcome.reason
                 result["published"] = outcome.applied
                 if outcome.applied:
+                    if self._watchdog_held:
+                        # 显式通告控制已恢复，而不仅靠 info 标志
+                        result["announcement"] = "control_resumed"
                     # 新鲜帧成功：自动恢复，清除 stand-down/hold 标记。
                     self._escalated = False
                     self._watchdog_held = False
