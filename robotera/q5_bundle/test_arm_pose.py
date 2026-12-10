@@ -417,6 +417,26 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "TRACKING_LOST")
         self.assertFalse(self.mpc.commands)
 
+    def test_steady_state_joint_lag_does_not_stall_the_stream(self):
+        card = self.start_card(hardware_enable=True)
+        baseline = self.mpc.feedback(1)
+        names = arm_pose._arm_joint_names("right")
+        stationary = {name: START_JOINTS[name] for name in arm_pose.FIXED_BODY_JOINTS}
+        # The robot tripped on max_joint_gap_rad=0.0150023 against the old 0.015
+        # gate: one planned step plus a 2.3 urad steady-state error behind it.
+        measured = {name: START_JOINTS[name] - 0.0000023 for name in names}
+        point = arm_pose.Waypoint(START_POSITION, (),
+                                  tuple(START_JOINTS[name] + 0.015 for name in names))
+        tracking = {"start_m": START_POSITION, "published_frames": 0}
+        published = []
+        card._router.publish.side_effect = lambda positions: published.append(positions) or True
+        with (patch.object(card, "_joint_feedback", return_value={**measured, **stationary}),
+              patch.object(card, "_feedback", return_value=(baseline, time.monotonic(), (1, 1, 1)))):
+            card._send(baseline, "right_pose", names, stationary, point, tracking,
+                       deadline=time.monotonic() + 5.0)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(set(published[0]), set(names))
+
     def test_idle_vendor_body_publisher_is_reported_but_not_blocking(self):
         # The Q5 stack keeps mpc_policy_node registered on the body command topic
         # while MPC is stopped; it sends nothing, so it must not block motion.

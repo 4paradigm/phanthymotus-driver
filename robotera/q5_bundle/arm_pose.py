@@ -669,7 +669,13 @@ class Plugin:
             actual = _xyz(actual_pose)
             gap = math.dist(actual, waypoint.position)
             joint_gap = max(abs(positions[name] - joints[name]) for name in names)
-            joint_limit = min(self._joint_speed / self._rate, MAX_JOINT_TRACKING_GAP_RAD)
+            # One planned step plus a lag allowance. Equalling the step budget made
+            # the gate require zero tracking error, so a 2.3 urad steady-state lag
+            # with the arm sitting exactly on the last published point stalled the
+            # stream until TRACKING_LOST. The Cartesian gate below still caps how far
+            # ahead the stream may run, so this only tolerates lag.
+            joint_limit = min(self._joint_speed / self._rate + MAX_JOINT_TRACKING_GAP_RAD,
+                              MAX_JOINT_TRACKING_GAP_RAD * 2)
             if now >= tracking_deadline:
                 details = {
                     **tracking,
