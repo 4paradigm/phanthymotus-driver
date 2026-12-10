@@ -94,7 +94,7 @@ def _publish_core(profile, domain, lanes, stop, ready):
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     from common import logsafe
-    logsafe.install()
+    logsafe.install(check_fd=False)
 
     import rclpy
     from rclpy.node import Node

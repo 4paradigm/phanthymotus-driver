@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
@@ -35,7 +36,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(profile, env["FASTRTPS_DEFAULT_PROFILES_FILE"])
         self.assertEqual(profile, env["M20_CORE_FASTDDS_PROFILE"])
         self.assertEqual("42", env["ROS_DOMAIN_ID"])
-        self.assertEqual("${M20_MODEL_VARIANT:-pro}", env["M20_MODEL_VARIANT"])
+        self.assertEqual("${M20_MODEL_VARIANT:-standard}", env["M20_MODEL_VARIANT"])
         self.assertEqual("local", svc["logging"]["driver"])
         self.assertEqual({"max-size": "10m", "max-file": "3"}, svc["logging"]["options"])
         docker = (DRIVER / "Dockerfile").read_text()
@@ -110,17 +111,65 @@ class DeploymentTest(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {
             "FASTRTPS_DEFAULT_PROFILES_FILE": "robot-dds.xml",
             "ROS_DISCOVERY_SERVER": "10.21.31.103:11811",
-        }, clear=True), patch.object(logsafe, "install"):
+        }, clear=True), patch.object(logsafe, "install") as install:
             _publish_core(profile, 42, [(pending, "/test/imu", "std_msgs/msg/String", 20)], stop, ready)
             self.assertEqual(profile, os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
             self.assertEqual("42", os.environ["ROS_DOMAIN_ID"])
             self.assertNotIn("ROS_DISCOVERY_SERVER", os.environ)
+        install.assert_called_once_with(check_fd=False)
         rclpy.init.assert_called_once_with(domain_id=42)
         node.create_publisher.assert_called_once_with(message_type, "/test/imu", 20)
         node.create_publisher.return_value.publish.assert_called_once_with(message)
         ready.set.assert_called_once()
         node.destroy_node.assert_called_once()
         rclpy.shutdown.assert_called_once()
+
+    def test_close_releases_core_bridge_worker_and_queues(self):
+        from device import M20Nodes
+        from domain_bridge import CoreBridge
+        from unittest.mock import call
+
+        for worker_stuck in (False, True):
+            with self.subTest(worker_stuck=worker_stuck):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "dds-local.xml"
+                    path.write_text("<dds/>")
+                    bridge = CoreBridge(path, 42, None)
+                    worker = Mock()
+                    worker.is_alive.return_value = worker_stuck
+                    bridge._worker = worker
+                    queues = [Mock(), Mock()]
+                    bridge._lanes = [(q, "/test/imu", "std_msgs/msg/String", 20)
+                                     for q in queues]
+                    nodes = object.__new__(M20Nodes)
+                    nodes._closed = False
+                    nodes.stop_velocity = Mock()
+                    nodes._motion_condition = threading.Condition()
+                    nodes._motion_thread = Mock()
+                    nodes._motion_thread.is_alive.return_value = True
+                    nodes.native = Mock()
+                    nodes.robot = Mock()
+                    nodes.core = bridge
+
+                    nodes.close()
+                    nodes.close()
+
+                    self.assertTrue(nodes._closed)
+                    self.assertTrue(nodes._motion_shutdown)
+                    self.assertTrue(bridge._stop.is_set())
+                    nodes.stop_velocity.assert_called_once_with(reason="driver_shutdown")
+                    nodes._motion_thread.join.assert_called_once_with(timeout=1.0)
+                    nodes.native.close.assert_called_once_with()
+                    nodes.robot.destroy_node.assert_called_once_with()
+                    if worker_stuck:
+                        worker.terminate.assert_called_once_with()
+                        self.assertEqual([call(timeout=2), call(timeout=1)], worker.join.call_args_list)
+                    else:
+                        worker.terminate.assert_not_called()
+                        worker.join.assert_called_once_with(timeout=2)
+                    for pending in queues:
+                        pending.cancel_join_thread.assert_called_once_with()
+                        pending.close.assert_called_once_with()
 
     def test_bridge_rejects_non_core_domain(self):
         from domain_bridge import CoreBridge
