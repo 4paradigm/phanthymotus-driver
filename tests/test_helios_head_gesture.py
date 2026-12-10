@@ -475,8 +475,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 @pytest.mark.parametrize("host,ca_file,tls_mode,check_hostname", [
     ("127.0.0.1", None, ssl.CERT_NONE, False),
     ("localhost", "core-ca.pem", ssl.CERT_REQUIRED, False),
-    ("core.example", None, ssl.CERT_REQUIRED, True),
-    ("core.example", "core-ca.pem", ssl.CERT_REQUIRED, True),
+    ("helios-core", None, ssl.CERT_NONE, False),
+    ("core.example", "core-ca.pem", ssl.CERT_REQUIRED, False),
 ])
 def test_completion_retries_until_core_acknowledges_the_same_action(
     monkeypatch, host, ca_file, tls_mode, check_hostname,
@@ -569,5 +569,10 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     assert "failed for head_gesture_test" in log and reason in log
 
     assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
+    assert driver.dispatch("info", {}) == {
+        "state": "ready", "motion_enabled": True, "completion_failed": True,
+    }
     assert driver.dispatch("stop", {}) == {"state": "idle"}
+    assert driver.dispatch("start", {}) == {"state": "ready", "motion_enabled": True}
+    assert driver.dispatch("info", {})["completion_failed"] is False
     execute.assert_awaited_once()

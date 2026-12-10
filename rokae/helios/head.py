@@ -63,11 +63,10 @@ async def notify_completion(action_id, status, result):
     if endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback):
         raise RuntimeError("Agent Core completion requires HTTPS outside loopback")
     context = ssl.create_default_context(cafile=ca_file)
-    if loopback:
-        # The local Core certificate can omit SAN. Keep CA verification when configured.
-        context.check_hostname = False
-        if not ca_file:
-            context.verify_mode = ssl.CERT_NONE
+    # Agent Core uses a self-signed certificate without SAN (README_dev.md § ACP).
+    context.check_hostname = False
+    if not ca_file:
+        context.verify_mode = ssl.CERT_NONE
     payload = {"action_id": action_id, "status": status, "result": result,
                "tool": HeliosHead.PREFIX, "ts": time.time()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
@@ -323,15 +322,22 @@ class HeliosHead:
         self.motion_enabled = DEFAULT_HEAD_CONTROL_ENABLED
         self.lock = threading.Lock()
         self.cancelled = None
+        self.worker = None
         self.completion_failed = False
 
     def start(self):
         pass
 
-    def stop(self):
+    def _request_cancel(self):
         with self.lock:
             if self.cancelled is not None:
                 self.cancelled.set()
+            return self.worker
+
+    def stop(self):
+        worker = self._request_cancel()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=5.0)
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)
@@ -402,7 +408,17 @@ class HeliosHead:
     def dispatch(self, action, args):
         if action == "start":
             with self.lock:
+                if self.cancelled is None:
+                    self.completion_failed = False
                 return {"state": "ready", "motion_enabled": self.motion_enabled}
+        if action == "info":
+            with self.lock:
+                state = "running" if self.cancelled is not None else "ready"
+                return {
+                    "state": state,
+                    "motion_enabled": self.motion_enabled,
+                    "completion_failed": self.completion_failed,
+                }
         if action == "config":
             selection = args.get("head_control")
             if selection not in (None, "disabled", "enabled"):
@@ -414,10 +430,10 @@ class HeliosHead:
                         self.cancelled.set()
                 return {"state": "configured", "motion_enabled": self.motion_enabled}
         if action == "stop":
-            self.stop()
+            self._request_cancel()
             return {"state": "idle"}
         if action == "cancel":
-            self.stop()
+            self._request_cancel()
             return {"state": "cancel_requested"}
         if action not in MOTION_ACTION_PARAMS:
             return {"error": "未知头部动作"}
@@ -462,10 +478,12 @@ class HeliosHead:
                 name="helios-head-gesture", daemon=True,
             )
             self.cancelled = cancelled
+            self.worker = worker
             try:
                 worker.start()
             except RuntimeError:
                 self.cancelled = None
+                self.worker = None
                 return {"error": "Could not start head action worker"}
         return {"state": "running", "action_id": action_id, **result}
 
@@ -500,6 +518,7 @@ class HeliosHead:
             with self.lock:
                 self.completion_failed = completion_failed
                 self.cancelled = None
+                self.worker = None
 
     @staticmethod
     def build_waypoints(action, values):

@@ -367,7 +367,8 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时：
+姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时
+（速度标定只在仅腿部行走上做过，全身行走 `workmode 3` 下同样拒绝）：
 启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
@@ -447,8 +448,25 @@ playback, use `action_recording.stop_playback`; it is accepted only from
 play-teach mode and confirms the return to walking.
 
 `finish_and_save_recording` maps to the supported `SAVETEACH` command. The
-vendor-deprecated `ENDTEACH` command and unavailable `RUN` command remain
-unexposed.
+vendor-deprecated `ENDTEACH` command remains unexposed.
+
+### Walking mode: `loco.walking_mode`
+
+`walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
+`whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
+sends. It switches only between the two walking modes, stops any running move
+first, waits for every joint to stay below 0.5 rad/s for 0.3 s (refusing without
+sending anything if the legs have not settled within 3 s), and reports the
+workmode observed within 3 s. A preset or teaching
+action started from whole-body walking returns to workmode 2 first.
+
+`loco.move`, `loco_relative_move` and the rotation accept either walking mode.
+Velocity frames carry `RUN` in workmode 3 and `DEFAULT` in workmode 2, and a
+move or rotation ends with an error if the mode changes under it. Whole-body
+walking needs forward input `vx >= 0.9` to start stepping. Target moves use
+the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
+whole-body row was measured on one robot and brakes 0.33 m early, so its
+targets must be longer than that. `loco_servo` stays lower-body only.
 
 ## `speaker`
 
