@@ -12,6 +12,8 @@
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
+| `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
+| `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
@@ -135,6 +137,10 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 位姿优先使用激光定位（状态正常且置信度 ≥ 0.5）：初始化在原有 3 s 窗口内等待健康激光反馈，窗口结束仍不可用才回退到轮式里程计；一次动作内不切换来源。反馈超过 0.3 s 未更新、整车异常、5 s 无进展或超时都会停车并返回 `error`。相邻两帧位姿相差超过 20 cm 或 10° 视为跳变：该来源在本次动作内不再采用，停车并返回 `feedback_jump`，不会把跳变后的位姿当作新基准；置信度不足的帧只丢弃当前位姿，之后的帧仍与最后一帧正常位姿比较。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。反馈误差不是卷尺测量误差，尤其回退到轮式里程计时，需要同时记录实测距离和角度。
 
 每次动作在已有 SDK 的 Python 3.12 子进程中执行，连接与获取控速都计入时间预算。通过 `nav.set_third_speed_ctrl` 获取控速（被拒时每 0.5 s 重试，最长约 8 s，每次被拒连同当时的底盘异常码写入日志，仍失败才返回 `speed control not acquired` 和 `acquire_refusals`）后按 50 Hz 目标周期下发速度（周期包含 RPC 耗时，不在调用后另加完整 20 ms），结束时发送零速并释放控速；父进程另设超时兜底。结果经专用管道返回，stdout/stderr 原样留给容器日志，Python 输出经 `common.logsafe` 保持整行。每段逼近和最终结果各写一行 `[loco_relative_move pid=…]` 日志，运动中每 0.5 s 另写一行 `drive`：`kind` 区分平移/转向，`left` 和 `observed` 分别是剩余量及观测速度（平移用 m、m/s，转向用 rad、rad/s），`vx/vy/wz` 是下发速度，`send_ms/gap_ms` 是 RPC 耗时与相邻调用间隔。结果包含 `max_command_gap_s`，用于区分速度指令与通信间隙造成的停顿。巡航上限由 `relative_max_linear_m_s`（默认 0.3）和 `relative_max_angular_deg_s`（默认 30）设置，必须是大于 0 的有限数；纠偏的合成速度和低速接近也遵守上限。
+
+## 麦克风与扬声器
+
+与 deep_robotics/s10_pro、unitree 的 `mic` / `speaker` 同一契约：ALSA `arecord` / `aplay`，16 kHz 单声道 S16_LE，每帧 512 样本（32 ms），`audio_msgs/msg/AudioChunk`、`format = "audio/pcm-16k"`。麦克风为科大讯飞 AIUI USB 阵列（`plughw:CARD=AIUIUSBMC`，8 声道），发布 `mic_channel` 指定的一路；扬声器经 Orin 板载声卡（`plughw:CARD=APE`）线路输出与自动功放播放，播放期间打开出厂静音的 `CVB-RT OUT`，停止后恢复；喇叭只接在线路输出一侧，单声道输入会复制成左右双声道再播放（现场 A/B 实测单声道无声）。卡片启动时才打开设备。详见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md)。
 
 ## 画布与 Core 前端
 

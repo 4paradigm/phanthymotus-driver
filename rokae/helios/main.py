@@ -22,6 +22,7 @@ from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
+from .audio import HeliosMic, HeliosSpeaker
 
 
 def main():
@@ -49,7 +50,9 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
-               ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate)]
+               ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
+               HeliosMic(config, namespace, ros2),
+               HeliosSpeaker(config, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
