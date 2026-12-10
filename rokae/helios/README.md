@@ -34,7 +34,7 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动�
 
 就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
 
-本实现已离线验证，尚未在真机验证。现场应确认当前 HMI 会话可执行选定分区的续跑和 `plan/cancel`，以及接受取消后不再保留原队列。真实协议拒绝时不得将卡片结果记为停止成功。
+`arm_control` 已通过 Helios-2.1 真机画布验证。验证状态见 [VALIDATION.md](VALIDATION.md)。
 
 ### 默认原生 SDK 运动通道
 
@@ -180,6 +180,6 @@ python scripts/check_service_yml.py rokae/helios
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
+正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
