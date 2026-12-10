@@ -31,6 +31,7 @@ from body_command import get_router
 from common.control import SCHEMA, ControlSink, parse_descriptor
 from common.teleop_contract import validate_input
 from control_contract import q5_is_control_ready
+from q5_acp import notify as _acp_notify
 from source_auth import SourceAuthenticator
 
 CARD = "teleop_control"
@@ -50,13 +51,17 @@ MAX_ITER = 80
 DAMPING = 5e-2
 EPS = 1e-6
 HOME = (0.0, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0)  # 弯肘非奇异锚点构型
-# 安全时间常量（ms）。期望遥操帧周期约 33ms（expected_hz=30，见 descriptor），
-# 300ms ≈ 9 个帧周期：覆盖一次 DDS 排队抖动 + 连续若干次丢帧的窗口，又把断链后
-# 手臂继续跟随旧指令的时长限制在 0.3s 内。三者取同一档位，避免看门狗/新鲜度/命令
-# 存活窗口错位。真机 shadow/live 标定出实际断链停机时间与排队分布后，再据此收紧。
-WATCHDOG_MS = 300       # 看门狗：连续无新鲜帧超过该时长即安全停止/hold
-LIVE_TTL_MS = 300      # 下发命令在 ControlSink 内的存活时间，超时视为陈旧指令
-MAX_OBS_AGE_MS = 300   # 观测新鲜度上限：帧观测年龄超过该值直接拒绝下发
+# 安全时间常量（ms）——【占位保守默认，尚未标定】。
+# 下列 300ms 档位是 dry-run 阶段的临时保守取值：期望遥操帧周期约 33ms
+# （expected_hz=30，见 descriptor），300ms ≈ 9 个帧周期，用于覆盖一次排队抖动 +
+# 连续若干次丢帧的窗口，并把断链后手臂继续跟随旧指令的时长限制在 0.3s 内。
+# 但这些边界决定双臂在延迟尖峰/输入丢失下还能继续接受命令多久，按连续控制契约必须
+# 来自真机实测的端到端 latency、排队分布与断链停机(stop)行为，不能是临时偏好。
+# 前置条件：真机 shadow/live 部署前必须先完成 latency·stop 标定并据此重定界；
+# 标定完成前，live 模式不得开放。三者取同档位，避免看门狗/新鲜度/命令存活窗口错位。
+WATCHDOG_MS = 300       # 看门狗：连续无新鲜帧超过该时长即安全停止/hold（待实测标定）
+LIVE_TTL_MS = 300      # 下发命令在 ControlSink 内的存活时间，超时视为陈旧指令（待实测标定）
+MAX_OBS_AGE_MS = 300   # 观测新鲜度上限：帧观测年龄超过该值直接拒绝下发（待实测标定）
 MAX_STEP_RAD = 0.05
 MAX_VELOCITY_RADPS = 1.0
 
@@ -282,6 +287,12 @@ class Plugin:
         # 测试可覆写这两个属性注入假时钟/约定 clock_id。
         self._clock_id = plugin_config.get("clock_id") or _host_boot_id() or "boot-1"
         self._clock = time.monotonic_ns
+        # 捕获时刻反推用：mono 同源契约时钟(ns)，wall 为 Unix 毫秒；测试可覆写。
+        self._mono_ns = time.monotonic_ns
+        self._wall_now_ms = lambda: time.time() * 1000
+        self._mono_ms = lambda: time.monotonic_ns() / 1e6
+        # 终态 completion 回调引用，测试可覆写为桩，避免 worker 被真实 HTTP 阻塞。
+        self._notify_completion = _acp_notify
         self._mode = plugin_config.get("mode", "shadow")
         if self._mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
@@ -310,6 +321,7 @@ class Plugin:
         self._calib_state = "idle"
         self._calib_error = None
         self._calib_thread = None
+        self._calib_action_id = None
         self._calib_stop = threading.Event()
         self._frames = 0
         self._seq = 0
@@ -375,7 +387,8 @@ class Plugin:
             },
             "rate": {"max_hz": 50, "expected_hz": 30,
                      "watchdog_ms": WATCHDOG_MS,
-                     "max_obs_age_ms": MAX_OBS_AGE_MS},
+                     "max_obs_age_ms": MAX_OBS_AGE_MS,
+                     "time_basis": "placeholder_pending_hardware_latency_stop_calibration"},
             "force_torque": None,
         }
         return raw, parse_descriptor(raw)
@@ -397,6 +410,12 @@ class Plugin:
                     "submit_frame": {"params": ["frame"]},
                     "stop": {"params": []},
                     "info": {"params": []},
+                },
+                "x-completion": {
+                    # live 厂商位置直控准备是十几秒长动作，走后台 worker 并经
+                    # ACP 回 completion；shadow 标定为纯数值同步，不在此列。
+                    "actions": ["calibrate"],
+                    "timeout": 60,
                 },
             },
         }
@@ -497,6 +516,29 @@ class Plugin:
         if not self._router.publish(positions):
             raise RuntimeError("publish_unavailable")
 
+    def _capture_wall_ms(self, frame):
+        """把签名内的捕获时刻经本机 monotonic→wall 偏移反推成 Unix 时间。
+
+        优先 `source_monotonic_ns`（头显传感器捕获时刻，观测年龄应据此计算），
+        缺省回退 `received_monotonic_ns`（driver 接收时刻）；二者都在 HMAC 签名
+        覆盖范围内，直连方篡改会破坏签名。同主机部署（clock_id=boot_id 一致）下
+        两进程 monotonic 同源可比。不采纳未签名的 `capture_wall_ms` 传输注解。
+        字段缺失/异常时回退本地接收时刻兜底。
+        """
+        captured = frame.get("source_monotonic_ns")
+        if (type(captured) is not int or isinstance(captured, bool)
+                or captured < 0):
+            captured = frame.get("received_monotonic_ns")
+        if (type(captured) is not int or isinstance(captured, bool)
+                or captured < 0):
+            return int(self._wall_now_ms())
+        mono_now = self._mono_ns()
+        wall_now_ms = self._wall_now_ms()
+        obs_ms = int(wall_now_ms - (mono_now - captured) / 1e6)
+        if not math.isfinite(obs_ms):
+            return int(wall_now_ms)
+        return obs_ms
+
     def _current_joint_positions(self):
         """读当前真实关节反馈；不可用/陈旧/缺失任一关节则返回 None。"""
         if not self._available or self._client is None:
@@ -583,12 +625,15 @@ class Plugin:
             self._calib_state = "idle"
             self._calib_error = None
             self._calib_thread = None
+            self._calib_action_id = None
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
                     on_watchdog=self._on_watchdog,
                     on_abort=self._on_abort,
-                    require_observation=True)
+                    require_observation=True,
+                    clock=self._mono_ms,
+                    wall_clock=lambda: int(self._wall_now_ms()))
         return {"ok": True, "state": "ready",
                 "reason": "waiting_calibration", "mode": self._mode}
 
@@ -598,6 +643,20 @@ class Plugin:
             self._calib_error = error
             self._calibrated = (state == "ready")
 
+    def _notify_calib_completion(self, state, error):
+        """长校准动作终态经 ACP 回 Agent Core（无 action_id 的同步 shadow 不回）。"""
+        action_id = self._calib_action_id
+        if not action_id:
+            return
+        if state == "ready":
+            status = "completed"
+        elif error == "calibration_cancelled":
+            status = "cancelled"
+        else:
+            status = "error"
+        self._notify_completion(action_id, status,
+                    {"calibration_state": state, "error": error}, CARD)
+
     def _run_calibration(self, frame):
         """后台 worker：先跑厂商长动作准备，再基于新鲜反馈落基准。
 
@@ -605,18 +664,20 @@ class Plugin:
         基准标定与 sink rebase 在锁内完成。stop 经 _calib_stop 取消，
         取消/失败都不会把半成品标成 ready。注意 _lock 不可重入，锁内
         不得再调用 _finish_calib（否则同一线程二次 acquire 自死锁）。
+        终态在 finally 收口：落状态后经 ACP 回 completion。
         """
+        state, error = "failed", "calibration_failed"
         try:
             if self._calib_stop.is_set():
-                self._finish_calib("failed", "calibration_cancelled")
+                state, error = "failed", "calibration_cancelled"
                 return
             self._ensure_live_ready()
             if self._calib_stop.is_set():
-                self._finish_calib("failed", "calibration_cancelled")
+                state, error = "failed", "calibration_cancelled"
                 return
             snap = self._client.snapshot()
             if not snap.get("fresh"):
-                self._finish_calib("failed", "joint_state_stale")
+                state, error = "failed", "joint_state_stale"
                 return
             cancelled = False
             with self._lock:
@@ -630,19 +691,25 @@ class Plugin:
                         baseline = [float(joints[n]) for n in self._joint_order]
                         self._sink.rebase(baseline)
             if cancelled:
-                self._finish_calib("failed", "calibration_cancelled")
+                state, error = "failed", "calibration_cancelled"
                 return
-            self._finish_calib("ready", None)
+            state, error = "ready", None
         except Exception as exc:  # noqa: BLE001 - 后台线程不允许抛出未捕获异常
-            self._finish_calib("failed", f"{type(exc).__name__}: {exc}")
+            state, error = "failed", f"{type(exc).__name__}: {exc}"
+        finally:
+            self._finish_calib(state, error)
+            self._notify_calib_completion(state, error)
 
     def _begin_live_calibration(self, frame):
         with self._lock:
             if self._calib_state == "preparing":
                 return {"ok": True, "state": "preparing",
-                        "reason": "calibration_in_progress"}
+                        "reason": "calibration_in_progress",
+                        "action_id": self._calib_action_id}
             if self._calib_state == "ready":
                 return {"ok": True, "state": "calibrated"}
+            action_id = f"teleop_control_calibrate_{int(time.time() * 1000)}"
+            self._calib_action_id = action_id
             self._calib_state = "preparing"
             self._calib_error = None
             self._calibrated = False
@@ -652,7 +719,7 @@ class Plugin:
                 daemon=True, name="q5-teleop-calib")
             self._calib_thread.start()
         return {"ok": True, "state": "preparing",
-                "reason": "calibration_queued"}
+                "reason": "calibration_queued", "action_id": action_id}
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
@@ -714,13 +781,14 @@ class Plugin:
                         "存在不可达或残差超差的手臂，拒绝下发",
                         arms=result["arms"])
                 self._seq += 1
-                # capture_wall_ms 是 bridge 派生的未认证传输字段，直连方可自填；
-                # 观测时间以卡片本地接收时刻为准，不采纳帧内未认证时间戳。
-                obs_ms = int(time.time() * 1000)
+                # obs_stamp_ms 取签名内 source_monotonic_ns（头显捕获时刻）反推，
+                # 不用本地接收时刻盖（否则观测年龄恒近零，陈旧观测被当新鲜放行）；
+                # 未签名的 capture_wall_ms 传输注解不采纳。
+                obs_ms = self._capture_wall_ms(frame)
                 message = {
                     "schema": SCHEMA, "mode": "joint_position",
                     "dof": 14, "source": CARD, "seq": self._seq,
-                    "stamp_ms": int(time.time() * 1000),
+                    "stamp_ms": int(self._wall_now_ms()),
                     "obs_stamp_ms": obs_ms,
                     "ttl_ms": LIVE_TTL_MS, "values": values14,
                 }
@@ -747,6 +815,8 @@ class Plugin:
             "mode": self._mode, "calibrated": self._calibrated,
             "calibration_state": self._calib_state,
             "calibration_error": self._calib_error,
+            "calibration_action_id": self._calib_action_id,
+            "time_basis": "placeholder_pending_hardware_latency_stop_calibration",
             "frames_processed": self._frames,
             "watchdog_held": self._watchdog_held,
             "escalated": self._escalated,
@@ -770,6 +840,7 @@ class Plugin:
             self._calib_state = "idle"
             self._calib_error = None
             self._calib_thread = None
+            self._calib_action_id = None
             self._watchdog_held = False
             self._escalated = False
             self._input_identity = None

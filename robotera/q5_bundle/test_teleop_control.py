@@ -47,6 +47,9 @@ def _arm_test_clock(plugin, now_ns=1_000_000_000):
     CLOCK[0] = now_ns
     plugin._clock_id = "boot-1"
     plugin._clock = fake_clock
+    plugin._mono_ns = fake_clock
+    plugin._mono_ms = lambda: CLOCK[0] / 1e6
+    plugin._wall_now_ms = lambda: CLOCK[0] / 1e6
 
 
 class MockMcp:
@@ -152,6 +155,11 @@ def _live_async_plugin(preparer):
     plugin._client = LiveReadyClient(True, joints)
     plugin._preparer = preparer
     plugin._router.publish = lambda positions: True
+    # 桩记录 ACP completion 终态，隔离真实 HTTP（避免 worker 被网络阻塞判死锁）。
+    plugin._completions = []
+    plugin._notify_completion = (
+        lambda aid, status, result, tool:
+            plugin._completions.append((aid, status, result)))
     return plugin
 
 
@@ -795,6 +803,35 @@ def t_replay_sequence_rejected():
     assert r.get("ok") is False and "old_input_sequence" in r.get("message", "")
 
 
+# 认证捕获时刻（source_monotonic_ns）反推的观测年龄超 max_obs_age_ms 时拒绝下发，
+# 且不触达 router；接收时刻仍新鲜，陈旧的是头显画面本身（排队延迟场景）。
+def t_stale_capture_observation_rejected():
+    plugin = _live_plugin_ready()
+    published = []
+    plugin._router.publish = lambda positions: (
+        published.append(dict(positions)) or True)
+    CLOCK[0] = 1_300_000_000  # 接收时刻 1300ms
+    stale = make_frame(2, 1_250_000_000)  # received 距 now 50ms，契约新鲜通过
+    stale["source_monotonic_ns"] = 900_000_000  # 头显 900ms 捕获，观测已 400ms
+    r = plugin.dispatch("submit_frame", {"frame": stale})
+    assert r.get("published") is False
+    assert "observation" in r.get("reason", "")
+    assert published == []
+
+
+# 新鲜捕获画面（捕获≈接收）在观测年龄窗口内放行到 router
+def t_fresh_capture_observation_published():
+    plugin = _live_plugin_ready()
+    published = []
+    plugin._router.publish = lambda positions: (
+        published.append(dict(positions)) or True)
+    CLOCK[0] = 1_033_000_000
+    fresh = make_frame(2, 1_033_000_000)
+    r = plugin.dispatch("submit_frame", {"frame": fresh})
+    assert r.get("published") is True
+    assert len(published) == 1
+
+
 # 连接/空间代次回退被拦截
 def t_old_generation_rejected():
     plugin = _live_plugin_ready()
@@ -815,18 +852,32 @@ def t_info_exposes_descriptor():
     assert len(desc["joint_names"]) == 14
 
 
+# descriptor 声明 calibrate 为异步 completion 动作，供 Agent Core 等待终态回执
+def t_descriptor_declares_completion():
+    plugin = _live_plugin_ready()
+    schema = plugin.get_tool()["inputSchema"]
+    completion = schema["x-completion"]
+    assert "calibrate" in completion["actions"]
+    assert completion["timeout"] > 0
+
+
 # live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧
 def t_live_calibrate_async():
     preparer = _FakePreparer()
     plugin = _live_async_plugin(preparer)
     r = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r.get("ok") and r.get("state") == "preparing", r
+    action_id = r.get("action_id")
+    assert action_id, "异步校准必须返回 action_id"
     assert not plugin.info()["calibrated"]
     assert _join_calib_worker(plugin), "calibration worker deadlocked"
     assert _wait_calib_state(plugin, "ready")
     info = plugin.info()
     assert info["calibrated"] is True and info["calibration_state"] == "ready"
     assert preparer.calls == 1
+    # 终态经 ACP 回 completed，且回告使用同一 action_id
+    assert plugin._completions == [(action_id, "completed",
+                                    {"calibration_state": "ready", "error": None})]
     CLOCK[0] = 1_033_000_000
     r2 = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r2.get("ok"), r2
@@ -843,6 +894,8 @@ def t_live_calibrate_failed():
     info = plugin.info()
     assert info["calibrated"] is False
     assert info["calibration_error"]
+    assert len(plugin._completions) == 1
+    assert plugin._completions[0][1] == "error"
 
 
 # preparing 中重复校准被去重，不另起 worker
@@ -881,6 +934,7 @@ def t_live_calib_cancelled_inside_lock():
     assert info["calibration_state"] == "failed"
     assert info["calibration_error"] == "calibration_cancelled"
     assert not info["calibrated"]
+    assert plugin._completions and plugin._completions[0][1] == "cancelled"
 
 
 # stop 取消进行中的校准：状态回 idle，不残留就绪标记
@@ -1072,6 +1126,9 @@ CASES = [
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
+    ("descriptor 声明 completion 动作", t_descriptor_declares_completion),
+    ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
+    ("新鲜捕获观测放行", t_fresh_capture_observation_published),
     ("live 校准后台异步就绪", t_live_calibrate_async),
     ("后台准备失败不落就绪", t_live_calibrate_failed),
     ("校准中重复提交去重", t_live_calibrate_busy),
