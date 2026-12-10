@@ -13,7 +13,7 @@ class QueryCard:
     def dispatch(self,action,args):
         if action=="stop":return self.stop()
         if action=="start":
-            return {"state":"ready"} if self.cfg.get("enabled") is True else {"state":"error","error":"disabled"}
+            return {"state":"running"} if self.cfg.get("enabled") is True else {"state":"error","error":"disabled"}
         if action in ("info","query",self.name):
             if self.cfg.get("enabled") is not True:return {"state":"error","error":"disabled"}
             with self.lock:

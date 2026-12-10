@@ -42,10 +42,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## Optional fan
+## fan
 
-Read actual Linux hwmon fan RPM and PWM raw values.
+Read-only fan RPM and raw PWM values exposed through the Driver-visible Linux hwmon filesystem. Enabled by default; set `fan.enabled: false` to disable registration. Missing or invalid values are null; availability requires at least one valid nonnegative measurement (zero is valid). No PWM scale, whole-robot fan identity or speed-control support is inferred.
 
-Historical hwmon pwmfan discovered. Does not assume whole-robot fan ID, RPM availability or PWM scale; fan speed writes blocked pending exact vendor service semantics.
+For M20 Pro deployment, set `M20_MODEL_VARIANT=pro`; the deployment environment overrides packaged YAML while preserving Standard/Pro capability isolation.
 
-Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
+Dockerfile copies only the necessary new Python modules and disables ROS colour escapes per the existing log-safety convention; no new package dependency or large artifact is introduced. The driver.yaml entry enables resource-center discovery without an additional metadata file. Official image and Card-specific hardware/Canvas acceptance are pending.

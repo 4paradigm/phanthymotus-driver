@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -547,10 +548,19 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    # The deployment profile takes precedence over the packaged YAML default.
+    config["model_variant"] = os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))
+    variant = str(config["model_variant"]).strip().lower()
+    if variant not in ("standard", "pro"):
+        raise ValueError("model_variant must be standard or pro")
+    config["model_variant"] = variant
+    if config.get("name") in (None, "云深处山猫 M20", "云深处山猫 M20 Pro"):
+        config["name"] = "云深处山猫 M20 Pro" if variant == "pro" else "云深处山猫 M20"
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    if config.get("fan", {}).get("enabled") is True:
+    fan_cfg = {"enabled": True, **config.get("fan", {})}
+    if fan_cfg["enabled"] is True:
         from fan import build as build_fan
-        plugins.append(build_fan(nodes, namespace, config["fan"]))
+        plugins.append(build_fan(nodes, namespace, fan_cfg))
     return plugins
