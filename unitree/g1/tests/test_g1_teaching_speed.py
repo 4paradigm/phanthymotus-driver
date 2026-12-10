@@ -149,7 +149,28 @@ def test_schema_exposes_live_action_instead_of_run_parameter(tmp_path):
     assert schema['properties']['speed_scale']['default'] == 1.
     for action in ('preview', 'run'):
         assert 'speed_scale' not in schema['x-action-params'][action]['params']
-        with pytest.raises(ValueError, match='speed_scale_requires_set_speed'):
-            service.dispatch(action, {'asset_id': 'a' * 32, 'speed_scale': 2.})
     with pytest.raises(ValueError, match='missing_speed_scale'):
         service.dispatch('set_speed', {})
+
+
+@pytest.mark.parametrize('stale_speed', [.5, 1., 2.])
+def test_canvas_hidden_speed_does_not_block_preview_run_or_set_initial_speed(teaching_replay, monkeypatch, stale_speed):
+    service, control, arm, channel, _ = teaching_replay
+    actual_speeds = []
+    write_replay = arm.write_replay
+    def write(command):
+        write_replay(command)
+        actual_speeds.append(control.trajectory.speed_status()['current_speed_scale'])
+    monkeypatch.setattr(arm, 'write_replay', write)
+    args = {'asset_id': 'a' * 32, 'speed_scale': stale_speed}
+    preview = service.dispatch('preview', args)
+    assert not channel.positions and preview['speed_scale'] == 1.
+    assert 'speed_scale' not in preview['execution_arguments']
+    assert args['speed_scale'] == stale_speed  # Do not mutate the caller's form.
+    service.dispatch('run', dict(preview['execution_arguments'], workspace_clear=True,
+                                take_control=True, speed_scale=stale_speed))
+    control.trajectory.thread.join(5)
+    service.observer.join(2)
+    assert service.last_run['status'] == 'completed', service.last_run
+    assert set(actual_speeds) == {1.}
+    assert service.dispatch('speed_info', {'speed_scale': stale_speed}) == {'active': False, 'speed_scale': 1.}

@@ -335,14 +335,17 @@ class G1TeachingPlugin(TeachingPlugin):
 
     def _validate(self, action, args):
         super()._validate(action, args)
-        if 'speed_scale' in args:
-            if action != 'set_speed':
-                raise ValueError('speed_scale_requires_set_speed')
+        if action == 'set_speed':
+            if 'speed_scale' not in args:
+                raise ValueError('missing_speed_scale')
             validate_speed_scale(args['speed_scale'])
-        if action == 'set_speed' and 'speed_scale' not in args:
-            raise ValueError('missing_speed_scale')
 
     def dispatch(self, action, args):
+        # Canvas can retain a hidden input when the action dropdown changes.
+        # A stale tempo field must neither block preview/run/stop nor set the
+        # next run's initial tempo. Only set_speed consumes this parameter.
+        if action != 'set_speed':
+            args = {key: value for key, value in args.items() if key != 'speed_scale'}
         if action not in ('set_speed', 'speed_info'):
             return super().dispatch(action, args)
         self._validate(action, args)
@@ -352,7 +355,7 @@ class G1TeachingPlugin(TeachingPlugin):
             if not self.pending:
                 if action == 'speed_info':
                     return {'active': False, 'speed_scale': 1.}
-                raise ValueError('no_active_teaching_replay')
+                raise ValueError('no_active_teaching_replay: 当前没有 teaching 动作在运行，请先选择运行技能，动作开始后再实时调速')
             ident = self.pending['action_id']
             if action == 'set_speed':
                 return self.adapter.trajectory.set_speed(args['speed_scale'], expected_action_id=ident)
