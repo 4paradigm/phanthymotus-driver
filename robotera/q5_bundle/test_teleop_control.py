@@ -308,6 +308,10 @@ def _live_plugin_ready():
     plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
                     MockClient(False))
     plugin.begin_session()  # 创建 ControlSink
+    # 注入已配对、不强制签名的准入器，隔离 live fail-closed 配置要求。
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id="pico-device", pairing_secret=None,
+        require_signature=False)
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = MockClient(True, joints)
     robot_poses = plugin._robot_anchor_poses(plugin._client.snapshot())
@@ -615,6 +619,27 @@ def t_card_paired_source_passes():
     plugin._check_source(frame)
 
 
+# live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
+def t_live_unconfigured_rejects_direct():
+    plugin = Plugin({"mode": "live"}, "", None, MockClient(False))
+    assert plugin._source_auth is not None  # live 始终实例化准入器
+    r = plugin.dispatch("submit_frame", {"frame": make_frame(1, 1_000_000_000)})
+    assert r.get("ok") is False
+    assert "not_configured" in r.get("message", "")
+
+
+# bridge 注入 capture_wall_ms 传输注解后，已签名帧在卡片侧验签仍通过
+def t_signed_frame_survives_stamp():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET)
+    frame = make_frame(1, 1_000_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    signed = sign_frame(PAIRING_SECRET, frame)
+    stamped = dict(signed)
+    stamped["capture_wall_ms"] = 1_700_000_000_000
+    auth.admit(stamped)
+
+
 class _FlakyForwarder:
     def __init__(self, fails):
         self.calls = 0
@@ -671,6 +696,8 @@ CASES = [
     ("未认证 operation 不绑定", t_rejected_operation_does_not_bind),
     ("卡片拦截直连未配对帧", t_card_rejects_foreign_direct),
     ("配对源通过卡片白名单", t_card_paired_source_passes),
+    ("live 未配置 fail-closed", t_live_unconfigured_rejects_direct),
+    ("签名帧越过时间戳注解仍通过", t_signed_frame_survives_stamp),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

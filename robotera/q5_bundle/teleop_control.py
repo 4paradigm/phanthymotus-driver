@@ -295,18 +295,23 @@ class Plugin:
         self._last_guard = None
         self._last = None
         # 卡片侧来源准入：与 bridge 同源配置（环境变量优先、config 回退）。
-        # 配置了白名单/密钥才启用；未配置时跳过（本地测试/未部署），
-        # 既有会话与 live 安全链不受影响。
+        # live：始终启用，未配置配对源/密钥即 fail-closed，不允许未认证帧直达硬件；
+        # shadow：只算不发，未配置时跳过准入，便于本地验证业务链路。
         _allowed = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID") \
             or plugin_config.get("allowed_device_id")
         if isinstance(_allowed, str):
             _allowed = _allowed.strip() or None
         _secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
-        self._source_auth = SourceAuthenticator(
-            allowed_device_id=_allowed,
-            pairing_secret=_secret,
-            require_signature=self._mode == "live",
-        ) if (_allowed or _secret) else None
+        if self._mode == "live":
+            self._source_auth = SourceAuthenticator(
+                allowed_device_id=_allowed,
+                pairing_secret=_secret,
+                require_signature=True)
+        else:
+            self._source_auth = SourceAuthenticator(
+                allowed_device_id=_allowed,
+                pairing_secret=_secret,
+                require_signature=False) if (_allowed or _secret) else None
         # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
         if self._mode == "live":
             try:

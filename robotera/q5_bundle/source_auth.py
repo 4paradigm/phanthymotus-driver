@@ -19,11 +19,15 @@ import hmac
 import json
 
 SIGNATURE_FIELD = "signature"
+# 传输注解字段：由接收侧/bridge 注入，不属于发布端签名覆盖范围，
+# 签名与验签的规范化载荷都将其剔除，避免到达下一跳后被误判为篡改。
+TRANSPORT_ONLY_FIELDS = frozenset({SIGNATURE_FIELD, "capture_wall_ms"})
 
 
 def _canonical_payload(frame):
-    """剔除 signature 后用稳定序列化得到待签名的字节内容。"""
-    payload = {k: v for k, v in frame.items() if k != SIGNATURE_FIELD}
+    """剔除签名与传输注解后用稳定序列化得到待签名的字节内容。"""
+    payload = {k: v for k, v in frame.items()
+               if k not in TRANSPORT_ONLY_FIELDS}
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
         allow_nan=False,
