@@ -35,6 +35,16 @@ def stamp(now_s=None):
     return SimpleNamespace(sec=whole, nanosec=int((now_s - whole) * 1e9))
 
 
+def wait_for_map_operation(plugin, action_id, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        last = plugin.last_map_operation
+        if last is not None and last.get("action_id") == action_id:
+            return last
+        time.sleep(0.01)
+    raise AssertionError(f"map operation {action_id} did not finish")
+
+
 class StraightPlanTests(unittest.TestCase):
     @staticmethod
     def route_15():
@@ -392,6 +402,12 @@ class StraightPlanTests(unittest.TestCase):
         plugin.straight_settings = MODULE.straight_nav_settings({})
         schema = plugin.get_tool()["inputSchema"]
         self.assertIn("start_route", schema["x-completion"]["actions"])
+        self.assertTrue({
+            "start_mapping",
+            "stop_mapping",
+            "load_map",
+            "unload_map",
+        }.issubset(schema["x-completion"]["actions"]))
         self.assertEqual(schema["x-action-params"]["save_route"]["params"],
                          ["route_name", "points"])
         self.assertEqual(schema["properties"]["points"]["type"], "array")
@@ -764,7 +780,8 @@ class StraightPlanTests(unittest.TestCase):
                 plugin.pose_received = time.monotonic()
                 plugin.pose_source = "tf:map->base_link"
                 plugin.localized_after = 0.0
-                result = plugin._dispatch("load_map", {"map_name": "static_map"})
+                result = plugin._dispatch(
+                    "load_map", {"map_name": "static_map"}, map_worker=True)
                 self.assertEqual(result["state"], "localizing")
                 self.assertEqual(plugin.active_map, "static_map")
             finally:
@@ -830,7 +847,7 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
-    def test_start_mapping_rolls_back_when_vendor_name_exists(self):
+    def test_start_mapping_rejects_vendor_name_before_mode_switch(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
             plugin = MODULE.ControlledSpatialPlugin({
@@ -843,22 +860,76 @@ class StraightPlanTests(unittest.TestCase):
             plugin.active_map = "old"
             plugin._localization_mode = Mock()
             plugin._call = Mock(return_value=SimpleNamespace(map_names=["new"]))
+            plugin._notify = Mock()
             plugin.node = object()
             try:
                 result = plugin.dispatch("start_mapping", {"map_name": "new"})
-                self.assertEqual(result["state"], "error")
+                self.assertEqual(result["state"], "executing")
+                plugin.response_sent(result["action_id"])
+                final = wait_for_map_operation(plugin, result["action_id"])
+                self.assertEqual(final["status"], "error")
                 self.assertEqual(plugin.active_map, "old")
                 self.assertFalse(plugin.mapping)
-                self.assertEqual(
-                    plugin._localization_mode.call_args_list[0].args,
-                    ("mapping",),
-                )
-                self.assertEqual(
-                    plugin._localization_mode.call_args_list[1].args,
-                    ("static", "old"),
-                )
+                plugin._localization_mode.assert_not_called()
             finally:
                 plugin.store.close()
+
+    def test_load_map_runs_in_background_and_notifies_completion(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.nav = None
+        plugin.map_operation = None
+        plugin.last_map_operation = None
+        plugin.last_error = ""
+        plugin.mapping = False
+        plugin.active_map = "old"
+        plugin.static_map_mode = False
+        started = threading.Event()
+        release = threading.Event()
+        notifications = []
+
+        def run_map(action, args, map_worker=False):
+            self.assertTrue(map_worker)
+            self.assertEqual(action, "load_map")
+            started.set()
+            release.wait(1.0)
+            return {"state": "localized", "map_name": "room"}
+
+        plugin._dispatch = run_map
+        plugin._notify = lambda action_id, status, result: notifications.append(
+            (action_id, status, result))
+        result = plugin._begin_map_operation(
+            "load_map", {"map_name": "room"})
+        self.assertEqual(result["state"], "executing")
+        self.assertEqual(
+            getattr(type(result["action_id"]), "response_mark", None),
+            "panther_map_action",
+        )
+        self.assertTrue(started.wait(1.0))
+        release.set()
+        final = wait_for_map_operation(plugin, result["action_id"])
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["result"]["state"], "localized")
+        self.assertEqual(notifications, [])
+        plugin.response_sent(result["action_id"])
+        deadline = time.monotonic() + 1.0
+        while not notifications and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(notifications[0][0], result["action_id"])
+        self.assertEqual(notifications[0][1], "completed")
+
+    def test_map_operation_rejects_concurrent_transition(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.map_operation = {
+            "action_id": "existing",
+            "operation": "load_map",
+            "state": "running",
+        }
+        result = plugin._begin_map_operation(
+            "load_map", {"map_name": "room"})
+        self.assertEqual(result["state"], "busy")
 
     def test_host_localization_assets_are_packaged(self):
         deploy_dir = MODULE_PATH.parent / "deploy" / "localization"
@@ -992,7 +1063,8 @@ class StraightPlanTests(unittest.TestCase):
             }
             plugin._localize = Mock(return_value=start)
             try:
-                result = plugin._dispatch("load_map", {"map_name": "room"})
+                result = plugin._dispatch(
+                    "load_map", {"map_name": "room"}, map_worker=True)
                 self.assertEqual(result["state"], "localized")
                 self.assertEqual(result["seed_source"], "mapping_start_pose")
                 plugin._localize.assert_called_once_with(start)
@@ -1020,7 +1092,8 @@ class StraightPlanTests(unittest.TestCase):
                 side_effect=RuntimeError("SLAM pose did not settle")
             )
             try:
-                result = plugin._dispatch("load_map", {"map_name": "room"})
+                result = plugin._dispatch(
+                    "load_map", {"map_name": "room"}, map_worker=True)
                 self.assertEqual(result["state"], "localizing")
                 self.assertEqual(result["error"], "SLAM pose did not settle")
                 self.assertEqual(plugin.localization_target, start)

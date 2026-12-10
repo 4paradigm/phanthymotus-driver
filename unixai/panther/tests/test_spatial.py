@@ -15,6 +15,16 @@ from controlled_spatial import ControlledSpatialPlugin, SpatialStore, filter_bod
 import audio
 
 
+def wait_for_map_operation(plugin, action_id, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        last = plugin.last_map_operation
+        if last is not None and last.get('action_id') == action_id:
+            return last
+        time.sleep(0.01)
+    raise AssertionError(f'map operation {action_id} did not finish')
+
+
 class SpawnLoggingTest(unittest.TestCase):
     def test_logging_is_installed_before_child_setup(self):
         from common import logsafe
@@ -49,6 +59,7 @@ class SpatialTest(unittest.TestCase):
         self.plugin.node = Mock()
         self.plugin.node.get_clock().now().nanoseconds = 0
         self.plugin._call = Mock(return_value=SimpleNamespace(map_names=[], success=True))
+        self.plugin._notify = Mock()
 
     def tearDown(self):
         self.plugin.stop()
@@ -160,8 +171,13 @@ class SpatialTest(unittest.TestCase):
         p.pose, p.pose_received, p.localized_after = {'x': 1, 'y': 2, 'yaw': 0}, time.monotonic(), 0
         p.grid = SimpleNamespace()
         p._call.side_effect = RuntimeError('disk full')
-        result = p.dispatch('stop_mapping', {})
-        self.assertEqual(result['state'], 'error')
+        accepted = p.dispatch('stop_mapping', {})
+        self.assertEqual(accepted['state'], 'executing')
+        p.response_sent(accepted['action_id'])
+        result = wait_for_map_operation(p, accepted['action_id'])
+        self.assertEqual(result['status'], 'error')
+        self.assertIn('disk full', result['result']['error'])
+        self.assertIn('disk full', p.last_error)
         self.assertTrue(p.mapping)
         self.assertEqual(p.store.maps(), [])
 
@@ -263,7 +279,7 @@ class SpatialTest(unittest.TestCase):
         p.store.save_map('room', p.root / 'room', {'x': 0.0, 'y': 0.0, 'yaw': 0.0})
         p._call.reset_mock()
 
-        result = p.dispatch('unload_map', {})
+        result = p._dispatch('unload_map', {}, map_worker=True)
 
         self.assertEqual(result, {'state': 'idle', 'map_name': 'room'})
         self.assertIsNone(p.active_map)
@@ -328,20 +344,24 @@ class SpatialTest(unittest.TestCase):
         actions = p.get_tool()['inputSchema']['x-action-params']
         self.assertEqual(actions['load_map']['params'], ['map_name'])
         self.assertEqual(actions['navigate_to_pose']['params'], ['x', 'y', 'yaw'])
-        result = p.dispatch('load_map', {'map_name': 'room'})
+        result = p._dispatch('load_map', {'map_name': 'room'}, map_worker=True)
         self.assertEqual(p.store.tags('room'), [])
         self.assertEqual(result['state'], 'localized')
         self.assertEqual(result['seed_source'], 'mapping_start_pose')
         p._localize.assert_called_once_with(start)
 
-        result = p.dispatch('load_map', {'map_name': 'old'})
+        result = p._dispatch('load_map', {'map_name': 'old'}, map_worker=True)
         self.assertEqual(result['state'], 'localizing')
         self.assertIn('no saved start pose', result['message'])
         self.assertFalse(p.localization_verified)
         p._localize.assert_called_once()
 
         p._localize.side_effect = RuntimeError('SLAM pose did not settle')
-        result = p.dispatch('load_map', {'map_name': 'room', 'x': 99, 'y': 99, 'z': 99, 'yaw': 0})
+        result = p._dispatch(
+            'load_map',
+            {'map_name': 'room', 'x': 99, 'y': 99, 'z': 99, 'yaw': 0},
+            map_worker=True,
+        )
         self.assertEqual(result['state'], 'localizing')
         self.assertEqual(result['error'], 'SLAM pose did not settle')
         p._localize.assert_called_with(start)
@@ -365,7 +385,11 @@ class SpatialTest(unittest.TestCase):
         p = self.plugin
         p._call.return_value.map_names = ['room']
         p.scan_received = time.monotonic()
-        self.assertEqual(p.dispatch('start_mapping', {'map_name': 'room'})['state'], 'error')
+        accepted = p.dispatch('start_mapping', {'map_name': 'room'})
+        self.assertEqual(accepted['state'], 'executing')
+        p.response_sent(accepted['action_id'])
+        result = wait_for_map_operation(p, accepted['action_id'])
+        self.assertEqual(result['status'], 'error')
         self.assertEqual(p._call.call_count, 1)
         p.active_map = 'room'
         self.assertEqual(p.dispatch('delete_map', {'map_name': 'room'})['state'], 'error')

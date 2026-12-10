@@ -66,6 +66,13 @@ def pose_matches_localization_seed(pose, seed):
     )
 
 
+class MapActionId(str):
+    """Action id released to ACP only after the MCP response is written."""
+
+    __slots__ = ()
+    response_mark = "panther_map_action"
+
+
 @dataclass(frozen=True)
 class StraightPlan:
     """Immutable geometry for one straight-line navigation attempt."""
@@ -1254,6 +1261,14 @@ class SpatialStore:
 
 
 class ControlledSpatialPlugin:
+    MAP_RESPONSE_WAIT_S = 5.0
+    ASYNC_MAP_ACTIONS = frozenset({
+        'start_mapping',
+        'stop_mapping',
+        'load_map',
+        'unload_map',
+    })
+
     ACTION_PARAMS = {
         'start': [], 'info': [], 'stop': [],
         'start_mapping': ['map_name'], 'stop_mapping': [],
@@ -1336,6 +1351,9 @@ class ControlledSpatialPlugin:
         self.straight_cmd_topic = self.straight_settings["cmd_topic"]
         self.twist_type = None
         self.nav = None
+        self.map_operation = None
+        self.last_map_operation = None
+        self.map_response_events = {}
         self.last_navigation = None
         self.last_error = ''
         self.stop_generation = 0
@@ -1367,7 +1385,8 @@ class ControlledSpatialPlugin:
                     'additionalProperties': False, 'x-resource': 'base',
                     'x-completion': {'actions': [
                                          'navigate_to_tag', 'navigate_to_pose',
-                                         'start_route'],
+                                         'start_route',
+                                         *sorted(self.ASYNC_MAP_ACTIONS)],
                                      'timeout': int(self.straight_settings['route_timeout_s']) + 15},
                     'x-hooks': {'on_interrupt_motion': {'action': 'stop_nav'},
                                 'on_interrupt_all': {'action': 'stop_nav'}},
@@ -1466,6 +1485,12 @@ class ControlledSpatialPlugin:
         self.executor.add_node(self.node)
 
     def stop(self):
+        with self.lock:
+            if getattr(self, 'map_operation', None) is not None:
+                return {
+                    'state': 'busy',
+                    'error': 'A map/localization operation is still in progress',
+                }
         if not self.operations.acquire(blocking=False):
             result = self.stop_nav()
             return {**result, 'state': 'busy', 'error': 'Another spatial operation is in progress. Retry stop.'}
@@ -2441,6 +2466,13 @@ class ControlledSpatialPlugin:
                 }
                 if navigation.get('route'):
                     navigation['route'] = route_points_payload(navigation['route'])
+            map_operation = None
+            active_map_operation = getattr(self, 'map_operation', None)
+            if active_map_operation is not None:
+                map_operation = {
+                    key: value for key, value in active_map_operation.items()
+                    if key != 'thread'
+                }
             return {'state': state,
                     'active_map': self.active_map, 'pose': pose, 'pose_source': self.pose_source,
                     'localization_verified': self.localization_verified,
@@ -2448,6 +2480,9 @@ class ControlledSpatialPlugin:
                     'static_map_name': getattr(self, 'static_map_name', None),
                     'mapping_start_pose': self.mapping_start_pose,
                     'navigation': navigation,
+                    'map_operation': map_operation,
+                    'last_map_operation': getattr(
+                        self, 'last_map_operation', None),
                     'last_navigation': self.last_navigation, 'error': self.last_error,
                     'scan': {'frames': self.scan_frames, 'frame_id': self.scan_frame,
                              'single_lidar_topic': self.config.get('single_lidar_topic'),
@@ -2704,6 +2739,160 @@ class ControlledSpatialPlugin:
         )
         yaml_tmp.replace(yaml_path)
 
+    def _begin_map_operation(self, action, args):
+        """Start a host localization/map transition without blocking MCP."""
+        if action not in self.ASYNC_MAP_ACTIONS:
+            raise ValueError(f'Unsupported asynchronous map action: {action}')
+        args = dict(args or {})
+        map_name = None
+        if action in ('start_mapping', 'load_map'):
+            map_name = safe_name(args.get('map_name', ''))
+            args['map_name'] = map_name
+        elif action == 'stop_mapping':
+            map_name = self.active_map
+        elif action == 'unload_map':
+            map_name = self.active_map
+
+        if action == 'start_mapping':
+            self._require_scan()
+
+        with self.lock:
+            if getattr(self, 'map_operation', None) is not None:
+                return {
+                    'state': 'busy',
+                    'error': 'Another map/localization operation is in progress',
+                }
+            if self.nav is not None:
+                return {
+                    'state': 'error',
+                    'error': 'Stop navigation before changing maps or localization',
+                }
+            if action == 'start_mapping':
+                if self.mapping:
+                    raise RuntimeError(
+                        'Mapping already active; save it before starting another map')
+                if any(m['name'] == map_name for m in self.store.maps()):
+                    raise ValueError('Map already exists; use a new map name')
+            elif action == 'stop_mapping':
+                if not self.mapping:
+                    raise RuntimeError('Mapping is not active')
+            elif action == 'load_map':
+                if self.mapping:
+                    raise RuntimeError(
+                        'Save the active mapping session first')
+                if self.static_map_mode and not (self.root / map_name).is_dir():
+                    raise ValueError('Unknown map')
+            elif action == 'unload_map' and self.mapping:
+                raise RuntimeError('Stop mapping before unloading the map')
+
+            action_id = str(uuid.uuid4())
+            response_event = threading.Event()
+            if not hasattr(self, 'map_response_events'):
+                self.map_response_events = {}
+            self.map_response_events[action_id] = response_event
+            operation = {
+                'action_id': action_id,
+                'operation': action,
+                'map_name': map_name,
+                'state': 'starting',
+                'started_at': time.time(),
+                'thread': None,
+            }
+            self.map_operation = operation
+            self.last_error = ''
+
+        thread = threading.Thread(
+            target=self._run_map_operation,
+            args=(action, args, action_id),
+            daemon=True,
+            name=f'panther-{action}',
+        )
+        with self.lock:
+            if getattr(self, 'map_operation', None) is not operation:
+                return {
+                    'state': 'error',
+                    'error': 'Map operation was superseded before it started',
+                }
+            operation['thread'] = thread
+            try:
+                thread.start()
+            except Exception:
+                self.map_operation = None
+                self.map_response_events.pop(action_id, None)
+                raise
+        return {
+            'state': 'executing',
+            'status': 'accepted',
+            'action_id': MapActionId(action_id),
+            'operation': action,
+            'map_name': map_name,
+        }
+
+    def response_sent(self, action_id):
+        if not isinstance(action_id, MapActionId):
+            return
+        with self.lock:
+            event = getattr(self, 'map_response_events', {}).get(str(action_id))
+        if event is not None:
+            event.set()
+
+    def _run_map_operation(self, action, args, action_id):
+        with self.lock:
+            operation = getattr(self, 'map_operation', None)
+            if operation is None or operation.get('action_id') != action_id:
+                return
+            operation['state'] = 'running'
+        try:
+            result = self._dispatch(action, args, map_worker=True)
+            expected_state = {
+                'start_mapping': 'mapping',
+                'stop_mapping': 'saved',
+                'load_map': 'localized',
+                'unload_map': 'idle',
+            }[action]
+            failed = (
+                bool(result.get('error'))
+                or result.get('state') != expected_state
+            )
+            status = 'error' if failed else 'completed'
+            if failed:
+                self.last_error = (
+                    result.get('error')
+                    or result.get('message')
+                    or f'{action} ended in {result.get("state")}, '
+                       f'expected {expected_state}'
+                )
+        except Exception as exc:
+            self.last_error = str(exc)
+            result = {'state': 'error', 'error': str(exc)}
+            status = 'error'
+        completion = {'operation': action, **result}
+        with self.lock:
+            if getattr(self, 'map_operation', None) is operation:
+                self.map_operation = None
+            self.last_map_operation = {
+                'action_id': action_id,
+                'operation': action,
+                'status': status,
+                'finished_at': time.time(),
+                'result': result,
+            }
+            event = getattr(self, 'map_response_events', {}).get(action_id)
+        if event is not None and not event.wait(self.MAP_RESPONSE_WAIT_S):
+            print(
+                f'[controlled_spatial] map response_sent not observed for '
+                f'{action_id} after {self.MAP_RESPONSE_WAIT_S:g}s; '
+                'posting completion anyway',
+                flush=True,
+            )
+        with self.lock:
+            getattr(self, 'map_response_events', {}).pop(action_id, None)
+        threading.Thread(
+            target=self._notify,
+            args=(action_id, status, completion),
+            daemon=True,
+        ).start()
+
     def dispatch(self, action, args):
         try:
             if action == 'stop_nav':
@@ -2730,7 +2919,22 @@ class ControlledSpatialPlugin:
             self.last_error = str(exc)
             return {'state': 'error', 'error': str(exc)}
 
-    def _dispatch(self, action, args):
+    def _dispatch(self, action, args, map_worker=False):
+        lock = getattr(self, 'lock', None)
+        if lock is None:
+            map_operation_active = getattr(
+                self, 'map_operation', None) is not None
+        else:
+            with lock:
+                map_operation_active = getattr(
+                    self, 'map_operation', None) is not None
+        if map_operation_active and not map_worker:
+            return {
+                'state': 'busy',
+                'error': 'Another map/localization operation is in progress',
+            }
+        if action in self.ASYNC_MAP_ACTIONS and not map_worker:
+            return self._begin_map_operation(action, args)
         if action == 'list_maps':
             if self.static_map_mode:
                 directory_maps = sorted(
@@ -2749,18 +2953,20 @@ class ControlledSpatialPlugin:
             self._require_scan()
             with self.lock:
                 previous_map = self.active_map
+            host_mode_switched = False
             try:
-                if self.static_map_mode:
-                    self._localization_mode('mapping')
                 names = self._call('get_map_list').map_names
                 if name in names or any(
                         m['name'] == name for m in self.store.maps()):
                     raise ValueError('Map already exists; use a new map name')
+                if self.static_map_mode:
+                    self._localization_mode('mapping')
+                    host_mode_switched = True
                 self._transition()
                 self._call('reset')
                 self._call('set_localization_mode', data=False)
             except Exception:
-                if self.static_map_mode:
+                if self.static_map_mode and host_mode_switched:
                     self._restore_after_mapping_failure(previous_map)
                 raise
             with self.lock:

@@ -210,7 +210,11 @@ cards retain their behavior. Native map I/O uses `/unix_slam/reset`,
 `set_localization_mode`, `save_map`, `load_map`, `get_map_list` and
 `delete_map`. With `static_map_mode` enabled, a host mode manager switches
 between on-demand SLAM and the fixed `map_server` + AMCL chain. The card does
-not launch Nav2 or change controller parameters.
+not launch Nav2 or change controller parameters. Map lifecycle transitions are
+asynchronous: `start_mapping`, `stop_mapping`, `load_map` and `unload_map`
+return `executing` with an `action_id`, publish progress through `info`, and
+finish through `x-completion` only after the host localization transition and
+the required pose checks complete.
 
 - `start_mapping(map_name)`: require fresh `/scan` input, reject existing
   names, stop AMCL, start on-demand SLAM and enable mapping. Scan and local
