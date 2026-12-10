@@ -2,12 +2,10 @@
 
 import json
 import math
-import struct
-import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import arm_pose
 
@@ -73,7 +71,7 @@ class FakeMotion:
         self.commands.append(positions)
         angles = [positions[name] for name in self.chain.names]
         position, rotation, _ = self.chain.forward(angles)
-        point = arm_pose.Waypoint(tuple(position), tuple(arm_pose.quaternion_from_matrix(rotation)))
+        point = arm_pose.Waypoint(tuple(position), (0.0, 0.0, 0.0, 1.0))
         self.waypoints.append(("right_pose", point))
         return True
 
@@ -144,7 +142,7 @@ class ArmPoseTests(unittest.TestCase):
             else:
                 # Canvas may submit hidden fields from the other actions.
                 started = card.dispatch("jog", dict(args, direction=direction, distance_m=distance_m,
-                                                    image_x=0, image_y=0, x=0, y=0, z=0))
+                                                    x=0, y=0, z=0))
             self.assertEqual(started["state"], "moving")
             worker = threads.Thread.call_args.kwargs
             threads.Thread.return_value.start.assert_called_once()
@@ -158,171 +156,24 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move", "jog", "locate_xy", "stop", "info"}
+        actions = {"start", "move", "jog", "pose", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertNotIn("confirm", schema["properties"])
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["side", "x", "y", "z"])
         self.assertEqual(schema["x-action-params"]["jog"]["params"], ["side", "direction", "distance_m"])
-        self.assertEqual(schema["x-action-params"]["locate_xy"]["params"], ["image_x", "image_y"])
+        self.assertEqual(schema["x-action-params"]["pose"]["params"], [])
+        self.assertIn("mounting face", card.get_tool()["description"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
-        self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head", "waist", "leg", "base"})
+        self.assertEqual(schema["properties"]["distance_m"]["maximum"], 0.10)
+        self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "waist", "leg"})
         self.assertEqual(schema["x-completion"]["actions"], ["move", "jog"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         reply = card.dispatch("move", {"side": "right", **dict(zip("xyz", GOAL))})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
-
-    def test_locate_xy_returns_a_base_link_point_without_motion(self):
-        transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
-        transport.node = Mock()
-        transport._camera_data = threading.Condition()
-        transport._image_type = object()
-        transport._depth_qos = object()
-        transport._depth_subscription = object()
-        transport._depth_subscribed_at = time.monotonic()
-        stamp = SimpleNamespace(nanoseconds=123)
-        header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
-        depth = SimpleNamespace(header=header, width=2, height=2, encoding="16UC1",
-                                step=6, is_bigendian=True, data=struct.pack(">6H", 0, 1000, 0, 1000, 2000, 0))
-        info = SimpleNamespace(header=header, width=2, height=2, k=(2, 0, 0, 0, 2, 0, 0, 0, 1), d=[])
-        transport._on_depth(depth)
-        transport._on_camera_info(info)
-        transform = SimpleNamespace(rotation=SimpleNamespace(x=0, y=0, z=0, w=1),
-                                    translation=SimpleNamespace(x=2, y=3, z=4))
-        transport._tf = Mock()
-        transport._tf.lookup_transform.return_value = SimpleNamespace(transform=transform)
-        card = arm_pose.make_plugin({"allow_camera_mount_estimate": True}, "", object(), self.client)
-        with patch.object(arm_pose, "_RosTransport", return_value=transport):
-            card.dispatch("start", {})
-        class DisconnectedTF(LookupError):
-            pass
-
-        class ExtrapolatedTF(LookupError):
-            pass
-
-        class MissingTF(LookupError):
-            pass
-
-        modules = {
-            "rclpy.duration": SimpleNamespace(Duration=lambda *, seconds: seconds),
-            "rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda msg: msg)),
-            "tf2_ros": SimpleNamespace(TransformException=LookupError, ConnectivityException=DisconnectedTF,
-                                       ExtrapolationException=ExtrapolatedTF, LookupException=MissingTF),
-        }
-        with patch.dict("sys.modules", modules):
-            result = card.dispatch("locate_xy", {
-                "image_x": 0, "image_y": 0, "side": "left", "x": 0.2,
-            })
-            self.assertEqual(result, {"state": "located", "frame_id": "base_link",
-                                      "point": {"x": 3.0, "y": 4.0, "z": 6.0}, "depth_m": 2.0,
-                                      "pixel": {"u": 1, "v": 1}, "depth_stamp_ns": 123,
-                                      "transform_source": "tf"})
-            transport._tf.lookup_transform.assert_called_once_with("base_link", "color_optical_frame", stamp)
-            self.assertEqual(card.dispatch("locate_xy", {"image_x": -1, "image_y": -1})["error_code"],
-                             "DEPTH_INVALID")
-            transport._tf.lookup_transform.side_effect = LookupError
-            self.assertEqual(card.dispatch("locate_xy", {"image_x": 1, "image_y": 1})["error_code"],
-                             "CAMERA_TF_UNAVAILABLE")
-
-            half_turn_component = math.sqrt(0.5)
-            base_from_head = SimpleNamespace(
-                rotation=SimpleNamespace(x=0, y=0, z=half_turn_component, w=half_turn_component),
-                translation=transform.translation,
-            )
-            camera_from_optical = SimpleNamespace(
-                rotation=transform.rotation, translation=SimpleNamespace(x=0, y=1, z=0),
-            )
-            transport._tf.lookup_transform.reset_mock()
-            transport._tf.lookup_transform.side_effect = [
-                DisconnectedTF(), ExtrapolatedTF("TF has not arrived"),
-                SimpleNamespace(transform=base_from_head),
-                MissingTF("camera_link not available"),
-                SimpleNamespace(transform=camera_from_optical),
-            ]
-            estimate = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-            self.assertEqual(estimate["state"], "estimated")
-            self.assertEqual(estimate["transform_source"], "assumed_coincident_mount")
-            for axis, expected in zip("xyz", (0.0, 4.0, 6.0)):
-                self.assertAlmostEqual(estimate["point"][axis], expected)
-            self.assertEqual(transport._tf.lookup_transform.call_args_list, [
-                call("base_link", "color_optical_frame", stamp),
-                call("base_link", "head_rs_link", stamp),
-                call("base_link", "head_rs_link", stamp, timeout=0.5),
-                call("camera_link", "color_optical_frame", stamp),
-                call("camera_link", "color_optical_frame", stamp, timeout=0.5),
-            ])
-            fixed_config = {
-                "allow_camera_mount_estimate": True,
-                "depth_max_age_s": 1.5,
-                "camera_link_from_optical": {
-                    "optical_frame": "color_optical_frame",
-                    "rotation_xyzw": [0, 0, 0, 1],
-                    "translation_xyz_m": [0, 1, 0],
-                },
-            }
-            fixed_card = arm_pose.make_plugin(fixed_config, "", object(), self.client)
-            with patch.object(arm_pose, "_RosTransport", return_value=transport):
-                fixed_card.dispatch("start", {})
-            transport._tf.lookup_transform.reset_mock()
-            transport._tf.lookup_transform.side_effect = [
-                DisconnectedTF(), SimpleNamespace(transform=base_from_head),
-            ]
-            transport._depth = depth, time.monotonic() - 1.2
-            fixed_result = fixed_card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-            self.assertEqual(fixed_result["state"], "estimated")
-            self.assertEqual(fixed_result["transform_source"], "configured_camera_tf_assumed_coincident_mount")
-            self.assertEqual(fixed_result["point"], estimate["point"])
-            self.assertEqual(transport._tf.lookup_transform.call_args_list, [
-                call("base_link", "color_optical_frame", stamp),
-                call("base_link", "head_rs_link", stamp),
-            ])
-            transport._on_depth(depth)
-            transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError("missing head transform")]
-            error = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-            self.assertEqual(error, {"state": "error", "error_code": "CAMERA_TF_UNAVAILABLE",
-                                     "message": "Camera-to-base_link transform unavailable"})
-            transport.node.get_logger.return_value.warning.assert_called_with(
-                "TF base_link <- head_rs_link at depth stamp 123 ns: LookupError: missing head transform"
-            )
-            transport._depth = depth, time.monotonic() - 2
-            with patch.object(transport._camera_data, "wait_for", side_effect=lambda check, timeout: check()) as wait:
-                self.assertEqual(fixed_card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
-                                 "DEPTH_UNAVAILABLE")
-                self.assertEqual(wait.call_args.kwargs["timeout"], 2.0)
-            self.assertIn("camera_info_received=True", transport.node.get_logger.return_value.warning.call_args.args[0])
-
-            def deliver_fresh_depth(check, timeout):
-                self.assertFalse(check())
-                transport._on_depth(depth)
-                return check()
-
-            transport._tf.lookup_transform.side_effect = None
-            with patch.object(transport._camera_data, "wait_for", side_effect=deliver_fresh_depth):
-                result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-                self.assertEqual(result["state"], "located")
-
-            # A long-running stall recreates only the depth subscription. Failed
-            # retries share the same cooldown, keeping the original cache stale.
-            transport._depth_subscribed_at = time.monotonic() - 120
-            transport._depth = depth, transport._depth_subscribed_at
-            previous_subscription = transport._depth_subscription
-            with patch.object(transport._camera_data, "wait_for", side_effect=lambda check, timeout: check()):
-                for _ in range(2):
-                    result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-                    self.assertEqual(result["error_code"], "DEPTH_UNAVAILABLE")
-            transport.node.destroy_subscription.assert_called_once_with(previous_subscription)
-            transport.node.create_subscription.assert_called_once_with(
-                transport._image_type, arm_pose.DEPTH_TOPIC, transport._on_depth, transport._depth_qos)
-            with patch.object(transport._camera_data, "wait_for", side_effect=deliver_fresh_depth):
-                result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-                self.assertEqual(result["state"], "located")
-        self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 2})["error_code"], "BAD_ARGUMENT")
-        self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0, "name": "cup"})["error_code"],
-                         "BAD_ARGUMENT")
-        self.assertEqual(card.dispatch("info", {})["state"], "idle")
 
     def test_rejects_invalid_arguments(self):
         card = self.start_card(hardware_enable=True)
@@ -360,6 +211,16 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(self.mpc.requests, ["query"])
         self.assertEqual(self.mpc.commands, [])
 
+    def test_unsolved_target_diagnostic_reports_endpoint_status(self):
+        card = self.start_card()
+        chain = arm_pose.FlangeChain("right", START_JOINTS)
+        failed = arm_pose.UnsolvedWaypoint(1, 2, chain.initial)
+        deadline = time.monotonic() + 5.0
+        self.assertEqual(card._explain_unsolved_target(chain, START_POSITION, failed, deadline).code,
+                         "IK_PATH_UNRESOLVED")
+        self.assertEqual(card._explain_unsolved_target(chain, (5.0, 0.0, 0.0), failed, deadline).code,
+                         "TARGET_IK_FAILED")
+
     def test_real_preflight_respects_joint_and_cartesian_limits(self):
         card = self.start_card()
         chain = arm_pose.FlangeChain("right", START_JOINTS)
@@ -377,7 +238,7 @@ class ArmPoseTests(unittest.TestCase):
             self.assertLessEqual(math.dist(position, point.position), 0.00002 + 1e-9)
             previous_position, previous_joints = point.position, point.joints
         with self.assertRaises(arm_pose.InvalidPath):
-            chain.solve(GOAL, None, chain.initial, time.monotonic() + 2.0, max_delta=0.0001)
+            chain.solve(GOAL, chain.initial, time.monotonic() + 2.0, max_delta=0.0001)
 
     def test_jog_moves_even_when_distance_is_below_absolute_move_tolerance(self):
         card = self.start_card(hardware_enable=True)
@@ -393,7 +254,7 @@ class ArmPoseTests(unittest.TestCase):
         chain = arm_pose.FlangeChain("right", START_JOINTS)
         with self.assertRaises(arm_pose.StepRateExceeded):
             arm_pose.checked_points(chain, START_POSITION, START_ORIENTATION, nominal, card._rate,
-                                    card._joint_speed, time.monotonic() + 2.0, keep_orientation=False)
+                                    card._joint_speed, time.monotonic() + 2.0)
         plan = card._plan("right_pose", self.mpc.feedback(1), START_POSITION, target)
         self.assertGreater(len(plan), len(nominal))
         self.assertEqual(plan[-1].position, target)
@@ -439,7 +300,7 @@ class ArmPoseTests(unittest.TestCase):
         args = {"side": "right", "direction": "left", "distance_m": 0.01}
         for field, value, error in (
             ("distance_m", 0.0, "BAD_ARGUMENT"),
-            ("distance_m", 0.051, "BAD_ARGUMENT"),
+            ("distance_m", 0.101, "BAD_ARGUMENT"),
             ("distance_m", float("nan"), "BAD_ARGUMENT"),
             ("direction", "diagonal", "BAD_ARGUMENT"),
             ("confirm", False, "BAD_ARGUMENT"),
@@ -447,6 +308,36 @@ class ArmPoseTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 self.assertEqual(card.dispatch("jog", {**args, field: value})["error_code"], error)
         self.assertEqual(card.dispatch("jog", args)["error_code"], "ARM_POSE_DISABLED")
+        self.assertEqual(card.dispatch("jog", {**args, "distance_m": 0.10})["error_code"], "ARM_POSE_DISABLED")
+        self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_pose_reports_both_wrist_mounting_faces_without_motion(self):
+        card = self.start_card()
+        card._on_feedback(self.mpc.feedback(1))
+        result = card.dispatch("pose", {})
+        self.assertEqual((result["state"], result["frame_id"]), ("ok", "base_link"))
+        self.assertEqual(tuple(result["left"][axis] for axis in "xyz"), (0.0, 0.18, 0.74))
+        self.assertEqual(tuple(result["right"][axis] for axis in "xyz"), START_POSITION)
+        # The vendor virtual point sits HAND_EE_OFFSET_M along the flange +Z axis.
+        for side, base in (("left", (0.0, 0.18, 0.74)), ("right", START_POSITION)):
+            with self.subTest(side=side):
+                virtual = tuple(result["points"]["hand_ee"][side][axis] for axis in "xyz")
+                self.assertAlmostEqual(math.dist(virtual, base), arm_pose.HAND_EE_OFFSET_M)
+        # The left chain of this fake has an identity orientation, so the offset is +Z.
+        self.assertAlmostEqual(result["points"]["hand_ee"]["left"]["z"] - 0.74, arm_pose.HAND_EE_OFFSET_M)
+        self.assertLess(result["feedback_age_s"], 0.5)
+        self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_pose_reports_unavailable_without_fresh_feedback(self):
+        card = self.start_card()
+        self.assertEqual(card.dispatch("pose", {})["error_code"], "POSE_UNAVAILABLE")
+        card._on_feedback(self.mpc.feedback(1))
+        message, received_at, stamps = card._latest
+        card._latest = (message, received_at - 10.0, stamps)
+        result = card.dispatch("pose", {})
+        self.assertEqual(result["error_code"], "POSE_UNAVAILABLE")
+        self.assertGreater(result["feedback_age_s"], 0.5)
+        self.assertEqual(card.dispatch("pose", {"extra": 1})["error_code"], "BAD_ARGUMENT")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
     def test_at_target_completes_without_touching_mpc(self):
@@ -568,7 +459,7 @@ class ArmPoseTests(unittest.TestCase):
                                      "max_joint_speed_rad_s": 1.0}, "", object(), self.client)
         self.assertEqual((card._max_step, card._speed, card._joint_speed), (0.008, 0.08, 0.15))
 
-    def test_non_target_joint_motion_aborts_even_when_head_pose_is_unchanged(self):
+    def test_leg_joint_motion_aborts_the_move(self):
         card = self.start_card(hardware_enable=True)
         publish = self.mpc.publish
 
@@ -583,7 +474,7 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(result["details"]["published_frames"], 1)
         self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
-    def test_head_displacement_reports_poses_and_frames(self):
+    def test_head_motion_during_a_move_is_ignored(self):
         card = self.start_card(hardware_enable=True)
         publish = self.mpc.publish
 
@@ -593,12 +484,8 @@ class ArmPoseTests(unittest.TestCase):
 
         card._router.publish.side_effect = move_head
         status, result = self.run_move(card)
-        self.assertEqual((status, result["error_code"]), ("error", "NON_TARGET_MOVED"))
-        details = result["details"]
-        self.assertEqual(details["non_target"], "head_pose")
-        self.assertEqual(details["non_target_start_m"], (0.0, 0.0, 1.4))
-        self.assertEqual(details["non_target_actual_m"], self.mpc.head_position)
-        self.assertEqual(details["published_frames"], 1)
+        self.assertEqual(status, "completed")
+        self.assertEqual(self.mpc.head_position, (0.03, 0.0, 1.4))
 
     def test_mpc_activation_during_move_aborts_before_next_command(self):
         card = self.start_card(hardware_enable=True)

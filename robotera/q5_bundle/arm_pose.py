@@ -21,6 +21,7 @@ from q5_acp import notify
 
 CARD = "arm_pose"
 CHANNELS = ("left_pose", "right_pose", "head_pose")
+ARM_CHANNELS = ("left_pose", "right_pose")
 FRAME = "base_link"
 ACTION_TIMEOUT_S = 60.0
 SETTLE_TIMEOUT_S = 3.0
@@ -35,27 +36,21 @@ HOLD_REPETITIONS = 3
 STOP_JOIN_TIMEOUT_S = 1.0
 NON_TARGET_POSITION_LIMIT_M = 0.02
 NON_TARGET_JOINT_LIMIT_RAD = 0.02
-FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint",
-                     "neck_yaw_joint", "neck_pitch_joint")
+FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint")
 IK_PREFLIGHT_TIMEOUT_S = 5.0
 IK_POSITION_TOLERANCE_M = 0.00002
-DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
-CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
-DEPTH_MAX_AGE_S = 0.5
-CAMERA_SAMPLE_WAIT_S = 2.0
-DEPTH_RECONNECT_AFTER_S = 5.0
-CAMERA_TF_WAIT_S = 0.5
-HEAD_CAMERA_MOUNT = "head_rs_link"
-CAMERA_ROOT = "camera_link"
+# Distance from the wrist mounting-face center (*_arm_flange_link) to the vendor
+# virtual point (*_hand_ee_link), measured along the flange +Z axis.
+HAND_EE_OFFSET_M = 0.064
 JOG_AXES = {
     "forward": (1, 0, 0), "backward": (-1, 0, 0),
     "left": (0, 1, 0), "right": (0, -1, 0),
     "up": (0, 0, 1), "down": (0, 0, -1),
 }
 MIN_JOG_DISTANCE_M = 0.001
-MAX_JOG_DISTANCE_M = 0.05
+MAX_JOG_DISTANCE_M = 0.10
 MAX_JOG_SPEED_M_S = 0.02
-ACTION_FIELDS = {"image_x", "image_y", "side", "x", "y", "z", "direction", "distance_m"}
+ACTION_FIELDS = {"side", "x", "y", "z", "direction", "distance_m"}
 
 
 class InvalidPath(Exception):
@@ -118,59 +113,10 @@ def _error(code, message):
     return {"state": "error", "error_code": code, "message": message}
 
 
-def _transform_point(transform, point):
-    q, t = transform.rotation, transform.translation
-    rotation = (q.x, q.y, q.z, q.w)
-    translation = np.array((t.x, t.y, t.z))
-    if not math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01) or not np.isfinite(translation).all():
-        raise MotionError("CAMERA_TF_UNAVAILABLE", "Invalid camera transform")
-    return _quaternion_matrix(rotation) @ point + translation
-
-
-def _depth_point(depth, info, image_x, image_y):
-    """Back-project a VOP color-image point into the color optical frame, in meters.
-
-    VOP uses unitless coordinates in [-1, 1], centered on the image.
-    Image X increases to the right and image Y increases downward.
-    The optical frame starts at the camera's optical center, with X right,
-    Y down and Z forward along the optical axis.
-    """
-    if (not depth.header.frame_id or depth.header.frame_id != info.header.frame_id
-            or (depth.width, depth.height) != (info.width, info.height)):
-        raise MotionError("CAMERA_CALIBRATION", "Aligned depth and camera intrinsics do not match")
-    fx, fy, cx, cy = (info.k[index] for index in (0, 4, 2, 5))
-    if not all(math.isfinite(value) for value in (fx, fy, cx, cy)) or min(fx, fy) <= 0:
-        raise MotionError("CAMERA_CALIBRATION", "Invalid color camera intrinsics")
-    if depth.encoding not in ("16UC1", "mono16") or (
-            min(depth.width, depth.height) <= 0 or depth.step < depth.width * 2
-            or len(depth.data) < depth.step * depth.height):
-        raise MotionError("DEPTH_INVALID", "Expected a 16-bit aligned depth image in millimeters")
-    u = min(round((image_x + 1) * depth.width / 2), depth.width - 1)
-    v = min(round((image_y + 1) * depth.height / 2), depth.height - 1)
-    offset = v * depth.step + u * 2
-    z = int.from_bytes(depth.data[offset:offset + 2], "big" if depth.is_bigendian else "little") / 1000
-    if z <= 0:
-        raise MotionError("DEPTH_INVALID", "The selected image point has no depth measurement")
-    x_distorted, y_distorted = (u - cx) / fx, (v - cy) / fy
-    x, y = x_distorted, y_distorted
-    if any(info.d):
-        if (info.distortion_model != "plumb_bob" or len(info.d) != 5
-                or not all(math.isfinite(value) for value in info.d)):
-            raise MotionError("CAMERA_CALIBRATION", "Unsupported color camera distortion model")
-        k1, k2, p1, p2, k3 = info.d
-        for _ in range(12):
-            r2 = x * x + y * y
-            radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
-            dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
-            dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
-            if math.hypot(x * radial + dx - x_distorted, y * radial + dy - y_distorted) < 1e-7:
-                break
-            if not math.isfinite(radial) or radial <= 0:
-                raise MotionError("CAMERA_CALIBRATION", "Color camera undistortion failed")
-            x, y = (x_distorted - dx) / radial, (y_distorted - dy) / radial
-        else:
-            raise MotionError("CAMERA_CALIBRATION", "Color camera undistortion did not converge")
-    return np.array((x * z, y * z, z)), (u, v)
+def _hand_ee(pose):
+    """Vendor virtual point: mounting face plus HAND_EE_OFFSET_M along flange +Z."""
+    offset = _quaternion_matrix(_xyzw(pose)) @ np.array((0.0, 0.0, HAND_EE_OFFSET_M))
+    return tuple(a + b for a, b in zip(_xyz(pose), offset))
 
 
 class _RosTransport:
@@ -178,8 +124,6 @@ class _RosTransport:
         from lifecycle_msgs.srv import GetState
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import CameraInfo, Image
-        from tf2_ros import Buffer, TransformListener
         from xbot_common_interfaces.msg import ServoPose
         from xbot_common_interfaces.srv import StringMessage
 
@@ -190,117 +134,7 @@ class _RosTransport:
         self.service = self.node.create_client(StringMessage, "/teleoperation/service")
         self.lifecycle_service = self.node.create_client(GetState, "/motion_manager/get_state")
         self.lifecycle_request = GetState.Request
-        self._camera_data = threading.Condition()
-        self._depth = None
-        self._camera_info = None
-        self._image_type = Image
-        self._depth_qos = qos_profile_sensor_data
-        self._depth_subscribed_at = time.monotonic()
-        self._tf = Buffer()
-        self._tf_listener = TransformListener(self._tf, self.node)
-        self._depth_subscription = self.node.create_subscription(Image, DEPTH_TOPIC, self._on_depth,
-                                                                 qos_profile_sensor_data)
-        self.node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info, qos_profile_sensor_data)
         executor.add_node(self.node)
-
-    def _on_depth(self, depth):
-        with self._camera_data:
-            self._depth = depth, time.monotonic()
-            self._camera_data.notify_all()
-
-    def _on_camera_info(self, info):
-        with self._camera_data:
-            self._camera_info = info
-            self._camera_data.notify_all()
-
-    def _recover_depth_subscription(self, depth_max_age_s):
-        # Called with the camera condition held so concurrent requests share one retry.
-        now = time.monotonic()
-        last_frame = self._depth[1] if self._depth is not None else self._depth_subscribed_at
-        if now - max(last_frame, self._depth_subscribed_at) < max(DEPTH_RECONNECT_AFTER_S, depth_max_age_s):
-            return
-        # Keep the last receive timestamp for diagnostics if the replacement also stalls.
-        self._depth_subscribed_at = now
-        try:
-            replacement = self.node.create_subscription(self._image_type, DEPTH_TOPIC, self._on_depth,
-                                                        self._depth_qos)
-        except Exception as exc:
-            self.node.get_logger().warning(f"Could not recreate aligned depth subscription: {exc}")
-            return
-        self.node.destroy_subscription(self._depth_subscription)
-        self._depth_subscription = replacement
-        self.node.get_logger().info(f"Recreated aligned depth subscription after {now - last_frame:.1f} s without depth")
-
-    def locate(self, x, y, *, depth_max_age_s=DEPTH_MAX_AGE_S,
-               allow_mount_estimate=False, camera_link_from_optical=None):
-        from rclpy.duration import Duration
-        from rclpy.time import Time
-        from tf2_ros import ConnectivityException, ExtrapolationException, LookupException, TransformException
-
-        def camera_ready():
-            return (self._depth is not None and self._camera_info is not None
-                    and time.monotonic() - self._depth[1] <= depth_max_age_s)
-
-        with self._camera_data:
-            if not camera_ready():
-                self._recover_depth_subscription(depth_max_age_s)
-            ready = self._camera_data.wait_for(camera_ready, timeout=CAMERA_SAMPLE_WAIT_S)
-            sample, info = self._depth, self._camera_info
-        if not ready:
-            depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
-            self.node.get_logger().warning(
-                f"locate_xy could not get camera data: depth age={depth_age}, "
-                f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
-            )
-            raise MotionError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
-        depth = sample[0]
-        stamp = Time.from_msg(depth.header.stamp)
-        if not stamp.nanoseconds:
-            raise MotionError("DEPTH_INVALID", "The depth image has no capture timestamp")
-        point, pixel = _depth_point(depth, info, x, y)
-        optical_frame = depth.header.frame_id
-        transform_source = "tf"
-        target, source = FRAME, optical_frame
-
-        def lookup(target, source):
-            try:
-                return self._tf.lookup_transform(target, source, stamp).transform
-            except (LookupException, ExtrapolationException):
-                # ROS callbacks keep receiving TF on the executor while the MCP request waits.
-                return self._tf.lookup_transform(
-                    target, source, stamp, timeout=Duration(seconds=CAMERA_TF_WAIT_S)).transform
-
-        try:
-            try:
-                base_from_optical = lookup(target, source)
-                position = _transform_point(base_from_optical, point)
-            except (ConnectivityException, LookupException):
-                if not allow_mount_estimate:
-                    raise
-                # Test-only assumption: head_rs_link and camera_link share origin and axes.
-                target, source = FRAME, HEAD_CAMERA_MOUNT
-                base_from_mount = lookup(target, source)
-                if camera_link_from_optical is None:
-                    target, source = CAMERA_ROOT, optical_frame
-                    camera_point = _transform_point(lookup(target, source), point)
-                    transform_source = "assumed_coincident_mount"
-                else:
-                    configured_frame, rotation, translation = camera_link_from_optical
-                    if optical_frame != configured_frame:
-                        raise MotionError("CAMERA_CALIBRATION",
-                                          "Configured optical frame does not match the depth frame")
-                    camera_point = rotation @ point + translation
-                    transform_source = "configured_camera_tf_assumed_coincident_mount"
-                position = _transform_point(base_from_mount, camera_point)
-        except TransformException as exc:
-            self.node.get_logger().warning(
-                f"TF {target} <- {source} at depth stamp {stamp.nanoseconds} ns: {type(exc).__name__}: {exc}",
-            )
-            raise MotionError("CAMERA_TF_UNAVAILABLE", "Camera-to-base_link transform unavailable") from exc
-        state = "located" if transform_source == "tf" else "estimated"
-        return {"state": state, "frame_id": FRAME, "point": dict(zip("xyz", map(float, position))),
-                "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),
-                "depth_stamp_ns": stamp.nanoseconds, "transform_source": transform_source}
 
     def query_mpc(self):
         """Read the controller interlock for direct joint commands."""
@@ -339,21 +173,6 @@ class Plugin:
         self._client = client
         self._router = get_router(client, executor)
         self._hardware_enable = config.get("hardware_enable") is True
-        self._allow_camera_mount_estimate = config.get("allow_camera_mount_estimate") is True
-        self._camera_link_from_optical = None
-        fixed_camera_tf = config.get("camera_link_from_optical")
-        if fixed_camera_tf is not None:
-            if not isinstance(fixed_camera_tf, dict):
-                raise ValueError("arm_pose camera_link_from_optical must be a mapping")
-            optical_frame = fixed_camera_tf.get("optical_frame")
-            rotation = np.asarray(fixed_camera_tf.get("rotation_xyzw"), dtype=float)
-            translation = np.asarray(fixed_camera_tf.get("translation_xyz_m"), dtype=float)
-            if (not isinstance(optical_frame, str) or not optical_frame.strip()
-                    or rotation.shape != (4,) or translation.shape != (3,)
-                    or not math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01)
-                    or not np.isfinite(translation).all()):
-                raise ValueError("arm_pose camera_link_from_optical needs a frame, unit quaternion and finite translation")
-            self._camera_link_from_optical = optical_frame, _quaternion_matrix(rotation), translation
         self._transport = None
         self._state_lock = threading.Lock()
         self._active = None
@@ -368,13 +187,11 @@ class Plugin:
         self._max_step = float(config.get("max_cartesian_step_m", MAX_CARTESIAN_STEP_M))
         self._joint_speed = float(config.get("max_joint_speed_rad_s", MAX_JOINT_SPEED_RAD_S))
         self._tracking_timeout = float(config.get("tracking_timeout_s", 1.0))
-        self._depth_max_age_s = float(config.get("depth_max_age_s", DEPTH_MAX_AGE_S))
         for name, value in (
             ("max_cartesian_speed_m_s", self._speed),
             ("max_cartesian_step_m", self._max_step),
             ("max_joint_speed_rad_s", self._joint_speed),
             ("tracking_timeout_s", self._tracking_timeout),
-            ("depth_max_age_s", self._depth_max_age_s),
         ):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"arm_pose {name} must be finite and positive")
@@ -386,37 +203,30 @@ class Plugin:
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": (
-                "Move one Q5 wrist flange to a position in base_link (meters), "
+                "Move one Q5 wrist mounting face to a position in base_link (meters), "
                 "allowing the wrist orientation to adapt along the path. "
-                "In Motus, move reserves both arms and the head. "
-                "Schedule head and other arm actions separately. "
-                "locate_xy reports a surface point in base_link (meters) without moving the robot."
+                "In Motus, move reserves both arms, the waist and the legs. "
+                "Head motions can run at the same time."
             ),
             "inputSchema": {
                 "type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["start", "move", "jog", "locate_xy", "stop", "info"]},
+                    "action": {"type": "string",
+                               "enum": ["start", "move", "jog", "pose", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
                     "direction": {"type": "string", "enum": list(JOG_AXES),
                                   "description": "Direction relative to the Q5 chassis."},
                     "distance_m": {"type": "number", "minimum": MIN_JOG_DISTANCE_M,
                                    "maximum": MAX_JOG_DISTANCE_M,
                                    "description": "Wrist displacement in meters."},
-                    # Absolute wrist-flange target in the URDF chassis frame.
+                    # Absolute wrist mounting-face target in the URDF chassis frame.
                     # Zero is the base_link origin. Directions are relative to Q5.
-                    "x": {"type": "number", "description": "Wrist-flange X in base_link (meters), positive forward."},
-                    "y": {"type": "number", "description": "Wrist-flange Y in base_link (meters), positive to the robot's left."},
-                    "z": {"type": "number", "description": "Wrist-flange Z in base_link (meters), positive up."},
-                    "image_x": {"type": "number", "minimum": -1, "maximum": 1,
-                                "description": "VOP color-image X, unitless: left -1, center 0, right +1."},
-                    "image_y": {"type": "number", "minimum": -1, "maximum": 1,
-                                "description": "VOP color-image Y, unitless: top -1, center 0, bottom +1."},
+                    "x": {"type": "number", "description": "Mounting-face X in base_link (meters), positive forward."},
+                    "y": {"type": "number", "description": "Mounting-face Y in base_link (meters), positive to the robot's left."},
+                    "z": {"type": "number", "description": "Mounting-face Z in base_link (meters), positive up."},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
                 "allOf": [{
-                    "if": {"properties": {"action": {"const": "locate_xy"}}},
-                    "then": {"required": ["image_x", "image_y"]},
-                }, {
                     "if": {"properties": {"action": {"const": "jog"}}},
                     "then": {"required": ["side", "direction", "distance_m"]},
                 }],
@@ -424,15 +234,15 @@ class Plugin:
                 "x-action-params": {
                     "start": {"params": []},
                     "move": {"params": ["side", "x", "y", "z"],
-                             "description": "Move the wrist flange to an absolute XYZ target in the Q5 chassis frame."},
+                             "description": "Move the wrist mounting face to an absolute XYZ target in the Q5 chassis frame."},
                     "jog": {"params": ["side", "direction", "distance_m"],
-                            "description": "Move the wrist flange relative to its current position."},
-                    "locate_xy": {"params": ["image_x", "image_y"],
-                                  "description": "Use recent aligned depth to return a stationary surface point in base_link (meters)."},
+                            "description": "Move the wrist mounting face relative to its current position."},
+                    "pose": {"params": [],
+                             "description": "Report the current left/right wrist mounting-face centers in base_link; points.hand_ee is the vendor virtual point."},
                     "stop": {"params": []}, "info": {"params": []},
                 },
                 "x-completion": {"actions": ["move", "jog"], "timeout": ACTION_TIMEOUT_S},
-                "x-resource": ["arm_l", "arm_r", "head", "waist", "leg", "base"],
+                "x-resource": ["arm_l", "arm_r", "waist", "leg"],
             },
         }
 
@@ -462,6 +272,28 @@ class Plugin:
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
                 "action_id": self._active}
 
+    def _poses(self):
+        # Read-only: report the cached /get_pose wrist positions without ROS calls.
+        with self._state_lock:
+            latest = self._latest
+        if latest is None:
+            return _error("POSE_UNAVAILABLE", "Start the card before reading the wrist positions")
+        age_s = time.monotonic() - latest[1]
+        if age_s > FEEDBACK_MAX_AGE_S:
+            return {**_error("POSE_UNAVAILABLE", "Wrist pose feedback went stale"),
+                    "feedback_age_s": round(age_s, 4)}
+
+        def point(values):
+            return dict(zip("xyz", map(float, values)))
+
+        left, right = latest[0].left_pose, latest[0].right_pose
+        return {"state": "ok", "frame_id": FRAME,
+                "left": point(_xyz(left)),
+                "right": point(_xyz(right)),
+                "points": {"hand_ee": {"left": point(_hand_ee(left)),
+                                       "right": point(_hand_ee(right))}},
+                "feedback_age_s": round(age_s, 4)}
+
     def dispatch(self, action, args):
         if action == "start":
             return self.start()
@@ -470,25 +302,13 @@ class Plugin:
         if action == "info":
             with self._state_lock:
                 return self._info()
-        if action == "locate_xy":
-            x, y = args.get("image_x"), args.get("image_y")
-            # Canvas hides fields for other actions but still sends their values.
-            # Only the image coordinates participate in this read-only action.
-            if set(args) - ACTION_FIELDS or not all(
-                    type(value) in (int, float) and -1 <= value <= 1 for value in (x, y)):
-                return _error("BAD_ARGUMENT", "Provide image_x and image_y in the VOP range [-1, 1]")
-            if self._transport is None:
-                return _error("DEPTH_UNAVAILABLE", "Start the card before locating an image point")
-            try:
-                return self._transport.locate(
-                    x, y, depth_max_age_s=self._depth_max_age_s,
-                    allow_mount_estimate=self._allow_camera_mount_estimate,
-                    camera_link_from_optical=self._camera_link_from_optical,
-                )
-            except MotionError as exc:
-                return _error(exc.code, str(exc))
+        if action == "pose":
+            # Read-only: the canvas still sends the hidden fields of other actions.
+            if set(args) - ACTION_FIELDS:
+                return _error("BAD_ARGUMENT", "pose takes no arguments")
+            return self._poses()
         if action not in ("move", "jog"):
-            return _error("BAD_ARGUMENT", "Expected start, move, jog, locate_xy, stop or info")
+            return _error("BAD_ARGUMENT", "Expected start, move, jog, pose, stop or info")
         side = args.get("side")
         if side not in ("left", "right"):
             return _error("BAD_ARGUMENT", "Provide side (left or right)")
@@ -500,7 +320,9 @@ class Plugin:
             if (not isinstance(direction, str) or direction not in JOG_AXES
                     or type(distance) not in (int, float)
                     or not MIN_JOG_DISTANCE_M <= distance <= MAX_JOG_DISTANCE_M):
-                return _error("BAD_ARGUMENT", "Provide a chassis direction and distance_m from 0.001 to 0.05")
+                return _error("BAD_ARGUMENT",
+                              f"Provide a chassis direction and distance_m from "
+                              f"{MIN_JOG_DISTANCE_M:g} to {MAX_JOG_DISTANCE_M:g} m")
             target = tuple(distance * axis for axis in JOG_AXES[direction])
         else:
             try:
@@ -618,10 +440,10 @@ class Plugin:
                 time.sleep(1.0 / self._rate)
         return published
 
-    def _check_reach(self, channel, target, joints):
+    def _check_reach(self, chain, target):
         try:
-            shoulder, radius = reach_bound(channel.removesuffix("_pose"), joints)
-        except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
+            shoulder, radius = chain.shoulder_and_radius()
+        except (KeyError, TypeError, ValueError) as exc:
             raise MotionError("NOT_READY", "Unable to determine the current shoulder position") from exc
         # Allow for model error and reject only points beyond the generous bound.
         distance = math.dist(shoulder, target)
@@ -660,7 +482,6 @@ class Plugin:
             result = self._already_at_target(start, target, tolerance)
             if result is None:
                 self._require_mpc_idle()
-                self._require_exclusive_publisher()
                 result = self._follow(channel, target, feedback[0], action_deadline - ACP_RESERVE_S,
                                       tolerance, speed)
             status = "completed"
@@ -705,10 +526,14 @@ class Plugin:
         joints = self._joint_feedback(names + non_target_names)
         stationary = {name: joints[name] for name in non_target_names}
         start = _xyz(getattr(baseline, channel))
-        self._check_reach(channel, target, joints)
+        try:
+            chain = FlangeChain(side, joints)
+        except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
+            raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
+        self._check_reach(chain, target)
         motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
         points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
-                            speed=speed, joints=joints)
+                            speed=speed, chain=chain)
         period = 1.0 / self._rate
         if time.monotonic() + len(points) * period > motion_deadline:
             raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
@@ -745,13 +570,15 @@ class Plugin:
             self._cancel.wait(1.0 / self._rate)
         raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")
 
-    def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None, joints=None):
-        if joints is None:
-            joints = self._joint_feedback()
-        try:
-            chain = FlangeChain(channel.removesuffix("_pose"), joints)
-        except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
-            raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
+    def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None,
+              chain=None, joints=None):
+        if chain is None:
+            if joints is None:
+                joints = self._joint_feedback()
+            try:
+                chain = FlangeChain(channel.removesuffix("_pose"), joints)
+            except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
+                raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
         quaternion = _xyzw(getattr(baseline, channel))
         now = time.monotonic()
         if motion_deadline is None:
@@ -761,27 +588,15 @@ class Plugin:
         try:
             self._guard()
             frame_budget = math.floor((motion_deadline - time.monotonic()) * self._rate)
-            if frame_budget < 1:
-                raise MotionError("ACTION_TIMEOUT", "No time left to execute the trajectory")
             points = list(islice(trajectory(start, target, speed, self._rate, self._max_step),
-                                 frame_budget + 1))
+                                 max(frame_budget + 1, 0)))
             samples = []
             retimed_points = []
             checked_points(chain, start, quaternion, points, self._rate, self._joint_speed, deadline,
-                           joint_samples=samples, keep_orientation=False, retimed_points=retimed_points,
+                           joint_samples=samples, retimed_points=retimed_points,
                            frame_budget=frame_budget, guard=self._guard)
-            plan = []
-            previous = quaternion
-            for point, values in zip(retimed_points, samples, strict=True):
-                if time.monotonic() >= deadline:
-                    raise PlanningTimeout("Flange IK exceeded the preflight time budget")
-                _, rotation, _ = chain.forward(values)
-                orientation = quaternion_from_matrix(rotation)
-                if sum(a * b for a, b in zip(previous, orientation)) < 0:
-                    orientation = -orientation
-                previous = tuple(float(v) for v in orientation)
-                plan.append(Waypoint(point, previous, tuple(float(v) for v in values)))
-            return plan
+            return [Waypoint(point, (), tuple(float(v) for v in values))
+                    for point, values in zip(retimed_points, samples, strict=True)]
         except PlanningTimeout as exc:
             raise MotionError("PLANNING_TIMEOUT", str(exc)) from exc
         except StepRateExceeded as exc:
@@ -799,7 +614,7 @@ class Plugin:
         for seed in (chain.initial, failed_point.seed, (chain.lower + chain.upper) / 2):
             self._guard()
             try:
-                chain.solve(target, None, seed, deadline)
+                chain.solve(target, seed, deadline)
             except PlanningTimeout:
                 return MotionError("IK_PATH_UNRESOLVED", f"{failed_point}; endpoint diagnostic timed out")
             except InvalidPath:
@@ -812,7 +627,9 @@ class Plugin:
         if feedback is None:
             raise MotionError("NOT_READY", "Pose feedback became stale")
         joint_changes = {name: joints[name] - start for name, start in stationary.items()}
-        for other in CHANNELS:
+        # The head is not on the base_link -> flange chain, so neck motion during a
+        # move is harmless and never aborts the arm.
+        for other in ARM_CHANNELS:
             if other == channel:
                 continue
             start = _xyz(getattr(baseline, other))
@@ -843,7 +660,6 @@ class Plugin:
                     {"node_name": other.get("node_name"), "node_namespace": other.get("node_namespace")}
                     for other in others
                 ]
-            self._guard()
             joints = self._joint_feedback(names + tuple(stationary))
             feedback = self._motion_feedback(baseline, channel, stationary, joints, tracking)
             now = time.monotonic()
@@ -919,18 +735,6 @@ def _quaternion_matrix(q):
     return np.eye(3) + 2 * (w * _skew(v) + _skew(v) @ _skew(v))
 
 
-def quaternion_from_matrix(matrix):
-    """Extract a unit quaternion in ROS xyzw order, including near 180 degrees."""
-    antisymmetric = matrix - matrix.T
-    trace = matrix.trace()
-    symmetric = np.empty((4, 4))
-    symmetric[:3, :3] = matrix + matrix.T - np.eye(3) * trace
-    symmetric[:3, 3] = symmetric[3, :3] = [
-        antisymmetric[2, 1], antisymmetric[0, 2], antisymmetric[1, 0]]
-    symmetric[3, 3] = trace
-    return np.linalg.eigh(symmetric)[1][:, -1]
-
-
 def _rotation_angle(matrix):
     return math.acos(float(np.clip((matrix.trace() - 1) / 2, -1, 1)))
 
@@ -963,27 +767,6 @@ def _flange_model(side):
 
 def _arm_joint_names(side):
     return tuple(name for name, _, _, _, limits in _flange_model(side) if limits is not None)
-
-
-def reach_bound(side, joints):
-    """Return (shoulder in base_link, max radius) for a fresh joint snapshot."""
-    chain = _flange_model(side)
-    shoulder_joint = f"{side}_shoulder_pitch_joint"
-    point, rotation = np.zeros(3), np.eye(3)
-    for index, (name, offset, origin_rotation, axis, _) in enumerate(chain):
-        point += rotation @ offset
-        if name == shoulder_joint:
-            # The shoulder angle does not affect its origin. Sum the remaining
-            # offsets to bound the distance from the shoulder to the flange.
-            radius = sum(math.hypot(*link_offset) for _, link_offset, _, _, _ in chain[index + 1:])
-            return tuple(map(float, point)), radius
-        rotation = rotation @ origin_rotation
-        if axis is not None:
-            angle = joints[name]
-            if not math.isfinite(angle):
-                raise ValueError(f"Invalid joint position for {name}")
-            rotation = rotation @ _rotation(axis, angle)
-    raise ValueError(f"Q5 flange chain is missing {shoulder_joint}")
 
 
 def _bounded_step(jacobian, residual, lower, upper):
@@ -1021,6 +804,7 @@ def _bounded_step(jacobian, residual, lower, upper):
 
 class FlangeChain:
     def __init__(self, side, joints):
+        self.side = side
         self.chain = _flange_model(side)
         self.joints = dict(joints)
         self.names = tuple(name for name, _, _, _, limits in self.chain if limits is not None)
@@ -1045,11 +829,21 @@ class FlangeChain:
                 rotation = rotation @ _rotation(axis, angles[name])
         return point, rotation, axes, origins
 
-    def arm_points(self, values):
-        """Return only the shoulder, elbow, wrist and flange for offline display."""
-        flange, _, _, origins = self._kinematic_state(values)
-        # Q5's seven movable arm joints run from shoulder pitch to wrist roll.
-        return np.array([origins[0], origins[3], origins[-1], flange])
+    def shoulder_and_radius(self):
+        """Return (shoulder origin in base_link, max shoulder-flange radius)."""
+        shoulder_joint = f"{self.side}_shoulder_pitch_joint"
+        point, rotation = np.zeros(3), np.eye(3)
+        for index, (name, offset, origin_rotation, axis, _) in enumerate(self.chain):
+            point = point + rotation @ offset
+            if name == shoulder_joint:
+                # The shoulder angle does not affect its origin. Sum the remaining
+                # offsets to bound the distance from the shoulder to the flange.
+                radius = sum(math.hypot(*link_offset) for _, link_offset, _, _, _ in self.chain[index + 1:])
+                return tuple(map(float, point)), radius
+            rotation = rotation @ origin_rotation
+            if axis is not None:
+                rotation = rotation @ _rotation(axis, self.joints[name])
+        raise ValueError(f"Q5 flange chain is missing {shoulder_joint}")
 
     def forward(self, values):
         point, rotation, axes, origins = self._kinematic_state(values)
@@ -1057,7 +851,7 @@ class FlangeChain:
         linear = np.cross(angular, point - np.asarray(origins))
         return point, rotation, np.vstack((linear.T, angular.T))
 
-    def solve(self, target, orientation, seed, deadline, *, max_delta=None):
+    def solve(self, target, seed, deadline, *, max_delta=None):
         """Solve within URDF limits and, optionally, this frame's joint travel."""
         seed = np.asarray(seed, dtype=float)
         lower, upper = self.lower, self.upper
@@ -1072,20 +866,10 @@ class FlangeChain:
         def state(values):
             if time.monotonic() >= deadline:
                 raise PlanningTimeout("Flange IK exceeded the preflight time budget")
-            point, rotation, jacobian = self.forward(values)
+            point, _, jacobian = self.forward(values)
             error = point - target
             joint_bias = regularization @ (values - initial)
-            if orientation is None:
-                return np.r_[error, joint_bias], np.vstack((jacobian[:3], regularization))
-            relative = rotation @ orientation.T
-            angle = _rotation_angle(relative)
-            angular = quaternion_from_matrix(relative)
-            if angular[3] < 0:
-                angular = -angular
-            axis_norm = np.linalg.norm(angular[:3])
-            rotation_error = angular[:3] * (angle / axis_norm) if axis_norm else np.zeros(3)
-            return (np.r_[error, 0.25 * rotation_error, joint_bias],
-                    np.vstack((jacobian[:3], 0.25 * jacobian[3:], regularization)))
+            return np.r_[error, joint_bias], np.vstack((jacobian[:3], regularization))
 
         values = initial
         residual, jacobian = state(values)
@@ -1105,14 +889,14 @@ class FlangeChain:
                 break
 
         position_ok = np.linalg.norm(residual[:3]) <= IK_POSITION_TOLERANCE_M
-        if position_ok and (orientation is None or np.linalg.norm(residual[3:6]) <= 0.00005):
+        if position_ok:
             return values
         raise InvalidPath("Q5 flange IK did not converge within joint limits")
 
 
 def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline, *,
-                   joint_samples=None, keep_orientation=True, diagnose=True,
-                   retimed_points=None, frame_budget=None, guard=None):
+                   joint_samples=None, diagnose=True, retimed_points=None,
+                   frame_budget=None, guard=None):
     """Validate the path, optionally adding frames wherever the arm needs more time."""
     orientation = _quaternion_matrix(quaternion)
     point, rotation, _ = chain.forward(chain.initial)
@@ -1122,7 +906,6 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
         raise InvalidPath("Starting joints are outside model limits")
     values = chain.initial
     step_budget = np.minimum(np.minimum(chain.velocity, joint_speed) / rate, 0.10)
-    target_orientation = orientation if keep_orientation else None
     pending = deque(enumerate(points, 1))
     previous = start
     accepted = 0
@@ -1133,7 +916,7 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
             guard()
         index, target = pending.popleft()
         try:
-            new_values = chain.solve(target, target_orientation, values, deadline, max_delta=step_budget)
+            new_values = chain.solve(target, values, deadline, max_delta=step_budget)
         except InvalidPath as exc:
             # Keep the same Cartesian segment and give its joints another frame.
             # Below the solver's position tolerance, subdivision adds no useful resolution.
@@ -1146,10 +929,10 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
                 raise UnsolvedWaypoint(index, len(points), values) from exc
             # A wider solve is diagnostic only. Its result is never published.
             try:
-                chain.solve(target, target_orientation, values, deadline, max_delta=0.10)
+                chain.solve(target, values, deadline, max_delta=0.10)
             except InvalidPath:
                 try:
-                    chain.solve(target, target_orientation, values, deadline)
+                    chain.solve(target, values, deadline)
                 except InvalidPath:
                     raise UnsolvedWaypoint(index, len(points), values) from exc
                 raise WaypointJump(f"Joint step would jump at waypoint {index}/{len(points)}") from exc
