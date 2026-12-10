@@ -517,24 +517,22 @@ class Plugin:
             raise RuntimeError("publish_unavailable")
 
     def _capture_wall_ms(self, frame):
-        """把签名内的捕获时刻经本机 monotonic→wall 偏移反推成 Unix 时间。
+        """把签名内 `received_monotonic_ns`（接收主机单调时钟）经本机
+        monotonic→wall 偏移反推成 Unix 时间。
 
-        优先 `source_monotonic_ns`（头显传感器捕获时刻，观测年龄应据此计算），
-        缺省回退 `received_monotonic_ns`（driver 接收时刻）；二者都在 HMAC 签名
-        覆盖范围内，直连方篡改会破坏签名。同主机部署（clock_id=boot_id 一致）下
-        两进程 monotonic 同源可比。不采纳未签名的 `capture_wall_ms` 传输注解。
+        `received_monotonic_ns` 由 PICO driver 在接收主机上用与机器人同内核的
+        boot monotonic 打出，时钟域可比；它在 HMAC 签名覆盖范围内，直连方篡改会
+        破坏签名。`source_monotonic_ns` 是头显客户端自身时钟，跨设备不可比，只用于
+        追踪来源，**不参与观测年龄计算**。不采纳未签名的 `capture_wall_ms` 传输注解。
         字段缺失/异常时回退本地接收时刻兜底。
         """
-        captured = frame.get("source_monotonic_ns")
-        if (type(captured) is not int or isinstance(captured, bool)
-                or captured < 0):
-            captured = frame.get("received_monotonic_ns")
-        if (type(captured) is not int or isinstance(captured, bool)
-                or captured < 0):
+        received = frame.get("received_monotonic_ns")
+        if (type(received) is not int or isinstance(received, bool)
+                or received < 0):
             return int(self._wall_now_ms())
         mono_now = self._mono_ns()
         wall_now_ms = self._wall_now_ms()
-        obs_ms = int(wall_now_ms - (mono_now - captured) / 1e6)
+        obs_ms = int(wall_now_ms - (mono_now - received) / 1e6)
         if not math.isfinite(obs_ms):
             return int(wall_now_ms)
         return obs_ms
@@ -781,9 +779,9 @@ class Plugin:
                         "存在不可达或残差超差的手臂，拒绝下发",
                         arms=result["arms"])
                 self._seq += 1
-                # obs_stamp_ms 取签名内 source_monotonic_ns（头显捕获时刻）反推，
+                # obs_stamp_ms 取签名内 received_monotonic_ns（接收主机时刻）反推，
                 # 不用本地接收时刻盖（否则观测年龄恒近零，陈旧观测被当新鲜放行）；
-                # 未签名的 capture_wall_ms 传输注解不采纳。
+                # source 头显时钟跨设备不可比，不参与；未签名 capture_wall_ms 不采纳。
                 obs_ms = self._capture_wall_ms(frame)
                 message = {
                     "schema": SCHEMA, "mode": "joint_position",

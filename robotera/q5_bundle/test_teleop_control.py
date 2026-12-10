@@ -803,23 +803,33 @@ def t_replay_sequence_rejected():
     assert r.get("ok") is False and "old_input_sequence" in r.get("message", "")
 
 
-# 认证捕获时刻（source_monotonic_ns）反推的观测年龄超 max_obs_age_ms 时拒绝下发，
-# 且不触达 router；接收时刻仍新鲜，陈旧的是头显画面本身（排队延迟场景）。
+# 认证捕获时刻（签名内 received_monotonic_ns，接收主机时钟）反推出的观测年龄超
+# max_obs_age_ms 时被 sink 拒绝，不触达 apply/router；source 头显时钟不可比、不参与。
 def t_stale_capture_observation_rejected():
     plugin = _live_plugin_ready()
+    applied = []
     published = []
+    plugin._sink._apply = lambda values, gripper: applied.append(list(values))
     plugin._router.publish = lambda positions: (
         published.append(dict(positions)) or True)
-    CLOCK[0] = 1_300_000_000  # 接收时刻 1300ms
-    stale = make_frame(2, 1_250_000_000)  # received 距 now 50ms，契约新鲜通过
-    stale["source_monotonic_ns"] = 900_000_000  # 头显 900ms 捕获，观测已 400ms
-    r = plugin.dispatch("submit_frame", {"frame": stale})
-    assert r.get("published") is False
-    assert "observation" in r.get("reason", "")
-    assert published == []
+    CLOCK[0] = 1_300_000_000  # now 1300ms
+    stale_frame = make_frame(2, 900_000_000)  # received 400ms 前
+    stale_frame["source_monotonic_ns"] = 1  # 头显时钟任意值，不应参与观测年龄
+    obs_ms = plugin._capture_wall_ms(stale_frame)
+    message = {
+        "schema": "motus.control/1", "mode": "joint_position",
+        "dof": 14, "source": "teleop_control", "seq": 1,
+        "stamp_ms": 1300, "obs_stamp_ms": obs_ms,
+        "ttl_ms": 300, "values": [0.01] * 14,
+    }
+    outcome = plugin._sink.submit(message)
+    assert outcome.applied is False
+    assert "observation" in outcome.reason
+    assert applied == [] and published == []
 
 
-# 新鲜捕获画面（捕获≈接收）在观测年龄窗口内放行到 router
+# 新鲜捕获画面（received≈now）在观测年龄窗口内放行到 router；obs 时间戳取自
+# received 反推，与 source 头显时钟无关。
 def t_fresh_capture_observation_published():
     plugin = _live_plugin_ready()
     published = []
@@ -827,9 +837,12 @@ def t_fresh_capture_observation_published():
         published.append(dict(positions)) or True)
     CLOCK[0] = 1_033_000_000
     fresh = make_frame(2, 1_033_000_000)
+    fresh["source_monotonic_ns"] = 777_000_000  # 任意头显时钟，不影响 obs 映射
+    expected_obs = plugin._capture_wall_ms(fresh)
     r = plugin.dispatch("submit_frame", {"frame": fresh})
     assert r.get("published") is True
     assert len(published) == 1
+    assert expected_obs == int(1_033_000_000 / 1e6)
 
 
 # 连接/空间代次回退被拦截
