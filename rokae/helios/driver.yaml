@@ -6,7 +6,7 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Helios telemetry, RGB and depth cameras, closed-loop relative base motion, and iNex arm control
+description: Helios telemetry, RGB and depth cameras, closed-loop relative base motion, iNex arm control, and single-arm waypoint and trajectory teaching
 build_context_extras:
   - ../../common
 cards:
@@ -19,3 +19,5 @@ cards:
   - {name: loco_relative_move, type: actuator}
   - {name: model, type: resource}
   - {name: arm_control, type: actuator}
+  - {name: point2point_teach, type: actuator}
+  - {name: trajectory_teach, type: actuator}
