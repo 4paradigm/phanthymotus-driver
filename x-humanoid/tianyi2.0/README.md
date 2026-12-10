@@ -579,9 +579,10 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
   discrete head/gesture motions until paused or stopped.
 - **Safety & limits**: hardware caps are `pitch [-25°, +25°]`,
-  `yaw [-90°, +90°]`, with configurable soft limits, angular-velocity caps
-  (`max_wy` default `0.6 rad/s`, `max_wz` default `1.0 rad/s`), and position
-  lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
+  `yaw [-90°, +90°]`, with conservative default soft limits
+  `pitch [-18°, +22°]`, `yaw [-85°, +85°]` (leaving margin before mechanical
+  stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
+  `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
   `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
   emergency stop. A 500 ms watchdog anchors the target to actual head feedback
   on stream silence, and live `config` updates call `ControlSink.reconfigure()`

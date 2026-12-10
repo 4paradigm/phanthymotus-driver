@@ -46,6 +46,13 @@ HARD_PITCH_MAX_DEG = 25.0
 HARD_YAW_MIN_DEG = -90.0
 HARD_YAW_MAX_DEG = 90.0
 
+# Conservative default soft limits leave margin before mechanical hard stops
+# (especially upward pitch, where pushing against -25 deg triggers motor 2 over_current).
+DEFAULT_PITCH_MIN_DEG = -18.0
+DEFAULT_PITCH_MAX_DEG = 22.0
+DEFAULT_YAW_MIN_DEG = -85.0
+DEFAULT_YAW_MAX_DEG = 85.0
+
 DEFAULT_MAX_WY = 0.6
 DEFAULT_MAX_WZ = 1.0
 MAX_WY_CEILING = 1.5
@@ -153,12 +160,12 @@ class HeadServoPlugin:
         self._max_wz = _positive(self._cfg.get("max_wz", DEFAULT_MAX_WZ),
                                  "max_wz", MAX_WZ_CEILING)
         self._pitch_min_deg, self._pitch_max_deg = _finite_range(
-            self._cfg.get("pitch_min_deg", HARD_PITCH_MIN_DEG),
-            self._cfg.get("pitch_max_deg", HARD_PITCH_MAX_DEG),
+            self._cfg.get("pitch_min_deg", DEFAULT_PITCH_MIN_DEG),
+            self._cfg.get("pitch_max_deg", DEFAULT_PITCH_MAX_DEG),
             HARD_PITCH_MIN_DEG, HARD_PITCH_MAX_DEG, "pitch")
         self._yaw_min_deg, self._yaw_max_deg = _finite_range(
-            self._cfg.get("yaw_min_deg", HARD_YAW_MIN_DEG),
-            self._cfg.get("yaw_max_deg", HARD_YAW_MAX_DEG),
+            self._cfg.get("yaw_min_deg", DEFAULT_YAW_MIN_DEG),
+            self._cfg.get("yaw_max_deg", DEFAULT_YAW_MAX_DEG),
             HARD_YAW_MIN_DEG, HARD_YAW_MAX_DEG, "yaw")
         self._max_lead_deg = _positive(
             self._cfg.get("max_lead_deg", DEFAULT_MAX_LEAD_DEG),

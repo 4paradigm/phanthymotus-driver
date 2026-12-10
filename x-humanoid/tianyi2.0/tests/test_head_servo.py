@@ -106,6 +106,9 @@ def test_descriptor_and_tool_contract():
     assert desc["limits"]["upper"][:4] == [0.0, 0.0, 0.0, 0.0]
     assert desc["limits"]["upper"][4] == pytest.approx(HS.DEFAULT_MAX_WY)
     assert desc["limits"]["upper"][5] == pytest.approx(HS.DEFAULT_MAX_WZ)
+    limits_deg = plugin._info()["limits_deg"]
+    assert limits_deg["pitch"] == [HS.DEFAULT_PITCH_MIN_DEG, HS.DEFAULT_PITCH_MAX_DEG]
+    assert limits_deg["yaw"] == [HS.DEFAULT_YAW_MIN_DEG, HS.DEFAULT_YAW_MAX_DEG]
 
 
 def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
