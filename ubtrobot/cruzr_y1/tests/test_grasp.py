@@ -121,27 +121,35 @@ class SimulatedGraspWorker:
                 self.skills[aid] = {'action_id': aid, 'state': 'running', 'instruction': instr}
                 self.skill_polls[aid] = 0
                 is_squeeze = False
-                # Apply simulated hand displacement & squeeze force.
-                if act in ('avatar/grip_left_down_json', 'avatar/grip_right_down_json'):
-                    rel = instr.get('args', {}).get('trajPoint', {}).get('RELATIVE', {})
-                    if 'left_hand' in rel:
-                        dx, dy, dz = rel['left_hand'][0]['xyz']
-                        self.left_xyz[0] += dx
-                        self.left_xyz[1] += dy
-                        self.left_xyz[2] += dz
-                        if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy < 0:
-                            is_squeeze = True
-                            if self.in_flight_squeeze_force_on_poll is None:
-                                self.left_ft[1] += self.force_per_squeeze_step
-                    if 'right_hand' in rel:
-                        dx, dy, dz = rel['right_hand'][0]['xyz']
-                        self.right_xyz[0] += dx
-                        self.right_xyz[1] += dy
-                        self.right_xyz[2] += dz
-                        if abs(dx) < 1e-6 and abs(dz) < 1e-6 and dy > 0:
-                            is_squeeze = True
-                            if self.in_flight_squeeze_force_on_poll is None:
-                                self.right_ft[1] -= self.force_per_squeeze_step
+                # Apply simulated hand displacement & squeeze force for factory move_components_json.
+                if act == 'move_components_json':
+                    args = instr.get('args') or {}
+                    comps = args.get('component_names') or []
+                    if args.get('mode') == 3 and 'delta' in args:
+                        delta = args['delta']
+                        if comps == ['left_arm', 'right_arm'] and len(delta) == 12:
+                            ldx, ldy, ldz = delta[0], delta[1], delta[2]
+                            rdx, rdy, rdz = delta[6], delta[7], delta[8]
+                            self.left_xyz[0] += ldx
+                            self.left_xyz[1] += ldy
+                            self.left_xyz[2] += ldz
+                            self.right_xyz[0] += rdx
+                            self.right_xyz[1] += rdy
+                            self.right_xyz[2] += rdz
+                            if (abs(ldx) < 1e-6 and abs(ldz) < 1e-6 and ldy < 0 and
+                                    abs(rdx) < 1e-6 and abs(rdz) < 1e-6 and rdy > 0):
+                                is_squeeze = True
+                                if self.in_flight_squeeze_force_on_poll is None:
+                                    self.left_ft[1] += self.force_per_squeeze_step
+                                    self.right_ft[1] -= self.force_per_squeeze_step
+                        elif comps == ['left_arm'] and len(delta) == 6:
+                            self.left_xyz[0] += delta[0]
+                            self.left_xyz[1] += delta[1]
+                            self.left_xyz[2] += delta[2]
+                        elif comps == ['right_arm'] and len(delta) == 6:
+                            self.right_xyz[0] += delta[0]
+                            self.right_xyz[1] += delta[1]
+                            self.right_xyz[2] += delta[2]
                 self.skills[aid]['is_squeeze'] = is_squeeze
                 if self.block_skill_event is None and not (is_squeeze and self.in_flight_squeeze_force_on_poll is not None):
                     self.skills[aid]['state'] = 'succeeded'
@@ -504,14 +512,13 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertEqual('loaded', out['payload_state'])
         self.assertIsNone(gate.owner)
 
-        # Verify nested trajPoint.RELATIVE schema sent to grip_left_down_json / grip_right_down_json.
+        # Verify synchronized dual-arm move_components_json (mode=3, 12-element torso delta).
         skill_starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
-        left_moves = [i for i in skill_starts if i['actionId'] == 'avatar/grip_left_down_json']
-        right_moves = [i for i in skill_starts if i['actionId'] == 'avatar/grip_right_down_json']
-        self.assertTrue(left_moves and right_moves)
-        self.assertIn('RELATIVE', left_moves[0]['args']['trajPoint'])
-        self.assertIn('left_hand', left_moves[0]['args']['trajPoint']['RELATIVE'])
-        self.assertIn('right_hand', right_moves[0]['args']['trajPoint']['RELATIVE'])
+        dual_moves = [i for i in skill_starts if i['actionId'] == 'move_components_json']
+        self.assertGreaterEqual(len(dual_moves), 2)
+        self.assertEqual(['left_arm', 'right_arm'], dual_moves[0]['args']['component_names'])
+        self.assertEqual(3, dual_moves[0]['args']['mode'])
+        self.assertEqual(12, len(dual_moves[0]['args']['delta']))
 
         # Now place back down: should lower torso by 0.08 m and run contact place action.
         done.clear()
@@ -609,14 +616,14 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertTrue(done.wait(3.0))
         self.assertEqual('completed', events[-1][1])
 
-        # Release executes 4 relative steps (unload + 30 deg outward roll + widen).
+        # Release executes 2 synchronized dual-arm steps (unload + 30 deg outward roll + widen).
         done.clear()
         self.assertEqual('running', card.dispatch('release', {'confirm_motion': True})['state'])
         self.assertTrue(done.wait(3.0))
         _, status, out, _ = events[-1]
         self.assertEqual('completed', status)
         self.assertTrue(out['release_completed'])
-        self.assertEqual(4, len(out['steps']))
+        self.assertEqual(2, len(out['steps']))
         self.assertIsNotNone(arm_card.get_tool())
 
     def test_failed_skills_stop_during_cancel_retains_gate_and_reports_unknown(self):
@@ -811,18 +818,18 @@ class DualArmGraspCardTests(unittest.TestCase):
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 
-    def test_immediate_completion_approach_collision_aborts_before_opposite_hand(self):
-        # Left approach completes immediately on first poll while causing a 30 N collision spike.
+    def test_immediate_completion_approach_collision_aborts_before_squeeze(self):
+        # Dual-arm approach completes immediately on first poll while causing a 30 N collision spike.
         worker = SimulatedGraspWorker(lift_pos=0.10)
         orig_call = worker.call
 
-        def spike_on_left_approach(method, **params):
+        def spike_on_approach(method, **params):
             res = orig_call(method, **params)
-            if method == 'skills.start' and params['instruction']['actionId'] == 'avatar/grip_left_down_json':
+            if method == 'skills.start' and params['instruction']['actionId'] == 'move_components_json':
                 worker.left_ft[0] += 30.0
             return res
 
-        worker.call = spike_on_left_approach
+        worker.call = spike_on_approach
         gate = MotionGate()
         card, events, done = self._make_card(worker, gate)
         card.dispatch('pick', {
@@ -836,9 +843,10 @@ class DualArmGraspCardTests(unittest.TestCase):
         _, status, out, _ = events[-1]
         self.assertEqual('error', status)
         self.assertIn('grasp_force_protection_triggered', out['error'])
-        actions = [p['instruction']['actionId'] for m, p in worker.calls if m == 'skills.start']
-        self.assertIn('avatar/grip_left_down_json', actions)
-        self.assertNotIn('avatar/grip_right_down_json', actions)
+        moves = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
+        # Must abort immediately after the single approach move without entering squeeze.
+        self.assertEqual(1, len(moves))
+        self.assertEqual('move_components_json', moves[0]['actionId'])
         self.assertIsNotNone(gate.owner)
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
@@ -903,6 +911,115 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertEqual(DualArmGraspPlugin.PREFIX, DualArmGraspPlugin.NAME)
         self.assertEqual({'state': 'ready'}, card.start())
         self.assertIsNone(card.dispatch('unknown_action', {}))
+
+    def test_allow_empty_eef_frame_id_accepts_empty_but_still_rejects_mismatched_or_missing(self):
+        # Verified Y1 firmware emits header.frame_id="" for X_TorsoEE poses.
+        worker_ok = SimulatedGraspWorker(
+            lift_pos=0.10, force_per_squeeze_step=9.0, left_frame_id='', right_frame_id=''
+        )
+        card, events, done = self._make_card(worker_ok, config={'allow_empty_eef_frame_id': True})
+        res = card.dispatch('pick', {
+            'confirm_motion': True,
+            'target_x_m': 0.55,
+            'target_y_m': 0.0,
+            'target_z_m': -0.05,
+            'object_width_m': 0.30,
+            'lift_height_m': 0.05,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        self.assertEqual('completed', events[-1][1])
+
+        # Non-empty wrong frame or missing header must still fail closed before motion.
+        for left_frame, right_frame in (('base_link', ''), (None, ''), ('', 'camera_link')):
+            with self.subTest(left_frame=left_frame, right_frame=right_frame):
+                worker_bad = SimulatedGraspWorker(left_frame_id=left_frame, right_frame_id=right_frame)
+                gate = MotionGate()
+                card_bad, ev_bad, done_bad = self._make_card(
+                    worker_bad, gate, config={'allow_empty_eef_frame_id': True}
+                )
+                card_bad.dispatch('pick', {
+                    'confirm_motion': True,
+                    'target_x_m': 0.55,
+                    'target_y_m': 0.0,
+                    'target_z_m': -0.05,
+                    'object_width_m': 0.30,
+                })
+                self.assertTrue(done_bad.wait(3.0))
+                self.assertEqual('error', ev_bad[-1][1])
+                self.assertIn('eef_frame_mismatch', ev_bad[-1][2]['error'])
+                self.assertEqual('no_motion', ev_bad[-1][2]['physical_outcome'])
+                self.assertIsNone(gate.owner)
+
+    def test_move_joints_validates_urdf_limits_and_executes_move_components_json(self):
+        worker = SimulatedGraspWorker()
+        gate = MotionGate()
+        card, events, done = self._make_card(worker, gate)
+
+        # Bad arm, wrong length, out-of-URDF-limit shoulder_roll (+0.5 > +0.0698), non-finite, bad duration.
+        for bad in (
+            {'confirm_motion': True, 'arm': 'torso', 'joint_angles': [0.0] * 7},
+            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0] * 6},
+            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            {'confirm_motion': True, 'arm': 'dual', 'joint_angles': [0.0] * 13},
+            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0] * 7, 'duration_s': 0.1},
+        ):
+            with self.subTest(bad=bad):
+                res = card.dispatch('move_joints', bad)
+                self.assertEqual('error', res['state'])
+        self.assertEqual([], worker.calls)
+        self.assertIsNone(gate.owner)
+
+        # Valid 14-joint dual-arm move_joints dispatches move_components_json mode=1.
+        target14 = [0.0, -0.5, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, -1.0, 0.0, 0.0, 0.0]
+        res = card.dispatch('move_joints', {
+            'confirm_motion': True,
+            'arm': 'dual',
+            'joint_angles': target14,
+            'duration_s': 2.5,
+        })
+        self.assertEqual('running', res['state'])
+        self.assertTrue(done.wait(3.0))
+        _, status, out, _ = events[-1]
+        self.assertEqual('completed', status)
+        self.assertEqual('dual', out['arm'])
+        starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
+        self.assertEqual('move_components_json', starts[0]['actionId'])
+        self.assertEqual(['left_arm', 'right_arm'], starts[0]['args']['component_names'])
+        self.assertEqual(1, starts[0]['args']['mode'])
+        self.assertEqual([target14], starts[0]['args']['goals'])
+        self.assertEqual([2.5], starts[0]['args']['durations'])
+        self.assertIsNone(gate.owner)
+
+    def test_native_skills_cleans_up_terminal_workflow_once(self):
+        from native_skills import NativeSkills
+        deleted = []
+        rpc = Mock()
+
+        def fake_call(board, service, method, args=None):
+            if method == 'ListSkills':
+                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Motion', 'version': 1}}]}}
+            if method == 'InFlightWorkflowStatus':
+                return {'current_none': {}}
+            if method == 'CreateWorkflow':
+                return {'ok': {'id': 'wf-42'}}
+            if method == 'StartWorkflow':
+                return {'ok': {}}
+            if method == 'ObserveWorkflowStatus':
+                return {'current': {'state': 'WORKFLOW_STATE_SUCCEEDED', 'active_skill_status': {'success_result': {}}}}
+            if method == 'DeleteWorkflows':
+                deleted.append(args['workflow_ids'])
+                return {}
+            raise AssertionError(f'unexpected rpc {method}')
+
+        rpc.call.side_effect = fake_call
+        skills = NativeSkills(rpc)
+        skills.call('skills.start', {'action_id': 'a1', 'skill': 'Motion', 'instruction': {'actionId': 'avatar/clamp_avatar_ready'}})
+        st1 = skills.call('skills.status', {'action_id': 'a1'})
+        st2 = skills.call('skills.status', {'action_id': 'a1'})
+        self.assertEqual('succeeded', st1['state'])
+        self.assertEqual('succeeded', st2['state'])
+        self.assertEqual([['wf-42']], deleted)
 
 
 if __name__ == '__main__':

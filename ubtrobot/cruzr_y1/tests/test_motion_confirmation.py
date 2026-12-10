@@ -22,6 +22,7 @@ class MotionConfirmationTests(unittest.TestCase):
             (DualArmGraspPlugin, ('pick', {'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0, 'object_width_m': 0.30})),
             (DualArmGraspPlugin, ('place', {})),
             (DualArmGraspPlugin, ('release', {})),
+            (DualArmGraspPlugin, ('move_joints', {'arm': 'left', 'joint_angles': [0.0] * 7})),
             (ChestPanelPlugin, ('open', {})),
             (ChestPanelPlugin, ('close', {})),
             *[(FactoryMotionPlugin,(c['id'],{c['id']+'_preset':c['presets'][0]['id']}))
