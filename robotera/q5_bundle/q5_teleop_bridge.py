@@ -35,6 +35,7 @@ from common.teleop_contract import (
     validate_operation,
 )
 from fastdds_transport import configure_fastdds_transport
+from source_auth import SourceAuthenticator
 
 CARD = "teleop_control"
 DEFAULT_DRIVER_URL = "http://127.0.0.1:15793/mcp"
@@ -151,7 +152,7 @@ class TeleopForwarder:
     """PICO 消息到 teleop_control 动作的状态机，与 ROS 解耦便于单测。"""
 
     def __init__(self, mcp, *, explicit_mode=None, clock_id=None,
-                 clock=time.monotonic_ns):
+                 clock=time.monotonic_ns, source_auth=None):
         self._mcp = mcp
         self._explicit_mode = explicit_mode
         self._mode = explicit_mode if explicit_mode in ("shadow", "live") else "shadow"
@@ -160,6 +161,7 @@ class TeleopForwarder:
         self.clock_id = clock_id or _host_boot_id()
         if not self.clock_id:
             raise ValueError("clock_id_unavailable")
+        self._source_auth = source_auth
         self.started = False
         self.calibrated = False
         self._pending_frame = None
@@ -195,6 +197,11 @@ class TeleopForwarder:
             raise ValueError("input_binding_mismatch")
         return self._instance_id
 
+    def _check_source(self, frame):
+        # 配对源白名单 + HMAC 认证；未配置 authenticator 时（单测）跳过
+        if self._source_auth is not None:
+            self._source_auth.admit(frame)
+
     def _admit(self, value):
         """契约校验 + 来源代次/序列号检查，返回 (admitted, duplicate)。"""
         kind = value.get("kind")
@@ -214,6 +221,7 @@ class TeleopForwarder:
             duplicate = identity == old and frame["sequence"] <= self._input_sequence
             self._input_identity = identity
             self._input_sequence = frame["sequence"]
+            self._check_source(frame)
             return frame, duplicate
         if kind == "operation":
             instance_id = self._bind_instance(value)
@@ -223,6 +231,7 @@ class TeleopForwarder:
                 clock_id=self.clock_id,
                 now_ns=self.clock(),
             )
+            self._check_source(operation)
             return operation, False
         raise ValueError("unsupported_kind")
 
@@ -333,13 +342,23 @@ def main() -> None:
     if explicit_mode is not None:
         explicit_mode = explicit_mode.strip().lower()
 
+    # 配对源准入：白名单 + （live）HMAC 签名；设备 id 与密钥经环境注入、不走 DDS
+    allowed_device_id = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID")
+    pairing_secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
+    authenticator = SourceAuthenticator(
+        allowed_device_id=allowed_device_id,
+        pairing_secret=pairing_secret,
+        require_signature=explicit_mode == "live")
+
     rclpy.init()
     node = Node("q5_teleop_bridge")
     mcp_client = McpClient(driver_url)
     forwarder = TeleopForwarder(
-        mcp_client, explicit_mode=explicit_mode)
+        mcp_client, explicit_mode=explicit_mode, source_auth=authenticator)
     # 以卡片 config 为唯一真相源同步模式，不一致直接退出，不进入运行态。
     resolved_mode = forwarder.sync_mode()
+    # live 强制 HMAC 签名；shadow 只算不发，不强制签名以便先验证业务链路。
+    authenticator.require_signature = resolved_mode == "live"
     state_publisher = node.create_publisher(String, state_topic, 16)
 
     poller = InfoPoller(mcp_client, 1.0 / feedback_hz)

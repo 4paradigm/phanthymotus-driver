@@ -149,5 +149,8 @@ plugins:
     # shadow=只算不发（默认）；确认安全后再切 live 经 /wr1_controller/commands 下发
     mode: "shadow"
     position_scale: 0.5
+    # 配对源准入：填入配对设备的 device_id（配对证书 SHA256），bridge 只接受该源；
+    # live 另需经 Q5_TELEOP_PAIRING_SECRET 注入密钥，逐帧校验 HMAC 签名。
+    allowed_device_id: ""
   robot_status:
     enabled: true

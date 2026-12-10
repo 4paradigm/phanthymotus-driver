@@ -23,6 +23,7 @@ sys.path.insert(0, ROOT)
 from common.control import ControlSink  # noqa: E402
 from common.teleop_contract import COMMAND_SCHEMA, TRACKING_FRAME  # noqa: E402
 from q5_teleop_bridge import TeleopForwarder  # noqa: E402
+from source_auth import SourceAuthenticator, sign_frame  # noqa: E402
 from teleop_control import Plugin  # noqa: E402
 
 CLOCK = [1_000_000_000]
@@ -409,6 +410,90 @@ def t_lifecycle_hook():
     assert r.get("ok") and plugin._started is True
 
 
+PAIRED_DEVICE = "paired-device-id"
+PAIRING_SECRET = "test-pairing-secret"
+
+
+# 非配对源 operation 被拒
+def t_auth_unpaired_rejected():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    op = make_operation("begin", 1_000_000_000)
+    op["device_id"] = "attacker"
+    try:
+        auth.admit(op)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+
+
+# 未配置配对源 fail-closed
+def t_auth_not_configured():
+    auth = SourceAuthenticator(
+        pairing_secret=PAIRING_SECRET, require_signature=False)
+    try:
+        auth.admit(make_frame(1, 1_000_000_000))
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+
+
+# live 缺签名被拒
+def t_auth_missing_signature():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET)
+    frame = make_frame(1, 1_000_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    try:
+        auth.admit(frame)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+
+
+# 签名错误被拒
+def t_auth_bad_signature():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET)
+    frame = make_frame(1, 1_000_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    frame["signature"] = "deadbeef"
+    try:
+        auth.admit(frame)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+
+
+# 正确签名通过
+def t_auth_signed_ok():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET)
+    frame = make_frame(1, 1_000_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    auth.admit(sign_frame(PAIRING_SECRET, frame))
+
+
+# Forwarder 集成：外来源无法建立会话、不触达卡片
+def t_forwarder_foreign_source():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(
+        mcp, explicit_mode="live", clock_id="boot-1",
+        clock=fake_clock, source_auth=auth)
+    op = make_operation("begin", 1_000_000_000)
+    op["device_id"] = "attacker"
+    try:
+        fwd.handle_message(op)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert fwd.started is False and mcp.calls == []
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -433,6 +518,12 @@ CASES = [
     ("operation 重复去重", t_operation_dedup),
     ("未 begin 校准拒绝", t_calibrate_before_begin),
     ("生命周期钩子无副作用", t_lifecycle_hook),
+    ("非配对源拒绝", t_auth_unpaired_rejected),
+    ("配对源未配置拒绝", t_auth_not_configured),
+    ("live 缺签名拒绝", t_auth_missing_signature),
+    ("签名错误拒绝", t_auth_bad_signature),
+    ("正确签名通过", t_auth_signed_ok),
+    ("外来源不触达卡片", t_forwarder_foreign_source),
 ]
 
 for name, fn in CASES:
