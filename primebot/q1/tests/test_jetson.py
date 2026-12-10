@@ -58,6 +58,19 @@ class JetsonContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 skeleton_model(path, JOINT_NAMES)
 
+    def test_model_rejects_wrong_fixed_joint_name(self):
+        root = ET.Element("robot")
+        ET.SubElement(root, "link", name="base")
+        for i, name in enumerate(JOINT_NAMES):
+            if i == 18:
+                ET.SubElement(root, "joint", name="other_fixed_joint", type="fixed")
+            ET.SubElement(root, "joint", name=name, type="revolute")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "q1.urdf"
+            path.write_text(ET.tostring(root, encoding="unicode"))
+            with self.assertRaises(ValueError):
+                skeleton_model(path, JOINT_NAMES)
+
     def test_missing_and_wrong_model(self):
         self.assertEqual(skeleton_model("/no-such-q1-model.urdf", JOINT_NAMES)["error"], "missing_skeleton_model")
         with tempfile.TemporaryDirectory() as directory:

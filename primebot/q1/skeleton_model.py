@@ -16,7 +16,8 @@ def skeleton_model(path, expected):
                if j.get("type") in ("revolute", "continuous", "prismatic")]
     if len(names) != len(set(names)) or movable != list(expected):
         raise ValueError("骨架关节顺序与 Q1 SDK 接口不匹配")
-    if len(names) <= 18 or joints[18].get("type") in ("revolute", "continuous", "prismatic"):
+    if (len(names) <= 18 or joints[18].get("name") != "left_wrist_yaw_joint"
+            or joints[18].get("type") in ("revolute", "continuous", "prismatic")):
         raise ValueError("骨架第 19 个关节必须是固定的 left_wrist_yaw_joint")
     # Return only kinematics. No mesh, material, collision or inertia is served.
     clean = ET.Element("robot", {"name": "q1_kinematic_skeleton"})
