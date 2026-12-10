@@ -45,8 +45,9 @@ class FakeClient:
 
 
 class FakeMpc:
-    def __init__(self, *, running=False):
+    def __init__(self, *, running=False, follow=True):
         self.running = running
+        self.follow = follow
         self.requests = []
         self.waypoints = []
 
@@ -70,7 +71,9 @@ class FakeMpc:
                 ),
             )
 
-        right = self.waypoints[-1][1] if self.waypoints else arm_pose.Waypoint(START_POSITION, START_ORIENTATION)
+        right = arm_pose.Waypoint(START_POSITION, START_ORIENTATION)
+        if self.follow and self.waypoints:
+            right = self.waypoints[-1][1]
         return SimpleNamespace(
             left_pose=pose((0.0, 0.18, 0.74), (0.0, 0.0, 0.0, 1.0)),
             right_pose=pose(right.position, right.orientation),
@@ -339,6 +342,22 @@ class ArmPoseTests(unittest.TestCase):
         expected = (*START_POSITION[:2], START_POSITION[2] + 0.005)
         self.assertEqual((status, result["state"], result["target"]), ("completed", "done", expected))
         self.assertEqual(self.mpc.waypoints[-1][1].position, expected)
+
+    def test_tracking_loss_reports_sent_points_and_actual_displacement(self):
+        self.mpc = FakeMpc(follow=False)
+        status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
+        self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
+        details = result["details"]
+        self.assertTrue(details["mpc_started_here"])
+        self.assertGreater(details["published_frames"], 0)
+        self.assertEqual(details["published_frames"], len(self.mpc.waypoints))
+        self.assertEqual(details["last_published_m"], self.mpc.waypoints[-1][1].position)
+        self.assertEqual(details["start_m"], START_POSITION)
+        self.assertEqual(details["actual_m"], START_POSITION)
+        self.assertEqual(details["actual_displacement_m"], 0)
+        self.assertGreater(details["next_setpoint_gap_m"], details["max_setpoint_gap_m"])
+        self.assertEqual(self.mpc.requests[-1], "query")
+        self.assertFalse(self.mpc.running)
 
     def test_jog_validation_and_hardware_gate(self):
         card = self.start_card()

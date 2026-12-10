@@ -96,9 +96,10 @@ def _valid(pose):
 
 
 class MotionError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, details=None):
         super().__init__(message)
         self.code = code
+        self.details = details
 
 
 def _error(code, message):
@@ -597,6 +598,9 @@ class Plugin:
             status = "completed"
         except MotionError as exc:
             result = _error(exc.code, str(exc))
+            if exc.details is not None:
+                result["details"] = {**exc.details, "mpc_started_here": owned}
+                print(f"[{CARD}] action_id={action_id} {exc.code} {json.dumps(result['details'])}", flush=True)
             if exc.code == "CANCELLED":
                 status = "cancelled"
                 result["state"] = "cancelled"
@@ -643,10 +647,15 @@ class Plugin:
         current = self._feedback()
         if current is None or math.dist(_xyz(getattr(current[0], channel)), start) > 0.005:
             raise MotionError("NOT_READY", "Starting flange pose changed during preflight")
+        tracking = {
+            "frame_id": FRAME, "side": channel.removesuffix("_pose"),
+            "start_m": start, "target_m": target, "planned_points": len(points),
+            "published_frames": 0, "last_published_m": None,
+        }
         for point in points:
             if time.monotonic() + period > motion_deadline:
                 raise MotionError("ACTION_TIMEOUT", "Motion exceeded the action deadline")
-            self._send(baseline, channel, point, deadline=motion_deadline - period)
+            self._send(baseline, channel, point, tracking, deadline=motion_deadline - period)
             self._cancel.wait(period)
 
         deadline = min(settle_deadline, time.monotonic() + SETTLE_TIMEOUT_S)
@@ -655,7 +664,7 @@ class Plugin:
         residual = math.dist(start, target)
         final = points[-1] if points else Waypoint(target, _xyzw(getattr(baseline, channel)))
         while time.monotonic() < deadline:
-            current, _, stamps = self._send(baseline, channel, final, deadline=deadline,
+            current, _, stamps = self._send(baseline, channel, final, tracking, deadline=deadline,
                                              deadline_code="TIMEOUT")
             reached = _xyz(getattr(current, channel))
             residual = math.dist(reached, target)
@@ -756,21 +765,32 @@ class Plugin:
                 raise MotionError("NON_TARGET_MOVED", f"{other} moved from its starting position")
         return feedback
 
-    def _send(self, baseline, channel, waypoint, *, deadline, deadline_code="ACTION_TIMEOUT"):
+    def _send(self, baseline, channel, waypoint, tracking, *, deadline, deadline_code="ACTION_TIMEOUT"):
         tracking_deadline = time.monotonic() + self._tracking_timeout
         while True:
             feedback = self._motion_feedback(baseline, channel)
             now = time.monotonic()
             if now >= deadline:
                 raise MotionError(deadline_code, "Ran out of time waiting for the flange to track")
-            gap = math.dist(_xyz(getattr(feedback[0], channel)), waypoint.position)
+            actual_pose = getattr(feedback[0], channel)
+            actual = _xyz(actual_pose)
+            gap = math.dist(actual, waypoint.position)
             if gap <= self._max_step + 1e-9:
                 self._transport.publish(baseline, channel, waypoint)
+                tracking["published_frames"] += 1
+                tracking["last_published_m"] = waypoint.position
                 return feedback
             if now >= tracking_deadline:
+                details = {
+                    **tracking,
+                    "actual_m": actual, "next_setpoint_m": waypoint.position,
+                    "actual_displacement_m": math.dist(tracking["start_m"], actual),
+                    "next_setpoint_gap_m": gap, "max_setpoint_gap_m": self._max_step,
+                    "feedback_stamp_ns": _stamp(actual_pose), "feedback_age_s": now - feedback[1],
+                }
                 raise MotionError("TRACKING_LOST",
                                   f"Actual flange is {gap * 1000:.1f} mm from next setpoint; "
-                                  f"limit is {self._max_step * 1000:.1f} mm")
+                                  f"limit is {self._max_step * 1000:.1f} mm", details=details)
             self._cancel.wait(min(1.0 / self._rate, tracking_deadline - now, deadline - now))
 
 
