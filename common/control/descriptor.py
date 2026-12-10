@@ -13,10 +13,13 @@ wrong place. `parse_descriptor` therefore rejects rather than defaults.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+import re
+from dataclasses import dataclass, field
 
 SCHEMA = "motus.control/1"
+SYNC_SCHEMA = "motus.sync_chunk/1"
+_ABS_TOPIC = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
 
 # Modes a driver may declare. The set is deliberately small: each one is a
 # different contract about what `values` means, and a mode nobody implements is
@@ -109,6 +112,17 @@ class Group:
 
 
 @dataclass(frozen=True)
+class SyncChunk:
+    schema: str
+    ready_topic: str
+    receipt_topic: str
+    max_infer_wait_ms: int
+    max_state_drift: tuple[float, ...]
+    max_exec_steps: int
+    chunk_deadline_ms: int
+
+
+@dataclass(frozen=True)
 class Descriptor:
     """A validated action space declaration.
 
@@ -147,6 +161,7 @@ class Descriptor:
     # can therefore distinguish a measurement from a vendor claim or estimate.
     response: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict, repr=False)
+    sync_chunk: SyncChunk | None = None
 
     @property
     def has_force_torque(self) -> bool:
@@ -286,6 +301,38 @@ def _parse_response(raw, *, joint_names: tuple[str, ...]) -> dict:
     return cleaned
 
 
+def _finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _parse_sync(raw, *, mode, joint_names, groups) -> SyncChunk:
+    if not isinstance(raw, dict) or raw.get("schema") != SYNC_SCHEMA:
+        raise DescriptorError(f"descriptor.sync_chunk.schema must be {SYNC_SCHEMA!r}")
+    if set(raw) != set(SyncChunk.__dataclass_fields__):
+        raise DescriptorError("descriptor.sync_chunk must contain exactly the v1 fields")
+    if (mode != "joint_position" or any(g.mode != mode or g.advisory for g in groups)
+            or len(set(joint_names)) != len(joint_names)):
+        raise DescriptorError("descriptor.sync_chunk requires only joint_position and unique ordered joint_names")
+    ready, receipt = raw.get("ready_topic"), raw.get("receipt_topic")
+    if (not all(isinstance(t, str) and _ABS_TOPIC.fullmatch(t) for t in (ready, receipt))
+            or ready == receipt):
+        raise DescriptorError("descriptor.sync_chunk requires different absolute ready_topic and receipt_topic")
+    for key in ("max_infer_wait_ms", "max_exec_steps", "chunk_deadline_ms"):
+        if type(raw.get(key)) is not int or raw[key] < 1:
+            raise DescriptorError(f"descriptor.sync_chunk.{key} must be a positive integer")
+    drift = raw.get("max_state_drift")
+    if (not isinstance(drift, (list, tuple)) or len(drift) != len(joint_names)
+            or any(not _finite_number(v) or v < 0 for v in drift)):
+        raise DescriptorError("descriptor.sync_chunk.max_state_drift must be finite, nonnegative and ordered by joint_names")
+    return SyncChunk(SYNC_SCHEMA, ready, receipt, raw["max_infer_wait_ms"], tuple(map(float, drift)),
+                     raw["max_exec_steps"], raw["chunk_deadline_ms"])
+
+
 def parse_descriptor(raw: dict) -> Descriptor:
     """Validate a driver's declaration, or raise `DescriptorError` naming the field."""
     if not isinstance(raw, dict):
@@ -416,6 +463,18 @@ def parse_descriptor(raw: dict) -> Descriptor:
                 f"descriptor.response axis {axis!r} belongs to non-twist "
                 f"group {group.name!r}"
             )
+    sync = None
+    if "sync_chunk" in raw:
+        sync = _parse_sync(raw["sync_chunk"], mode=mode, joint_names=joint_names, groups=groups)
+        if not _finite_number(watchdog_ms) or watchdog_ms < 1 or not all(
+            math.isfinite(hz) and hz >= 0 for hz in (max_hz, expected_hz)
+        ) or any(
+            not math.isfinite(v) for vector in (lower, upper, max_velocity, max_delta, force_torque)
+            if vector is not None for v in vector
+        ):
+            raise DescriptorError("descriptor.sync_chunk requires a usable watchdog and finite physical limits")
+        if max_velocity is None or max_delta is None:
+            raise DescriptorError("descriptor.sync_chunk requires max_velocity and max_delta_per_step")
 
     return Descriptor(
         mode=mode,
@@ -437,6 +496,7 @@ def parse_descriptor(raw: dict) -> Descriptor:
         zero_immediate=zero_immediate,
         response=response,
         raw=dict(raw),
+        sync_chunk=sync,
     )
 
 

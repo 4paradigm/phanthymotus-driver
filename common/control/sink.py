@@ -78,13 +78,12 @@ fake clock on a laptop. See tests/test_control_sink.py.
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 
-from . import rotation
-from .descriptor import SCHEMA, Descriptor, parse_descriptor
+from . import rotation, sync_chunk
+from .descriptor import SCHEMA, SYNC_SCHEMA, Descriptor, _finite_number, parse_descriptor
 
 
 class Verdict(str, Enum):
@@ -107,6 +106,7 @@ class Outcome:
     warnings: list[str] = field(default_factory=list)
     # Applied commands only. Same monotonic clock and units as ControlSink.clock.
     expires_at_ms: float | None = None
+    sync_token: object | None = None  # local to the hardware adapter; never on the wire
 
     @property
     def applied(self) -> bool:
@@ -139,16 +139,6 @@ def _wall_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _finite_number(value) -> bool:
-    """Whether a wire value is numeric and safe for comparisons/clamping."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
 class ControlSink:
     """Gate between a command source and a driver's `apply`.
 
@@ -177,6 +167,9 @@ class ControlSink:
         require_observation: reject commands without an observation timestamp.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
+        sync_buffered: validate buffered sync steps at the nominal control period,
+            not the interval between their arrivals. Use only when apply buffers
+            the chunk and the backend schedules its own bounded execution.
     """
 
     def __init__(
@@ -194,6 +187,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        sync_buffered: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -218,6 +212,8 @@ class ControlSink:
         self._apply = apply
         self._on_watchdog = on_watchdog
         self._on_abort = on_abort if on_abort is not None else on_watchdog
+        if self.descriptor.sync_chunk is not None and not callable(self._on_abort):
+            raise ValueError("sync_chunk requires a physical hold callback")
         self._escalate_after = escalate_after
         self._clock = clock or _monotonic_ms
         # **故意不回退到 `clock`。** 「只注入 clock 就让两个时钟合一」正是让这个
@@ -229,6 +225,7 @@ class ControlSink:
         self._require_observation = require_observation
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
+        self._sync_buffered = sync_buffered
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check.
@@ -250,6 +247,16 @@ class ControlSink:
         self._watchdog_strikes = 0
         self._last_watchdog_ms: int | None = None
 
+        # Only a driver with a trusted, serialized measured-state/stop adapter may opt in.
+        self._sync_lease: sync_chunk.Lease | None = None
+        self._measured: sync_chunk.Measured | None = None
+        self._sync_feedback_stamp = 0
+        self._sync_motion_stamp = 0
+        # None marks a retired session; chunk=-1 marks an invalidated generation.
+        self._sync_epochs: dict[tuple[str, str], tuple[int, int, int] | None] = {}
+        self._sync_sessions: dict[str, str] = {}
+        self._sync_receipts: list[dict] = []
+
         self.counters: dict[str, int] = {}
 
     # ── public API ───────────────────────────────────────────────────────────
@@ -259,41 +266,116 @@ class ControlSink:
         if self._latched:
             return self._count(Outcome(Verdict.ABORTED, "sink is aborted; call reset()"))
 
-        now = self._clock()
+        now, wall = self._clock(), self._wall_clock()
+        expired = self._sync_timeout(now, wall)
+        if expired is not None:
+            return self._count(expired)
+        mode = message.get("execution_mode", "continuous") if isinstance(message, dict) else "continuous"
+        if mode not in ("continuous", "sync_chunk"):
+            return self._count(Outcome(Verdict.REJECTED, "unknown execution_mode"))
+        is_sync = mode == "sync_chunk"
+        if is_sync and self.descriptor.sync_chunk is None:
+            return self._count(Outcome(Verdict.REJECTED, "driver does not advertise sync_chunk"))
+        prior = self._sync_lease
+        if prior is not None and prior.reason is not None:
+            return self._count(Outcome(Verdict.DROPPED, "sync hold awaits physical confirmation"))
 
         outcome = self._check_contract(message)
         if outcome is not None:
             return self._count(outcome)
 
-        freshness = self._check_freshness(message, self._wall_clock())
+        same = prior is not None and is_sync and sync_chunk.identity(message) == prior.step.identity
+        freshness = self._check_freshness(message, wall, sync=is_sync, subsequent=same,
+                                          contending=prior is not None)
         if isinstance(freshness, Outcome):
-            return self._count(freshness)
+            return self._count(freshness)  # stale traffic cannot break a different valid lease
         expires_at_ms = now + freshness
+        priority = message.get("priority", 0)
+        if (is_sync or prior is not None) and not _finite_number(priority):
+            return self._count(Outcome(Verdict.REJECTED, "priority must be finite"))
 
-        outcome = self._check_arbitration(message, now)
+        step = None
+        if is_sync:
+            try:
+                step = sync_chunk.Step.parse(message, self.descriptor)
+            except ValueError as exc:
+                outcome = Outcome(Verdict.REJECTED, str(exc))
+                return self._count(self._sync_reject(outcome, wall) if same else outcome)
+            if (same and step.frozen == prior.step.frozen and step.index <= prior.step.index
+                    and step.seq + prior.step.index - step.index == prior.step.seq):
+                return self._count(Outcome(Verdict.DROPPED, "sync step replay"))
+            if not same and not (wall < step.deadline <= message["stamp_ms"] + self.descriptor.sync_chunk.chunk_deadline_ms):
+                return self._count(Outcome(Verdict.DROPPED, "sync chunk deadline is expired or over budget"))
+        if prior is not None and not same:
+            return self._count(self._sync_contender(message, step, int(priority), wall))
+
+        if step is not None:
+            outcome = self._check_sync_step(message, step, now, wall)
+            if outcome is not None:
+                return self._count(self._sync_reject(outcome, wall))
+        outcome = self._check_arbitration(message, now, record=step is None)
         if outcome is not None:
-            return self._count(outcome)
+            return self._count(self._sync_reject(outcome, wall))
 
         values = tuple(float(v) for v in message["values"])
         warnings: list[str] = []
 
-        values, clamped = self._clamp_step(values)
+        previous, dt = self._last_values, None
+        if step is not None:
+            outcome = self._check_positions(values)
+            if outcome is not None:
+                return self._count(self._sync_reject(outcome, wall))
+            if prior is None:
+                previous = self._measured.values
+            elif self._sync_buffered and now < self._last_apply_ms:
+                outcome = Outcome(Verdict.REJECTED, "monotonic clock regressed between sync steps")
+                return self._count(self._sync_reject(outcome, wall))
+            if prior is None or self._sync_buffered:
+                # Inference and transport timing are not velocity allowances for buffered steps.
+                dt = min(self.descriptor.watchdog_ms / 1000.0,
+                         1.0 / (self.descriptor.max_hz or self.descriptor.expected_hz or 1000))
+            else:
+                dt = (now - self._last_apply_ms) / 1000.0
+            values, clamped = self._clamp_step(values, previous)
+        else:
+            values, clamped = self._clamp_step(values)
         if clamped:
             warnings.append(
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
             )
 
-        outcome = self._check_hard_limits(values, now)
+        outcome = (self._check_hard_limits(values, now) if step is None
+                   else self._check_hard_limits(values, now, previous, dt=dt))
         if outcome is not None:
-            return self._count(outcome)
+            return self._count(self._sync_reject(outcome, wall))
 
         gripper = message.get("gripper")
-        self._apply(values, float(gripper) if gripper is not None else None)
+        if step is None:
+            self._apply(values, float(gripper) if gripper is not None else None)
+            if self.descriptor.sync_chunk is not None:
+                self._measured = None  # pre-motion feedback must not grant a new lease
+                self._sync_motion_stamp = max(self._sync_motion_stamp, self._wall_clock())
+        else:
+            source, session, generation, chunk = step.identity
+            previous_session = self._sync_sessions.get(source)
+            if previous_session is not None and previous_session != session:
+                self._sync_epochs[source, previous_session] = None
+            self._sync_sessions[source] = session
+            self._sync_epochs[source, session] = generation, chunk, step.seq
+            if prior is None:
+                self._sync_lease = sync_chunk.Lease(step, now + step.deadline - wall, now, wall)
+            try:
+                success = self._apply(values, None)
+            except Exception:
+                success = False  # partial hardware application is not safely reversible here
+            if success is not None and success is not True:
+                return self._count(self._stop_sync("sync apply failed", self._wall_clock()))
+            self._record_holder(message, now, sync=True)
 
         self._last_values = values
         self._last_apply_ms = now
         self._active = True
-        self._holding = False
+        self._holding = self.sync_abort_token is not None
         # A command that passed every check is the evidence the silence is over,
         # so it is also what ends a stand-down. Cleared here rather than at the
         # top of submit(): a command that then gets dropped or rejected is not
@@ -302,9 +384,21 @@ class ControlSink:
         self._watchdog_strikes = 0
         self._last_watchdog_ms = None
 
+        token = None
+        if step is not None:
+            lease = self._sync_lease
+            expires_at_ms = min(expires_at_ms, lease.expires)
+            received_wall = self._wall_clock()
+            lease.step, lease.activity = step, now
+            lease.after_wall = max(lease.after_wall, wall, received_wall)
+            expired = self._sync_timeout(self._clock(), received_wall)
+            if expired is not None:
+                return self._count(expired)
+            if step.index + 1 == step.size and lease.reason is None:
+                token = lease.token = object()
         verdict = Verdict.CLAMPED if clamped else Verdict.APPLIED
         return self._count(Outcome(verdict, values=values, warnings=warnings,
-                                   expires_at_ms=expires_at_ms))
+                                   expires_at_ms=expires_at_ms, sync_token=token))
 
     def tick(self) -> Outcome | None:
         """Drive the watchdog. Call periodically — at least once per watchdog_ms.
@@ -314,14 +408,22 @@ class ControlSink:
         condition: nothing has been promised yet, and firing here would mean
         every card reports a fault before it is used.
         """
+        now = self._clock()
+        lease = self._sync_lease
+        if lease is not None:
+            outcome = self._sync_timeout(now, self._wall_clock())
+        else:
+            outcome = self._watchdog_tick(now, self._last_apply_ms)
+        return self._count(outcome) if outcome is not None else None
+
+    def _watchdog_tick(self, now, activity):
         # A stood-down sink stops ticking until something resumes it: otherwise
         # every further period would fire `on_abort` again, and a driver whose
         # abort handler returns to a safe pose would keep re-issuing that.
-        if self._latched or self._stood_down or not self._active:
+        if self._latched or self._stood_down or activity is None:
             return None
 
-        now = self._clock()
-        since = now - (self._last_apply_ms or now)
+        since = now - activity
         if since < self.descriptor.watchdog_ms:
             return None
 
@@ -335,20 +437,23 @@ class ControlSink:
         self._last_watchdog_ms = now
         self._holding = True
         self._watchdog_strikes += 1
+        if self._sync_lease is not None:
+            # One stop per lease: repeated ticks must not restart the hardware's stop.
+            return self._stop_sync("sync watchdog expired", self._wall_clock(), watchdog=True)
 
         if self._watchdog_strikes >= self._escalate_after:
-            return self._count(self._stand_down(
+            return self._stand_down(
                 f"no valid command for {self._watchdog_strikes} watchdog periods "
                 f"({since} ms)"
-            ))
+            )
 
         if self._on_watchdog is not None:
             self._on_watchdog()
-        return self._count(Outcome(
+        return Outcome(
             Verdict.DROPPED,
             f"watchdog: no valid command for {since} ms (strike "
             f"{self._watchdog_strikes}/{self._escalate_after})",
-        ))
+        )
 
     def force_torque(self, readings) -> Outcome | None:
         """Feed a force-torque sample. Aborts immediately if any axis is over.
@@ -397,10 +502,14 @@ class ControlSink:
         candidate = descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         for name in (
             "mode", "dof", "joint_names", "units", "groups", "frame",
-            "end_effector", "force_torque", "zero_immediate",
+            "end_effector", "force_torque", "zero_immediate", "sync_chunk",
         ):
             if getattr(candidate, name) != getattr(self.descriptor, name):
                 raise ValueError(f"reconfigure cannot change descriptor.{name}")
+        if self._sync_lease is not None:
+            raise ValueError("reconfigure requires physical termination of the active sync lease")
+        if candidate.sync_chunk is not None:
+            self._measured = None  # obtain feedback validated against the new limits
         self.descriptor = candidate
 
     def reset(self) -> None:
@@ -410,6 +519,10 @@ class ControlSink:
         would turn a fault into a stutter, and the next command after a
         force-torque abort is exactly the one that should not run.
         """
+        lease = self._sync_lease
+        if lease is not None:
+            self.invalidate_sync(*lease.step.identity[:3], reason="sink reset")
+        self._measured = None
         self._last_values = None
         self._last_apply_ms = None
         self._holder = None
@@ -417,11 +530,92 @@ class ControlSink:
         self._holder_seen_ms = 0
         self._seq_by_source.clear()
         self._active = False
-        self._holding = False
+        self._holding = lease is not None
         self._latched = False
         self._stood_down = False
         self._watchdog_strikes = 0
         self._last_watchdog_ms = None
+
+    def invalidate_sync(self, source, session_id, generation, reason="cancelled") -> bool:
+        """Local trusted lifecycle hook, not a raw motion message. Request, not certify, a stop."""
+        if self.descriptor.sync_chunk is None:
+            return False
+        key = source, session_id
+        if (not isinstance(source, str) or not source.strip() or not isinstance(session_id, str)
+                or not session_id.strip() or type(generation) is not int or generation < 1
+                or not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("invalid sync cancellation identity or reason")
+        epoch = self._sync_epochs.get(key, (0, 0, 0))
+        if epoch is not None and generation >= epoch[0]:
+            self._sync_epochs[key] = generation, -1, -1
+        lease = self._sync_lease
+        if lease is not None and lease.step.identity[:2] == key and lease.step.identity[2] <= generation:
+            self._stop_sync(reason, self._wall_clock())
+            return True
+        return False
+
+    @property
+    def sync_abort_token(self) -> object | None:
+        """Adapter's local hold token; use only for a subsequently verified physical stop."""
+        lease = self._sync_lease
+        return lease.token if lease is not None and lease.reason is not None else None
+
+    def sync_feedback(self, sample: dict, *, token=None, progress=False, completed=False, aborted=False) -> dict | None:
+        """Receive ordered joints from the trusted local adapter, not from the action topic.
+
+        Serialize this with submit/tick/force_torque/invalidate/reset and pass verified
+        physical events only after apply/hold returns. No event is implied by a setpoint
+        or plain state. The adapter maps real joints to descriptor.joint_names before
+        calling. Publish only the returned state; local tokens must never be serialized.
+        """
+        if self.descriptor.sync_chunk is None:
+            return None
+        now, wall = self._clock(), self._wall_clock()
+        expired = self._sync_timeout(now, wall)
+        if expired is not None:
+            self._count(expired)
+        window = self.descriptor.watchdog_ms
+        try:
+            measured = sync_chunk.Measured.parse(sample, self.descriptor.dof, window, now, wall)
+        except ValueError:
+            return None
+        if (measured.stamp <= max(self._sync_feedback_stamp, self._sync_motion_stamp)
+                or any(type(flag) is not bool for flag in (progress, completed, aborted))):
+            return None
+        lease = self._sync_lease
+        if self._check_positions(measured.values) is not None:
+            self._measured = None
+            if lease is not None:
+                self._count(self._stop_sync("measured sync state exceeds physical limits", wall))
+            return None
+        if lease is not None and measured.holder not in (None, lease.step.identity[0]):
+            self._count(self._stop_sync("measured sync holder changed", wall))
+            return None
+        if progress or completed or aborted or token is not None:
+            if (sum((progress, completed, aborted)) != 1 or lease is None or token is None
+                    or token is not lease.token or measured.stamp <= lease.after_wall):
+                return None
+            if aborted != (lease.reason is not None) or measured.stationary == progress:
+                return None
+            if progress:
+                lease.activity = now - (wall - measured.stamp)
+            else:
+                self._sync_receipts.append(lease.receipt(measured.stamp))
+                self._sync_lease = lease = None
+                self._active = False  # the hardware independently proved it has stopped
+                self._last_apply_ms = None
+                self._holder = None
+                self._holding = self._latched
+        self._sync_feedback_stamp = measured.stamp
+        self._measured = measured
+        return dict(schema=SYNC_SCHEMA, kind="state", stamp_ms=measured.stamp, values=list(measured.values),
+                    ready=measured.ready and lease is None and not self._latched, stationary=measured.stationary,
+                    holder=lease.step.identity[0] if lease is not None else measured.holder)
+
+    def drain_receipts(self) -> list[dict]:
+        """Drain wire terminal receipts. A hold request is not a receipt."""
+        receipts, self._sync_receipts = self._sync_receipts, []
+        return receipts
 
     @property
     def aborted(self) -> bool:
@@ -452,6 +646,77 @@ class ControlSink:
         }
 
     # ── chain ────────────────────────────────────────────────────────────────
+
+    def _sync_contender(self, message, step, priority, wall):
+        active = self._sync_lease.step
+        source, session, generation, chunk = active.identity
+        if (step is not None and step.identity[:2] == (source, session)
+                and (step.identity[2] > generation or step.identity[2] == generation
+                     and (step.identity[3] > chunk or step.seq > active.seq))):
+            return self._stop_sync("wrong chunk or generation for active sync lease", wall)
+        if (message["source"] != source and priority > self._holder_priority
+                and self._check_positions(message["values"]) is None
+                and (step is None or (not self._old_sync_step(step) and step.index == 0))):
+            return self._stop_sync("sync lease preempted by higher-priority source", wall)
+        return Outcome(Verdict.DROPPED, "another sync chunk still owns the channel")
+
+    def _old_sync_step(self, step):
+        source, session, generation, chunk = step.identity
+        epoch = self._sync_epochs.get((source, session), (0, 0, -1))
+        return (epoch is None or generation < epoch[0] or generation == epoch[0]
+                and (epoch[1] == -1 or chunk <= epoch[1] or step.seq <= epoch[2]))
+
+    def _check_sync_step(self, message, step, now, wall):
+        spec = self.descriptor.sync_chunk
+        lease, measured = self._sync_lease, self._measured
+        source = step.identity[0]
+        if measured is None or not measured.fresh(now, wall, self.descriptor.watchdog_ms):
+            return Outcome(Verdict.DROPPED, "no fresh measured sync state")
+        if measured.holder not in (None, source):
+            return Outcome(Verdict.DROPPED, "measured state belongs to another source")
+        if lease is not None:
+            previous = lease.step
+            if (step.frozen != previous.frozen or step.index != previous.index + 1
+                    or step.seq != previous.seq + 1):
+                return Outcome(Verdict.REJECTED, "sync step changed frozen fields or skipped index/seq")
+            return None
+
+        if self._old_sync_step(step):
+            return Outcome(Verdict.DROPPED, "sync generation, chunk or seq is stale")
+        if step.index != 0:
+            return Outcome(Verdict.REJECTED, "a sync chunk must start at index 0")
+        if not measured.ready or not measured.stationary:
+            return Outcome(Verdict.DROPPED, "sync first step requires ready and stationary feedback")
+        if any(abs(a - b) > tolerance for a, b, tolerance in zip(measured.values, step.obs_state, spec.max_state_drift)):
+            return Outcome(Verdict.DROPPED, "measured state drifted from the sync observation")
+        return self._check_positions(step.obs_state)
+
+    def _sync_timeout(self, now, wall):
+        lease = self._sync_lease
+        if lease is None or lease.reason is not None:
+            return None
+        if now >= lease.expires or wall >= lease.step.deadline:
+            return self._stop_sync("sync chunk deadline expired", wall)
+        outcome = self._watchdog_tick(now, lease.activity)
+        if outcome is not None:
+            return outcome
+        if self._measured is None or not self._measured.fresh(now, wall, self.descriptor.watchdog_ms):
+            return self._stop_sync("sync measured state is not fresh", wall)
+        return None
+
+    def _stop_sync(self, reason, wall, *, watchdog=False):
+        lease = self._sync_lease
+        if lease is not None and lease.reason is None:
+            lease.hold(reason, wall)
+            self._holding = True
+            hold = self._on_watchdog if watchdog and callable(self._on_watchdog) else self._on_abort
+            hold()
+        return Outcome(Verdict.ABORTED, reason)
+
+    def _sync_reject(self, outcome, wall):
+        if self._sync_lease is not None:
+            self._stop_sync(outcome.reason, wall)
+        return outcome
 
     def _check_contract(self, message: dict) -> Outcome | None:
         """1. Reconcile against the descriptor.
@@ -516,7 +781,9 @@ class ControlSink:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
         return None
 
-    def _check_freshness(self, message: dict, now: float) -> Outcome | float:
+    def _check_freshness(
+        self, message: dict, now: float, *, sync=False, subsequent=False, contending=False,
+    ) -> Outcome | float:
         """2. Age and ordering. Return the remaining output lease on success.
 
         A command can be freshly generated and still act on an 800 ms old
@@ -547,11 +814,19 @@ class ControlSink:
                                        (obs_age is not None and obs_age < -tolerance)):
             return Outcome(Verdict.REJECTED, "command or observation timestamp is in the future")
 
+        if sync or contending:
+            if age < 0 or (obs_age is not None and obs_age < 0):
+                return Outcome(Verdict.DROPPED, "command or observation timestamp is in the future")
+            ttl = min(ttl, self.descriptor.watchdog_ms)
+
         remaining = ttl - age
         if remaining < 0 or (remaining == 0 and self._require_live_lease):
             return Outcome(Verdict.DROPPED, f"expired: {age} ms old, ttl {int(ttl)} ms")
 
         max_obs_age = self.descriptor.max_obs_age_ms
+        if sync:
+            # Only a matching active block may reuse its frozen observation.
+            max_obs_age = None if subsequent else self.descriptor.sync_chunk.max_infer_wait_ms
         if max_obs_age is not None and obs_age is not None:
             obs_remaining = max_obs_age - obs_age
             if obs_remaining < 0 or (obs_remaining == 0 and self._require_live_lease):
@@ -563,12 +838,12 @@ class ControlSink:
         if not isinstance(seq, int) or isinstance(seq, bool):
             return Outcome(Verdict.REJECTED, "seq is required and must be an integer")
         source = message["source"]
-        last = self._seq_by_source.get(source)
+        last = None if sync else self._seq_by_source.get(source)
         if last is not None and seq <= last:
             return Outcome(Verdict.DROPPED, f"seq {seq} not newer than {last}")
         return min(remaining, self.descriptor.watchdog_ms)
 
-    def _check_arbitration(self, message: dict, now: int) -> Outcome | None:
+    def _check_arbitration(self, message: dict, now: int, *, record=True) -> Outcome | None:
         """3. Priority between sources.
 
         A higher-priority source holds the channel for as long as it keeps
@@ -593,30 +868,36 @@ class ControlSink:
                 f"outranked: {source} at {priority} vs {self._holder} at "
                 f"{self._holder_priority}",
             )
+        if record:
+            self._record_holder(message, now)
+        return None
 
+    def _record_holder(self, message, now, *, sync=False):
         # Record the seq only once the message has won arbitration; an outranked
         # source must not advance its own counter, or the command it sends after
         # winning the channel back would look like a replay.
-        self._seq_by_source[source] = message["seq"]
+        source = message["source"]
+        if not sync:
+            self._seq_by_source[source] = message["seq"]
         self._holder = source
-        self._holder_priority = priority
+        self._holder_priority = int(message.get("priority", 0))
         self._holder_seen_ms = now
-        return None
 
-    def _clamp_step(self, values: tuple[float, ...]):
+    def _clamp_step(self, values: tuple[float, ...], previous_values=None):
         """4. Limit how far one step may move. Clamp, do not reject.
 
         A clamped point is still going where the policy meant to go, just more
         slowly. Rejecting here would break the motion into stutters for what is
         usually one noisy sample.
         """
+        previous_values = self._last_values if previous_values is None else previous_values
         limits = self.descriptor.max_delta_per_step
-        if limits is None or self._last_values is None:
+        if limits is None or previous_values is None:
             return values, []
 
         out = list(values)
         clamped = []
-        for i, (want, previous, limit) in enumerate(zip(values, self._last_values, limits)):
+        for i, (want, previous, limit) in enumerate(zip(values, previous_values, limits)):
             if i in self._advisory_indices or i in self._quat_component_indices:
                 # 不执行的维不必钳 —— 钳了只会让状态回报里那个数看起来被平滑过，
                 # 而它根本没有去过任何地方。姿态在下面按角度整体钳。
@@ -643,14 +924,14 @@ class ControlSink:
         for offset in self._eef_quat_offsets:
             span = slice(offset, offset + 4)
             limited_quaternion, was_limited = rotation.slerp_limit(
-                self._last_values[span], values[span], limits[offset]
+                previous_values[span], values[span], limits[offset]
             )
             if was_limited:
                 out[span] = list(limited_quaternion)
                 clamped.append(self.descriptor.joint_names[offset])
         return tuple(out), clamped
 
-    def _check_hard_limits(self, values: tuple[float, ...], now: int) -> Outcome | None:
+    def _check_hard_limits(self, values: tuple[float, ...], now: int, previous_values=None, *, dt=None) -> Outcome | None:
         """5. Physical limits. Reject the whole command; never clamp to the bound.
 
         The opposite of step clamping, and deliberately so. Clamping to a joint
@@ -660,6 +941,42 @@ class ControlSink:
         built on a false premise. Refusing hands the situation to the watchdog,
         which holds — a state the policy can at least observe.
         """
+        outcome = self._check_positions(values)
+        if outcome is not None:
+            return outcome
+        previous_values = self._last_values if previous_values is None else previous_values
+        max_velocity = self.descriptor.max_velocity
+        if max_velocity is None or previous_values is None:
+            return None
+        if dt is None:
+            if self._last_apply_ms is None or now <= self._last_apply_ms:
+                return None  # unchanged continuous behavior
+            dt = (now - self._last_apply_ms) / 1000.0
+        elif dt <= 0:
+            return Outcome(Verdict.REJECTED, "no monotonic time elapsed between sync steps")
+        for i, (value, previous) in enumerate(zip(values, previous_values)):
+            if i in self._advisory_indices or i in self._quat_component_indices:
+                continue             # 不执行的维；四元数的角速度在下面单独算
+            speed = abs(value - previous) / dt
+            if speed > max_velocity[i]:
+                return Outcome(
+                    Verdict.REJECTED,
+                    f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
+                    f"(limit {max_velocity[i]})",
+                )
+        # Angular speed per orientation shares the limit declared at the `qx` slot.
+        for offset in self._eef_quat_offsets:
+            span = slice(offset, offset + 4)
+            speed = rotation.angle_between(previous_values[span], values[span]) / dt
+            if speed > max_velocity[offset]:
+                return Outcome(
+                    Verdict.REJECTED,
+                    f"{self.descriptor.joint_names[offset]} would rotate at "
+                    f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
+                )
+        return None
+
+    def _check_positions(self, values):
         for i, value in enumerate(values):
             if i in self._advisory_indices:
                 continue             # 不执行的维，限位无从谈起
@@ -679,33 +996,6 @@ class ControlSink:
                     f"[{lo}, {hi}]",
                 )
 
-        max_velocity = self.descriptor.max_velocity
-        if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
-            return None
-        dt = (now - self._last_apply_ms) / 1000.0
-        if dt <= 0:
-            return None
-        for i, (value, previous) in enumerate(zip(values, self._last_values)):
-            if i in self._advisory_indices or i in self._quat_component_indices:
-                continue             # 不执行的维；四元数的角速度在下面单独算
-            speed = abs(value - previous) / dt
-            if speed > max_velocity[i]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} would move at {speed:.3f} "
-                    f"(limit {max_velocity[i]})",
-                )
-        # Angular speed per orientation, in rad/s, against the limit declared
-        # at the `qx` slot — the same convention as the step clamp above.
-        for offset in self._eef_quat_offsets:
-            span = slice(offset, offset + 4)
-            speed = rotation.angle_between(self._last_values[span], values[span]) / dt
-            if speed > max_velocity[offset]:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[offset]} would rotate at "
-                    f"{speed:.3f} rad/s (limit {max_velocity[offset]})",
-                )
         return None
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -714,6 +1004,9 @@ class ControlSink:
         """Force-torque. Latches: only `reset()` gets out of this."""
         self._latched = True
         self._holding = True
+        self._measured = None
+        if self._sync_lease is not None:
+            self._sync_lease.hold(reason, self._wall_clock())
         if self._on_abort is not None:
             self._on_abort()
         return Outcome(Verdict.ABORTED, reason)
