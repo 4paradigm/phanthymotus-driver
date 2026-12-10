@@ -1,14 +1,22 @@
 """Q5 双臂遥操控制卡（PICO 遥操链路的 Q5 接收适配）。
 
 把 PICO 输入帧映射成 Q5 双臂关节角：相对映射输出每臂末端目标，再用数值逆解
-得到 7 个手臂关节。默认 shadow 模式只算不发，live 模式经共享 BodyCommandRouter
-发往 /wr1_controller/commands。本卡不依赖 rclpy 即可完成映射计算，无硬件时
-可在 STUB 环境用于验证与演示；ROS topic 桥接在真机阶段对齐 G1 teleop_bus。
+得到 7 个手臂关节。默认 shadow 模式只算不发；live 模式经共享 BodyCommandRouter
+发往 /wr1_controller/commands，且所有 live 输出都经过 common.control.ControlSink
+的契约/新鲜度/仲裁/步长钳制/硬限位/看门狗检查。
+
+安全要点：
+- 校准必须基于新鲜关节反馈，反馈缺失或过期直接拒绝，绝不回退到 HOME 假姿态；
+- live 模式要求先完成厂商位置直控准备、Q5 FSM 处于 READY/ACTIVE，且存在已 start
+  的操作员会话，否则 calibrate/submit_frame 一律拒绝；
+- 输入停止后 ControlSink 看门狗触发，停止下发新命令，厂商控制器保持当前位置。
+本卡的纯数值计算不依赖 rclpy，可在 STUB 环境用 mock client 单测。
 """
 from __future__ import annotations
 
 import math
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -19,6 +27,8 @@ except Exception:  # pragma: no cover - 极小镜像缺 numpy 时降级
     _NUMPY_OK = False
 
 from body_command import get_router
+from common.control import SCHEMA, ControlSink, parse_descriptor
+from control_contract import q5_is_control_ready
 
 CARD = "teleop_control"
 TYPE = "actuator"
@@ -30,6 +40,10 @@ MAX_ITER = 80
 DAMPING = 5e-2
 EPS = 1e-6
 HOME = (0.0, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0)  # 弯肘非奇异锚点构型
+WATCHDOG_MS = 300
+LIVE_TTL_MS = 300
+MAX_STEP_RAD = 0.05
+MAX_VELOCITY_RADPS = 1.0
 
 
 # ---------- 基础变换 ----------
@@ -178,7 +192,7 @@ def quat_to_R(q):
     return np.array([
         [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        [x * z - y * w, 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
     ])
 
 
@@ -261,30 +275,66 @@ class Plugin:
         }
         self._mapping = Q5RelativeMapping(scale)
         self._prev = {side: np.array(HOME) for side in SIDES}
+        self._joint_order = (
+            list(self._arms["left"].names) + list(self._arms["right"].names)
+        )
+        self._descriptor_raw, self._descriptor = self._build_descriptor()
+        self._sink = None
+        self._preparer = None
+        self._guard_node = None
         self._lock = threading.Lock()
         self._started = False
         self._calibrated = False
         self._frames = 0
+        self._seq = 0
+        self._watchdog_held = False
+        self._last_guard = None
         self._last = None
+        # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
+        if self._mode == "live":
+            try:
+                from legacy_direct_control import PositionControlPreparer
+                self._preparer = PositionControlPreparer(
+                    {}, namespace, executor, client)
+                from rclpy.node import Node
+                self._guard_node = Node("q5_teleop_guard")
+                executor.add_node(self._guard_node)
+                self._guard_node.create_timer(0.1, self._tick_sink)
+            except Exception as exc:  # pragma: no cover - STUB 无 rclpy
+                print(f"[teleop_control] live guard unavailable: {exc}", flush=True)
 
-    # 机器人锚点：优先用当前关节反馈，缺失时退回 home
-    def _robot_anchor_poses(self):
-        poses = []
-        snap = self._client.snapshot() if hasattr(self._client, "snapshot") else {}
-        joints = snap.get("joints", {}) if snap.get("fresh") else {}
-        for side, arm in self._arms.items():
-            q = np.array([joints.get(n) for n in arm.names], float)
-            if np.any(~np.isfinite(q)):
-                q = np.array(HOME)
-            p, R = arm.fk(q)
-            self._prev[side] = q
-            poses.append((p, R_to_quat(R)))
-        return poses
+    def _build_descriptor(self):
+        lower = list(self._arms["left"].lower) + list(self._arms["right"].lower)
+        upper = list(self._arms["left"].upper) + list(self._arms["right"].upper)
+        raw = {
+            "control_interface": SCHEMA,
+            "mode": "joint_position",
+            "dof": 14,
+            "joint_names": list(self._joint_order),
+            "units": {"angle": "rad", "time": "s"},
+            "frame": "waist_yaw_link",
+            "groups": [
+                {"name": "arm_l", "offset": 0, "count": 7,
+                 "unit": "rad", "resource": "arm_l"},
+                {"name": "arm_r", "offset": 7, "count": 7,
+                 "unit": "rad", "resource": "arm_r"},
+            ],
+            "limits": {
+                "lower": [float(x) for x in lower],
+                "upper": [float(x) for x in upper],
+                "max_velocity": [MAX_VELOCITY_RADPS] * 14,
+                "max_delta_per_step": [MAX_STEP_RAD] * 14,
+            },
+            "rate": {"max_hz": 50, "expected_hz": 30,
+                     "watchdog_ms": WATCHDOG_MS},
+            "force_torque": None,
+        }
+        return raw, parse_descriptor(raw)
 
     def get_tool(self):
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
-            "description": "Q5 双臂遥操：PICO 输入帧经相对映射+逆解驱动双臂。先 start，再 calibrate 确认基准，之后逐帧 submit_frame。默认 shadow 只算不发；切 live 前确认运动空间无人无障碍。",
+            "description": "Q5 双臂遥操：PICO 输入帧经相对映射+逆解驱动双臂。先 start，再 calibrate 确认基准，之后逐帧 submit_frame。默认 shadow 只算不发；live 输出经 ControlSink 限速/限位/看门狗，切 live 前确认运动空间无人无障碍。",
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
@@ -316,36 +366,102 @@ class Plugin:
                 raise ValueError(f"{side}_invalid_pose")
         return frame
 
+    # 机器人锚点：必须基于当前真实关节反馈，任一关节缺失即拒绝，不回退 HOME。
+    def _robot_anchor_poses(self, snap):
+        joints = snap.get("joints", {})
+        poses = []
+        for side, arm in self._arms.items():
+            q_values = [joints.get(n) for n in arm.names]
+            if any(v is None or not math.isfinite(v) for v in q_values):
+                raise ValueError("arm_joint_feedback_missing")
+            q = np.array(q_values, float)
+            p, R = arm.fk(q)
+            self._prev[side] = q
+            poses.append((p, R_to_quat(R)))
+        return poses
+
+    def _ensure_live_ready(self):
+        if self._preparer is None:
+            raise ValueError("live_preparer_unavailable")
+        prepared = self._preparer._prepare()
+        if not (isinstance(prepared, dict) and prepared.get("ok")):
+            raise ValueError("position_control_prepare_failed")
+        ready, _status = q5_is_control_ready(self._client)
+        if not ready:
+            raise ValueError("q5_not_control_ready")
+
+    def _apply(self, values, gripper):
+        if gripper is not None:
+            raise ValueError("teleop_no_gripper_field")
+        if len(values) != 14:
+            raise ValueError("invalid_dof")
+        positions = {n: float(values[i]) for i, n in enumerate(self._joint_order)}
+        if not self._router.acquire(CARD):
+            raise RuntimeError("command_in_progress")
+        if not self._router.publish(positions):
+            raise RuntimeError("publish_unavailable")
+
+    def _on_watchdog(self):
+        self._watchdog_held = True
+
+    def _tick_sink(self):
+        if self._sink is None:
+            return
+        outcome = self._sink.tick()
+        if outcome is not None:
+            self._last_guard = {
+                "verdict": outcome.verdict.value, "reason": outcome.reason}
+
     def start(self):
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
-        self._started = True
-        self._calibrated = False
-        self._frames = 0
-        return {"ok": True, "state": "ready", "reason": "waiting_calibration", "mode": self._mode}
+        with self._lock:
+            self._started = True
+            self._calibrated = False
+            self._frames = 0
+            self._seq = 0
+            self._watchdog_held = False
+            if self._mode == "live" and self._sink is None:
+                self._sink = ControlSink(
+                    self._descriptor, self._apply,
+                    on_watchdog=self._on_watchdog,
+                    on_abort=self._on_watchdog)
+        return {"ok": True, "state": "ready",
+                "reason": "waiting_calibration", "mode": self._mode}
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
+        if not self._started:
+            return _failure("NOT_STARTED", "请先 start 建立操作员会话")
+        snap = self._client.snapshot()
+        if not snap.get("fresh"):
+            return _failure(
+                "JOINT_STATE_UNAVAILABLE",
+                "缺少新鲜关节反馈，拒绝基于虚构姿态校准")
         with self._lock:
-            robot_poses = self._robot_anchor_poses()
+            if self._mode == "live":
+                self._ensure_live_ready()
+            robot_poses = self._robot_anchor_poses(snap)
             self._mapping.calibrate(frame, robot_poses)
             self._calibrated = True
         return {"ok": True, "state": "calibrated"}
 
     def submit_frame(self, frame):
         frame = self._check_frame(frame)
+        if not self._started:
+            return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         if not self._calibrated:
             return _failure("NOT_CALIBRATED", "请先 calibrate 再 submit_frame")
         result = {"mode": self._mode, "arms": {}}
-        positions = {}
         with self._lock:
             targets = self._mapping.targets(frame)
+            values14 = []
             for side, arm in self._arms.items():
                 tp, tq = targets[side]
-                q, pres, rres, iters = arm.solve_ik(tp, quat_to_R(tq), self._prev[side])
+                q, pres, rres, iters = arm.solve_ik(
+                    tp, quat_to_R(tq), self._prev[side])
                 self._prev[side] = q
-                for n, v in zip(arm.names, q):
-                    positions[n] = float(v)
+                values14.extend(float(v) for v in q)
                 result["arms"][side] = {
                     "position_residual": pres, "rotation_residual": rres,
                     "ik_iterations": iters,
@@ -353,23 +469,42 @@ class Plugin:
                 }
             self._frames += 1
             if self._mode == "live":
-                if not self._router.acquire(CARD):
-                    return _failure("COMMAND_IN_PROGRESS", "另一张 body 卡正占用命令发布器")
-                result["published"] = self._router.publish(positions)
+                self._seq += 1
+                message = {
+                    "schema": SCHEMA, "mode": "joint_position",
+                    "dof": 14, "source": CARD, "seq": self._seq,
+                    "stamp_ms": int(time.time() * 1000),
+                    "ttl_ms": LIVE_TTL_MS, "values": values14,
+                }
+                outcome = self._sink.submit(message)
+                result["sink_verdict"] = outcome.verdict.value
+                result["reason"] = outcome.reason
+                result["published"] = outcome.applied
+            else:
+                result["published"] = False
         self._last = result
         return {"ok": True, **result}
 
     def info(self):
-        return {"ok": True, "state": ("active" if self._started else "idle"),
-                "mode": self._mode, "calibrated": self._calibrated,
-                "frames_processed": self._frames,
-                "router": self._router.status() if self._available else None}
+        return {
+            "ok": True,
+            "state": ("active" if self._started else "idle"),
+            "mode": self._mode, "calibrated": self._calibrated,
+            "frames_processed": self._frames,
+            "watchdog_held": self._watchdog_held,
+            "last_guard": self._last_guard,
+            "sink_counters": (dict(self._sink.counters)
+                               if self._sink is not None else {}),
+            "router": self._router.status() if self._available else None,
+        }
 
     def stop(self):
         with self._lock:
             if self._available:
                 self._router.release(CARD)
             self._started = False
+            self._calibrated = False
+            self._watchdog_held = False
         return {"ok": True, "state": "stopped"}
 
     def dispatch(self, action, args):

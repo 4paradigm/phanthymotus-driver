@@ -6,9 +6,12 @@ Q5 本体在 Domain 211（CycloneDDS），PICO driver 在共享层 Domain 42（F
 （std_msgs/String，data 为 JSON），把输入帧通过本地 MCP 转发给 teleop_control：
 operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/submit_frame。
 
-进程刻意不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
-白名单写死，避免 bridge 被构造消息触发其他 actuator。核心转发逻辑不依赖 rclpy，
-可在无 ROS 环境用 mock MCP 单测。
+安全边界：
+- 所有消息先过 common.teleop_contract 的版本/来源/序列号/新鲜度/单位四元数校验，
+  再决定是否转发，杜绝任意 Domain-42 发布者冒充 PICO 或重放旧数据；
+- clock_id 取本机内核 boot_id，与 G1 一致，要求 PICO driver 与本 driver 同主机部署；
+- 进程不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
+  白名单写死。核心转发逻辑不依赖 rclpy，可在无 ROS 环境用 mock MCP 单测。
 """
 from __future__ import annotations
 
@@ -17,7 +20,14 @@ import os
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+from common.logsafe import install as _install_logsafe
+from common.teleop_contract import (
+    canonical_instance,
+    validate_input,
+    validate_operation,
+)
 from fastdds_transport import configure_fastdds_transport
 
 CARD = "teleop_control"
@@ -27,6 +37,7 @@ DEFAULT_STATE_TOPIC = "/teleop/state"
 DEFAULT_FEEDBACK_HZ = 30.0
 DEFAULT_TIMEOUT_SECONDS = 2.0
 MAX_WIRE_BYTES = 65536
+WARN_THROTTLE_SECONDS = 2.0
 
 
 def _reject_duplicate_key(pairs):
@@ -36,6 +47,13 @@ def _reject_duplicate_key(pairs):
             raise ValueError("duplicate_key:" + key)
         decoded[key] = value
     return decoded
+
+
+def _host_boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
 
 
 def _positive_float(name, default):
@@ -92,15 +110,66 @@ class McpClient:
 class TeleopForwarder:
     """PICO 消息到 teleop_control 动作的状态机，与 ROS 解耦便于单测。"""
 
-    def __init__(self, mcp, auto_calibrate=True):
+    def __init__(self, mcp, auto_calibrate=True, *, clock_id=None,
+                 clock=time.monotonic_ns):
         self._mcp = mcp
         self._auto_calibrate = auto_calibrate
+        self.clock = clock
+        self.clock_id = clock_id or _host_boot_id()
+        if not self.clock_id:
+            raise ValueError("clock_id_unavailable")
         self.started = False
         self.calibrated = False
         self._pending_frame = None
         self.inputs = 0
         self.operations = 0
         self.rejected = 0
+        self._instance_id = None
+        self._input_identity = None
+        self._input_sequence = -1
+
+    @staticmethod
+    def _identity(frame):
+        return frame["device_id"], frame["connection_epoch"], frame["space_epoch"]
+
+    def _bind_instance(self, value):
+        instance_id = canonical_instance(value["instance_id"])
+        if self._instance_id is None:
+            self._instance_id = instance_id
+        elif instance_id != self._instance_id:
+            raise ValueError("input_binding_mismatch")
+        return self._instance_id
+
+    def _admit(self, value):
+        """契约校验 + 来源代次/序列号检查，返回 (admitted, duplicate)。"""
+        kind = value.get("kind")
+        if kind == "input":
+            frame = validate_input(
+                value,
+                clock_id=self.clock_id,
+                now_ns=self.clock(),
+                instance_id=self._instance_id,
+            )
+            self._bind_instance(frame)
+            identity = self._identity(frame)
+            old = self._input_identity
+            if old and identity[0] == old[0] and (
+                    identity[1] < old[1] or identity[2] < old[2]):
+                raise ValueError("old_input_generation")
+            duplicate = identity == old and frame["sequence"] <= self._input_sequence
+            self._input_identity = identity
+            self._input_sequence = frame["sequence"]
+            return frame, duplicate
+        if kind == "operation":
+            instance_id = self._bind_instance(value)
+            operation = validate_operation(
+                value,
+                instance_id=instance_id,
+                clock_id=self.clock_id,
+                now_ns=self.clock(),
+            )
+            return operation, False
+        raise ValueError("unsupported_kind")
 
     def _call_card(self, action, frame=None):
         arguments = {"action": action}
@@ -144,16 +213,16 @@ class TeleopForwarder:
     def handle_message(self, value):
         if not isinstance(value, dict):
             raise ValueError("invalid_message")
-        kind = value.get("kind")
-        if kind == "operation":
-            return self.handle_operation(value)
-        if kind == "input":
-            return self.handle_input(value)
-        self.rejected += 1
-        return {"ignored_kind": kind}
+        admitted, duplicate = self._admit(value)
+        if value.get("kind") == "operation":
+            return self.handle_operation(admitted)
+        if duplicate:
+            return {"ignored": "duplicate_sequence"}
+        return self.handle_input(admitted)
 
 
 def main() -> None:
+    _install_logsafe()
     fastdds_profile = configure_fastdds_transport()
     try:
         import rclpy
@@ -193,7 +262,10 @@ def main() -> None:
         }, ensure_ascii=False)
         state_publisher.publish(message)
 
+    last_warn_at = 0.0
+
     def on_command(message):
+        nonlocal last_warn_at
         raw = message.data
         if len(raw.encode("utf-8")) > MAX_WIRE_BYTES:
             forwarder.rejected += 1
@@ -203,7 +275,11 @@ def main() -> None:
             result = forwarder.handle_message(value)
         except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
             forwarder.rejected += 1
-            node.get_logger().warning(f"teleop forward failed: {exc}")
+            now = time.monotonic()
+            if now - last_warn_at >= WARN_THROTTLE_SECONDS:
+                # logsafe 已保证控制字符被清洗，这里再做限流避免故障时刷屏
+                node.get_logger().warning(f"teleop forward failed: {exc}")
+                last_warn_at = now
             result = {"error": str(exc)}
         publish_bridge_state(result)
 

@@ -50,6 +50,8 @@ COPY --from=interface-builder /q5_ws/install /q5_ws/install
 COPY common/ /work/common/
 COPY main.py /work/main.py
 COPY q5_bus_bridge.py /work/q5_bus_bridge.py
+COPY q5_teleop_bridge.py /work/q5_teleop_bridge.py
+COPY teleop_control.py /work/teleop_control.py
 COPY fastdds_transport.py /work/fastdds_transport.py
 COPY q5_bundle_entrypoint.sh /work/q5_bundle_entrypoint.sh
 COPY sensor_contract.py /work/sensor_contract.py
