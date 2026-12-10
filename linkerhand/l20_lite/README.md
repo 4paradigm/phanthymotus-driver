@@ -15,7 +15,7 @@ calibration, gains, gamma, thumb travel and speed settings for this installation
 persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate servo.
 Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
 Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`.
-Start/Resume refuses with visible `Input contract not ready` when the **contract** is wrong (no timestamp, or pose `hands` off so fewer than 59 points). A confirmed Start energizes **immediately**, whether or not the bound hand is visible at that instant; no position is commanded until a visible, valid bound-hand frame arrives. Momentary invisibility is reported in `hand_error` (including whether the other hand is visible, to catch a wrong `bound_side` or camera mirroring), and `info().energized` shows actual torque state. Note: with no visible hand and therefore no first command, the shared sink's watchdog has not armed, so torque stays applied until pause/stop restores it manually. `min_hand_visibility` (default 0.5) can be lowered for a weak/backlit camera.
+Start/Resume refuses with visible `Input contract not ready` when the **contract** is wrong (no timestamp, or pose `hands` off so fewer than 59 points). A confirmed Start energizes **immediately**, whether or not the bound hand is visible at that instant; no position is commanded until a visible, valid bound-hand frame arrives. Momentary invisibility is reported in `hand_error` (including whether the other hand is visible, to catch a wrong `bound_side` or camera mirroring), and `info().energized` shows actual torque state. Accepted residual risk: with no visible hand there is no first command, so the shared sink's watchdog is not armed. The card's own timer releases torque after `watchdog_ms` (nominal 1000 ms; worst case ~1–1.5 s at the 0.5 s tick). During that window torque 100 holds the last posture without issuing joint commands, so fingers inside the hand can be pinched. Physical stop/pause is the primary mitigation. The input contract therefore does **not** guarantee a visible hand at the instant of energizing. `min_hand_visibility` (default 0.5) can be lowered for a weak/backlit camera.
 `info().input_error` reports missing/invalid/future/stale input; no receipt-time fallback. Show the hand before Start, fix input and retry. Paused samples never re-enable torque.
 
 ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.
@@ -82,8 +82,8 @@ low byte of a register. `main.py` uses `modbus_device.py` for the hand card.
 Configure `serial_port` and `side` in `config.yaml`. The driver never moves the
 hand on startup; only explicit MCP `hand` actions do. Every `open`, `close`,
 `reset` or `set_positions` request must include the boolean
-`confirm_motion: true`; the exact canvas string `"true"` is also accepted;
-missing, false, numeric or other string values are rejected before
+`confirm_motion: true`; only the boolean `true` is accepted. Missing, false,
+numeric or any string value is rejected before
 opening the serial port. On the canvas, enter `true` in the confirmation field
 after checking that the hand and its surroundings are clear. State reads do
 not need motion confirmation. The lifecycle `stop` action remains available
@@ -194,9 +194,8 @@ the target. `reset` uses the calibrated open pose and always releases torque
 at the target. The former `hold_torque` parameter is no longer accepted;
 update saved canvas workflows that pass it. `stop` releases torque immediately.
 Invalid options are rejected before serial access. Every motion request must
-carry an explicit confirmation: the boolean `true`, or exactly the string
-`"true"` as the canvas sends a checked box. `false`, `1`, `"True"` and any other
-value are rejected before serial access. If the canvas preserves a previous true value, the operator
+carry an explicit confirmation: only the boolean `true`. `false`, `1`, `"true"`,
+`"True"` and any other value are rejected before serial access. If the canvas preserves a previous true value, the operator
 must still recheck that the hand and its surroundings are safe before running
 another motion. With automatic detection enabled, each motion action
 checks for the sole responding hand on the configured serial port before

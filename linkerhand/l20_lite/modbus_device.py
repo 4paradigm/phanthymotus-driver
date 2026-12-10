@@ -47,16 +47,8 @@ def _named(values: list[int]) -> dict[str, int]:
 
 
 def confirm_motion_ok(args: dict) -> bool:
-    """Accept an explicit motion confirmation from an MCP/canvas call.
-
-    The canvas renders the `confirm_motion` checkbox as a string in some
-    paths: a checked box arrives as `"true"`, not Python `True`. Only these
-    two exact spellings count as confirmation — `"false"`, `"True"`, `1`,
-    empty and missing all fail closed. Relaxing the type here does not lower
-    the safety gate: the operator still has to explicitly check the box.
-    """
-    value = args.get("confirm_motion")
-    return value is True or value == "true"
+    """Only a boolean True confirms motion; strings/numbers fail closed."""
+    return args.get("confirm_motion") is True
 
 
 class L20LiteConnection:

@@ -996,7 +996,7 @@ def test_stop_notifies_cancelled_without_followup_target(monkeypatch):
     ("close", {}),
     ("set_positions", {"index_flex": 100}),
 ])
-@pytest.mark.parametrize("confirmation", [None, False, 1, "True", "false"])
+@pytest.mark.parametrize("confirmation", [None, False, 1, "true", "True"])
 def test_motion_requires_explicit_boolean_confirmation_before_serial_access(action, args, confirmation):
     connection = FakeConnection()
     plugin = HandPlugin(connection, calibrated_config())
