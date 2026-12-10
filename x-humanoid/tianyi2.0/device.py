@@ -1950,12 +1950,24 @@ class DepthCameraPlugin:
     Cropping, compression, and the synchronous socket-bridge write all run on
     one dedicated worker, never on either ROS executor.
     """
+    _CALIBRATION_WAIT_S = 2.0
+    # Depth and colour CameraInfo arrive independently from the same vendor
+    # node, so whichever lands first used to decide registration for the whole
+    # stream. Wait this long for the colour pairing before deciding.
+    _REGISTRATION_WAIT_S = 1.0
+
     def __init__(self, plugin_config, namespace, ros2):
+        import os as _os
+
         self._running = False
+        self._namespace = namespace
         # Legacy Navi binds /visual_depth before consulting the ROS graph.
         # This is still hardware depth; the suffix is a wire-role convention.
         self._topic = f"/{namespace}/camera/head/depth/visual_depth"
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
+        self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
+        self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
         self._first_published_at = None
@@ -1963,6 +1975,14 @@ class DepthCameraPlugin:
         self._received_frames = self._invalid_frames = self._stale_frames = 0
         self._coalesced_frames = self._publish_errors = 0
         self._source_geometry = None
+        self._native_intrinsics = {}
+        self._camera_declaration = None
+        self._registration_map = None
+        self._registered_to_color = False
+        self._registration_latch = None
+        self._latched_cameras = None
+        self._registration_pending = False
+        self._camera_info_subscriptions = []
         self._latest_image = None
         self._latest_image_lock = threading.Lock()
         self._frame_ready = threading.Condition(self._latest_image_lock)
@@ -2001,7 +2021,7 @@ class DepthCameraPlugin:
                 raise
 
     def _start_stream(self):
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
         import cv2
         import numpy as np
         self._cv2, self._np = cv2, np
@@ -2028,6 +2048,18 @@ class DepthCameraPlugin:
         from sensor_msgs.msg import CompressedImage as _CI
         if self._pub is None:
             self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
+        if self._body_mount is None:
+            from head_body_mount import HeadBodyMountSource
+            self._body_mount = HeadBodyMountSource(
+                self._sub_node, self._pub_node, self._body_mount_topic,
+                body_frame=self._body_frame,
+            )
+        if not self._camera_info_subscriptions:
+            for stream in ("depth", "color"):
+                subscription = self._sub_node.create_subscription(
+                    CameraInfo, f"/ob_camera_head/{stream}/camera_info",
+                    lambda msg, kind=stream: self._on_camera_info(kind, msg), ingress_qos)
+                self._camera_info_subscriptions.append(subscription)
         if self._subscription is None:
             self._subscription = self._sub_node.create_subscription(
                 Image, "/ob_camera_head/depth/image_raw", self._on_image, ingress_qos)
@@ -2040,6 +2072,13 @@ class DepthCameraPlugin:
             self._invalid_frames = self._stale_frames = self._coalesced_frames = 0
             self._publish_errors = 0
             self._source_geometry = self._latest_image = None
+            self._native_intrinsics.clear()
+            self._registration_map = None
+            self._camera_declaration = None
+            self._registered_to_color = False
+            self._registration_latch = None
+            self._latched_cameras = None
+            self._registration_pending = False
             self._next_publish_due = 0.0
             self._last_transform_ms = self._max_transform_ms = 0.0
             self._last_compress_ms = self._max_compress_ms = 0.0
@@ -2076,6 +2115,14 @@ class DepthCameraPlugin:
                 self._latest_image = None
                 self._next_publish_due = 0.0
                 self._frame_ready.notify_all()
+
+    def _on_camera_info(self, stream, msg):
+        from head_depth_calibration import Intrinsics
+
+        calibration = Intrinsics.from_camera_info(msg)
+        with self._frame_ready:
+            self._native_intrinsics[stream] = calibration
+            self._frame_ready.notify_all()
 
     def _on_image(self, msg):
         with self._frame_ready:
@@ -2137,12 +2184,22 @@ class DepthCameraPlugin:
             self._record_stale(generation)
             return
         try:
-            dashboard = self._to_dashboard_depth(msg)
-            if dashboard is None:
+            converted = self._to_dashboard_depth(msg)
+            if converted is None:
                 with self._frame_ready:
                     if generation == self._generation:
                         self._invalid_frames += 1
                 return
+            dashboard, geometry, declaration, registered, cameras, paired = converted
+            with self._frame_ready:
+                if not self._running or generation != self._generation:
+                    return
+                # Core snapshots camera_info at start. Once calibrated geometry
+                # has been published, the stream must stay in that geometry.
+                if self._camera_declaration is not None and declaration != self._camera_declaration:
+                    self._invalid_frames += 1
+                    self._last_error = "depth calibration changed during streaming"
+                    return
             raw_depth = dashboard.astype("<u2", copy=False).tobytes()
             transformed_at = time.monotonic()
             transform_ms = (transformed_at - started) * 1000
@@ -2170,31 +2227,31 @@ class DepthCameraPlugin:
                 if not self._running or generation != self._generation:
                     return
                 publisher = self._pub
+                body_mount = self._body_mount
+            if body_mount is not None:
+                stamp = getattr(msg.header, "stamp", None)
+                if hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
+                    stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+                    body_mount.publish(stamp_ns, str(msg.header.frame_id))
             bridge_started = time.monotonic()
             accepted = publisher.publish(out)
             if accepted is False:
                 raise ConnectionError("socket bridge did not accept depth frame")
             finished = time.monotonic()
             bridge_ms = (finished - bridge_started) * 1000
-            width, height = int(msg.width), int(msg.height)
-            crop_width, crop_height = width, height
-            if width * 3 > height * 4:
-                crop_width = height * 4 // 3
-            elif width * 3 < height * 4:
-                crop_height = width * 3 // 4
-            geometry = {
-                "width": width, "height": height,
-                "frame_id": str(getattr(msg.header, "frame_id", "")),
-                "encoding": str(msg.encoding),
-                "crop_xywh": [(width - crop_width) // 2, (height - crop_height) // 2,
-                              crop_width, crop_height],
-                "output_size": [640, 480],
-            }
             with self._frame_ready:
                 if not self._running or generation != self._generation:
                     return
                 previous = self._last_published_at if self._forwarded_frames else None
                 self._source_geometry = geometry
+                self._camera_declaration = declaration
+                self._registered_to_color = registered
+                if declaration is not None and self._registration_latch is None:
+                    self._registration_latch = "registered" if registered else "native"
+                    self._latched_cameras = cameras
+                self._registration_pending = (paired and not registered)
+                if registered:
+                    self._frame_ready.notify_all()
                 self._last_published_at = finished
                 if self._first_published_at is None:
                     self._first_published_at = finished
@@ -2243,17 +2300,94 @@ class DepthCameraPlugin:
         if raw.size < needed:
             return None
         depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
-        if width == 640 and height == 480:
-            return depth
-        if width * 3 > height * 4:
-            crop_width = height * 4 // 3
-            left = (width - crop_width) // 2
-            depth = depth[:, left:left + crop_width]
-        elif width * 3 < height * 4:
-            crop_height = width * 3 // 4
-            top = (height - crop_height) // 2
-            depth = depth[top:top + crop_height, :]
-        return self._cv2.resize(depth, (640, 480), interpolation=self._cv2.INTER_NEAREST)
+        from common.camera_info import build
+        from head_depth_calibration import center_crop, color_to_depth_map
+
+        frame_id = str(msg.header.frame_id)
+        crop = center_crop(width, height)
+        left, top, crop_width, crop_height = crop
+        if not crop_width or not crop_height:
+            return None
+        with self._frame_ready:
+            if self._registration_latch is None and "color" not in self._native_intrinsics:
+                # Deciding registration on whichever CameraInfo happened to
+                # arrive first locked the declaration to the unregistered
+                # geometry; the colour pairing one frame later then changed the
+                # declaration, and the mid-stream guard below rejected every
+                # remaining frame -- a card reporting `running` with a dead
+                # stream, and Navi refusing to start because the unregistered
+                # declaration claims a different camera id than camera_head.
+                # Wait for the pairing instead; the lock is released while
+                # waiting, so depth frames keep arriving and coalescing.
+                self._frame_ready.wait_for(
+                    lambda: (not self._running or self._registration_latch is not None
+                             or "color" in self._native_intrinsics),
+                    timeout=self._REGISTRATION_WAIT_S)
+            native = self._native_intrinsics.get("depth")
+            color = self._native_intrinsics.get("color")
+            latch, latched_cameras = self._registration_latch, self._latched_cameras
+        if native is not None and (frame_id, width, height) != (native.frame_id, native.width, native.height):
+            native = None
+        paired = native is not None and color is not None and frame_id == color.frame_id
+        # The registration mode is decided once per stream. A colour pairing
+        # that shows up later cannot flip it (that is the stall above); it is
+        # reported as `registration_pending_restart` so a restart can adopt it.
+        registered = paired if latch is None else latch == "registered"
+        if registered and not paired and latched_cameras is not None:
+            # Keep declaring the latched geometry while a volatile CameraInfo
+            # is momentarily absent; a changed one still trips the guard.
+            native, color = latched_cameras
+        if registered:
+            if native is None or color is None:
+                return None
+            output_camera = color.cropped((0, 0, color.width, color.height), 640, 480)
+            key = (native, output_camera)
+            if self._registration_map is None or self._registration_map[0] != key:
+                mapping = color_to_depth_map(native, output_camera, self._cv2, self._np)
+                self._registration_map = (key, mapping)
+            depth = self._cv2.remap(depth, self._registration_map[1], None, self._cv2.INTER_NEAREST)
+        else:
+            output_camera = native.cropped(crop, 640, 480) if native is not None else None
+            if (width, height) != (640, 480):
+                depth = depth[top:top + crop_height, left:left + crop_width]
+                interpolation = (self._cv2.INTER_NEAREST_EXACT if output_camera is not None
+                                 else self._cv2.INTER_NEAREST)
+                depth = self._cv2.resize(depth, (640, 480), interpolation=interpolation)
+
+        geometry = {
+            "width": width, "height": height, "frame_id": frame_id, "encoding": str(msg.encoding),
+            "crop_xywh": None if registered else list(crop), "output_size": [640, 480],
+        }
+        declaration = None
+        cameras = (native, color) if registered else None
+        if output_camera is not None:
+            target = "color" if registered else "depth"
+            mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
+            vendor = {
+                "input_topic": "/ob_camera_head/depth/image_raw",
+                "frame_id": frame_id,
+                "body_mount_required": True,
+                "registration_to_color": "registered" if registered else "unknown",
+                "clock_id": "host_realtime",
+                "timestamp_semantics": "source_capture_mapped",
+                "clock_reference": {
+                    "domain_id": self._namespace,
+                    "clock_id": "host_realtime",
+                    "timestamp_basis": "host_realtime",
+                },
+            }
+            if mount is not None:
+                vendor["body_mount"] = mount
+            declaration = build(
+                topic=self._topic, id=f"x-humanoid/tianyi2.0/head/{target}",
+                format="image/depth-zlib", width=640, height=480, distortion_model="pinhole",
+                K=output_camera.k, D=output_camera.d, source="derived-from-K",
+                measured_on=f"/ob_camera_head/{target}/camera_info",
+                pipeline=["x-humanoid/tianyi2.0/camera_depth"],
+                vendor=vendor,
+            )
+        return depth, geometry, declaration, registered, cameras, paired
+
     def dispatch(self, action, args):
         # main.py only invokes start() for the first lazy start in a process.
         # Every later lifecycle transition is delivered here, so handle both
@@ -2262,19 +2396,33 @@ class DepthCameraPlugin:
         if action == "start":
             try:
                 self.start()
+                with self._frame_ready:
+                    generation = self._generation
+                    self._frame_ready.wait_for(
+                        lambda: (self._camera_declaration is not None or not self._running
+                                 or self._generation != generation),
+                        timeout=self._CALIBRATION_WAIT_S)
             except Exception as exc:
                 return {"state": "error", "error": str(exc)}
         elif action == "stop":
             self.stop()
         now = time.monotonic()
         duration = now - self._first_published_at if self._first_published_at is not None else 0
-        geometry = self._source_geometry
+        with self._frame_ready:
+            geometry = self._source_geometry
+            declaration = self._camera_declaration
+            registered = self._registered_to_color
+            pending = self._registration_pending
         return {"state": "running" if self._running else "idle",
                 "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                 "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
                 "source_geometry": dict(geometry) if geometry else None,
-                "registration_to_color": "unknown",
-                "registration_note": "输入为厂商原生 depth/image_raw；仅作居中裁剪及缩放，未验证已投影到 RGB 视角。",
+                **({"camera_info": [declaration]} if declaration is not None else {}),
+                **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
+                "registration_to_color": "registered" if registered else "unknown",
+                "registration_pending_restart": pending,
+                "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
+                                      if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),
                 "compression_backend": self._compression_backend,
                 "compression_level": 1,
                 "received_frames": self._received_frames, "published_frames": self._forwarded_frames,

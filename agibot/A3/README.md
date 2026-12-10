@@ -13,3 +13,67 @@ represented by joint angles alone.
 
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
+
+## Cameras: `ext_camera`
+
+`ext_camera` is one multi-instance sensor card for all ten streams in
+`cameras.py` `STREAMS`. Each canvas card selects one stream in its settings
+(gear button, `stream`) and outputs that stream's topic. Two running cards
+cannot use the same stream. The selection and whether each card is running are
+saved in `/opt/phanthy-motus/data/a3-ext-camera.json`; on driver restart the
+cards that were running resume without a new `start` from the canvas. A
+resumed card gives its stream up if another card starts the same stream.
+
+A card's raw camera subscription (relay and driver) is created on `start` and
+destroyed on `stop`, so stopped cards use no bandwidth. Both processes change
+subscriptions only on the thread that spins their executor, between
+`spin_once` steps, and tolerate a callback of a just-destroyed subscription.
+Destroying one from another thread crashed the relay and permanently stopped
+the driver's media executor on the A3 (`InvalidHandle: cannot use
+Destroyable because destruction was requested`).
+
+Notes on health, counters, and preview settings:
+
+- In relay mode (`A3_JAZZY_RELAY=1`), `frames_received` in `info()` counts
+  frames received from the host `jazzy_relay` (after relay rate-limiting and
+  JPEG/depth encoding), not raw HAL frames; `frames_published` counts frames
+  successfully published to the core domain.
+- `jazzy_relay.py` periodically writes a heartbeat file (`status.json` beside
+  `active_streams`, overridable via `A3_RELAY_STATUS_FILE`); `info()` reports
+  `relay_alive` and surfaces an error if the heartbeat times out. `jazzy_relay.sh`
+  runs the relay under a watchdog with exponential backoff.
+- Relay preview parameters (relay mode, `A3_JAZZY_RELAY=1`) are set **only**
+  by environment variables on the driver container, which the host relay
+  inherits: `A3_RELAY_MAX_DIMENSION` (default `384`, `0` disables resizing),
+  `A3_RELAY_JPEG_QUALITY` (default `30`), and `A3_RELAY_MAX_FPS` (default
+  `6.0`). Set them in `deploy/service.yml` and recreate the container.
+  The relay does not read `config.yaml`, so editing
+  `plugins.ext_camera.preview.max_dimension` / `jpeg_quality` / `max_fps`
+  does **not** change relay output. In relay mode, `info()` reports the values
+  from the relay heartbeat (`status.json` `preview`), that is, what the relay
+  actually uses.
+- `plugins.ext_camera.preview` in `config.yaml` only affects the driver
+  process: `local_jpeg_quality` (default `50`, overridable by
+  `A3_LOCAL_JPEG_QUALITY`) is the JPEG quality of the local encoder when the
+  relay is off. The other three keys are only the fallback values `info()`
+  reports when no relay heartbeat is available.
+- Depth unit is reported as `mm` (`depth_scale_m: 0.001`, assuming uint16
+  millimetres from HAL; verify on the physical robot).
+
+`info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
+
+- RGB `width`/`height` are the size observed on the published topic (null
+  until a frame arrives). With the relay, RGB is resized to a 384 px long side.
+- Depth is always published at 640x480, the `image/depth-zlib` contract. Both
+  the relay and the local encoder stretch the whole frame to that size with
+  nearest-neighbour sampling, so the horizontal FOV is unchanged.
+- `vendor.source_size` is the native HAL frame size. The relay writes it to
+  `/opt/phanthy-motus/data/a3-relay/source_sizes.json`, beside its control file.
+- Fisheye streams declare `distortion_model: fisheye` with no FOV
+  (`source: unknown`). No A3 fisheye lens has been measured.
+- D457/D415 streams use the Intel datasheet FOV (`source: vendor-spec`) only
+  when the native frame has the datasheet aspect ratio.
+- `K`/`D` are null: the HAL publishes no CameraInfo topic.
+
+Open items to check on the robot: native resolutions (see `source_sizes.json`)
+and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
