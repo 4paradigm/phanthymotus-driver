@@ -2,11 +2,8 @@ primebot-q1-native-tts:
   image: __IMAGE__
   container_name: embodied-primebot-q1-native-tts
   network_mode: host
-  volumes:
-    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
-    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
-    Q1_ROBOT_IP: 10.1.1.100
+    Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
   restart: always
   logging:
     driver: local

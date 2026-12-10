@@ -9,7 +9,7 @@ An independent Orin Driver exposing one `tts` actuator. It preserves the existin
 - `set_volume(volume)`: set integer volume from 0 to 100.
 - Resource: `mouth`; the G1-compatible `on_notify -> speak` hook is enabled.
 
-The Driver serves loopback MCP on port 15795 and registers with Agent Core. It uses the Q1 SDK's default FastDDS profile and one persistent ROS node/client. Service discovery and responses are limited to 5 and 8 seconds. Uncertain speech or volume requests are not retried. `accepted` means the vendor accepted the request, not that playback completed; no completion event is exposed.
+Core connects over loopback HTTP on port 15795; there is no Core DDS participant. The Q1 participant uses the SDK profile with its UDP transport pinned to the direct Ethernet route to `Q1_ROBOT_IP` (default `10.1.1.100`). Startup fails without that route; the fleet loopback DDS profile would cut the robot link, so this driver uses its own profile. Discovery and reply timeouts are 5 and 8 seconds. Uncertain writes are not retried. `accepted` means vendor acceptance, not playback completion.
 
 ## Build and image
 

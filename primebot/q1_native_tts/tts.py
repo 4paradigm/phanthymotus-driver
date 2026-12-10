@@ -39,10 +39,10 @@ class NativeTtsCard:
             try:
                 node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
                                                    start_parameter_services=False)
-                clients = {a: node.create_client(getattr(srv, s), "/aimdk_5Fmsgs/srv/" + s)
-                           for a, s in SERVICES.items()}
+                kinds = {action: getattr(srv, name) for action, name in SERVICES.items()}
+                clients = {a: node.create_client(kinds[a], "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
                 self.ros2.executor_robot.add_node(node)
-                self._srv, self.node, self._clients = srv, node, clients
+                self._kinds, self.node, self._clients = kinds, node, clients
             except Exception:
                 if node:
                     node.destroy_node()
@@ -82,10 +82,9 @@ class NativeTtsCard:
             if not client.wait_for_service(timeout_sec=5):
                 return failure("service_unavailable", "Q1 vendor service was not discovered", action,
                                execution_uncertain=False)
-            request, stamp = self._srv.Request(), self.node.get_clock().now().to_msg()
+            request, stamp = self._kinds[action].Request(), self.node.get_clock().now().to_msg()
             if action == "speak":
-                request.header.header.stamp = stamp
-                req = request.tts_req
+                request.header.header.stamp, req = stamp, request.tts_req
                 req.text, req.priority_level.value, req.priority_weight = args["text"], 6, 0
                 req.domain, req.trace_id, req.is_interrupted = "motus_q1_native_tts", "q1-tts-" + uuid.uuid4().hex, False
             else:
@@ -96,6 +95,7 @@ class NativeTtsCard:
             done = threading.Event()
             future.add_done_callback(lambda _: done.set())
             if not done.wait(8):
+                future.cancel()
                 return failure("response_timeout", "Q1 request timed out; it will not be retried", action)
             response = future.result()
             if response is None:

@@ -4,7 +4,7 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py config.yaml tts.py primebot/q1_native_tts/
 COPY deploy/service.yml /deploy/service.yml
-RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && \
+RUN ip -j -4 route get 127.0.0.1 >/dev/null && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && \
       PYTHONPATH=/work:/work/primebot/q1_native_tts:${PYTHONPATH:-} /usr/bin/python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume)]"'
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && export PYTHONPATH=/work:/work/primebot/q1_native_tts:${PYTHONPATH:-}; exec /usr/bin/python3 /work/primebot/q1_native_tts/main.py"]
