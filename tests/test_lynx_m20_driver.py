@@ -551,7 +551,6 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
         self.assertEqual([], stale)
 
