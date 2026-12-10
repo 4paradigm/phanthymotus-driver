@@ -2104,14 +2104,6 @@ class ControlledSpatialPlugin:
                 self.pose_source = source
                 self.pose_received = time.monotonic()
                 self.pose_stamp = stamp
-                if self.static_map_mode and self.active_map and not self.mapping:
-                    target = self.localization_target
-                    if (not self.localization_verified
-                            and target is not None
-                            and pose_matches_localization_seed(pose, target)):
-                        self.localization_verified = True
-                        self.localization_target = None
-                        self.last_error = ''
                 if self.mapping and self.mapping_start_pose is None and self.grid is not None:
                     self.mapping_start_pose = dict(pose)
         except Exception:
@@ -3062,7 +3054,7 @@ class ControlledSpatialPlugin:
             if not self.mapping:
                 raise RuntimeError('Mapping is not active')
             name = self.active_map
-            self.current_pose()
+            mapping_pose = dict(self.current_pose())
             if self.grid is None:
                 raise RuntimeError('No occupancy grid after the map transition; wait for the next SLAM map update')
             if self._requires_localization() and self.mapping_start_pose is None:
@@ -3071,14 +3063,59 @@ class ControlledSpatialPlugin:
             target = self._archive(name)
             self._call('set_localization_mode', data=True)
             if self.static_map_mode:
+                with self.lock:
+                    self.grid = None
+                    self.grid_received = 0.0
+                    self.pose = None
+                    self.pose_source = None
+                    self.pose_received = 0.0
+                    self.localization_verified = False
+                    self.localization_target = None
                 self._localization_mode('static', name)
                 self.static_map_name = name
             with self.lock:
                 self.mapping = False
-                self.localization_verified = False
-                self.localization_target = None
+                if not self.static_map_mode:
+                    self.localization_verified = False
+                    self.localization_target = None
                 self.last_error = ''
-            return {'state': 'saved', 'map_name': name, 'path': str(target)}
+            if self.static_map_mode:
+                if not self._wait_until(lambda: self.grid is not None):
+                    error = 'Static map did not become available after saving'
+                    self.last_error = error
+                    return {
+                        'state': 'localizing',
+                        'map_name': name,
+                        'path': str(target),
+                        'map_saved': True,
+                        'error': error,
+                    }
+                try:
+                    pose = self._localize(mapping_pose)
+                except RuntimeError as exc:
+                    self.last_error = str(exc)
+                    return {
+                        'state': 'localizing',
+                        'map_name': name,
+                        'path': str(target),
+                        'map_saved': True,
+                        'error': str(exc),
+                        'message': (
+                            'Map saved, but AMCL did not verify the mapping-end '
+                            'pose; load_map at the saved start pose is required.'
+                        ),
+                    }
+                return {
+                    'state': 'saved',
+                    'map_name': name,
+                    'path': str(target),
+                    'map_saved': True,
+                    'pose': pose,
+                    'localization_verified': True,
+                    'seed_source': 'mapping_end_pose',
+                }
+            return {'state': 'saved', 'map_name': name,
+                    'path': str(target), 'map_saved': True}
         if action == 'load_map':
             if self.mapping:
                 raise RuntimeError('Save the active mapping session first')
@@ -3131,36 +3168,20 @@ class ControlledSpatialPlugin:
                         'message': 'Waiting for the static-map AMCL transform',
                     }
                 if seed is not None:
-                    with self.lock:
-                        self.localization_target = {
-                            'x': float(seed['x']),
-                            'y': float(seed['y']),
-                            'yaw': normalize_angle(float(seed['yaw'])),
-                        }
                     try:
-                        pose = self.current_pose()
-                    except RuntimeError:
-                        pose = None
-                    if pose is not None and pose_matches_localization_seed(pose, seed):
-                        with self.lock:
-                            self.localization_verified = True
-                            self.localization_target = None
-                            self.last_error = ''
-                    else:
-                        try:
-                            pose = self._localize(seed)
-                        except RuntimeError as exc:
-                            self.last_error = str(exc)
-                            return {
-                                'state': 'localizing',
-                                'map_name': name,
-                                'seed_source': seed_source,
-                                'error': str(exc),
-                                'message': (
-                                    'AMCL is still settling at the saved seed; '
-                                    'wait for info.localization_verified=true.'
-                                ),
-                            }
+                        pose = self._localize(seed)
+                    except RuntimeError as exc:
+                        self.last_error = str(exc)
+                        return {
+                            'state': 'localizing',
+                            'map_name': name,
+                            'seed_source': seed_source,
+                            'error': str(exc),
+                            'message': (
+                                'AMCL is still settling at the saved seed; '
+                                'wait for info.localization_verified=true.'
+                            ),
+                        }
                 else:
                     try:
                         pose = self.current_pose()

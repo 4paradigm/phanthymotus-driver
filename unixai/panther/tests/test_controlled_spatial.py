@@ -1019,6 +1019,114 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
+    def test_stop_mapping_waits_for_static_localization(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+                "require_origin_localization": True,
+            }, namespace="", executor=None)
+            mapping_pose = {"x": 1.0, "y": 2.0, "yaw": 0.2}
+            plugin.mapping = True
+            plugin.active_map = "room"
+            plugin.grid = object()
+            plugin.mapping_start_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            plugin.current_pose = lambda: dict(mapping_pose)
+            plugin._call = Mock()
+            plugin._archive = Mock(return_value=root_path / "archive")
+            plugin._localization_mode = Mock(
+                return_value={"state": "static", "map_name": "room"})
+
+            def wait_until(ready, timeout=8):
+                if plugin.grid is None:
+                    plugin.grid = object()
+                return ready()
+
+            def localize(seed):
+                plugin.localization_verified = True
+                return dict(seed)
+
+            plugin._wait_until = wait_until
+            plugin._localize = Mock(side_effect=localize)
+            try:
+                result = plugin._dispatch(
+                    "stop_mapping", {}, map_worker=True)
+                self.assertEqual(result["state"], "saved")
+                self.assertTrue(result["localization_verified"])
+                self.assertEqual(result["seed_source"], "mapping_end_pose")
+                plugin._localize.assert_called_once_with(mapping_pose)
+                self.assertFalse(plugin.mapping)
+                self.assertTrue(plugin.localization_verified)
+            finally:
+                plugin.store.close()
+
+    def test_stop_mapping_does_not_complete_when_amcl_seed_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+                "require_origin_localization": True,
+            }, namespace="", executor=None)
+            plugin.mapping = True
+            plugin.active_map = "room"
+            plugin.grid = object()
+            plugin.mapping_start_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            plugin.current_pose = lambda: {
+                "x": 1.0, "y": 2.0, "yaw": 0.2}
+            plugin._call = Mock()
+            plugin._archive = Mock(return_value=root_path / "archive")
+            plugin._localization_mode = Mock(
+                return_value={"state": "static", "map_name": "room"})
+
+            def wait_until(ready, timeout=8):
+                if plugin.grid is None:
+                    plugin.grid = object()
+                return ready()
+
+            plugin._wait_until = wait_until
+            plugin._localize = Mock(
+                side_effect=RuntimeError("AMCL did not settle"))
+            try:
+                result = plugin._dispatch(
+                    "stop_mapping", {}, map_worker=True)
+                self.assertEqual(result["state"], "localizing")
+                self.assertTrue(result["map_saved"])
+                self.assertEqual(result["error"], "AMCL did not settle")
+                self.assertFalse(plugin.mapping)
+                self.assertFalse(plugin.localization_verified)
+            finally:
+                plugin.store.close()
+
+    def test_stop_mapping_localizing_result_is_not_acp_completed(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.node = object()
+        plugin.nav = None
+        plugin.mapping = True
+        plugin.active_map = "room"
+        plugin.map_operation = None
+        plugin.last_map_operation = None
+        plugin.last_error = ""
+        plugin._dispatch = lambda action, args, map_worker=False: {
+            "state": "localizing",
+            "map_saved": True,
+            "localization_verified": False,
+            "error": "AMCL did not settle",
+        }
+        plugin._notify = Mock()
+        result = plugin._begin_map_operation("stop_mapping", {})
+        plugin.response_sent(result["action_id"])
+        final = wait_for_map_operation(plugin, result["action_id"])
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["result"]["state"], "localizing")
+        self.assertTrue(final["result"]["map_saved"])
+
     def test_load_map_runs_in_background_and_notifies_completion(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
         plugin.lock = threading.RLock()
@@ -1116,7 +1224,7 @@ class StraightPlanTests(unittest.TestCase):
         self.assertIn("set_initial_pose: false", amcl)
         self.assertNotIn("\n    initial_pose:", amcl)
 
-    def test_live_tf_only_verifies_localization_after_seed_match(self):
+    def test_live_tf_never_sets_localization_verified_directly(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
             MODULE.ControlledSpatialPlugin
         )
@@ -1179,8 +1287,11 @@ class StraightPlanTests(unittest.TestCase):
             plugin.localization_target = {"x": 1.05, "y": 2.0, "yaw": 0.15}
             plugin.pose_source = None
             plugin._tf_pose()
-            self.assertTrue(plugin.localization_verified)
-            self.assertIsNone(plugin.localization_target)
+            self.assertFalse(plugin.localization_verified)
+            self.assertEqual(
+                plugin.localization_target,
+                {"x": 1.05, "y": 2.0, "yaw": 0.15},
+            )
 
     def test_static_localize_waits_for_initialpose_subscriber(self):
         plugin = MODULE.ControlledSpatialPlugin.__new__(
@@ -1255,7 +1366,7 @@ class StraightPlanTests(unittest.TestCase):
                     "load_map", {"map_name": "room"}, map_worker=True)
                 self.assertEqual(result["state"], "localizing")
                 self.assertEqual(result["error"], "SLAM pose did not settle")
-                self.assertEqual(plugin.localization_target, start)
+                self.assertFalse(plugin.localization_verified)
             finally:
                 plugin.store.close()
 

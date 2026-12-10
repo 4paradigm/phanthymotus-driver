@@ -225,8 +225,9 @@ the required pose checks complete.
   map-specific semantic tags with fresh map-frame position and yaw (radians).
 - `stop_mapping`: save the native pose graph and map, archive native files and
   a display occupancy grid, generate map-server PGM/YAML when the vendor omits
-  them, then switch back to the fixed map and AMCL.
-  Failed operations retain an error rather than report a successful save.
+  them, then switch back to the fixed map and AMCL. Completion waits for the
+  static map and verifies AMCL at the mapping-end pose. A saved map whose AMCL
+  seed does not settle returns `localizing`, not `saved/completed`.
 - `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`:
   preserve map-scoped tags, reject deletion of the active map, and delete the
   archived and native files directly when static localization is active.
