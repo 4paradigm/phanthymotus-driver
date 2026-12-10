@@ -42,10 +42,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## Optional network_status
+## network_status
 
-Read network links, counters and default route; optional explicit ICMP gateway probe.
+Read network links, counters and default route in the driver network namespace. Enabled by default; `network_status.enabled: false` explicitly disables registration. The optional ICMP default-gateway probe is disabled by default; it checks only the observed default gateway when explicitly enabled. Cellular authentication and signal metrics remain unknown; gateway probe failure remains unknown.
 
-Network topology verified historically. Scope is driver network namespace; cellular authentication and signal metrics not verified. Optional gateway probe only checks observed default gateway; failure remains unknown.
-
-Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
+For M20 Pro deployment set `M20_MODEL_VARIANT=pro`; the deployment environment takes precedence over packaged YAML. The shared Standard/Pro capability boundary is retained. Official image and Card-specific hardware/Canvas acceptance are pending for this PR.

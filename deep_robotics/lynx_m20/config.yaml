@@ -29,5 +29,5 @@ topics:
   odometry: "/ODOM"
 
 network_status:
-  enabled: false
+  enabled: true
   probe_default_gateway: false

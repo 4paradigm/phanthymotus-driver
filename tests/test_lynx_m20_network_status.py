@@ -25,6 +25,57 @@ class CardTest(unittest.TestCase):
         self.assertIn('network_status.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn('network_status:', (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 
+    def test_plugin_contract(self):
+        card = build(None, "test", {"enabled": True})
+        self.assertEqual("network_status", type(card).PREFIX)
+        self.assertEqual(card.PREFIX, card.get_tool()["name"])
+        self.assertEqual("running", card.dispatch("start", {})["state"])
+        with patch("network_status.snapshot", return_value={"default_ipv4_routes": [{"gateway": "10.0.0.1"}]}), patch("network_status.subprocess.run") as ping:
+            self.assertEqual("ready", card.dispatch("query", {})["state"])
+            ping.assert_not_called()
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+
+    def test_default_registration_and_pro_deployment(self):
+        import importlib.util, os
+        from common.vendor_runtime import DriverBundle, load_config
+        spec = importlib.util.spec_from_file_location("lynx_m20_network_status_device", DRIVER / "device.py")
+        device = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(device)
+
+        def fake_nodes(config, namespace, ros2):
+            pro = config.get("model_variant") == "pro"
+            streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
+                                    "format": "data/odometry"}} if pro else {}
+            return N(is_pro=pro, streams=streams, rtsp_streams={}, motion_event_topic="/test/motion_events")
+
+        with patch.dict(os.environ, {"CONFIG_PATH": str(DRIVER / "config.yaml")}):
+            shipped = load_config(str(DRIVER / "main.py"))
+        self.assertIs(shipped["network_status"]["enabled"], True)
+        for env, yaml_variant, expected in (
+            ("pro", "standard", "pro"), ("standard", "pro", "standard"),
+            (None, "pro", "pro"), (None, "standard", "standard"),
+        ):
+            with self.subTest(env=env, yaml=yaml_variant):
+                with patch.dict(os.environ, {}, clear=True), patch.object(device, "M20Nodes", side_effect=fake_nodes):
+                    if env is not None:
+                        os.environ["M20_MODEL_VARIANT"] = env
+                    for mode in ("shipped", "missing", "disabled"):
+                        config = {**shipped, "model_variant": yaml_variant}
+                        if mode == "missing":
+                            config.pop("network_status", None)
+                        elif mode == "disabled":
+                            config["network_status"] = {"enabled": False}
+                        bundle = DriverBundle(device.build_plugins(config, "test", None))
+                        names = {tool["name"] for tool in bundle.get_all_tools()}
+                        self.assertEqual(expected, config["model_variant"])
+                        self.assertEqual(expected == "pro", "odometry" in names)
+                        self.assertEqual(expected == "pro", "navigation" in names)
+                        self.assertEqual(mode != "disabled", "network_status" in names)
+        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "invalid"}), patch.object(device, "M20Nodes") as factory:
+            with self.assertRaises(ValueError):
+                device.build_plugins(shipped, "test", None)
+            factory.assert_not_called()
+
     def test_query_no_boot_side_effect(self):
         card=build(None,"test",{})
         card.start()

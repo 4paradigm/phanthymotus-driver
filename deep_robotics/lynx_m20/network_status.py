@@ -28,6 +28,9 @@ def snapshot(sysfs=Path("/sys/class/net"),route=Path("/proc/net/route")):
     routes.sort(key=lambda item:item["metric"])
     return {"scope":"driver_network_namespace","interfaces":interfaces,"default_ipv4_routes":routes,
             "cellular_registered":None,"rsrp_dbm":None,"gateway_reachable":None,"gateway_rtt_ms":None}
+class NetworkStatusCard(QueryCard):
+    PREFIX = "network_status"
+
 def build(nodes,namespace,cfg):
     def query():
         out=snapshot()
@@ -41,4 +44,4 @@ def build(nodes,namespace,cfg):
                 out["gateway_rtt_ms"]=float(m.group(1)) if p.returncode==0 and m else None
             except (OSError,subprocess.TimeoutExpired):pass
         return out
-    return QueryCard("network_status","Driver namespace network link/counter/default gateway queries; cellular state unknown",cfg,query)
+    return NetworkStatusCard("network_status","Driver namespace network link/counter/default gateway queries; cellular state unknown",cfg,query)
