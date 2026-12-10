@@ -24,9 +24,8 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         mic,
         LocoCard(link),
-        VisionCaptureCard(
-            config["vision_capture"], pulse_server=mic.pulse_server, pulse_source=mic.source,
-        ),
+        VisionCaptureCard(config.get("vision_capture", {}),
+                          pulse_server=mic.pulse_server, pulse_source=mic.source),
     ]
 
 

@@ -158,12 +158,20 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
-## Vision capture audio
+## Photos and video with `vision_capture`
 
-Timed and manual recordings include mono AAC audio when the Q1 microphone endpoint
-is configured. They reuse `Q1_MIC_PULSE_SERVER` and `Q1_MIC_SOURCE` from the Q1 driver.
-Without a microphone endpoint, recordings contain only video. Verify the audio track
-and audio/video sync by playing the exported MP4 after deployment.
+Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame
+from the head camera's RTSP stream and returns the saved JPEG. `record_video` records
+1–60 s (default 5 s) of MP4 and reports the file through ACP when it is finished;
+`stop` cancels it and keeps no partial file. Files go to
+`/opt/phanthy-motus/data/vision_capture/{photos,videos}` on the host, and each result
+carries the `channel_reply_path` Agent Core uses to send it.
+
+The stream defaults to the Q1 board's local
+`rtsp://127.0.0.1:2554/live_head_monocular_centra`; when the driver runs on an Orin, set
+`Q1_VISION_RTSP_URL` to the Q1's wired RTSP address. Recordings include a mono AAC
+track from the onboard microphone when `Q1_MIC_PULSE_SERVER` is set (`include_audio`,
+default true) and are video-only otherwise.
 
 ## Tests
 

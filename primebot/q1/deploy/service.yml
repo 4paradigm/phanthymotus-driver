@@ -5,7 +5,7 @@ primebot-q1:
   ipc: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images
+    - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture
   environment:
     # Q1 Explorer commissioning values from the Orin straight-line trials.
     Q1_FORWARD_COAST_M: "0.1423"

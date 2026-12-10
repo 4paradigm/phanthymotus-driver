@@ -6,7 +6,7 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — Live battery readings, factory preset postures, onboard microphone capture, walking state, native odometry and locomotion
+description: PrimeBot Q1 Explorer Bundle — Live battery readings, factory preset postures, onboard microphone capture, walking state, native odometry, locomotion and head-camera photo/video capture
 build_context_extras:
   - ../../common
 cards:

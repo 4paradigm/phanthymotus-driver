@@ -1,243 +1,180 @@
-"""ROS-free checks for Q1 vision-capture behavior."""
-
-import json
+"""ROS-free checks for the Q1 vision_capture card."""
 import os
-import ssl
 import subprocess
+import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import vision_capture as vision
+
+JPEG = b"\xff\xd8 q1 frame \xff\xd9"
+
+
+class FakeEncoder:
+    """Stands in for FFmpeg: writes *data* to its output after *delay*, unless terminated."""
+
+    def __init__(self, output, data=b"mp4", delay=0.0, returncode=0):
+        self.output, self.data, self.returncode = Path(output), data, returncode
+        self.stdin = None
+        self.terminated = threading.Event()
+        self.done = threading.Event()
+        threading.Thread(target=self._run, args=(delay,), daemon=True).start()
+
+    def _run(self, delay):
+        if not self.terminated.wait(delay):
+            self.output.write_bytes(self.data)
+        else:
+            self.returncode = 255
+        self.done.set()
+
+    def poll(self):
+        return self.returncode if self.done.is_set() else None
+
+    def wait(self, timeout=None):
+        if not self.done.wait(timeout):
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+        return self.returncode
+
+    def terminate(self):
+        self.terminated.set()
+
+    kill = terminate
 
 
 class VisionCaptureTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.card = vision.VisionCaptureCard({"rtsp_url": "rtsp://localhost/test"})
-        self.card.output_dir = Path(directory.name)
-        self.card.start()
+        self.root = Path(directory.name)
+        self.card = vision.VisionCaptureCard({"output_dir": str(self.root)})
+        self.notified = []
+        self.notify_event = threading.Event()
+
+        def notify(action_id, status, result, tool, **kwargs):
+            self.notified.append((action_id, status, result, tool))
+            self.notify_event.set()
+        patcher = patch.object(vision.sa, "acp_notify", notify)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.card.stop)
 
+    def record(self, encoder_factory, **args):
+        with patch.object(vision, "start_recording_process", encoder_factory):
+            reply = self.card.dispatch("record_video", args)
+            self.assertTrue(reply["ok"], reply)
+            self.card.response_sent(reply["action_id"])
+            self.assertTrue(self.notify_event.wait(3))
+        return reply
+
     def test_rtsp_url_can_be_overridden_for_orin(self):
-        config = {"rtsp_url": "rtsp://127.0.0.1:2554/test"}
         override = "rtsp://10.1.1.100:2554/test"
-        for value, expected in ((override, override), ("", config["rtsp_url"])):
+        for value, expected in ((override, override), ("", vision.DEFAULT_RTSP_URL)):
             with self.subTest(value=value), patch.dict(os.environ, {"Q1_VISION_RTSP_URL": value}):
-                self.assertEqual(vision.VisionCaptureCard(config).rtsp_url, expected)
+                self.assertEqual(vision.VisionCaptureCard({}).rtsp_url, expected)
 
-    def test_recording_uses_onboard_microphone_for_both_modes(self):
-        for duration in (None, 5):
-            with self.subTest(duration=duration), patch.object(
-                vision.subprocess, "Popen"
-            ) as parec, patch.object(vision, "RecordingProcess") as ffmpeg:
-                parec.return_value.stdout.fileno.return_value = 9
-                vision.start_video_process(
-                    self.card.rtsp_url, self.card.output_dir / "video.mp4", duration,
-                    pulse_server="tcp:robot:4713", pulse_source="onboard",
-                )
-                self.assertIn("--device=onboard", parec.call_args.args[0])
-                self.assertEqual(parec.call_args.kwargs["env"]["PULSE_SERVER"], "tcp:robot:4713")
-                command = ffmpeg.call_args.args[0]
-                self.assertIn("pipe:9", command)
-                self.assertIn("0:v:0", command)
-                self.assertIn("1:a:0", command)
-                self.assertIn("aac", command)
-                self.assertEqual("-t" in command, duration is not None)
-                self.assertEqual(ffmpeg.call_args.kwargs["pass_fds"], (9,))
-                parec.return_value.stdout.close.assert_called_once()
+    def test_tool_follows_the_vision_capture_contract(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(set(schema["x-action-params"]), {"capture_photo", "record_video", "info"})
+        self.assertEqual(schema["x-completion"]["actions"], ["record_video"])
 
-    def test_capture_image_returns_path_before_publishing_jpeg(self):
-        jpeg = b"jpeg fixture"
-        release = Event()
-        done = Event()
-        completions = []
+    def test_capture_photo_publishes_jpeg_with_channel_path(self):
+        done = subprocess.CompletedProcess([], 0, stdout=JPEG, stderr=b"")
+        with patch.object(vision.subprocess, "run", return_value=done) as run:
+            result = self.card.dispatch("capture_photo", {"image_name": "door"})
+        self.assertIn(self.card.rtsp_url, run.call_args.args[0])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((self.root / "photos" / "door.jpg").read_bytes(), JPEG)
+        self.assertEqual(result["channel_reply_path"], "/work/resource/vision_capture/photos/door.jpg")
+        self.assertEqual(self.card.dispatch("info", {})["last_photo"], result)
 
-        def capture(url, path):
-            self.assertEqual(url, self.card.rtsp_url)
-            self.assertNotEqual(path.parent, self.card.output_dir)
-            if not release.wait(2):
-                raise RuntimeError("test did not release capture")
-            path.write_bytes(jpeg)
+    def test_camera_failure_leaves_no_file(self):
+        failure = subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Connection refused")
+        with patch.object(vision.subprocess, "run", side_effect=failure):
+            result = self.card.dispatch("capture_photo", {})
+        self.assertEqual(result["code"], "CAMERA_UNAVAILABLE")
+        self.assertIn("Connection refused", result["message"])
+        self.assertFalse((self.root / "photos").exists() and any((self.root / "photos").iterdir()))
 
-        def send(request, **_kwargs):
-            completions.append(json.loads(request.data))
-            done.set()
-            return MagicMock()
+    def test_immediate_failure_waits_for_the_dispatch_reply(self):
+        def broken(*args, **kwargs):
+            raise OSError("ffmpeg not found")
+        with patch.object(vision, "start_recording_process", broken):
+            reply = self.card.dispatch("record_video", {})
+            self.assertTrue(reply["ok"], reply)
+            self.assertFalse(self.notify_event.wait(0.3), "completion raced the dispatch reply")
+            self.card.response_sent(reply["action_id"])
+            self.assertTrue(self.notify_event.wait(3))
+        action_id, status, result, tool = self.notified[0]
+        self.assertEqual((action_id, status, tool), (reply["action_id"], "error", "vision_capture"))
+        self.assertIn("ffmpeg not found", result["message"])
+        self.assertEqual(list((self.root / "videos").iterdir()), [])
 
-        with patch.object(vision, "capture_image", side_effect=capture), patch.object(
-            vision, "media_timestamp", return_value="20261203_160000_000001"
-        ), patch.object(vision, "urlopen", side_effect=send):
-            job = self.card.dispatch("capture_image", {"image_name": "arrival"})
-            try:
-                self.assertEqual(job["state"], "capturing")
-                self.assertFalse(job["file_ready"])
-                path = Path(job["path"])
-                self.assertFalse(path.exists())
-                self.assertIn("error", self.card.dispatch("capture_image", {}))
-            finally:
-                release.set()
-            self.assertTrue(done.wait(2))
+    def test_timed_recording_publishes_mp4(self):
+        calls = []
 
-        filename = "arrival_20261203_160000_000001.jpg"
-        self.assertEqual(path, self.card.output_dir / filename)
-        self.assertEqual(len(completions), 1)
-        payload = completions[0]
-        self.assertEqual(payload["action_id"], job["action_id"])
-        self.assertEqual(payload["status"], "completed")
-        self.assertEqual(payload["result"], {
-            "state": "captured",
-            "filename": filename,
-            "path": str(path),
-            "channel_reply_path": str(self.card.channel_dir / filename),
-            "mime": "image/jpeg",
-            "size": len(jpeg),
-            "file_ready": True,
-        })
-        self.assertEqual(path.read_bytes(), jpeg)
-        self.assertEqual(list(self.card.output_dir.iterdir()), [path])
+        def encoder(url, output, duration, **kwargs):
+            calls.append((url, duration, kwargs))
+            return FakeEncoder(output, b"movie")
+        reply = self.record(encoder, video_name="tour", duration=2)
+        _, status, result, _ = self.notified[0]
+        self.assertEqual(status, "completed", result)
+        self.assertEqual(calls, [(self.card.rtsp_url, 2, {"pulse_server": "", "pulse_source": ""})])
+        self.assertEqual([p.name for p in (self.root / "videos").iterdir()], ["tour.mp4"])
+        self.assertEqual(result["channel_reply_path"], "/work/resource/vision_capture/videos/tour.mp4")
+        self.assertFalse(result["include_audio"])
+        self.assertEqual(self.card.dispatch("info", {})["last_recording"]["action_id"], reply["action_id"])
 
-    def test_capture_image_failure_has_no_final_file(self):
-        done = Event()
-        completions = []
+    def test_stop_cancels_and_keeps_no_file(self):
+        encoders = []
 
-        def send(request, **_kwargs):
-            completions.append(json.loads(request.data))
-            done.set()
-            return MagicMock()
+        def encoder(url, output, duration, **kwargs):
+            encoders.append(FakeEncoder(output, delay=30))
+            return encoders[-1]
+        with patch.object(vision, "start_recording_process", encoder):
+            reply = self.card.dispatch("record_video", {"duration": 30})
+            self.card.response_sent(reply["action_id"])
+            deadline = time.monotonic() + 2
+            while not encoders and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+        self.assertTrue(self.notify_event.wait(3))
+        self.assertEqual(self.notified[0][1], "cancelled")
+        self.assertTrue(encoders[0].terminated.is_set())
+        self.assertEqual(list((self.root / "videos").iterdir()), [])
 
-        with patch.object(vision, "capture_image", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)), patch.object(
-            vision, "urlopen", side_effect=send
-        ):
-            job = self.card.dispatch("capture_image", {})
-            self.assertTrue(done.wait(2))
-        self.assertEqual(len(completions), 1)
-        self.assertEqual(completions[0]["action_id"], job["action_id"])
-        self.assertEqual(completions[0]["status"], "error")
-        self.assertFalse(Path(job["path"]).exists())
+    def test_one_recording_at_a_time(self):
+        with patch.object(vision, "start_recording_process",
+                          lambda url, output, duration, **kw: FakeEncoder(output, delay=30)):
+            first = self.card.dispatch("record_video", {"duration": 30})
+            second = self.card.dispatch("record_video", {})
+        self.assertTrue(first["ok"])
+        self.assertEqual(second["code"], "RECORD_IN_PROGRESS")
 
-    def test_manual_recording_publishes_mp4_only_after_stop(self):
-        process = MagicMock()
-        mp4 = b"mp4 fixture"
-        temporary_paths = []
+    def test_rejects_bad_arguments_without_recording(self):
+        for args in ({"duration": 0}, {"duration": 61}, {"duration": True}, {"include_audio": "yes"},
+                     {"video_name": "../x"}, {"video_name": "clip.mp4"}):
+            with self.subTest(args=args):
+                self.assertEqual(self.card.dispatch("record_video", args)["code"], "INVALID_ARGUMENT")
+        self.assertIsNone(self.card.recorder.last)
 
-        def start(url, path, duration, **_audio):
-            self.assertEqual(url, self.card.rtsp_url)
-            self.assertIsNone(duration)
-            temporary_paths.append(path)
-            return process
-
-        def finish(active_process):
-            self.assertIs(active_process, process)
-            temporary_paths[0].write_bytes(mp4)
-
-        with patch.object(vision, "start_video_process", side_effect=start), patch.object(
-            vision, "stop_video_process", side_effect=finish
-        ), patch.object(vision, "media_timestamp", return_value="20261203_160000_000001"), patch.object(
-            vision, "notify_capture_complete"
-        ) as notify:
-            filename = "arrival_20261203_160000_000001.mp4"
-            path = self.card.output_dir / filename
-            self.assertEqual(self.card.dispatch("start_recording", {"video_name": "arrival"}), {
-                "state": "recording",
-                "filename": filename,
-            })
-            self.assertFalse(path.exists())
-            self.assertEqual(self.card.dispatch("stop_recording", {}), {
-                "state": "recorded",
-                "filename": filename,
-                "path": str(path),
-                "channel_reply_path": str(self.card.channel_dir / filename),
-                "mime": "video/mp4",
-                "size": len(mp4),
-            })
-            notify.assert_not_called()
-
-        self.assertEqual(path.read_bytes(), mp4)
-        self.assertEqual(list(self.card.output_dir.iterdir()), [path])
-
-    def test_invalid_inputs_do_not_launch_ffmpeg(self):
-        with patch.object(vision, "start_video_process") as start:
-            for duration in (0, 61, True, "5", float("nan")):
-                with self.subTest(duration=duration):
-                    self.assertIn("error", self.card.dispatch("record_video", {"duration": duration}))
-            self.assertIn("error", self.card.dispatch("record_video", {"video_name": "../test"}))
-            self.assertIn("error", self.card.dispatch("capture_image", {"image_name": "../test"}))
-            start.assert_not_called()
-
-    def test_timed_recording_posts_one_completion_on_success_or_error(self):
-        for returncode, expected in ((0, "completed"), (1, "error")):
-            with self.subTest(returncode=returncode):
-                completed = Event()
-                request = MagicMock()
-
-                def start(_url, path, _duration, **_audio):
-                    path.write_bytes(b"mp4 fixture")
-                    process = MagicMock()
-                    process.wait.return_value = returncode
-                    return process
-
-                def send(outbound, **_kwargs):
-                    request(json.loads(outbound.data))
-                    completed.set()
-                    return MagicMock()
-
-                with patch.object(vision, "start_video_process", side_effect=start), patch.object(
-                    vision, "urlopen", side_effect=send
-                ):
-                    job = self.card.dispatch("record_video", {})
-                    self.assertTrue(completed.wait(2))
-                    request.assert_called_once()
-                    payload = request.call_args.args[0]
-                    self.assertEqual((payload["action_id"], payload["status"]), (job["action_id"], expected))
-                    self.assertFalse(job["file_ready"])
-                    self.assertEqual(Path(job["path"]), self.card.output_dir / job["filename"])
-                    if returncode == 0:
-                        self.assertTrue(payload["result"]["file_ready"])
-                        self.assertEqual(payload["result"]["path"], job["path"])
-                        self.assertTrue(Path(job["path"]).is_file())
-                    else:
-                        self.assertFalse(Path(job["path"]).exists())
-
-    def test_timed_recording_can_be_cancelled_by_either_stop_action(self):
-        for action, expected_state in (("stop", "idle"), ("stop_recording", "cancelled")):
-            with self.subTest(action=action):
-                self.card.start()
-                stopped = Event()
-                process = MagicMock()
-
-                def wait(timeout=None):
-                    if not stopped.wait(timeout):
-                        raise subprocess.TimeoutExpired("ffmpeg", timeout)
-                    return -9
-
-                process.wait.side_effect = wait
-                process.kill.side_effect = stopped.set
-                with patch.object(vision, "start_video_process", return_value=process), patch.object(
-                    vision, "urlopen", return_value=MagicMock()
-                ) as send:
-                    job = self.card.dispatch("record_video", {})
-                    result = self.card.dispatch(action, {})
-                    self.assertEqual(result["state"], expected_state)
-                    process.kill.assert_called_once()
-                    send.assert_called_once()
-                    payload = json.loads(send.call_args.args[0].data)
-                    self.assertEqual((payload["action_id"], payload["status"]), (job["action_id"], "cancelled"))
-                    self.assertIsNone(self.card.timed_recording)
-                    self.assertFalse(Path(job["path"]).exists())
-                    self.assertEqual(list(self.card.output_dir.iterdir()), [])
-
-    def test_acp_supports_agent_core_hostname(self):
-        with patch.dict(os.environ, {"AGENT_CORE_URL": "https://agent-core:15678"}, clear=True), patch.object(
-            vision, "urlopen", return_value=MagicMock()
-        ) as send:
-            vision.notify_capture_complete("sample", {"state": "cancelled"})
-            context = send.call_args.kwargs["context"]
-            self.assertFalse(context.check_hostname)
-            self.assertEqual(context.verify_mode, ssl.CERT_NONE)
+    def test_audio_uses_the_onboard_microphone_when_configured(self):
+        card = vision.VisionCaptureCard({"output_dir": str(self.root)},
+                                        pulse_server="tcp:robot:4713", pulse_source="onboard")
+        with patch.object(vision.subprocess, "Popen") as parec, \
+                patch.object(vision, "RecordingProcess") as ffmpeg:
+            parec.return_value.stdout.fileno.return_value = 9
+            vision.start_recording_process(card.rtsp_url, self.root / "v.tmp", 5,
+                                           pulse_server=card.pulse_server, pulse_source=card.pulse_source)
+        self.assertIn("--device=onboard", parec.call_args.args[0])
+        self.assertEqual(parec.call_args.kwargs["env"]["PULSE_SERVER"], "tcp:robot:4713")
+        command = ffmpeg.call_args.args[0]
+        for part in ("pipe:9", "0:v:0", "1:a:0", "aac", "-t"):
+            self.assertIn(part, command)
+        self.assertEqual(ffmpeg.call_args.kwargs["pass_fds"], (9,))
+        parec.return_value.stdout.close.assert_called_once()
 
 
 if __name__ == "__main__":

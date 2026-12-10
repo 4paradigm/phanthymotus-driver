@@ -9,5 +9,3 @@ mic:
   source: alsa_input.platform-aw89403_sound.pro-input-0
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
-  output_dir: "/opt/phanthy-motus/data/images"
-  default_video_seconds: 5
