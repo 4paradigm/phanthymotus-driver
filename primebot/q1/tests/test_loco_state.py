@@ -113,14 +113,16 @@ class LocoStateTest(unittest.TestCase):
 
         def send_until(predicate, timeout, *, send_odom=True, send_motion=True):
             deadline = time.monotonic() + timeout
-            while not predicate() and time.monotonic() < deadline:
+            while not predicate():
+                if time.monotonic() >= deadline:
+                    return False
                 if send_odom:
                     pub.publish(native_odom())
                 if send_motion:
                     motion_pub.publish(motion)
                 battery_pub.publish(bms)
                 time.sleep(0.05)
-            return predicate()
+            return True
 
         def combined():
             return frames[0] and frames[0][-1]["odom_state"] == frames[0][-1]["motion_state"] == "live" and frames[1]
@@ -162,8 +164,8 @@ class LocoStateTest(unittest.TestCase):
             self.assertEqual(call("stop")["state"], "idle")
             time.sleep(0.2)
             counts = tuple(map(len, frames))
-            stamp = call("info")["data"]["stamp_ms"]
-            self.assertTrue(send_until(lambda: call("info")["data"]["stamp_ms"] > stamp, 4))
+            paused_ms = time.time_ns() // 1_000_000
+            self.assertTrue(send_until(lambda: (call("info")["data"] or {}).get("stamp_ms", 0) > paused_ms, 4))
             self.assertEqual(tuple(map(len, frames)), counts)
             time.sleep(MAX_AGE_MS / 1000 + 0.2)
             self.assertEqual(call("info")["source_state"], "stale")

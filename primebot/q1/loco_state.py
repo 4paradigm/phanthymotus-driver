@@ -77,14 +77,13 @@ class LocoStateReader:
         if not self.readings:
             return None
         stamp_ms, source_stamp_ns, pose, _ = self.readings[-1]
-        sample = build_sample(
+        readings, self.readings = self.readings, []
+        return build_sample(
             stamp_ms=stamp_ms, pose=pose,
-            twist=mean_twist(reading[3] for reading in self.readings),
+            twist=mean_twist(reading[3] for reading in readings),
             vendor={"source": SOURCE_TOPIC, "stamp_source": "received",
                     "source_stamp_ns": str(source_stamp_ns) if source_stamp_ns else None},
         )
-        self.readings.clear()
-        return sample
 
     def flush(self):
         odom, motion = self.odom_sample(), self.motion
@@ -162,14 +161,16 @@ class LocoStateCard:
             except Empty:
                 pass
             states = self.source_states()
-            if self.active:
-                if odom_updated and states[0] == "live":
-                    data = json.dumps(self.latest_odom, allow_nan=False)
-                    self.odom_publisher.publish(self.message_type(data=data))
-                if odom_updated or motion_updated or states != self.display_states:
-                    data = json.dumps(self.display_data(states), allow_nan=False)
-                    self.display_publisher.publish(self.message_type(data=data))
+            display_updated = odom_updated or motion_updated or states != self.display_states
             self.display_states = states
+            if not self.active:
+                return
+            if odom_updated and states[0] == "live":
+                data = json.dumps(self.latest_odom, allow_nan=False)
+                self.odom_publisher.publish(self.message_type(data=data))
+            if display_updated:
+                data = json.dumps(self.display_data(states), allow_nan=False)
+                self.display_publisher.publish(self.message_type(data=data))
 
     def source_states(self):
         now_ms = wall_time_ms()
