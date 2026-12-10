@@ -4,6 +4,17 @@ import math
 import threading
 
 
+# One teaching run has this long to finish before Core's ACP barrier gives up;
+# `G1TeachingAdapter.completion_timeout` is this value. Moving to the recording's
+# start point and handing authority back sit outside the retimed part, so only
+# PLAY_BUDGET is available to the trajectory itself — which is what bounds how
+# far a replay may be slowed down. Keep the two derived from each other: a
+# smaller timeout with a stale budget would let a slow replay be cut off while
+# the arms are still moving, reported as a completion timeout.
+COMPLETION_TIMEOUT = 750
+PHASE_RESERVE = 200
+PLAY_BUDGET = COMPLETION_TIMEOUT - PHASE_RESERVE
+
 SPEED_PRESETS = {'0.5x': .5, '0.75x': .75, '1x': 1., '1.05x': 1.05,
                  '1.1x': 1.1, '1.25x': 1.25, '1.5x': 1.5, '2x': 2.}
 
@@ -22,13 +33,18 @@ def recording_speed_bounds(recording, joint_velocity):
     peak = 0.
     for previous, current in zip(frames, frames[1:]):
         elapsed = (current['t_ns'] - previous['t_ns']) / 1e9
+        # read_recording enforces strictly increasing stamps; this helper is
+        # also callable directly, and retiming a frame pair with no interval
+        # between them is not something to divide by.
+        if elapsed <= 0:
+            return None
         delta = max(abs(b - a) for a, b in zip(previous['target_q'], current['target_q']))
         peak = max(peak, delta / elapsed)
         if peak > joint_velocity:
             return None
-    # Reserve time for start alignment and handback within the play timeout.
+    # Slow playback only as far as the retimed part still fits the budget.
     duration = recording['duration_ns'] / 1e9
-    minimum = min(1., max(ReplayTempo.MIN_SCALE, duration / 550))
+    minimum = min(1., max(ReplayTempo.MIN_SCALE, duration / PLAY_BUDGET))
     maximum = joint_velocity / peak if peak else ReplayTempo.MAX_SCALE
     return minimum, maximum
 

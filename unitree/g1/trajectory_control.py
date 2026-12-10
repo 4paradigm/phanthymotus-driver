@@ -233,8 +233,17 @@ class TrajectoryControl:
                 if tempo:
                     # A late frame or compressed schedule must still respect
                     # the speed limit measured from the previous actual write.
-                    delta = max(abs(a - b) for a, b in zip(frame['target_q'], self.arm.last_q))
-                    earliest = self.arm.last_emit + math.ceil(delta / self.arm.velocity * 1e9)
+                    # The arm's own thread stores last_q and last_emit in
+                    # separate assignments, so read them together under its
+                    # lock: a new last_q beside an older last_emit shortens this
+                    # wait. On the servo_position replay path this is the
+                    # only velocity limit left: arm_stream writes a recorded
+                    # target through unclamped and skips the envelope proof.
+                    with self.arm.lock:
+                        last_q, last_emit = list(self.arm.last_q), self.arm.last_emit
+                        velocity = self.arm.velocity
+                    delta = max(abs(a - b) for a, b in zip(frame['target_q'], last_q))
+                    earliest = last_emit + math.ceil(delta / velocity * 1e9)
                     if earliest > self.control.clock():
                         self._wait_until(earliest)
                 self._send_frame(frame, seq)

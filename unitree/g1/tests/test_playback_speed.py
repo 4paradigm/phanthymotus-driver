@@ -1,8 +1,62 @@
 """Offline coverage for live speed control of ordinary teaching recordings."""
+import ast
+from pathlib import Path
+
 import pytest
 
 from test_g1_trajectory import clocked_api_rig
-from playback_speed import PlaybackSpeedCard, ReplayTempo, recording_speed_bounds
+from playback_speed import (COMPLETION_TIMEOUT, PHASE_RESERVE, PLAY_BUDGET,
+                            PlaybackSpeedCard, ReplayTempo, recording_speed_bounds)
+
+G1 = Path(__file__).resolve().parents[1]
+
+
+def straight_recording(duration_seconds, *, step=.001):
+    """Two targets a whole recording apart, slow enough to retime freely."""
+    frames = [{'kind': 'target', 't_ns': 0, 'target_q': [0.] * 10},
+              {'kind': 'target', 't_ns': int(duration_seconds * 1e9), 'target_q': [step] * 10}]
+    return {'frames': frames, 'duration_ns': frames[-1]['t_ns']}
+
+
+@pytest.mark.parametrize('duration', [1., 10., 300., float(PLAY_BUDGET)])
+def test_slowing_down_keeps_a_run_inside_the_completion_barrier(duration):
+    # The lower bound on speed exists so a slowed replay still finishes before
+    # Core's ACP barrier does. Keep that tied to the timeout, not to a literal.
+    assert PLAY_BUDGET + PHASE_RESERVE == COMPLETION_TIMEOUT
+    minimum, _ = recording_speed_bounds(straight_recording(duration), 1.)
+    assert minimum >= ReplayTempo.MIN_SCALE
+    assert duration / minimum <= PLAY_BUDGET + 1e-6
+
+
+def test_the_barrier_timeout_has_one_definition():
+    from teaching import G1TeachingAdapter
+    assert G1TeachingAdapter.completion_timeout == COMPLETION_TIMEOUT
+
+
+def test_bounds_refuse_a_frame_pair_with_no_interval():
+    recording = straight_recording(5.)
+    recording['frames'].append(dict(recording['frames'][-1], target_q=[.002] * 10))
+    assert recording_speed_bounds(recording, 1.) is None
+
+
+def test_the_replay_speed_guard_reads_arm_state_under_the_arm_lock():
+    # last_q and last_emit are stored by the arm thread in separate assignments,
+    # and on a retimed replay this guard is the only velocity limit left, so a
+    # torn read here shortens the one wait that enforces it.
+    source = (G1 / 'trajectory_control.py').read_text()
+    tree = ast.parse(source)
+    run = next(node for klass in tree.body if isinstance(klass, ast.ClassDef)
+               for node in klass.body
+               if isinstance(node, ast.FunctionDef) and node.name == '_run')
+    locked = [(node.lineno, node.end_lineno) for node in ast.walk(run)
+              if isinstance(node, ast.With)
+              and any(ast.unparse(item.context_expr) == 'self.arm.lock' for item in node.items)]
+    reads = [node.lineno for node in ast.walk(run) if isinstance(node, ast.Attribute)
+             and node.attr in ('last_q', 'last_emit')
+             and ast.unparse(node.value) == 'self.arm']
+    assert reads
+    for line in reads:
+        assert any(start <= line <= end for start, end in locked), line
 
 
 def test_tempo_changes_without_jumping_in_the_middle_of_a_ramp():

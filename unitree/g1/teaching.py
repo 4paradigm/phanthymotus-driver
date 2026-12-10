@@ -9,7 +9,7 @@ import time
 
 from skill_workbench import TeachingPlugin
 from skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
-from playback_speed import ReplayTempo, validate_speed_scale
+from playback_speed import COMPLETION_TIMEOUT, ReplayTempo, validate_speed_scale
 from trajectory import SCHEMA as RECORDING_SCHEMA, UNITS, encode, read_recording
 
 
@@ -17,7 +17,7 @@ class G1TeachingAdapter:
     title = "宇树 G1 · 双臂"
     resources = ["arm_l", "arm_r"]
     # Includes the original clip, transition to its start, and SDK handback.
-    completion_timeout = 750
+    completion_timeout = COMPLETION_TIMEOUT
     presentation = {
         "session_start": "controller",
         "joint_groups": [{"label": "左臂", "count": 5}, {"label": "右臂", "count": 5}],
