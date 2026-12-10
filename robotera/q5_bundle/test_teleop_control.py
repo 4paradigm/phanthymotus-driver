@@ -318,6 +318,8 @@ def _live_plugin_ready():
     plugin._mapping.calibrate(make_frame(1, 1_000_000_000), robot_poses)
     plugin._calibrated = True
     plugin._sink.rebase([0.0] * 14)
+    # mock 环境无 ROS 发布器：打桩 router 发布成功，隔离真实硬件路径。
+    plugin._router.publish = lambda positions: True
     return plugin
 
 
@@ -640,6 +642,38 @@ def t_signed_frame_survives_stamp():
     auth.admit(stamped)
 
 
+# 同身份下重复或回退的输入序列被卡片拦截（防重放）
+def t_replay_sequence_rejected():
+    plugin = _live_plugin_ready()
+    good = make_frame(2, 1_033_000_000)
+    assert plugin.dispatch("submit_frame", {"frame": good}).get("ok") is True
+    dup = make_frame(2, 1_066_000_000)
+    r = plugin.dispatch("submit_frame", {"frame": dup})
+    assert r.get("ok") is False and "old_input_sequence" in r.get("message", "")
+    old = make_frame(1, 1_066_000_000)
+    r = plugin.dispatch("submit_frame", {"frame": old})
+    assert r.get("ok") is False and "old_input_sequence" in r.get("message", "")
+
+
+# 连接/空间代次回退被拦截
+def t_old_generation_rejected():
+    plugin = _live_plugin_ready()
+    good = make_frame(2, 1_033_000_000)
+    assert plugin.dispatch("submit_frame", {"frame": good}).get("ok") is True
+    rolled = make_frame(3, 1_066_000_000)
+    rolled["connection_epoch"] = 9  # 基线 10，代次回退
+    r = plugin.dispatch("submit_frame", {"frame": rolled})
+    assert r.get("ok") is False and "old_input_generation" in r.get("message", "")
+
+
+# info 暴露 control descriptor，供消费方发现关节顺序与限位契约
+def t_info_exposes_descriptor():
+    plugin = _live_plugin_ready()
+    desc = plugin.info().get("descriptor")
+    assert desc is not None and desc["dof"] == 14
+    assert len(desc["joint_names"]) == 14
+
+
 class _FlakyForwarder:
     def __init__(self, fails):
         self.calls = 0
@@ -698,6 +732,9 @@ CASES = [
     ("配对源通过卡片白名单", t_card_paired_source_passes),
     ("live 未配置 fail-closed", t_live_unconfigured_rejects_direct),
     ("签名帧越过时间戳注解仍通过", t_signed_frame_survives_stamp),
+    ("重复/回退序列拦截", t_replay_sequence_rejected),
+    ("代次回退拦截", t_old_generation_rejected),
+    ("info 暴露 descriptor", t_info_exposes_descriptor),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

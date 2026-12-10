@@ -294,6 +294,9 @@ class Plugin:
         self._escalated = False
         self._last_guard = None
         self._last = None
+        # 输入帧防重放基线：identity=(device_id, connection_epoch, space_epoch)
+        self._input_identity = None
+        self._input_sequence = -1
         # 卡片侧来源准入：与 bridge 同源配置（环境变量优先、config 回退）。
         # live：始终启用，未配置配对源/密钥即 fail-closed，不允许未认证帧直达硬件；
         # shadow：只算不发，未配置时跳过准入，便于本地验证业务链路。
@@ -388,6 +391,35 @@ class Plugin:
             if len(pose.get("position", [])) != 3 or len(pose.get("orientation_xyzw", [])) != 4:
                 raise ValueError(f"{side}_invalid_pose")
         return frame
+
+    @staticmethod
+    def _identity(frame):
+        return (frame.get("device_id"),
+                frame.get("connection_epoch"),
+                frame.get("space_epoch"))
+
+    def _check_replay(self, frame):
+        """卡片侧防重放/乱序/代次回退。
+
+        sequence 与代次字段都在发布端签名覆盖范围内，直连方篡改会破坏 HMAC；
+        同身份下 sequence 必须严格前进，连接/空间代次不得回退。monotonic 新鲜度
+        由 bridge 的 DDS 侧负责（跨主机 monotonic 不可比），这里只做本地可判的
+        序列号与代次单调。
+        """
+        seq = frame.get("sequence")
+        if type(seq) is not int or isinstance(seq, bool) or seq < 0:
+            raise ValueError("invalid_sequence")
+        identity = self._identity(frame)
+        with self._lock:
+            old = self._input_identity
+            if old is not None and identity[0] == old[0] and (
+                    (identity[1] or 0) < (old[1] or 0)
+                    or (identity[2] or 0) < (old[2] or 0)):
+                raise ValueError("old_input_generation")
+            if identity == old and seq <= self._input_sequence:
+                raise ValueError("old_input_sequence")
+            self._input_identity = identity
+            self._input_sequence = seq
 
     def _check_source(self, frame):
         """卡片侧来源准入：直连 MCP 提交的帧也必须来自配对源。
@@ -487,6 +519,8 @@ class Plugin:
             self._seq = 0
             self._watchdog_held = False
             self._escalated = False
+            self._input_identity = None
+            self._input_sequence = -1
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
@@ -499,6 +533,7 @@ class Plugin:
     def calibrate(self, frame):
         frame = self._check_frame(frame)
         self._check_source(frame)
+        self._check_replay(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         snap = self._client.snapshot()
@@ -522,6 +557,7 @@ class Plugin:
     def submit_frame(self, frame):
         frame = self._check_frame(frame)
         self._check_source(frame)
+        self._check_replay(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         if not self._calibrated:
@@ -556,12 +592,14 @@ class Plugin:
                         "存在不可达或残差超差的手臂，拒绝下发",
                         arms=result["arms"])
                 self._seq += 1
-                obs_ms = frame.get("capture_wall_ms")
+                # capture_wall_ms 是 bridge 派生的未认证传输字段，直连方可自填；
+                # 观测时间以卡片本地接收时刻为准，不采纳帧内未认证时间戳。
+                obs_ms = int(time.time() * 1000)
                 message = {
                     "schema": SCHEMA, "mode": "joint_position",
                     "dof": 14, "source": CARD, "seq": self._seq,
                     "stamp_ms": int(time.time() * 1000),
-                    "obs_stamp_ms": int(obs_ms) if obs_ms is not None else None,
+                    "obs_stamp_ms": obs_ms,
                     "ttl_ms": LIVE_TTL_MS, "values": values14,
                 }
                 outcome = self._sink.submit(message)
@@ -589,6 +627,7 @@ class Plugin:
             "watchdog_held": self._watchdog_held,
             "escalated": self._escalated,
             "last_guard": self._last_guard,
+            "descriptor": self._descriptor_raw,
             "sink_counters": (dict(self._sink.counters)
                                if self._sink is not None else {}),
             "router": self._router.status() if self._available else None,
@@ -602,6 +641,8 @@ class Plugin:
             self._calibrated = False
             self._watchdog_held = False
             self._escalated = False
+            self._input_identity = None
+            self._input_sequence = -1
         return {"ok": True, "state": "idle"}
 
     def dispatch(self, action, args):
