@@ -863,6 +863,10 @@ class HeadServoPlugin:
         if self._state is None:
             return "head_servo state plugin is unavailable", None
 
+        motion_snap = self._state.dispatch("motion_state", {})
+        if not isinstance(motion_snap, dict) or motion_snap.get("stale", True):
+            return "head_servo waiting for fresh /motion/motion_state", None
+
         motion, _ = self._state.current_motion()
         if motion != REQUIRED_MOTION_STATE:
             return (
@@ -871,41 +875,43 @@ class HeadServoPlugin:
             ), None
 
         battery = self._state.dispatch("battery", {})
-        if isinstance(battery, dict) and not battery.get("stale", True):
-            if battery.get("enabled") is False:
-                return "head_servo blocked: robot power is disabled", None
-            if int(battery.get("error_code", 0) or 0) != 0:
-                return (
-                    f"head_servo blocked: power error_code={battery.get('error_code')}"
-                ), None
+        if not isinstance(battery, dict) or battery.get("stale", True):
+            return "head_servo waiting for fresh /hardware/power_info", None
+        if battery.get("enabled") is not True:
+            return "head_servo blocked: robot power is disabled", None
+        if int(battery.get("error_code", 0) or 0) != 0:
+            return (
+                f"head_servo blocked: power error_code={battery.get('error_code')}"
+            ), None
 
         actual, _, stale = self._read_head_snapshot()
         if actual is None or stale:
             return "head_servo waiting for fresh /hardware/joint_state", None
 
         faults = self._state.dispatch("fault_summary", {})
-        if isinstance(faults, dict) and not faults.get("source_stale", True):
-            head_set = set(HEAD_INDICES)
-            offline = sorted(head_set & set(faults.get("offline_joints", [])))
-            if offline:
-                return f"head_servo blocked: head joint offline ({offline})", None
-            disabled = sorted(head_set & set(faults.get("disabled_joints", [])))
-            if disabled:
-                return f"head_servo blocked: head joint disabled ({disabled})", None
-            errors = [
-                item
-                for item in faults.get("motor_errors", [])
-                if isinstance(item, dict) and item.get("joint_index") in head_set
-            ]
-            if errors:
-                return f"head_servo blocked: head motor fault ({errors})", None
-            hot = [
-                item
-                for item in faults.get("hot_motors", [])
-                if isinstance(item, dict) and item.get("joint_index") in head_set
-            ]
-            if hot:
-                return f"head_servo blocked: head motor over-temperature ({hot})", None
+        if not isinstance(faults, dict) or faults.get("source_stale", True):
+            return "head_servo waiting for fresh fault_summary", None
+        head_set = set(HEAD_INDICES)
+        offline = sorted(head_set & set(faults.get("offline_joints", [])))
+        if offline:
+            return f"head_servo blocked: head joint offline ({offline})", None
+        disabled = sorted(head_set & set(faults.get("disabled_joints", [])))
+        if disabled:
+            return f"head_servo blocked: head joint disabled ({disabled})", None
+        errors = [
+            item
+            for item in faults.get("motor_errors", [])
+            if isinstance(item, dict) and item.get("joint_index") in head_set
+        ]
+        if errors:
+            return f"head_servo blocked: head motor fault ({errors})", None
+        hot = [
+            item
+            for item in faults.get("hot_motors", [])
+            if isinstance(item, dict) and item.get("joint_index") in head_set
+        ]
+        if hot:
+            return f"head_servo blocked: head motor over-temperature ({hot})", None
 
         return None, actual
 

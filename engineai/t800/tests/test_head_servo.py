@@ -34,8 +34,11 @@ class FakeState:
         joints_age: float = 0.02,
         joints_stale: bool = False,
         motion: str = "lower_body_balance",
+        motion_stale: bool = False,
         battery_enabled: bool = True,
+        battery_stale: bool = False,
         power_error_code: int = 0,
+        faults_stale: bool = False,
         offline_joints: list[int] | None = None,
         disabled_joints: list[int] | None = None,
         motor_errors: list[dict] | None = None,
@@ -47,8 +50,11 @@ class FakeState:
         self.joints_age = joints_age
         self.joints_stale = joints_stale
         self.motion = motion
+        self.motion_stale = motion_stale
         self.battery_enabled = battery_enabled
+        self.battery_stale = battery_stale
         self.power_error_code = power_error_code
+        self.faults_stale = faults_stale
         self.offline_joints = list(offline_joints or [])
         self.disabled_joints = list(disabled_joints or [])
         self.motor_errors = list(motor_errors or [])
@@ -58,6 +64,11 @@ class FakeState:
         return self.motion, ["passive", "lower_body_balance", "rl_basic"]
 
     def dispatch(self, name: str, _args: dict) -> dict:
+        if name == "motion_state":
+            return {
+                "current_motion_task": self.motion,
+                "stale": self.motion_stale,
+            }
         if name == "joints":
             return {
                 "positions": list(self.positions),
@@ -68,7 +79,7 @@ class FakeState:
             return {
                 "enabled": self.battery_enabled,
                 "error_code": self.power_error_code,
-                "stale": False,
+                "stale": self.battery_stale,
             }
         if name == "fault_summary":
             return {
@@ -78,7 +89,7 @@ class FakeState:
                 "motor_errors": list(self.motor_errors),
                 "hot_motors": list(self.hot_motors),
                 "power_error_code": self.power_error_code,
-                "source_stale": False,
+                "source_stale": self.faults_stale,
             }
         return {}
 
@@ -283,6 +294,62 @@ def test_safety_blocks_wrong_mode_stale_joints_power_and_head_faults(monkeypatch
     state.motion = "passive"
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
     assert len(published) == 2
+    assert published[-1].weight == pytest.approx(0.0)
+    assert plugin._override_active is False
+
+
+def test_safety_fails_closed_on_stale_battery_fault_summary_and_motion_state(monkeypatch):
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    state = FakeState()
+    plugin = _make_plugin(dry_run=False, state=state)
+    plugin._cmd_pub = pub
+
+    # 1) Stale battery blocks before any publish.
+    state.battery_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 0
+    assert "power_info" in plugin._last_error
+    assert plugin._last["verdict"] == "BLOCKED"
+    state.battery_stale = False
+
+    # 2) Stale fault_summary blocks before any publish.
+    state.faults_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 0
+    assert "fault_summary" in plugin._last_error
+    assert plugin._last["verdict"] == "BLOCKED"
+    state.faults_stale = False
+
+    # 3) Stale motion_state blocks before any publish.
+    state.motion_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 0
+    assert "motion_state" in plugin._last_error
+    assert plugin._last["verdict"] == "BLOCKED"
+    state.motion_stale = False
+
+    # 4) Once active override is established, stale battery releases override (weight=0.0).
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 1
+    assert published[-1].weight == pytest.approx(1.0)
+    assert plugin._override_active is True
+
+    state.battery_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 2
+    assert published[-1].weight == pytest.approx(0.0)
+    assert plugin._override_active is False
+    state.battery_stale = False
+
+    # 5) Re-activate override, then stale fault_summary releases override (weight=0.0).
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 3
+    assert published[-1].weight == pytest.approx(1.0)
+    assert plugin._override_active is True
+
+    state.faults_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 4
     assert published[-1].weight == pytest.approx(0.0)
     assert plugin._override_active is False
 
