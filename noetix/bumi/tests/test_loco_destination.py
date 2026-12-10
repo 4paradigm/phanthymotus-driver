@@ -1527,9 +1527,14 @@ def test_competing_action_reservation_released_after_exception(monkeypatch):
 
 class GaitHighCtrl(FakeHighCtrl):
     """Records the command field; WALK/RUN edges change the walking workmode."""
-    def __init__(self, mode=2, react=True):
+    def __init__(self, mode=2, react=True, joint_vel=0.0):
         super().__init__(mode=mode, gain_deg_per_tick=0)
-        self.actions, self.react = [], react
+        self.actions, self.react, self.joint_vel = [], react, joint_vel
+    def get_joint_state(self):
+        joints = super().get_joint_state()
+        speed = self.joint_vel() if callable(self.joint_vel) else self.joint_vel
+        joints[3].vel = speed
+        return joints
     def publish_cmd(self, x, y, z, action_cmd, index=0):
         self.actions.append(action_cmd)
         if self.react and action_cmd in ("WALK", "RUN") and not (x or y or z):
@@ -1585,6 +1590,36 @@ def test_walking_mode_reports_an_unconfirmed_switch(monkeypatch):
     result = _walking_mode(plugin, "whole_body")
     assert result["state"] == "error" and result["command_sent"]
     assert fake.actions.count("RUN") == 1
+
+
+def _fake_clock(module, monkeypatch, step=0.05):
+    now = [0.0]
+    def sleep(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+
+def test_walking_mode_refuses_while_the_legs_are_moving(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=2, joint_vel=1.2)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    _fake_clock(module, monkeypatch)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "error" and not result["command_sent"]
+    assert "settle" in result["error"]
+    assert "RUN" not in fake.actions and fake.mode == 2
+
+
+def test_walking_mode_waits_for_the_legs_to_settle(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    reads = iter([1.2] * 5 + [0.8, 0.1] + [0.05] * 100)
+    fake = GaitHighCtrl(mode=2, joint_vel=lambda: next(reads))
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    _fake_clock(module, monkeypatch)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "completed" and result["command_sent"]
+    assert fake.actions.count("RUN") == 1 and fake.mode == 3
 
 
 @pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])

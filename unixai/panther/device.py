@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from contracts import (
     ARM_JOINT_FIELDS,
+    ARM_MAX_SPEED_DEG_S,
     ARM_MIRROR_SIGNS,
     HEAD_JOINTS,
     LEFT_ARM_JOINTS,
@@ -38,6 +39,7 @@ from contracts import (
     json_float,
     odom_interface,
     parse_joint_indices,
+    parse_laser_mounts,
     parse_joint_limits,
     populate_switch_request,
     validate_drive,
@@ -45,6 +47,8 @@ from contracts import (
 )
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
+from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
+from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
 
@@ -106,20 +110,50 @@ def _message_dict(value):
     return str(value)
 
 
-def project_laser_scan(msg) -> bytes:
-    """Pack valid lidar returns as XYZ float32 in the scan frame."""
+def _mount_rotation(rpy) -> tuple:
+    """Rotation matrix for URDF fixed-axis roll, pitch, yaw (R = Rz * Ry * Rx)."""
+    roll, pitch, yaw = rpy
+    cr, sr, cp, sp, cy, sy = (math.cos(roll), math.sin(roll), math.cos(pitch),
+                              math.sin(pitch), math.cos(yaw), math.sin(yaw))
+    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+            (-sp, cp * sr, cp * cr))
+
+
+def project_laser_scan(msg, mount=None) -> bytes:
+    """Pack valid lidar returns as XYZ float32.
+
+    Points are in the scan frame, or in the body frame when ``mount`` holds the
+    sensor's fixed ``(xyz, rpy)`` pose relative to it.
+    """
     if not all(math.isfinite(v) for v in (msg.angle_min, msg.angle_increment)):
         raise ValueError("LaserScan angles must be finite")
+    if mount is not None:
+        (tx, ty, tz), rotation = mount[0], _mount_rotation(mount[1])
     points = bytearray()
     for i, distance in enumerate(msg.ranges):
         if not math.isfinite(distance) or not msg.range_min <= distance <= msg.range_max:
             continue
         angle = msg.angle_min + i * msg.angle_increment
-        points.extend(struct.pack("<fff", distance * math.cos(angle), distance * math.sin(angle), 0.0))
+        x, y, z = distance * math.cos(angle), distance * math.sin(angle), 0.0
+        if mount is not None:
+            x, y, z = (rotation[0][0] * x + rotation[0][1] * y + rotation[0][2] * z + tx,
+                       rotation[1][0] * x + rotation[1][1] * y + rotation[1][2] * z + ty,
+                       rotation[2][0] * x + rotation[2][1] * y + rotation[2][2] * z + tz)
+        points.extend(struct.pack("<fff", x, y, z))
     return bytes(points)
 
 
 class PantherDevice:
+    # Defaults for a device that has not subscribed to scans yet; __init__ sets
+    # the real per-instance values and nothing mutates these.
+    _laser_source = None
+    # Replaced as a whole by _on_robot_description, never mutated in place, so a
+    # scan callback can read it without a lock.
+    _laser_mounts: dict = {}
+    _laser_mount_errors: dict = {}
+    _laser_mount_joints: dict = {}
+
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
         from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
@@ -145,19 +179,29 @@ class PantherDevice:
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
         self._callback_errors: dict[str, dict] = {}
+        self._laser_lock = threading.Lock()
+        laser = config.get("plugins", {}).get("laser_scan", {})
+        # Prefer the merged scan; fall back to the front lidar on units where
+        # the merger publishes nothing.
+        self._laser_topics = tuple(laser.get("topics", ("/scan", "/lidar_front/scan")))
+        self._laser_source = None
+        self._laser_seen = {}
         self._model_urdf = MODEL_PATH.read_text(encoding="utf-8")
-        self._model_joint_indices = parse_joint_indices(self._model_urdf)
+        # A scan whose frame_id is listed under `mounts` is moved into base_link
+        # by that fixed joint of the robot's live model. Until the live model
+        # arrives (or if it lacks the joint) such scans keep their own frame.
+        self._laser_mount_joints = dict(laser.get("mounts") or {})
+        self._laser_mounts = {}
+        self._laser_mount_errors = {
+            frame: "waiting for the live robot model" for frame in self._laser_mount_joints}
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
-        self._joint_indices: dict[str, int] = {}
-        # Rendering stays on one internally consistent model/index snapshot.
-        # A live snapshot is activated when the model resource is read, so the
-        # streamed joint indices never switch before the matching URDF has been
-        # delivered to the renderer.
-        self._render_urdf = self._model_urdf
-        self._render_joint_indices = dict(self._model_joint_indices)
-        self._render_source = "bundled verified model"
+        # The live control URDF can have fixed lift and finger joints. Keep the
+        # articulated display model separate from live motion validation.
+        self._render_urdf, self._render_mimics = render_model(self._model_urdf)
+        self._render_joint_indices = parse_joint_indices(self._render_urdf)
+        self._render_source = "bundled articulated display model"
         self._render_model_sha256 = hashlib.sha256(self._render_urdf.encode()).hexdigest()
         self._odom_window: list[list] = []
         self._odom_vendor_ms = None
@@ -255,9 +299,7 @@ class PantherDevice:
         self._laser_cloud_pub = self._node.create_publisher(
             PointCloud2, f"/{namespace}/panther/laser_scan/points", sensor_qos
         )
-        self._node.create_subscription(
-            LaserScan, "/scan", guarded("laser_scan", self._on_laser), sensor_qos,
-        )
+        self._subscribe_laser(LaserScan, sensor_qos)
 
         self._twist_type = Twist
         self._drive_qos = reliable_qos
@@ -297,6 +339,8 @@ class PantherDevice:
         self._camera = PantherCameraRuntime(
             self._node, self._bridge, config.get("plugins", {}).get("camera", {}), sensor_qos
         )
+        self._vision = VisionCapture(self._camera, config.get("plugins", {}).get("vision_capture", {}),
+                                     _notify_completion)
         plugins = config.get("plugins", {})
         self._stereo_camera = None
         if any(plugins.get(card, {}).get("enabled") for card in ("camera_left", "camera_right")):
@@ -331,6 +375,7 @@ class PantherDevice:
         self._closed = True
         self._stop_arm("driver_shutdown", wait_s=20.0)
         self._stop_head("driver_shutdown", wait_s=5.0)
+        self._vision.close()
         if self._stereo_camera is not None:
             self._stereo_camera.close()
         self._camera.close()
@@ -414,10 +459,14 @@ class PantherDevice:
         except Exception as exc:
             print(f"[model] rejected robot_description: {exc}", flush=True)
             return
+        mounts, mount_errors = parse_laser_mounts(msg.data, self._laser_mount_joints)
         with self._lock:
             self._urdf = msg.data
             self._joint_limits = limits
-            self._joint_indices = indices
+            self._laser_mounts = mounts
+            self._laser_mount_errors = mount_errors
+        for frame, reason in mount_errors.items():
+            print(f"[model] scan frame {frame} is not mounted into base_link: {reason}", flush=True)
         changed = sorted(
             name for name in set(self._model_joint_limits) | set(limits)
             if self._model_joint_limits.get(name) != limits.get(name)
@@ -431,7 +480,7 @@ class PantherDevice:
 
     def _on_joints(self, msg) -> None:
         received = self._put("joints", msg)
-        self._publish_limited("joints", self._joints_payload(msg, received), 10.0)
+        self._publish_limited("joints", self._joints_payload(msg, received), 30.0)
 
     def _on_diagnostics(self, msg) -> None:
         self._put("diagnostics", msg)
@@ -455,11 +504,18 @@ class PantherDevice:
 
     def _on_gripper(self, side: str, msg) -> None:
         self._put(f"gripper_{side}", msg)
+        self._publish_cached_joints()
         self._publish_robot_state()
 
     def _on_lifting(self, msg) -> None:
         self._put("lifting", msg)
+        self._publish_cached_joints()
         self._publish_robot_state()
+
+    def _publish_cached_joints(self):
+        msg, received = self._get("joints")
+        if msg is not None and fresh(received):
+            self._publish_limited("joints", self._joints_payload(msg, received), 10.0)
 
     def _on_odom(self, msg) -> None:
         received_ms = time.time_ns() // 1_000_000
@@ -487,6 +543,28 @@ class PantherDevice:
                 "pose": pose, "motus_slam": quality,
             }
 
+    def _subscribe_laser(self, message_type, qos) -> None:
+        """Subscribe to every configured scan topic; each reports its own name."""
+        for topic in self._laser_topics:
+            self._node.create_subscription(
+                message_type, topic,
+                lambda msg, topic=topic: self._safe_callback(
+                    "laser_scan", self._on_laser_topic, msg, topic),
+                qos,
+            )
+
+    def _on_laser_topic(self, msg, topic) -> None:
+        """Use the first fresh topic in preference order, then publish its scan."""
+        with self._laser_lock:
+            now = time.monotonic()
+            self._laser_seen[topic] = now
+            preferred = next(t for t in self._laser_topics
+                             if now - self._laser_seen.get(t, -math.inf) < 1.0)
+            if topic != preferred:
+                return
+            self._laser_source = topic
+        self._on_laser(msg)
+
     def _on_laser(self, msg) -> None:
         self._put("laser_scan", msg)
         now = time.monotonic()
@@ -495,9 +573,17 @@ class PantherDevice:
                 return
             self._last_card_publish["laser_scan"] = now
 
-        points = project_laser_scan(msg)
+        # Chosen from this message's own frame_id, never from state another
+        # scan callback can change while this one runs.
+        mount = self._laser_mounts.get(msg.header.frame_id)
+        points = project_laser_scan(msg, mount)
         cloud = self._laser_cloud_type()
         cloud.header = msg.header
+        if mount is not None:
+            # Same capture time, but the points now live in the body frame.
+            cloud.header = type(msg.header)()
+            cloud.header.stamp = msg.header.stamp
+            cloud.header.frame_id = "base_link"
         cloud.height = 1
         cloud.width = len(points) // XYZ_POINT_STEP
         cloud.fields = self._laser_cloud_fields
@@ -540,29 +626,37 @@ class PantherDevice:
             joint_indices = dict(self._render_joint_indices)
             model_source = self._render_source
             model_sha256 = self._render_model_sha256
-        joints = []
+            dedicated = {key: self._cache.get(key, (None, None))
+                         for key in ("lifting", "gripper_left", "gripper_right")}
+        rows = {}
+        sources = {}
         dropped = 0
         for index, name in enumerate(msg.name):
             if name not in joint_indices:
                 continue
-            if index >= len(msg.position):
+            row = joint_row(msg, index)
+            if row is None:
                 dropped += 1
-                continue
-            try:
-                position = float(msg.position[index])
-            except (TypeError, ValueError):
-                dropped += 1
-                continue
-            if not math.isfinite(position):
-                dropped += 1
-                continue
-            item = {"idx": joint_indices[name], "name": name}
-            item["q"] = position
-            if index < len(msg.velocity):
-                item["dq"] = json_float(msg.velocity[index])
-            if index < len(msg.effort):
-                item["tau"] = json_float(msg.effort[index])
-            joints.append(item)
+            else:
+                rows[name] = row
+        for key, name in (("lifting", "body_joint"), ("gripper_left", "joint_lf"),
+                          ("gripper_right", "joint_rf")):
+            feedback, at = dedicated[key]
+            if feedback is not None and fresh(at):
+                row = dedicated_row(feedback, name, gripper=key.startswith("gripper_"))
+                if row is not None:
+                    rows[name] = row
+                    sources[name] = key
+        # Canvas consumes one value per animated joint; resolve the bundled
+        # gripper linkage even when only its master channel is published.
+        for name in ("joint_lf", "joint_rf"):
+            if name in rows:
+                rows[name] = display_gripper_row(rows[name])
+        for name, (master, multiplier, offset) in self._render_mimics.items():
+            if master in rows:
+                rows[name] = {"q": rows[master]["q"] * multiplier + offset}
+        joints = [{"idx": joint_indices[name], "name": name, **row}
+                  for name, row in rows.items() if name in joint_indices]
         payload = {
             "timestamp_ms": int(time.time() * 1000),
             "fresh": fresh(received),
@@ -570,7 +664,11 @@ class PantherDevice:
             "age_ms": age_ms(received),
             "format": "sensor/skeleton",
             "position_unit": "rad",
+            "position_unit_by_joint": {"body_joint": "m"},
             "source_topic": "/joint_states",
+            "feedback_overrides": sources,
+            "missing_display_joints": [name for name in (*HEAD_JOINTS, "body_joint", "joint_lf", "joint_rf")
+                                       if name not in rows],
             "model_source": model_source,
             "model_sha256": model_sha256,
             "joint_count": len(joints),
@@ -642,7 +740,7 @@ class PantherDevice:
         }
 
     @staticmethod
-    def _laser_payload(msg, received) -> dict:
+    def _laser_payload(msg, received, topic="/scan") -> dict:
         raw = list(msg.ranges)
         bins = min(360, max(1, len(raw)))
         stride = max(1, math.ceil(len(raw) / bins))
@@ -656,7 +754,8 @@ class PantherDevice:
             "timestamp_ms": int(time.time() * 1000),
             "fresh": fresh(received),
             "age_ms": age_ms(received),
-            "source_topic": "/scan",
+            "source_topic": topic,
+            "merged": topic == "/scan",
             "frame_id": msg.header.frame_id,
             "angle_min": json_float(msg.angle_min),
             "angle_max": json_float(msg.angle_max),
@@ -684,7 +783,7 @@ class PantherDevice:
         }
 
     def _lifting_limits(self):
-        """Return the SDK limits; Panther's bundled lift joint is fixed in URDF."""
+        """Use configured SDK limits; the live URDF may encode lift as fixed."""
         configured = self._cfg["plugins"]["lifting"]
         configured_min = float(configured.get("min_position_m", 0.0))
         configured_max = float(configured["max_position_m"])
@@ -697,13 +796,6 @@ class PantherDevice:
             return self.robot_state()
         if card == "model":
             with self._lock:
-                if self._urdf:
-                    self._render_urdf = self._urdf
-                    self._render_joint_indices = dict(self._joint_indices)
-                    self._render_source = "live /robot_description"
-                    self._render_model_sha256 = hashlib.sha256(
-                        self._render_urdf.encode()
-                    ).hexdigest()
                 render_urdf = self._render_urdf
                 render_source = self._render_source
                 render_sha256 = self._render_model_sha256
@@ -715,6 +807,7 @@ class PantherDevice:
                 if self._model_joint_limits.get(name) != live_limits.get(name)
             ) if live_limits else []
             return {"model": "UniX AI Panther", "urdf": render_urdf,
+                    "skeleton_visual_links": ["base_link"],
                     "available": True, "source": render_source,
                     "model_sha256": render_sha256,
                     "render_joint_count": render_joint_count,
@@ -733,6 +826,19 @@ class PantherDevice:
                               "clock_mapping_verified": False},
                 **self._callback_health("odom"),
             }
+        if card == "laser_scan":
+            msg, received = self._get(card)
+            if msg is None:
+                return {"available": False, "fresh": False, "source": card,
+                        **self._callback_health(card)}
+            frame = msg.header.frame_id
+            mounted = frame in self._laser_mounts
+            cloud = {"cloud_frame": "base_link" if mounted else frame}
+            if not mounted and frame in self._laser_mount_errors:
+                cloud["mount_error"] = self._laser_mount_errors[frame]
+            return {"available": True, **self._laser_payload(msg, received, self._laser_source or "/scan"),
+                    **cloud,
+                    **self._callback_health(card)}
         msg, received = self._get(card)
         if msg is None:
             return {"available": False, "fresh": False, "source": card,
@@ -741,7 +847,6 @@ class PantherDevice:
             "joints": self._joints_payload,
             "battery": self._battery_payload,
             "imu": self._imu_payload,
-            "laser_scan": self._laser_payload,
         }
         return {"available": True, **builders[card](msg, received),
                 **self._callback_health(card)}
@@ -1255,7 +1360,6 @@ class PantherDevice:
         if not fresh(received):
             raise RuntimeError("fresh /joint_states is required")
         current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
-        max_delta = math.radians(float(cfg["max_target_delta_deg"]))
         hold_limit_tolerance = math.radians(float(cfg.get("hold_limit_tolerance_deg", 0.5)))
         targets: dict[str, list[float]] = {}
 
@@ -1316,14 +1420,11 @@ class PantherDevice:
                     raise ValueError(f"at least one {arm_side} arm joint target is required")
                 values = [updates.get(name, current.get(name)) for name in names]
                 commanded_names = set(updates)
-            # Home is subject to the same per-command delta gate as every
-            # other arm target until the candidate pose is independently
-            # commissioned on hardware.
             effective_limits = intersect_joint_limits(
                 names, self._model_joint_limits, self._joint_limits
             )
             return validate_joint_target(
-                names, values, effective_limits, current, max_delta,
+                names, values, effective_limits, current,
                 commanded_joint_names=commanded_names,
                 hold_limit_tolerance_rad=hold_limit_tolerance,
             )
@@ -1333,17 +1434,29 @@ class PantherDevice:
         if side in ("right", "both"):
             targets["right"] = target_for("right", RIGHT_ARM_JOINTS)
 
+        distance = max(abs(value - float(current[name]))
+                       for arm_side, values in targets.items()
+                       for name, value in zip(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS,
+                                              values))
+        requested = None
         if args.get("duration_s") is None:
             speed = math.radians(float(cfg.get("speed_deg_s", 20.0)))
-            distance = max(abs(value - float(current[name]))
-                           for arm_side, values in targets.items()
-                           for name, value in zip(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS,
-                                                  values))
             duration = min(max_duration, max(float(cfg.get("min_duration_s", 1.0)), distance / speed))
         else:
-            duration = finite_number(args.get("duration_s"), "duration_s")
-        if not 1.0 <= duration <= max_duration:
-            raise ValueError(f"duration_s must be in [1.0, {max_duration}]")
+            requested = duration = finite_number(args.get("duration_s"), "duration_s")
+            if not 1.0 <= duration <= max_duration:
+                raise ValueError(f"duration_s must be in [1.0, {max_duration}]")
+        # No per-command angle cap any more, so the joint speed is bounded here:
+        # a short duration_s is stretched until the largest joint stays within it.
+        max_speed = finite_number(cfg.get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S), "max_speed_deg_s")
+        if max_speed <= 0:
+            raise ValueError("max_speed_deg_s must be positive")
+        duration = max(duration, distance / math.radians(max_speed))
+        if duration > max_duration:
+            raise ValueError(
+                f"moving {math.degrees(distance):.1f} deg at no more than {max_speed:g} deg/s "
+                f"needs {duration:.1f} s, above max_duration_s {max_duration:g}; split the move"
+            )
 
         with self._arm_lock:
             if self._arm_active:
@@ -1361,8 +1474,12 @@ class PantherDevice:
             )
             active["thread"] = thread
             thread.start()
-        return {"state": "queued", "action_id": action_id, "action": action,
-                "side": side, "duration_s": duration}
+        result = {"state": "queued", "action_id": action_id, "action": action,
+                  "side": side, "duration_s": duration}
+        if requested is not None and duration > requested:
+            result["requested_duration_s"] = requested
+            result["note"] = f"duration lengthened to keep every joint at or below {max_speed:g} deg/s"
+        return result
 
     def _run_arm(self, active: dict, targets: dict[str, list[float]]) -> None:
         from builtin_interfaces.msg import Duration
@@ -1691,4 +1808,7 @@ class PantherDevice:
         if action == "info":
             return self._camera.info(kind)
         raise ValueError(f"unsupported camera action: {action}")
+
+    def vision_capture(self, args: dict) -> dict:
+        return self._vision.dispatch(args)
 
