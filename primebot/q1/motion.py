@@ -253,24 +253,27 @@ class MotionController:
             finally:
                 self.input_source(McInputAction.INPUTACTION_DELETE)
                 self.cleanup_source = False
+        if self.cancel.is_set():
+            return
+        self.wait_for_standstill()
         if not self.cancel.is_set():
-            self.wait_for_standstill()
-            if self.cancel.is_set():
-                return
-            result = {"requested_duration_s": args["duration"], "applied_duration_s": publish_duration}
-            if args["vyaw"] != 0:
-                result["requested_turn_deg"] = args["vyaw"] * args["duration"]
-                return result
-            expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
-            result.update(commanded_x_m=expected_x, commanded_y_m=expected_y)
-            end_pose = self.feedback.pose
-            if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
-                x, y = displacement(start_pose, end_pose)
-                if brake and end_pose[1] > brake_pose[1]:
-                    speed = math.hypot(args["vx"], args["vy"])
-                    result.update(settled_sample(brake, x, y, end_pose, args["vx"] / speed, args["vy"] / speed))
-                result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
+            return self.timed_result(args, publish_duration, start_pose, brake)
+
+    def timed_result(self, args, publish_duration, start_pose, brake):
+        result = {"requested_duration_s": args["duration"], "applied_duration_s": publish_duration}
+        if args["vyaw"] != 0:
+            result["requested_turn_deg"] = args["vyaw"] * args["duration"]
             return result
+        expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
+        result.update(commanded_x_m=expected_x, commanded_y_m=expected_y)
+        end_pose = self.feedback.pose
+        if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
+            x, y = displacement(start_pose, end_pose)
+            if brake and end_pose[1] > int(brake["brake_odom_ns"]):
+                speed = math.hypot(args["vx"], args["vy"])
+                result.update(settled_sample(brake, x, y, end_pose, args["vx"] / speed, args["vy"] / speed))
+            result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
+        return result
 
     def wait_for_standstill(self):
         started = time.monotonic()

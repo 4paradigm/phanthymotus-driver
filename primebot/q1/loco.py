@@ -1,16 +1,12 @@
 """Motus actions for the Q1 walking controller."""
-import json
 import math
 import multiprocessing
-import os
-import ssl
 import time
-import urllib.request
-from threading import Lock, Thread
+from threading import Lock
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from acp import after_mcp_response
+from acp import notify_completion
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -50,29 +46,6 @@ def move_parameters(args):
     if not any(values[key] for key in ("vx", "vy", "vyaw")):
         raise ValueError("至少填写一个非零速度，停车请使用 stop_move")
     return values
-
-
-def report_completion(receiver, action_id, tool_name, action):
-    # The motion worker owns the only writer after acceptance. EOF also reports
-    # a reader-process exit to Core, which is waiting in a separate process.
-    with receiver:
-        try:
-            result = receiver.recv()
-        except (EOFError, OSError):
-            result = {"state": "failed", "busy": False, "action": action,
-                      "message": "Q1 运控进程在返回动作结果前退出"}
-    status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
-    payload = {"tool": tool_name, "action_id": action_id, "status": status,
-               "result": result, "ts": time.time()}
-    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=3, context=ssl._create_unverified_context()) as response:
-            if json.load(response).get("ok") is not True:
-                raise ValueError("Core did not accept completion")
-    except (OSError, ValueError) as exc:
-        print(f"[loco] ACP {action_id}: {exc}", flush=True)
 
 
 class LocoCard:
@@ -139,13 +112,7 @@ class LocoCard:
                 reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
             if reply.get("accepted"):
                 action_id = f"q1_{tool_name}_{uuid4().hex}"
-                def start_notifier():
-                    try:
-                        Thread(target=report_completion, args=(receiver, action_id, tool_name, action), daemon=False).start()
-                    except RuntimeError:
-                        report_completion(receiver, action_id, tool_name, action)
-
-                after_mcp_response(start_notifier)
+                notify_completion(receiver, action_id, tool_name, action)
                 return {**reply, "action_id": action_id}
         except BaseException:
             receiver.close()

@@ -65,7 +65,7 @@ class LocoStateReader:
         stamp = msg.header.stamp
         source_stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         if self.observe_pose is not None:
-            self.observe_pose(source_stamp_ns, pose, twist)
+            self.observe_pose(source_stamp_ns, pose)
         self.readings.append((wall_time_ms(), source_stamp_ns, pose, twist))
 
     def observe_motion(self, msg):

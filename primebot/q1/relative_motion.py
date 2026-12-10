@@ -77,7 +77,7 @@ class RelativeMotion:
                 raise ValueError("Q1_FORWARD_COAST_M must be a finite nonnegative distance")
             self.coast[1].append(value)
 
-    def observe(self, stamp, pose, twist):
+    def observe(self, stamp, pose):
         if pose is None or stamp <= 0:
             self.pose = None
             return
