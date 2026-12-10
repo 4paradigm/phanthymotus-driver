@@ -136,6 +136,14 @@ def switch_to_static(map_name):
                 else:
                     systemctl('stop', MAPPING_UNIT)
                     systemctl('stop', STATIC_UNIT)
+                    if previous_path:
+                        MAP_PATH_FILE.write_text(
+                            previous_path + '\n', encoding='utf-8')
+                    else:
+                        try:
+                            MAP_PATH_FILE.unlink()
+                        except FileNotFoundError:
+                            pass
                     write_state(mode='idle')
             except Exception as rollback_exc:
                 rollback_error = str(rollback_exc)

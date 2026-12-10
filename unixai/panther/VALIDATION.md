@@ -227,7 +227,7 @@ the robot for:
 
 Local verification:
 
-- `180` Panther driver tests passed
+- `181` Panther driver tests passed
 - `51` repository-level Panther driver tests passed
 - Python compilation, YAML parsing, shell syntax and `git diff --check` passed
 - `scripts/check_service_yml.py unixai/panther` passed
