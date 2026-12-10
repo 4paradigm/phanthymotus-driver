@@ -12,7 +12,7 @@ UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"
 MAGIC = bytes.fromhex("22010f01")
 
 def decode_frame(raw):
-    """Decode the six verified gas concentrations; ignore unverified extras."""
+    """Decode exactly the six verified gas concentrations; reject unverified extras."""
     if len(raw) < 6 or len(raw) > 8192 or raw[:4] != MAGIC or int.from_bytes(raw[4:6], "big") != len(raw)-6:
         raise ValueError("invalid gas relay frame")
     rows = json.loads(raw[6:])

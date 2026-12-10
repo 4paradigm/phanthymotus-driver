@@ -6,7 +6,7 @@ hardware_model: "lynx-m20"
 image_name: deep-robotics-lynx-m20
 port: 15716
 mcp_url: "http://localhost:15716/mcp"
-description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
+description: "Lynx M20 ROS 2/Fast DDS motion and perception, native TCP/UDP control, Standard/Pro isolation, and opt-in read-only six-gas monitoring (CO, H2S, O2, EX, CO2, NOX); gas relay uses a single exclusive receiver."
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
