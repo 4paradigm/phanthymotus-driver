@@ -1,26 +1,57 @@
 import importlib.util
+import json
+import types
 import os
 import sys,unittest,tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics/lynx_m20"
 sys.path.insert(0,str(DRIVER))
 from common.vendor_runtime import DriverBundle, load_config
 from host_health import HostMetrics, memory
-from optional_query import QueryCard
+from optional_query import QueryCard, json_publisher
+
+
+class JsonPublisherTest(unittest.TestCase):
+    def test_publishes_json_string_on_core_topic(self):
+        class FakeString:
+            def __init__(self):
+                self.data = ""
+
+        std_msgs = types.ModuleType("std_msgs")
+        std_msgs_msg = types.ModuleType("std_msgs.msg")
+        std_msgs_msg.String = FakeString
+        std_msgs.msg = std_msgs_msg
+        publisher = Mock()
+        core = SimpleNamespace(create_publisher=Mock(return_value=publisher))
+        nodes = SimpleNamespace(core=core)
+        topic = "/test/lynx_m20/host_health"
+        sample = {"state": "ready", "cpu_usage_pct": 24.5}
+
+        with patch.dict(sys.modules, {"std_msgs": std_msgs, "std_msgs.msg": std_msgs_msg}):
+            publish = json_publisher(nodes, topic)
+            publish(sample)
+
+        core.create_publisher.assert_called_once_with(FakeString, topic, 10)
+        message = publisher.publish.call_args.args[0]
+        self.assertIsInstance(message, FakeString)
+        self.assertEqual(sample, json.loads(message.data))
 
 
 class QueryCardContractTest(unittest.TestCase):
     def test_plugin_prefix_matches_tool_name(self):
         from host_health import build
-        card = build(None, "test", {"enabled": True})
+        with patch("optional_query.json_publisher", return_value=lambda _: None):
+            card = build(None, "test", {"enabled": True})
         self.assertEqual("host_health", type(card).PREFIX)
         self.assertEqual(card.PREFIX, card.get_tool()["name"])
 
     def test_sensor_lifecycle_and_query_payload(self):
         payload = {"cpu_usage_pct": 25.0, "available": True}
-        card = QueryCard("host_health", "Host health", {"enabled": True}, lambda: payload)
+        card = QueryCard("host_health", "Host health", {"enabled": True}, lambda: payload,
+                         namespace="test", publish=lambda _: None)
         bundle = DriverBundle([card])
         self.assertEqual({"state": "running"}, bundle.dispatch("host_health", {"action": "start"}))
         result = bundle.dispatch("host_health", {"action": "query"})
@@ -31,9 +62,63 @@ class QueryCardContractTest(unittest.TestCase):
         self.assertEqual({"state": "idle"}, bundle.dispatch("host_health", {"action": "stop"}))
 
     def test_disabled_card_rejects_start_and_query(self):
-        card = QueryCard("host_health", "Host health", {"enabled": False}, lambda: {})
+        card = QueryCard("host_health", "Host health", {"enabled": False}, lambda: {},
+                         namespace="test", publish=lambda _: None)
         for action in ("start", "query"):
             self.assertEqual({"state": "error", "error": "disabled"}, card.dispatch(action, {}))
+
+
+    def test_periodic_stream_lifecycle_and_independent_query(self):
+        samples = []
+        published = threading.Event()
+        def publish(sample):
+            samples.append(sample)
+            published.set()
+        card = QueryCard("host_health", "Host health", {"enabled": True, "frequency_hz": 10},
+                         lambda: {"cpu_usage_pct": 25}, namespace="test", publish=publish,
+                         stream_query=lambda: {"cpu_usage_pct": 50})
+        bundle = DriverBundle([card])
+        bundle.start_all()
+        self.addCleanup(bundle.stop_all)
+        self.assertFalse(published.wait(0.15))
+        self.assertEqual([{"topic": "/test/lynx_m20/host_health", "format": "data/json"}],
+                         card.get_tool()["topic_out"])
+        self.assertEqual("running", bundle.dispatch("host_health", {"action": "start"})["state"])
+        self.assertTrue(published.wait(2))
+        published.clear()
+        self.assertEqual("running", bundle.dispatch("host_health", {"action": "start"})["state"])
+        self.assertTrue(published.wait(2))
+        self.assertEqual(50, samples[-1]["cpu_usage_pct"])
+        self.assertEqual(25, bundle.dispatch("host_health", {"action": "query"})["cpu_usage_pct"])
+        self.assertTrue(bundle.dispatch("host_health", {"action": "info"})["running"])
+        self.assertEqual("idle", bundle.dispatch("host_health", {"action": "stop"})["state"])
+        self.assertEqual("idle", bundle.dispatch("host_health", {"action": "stop"})["state"])
+        published.clear()
+        self.assertFalse(published.wait(0.25))
+        self.assertEqual(25, bundle.dispatch("host_health", {"action": "query"})["cpu_usage_pct"])
+        self.assertEqual("running", bundle.dispatch("host_health", {"action": "start"})["state"])
+        self.assertTrue(published.wait(2))
+
+    def test_failed_periodic_sample_replaces_old_data(self):
+        failed = threading.Event()
+        samples = []
+        def collect():
+            if samples:
+                raise OSError("unavailable")
+            return {"cpu_usage_pct": 25}
+        def publish(sample):
+            samples.append(sample)
+            if sample["state"] == "error":
+                failed.set()
+        card = QueryCard("host_health", "Host health", {"enabled": True, "frequency_hz": 10},
+                         lambda: {}, namespace="test", publish=publish, stream_query=collect)
+        self.addCleanup(card.stop)
+        card.dispatch("start", {})
+        self.assertTrue(failed.wait(2))
+        info = card.dispatch("info", {})
+        self.assertEqual("error", info["state"])
+        self.assertFalse(info["available"])
+        self.assertNotIn("cpu_usage_pct", info)
 
 
 class RegistrationTest(unittest.TestCase):
@@ -46,7 +131,8 @@ class RegistrationTest(unittest.TestCase):
 
     def bundle(self, config):
         nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events")
-        with patch.object(self.device, "M20Nodes", return_value=nodes):
+        with patch.object(self.device, "M20Nodes", return_value=nodes), \
+                patch("optional_query.json_publisher", return_value=lambda _: None):
             return DriverBundle(self.device.build_plugins(config, "test", None))
 
     def test_deployed_model_variant_controls_pro_tools(self):
@@ -68,7 +154,8 @@ class RegistrationTest(unittest.TestCase):
                 with patch.dict(os.environ, {}, clear=True):
                     if env is not None:
                         os.environ["M20_MODEL_VARIANT"] = env
-                    with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory:
+                    with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory, \
+                            patch("optional_query.json_publisher", return_value=lambda _: None):
                         bundle = DriverBundle(self.device.build_plugins(config, "test", None))
                     self.assertEqual(expected, factory.call_args.args[0]["model_variant"])
                     tools = {t["name"] for t in bundle.get_all_tools()}
@@ -117,6 +204,8 @@ class HostTest(unittest.TestCase):
             a=m.snapshot()
             self.assertIsNone(a["cpu_usage_pct"])
             self.assertEqual(75,a["memory"]["used_pct"])
+            self.assertAlmostEqual(a["storage"]["used_bytes"] / a["storage"]["total_bytes"] * 100,
+                                   a["storage"]["used_pct"])
             self.assertEqual(39.769,a["temperatures"][0]["temperature_c"])
             self.assertIsNone(a["remote_hosts"]["AOS"])
             (p/"stat").write_text("cpu 30 0 10 100 0 0 0 0\n")
@@ -135,4 +224,12 @@ class HostTest(unittest.TestCase):
             (p/"stat").write_text("cpu 10 0 10 80 0 0 0 0\n")
             m.snapshot()
             (p/"stat").write_text("cpu 1 0 1 8 0 0 0 0\n")
+            self.assertIsNone(m.snapshot()["cpu_usage_pct"])
+
+    def test_partial_cpu_counter_reset_is_not_valid_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);m=HostMetrics(p,p,p)
+            (p/"stat").write_text("cpu 10 10 10 80 0 0 0 0\n")
+            m.snapshot()
+            (p/"stat").write_text("cpu 50 1 10 100 0 0 0 0\n")
             self.assertIsNone(m.snapshot()["cpu_usage_pct"])

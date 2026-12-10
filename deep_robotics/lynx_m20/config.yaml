@@ -30,3 +30,4 @@ topics:
 
 host_health:
   enabled: true
+  frequency_hz: 1

@@ -2,8 +2,6 @@
 
 Remote CPU104/106 types are optional; never relabel local stats as AOS/NOS.
 """
-import math
-import time
 import shutil
 from pathlib import Path
 from optional_query import QueryCard
@@ -44,7 +42,7 @@ def cpu_ticks(path):
         if row[0]!="cpu":return None
         ticks=[int(v) for v in row[1:9]]
         if len(ticks)!=8 or min(ticks)<0:return None
-        return sum(ticks),ticks[3]+ticks[4]
+        return tuple(ticks)
     except (OSError,ValueError,IndexError):return None
 
 class HostMetrics:
@@ -55,14 +53,16 @@ class HostMetrics:
         current=cpu_ticks(self.proc/"stat")
         cpu=None
         if current and self.previous:
-            total=current[0]-self.previous[0]
-            idle=current[1]-self.previous[1]
-            if total>0 and 0<=idle<=total:
-                cpu=100*(total-idle)/total
+            delta = [now - before for now, before in zip(current, self.previous)]
+            total = sum(delta)
+            idle = delta[3] + delta[4]
+            if total > 0 and min(delta) >= 0:
+                cpu = 100 * (total - idle) / total
         self.previous=current
         try:
             d=shutil.disk_usage(self.storage)
-            disk={"total_bytes":d.total,"free_bytes":d.free,"used_bytes":d.used}
+            disk={"total_bytes":d.total,"free_bytes":d.free,"used_bytes":d.used,
+                  "used_pct":100*d.used/d.total if d.total>0 and 0<=d.used<=d.total else None}
         except OSError:disk=None
         temps=temperatures(self.thermal)
         mem=memory(self.proc/"meminfo")
@@ -73,6 +73,14 @@ class HostMetrics:
                 "remote_reason":"CpuData interface absent from pinned vendor package",
                 "available":bool(temps or mem or current)}
 
+class HostHealthCard(QueryCard):
+    PREFIX = "host_health"
+
+
 def build(nodes,namespace,cfg):
-    metrics=HostMetrics()
-    return QueryCard("host_health","Driver-visible CPU, memory, disk, thermal metrics; remote hosts unknown",cfg,metrics.snapshot)
+    metrics = HostMetrics()
+    stream_metrics = HostMetrics()
+    return HostHealthCard("host_health", "Driver-visible CPU, memory, disk, thermal metrics; remote hosts unknown",
+                          cfg, metrics.snapshot, namespace=namespace, nodes=nodes,
+                          stream_query=stream_metrics.snapshot,
+                          reset_stream=lambda: setattr(stream_metrics, "previous", None))
