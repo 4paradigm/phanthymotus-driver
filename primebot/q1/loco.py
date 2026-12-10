@@ -8,6 +8,7 @@ from acp import LocoAction
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
+MIN_FORWARD_M = 0.30
 
 FIELDS = {
     "vx": ("前进速度（m/s，负值后退）", -0.5, 0.5, 0),
@@ -18,7 +19,7 @@ FIELDS = {
 RELATIVE_TOOL = "loco_relative_move"
 TIMED = {"move": (list(FIELDS), "定时移动")}
 RELATIVE = {
-    "move_distance": (["x_m", "y_m"], "保持朝向，移动到相对目标点"),
+    "move_distance": (["x_m", "y_m"], f"保持朝向移动。纯前进至少 {MIN_FORWARD_M:.2f} m，其他方向至少 0.10 m"),
     "rotate": (["angle_deg"], "原地定角"),
 }
 CONTROLS = {
@@ -58,7 +59,7 @@ class LocoCard:
             for key, (label, low, high, default) in FIELDS.items()
         })
         relative = action_schema({**RELATIVE, **CONTROLS}, {
-            "x_m": {"type": "number", "description": "起步机身系前后目标（m，正前负后）",
+            "x_m": {"type": "number", "description": f"起步机身系前后目标（m，正前负后。y_m 为 0 时，前进至少 {MIN_FORWARD_M:.2f} m）",
                     "minimum": -1, "maximum": 1, "default": 0},
             "y_m": {"type": "number", "description": "起步机身系左右目标（m，正左负右）",
                     "minimum": -1, "maximum": 1, "default": 0},
@@ -69,7 +70,7 @@ class LocoCard:
             schema["x-resource"] = "base"
             schema["x-completion"] = {"actions": list(actions), "timeout": 90}
         return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
-                tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移（直线目标距离 0.10–1.00 m）与原地转向。", relative)]
+                tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移与原地转向。", relative)]
 
     def start(self):
         pass
@@ -96,8 +97,11 @@ class LocoCard:
             values = {"angle_deg": angle}
         elif tool_name == RELATIVE_TOOL and action == "move_distance":
             x, y = args.get("x_m", 0), args.get("y_m", 0)
-            if (type(x) not in (int, float) or type(y) not in (int, float)
-                    or not 0.10 <= math.hypot(x, y) <= 1.0):
+            if type(x) not in (int, float) or type(y) not in (int, float):
+                raise ValueError("目标坐标 x_m、y_m 必须为数字")
+            if y == 0 and 0 < x < MIN_FORWARD_M:
+                raise ValueError(f"纯前进距离至少为 {MIN_FORWARD_M:.2f} m，请增大 x_m")
+            if not 0.10 <= math.hypot(x, y) <= 1.0:
                 raise ValueError("目标点 (x_m, y_m) 到起点的直线距离应在 0.10 到 1.00 米之间")
             values = {"x_m": x, "y_m": y}
         else:

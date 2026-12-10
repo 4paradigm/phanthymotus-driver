@@ -370,7 +370,7 @@ class LocoTest(unittest.TestCase):
             self.assertAlmostEqual(result["coast_along_m"], along)
 
         reply = self.call("move", vx=.25, duration=.4)
-        self.assertIn("error", self.call("move_distance", x_m=.2))
+        self.assertIn("error", self.call("move_distance", x_m=.4))
         self.bundle.dispatch("loco_relative_move", {"action": "stop"})
         result = self.expect_status(reply, "completed")
         self.assertAlmostEqual(result["commanded_x_m"], .1)

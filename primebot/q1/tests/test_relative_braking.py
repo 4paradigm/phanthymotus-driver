@@ -1,20 +1,25 @@
 """Run the production control loop against a plant with direction-dependent coast."""
 import math
+import os
 import sys
 import unittest
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from loco import LocoCard, RELATIVE_TOOL
 from motion import McActionStatus, SOURCE, WALK
 from relative_motion import RelativeMotion, translation_velocity
 
 
 class CoastPlant:
-    def __init__(self):
+    def __init__(self, forward_runout=.09):
         self.feedback = RelativeMotion()
+        self.forward_runout = forward_runout
         self.time = 1.
         self.x = self.velocity = self.runout = 0.
         self.lock = Lock()
@@ -26,7 +31,7 @@ class CoastPlant:
 
     def publish(self, command):
         if self.velocity and command[0] == 0:
-            self.runout = .09 if self.velocity > 0 else -.05
+            self.runout = self.forward_runout if self.velocity > 0 else -.05
         self.velocity = command[0]
 
     def step(self, dt):
@@ -45,6 +50,36 @@ class CoastPlant:
 
 
 class BrakingTest(unittest.TestCase):
+    def test_forward_targets_with_deployed_coast(self):
+        service_path = Path(__file__).resolve().parents[1] / "deploy" / "service.yml"
+        env = yaml.safe_load(service_path.read_text())["primebot-q1"]["environment"]
+        calibration = {key: env[key] for key in ("Q1_FORWARD_COAST_M", "Q1_FORWARD_COAST_LEFT_M")}
+        link = Mock()
+        link.request.return_value = {}
+        card = LocoCard(link)
+        with patch.dict(os.environ, calibration):
+            for target in (.05, .10, .299):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, "0.30 m"):
+                    card.dispatch("move_distance", {"_tool_name": RELATIVE_TOOL, "x_m": target})
+            link.request.assert_not_called()
+            for target in (.30, .40, 1.0):
+                with self.subTest(target=target):
+                    card.dispatch("move_distance", {"_tool_name": RELATIVE_TOOL, "x_m": target})
+                    link.request.assert_called_once()
+                    link.request.reset_mock()
+                    result = CoastPlant(forward_runout=float(calibration["Q1_FORWARD_COAST_M"])).move(target)
+                    self.assertLessEqual(result["position_error_m"], .035)
+                    self.assertNotIn("message", result)
+
+    def test_short_targets_in_other_directions_are_admitted(self):
+        link = Mock()
+        link.request.return_value = {}
+        card = LocoCard(link)
+        for x, y in ((-.10, 0), (0, .10), (0, -.10), (.10, .10)):
+            with self.subTest(x=x, y=y):
+                card.dispatch("move_distance", {"_tool_name": RELATIVE_TOOL, "x_m": x, "y_m": y})
+        self.assertEqual(link.request.call_count, 4)
+
     def test_measured_runout_advances_next_brake_in_the_same_direction(self):
         plant = CoastPlant()
         forward, reverse = plant.move(.4), plant.move(-.4)
