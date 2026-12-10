@@ -33,12 +33,18 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 
+from math import radians
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 
 LEGS = ("fl", "fr", "hl", "hr")
 AXES = ("hipx", "hipy", "knee", "wheel")
 JOINT_NAMES = tuple(f"{leg}_{axis}_joint" for leg in LEGS for axis in AXES)
+
+# Encoder calibration from sdk_deploy's M20 mujoco_simulation_ros2.py.
+JOINT_DIRECTIONS = (1, 1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1, -1, -1, 1, -1)
+JOINT_OFFSETS = tuple(map(radians, (-25, 229, 160, 0, 25, -131, -200, 0,
+                                   -25, -229, -160, 0, 25, 131, 200, 0)))
 
 
 def kinematic_urdf():

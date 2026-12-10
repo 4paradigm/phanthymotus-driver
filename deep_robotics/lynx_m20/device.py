@@ -12,7 +12,7 @@ import time
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 from domain_bridge import CoreBridge
-from m20_model import JOINT_NAMES, kinematic_urdf
+from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -40,11 +40,16 @@ def _joint_frame(value):
         position = raw.get("position")
         if position is None or not math.isfinite(position):
             continue
-        joint = {"idx": index, "name": JOINT_NAMES[index], "q": position}
+        direction = JOINT_DIRECTIONS[index]
+        name = JOINT_NAMES[index]
+        angle = direction * position + JOINT_OFFSETS[index]
+        if not name.endswith("_wheel_joint"):
+            angle = math.remainder(angle, math.tau)
+        joint = {"idx": index, "name": name, "q": angle}
         for field, source in (("dq", "velocity"), ("tau", "torque"), ("temperature", "motion_temp")):
             reading = raw.get(source)
             if reading is not None and math.isfinite(reading):
-                joint[field] = reading
+                joint[field] = reading if field == "temperature" else direction * reading
         joints.setdefault(index, joint)
     return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": [joints[i] for i in sorted(joints)]}
 

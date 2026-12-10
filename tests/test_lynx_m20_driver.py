@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import sys
 import threading
 import time
@@ -210,11 +211,34 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(payload, nodes.values["imu"])
 
     def test_joints_skeleton_matches_vendor_model(self):
-        raw = {"data": {"joints_data": [{"name": [49, 53, 0, 0], "position": 0.0, "torque": 0.0}]}}
+        raw = {"data": {"joints_data": [{"name": [49, 53, 0, 0], "position": 7.0, "torque": 0.0}]}}
         frame = m20._joint_frame(raw)
-        self.assertEqual([{"idx": 15, "name": "hr_wheel_joint", "q": 0.0, "tau": 0.0}], frame["joints"])
+        self.assertEqual([{"idx": 15, "name": "hr_wheel_joint", "q": -7.0, "tau": 0.0}], frame["joints"])
         urdf = fromstring(m20.M20StatePlugin(None).dispatch("model", {"_tool_name": "model"})["urdf"])
         self.assertEqual(set(m20.JOINT_NAMES), {joint.get("name") for joint in urdf.findall("joint")})
+
+    def test_joints_callback_publishes_each_calibrated_frame_and_raw_feedback(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes.skeleton_pub = Mock()
+        raw_pub = Mock()
+        callback = nodes._callback("joints", raw_pub, as_json=True, string_type=SimpleNamespace)
+
+        for knee_position in (0.3061, 0.4061):
+            raw = {"data": {"joints_data": [
+                {"name": [50, 0, 0, 0], "position": knee_position, "velocity": 0.5,
+                 "torque": -0.25, "motion_temp": 34.0},
+                {"name": [49, 0, 0, 0], "position": 1.335},
+            ]}}
+            callback(raw)
+            hip, knee = json.loads(nodes.skeleton_pub.publish.call_args.args[0].data)["joints"]
+            self.assertAlmostEqual(hip["q"], 1.335 - math.radians(131))
+            self.assertAlmostEqual(knee["q"], math.radians(160) - knee_position)
+            self.assertEqual((knee["name"], knee["dq"], knee["tau"], knee["temperature"]),
+                             ("fl_knee_joint", -0.5, 0.25, 34.0))
+            self.assertEqual(json.loads(raw_pub.publish.call_args.args[0].data), raw)
+        self.assertEqual(nodes.skeleton_pub.publish.call_count, 2)
 
     def test_diagnostic_streams_publish_own_snapshots_without_polling_tcp(self):
         native = protocol.BasicServerClient({})
