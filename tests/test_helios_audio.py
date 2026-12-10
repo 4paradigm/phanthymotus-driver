@@ -135,6 +135,44 @@ def test_mic_reports_arecord_failure():
     assert "busy" in mic.dispatch("info", {})["last_error"]
 
 
+def test_mic_keeps_capturing_while_arecord_writes_overruns_to_stderr():
+    # arecord prints every overrun on stderr while it runs; if that pipe is only read after
+    # EOF it fills (64 KiB), arecord blocks and frames stop though the process looks alive.
+    import os
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    frame = interleaved([[c for c in range(8)]] * FRAME_SAMPLES, 8)
+
+    def arecord():
+        for _ in range(2000):  # ~100 KiB of diagnostics, more than a pipe holds
+            os.write(err_w, b"overrun!!! (at least 1.234 ms long)\n" + b" " * 12)
+        os.close(err_w)
+        for _ in range(3):
+            os.write(out_w, frame)
+        os.close(out_w)
+    writer = threading.Thread(target=arecord, daemon=True)
+
+    def popen(cmd, **kwargs):
+        p = FakeCapture(b"")
+        p.stdout = os.fdopen(out_r, "rb", buffering=0)
+        p.stderr = os.fdopen(err_r, "rb", buffering=0)
+        writer.start()
+        return p
+
+    ros = FakeRos()
+    mic = HeliosMic({}, ros=ros, popen=popen)
+    mic.dispatch("start", {})
+    try:
+        assert wait_for(lambda: len(ros.published) == 3, timeout=3)
+        assert wait_for(lambda: mic.dispatch("info", {})["overruns"] == 2000)  # the drain may lag a pipe-full
+    finally:
+        mic.dispatch("stop", {})
+        try:
+            os.close(err_w)
+        except OSError:
+            pass
+
+
 def test_mic_rejects_bad_channel_config():
     with pytest.raises(ValueError):
         HeliosMic({"mic_channels": 8, "mic_channel": 9}, ros=FakeRos())

@@ -31,6 +31,7 @@ Nothing opens a device at Driver start; capture/playback start with the card.
 from __future__ import annotations
 
 import array
+import collections
 import fcntl
 import math
 import queue
@@ -63,6 +64,7 @@ DEFAULT_SPEAKER_LIVE_QUEUE_MS = 288  # live input: one 256 ms browser burst + on
 BACKLOG_WINDOW_S = 1.0  # the standing backlog is the lowest queue depth seen over this window
 MIC_PERIOD_US = FRAME_SAMPLES * 1_000_000 // SAMPLE_RATE  # 32 ms periods: no 125 ms default batches
 MIC_BUFFER_US = 8 * MIC_PERIOD_US
+MIC_STDERR_TAIL_LINES = 20  # last arecord stderr lines kept for last_error
 # The Helios amplifier is switched by audio-amp.service, which polls every 0.1 s for a running
 # PCM and turns the amp off ~0.2 s after playback stops. The first word after a pause was
 # lost on the robot ("我是第四范式" played as "是第四范式"), so playback that starts after a
@@ -203,6 +205,7 @@ class HeliosMic:
         self._thread = None
         self._frames = 0
         self._max_gap_ms = None
+        self._overruns = 0
         self._last_error = None
 
     def get_tools(self):
@@ -239,12 +242,31 @@ class HeliosMic:
             self._frames = 0
             self._max_gap_ms = None
             self._last_error = None
-            self._thread = threading.Thread(target=self._loop, args=(self._process, publish),
+            self._overruns = 0
+            # arecord reports every overrun on stderr while it runs; unread, that pipe fills,
+            # arecord blocks and frames stop while the process still looks alive.
+            tail = collections.deque(maxlen=MIC_STDERR_TAIL_LINES)
+            drain = threading.Thread(target=self._drain_stderr, args=(self._process, tail),
+                                     daemon=True, name="helios-mic-stderr")
+            drain.start()
+            self._thread = threading.Thread(target=self._loop, args=(self._process, publish, drain, tail),
                                             daemon=True, name="helios-mic")
             self._thread.start()
             return self._status()
 
-    def _loop(self, process, publish):
+    def _drain_stderr(self, process, tail):
+        stream = getattr(process, "stderr", None)
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, b""):
+                if b"overrun" in line:
+                    self._overruns += 1
+                tail.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def _loop(self, process, publish, drain=None, tail=None):
         size = FRAME_SAMPLES * self._channels * SAMPLE_BYTES
         buffer = b""
         last = None
@@ -267,8 +289,10 @@ class HeliosMic:
             except Exception as exc:
                 self._last_error = f"publish failed: {exc}"
             buffer = b""
+        if drain is not None:
+            drain.join(timeout=1)  # stderr closes with the process: the tail is complete
         if process.poll() not in (None, 0, -15):
-            err = process.stderr.read(2048) if process.stderr else b""
+            err = b"".join(tail or ())[-2048:]
             self._last_error = (err.decode(errors="replace").strip()
                                 or f"arecord exited with {process.returncode}")
 
@@ -288,7 +312,7 @@ class HeliosMic:
     def _status(self):
         running = self._process is not None and self._process.poll() is None
         return {"state": "running" if running else "idle", "frames": self._frames,
-                "period_ms": FRAME_MS, "max_gap_ms": self._max_gap_ms,
+                "period_ms": FRAME_MS, "max_gap_ms": self._max_gap_ms, "overruns": self._overruns,
                 "device": self._device, "channel": self._channel, "last_error": self._last_error,
                 "topic_out": [{"topic": self._topic, "format": AUDIO_FORMAT}]}
 
