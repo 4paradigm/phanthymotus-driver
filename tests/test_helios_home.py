@@ -164,6 +164,16 @@ def test_go_home_calls_vmr_and_reports_completion(home):
     assert plugin.dispatch("status", {})["active_job"] is False
 
 
+def test_go_home_uses_selected_dock_when_name_omitted(home):
+    plugin, fake, _, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.dispatch("set_dock", {"name": "main"})
+    result = plugin.dispatch("go_home", {"confirm_move": True, "timeout": 60})
+    assert result["state"] == "running"
+    assert done.wait(3)
+    assert fake.charged == (1.5, -2.0, 0.3, None, 60)
+
+
 def test_cancel_active_go_home(home):
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})

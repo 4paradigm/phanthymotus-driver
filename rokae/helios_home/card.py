@@ -335,7 +335,7 @@ class HomeCard:
     def _go_home(self, args):
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for go_home")
-        name = args.get("name", self.default_dock)
+        requested_name = args.get("name")
         timeout = args.get("timeout", self.charge_timeout)
         if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
                 or not 30 <= timeout <= _MAX_GO_HOME_TIMEOUT):
@@ -344,9 +344,11 @@ class HomeCard:
         self._require_motor_enabled()
         map_name, snapshot = self._map_and_snapshot()
         self._require_localization(snapshot)
-        dock = self.store.get(map_name, name)
+        dock = (self.store.get(map_name, requested_name) if requested_name is not None
+                else self.store.get(map_name))
         if dock is None:
-            raise RuntimeError(f"no charging point {name!r} on map {map_name!r}")
+            label = requested_name if requested_name is not None else self.default_dock
+            raise RuntimeError(f"no charging point {label!r} on map {map_name!r}")
         with self._lock:
             if not self._accepting:
                 raise RuntimeError("home card is stopped")
