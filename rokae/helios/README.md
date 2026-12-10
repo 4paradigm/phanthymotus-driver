@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -15,6 +15,8 @@
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+| `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
+| `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
 
 ## 手臂控制 `arm_control`
 
@@ -156,7 +158,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 
@@ -207,6 +209,44 @@ python scripts/check_service_yml.py rokae/helios
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。
+正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。各阶段的检查范围见 [VALIDATION.md](VALIDATION.md)。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。
+
+## 单臂点位示教 `point2point_teach`
+
+原工具名为 `arm_teach`。升级已有画布时，将旧节点换成 `point2point_teach` 并恢复连线。Driver 继续使用原 SQLite 点位及序列。
+
+选择 `left` 或 `right`。关节角、软限位、预览和圆滑过渡均以度表示；回放速度按原厂最大速度的百分比设置。点位和有序序列按手臂分别保存在持久卷 `/var/lib/helios-teach`。
+
+画布上的 `begin_drag` 和 `play` 都有默认值为 `false` 的 `confirm` 字段。确认所选手臂及本次动作后选择 `true` 再执行；MCP 调用传 JSON 布尔值 `true`。`end_drag` 和 `stop_motion` 可直接执行。
+
+1. 操作者在原厂 HMI 准备并上电选定手臂。`begin_drag` 返回 `dragging` 表示 iNex 已接受该臂的自由拖动档。按本机末端配置的示教步骤摆位，停稳后用 `record_point` 逐个记录命名点。`end_drag` 恢复关节位置模式。
+2. `list` 列出该臂的点位和序列。`save_sequence` 的 `point_names` 接受有序 JSON 点名数组，例如 `["取件","展示","取件"]`；同名序列按新顺序保存。
+3. `preview` 接受 `kind=point` 或 `sequence` 及名称，返回实测七轴角度、各目标对当前角度的差值，以及每轴剩余软限位。点位仍被序列引用时，先编辑或删除相应序列，再删除点位。
+4. `play` 回放一个点或整条序列一次。默认速度 5%，中间点默认逐点到位；设置 `blend_deg` 可开启中间点圆滑过渡，末点过渡为零。`status` 给出回放状态，`stop_motion` 中止当前操作。回放终态通过 ACP 回传，完成以选定臂规划器和反馈位置核对。
+
+项目启动时，`point2point_teach.start` 返回 `ready`。会话结束后，`status` 返回 `idle`，最近一次动作的结果保存在 `last_operation` 中。空闲时调用 `end_drag` 或 `stop_motion` 会返回本卡没有活动会话。
+
+## 单臂轨迹示教 `trajectory_teach`
+
+1. 在 iNex 准备并上电选定手臂。在画布选择 `start_recording`，填写 `side=left` 或 `right` 和新的轨迹名，设置 `confirm=true` 后执行。看到 `recording` 后，手把手带着该臂做一遍动作，在想停留的位置按实际时长停住。
+2. 点 `stop_recording`。Driver 退出自由拖动，保存七轴实测角度和相邻反馈的时间间隔。首尾按最大单轴变化 0.1° 识别静止段，保留与运动相邻的边界帧和全部中间帧。全程静止、反馈中断或超过 5 分钟会返回错误。主动中止录制选 `stop_motion`。后台线程按顺序成批写入 SQLite。正常停止或中止会等待已排队的帧落盘；进程被强制终止时可恢复最后一次已提交的事务。中止、故障或进程退出后，已提交的帧按原名保留。用 `list` 或 `preview` 查看不完整记录的原因、帧数和时长；只有正常保存的完整轨迹可回放。
+3. 用 `list` 查看本侧轨迹，选 `preview` 核对起点、终点、裁剪后时长、当前位置到起点的七轴差和全程软限位余量。左右臂各自命名，同侧重名会提示另取名称。`delete` 按侧和名称删除。
+4. 确认回起点和示范动作的整个运动空间后执行一次 `play`（`confirm=true`）。手臂若偏离起点，先按厂家速度的 8% 回起点。Driver 核对实测位置后自动播放一遍，结束停在示范末点。在 `returning_to_start` 和 `playing` 阶段都可以用 `stop_motion` 中止。`status` 和 ACP 提供执行结果。
+
+| `play` 参数 | 回放行为 |
+|---|---|
+| `timing=recorded`（默认） | 按原始时间线插值，以 100 Hz 向选定臂发送 iNex ServoJ 目标。`rate` 可选 `0.25x`、`0.5x`、`1x`、`1.5x`、`2x`。例如原来停 2 秒，半速时停 4 秒。 |
+| `timing=path` | 提取关节路点，由厂家规划器按 `speed_pct`（默认 5%）重新定速。录制时的等待时长不参与规划。 |
+
+按录制节奏回放时，可直接在卡片上操作：
+
+- `pause` 沿轨迹减速，返回 `paused` 表示已核对暂停目标并停稳。`position_s` 为录制时间线上的秒数。暂停期间保留两张示教卡的共用锁。
+- `resume`（`confirm=true`）重新检查控制权、七轴位置和限速，从暂停时间逐渐加速。手臂偏离暂停位置会报错。每段续播都有独立的 ACP 动作编号，暂停时前一段以 `cancelled` 和 `reason=paused` 结束。
+- `set_rate`（`rate`、`confirm=true`）在播放中平滑切换倍率，暂停时设置续播倍率。允许的档位取决于整条轨迹的各轴峰值速度和机身限速。
+- 暂停时点 `stop_motion` 可结束本次回放并释放占用。回起点阶段和 `path` 模式可用 `stop_motion` 中止。
+
+两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制使用所选臂七个厂家编码器示波通道的 `t_us` 采样时间（微秒）。以 J1 采样时刻为基准，只在其余六轴均有覆盖的时间段内插值，得到同一时刻的七轴关节角。通道缺失、时间倒退或单轴采样中断超过 1 秒时拒绝或中止录制。既有轨迹继续使用其保存的时间线。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。SDK、运行时标识 `machine_id` 和运动配置 `robot/motion_params.yaml` 沿用 `arm_control` 的两个只读目录挂载（`/opt/helios-inex-sdk`、`/opt/helios-inex-config`），缺失时只影响手臂相关卡片。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。8% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
+
+按时间回放时，Driver 只读订阅机身 iNex 的 `diagnostic/scope_stream`，使用所选臂 `state.joint.{side}_arm.jnt_pos_fb_0..6` 的编码器反馈。七轴通道须已启用，Driver 与 iNex 须共享机身单调时钟。Driver 在回起点前核对通道和时间戳，播放时按每一轴的厂家采样时间匹配当时已发布的 ServoJ 目标。任一轴的偏差超过 5°、反馈年龄或采样间隔超过 200 ms，或时间戳异常时中止回放。偏差报错包含关节号、目标角、实测角和样本年龄。
