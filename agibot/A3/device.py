@@ -1840,14 +1840,43 @@ class A3Nodes:
         self.speaker_pub = getattr(self, "speaker_pub", None) or self.robot.create_publisher(
             self._AudioPlayback, "/audiohal/audio/playback", 10)
 
+        received = published = rejected = 0
+
         def callback(msg):
+            nonlocal received, published, rejected
+            received += 1
+            try:
+                if msg.format != "audio/pcm-16k":
+                    raise ValueError(f"unsupported audio format {msg.format!r}")
+                payload = bytes(msg.data)
+                if not payload:
+                    return
+                if len(payload) % 2:
+                    raise ValueError("PCM16 payload must contain complete 16-bit samples")
+            except (TypeError, ValueError) as exc:
+                rejected += 1
+                if rejected == 1 or rejected % 100 == 0:
+                    print(f"[speaker] rejected={rejected} topic={input_topic}: {exc}", flush=True)
+                return
             out = self._AudioPlayback()
             if hasattr(out, "stamps") and hasattr(msg, "header"):
                 out.stamps = msg.header.stamp
-            out.data = msg.data
+            out.info.channels = 1
+            out.info.sample_rate = 16000
+            out.info.sample_format = "S16LE"
+            out.info.coding_format = "PCM"
+            out.data.data = payload
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
-            self.speaker_pub.publish(out)
+            try:
+                self.speaker_pub.publish(out)
+            except Exception as exc:
+                print(f"[speaker] publish failed topic={input_topic}: {exc}", flush=True)
+                return
+            published += 1
+            if published == 1 or published % 1000 == 0:
+                print(f"[speaker] topic={input_topic} received={received} "
+                      f"published={published} rejected={rejected}", flush=True)
 
         self.speaker_subscription = self.core.create_subscription(
             self._AudioChunk, input_topic, callback, 5)
@@ -4400,16 +4429,19 @@ class SpeakerPlugin:
 
     def stop(self):
         self.nodes.speaker_stop()
+        self.topic = ""
 
     def dispatch(self, action, args):
         if action in ("start", "play"):
-            self.topic = str(args.get("input_topic") or "")
-            if not self.topic:
+            topic = str(args.get("input_topic") or self.topic or "").strip()
+            if not topic:
                 return {"state": "ready", "message": "等待 input_topic"}
-            self.nodes.speaker_start(self.topic)
+            self.stop()
+            self.nodes.speaker_start(topic)
+            self.topic = topic
             return {"state": "running", "topic": self.topic}
         if action in ("stop", "interrupt"):
-            self.nodes.speaker_stop()
+            self.stop()
             return {"state": "idle"}
         if action == "info":
             return {"state": "running" if self.topic else "idle", "topic": self.topic}

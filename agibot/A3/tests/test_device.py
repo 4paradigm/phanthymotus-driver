@@ -5047,5 +5047,82 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(point_count, 0)
 
 
+
+class SpeakerRegressionTests(unittest.TestCase):
+    def setUp(self):
+        class AudioData:
+            def __init__(self):
+                self.data = b""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.data = AudioData()
+                self.info = types.SimpleNamespace()
+                self.stamps = None
+
+            def __setattr__(self, name, value):
+                if name == "data" and not isinstance(value, AudioData):
+                    raise TypeError("data must be an AudioData message")
+                object.__setattr__(self, name, value)
+
+        self.nodes = object.__new__(device.A3Nodes)
+        self.nodes._AudioChunk = FakeMsg
+        self.nodes._AudioPlayback = AudioPlayback
+        self.nodes.robot = FakeNode("robot")
+        self.nodes.core = FakeNode("core")
+        self.destroyed = []
+        self.nodes.core.destroy_subscription = self.destroyed.append
+        self.plugin = device.SpeakerPlugin(self.nodes)
+
+    def send(self, data=(1, 0), fmt="audio/pcm-16k"):
+        self.nodes.core.subscriptions[-1][1](types.SimpleNamespace(
+            data=data, format=fmt, header=types.SimpleNamespace(stamp=123)))
+
+    def test_pcm_conversion_uses_nested_audio_data(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        for payload in (bytes([1, 0]), [255, 127], array.array("B", [0, 128])):
+            self.send(payload)
+        messages = self.nodes.speaker_pub.published
+        self.assertEqual([msg.data.data for msg in messages],
+                         [bytes([1, 0]), bytes([255, 127]), bytes([0, 128])])
+        self.assertEqual(vars(messages[0].info), dict(channels=1, sample_rate=16000,
+                         sample_format="S16LE", coding_format="PCM"))
+        self.assertEqual(messages[0].stamps, 123)
+        self.assertEqual(self.nodes.speaker_pub.topic, "/audiohal/audio/playback")
+        self.assertEqual(self.nodes.core.subscriptions[-1][0], "/tts/audio")
+
+    def test_invalid_chunks_allow_subsequent_valid_audio(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.send(fmt="audio/mp3")
+        self.send([0])
+        self.send([])
+        self.send([256, 0])
+        self.assertEqual(self.nodes.speaker_pub.published, [])
+        self.send()
+        self.assertEqual(len(self.nodes.speaker_pub.published), 1)
+
+    def test_stop_and_restart_state(self):
+        self.assertEqual(self.plugin.dispatch("start", {})["state"], "ready")
+        for action in ("stop", "interrupt"):
+            self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+            subscription = self.nodes.speaker_subscription
+            self.plugin.dispatch(action, {})
+            self.assertIn(subscription, self.destroyed)
+            self.assertIsNone(self.nodes.speaker_subscription)
+            self.assertEqual(self.plugin.dispatch("info", {}), {"state": "idle", "topic": ""})
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.plugin.dispatch("start", {})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "running")
+        self.plugin.stop()
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+    def test_failed_start_reports_idle(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        self.nodes._AudioPlayback = None
+        with self.assertRaises(RuntimeError):
+            self.plugin.dispatch("start", {"input_topic": "/other/audio"})
+        self.assertEqual(self.plugin.dispatch("info", {})["state"], "idle")
+
+
 if __name__ == "__main__":
     unittest.main()
