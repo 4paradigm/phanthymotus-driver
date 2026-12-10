@@ -167,6 +167,9 @@ class ControlSink:
         require_observation: reject commands without an observation timestamp.
         min_stamp_ms: optional Unix timestamp of the current control session.
         require_live_lease: reject commands exactly at their expiry boundary.
+        sync_buffered: validate buffered sync steps at the nominal control period,
+            not the interval between their arrivals. Use only when apply buffers
+            the chunk and the backend schedules its own bounded execution.
     """
 
     def __init__(
@@ -184,6 +187,7 @@ class ControlSink:
         require_observation: bool = False,
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
+        sync_buffered: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -221,6 +225,7 @@ class ControlSink:
         self._require_observation = require_observation
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
+        self._sync_buffered = sync_buffered
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check.
@@ -322,7 +327,11 @@ class ControlSink:
                 return self._count(self._sync_reject(outcome, wall))
             if prior is None:
                 previous = self._measured.values
-                # A long inference is not a velocity allowance. Bound the first step to one control period.
+            elif self._sync_buffered and now < self._last_apply_ms:
+                outcome = Outcome(Verdict.REJECTED, "monotonic clock regressed between sync steps")
+                return self._count(self._sync_reject(outcome, wall))
+            if prior is None or self._sync_buffered:
+                # Inference and transport timing are not velocity allowances for buffered steps.
                 dt = min(self.descriptor.watchdog_ms / 1000.0,
                          1.0 / (self.descriptor.max_hz or self.descriptor.expected_hz or 1000))
             else:

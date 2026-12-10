@@ -244,6 +244,49 @@ def test_sync_motion_uses_step_clamp_and_monotonic_speed_check():
     assert 'would move' in p.held()['reason']
 
 
+def buffered_descriptor():
+    raw = sync_descriptor()
+    raw['rate'].update(max_hz=14, expected_hz=14)
+    raw['limits'].update(max_velocity=[1.45] * 2, max_delta_per_step=[.2] * 2)
+    return raw
+
+
+@pytest.mark.parametrize('buffered', [False, True])
+def test_sync_buffering_uses_nominal_period_not_packet_spacing(buffered):
+    options = {'sync_buffered': True} if buffered else {}  # Omission is the streaming default.
+    p = Plant(buffered_descriptor(), **options)
+    first = p.start(chunk=dict(index=0, size=3), values=[.06, 0.])
+    p.advance(58)
+    second = p.more(first, values=[.16, 0.])
+    outcome = p.sink.submit(second)
+    if not buffered:
+        assert outcome.verdict is Verdict.REJECTED and 'would move' in outcome.reason
+        assert p.applied == [(.06, 0.)]
+        return
+    assert outcome.applied and outcome.sync_token is None
+    p.advance(2)
+    final = p.more(second, chunk=dict(index=2, size=3), values=[.26, 0.])
+    assert p.sink.submit(final).sync_token is not None
+    assert p.applied == [(.06, 0.), (.16, 0.), (.26, 0.)]
+    assert p.sink.drain_receipts() == []
+
+
+@pytest.mark.parametrize(('case', 'value', 'reason'), [
+    ('position-limit', 2., 'outside'),
+    ('nominal-speed', .17, 'would move'),
+    ('monotonic-rollback', .07, 'monotonic'),
+])
+def test_buffered_steps_still_reject_unsafe_inputs(case, value, reason):
+    p = Plant(buffered_descriptor(), sync_buffered=True)
+    p.advance(10)
+    first = p.start(values=[.06, 0.])
+    p.advance(-1 if case == 'monotonic-rollback' else 100, wall=58)
+    outcome = p.sink.submit(p.more(first, values=[value, 0.]))
+    assert outcome.verdict is Verdict.REJECTED and reason in outcome.reason
+    assert p.applied == [(.06, 0.)]
+    assert outcome.sync_token is None and p.holds
+
+
 def test_failed_apply_cannot_create_completion_token():
     def fail(*_):
         raise RuntimeError('controller cannot say whether it applied')

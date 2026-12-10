@@ -530,9 +530,9 @@ def test_locked_control_contract(servo):
     assert d.joint_names == (*[f"fr3_joint{i}" for i in range(1, 8)], "fr3_gripper")
     assert d.lower == pytest.approx((*[q + .01 for q in JOINT_LOWER], 0.0))
     assert d.upper == pytest.approx((*[q - .01 for q in JOINT_UPPER], 1.0))
-    assert d.max_velocity[:7] == pytest.approx([.5] * 7)
+    assert d.max_velocity[:7] == pytest.approx([1.45] * 7)
     assert d.max_velocity[7] >= 20.0 and d.max_delta_per_step[7] == 1.0
-    assert d.max_delta_per_step[:7] == pytest.approx([.9 * .5 / 14] * 7)
+    assert d.max_delta_per_step[:7] == pytest.approx([.1] * 7)
     assert (d.max_hz, d.expected_hz, d.watchdog_ms, d.max_obs_age_ms) == (14.0, 14.0, 500, 500)
     assert [(g.name, g.offset, g.count, g.mode, g.resource, g.unit) for g in d.groups] == [
         ("arm", 0, 7, "joint_position", "arm", "rad"),
@@ -540,7 +540,7 @@ def test_locked_control_contract(servo):
     ]
     assert raw["force_torque"] is None and raw["urdf_ref"] == "model"
     sync = d.sync_chunk
-    assert (sync.max_infer_wait_ms, sync.max_exec_steps, sync.chunk_deadline_ms) == (5000, 20, 15_000)
+    assert (sync.max_infer_wait_ms, sync.max_exec_steps, sync.chunk_deadline_ms) == (5000, 50, 45_000)
     assert sync.max_state_drift == pytest.approx([.03] * 7 + [.05])
     assert sync.ready_topic == f"/franka/{CARD}/sync/ready"
     assert sync.receipt_topic == f"/franka/{CARD}/sync/receipt"
@@ -592,9 +592,9 @@ def test_complete_chunk_dispatches_one_timed_spline_and_ordered_hand_targets(ser
     assert [call[0] for call in servo.arm.calls] == ["TIMED"]
     _, (_, segments, speed, tolerance, timeout), _ = servo.arm.calls[0]
     assert len(segments) == len(goals)
-    assert speed == pytest.approx(.5)
+    assert speed == pytest.approx(1.45)
     assert 0 < tolerance <= math.radians(1)
-    assert 1 <= timeout <= 15
+    assert 1 <= timeout <= 45
     last_end = 0
     boundary = (Q, STILL, STILL)
     descriptor = servo.call("info")["control_interface"]
@@ -713,9 +713,9 @@ def test_rejected_commands_never_move(servo, invalid):
         "non-finite": {"values": list(target(math.nan))},
         "joint-limit": {"values": list(target(5))},
         "wrong-dof": {"dof": 7},
-        "too-many": {"chunk": {"index": 0, "size": 21}},
+        "too-many": {"chunk": {"index": 0, "size": 51}},
         "late": {"chunk_deadline_ms": now - 1},
-        "too-long": {"chunk_deadline_ms": now + 15_001},
+        "too-long": {"chunk_deadline_ms": now + 45_001},
     }[invalid]
     outcome = servo.submit(servo.step(target(.001)) | patch)
     assert not outcome.applied
@@ -947,7 +947,7 @@ def test_partial_chunk_expires_and_never_replays_hardware_commands(servo):
     assert not servo.arm.calls and [call[0] for call in servo.hand.calls] == ["STOP"]
 
 
-@pytest.mark.parametrize("interval", [70, 71])
+@pytest.mark.parametrize("interval", [55, 58])
 def test_clamped_large_step_admits_nominal_chunk_spacing_without_overspeed(servo, interval):
     first = servo.step(target(.001), size=2)
     assert servo.submit(first).applied
@@ -958,9 +958,45 @@ def test_clamped_large_step_admits_nominal_chunk_spacing_without_overspeed(servo
     (kind, (_, segments, speed, *_), _), = servo.arm.calls
     assert kind == "TIMED" and len(segments) == 2
     end, controls = segments[-1]
-    assert 0 < controls[-1][0] - controls[0][0] <= .5 * interval / 1000
+    assert controls[-1][0] - controls[0][0] == pytest.approx(.1)
     assert max(5 * abs(b[0] - a[0]) / (end - segments[0][0])
                for a, b in zip(controls, controls[1:])) <= speed * 1.001
+
+
+def test_fifty_step_jitter_waits_for_full_chunk_and_fresh_dual_feedback(servo):
+    count = 50
+    first = servo.step(target(.099), size=count, chunk_deadline_ms=servo.clock.wall_ms + 45_000)
+    receive = servo.node.subscriptions[INPUT]
+    receive(SimpleNamespace(data=json.dumps(first)))
+    for index in range(1, count):
+        servo.tick(55 + index % 4, arm={}, hand={})
+        assert not servo.arm.calls and not servo.hand.calls and not servo.receipts
+        goal = target(.099 if index % 2 == 0 else 0)
+        message = servo.step(goal, index=index, first=first, size=count)
+        receive(SimpleNamespace(data=json.dumps(message)))
+    (kind, (_, segments, speed, _, timeout), _), = servo.arm.calls
+    assert kind == "TIMED" and speed == 1.45 and len(segments) == count
+    assert segments[-1][0] + 3 <= timeout < 45
+    assert [controls[-1][0] for _, controls in segments] == pytest.approx(
+        [target(.099 if index % 2 == 0 else 0)[0] for index in range(count)])
+    assert not servo.hand.calls and not servo.receipts
+
+    servo.arm_running()
+    assert [call[0] for call in servo.hand.calls] == ["grasp"]
+    for _ in range(math.ceil((segments[-1][0] + 1) / .2)):
+        servo.tick(200, arm={}, hand={})
+    servo.arm.finish()
+    servo.hand.finish()
+    arm = {"q": goal[:7], "robot_mode": 1}
+    hand = {"width": .038, "is_grasped": True}
+    servo.tick(80, arm=arm)
+    assert not servo.receipts  # New arm feedback is insufficient without a new Hand read.
+    servo.tick(80, arm=arm, hand=hand)
+    assert not servo.receipts  # First fresh, converged pair.
+    servo.tick(80, arm=arm, hand=hand)
+    receipt, = servo.receipts
+    assert receipt["status"] == "completed" and receipt["stationary"] is True
+    assert servo.ready[-1]["values"] == pytest.approx([*goal[:7], .525])
 
 
 @pytest.mark.parametrize("endpoint", ["arm", "hand"])

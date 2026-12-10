@@ -27,7 +27,7 @@ JOINT_NAMES = (*ARM_NAMES, "fr3_gripper")
 LOWER = tuple(q + JOINT_MARGIN for q in JOINT_LOWER)
 UPPER = tuple(q - JOINT_MARGIN for q in JOINT_UPPER)
 HZ, WATCHDOG_MS = 14.0, 500
-ARM_SPEED, ARM_TOLERANCE = .5, math.radians(.1)
+ARM_SPEED, ARM_TOLERANCE = 1.45, math.radians(.1)
 HAND_OPEN, HAND_SPEED, HAND_TOLERANCE = .08, .1, .001
 GRASP_ON, GRASP_OFF = .35, .15
 # The native TIMED backend adds a one-second stationary lead and requires
@@ -51,14 +51,13 @@ def build_descriptor(namespace="franka", instance_id="servo"):
                    for name, offset, count in (("arm", 0, 7), ("gripper", 7, 1))],
         "limits": {"lower": [*LOWER, 0.], "upper": [*UPPER, 1.],
                    "max_velocity": [ARM_SPEED] * 7 + [20.],
-                   # Leave margin for fractional milliseconds at the nominal 14 Hz.
-                   "max_delta_per_step": [.9 * ARM_SPEED / HZ] * 7 + [1.]},
+                   "max_delta_per_step": [.1] * 7 + [1.]},
         "rate": {"max_hz": HZ, "expected_hz": HZ, "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
         "force_torque": None, "urdf_ref": "model",
         "sync_chunk": {"schema": SYNC_SCHEMA, "ready_topic": prefix + "/sync/ready",
                        "receipt_topic": prefix + "/sync/receipt", "max_infer_wait_ms": 5000,
-                       "max_state_drift": [.03] * 7 + [.05], "max_exec_steps": 20,
-                       "chunk_deadline_ms": 15000},
+                       "max_state_drift": [.03] * 7 + [.05], "max_exec_steps": 50,
+                       "chunk_deadline_ms": 45_000},
     }
 
 
@@ -386,7 +385,7 @@ class FrankaServoPlugin:
             run.sink = ControlSink(run.descriptor, lambda values, _: run.points.append(values),
                                    on_abort=lambda: self._request_stop(run),
                                    clock=lambda: int(self._mono() * 1000), wall_clock=self._wall_ms,
-                                   require_live_lease=True, require_observation=True)
+                                   require_live_lease=True, require_observation=True, sync_buffered=True)
             if self._ros2 is not None:
                 self._open_ros(key, card, run)
             self._require_enabled(run)
