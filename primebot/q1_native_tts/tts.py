@@ -2,6 +2,8 @@
 import threading
 import uuid
 
+from common.vendor_runtime import action_schema, tool
+
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume"}
 
 
@@ -11,42 +13,31 @@ def failure(code, message, action, **extra):
 
 
 class NativeTtsCard:
-    PREFIX = "tts"
-
     def __init__(self, ros2):
         self.ros2, self._lock, self.node = ros2, threading.Lock(), None
 
     def get_tool(self):
-        return {"name": "tts", "type": "actuator", "multiInstance": False,
-                "description": "Q1 native TTS and speaker volume; speech reports vendor acceptance, not playback completion.",
-                "inputSchema": {"type": "object", "required": ["action"], "x-resource": "mouth",
-                    "properties": {"action": {"type": "string", "enum": list(SERVICES),
-                                                "description": "Action to perform"},
-                                   "text": {"type": "string", "description": "Text to speak"},
-                                   "volume": {"type": "integer", "description": "Volume 0-100",
-                                              "minimum": 0, "maximum": 100}},
-                    "x-action-params": {"speak": {"params": ["text"], "description": "Speak text"},
-                        "get_volume": {"params": [], "description": "Read speaker volume"},
-                        "set_volume": {"params": ["volume"], "description": "Set speaker volume 0-100"}},
-                    "x-hooks": {"on_notify": {"action": "speak"}}}}
+        schema = action_schema({"speak": (["text"], "Speak text"), "get_volume": ([], "Read volume"),
+                                "set_volume": (["volume"], "Set volume 0-100")},
+                               {"text": {"type": "string"}, "volume": {"type": "integer", "minimum": 0, "maximum": 100}})
+        schema.update({"x-resource": "mouth", "x-hooks": {"on_notify": {"action": "speak"}}})
+        return tool("tts", "actuator", "Q1 native speech and volume; speech reports vendor acceptance.", schema)
 
     def start(self):
         with self._lock:
             if self.node:
                 return
             from aimdk_msgs import srv
-            node = None
+            node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
+                                               start_parameter_services=False)
             try:
-                node = self.ros2.rclpy.create_node("q1_native_tts", context=self.ros2.ctx_robot,
-                                                   start_parameter_services=False)
-                kinds = {action: getattr(srv, name) for action, name in SERVICES.items()}
-                clients = {a: node.create_client(kinds[a], "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
+                self._kinds = {action: getattr(srv, name) for action, name in SERVICES.items()}
+                self._clients = {a: node.create_client(self._kinds[a], "/aimdk_5Fmsgs/srv/" + s) for a, s in SERVICES.items()}
                 self.ros2.executor_robot.add_node(node)
-                self._kinds, self.node, self._clients = kinds, node, clients
             except Exception:
-                if node:
-                    node.destroy_node()
+                node.destroy_node()
                 raise
+            self.node = node
 
     def stop(self):
         with self._lock:

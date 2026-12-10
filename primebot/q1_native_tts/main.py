@@ -59,22 +59,17 @@ def run():
         os.environ.update(FASTRTPS_DEFAULT_PROFILES_FILE=profile, FASTDDS_DEFAULT_PROFILES_FILE=profile,
                           ROS_LOCALHOST_ONLY="0")
         ros2 = DualDomainROS2(int(config.get("robot_domain_id", 0)), None)
-        bundle = server = None
-
+        bundle = DriverBundle([NativeTtsCard(ros2)])
         try:
             ros2.start_spin()
-            bundle = DriverBundle([NativeTtsCard(ros2)])
-            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, SERVER_NAME, DRIVER_ID))
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                signal.signal(sig, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
-            bundle.start_all()
-            start_registration(server.server_port, config, DRIVER_ID, advertise_host="127.0.0.1")
-            server.serve_forever()
+            with ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, SERVER_NAME, DRIVER_ID)) as server:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    signal.signal(sig, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+                bundle.start_all()
+                start_registration(port, config, DRIVER_ID, advertise_host="127.0.0.1")
+                server.serve_forever()
         finally:
-            if bundle:
-                bundle.stop_all()
-            if server:
-                server.server_close()
+            bundle.stop_all()
             ros2.shutdown()
 
 
