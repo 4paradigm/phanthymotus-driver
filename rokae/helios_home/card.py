@@ -1,0 +1,410 @@
+"""Home / auto-charge actuator card for the Helios base."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import math
+import os
+import ssl
+import threading
+import time
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from common.vendor_runtime import action_schema, tool
+
+from .store import DockStore
+from .vmr_client import VmrClient, VmrUnavailable
+
+
+def _dock_type(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+        if value in ("0", "1", "2"):
+            return int(value)
+        raise ValueError("dock_type must be 0, 1 or 2")
+    if isinstance(value, bool):
+        raise ValueError("dock_type must be 0, 1 or 2")
+    if isinstance(value, int) and value in (0, 1, 2):
+        return value
+    if isinstance(value, float) and value.is_integer() and int(value) in (0, 1, 2):
+        return int(value)
+    raise ValueError("dock_type must be 0, 1 or 2")
+
+
+class _MarkedActionId(str):
+    response_mark = True
+
+
+class HomeCard:
+    def __init__(self, config, notify=None, charger=None):
+        self.config = config
+        self.charger = charger
+        self.store = DockStore(config.get("db_path", "/var/lib/helios-home/docks.db"))
+        self.client = VmrClient(config)
+        self.notify = notify
+        self.default_dock = str(config.get("default_dock", "home"))
+        self.charge_timeout = float(config.get("charge_timeout_s", 900))
+        self.charge_confirm_timeout = float(config.get("charge_confirm_timeout_s", 30))
+        self.require_charge_confirmation = bool(config.get("require_charge_confirmation", True))
+        self._lock = threading.RLock()
+        self._pool = None
+        self._job = None
+        self._accepting = True
+        self._available = False
+        self._start_error = None
+
+    def get_tool(self):
+        schema = action_schema(
+            {
+                "info": ([], "查看 home 卡功能和安全说明"),
+                "status": ([], "只读查看地图、当前位姿、定位和当前充电点"),
+                "list_docks": ([], "列出当前地图上的充电点"),
+                "register_dock": (["name"], "把机器人当前定位位姿保存为充电点并设为默认"),
+                "set_dock": (["name"], "切换当前地图的默认充电点"),
+                "delete_dock": (["name"], "删除当前地图的充电点，不移动机器人"),
+                "get_dock": ([], "读取当前地图选中的充电点"),
+                "go_home": (["name", "timeout", "dock_type", "confirm_move"],
+                            "导航到充电点并执行 VMR 充电任务"),
+                "cancel": ([], "取消当前回桩充电任务"),
+                "start": ([], "启动 home 卡，不发运动指令"),
+                "stop": ([], "停止 home 卡并取消正在进行的回桩任务"),
+                "set_dock_type": (["dock_type"], "设置 VMR 充电桩对接类型 0/1/2"),
+                "relay": (["state", "confirm_move"], "控制 VMR 充电继电器"),
+                "undock": (["distance_m", "angle_deg", "confirm_move"], "退出充电桩"),
+            },
+            {
+                "name": {"type": "string", "description": "充电点名称，默认 home"},
+                "timeout": {"type": "number", "minimum": 30, "maximum": 1800,
+                            "default": int(self.charge_timeout),
+                            "description": "充电任务超时（秒）"},
+                "dock_type": {"type": "integer", "enum": [0, 1, 2],
+                              "description": "VMR ChargeDockType；不确定时不要填写"},
+                "confirm_move": {"type": "boolean",
+                                 "description": "回桩/退桩/继电器会改变状态，必须手动输入 true"},
+                "state": {"type": "boolean", "description": "继电器 true=开，false=关"},
+                "distance_m": {"type": "number", "minimum": 0.1, "maximum": 1.5,
+                               "default": float(self.config.get("undock_distance_m", 0.4)),
+                               "description": "退桩距离（米）"},
+                "angle_deg": {"type": "number", "default": float(self.config.get("undock_angle_deg", 180)),
+                              "description": "退桩方向角（度），180 通常表示后退"},
+            },
+        )
+        schema["x-resource"] = "base"
+        schema["x-is-dangerous"] = True
+        schema["x-completion"] = {"actions": ["go_home"], "timeout": self.charge_timeout + 60}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
+        schema["x-action-params"] = {
+            "info": {"params": []},
+            "status": {"params": []},
+            "list_docks": {"params": []},
+            "register_dock": {"params": ["name"]},
+            "set_dock": {"params": ["name"]},
+            "delete_dock": {"params": ["name"]},
+            "get_dock": {"params": []},
+            "go_home": {"params": ["name", "timeout", "dock_type", "confirm_move"]},
+            "cancel": {"params": []},
+            "start": {"params": []},
+            "stop": {"params": []},
+            "set_dock_type": {"params": ["dock_type"]},
+            "relay": {"params": ["state", "confirm_move"]},
+            "undock": {"params": ["distance_m", "angle_deg", "confirm_move"]},
+        }
+        return tool(
+            "home",
+            "actuator",
+            "Helios 充电桩管理：保存/选择充电点，调用 VMR 自动回桩充电，只读地图与定位状态。"
+            "回桩依赖底盘地图、定位和 VMR 充电任务；末端 V 型块/雷达对正由底盘完成。",
+            schema,
+        )
+
+    def start(self):
+        with self._lock:
+            old_job = self._job
+            self._job = None
+            if old_job is not None:
+                old_job["cancel"].set()
+            old_pool, self._pool = self._pool, None
+            self._accepting = True
+            self._pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="helios-home")
+        if old_job is not None and old_job.get("job_id"):
+            try:
+                self.client.cancel(old_job["job_id"])
+            except Exception:
+                pass
+        if old_pool is not None:
+            old_pool.shutdown(wait=False, cancel_futures=True)
+        self.client.close()
+        try:
+            self.store.open()
+            self.client.start()
+            self._available = True
+            self._start_error = None
+        except (VmrUnavailable, OSError, RuntimeError) as exc:
+            self._available = False
+            self._start_error = str(exc) or type(exc).__name__
+            print(f"[home] VMR unavailable: {self._start_error}", flush=True)
+        return {"state": "ready" if self._available else "unavailable"}
+
+    def stop(self):
+        with self._lock:
+            self._accepting = False
+            job = self._job
+            self._job = None
+            if job is not None:
+                job["cancel"].set()
+            pool, self._pool = self._pool, None
+        if job is not None and job.get("job_id") and self._available:
+            try:
+                self.client.cancel(job["job_id"])
+            except Exception:
+                pass
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        self.client.close()
+        self.store.close()
+        return {"state": "idle"}
+
+    def dispatch(self, action, args):
+        if action in ("info", "home"):
+            return self.get_tool()
+        if action == "status":
+            return self._status()
+        if action == "start":
+            return self.start()
+        if action == "stop":
+            return self.stop()
+        if action == "list_docks":
+            return self._list_docks()
+        if action == "register_dock":
+            return self._register_dock(args)
+        if action == "set_dock":
+            return self._set_dock(args)
+        if action == "delete_dock":
+            return self._delete_dock(args)
+        if action == "get_dock":
+            return self._get_dock()
+        if action == "set_dock_type":
+            return self._set_dock_type(args)
+        if action == "go_home":
+            return self._go_home(args)
+        if action == "cancel":
+            return self._cancel()
+        if action == "relay":
+            return self._relay(args)
+        if action == "undock":
+            return self._undock(args)
+        raise ValueError(f"unsupported home action: {action}")
+
+    def _require_available(self):
+        if not self._available:
+            raise RuntimeError(self._start_error or "VMR home backend is unavailable")
+
+    def _snapshot(self):
+        self._require_available()
+        return self.client.snapshot()
+
+    def _status(self):
+        try:
+            snapshot = self._snapshot()
+        except Exception as exc:
+            return {"state": "unavailable", "error": str(exc) or type(exc).__name__,
+                    "accepted": self._accepting, "active_job": self._job is not None}
+        map_name = snapshot.get("map_name") or ""
+        dock = self.store.get(map_name) if map_name else None
+        return {
+            "state": "ready" if self._accepting else "stopped",
+            "map_name": map_name,
+            "pose": snapshot.get("pose"),
+            "confidence": snapshot.get("confidence"),
+            "loc_status": snapshot.get("status"),
+            "age_ms": snapshot.get("age_ms"),
+            "dock": dock,
+            "charger": self.charger.snapshot() if self.charger is not None else None,
+            "active_job": self._job is not None,
+        }
+
+    def _map_and_snapshot(self):
+        snapshot = self._snapshot()
+        map_name = snapshot.get("map_name")
+        if not isinstance(map_name, str) or not map_name:
+            raise RuntimeError("VMR has no current map; load a map before using home")
+        return map_name, snapshot
+
+    def _list_docks(self):
+        map_name, _ = self._map_and_snapshot()
+        return {"map_name": map_name, "docks": self.store.list(map_name)}
+
+    def _register_dock(self, args):
+        name = args.get("name", self.default_dock)
+        map_name, snapshot = self._map_and_snapshot()
+        pose = snapshot.get("pose")
+        if not isinstance(pose, dict):
+            raise RuntimeError("no current VMR pose")
+        dock = self.store.upsert(map_name, name, pose["x"], pose["y"], pose["yaw"])
+        return {"state": "saved", "map_name": map_name, "dock": dock}
+
+    def _set_dock(self, args):
+        name = args.get("name", self.default_dock)
+        map_name, _ = self._map_and_snapshot()
+        return {"state": "selected", "map_name": map_name,
+                "dock": self.store.select(map_name, name)}
+
+    def _delete_dock(self, args):
+        name = args.get("name", self.default_dock)
+        map_name, _ = self._map_and_snapshot()
+        deleted = self.store.delete(map_name, name)
+        return {"state": "deleted" if deleted else "not_found",
+                "map_name": map_name, "name": name}
+
+    def _get_dock(self):
+        map_name, _ = self._map_and_snapshot()
+        return {"map_name": map_name, "dock": self.store.get(map_name)}
+
+    def _set_dock_type(self, args):
+        self._require_available()
+        dock_type = _dock_type(args.get("dock_type"))
+        if dock_type is None:
+            raise ValueError("dock_type must be 0, 1 or 2")
+        return {"state": "set", "result": self.client.set_dock_type(dock_type)}
+
+    def _go_home(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for go_home")
+        name = args.get("name", self.default_dock)
+        timeout = args.get("timeout", self.charge_timeout)
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 30 <= timeout <= 1800:
+            raise ValueError("timeout must be between 30 and 1800 seconds")
+        dock_type = _dock_type(args.get("dock_type"))
+        if self.charger is not None:
+            charger = self.charger.snapshot()
+            if charger.get("available") and str(charger.get("motor_enable", "")).lower() not in ("1", "true"):
+                raise RuntimeError(
+                    "chassis motor_enable=0; switch the chassis to auto mode before go_home")
+        map_name, snapshot = self._map_and_snapshot()
+        dock = self.store.get(map_name, name)
+        if dock is None:
+            raise RuntimeError(f"no charging point {name!r} on map {map_name!r}")
+        with self._lock:
+            if not self._accepting:
+                raise RuntimeError("home card is stopped")
+            if self._job is not None:
+                raise RuntimeError("another go_home action is active")
+            job = {
+                "action_id": f"rokae_home_{uuid4().hex}",
+                "cancel": threading.Event(),
+                "job_id": None,
+                "response_sent": threading.Event(),
+                "map_name": map_name,
+                "dock": dock,
+            }
+            self._job = job
+        try:
+            charge_job = self.client.charge(
+                dock["x"], dock["y"], dock["theta"],
+                dock_type=dock_type, timeout=int(timeout),
+            )
+            with self._lock:
+                job["job_id"] = charge_job.job_id
+            self._pool.submit(self._run_job, job, charge_job, int(timeout))
+        except Exception:
+            with self._lock:
+                self._job = None
+            raise
+        return {"state": "running", "action_id": _MarkedActionId(job["action_id"]), "dock": dock}
+
+    def response_sent(self, action_id):
+        with self._lock:
+            job = self._job
+        if job is not None and job["action_id"] == action_id:
+            job["response_sent"].set()
+
+    def _run_job(self, job, charge_job, timeout):
+        status, result = "error", {}
+        try:
+            result = charge_job.wait(timeout + 15)
+            if self.require_charge_confirmation and self.charger is not None:
+                charger_state = self.charger.wait_charging(self.charge_confirm_timeout)
+                result = dict(result or {})
+                result["charger"] = charger_state
+                if not charger_state.get("charge_confirmed"):
+                    raise RuntimeError(
+                        "VMR charge task finished but no charging current was confirmed")
+            status = "completed"
+        except Exception as exc:
+            status = "cancelled" if job["cancel"].is_set() else "error"
+            result = {"error": str(exc) or type(exc).__name__,
+                      "charger": self.charger.snapshot() if self.charger is not None else None}
+        if self.notify is None:
+            job["response_sent"].wait(10)
+        with self._lock:
+            if self._job is job:
+                self._job = None
+        self._deliver(job["action_id"], status, result)
+
+    def _relay(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for relay changes")
+        state = args.get("state")
+        if type(state) is not bool:
+            raise ValueError("state must be boolean")
+        self._require_available()
+        return {"state": "completed", "result": self.client.relay(state)}
+
+    def _undock(self, args):
+        if args.get("confirm_move") is not True:
+            raise ValueError("confirm_move=true is required for undock")
+        distance = args.get("distance_m", self.config.get("undock_distance_m", 0.4))
+        angle = args.get("angle_deg", self.config.get("undock_angle_deg", 180))
+        if (not isinstance(distance, (int, float)) or isinstance(distance, bool)
+                or not 0.1 <= distance <= 1.5):
+            raise ValueError("distance_m must be between 0.1 and 1.5")
+        if not isinstance(angle, (int, float)) or isinstance(angle, bool):
+            raise ValueError("angle_deg must be numeric")
+        self._require_available()
+        return {"state": "completed", "result": self.client.undock(distance, angle)}
+
+    def _cancel(self):
+        with self._lock:
+            job = self._job
+            if job is None:
+                return {"state": "idle", "reason": "no_active_job"}
+            job["cancel"].set()
+            job_id = job["job_id"]
+        if job_id:
+            try:
+                self.client.cancel(job_id)
+            except Exception as exc:
+                return {"state": "cancelling", "error": str(exc) or type(exc).__name__}
+        return {"state": "cancelling", "action_id": job["action_id"]}
+
+    def _deliver(self, action_id, status, result):
+        if self.notify is not None:
+            self.notify(action_id, status, result)
+            return
+        ca = os.environ.get("AGENT_CORE_CA_CERT")
+        if not ca:
+            print(f"[home] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
+            return
+        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        context = ssl.create_default_context(cafile=ca)
+        context.check_hostname = False
+        payload = {"action_id": action_id, "status": status, "result": result,
+                   "tool": "home", "ts": time.time()}
+        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json"}, method="POST")
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=5, context=context) as response:
+                    if 200 <= response.status < 300:
+                        return
+            except Exception:
+                if attempt == 2:
+                    print(f"[home] ACP report failed for {action_id}", flush=True)
+                time.sleep(0.3)

@@ -1,0 +1,19 @@
+mcp_port: 15753
+name: ROKAE Helios-2.1 Home
+vmr_runtime: /opt/vmr-runtime
+sdk_host: 192.168.0.100
+sdk_port: 9003
+db_path: /var/lib/helios-home/docks.db
+default_dock: home
+charge_timeout_s: 900
+charge_confirm_timeout_s: 30
+require_charge_confirmation: true
+charger_state_url: ws://192.168.0.100/ws/AGVInfo
+charger_stale_timeout_s: 3
+charging_current_min_ma: 500
+charging_current_negative: false
+require_on_dock: true
+undock_distance_m: 0.4
+undock_angle_deg: 180
+ros_namespace: rokae_helios
+ros_domain_id: 42

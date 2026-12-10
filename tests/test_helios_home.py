@@ -1,0 +1,251 @@
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from rokae.helios_home import card
+from rokae.helios_home.store import DockStore
+
+
+class FakeJob:
+    def __init__(self, result=None, error=None):
+        self.result = result or {"state": "completed", "charge": True}
+        self.error = error
+        self.job_id = "job-1"
+        self.cancelled = False
+
+    def wait(self, timeout):
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.result
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class FakeClient:
+    def __init__(self, job=None):
+        self.job = job or FakeJob()
+        self.started = False
+        self.charged = None
+        self.cancelled = []
+
+    def start(self):
+        self.started = True
+
+    def close(self):
+        pass
+
+    def snapshot(self):
+        return {
+            "map_name": "helioslab",
+            "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+            "confidence": 0.9,
+            "status": 1,
+            "age_ms": 10,
+        }
+
+    def charge(self, x, y, theta, *, dock_type=None, timeout=900):
+        self.charged = (x, y, theta, dock_type, timeout)
+        return self.job
+
+    def cancel(self, job_id):
+        self.cancelled.append(job_id)
+        return {"cancelled": True}
+
+    def set_dock_type(self, value):
+        return {"dock_type": value}
+
+    def relay(self, state):
+        return {"accepted": True, "relay": state}
+
+    def undock(self, distance_m=0.4, angle_deg=180):
+        return {"undock": {"distance_m": distance_m, "angle_deg": angle_deg}}
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(card, "VmrClient", lambda config: fake)
+    received = []
+    done = threading.Event()
+
+    def notify(action_id, status, result):
+        received.append((action_id, status, result))
+        done.set()
+
+    plugin = card.HomeCard({
+        "db_path": str(tmp_path / "docks.db"),
+        "charge_timeout_s": 120,
+        "default_dock": "home",
+    }, notify=notify)
+    plugin.start()
+    yield plugin, fake, received, done
+    plugin.stop()
+
+
+def test_action_parameter_map_exposes_confirmation(home):
+    plugin, _, _, _ = home
+    schema = plugin.get_tool()["inputSchema"]
+    assert set(schema["x-action-params"]) == {
+        "info", "status", "list_docks", "register_dock", "set_dock",
+        "delete_dock", "get_dock", "go_home", "cancel", "set_dock_type",
+        "relay", "undock", "start", "stop",
+    }
+    assert "confirm_move" in schema["x-action-params"]["go_home"]["params"]
+    assert schema["x-resource"] == "base"
+
+
+def test_register_select_and_list_docks(home):
+    plugin, _, _, _ = home
+    saved = plugin.dispatch("register_dock", {"name": "main"})
+    assert saved["dock"]["x"] == 1.5 and saved["dock"]["y"] == -2.0
+    listed = plugin.dispatch("list_docks", {})
+    assert [d["name"] for d in listed["docks"]] == ["main"]
+    assert listed["docks"][0]["selected"] is True
+    assert plugin.dispatch("get_dock", {})["dock"]["name"] == "main"
+
+
+def test_go_home_requires_confirmation_and_saved_dock(home):
+    plugin, fake, _, _ = home
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("go_home", {"confirm_move": False})
+    with pytest.raises(RuntimeError, match="no charging point"):
+        plugin.dispatch("go_home", {"confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_calls_vmr_and_reports_completion(home):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    result = plugin.dispatch("go_home", {
+        "name": "main", "confirm_move": True, "dock_type": 2, "timeout": 60,
+    })
+    assert result["state"] == "running"
+    assert done.wait(3)
+    assert fake.charged == (1.5, -2.0, 0.3, 2, 60)
+    assert received[-1][1] == "completed"
+    assert plugin.dispatch("status", {})["active_job"] is False
+
+
+def test_cancel_active_go_home(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.job = FakeJob(error="cancelled")
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    reply = plugin.dispatch("cancel", {})
+    assert reply["state"] in ("cancelling", "idle")
+    assert fake.cancelled == ["job-1"] or reply["state"] == "idle"
+
+
+def test_delete_dock_and_set_dock_type(home):
+    plugin, _, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    assert plugin.dispatch("delete_dock", {"name": "main"})["state"] == "deleted"
+    assert plugin.dispatch("get_dock", {})["dock"] is None
+    assert plugin.dispatch("set_dock_type", {"dock_type": 1})["state"] == "set"
+
+
+def test_relay_and_undock_require_confirmation(home):
+    plugin, fake, _, _ = home
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("relay", {"state": True})
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("undock", {})
+    assert plugin.dispatch("relay", {"state": True, "confirm_move": True})["state"] == "completed"
+    result = plugin.dispatch("undock", {
+        "distance_m": 0.3, "angle_deg": 180, "confirm_move": True,
+    })
+    assert result["state"] == "completed"
+
+
+def test_store_is_map_scoped(tmp_path):
+    store = DockStore(tmp_path / "docks.db")
+    store.open()
+    try:
+        store.upsert("map-a", "home", 1, 2, 0.1)
+        store.upsert("map-b", "home", 3, 4, 0.2)
+        assert store.get("map-a")["x"] == 1
+        assert store.get("map-b")["x"] == 3
+        assert store.list("map-a")[0]["selected"] is True
+    finally:
+        store.close()
+
+
+def test_charger_frame_accepts_numeric_strings_and_marks_docked():
+    from rokae.helios_home import charger
+    from rokae.helios_home.chassis_battery_pb2 import UiDatagram
+    import json
+
+    message = UiDatagram()
+    message.robot_base.data_pool = json.dumps({
+        "battery/current": "-7200.0",
+        "battery/voltage": "50420",
+        "charge_arrive": "1",
+        "multi_battery_info": json.dumps([{"id": "1", "soc": 32.0}]),
+        "battery/charge_num": "21",
+    })
+    reading = charger.parse_frame(message.SerializeToString())
+    assert reading["current_ma"] == -7200.0
+    assert reading["voltage_v"] == 50.42
+    assert reading["on_dock"] is True
+    assert reading["soc_pct"] == 32.0
+
+    reader = charger.ChargerReader({"charging_current_min_ma": 500})
+    reader._latest = {**reading, "_received_at": __import__("time").monotonic()}
+    status = reader.snapshot()
+    assert status["available"] is True
+    assert status["charging"] is False
+    reader._latest["current_ma"] = 1000.0
+    assert reader.snapshot()["charging"] is True
+
+
+def test_lifecycle_start_stop_dispatches(home):
+    plugin, fake, _, _ = home
+    assert plugin.dispatch("start", {})["state"] in ("ready", "unavailable")
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+
+
+@pytest.mark.parametrize("raw,expected", [(None, None), ("", None), ("0", 0),
+                                          ("1", 1), (2, 2), (0.0, 0)])
+def test_dock_type_is_optional_and_accepts_ui_strings(home, raw, expected):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    args = {"name": "main", "confirm_move": True, "timeout": 60}
+    if raw is not None:
+        args["dock_type"] = raw
+    plugin.dispatch("go_home", args)
+    assert fake.charged[3] == expected
+
+
+@pytest.mark.parametrize("raw", ["3", 3, True, "x"])
+def test_invalid_dock_type_is_rejected(home, raw):
+    plugin, _, _, _ = home
+    with pytest.raises(ValueError, match="dock_type"):
+        plugin.dispatch("go_home", {"dock_type": raw, "confirm_move": True})
+
+
+def test_go_home_action_id_is_marked_and_completion_waits_for_response(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    delivered = []
+    done = threading.Event()
+    plugin.notify = None
+    plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), done.set())
+    reply = plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    action_id = reply["action_id"]
+    assert getattr(type(action_id), "response_mark", False) is True
+    assert not done.wait(0.1)
+    plugin.response_sent(str(action_id))
+    assert done.wait(3)
+    assert delivered[0][0] == str(action_id)
+    assert delivered[0][1] == "completed"
+
+def test_restart_clears_stale_job(home):
+    plugin, fake, _, _ = home
+    plugin._job = {"action_id": "old", "job_id": "job-1",
+                   "cancel": threading.Event(), "response_sent": threading.Event()}
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert plugin._job is None
+    assert plugin.dispatch("start", {})["state"] in ("ready", "unavailable")
+    assert plugin._job is None
