@@ -297,6 +297,27 @@ class ManualPlayTests(ArbiterCase):
         arbiter.manual_play("/emo/manual", 15, 2)
         self.assertEqual(self.screen.calls, [("show", "/emo/manual", 15, 2)])
 
+    def test_bad_repeat_types_rejected_before_screen(self):
+        # PR #716 评审：int() 会把 -0.5 截成 0（变成循环）、把 True 当成 1。
+        arbiter = self.make()
+        for bad in (-0.5, 0.5, True, False, "-1", "1.5", "abc", None, [1]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                arbiter.manual_play("/emo/manual", None, bad)
+        with self.assertRaises(ValueError):
+            arbiter.manual_play("/emo/manual", -3, 1)
+        with self.assertRaises(ValueError):
+            arbiter.manual_play("/emo/manual", True, 1)
+        self.assertEqual(self.screen.calls, [])
+
+    def test_integer_like_repeat_accepted(self):
+        # JSON 整数、整数值浮点（1.0）、纯数字字符串（"2"）都按整数处理。
+        arbiter = self.make()
+        arbiter.manual_play("/emo/a", None, 1.0)
+        arbiter.manual_play("/emo/b", "7", "2")
+        arbiter.manual_play("/emo/c", None, 0)
+        self.assertEqual(self.screen.calls, [("show", "/emo/a", None, 1), ("show", "/emo/b", 7, 2),
+                                             ("show", "/emo/c", None, 0)])
+
     def test_negative_repeat_rejected_before_screen(self):
         arbiter = self.make()
         with self.assertRaises(ValueError):

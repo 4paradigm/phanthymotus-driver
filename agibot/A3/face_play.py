@@ -27,6 +27,24 @@ PRIORITY = 440
 ROBOT_LOOP_REPEAT = -1
 
 
+def non_negative_int(value, name: str) -> int:
+    """把参数转成非负整数；小数、负数、布尔值都拒绝（``int()`` 会把 -0.5 截成 0、
+    把 True 当成 1）。接受 JSON 整数、整数值的浮点数（1.0）和纯数字字符串（"1"）。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    if number < 0:
+        raise ValueError(f"{name} 必须是非负整数，收到 {value!r}")
+    return number
+
+
 class SkillPilotFaceScreen:
     """face screen 的生产 adapter：MDU :52893 ``PlayEmoticon`` / ``StopEmoticon``。
 
@@ -253,9 +271,8 @@ class FaceArbiter:
 
     def manual_play(self, e_path: str, e_id: int | None = None, repeat: int = 1) -> dict:
         """手动播放（skill 调 ``play``），之后状态钩子让路。``repeat=0`` 为循环。"""
-        repeat = int(repeat)
-        if repeat < 0:
-            raise ValueError("repeat 必须是非负整数")
+        repeat = non_negative_int(repeat, "repeat")
+        e_id = None if e_id is None else non_negative_int(e_id, "e_id")
         with self._lock:
             result = self._screen.show(e_path, e_id, repeat)
             self._manual_until = self._clock() + self.manual_hold_sec * max(repeat, 1)

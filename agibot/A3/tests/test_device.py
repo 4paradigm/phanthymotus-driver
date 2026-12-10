@@ -5924,6 +5924,12 @@ class FacePlayWiringTests(unittest.TestCase):
             face.dispatch("play", {})
         with self.assertRaises(ValueError):
             face.dispatch("play", {"e_path": "/emo/manual", "repeat": -1})
+        # PR #716 评审：小数和布尔值不能被 int() 悄悄截断（-0.5 会变成循环）。
+        for bad in (-0.5, 0.5, True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                face.dispatch("play", {"e_path": "/emo/manual", "repeat": bad})
+        with self.assertRaises(ValueError):
+            face.dispatch("play", {"e_path": "/emo/manual", "e_id": 1.5})
         self.assertEqual(transport.calls, [])
         face.dispatch("play", {"e_id": 15})  # ID-only 播放
         ((_, by_id),) = self._emoticon_calls(transport)

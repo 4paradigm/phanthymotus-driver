@@ -5293,8 +5293,8 @@ class FacePlayPlugin:
                                   for e in emoticons],
                     "resources": resources}
         if action == "play":
-            repeat = int(args.get("repeat", 1))
-            _require(repeat >= 0, "repeat 必须是非负整数")
+            from face_play import non_negative_int
+            repeat = non_negative_int(args.get("repeat", 1), "repeat")
             expression = str(args.get("expression") or "").strip()
             if expression:
                 # 下拉选的 ID：现查表情库（顺便刷新下拉缓存），查不到就拒绝。
@@ -5307,7 +5307,7 @@ class FacePlayPlugin:
                 e_path = args.get("e_path", "")
                 e_id = args.get("e_id")
                 _require(e_path or e_id is not None, "需要 expression，或 e_path / e_id")
-                e_id = None if e_id is None else int(e_id)
+                e_id = None if e_id is None else non_negative_int(e_id, "e_id")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
