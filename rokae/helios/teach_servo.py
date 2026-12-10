@@ -102,7 +102,7 @@ def decode_reply(method, fmt, data):
     return struct.unpack_from(fmt, data)
 
 
-def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml"), *, reply_stream=None):
+def serve(client, wire, part, params_path=Path("/opt/helios-inex-config/robot/motion_params.yaml"), *, reply_stream=None):
     def rpc(method, fmt, *args):
         rc, data = client.call_rpc(method, struct.pack(fmt, *args), 1000)
         if rc != 0:
@@ -191,7 +191,7 @@ if __name__ == "__main__":
     try:
         part = int(sys.argv[1])
         os.environ["INEX_CONNECT"] = f"tcp/{sys.argv[2]}:7447"
-        os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-machine-id").read_text().strip()
+        os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-inex-config/machine_id").read_text().strip()
         from inex import Client
         import robot_wire
         serve(Client(), robot_wire, part, reply_stream=reply_stream)

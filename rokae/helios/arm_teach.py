@@ -43,7 +43,7 @@ def core_tls_context(endpoint):
     core = urlsplit(endpoint)
     if core.scheme != "https" or not core.hostname:
         raise ValueError("AGENT_CORE_URL 必须是 HTTPS 地址")
-    cert = os.environ.get("AGENT_CORE_CA_CERT", "/opt/helios-core-cert.pem")
+    cert = os.environ.get("AGENT_CORE_CA_CERT", "/run/helios-core-ca/cert.pem")
     context = ssl.create_default_context(cafile=cert)
     # Core uses its mounted self-signed certificate across deployment aliases.
     # Keep CERT_REQUIRED with that trust file; its CN does not identify the URL host.

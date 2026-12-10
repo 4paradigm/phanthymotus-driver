@@ -19,6 +19,8 @@ from .camera import HeliosCamera
 from .depth import create_depth_card
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
+from .joint_move import HeliosJointMove, TOOL_NAME
+from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 
 
@@ -36,6 +38,9 @@ def main():
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
+    arm_control = None
+    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
+        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -43,6 +48,7 @@ def main():
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
+               HeliosJointMove(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -62,7 +68,16 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] joints/battery/camera/depth/imu/odometry/relative-move/point2point_teach/trajectory_teach MCP listening on 127.0.0.1:{port}", flush=True)
+        motion = "disabled" if arm_control is None else ("native-sdk" if arm_control.native else "websocket")
+        if arm_control is not None:
+            missing = arm_control.motion_artifacts()
+            if missing:
+                # Not fatal: a host without the vendor artefacts still serves
+                # joints, cameras, depth and odometry.
+                print(f"[helios] {TOOL_NAME} unavailable, host artefacts missing: "
+                      f"{', '.join(missing)}", flush=True)
+        print(f"[helios] MCP listening on 127.0.0.1:{port}; {TOOL_NAME} enabled={arm_control is not None}; "
+              f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
         bundle.stop_all()
