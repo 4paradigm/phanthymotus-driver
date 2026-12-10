@@ -18,6 +18,70 @@ def test_conversion():
         assert out["cellular_registered"] is None
 
 class CardTest(unittest.TestCase):
+    def setUp(self):
+        publisher = patch("optional_query.json_publisher", return_value=lambda sample: None)
+        publisher.start()
+        self.addCleanup(publisher.stop)
+
+    def test_stream_rates_and_counter_reset(self):
+        from network_status import NetworkMetrics
+        def frame(rx, tx, index=1, carrier=1):
+            return {"interfaces": {"eth0": {"rx_bytes": rx, "tx_bytes": tx,
+                    "ifindex": index, "carrier": carrier}}, "default_ipv4_routes": []}
+        with patch("network_status.snapshot", side_effect=[
+            frame(100, 200), frame(300, 250), frame(10, 20), frame(30, 40, 2),
+            frame(50, 60, 2, 0), frame(70, 80, 2, 1)]), patch(
+                "network_status.time.monotonic", side_effect=[1, 3, 4, 5, 6, 7]):
+            metrics = NetworkMetrics()
+            self.assertIsNone(metrics.snapshot()["interfaces"]["eth0"]["rx_rate_bps"])
+            iface = metrics.snapshot()["interfaces"]["eth0"]
+            self.assertEqual(800, iface["rx_rate_bps"])
+            self.assertEqual(200, iface["tx_rate_bps"])
+            for _ in range(4):
+                self.assertIsNone(metrics.snapshot()["interfaces"]["eth0"]["rx_rate_bps"])
+
+    def test_real_stream_contract(self):
+        import threading
+        from common.vendor_runtime import DriverBundle
+        samples = []
+        published = threading.Event()
+        def publish(sample):
+            samples.append(sample)
+            if len(samples) >= 2:
+                published.set()
+        frame = {"interfaces": {"eth0": {"rx_bytes": 100, "tx_bytes": 200}},
+                 "default_ipv4_routes": [{"gateway": "10.0.0.1"}]}
+        with patch("network_status.snapshot", return_value=frame), patch(
+                "optional_query.json_publisher", return_value=publish), patch(
+                "network_status.subprocess.run") as ping:
+            card = build(None, "test", {"enabled": True, "frequency_hz": 10,
+                                       "probe_default_gateway": True})
+            bundle = DriverBundle([card])
+            self.addCleanup(bundle.stop_all)
+            bundle.start_all()
+            self.assertFalse(published.wait(.15))
+            self.assertEqual([], samples)
+            self.assertEqual([{"topic": "/test/lynx_m20/network_status", "format": "data/json"}],
+                             card.get_tool()["topic_out"])
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            self.assertTrue(published.wait(2))
+            self.assertEqual(0, samples[-1]["interfaces"]["eth0"]["rx_rate_bps"])
+            self.assertTrue(card.dispatch("info", {})["running"])
+            self.assertEqual("idle", card.dispatch("stop", {})["state"])
+            count = len(samples)
+            published.clear()
+            self.assertFalse(published.wait(.25))
+            self.assertEqual(count, len(samples))
+            ping.assert_not_called()
+            ping.return_value.returncode = 0
+            ping.return_value.stdout = "time=0.5 ms"
+            result = card.dispatch("query", {})
+            self.assertEqual("ready", result["state"])
+            self.assertIsNone(result["interfaces"]["eth0"]["rx_rate_bps"])
+            self.assertEqual(0.5, result["gateway_rtt_ms"])
+            ping.assert_called_once()
+
     def test_conversion(self):test_conversion()
     def test_registration(self):
         self.assertIn('from network_status import build', (DRIVER/"device.py").read_text(encoding="utf-8"))
@@ -30,6 +94,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual("network_status", type(card).PREFIX)
         self.assertEqual(card.PREFIX, card.get_tool()["name"])
         self.assertEqual("running", card.dispatch("start", {})["state"])
+        self.addCleanup(card.stop)
         with patch("network_status.snapshot", return_value={"default_ipv4_routes": [{"gateway": "10.0.0.1"}]}), patch("network_status.subprocess.run") as ping:
             self.assertEqual("ready", card.dispatch("query", {})["state"])
             ping.assert_not_called()
