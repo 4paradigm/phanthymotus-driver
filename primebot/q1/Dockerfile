@@ -13,7 +13,7 @@ ARG ICEORYX_VERSION
 ARG ICEORYX_COMMIT=c616c3bd0f4147af6d5b33e89f66136da50d7902
 ARG ICEORYX_SHA256=9ad711fd38aae47dd49ee5c0c18266bb8ba2fc4170e493f50fbf128f8788ff3a
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl libacl1-dev build-essential cmake pulseaudio-utils \
+      ca-certificates curl libacl1-dev build-essential cmake \
       python3-colcon-common-extensions python3-yaml \
       ros-humble-rosidl-default-generators ros-humble-nav-msgs \
       ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
