@@ -116,6 +116,30 @@ def _positive_float(name, default):
     return value if value > 0 else default
 
 
+def _configured_pairing(allowed_device_id, pairing_secret):
+    return bool(
+        (isinstance(allowed_device_id, str) and allowed_device_id.strip())
+        or (isinstance(pairing_secret, str) and pairing_secret.strip()))
+
+
+def build_source_authenticator(*, resolved_mode, allowed_device_id,
+                               pairing_secret):
+    """按同步后的模式与配置构造来源准入器。
+
+    - live：fail-closed，始终构造准入器；未配置配对源/密钥时 admit 仍会拒绝，
+      未认证帧不得进入转发链路。
+    - shadow：只算不发，仅在显式配置了白名单或密钥时才挂准入；缺省返回 None，
+      避免默认 shadow 配置把本地验证帧在调 MCP 前就挡掉。
+    """
+    if resolved_mode == "live" or _configured_pairing(
+            allowed_device_id, pairing_secret):
+        return SourceAuthenticator(
+            allowed_device_id=allowed_device_id,
+            pairing_secret=pairing_secret,
+            require_signature=resolved_mode == "live")
+    return None
+
+
 def _wait_for_mcp_sync(forwarder, *, timeout_s=30.0, poll_s=0.5):
     """并发启动时等待 MCP server 就绪后再同步模式。
 
@@ -221,6 +245,10 @@ class TeleopForwarder:
         self._input_identity = None
         self._input_sequence = -1
         self._handled_requests = {}
+
+    def set_source_auth(self, authenticator):
+        """模式同步后再挂载准入器（准入策略依赖解析出的 live/shadow）。"""
+        self._source_auth = authenticator
 
     def sync_mode(self):
         """以卡片 config 的 mode 为唯一真相源，显式覆盖值不一致则拒绝。"""
@@ -432,24 +460,25 @@ def main() -> None:
         explicit_mode = explicit_mode.strip().lower()
 
     # 配对源准入：白名单 + （live）HMAC 签名；设备 id 从 config.yaml 读取、
-    # 环境变量可覆盖，密钥经环境注入、不走 DDS
+    # 环境变量可覆盖，密钥经环境注入、不走 DDS。
+    # 准入策略依赖解析出的 live/shadow，因此先同步模式，再构造并挂载准入器。
     allowed_device_id = resolve_allowed_device_id()
     pairing_secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
-    authenticator = SourceAuthenticator(
-        allowed_device_id=allowed_device_id,
-        pairing_secret=pairing_secret,
-        require_signature=explicit_mode == "live")
 
     rclpy.init()
     node = Node("q5_teleop_bridge")
     mcp_client = McpClient(driver_url)
     forwarder = TeleopForwarder(
-        mcp_client, explicit_mode=explicit_mode, source_auth=authenticator)
+        mcp_client, explicit_mode=explicit_mode, source_auth=None)
     # 以卡片 config 为唯一真相源同步模式；不一致直接退出，不进入运行态。
     # 启动竞态下等待 MCP server 就绪，连接类错误退避重试。
     resolved_mode = _wait_for_mcp_sync(forwarder)
-    # live 强制 HMAC 签名；shadow 只算不发，不强制签名以便先验证业务链路。
-    authenticator.require_signature = resolved_mode == "live"
+    # live fail-closed 始终挂准入；shadow 缺省不挂，配置了白名单/密钥才校验。
+    authenticator = build_source_authenticator(
+        resolved_mode=resolved_mode,
+        allowed_device_id=allowed_device_id,
+        pairing_secret=pairing_secret)
+    forwarder.set_source_auth(authenticator)
     state_publisher = node.create_publisher(String, state_topic, 16)
 
     poller = InfoPoller(mcp_client, 1.0 / feedback_hz)

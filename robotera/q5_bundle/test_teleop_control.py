@@ -28,6 +28,7 @@ from q5_teleop_bridge import (  # noqa: E402
     TeleopForwarder,
     _allowed_from_dict,
     _wait_for_mcp_sync,
+    build_source_authenticator,
     resolve_allowed_device_id,
 )
 from source_auth import SourceAuthenticator, sign_frame  # noqa: E402
@@ -872,6 +873,54 @@ def t_bridge_auto_calibrate_debounced():
     assert not fwd.calibrated
 
 
+# 默认未配置的 shadow：不挂准入器，本地验证帧直达卡片，不被未配置准入挡掉
+def t_bridge_shadow_unconfigured_passes():
+    # 走真实默认配置解析路径：无环境变量、config 不存在/无 yaml → None。
+    allowed = resolve_allowed_device_id(config_path="/nonexistent-path", env={})
+    auth = build_source_authenticator(
+        resolved_mode="shadow", allowed_device_id=allowed, pairing_secret=None)
+    assert auth is None
+    mcp = MockMcp()
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock, source_auth=auth)
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    actions = [a for _, a in mcp.calls]
+    assert "start" in actions and "calibrate" in actions
+
+
+# live 即便未配置也构造 fail-closed 准入器，未配对帧在调 MCP 前被拒
+def t_bridge_live_unconfigured_fail_closed():
+    auth = build_source_authenticator(
+        resolved_mode="live", allowed_device_id=None, pairing_secret=None)
+    assert auth is not None
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live", clock_id="boot-1",
+                          clock=fake_clock, source_auth=auth)
+    try:
+        fwd.handle_message(make_frame(1, 1_000_000_000))
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert mcp.calls == []
+
+
+# shadow 显式配置了白名单：仍挂准入，外来源被拒
+def t_bridge_shadow_configured_attaches_auth():
+    auth = build_source_authenticator(
+        resolved_mode="shadow", allowed_device_id=PAIRED_DEVICE,
+        pairing_secret=None)
+    assert auth is not None
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock, source_auth=auth)
+    bad = make_frame(1, 1_000_000_000)
+    bad["device_id"] = "attacker"
+    try:
+        fwd.handle_message(bad)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert mcp.calls == []
+
+
 class _FlakyForwarder:
     def __init__(self, fails):
         self.calls = 0
@@ -940,6 +989,9 @@ CASES = [
     ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
     ("异步校准不被误判 rejected", t_bridge_async_calibrate_not_rejected),
     ("自动校准进行中不重复触发", t_bridge_auto_calibrate_debounced),
+    ("默认 shadow 未配置不挂准入", t_bridge_shadow_unconfigured_passes),
+    ("live 未配置仍 fail-closed", t_bridge_live_unconfigured_fail_closed),
+    ("shadow 配白名单仍校验来源", t_bridge_shadow_configured_attaches_auth),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

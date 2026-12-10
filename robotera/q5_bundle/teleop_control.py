@@ -42,9 +42,13 @@ MAX_ITER = 80
 DAMPING = 5e-2
 EPS = 1e-6
 HOME = (0.0, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0)  # 弯肘非奇异锚点构型
-WATCHDOG_MS = 300
-LIVE_TTL_MS = 300
-MAX_OBS_AGE_MS = 300
+# 安全时间常量（ms）。期望遥操帧周期约 33ms（expected_hz=30，见 descriptor），
+# 300ms ≈ 9 个帧周期：覆盖一次 DDS 排队抖动 + 连续若干次丢帧的窗口，又把断链后
+# 手臂继续跟随旧指令的时长限制在 0.3s 内。三者取同一档位，避免看门狗/新鲜度/命令
+# 存活窗口错位。真机 shadow/live 标定出实际断链停机时间与排队分布后，再据此收紧。
+WATCHDOG_MS = 300       # 看门狗：连续无新鲜帧超过该时长即安全停止/hold
+LIVE_TTL_MS = 300      # 下发命令在 ControlSink 内的存活时间，超时视为陈旧指令
+MAX_OBS_AGE_MS = 300   # 观测新鲜度上限：帧观测年龄超过该值直接拒绝下发
 MAX_STEP_RAD = 0.05
 MAX_VELOCITY_RADPS = 1.0
 
