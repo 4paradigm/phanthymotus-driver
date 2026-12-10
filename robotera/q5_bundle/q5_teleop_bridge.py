@@ -116,6 +116,22 @@ def _positive_float(name, default):
     return value if value > 0 else default
 
 
+def _wait_for_mcp_sync(forwarder, *, timeout_s=30.0, poll_s=0.5):
+    """并发启动时等待 MCP server 就绪后再同步模式。
+
+    仅对连接类错误（未监听/拒绝连接）退避重试；应用层、配置类错误立即抛出，
+    不拖延启动。吸收 bridge 与 main.py 同时启动的竞态窗口。
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return forwarder.sync_mode()
+        except (urllib.error.URLError, OSError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(poll_s)
+
+
 class McpClient:
     """只走 tools/call 的最小 JSON-RPC 客户端，目标卡由调用方白名单约束。"""
 
@@ -244,6 +260,8 @@ class TeleopForwarder:
                 now_ns=self.clock(),
                 instance_id=self._instance_id,
             )
+            # 先认证：未配对/未签名帧被拒时不得绑定实例或推进代次/序列号。
+            self._check_source(frame)
             self._bind_instance(frame)
             identity = self._identity(frame)
             old = self._input_identity
@@ -253,17 +271,20 @@ class TeleopForwarder:
             duplicate = identity == old and frame["sequence"] <= self._input_sequence
             self._input_identity = identity
             self._input_sequence = frame["sequence"]
-            self._check_source(frame)
             return frame, duplicate
         if kind == "operation":
-            instance_id = self._bind_instance(value)
+            candidate = canonical_instance(value["instance_id"])
+            if self._instance_id is not None and candidate != self._instance_id:
+                raise ValueError("input_binding_mismatch")
             operation = validate_operation(
                 value,
-                instance_id=instance_id,
+                instance_id=candidate,
                 clock_id=self.clock_id,
                 now_ns=self.clock(),
             )
+            # 先认证：未配对/未签名 operation 不得绑定实例或进入去重状态。
             self._check_source(operation)
+            self._instance_id = candidate
             return operation, False
         raise ValueError("unsupported_kind")
 
@@ -388,8 +409,9 @@ def main() -> None:
     mcp_client = McpClient(driver_url)
     forwarder = TeleopForwarder(
         mcp_client, explicit_mode=explicit_mode, source_auth=authenticator)
-    # 以卡片 config 为唯一真相源同步模式，不一致直接退出，不进入运行态。
-    resolved_mode = forwarder.sync_mode()
+    # 以卡片 config 为唯一真相源同步模式；不一致直接退出，不进入运行态。
+    # 启动竞态下等待 MCP server 就绪，连接类错误退避重试。
+    resolved_mode = _wait_for_mcp_sync(forwarder)
     # live 强制 HMAC 签名；shadow 只算不发，不强制签名以便先验证业务链路。
     authenticator.require_signature = resolved_mode == "live"
     state_publisher = node.create_publisher(String, state_topic, 16)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import urllib.error
 
 import numpy as np
 
@@ -25,6 +26,7 @@ from common.teleop_contract import COMMAND_SCHEMA, TRACKING_FRAME  # noqa: E402
 from q5_teleop_bridge import (  # noqa: E402
     TeleopForwarder,
     _allowed_from_dict,
+    _wait_for_mcp_sync,
     resolve_allowed_device_id,
 )
 from source_auth import SourceAuthenticator, sign_frame  # noqa: E402
@@ -540,6 +542,70 @@ def t_resolve_from_yaml():
             sys.modules["yaml"] = saved
 
 
+# 未认证 input 被拒后不得绑定实例或推进代次，合法帧随后仍能接入
+def t_rejected_input_does_not_bind():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(
+        mcp, clock_id="boot-1", clock=fake_clock, source_auth=auth)
+    bad = make_frame(1, 1_000_000_000)
+    bad["device_id"] = "attacker"
+    try:
+        fwd.handle_message(bad)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert fwd._instance_id is None and fwd._input_identity is None
+    good = make_frame(1, 1_000_000_000)
+    good["device_id"] = PAIRED_DEVICE
+    fwd.handle_message(good)
+    assert fwd._instance_id is not None
+
+
+# 未认证 operation 被拒后不得绑定实例，合法 operation 随后仍能接入
+def t_rejected_operation_does_not_bind():
+    auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=False)
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(
+        mcp, explicit_mode="live", clock_id="boot-1",
+        clock=fake_clock, source_auth=auth)
+    bad = make_operation("begin", 1_000_000_000, "req-bad")
+    bad["device_id"] = "attacker"
+    try:
+        fwd.handle_message(bad)
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert fwd._instance_id is None
+    good = make_operation("begin", 1_000_000_000, "req-good")
+    good["device_id"] = PAIRED_DEVICE
+    fwd.handle_message(good)
+    assert fwd._instance_id is not None
+
+
+class _FlakyForwarder:
+    def __init__(self, fails):
+        self.calls = 0
+        self._fails = fails
+
+    def sync_mode(self):
+        self.calls += 1
+        if self.calls <= self._fails:
+            raise urllib.error.URLError("connection refused")
+        return "shadow"
+
+
+# MCP 启动未就绪时退避重试，恢复后完成模式同步
+def t_mcp_retry_recovers():
+    fwd = _FlakyForwarder(fails=2)
+    assert _wait_for_mcp_sync(fwd, poll_s=0.0) == "shadow"
+    assert fwd.calls == 3
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -573,6 +639,9 @@ CASES = [
     ("config 提取配对设备", t_config_dict_extract),
     ("环境变量优先于配置", t_env_overrides_config),
     ("config.yaml 回退读取", t_resolve_from_yaml),
+    ("未认证 input 不绑定", t_rejected_input_does_not_bind),
+    ("未认证 operation 不绑定", t_rejected_operation_does_not_bind),
+    ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 
 for name, fn in CASES:
