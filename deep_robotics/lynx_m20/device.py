@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import threading
 import time
+from array import array
 
 from basic_server import BasicServerClient
 from camera import M20CameraPlugin
@@ -30,13 +32,83 @@ def _native_report_items(report):
     return items if isinstance(items, dict) and items else None
 
 
+def _pointcloud_field(msg, field):
+    import numpy as np
+
+    if (min(msg.width, msg.height, msg.point_step) <= 0
+            or msg.row_step < msg.width * msg.point_step or len(msg.data) < msg.height * msg.row_step):
+        raise ValueError("invalid PointCloud2 layout")
+    endian = ">" if msg.is_bigendian else "<"
+    if field is None or field.count != 1 or field.datatype not in (7, 8):
+        raise ValueError("invalid PointCloud2 field")
+    dtype = np.dtype(endian + {7: "f4", 8: "f8"}[field.datatype])
+    if not 0 <= field.offset <= msg.point_step - dtype.itemsize:
+        raise ValueError("invalid PointCloud2 field offset")
+    return np.ndarray((msg.height, msg.width), dtype, msg.data, field.offset,
+                      (msg.row_step, msg.point_step)).ravel()
+
+
+def pack_lidar_cloud(msg, cutoff, captured):
+    import numpy as np
+
+    fields = {field.name: field for field in msg.fields}
+    xyz = np.column_stack([_pointcloud_field(msg, fields.get(axis)) for axis in "xyz"])
+    valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
+    if cutoff is not None:
+        valid &= captured >= cutoff
+    xyz = xyz[valid]
+    count = min(len(xyz), 10000)
+    if not count:
+        raise ValueError("PointCloud2 has no valid XYZ points")
+    xyz = xyz[np.arange(count) * len(xyz) // count]
+    return struct.pack("<II", 12, count) + xyz.astype("<f4", copy=False).tobytes()
+
+
+def select_lidar_scans(publish):
+    import numpy as np
+
+    last_pair = time.monotonic()
+    last_stamp, last_at = 0.0, float("-inf")
+
+    def receive(msg):
+        nonlocal last_pair, last_stamp, last_at
+        received = time.monotonic()
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp and stamp <= last_stamp + 0.005 and received - last_at < 3:
+            return
+        captured = cutoff = None
+        field = next((field for field in msg.fields if field.name == "timestamp" and field.datatype == 8), None)
+        if field is not None:
+            try:
+                captured = _pointcloud_field(msg, field)
+            except ValueError:
+                pass
+            else:
+                # Both sensors may be packed in time order or as overlapping sweeps.
+                latest = np.fmax.reduce(captured, initial=-np.inf)
+                earliest = np.fmin.reduce(captured, initial=np.inf)
+                two_sweeps = 0.15 < latest - earliest < 0.25
+                overlapping = (captured[1:] < captured[:-1] - 0.025).any()
+                if overlapping or two_sweeps:
+                    last_pair = received
+                    if overlapping and two_sweeps:
+                        cutoff = latest - 0.1
+                elif received - last_pair < 1:
+                    return
+        if publish(msg, cutoff, captured):
+            last_stamp, last_at = stamp, received
+
+    return receive
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
-        from std_msgs.msg import String
+        from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -106,6 +178,24 @@ class M20Nodes:
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
+            if self.is_pro and key == "lidar":
+                publisher = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
+
+                def publish_cloud(msg, cutoff, captured):
+                    try:
+                        packet = pack_lidar_cloud(msg, cutoff, captured)
+                    except ValueError as exc:
+                        self.robot.get_logger().warning(str(exc), throttle_duration_sec=5.0)
+                        return False
+                    publisher.publish(UInt8MultiArray(data=array("B", packet)))
+                    with self.lock:
+                        self.values["lidar"] = {"received": True, "frame_id": msg.header.frame_id, "timestamp": time.time()}
+                    return True
+
+                self.robot.create_subscription(msg_type, robot_topic, select_lidar_scans(publish_cloud),
+                                               qos_profile_sensor_data)
+                self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": "sensor/pointcloud"}
+                continue
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
@@ -464,7 +554,7 @@ class M20StatePlugin:
             return {"state": "ready"}
         if action in ("start", "stop"):
             state = "running" if action == "start" else "idle"
-            if name in self.nodes.streams and (name == "odometry" or name in NATIVE_REPORTS):
+            if name in self.nodes.streams and (name in ("lidar", "odometry") or name in NATIVE_REPORTS):
                 return self._stream_response(name, state)
             return {"state": state}
         if name == "state": return self.nodes.snapshot()
