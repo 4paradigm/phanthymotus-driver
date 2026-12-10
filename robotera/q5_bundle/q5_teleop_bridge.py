@@ -76,6 +76,38 @@ def _host_boot_id():
         return None
 
 
+DEFAULT_CONFIG_PATH = "/work/config.yaml"
+
+
+def _allowed_from_dict(cfg):
+    """从已解析的 config 提取 plugins.teleop_control.allowed_device_id。"""
+    if not isinstance(cfg, dict):
+        return None
+    plugin = (cfg.get("plugins") or {}).get("teleop_control")
+    if not isinstance(plugin, dict):
+        return None
+    value = plugin.get("allowed_device_id")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def resolve_allowed_device_id(*, config_path=None, env=None):
+    """配对设备 id：环境变量优先，其次 config.yaml；都没有则 None（fail-closed）。"""
+    env = os.environ if env is None else env
+    explicit = env.get("Q5_TELEOP_ALLOWED_DEVICE_ID")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    path = config_path or env.get("Q5_CONFIG_PATH", DEFAULT_CONFIG_PATH)
+    try:
+        import yaml  # 运行镜像内置 python3-yaml
+    except ImportError:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return _allowed_from_dict(yaml.safe_load(handle))
+    except (OSError, yaml.YAMLError):
+        return None
+
+
 def _positive_float(name, default):
     try:
         value = float(os.environ.get(name, default))
@@ -342,8 +374,9 @@ def main() -> None:
     if explicit_mode is not None:
         explicit_mode = explicit_mode.strip().lower()
 
-    # 配对源准入：白名单 + （live）HMAC 签名；设备 id 与密钥经环境注入、不走 DDS
-    allowed_device_id = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID")
+    # 配对源准入：白名单 + （live）HMAC 签名；设备 id 从 config.yaml 读取、
+    # 环境变量可覆盖，密钥经环境注入、不走 DDS
+    allowed_device_id = resolve_allowed_device_id()
     pairing_secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
     authenticator = SourceAuthenticator(
         allowed_device_id=allowed_device_id,

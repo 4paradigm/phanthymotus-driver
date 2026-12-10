@@ -22,7 +22,11 @@ sys.path.insert(0, ROOT)
 
 from common.control import ControlSink  # noqa: E402
 from common.teleop_contract import COMMAND_SCHEMA, TRACKING_FRAME  # noqa: E402
-from q5_teleop_bridge import TeleopForwarder  # noqa: E402
+from q5_teleop_bridge import (  # noqa: E402
+    TeleopForwarder,
+    _allowed_from_dict,
+    resolve_allowed_device_id,
+)
 from source_auth import SourceAuthenticator, sign_frame  # noqa: E402
 from teleop_control import Plugin  # noqa: E402
 
@@ -494,6 +498,48 @@ def t_forwarder_foreign_source():
     assert fwd.started is False and mcp.calls == []
 
 
+# 从已解析 config 提取配对设备 id
+def t_config_dict_extract():
+    assert _allowed_from_dict(
+        {"plugins": {"teleop_control": {"allowed_device_id": "abc"}}}) == "abc"
+    assert _allowed_from_dict({}) is None
+    assert _allowed_from_dict(
+        {"plugins": {"teleop_control": {"allowed_device_id": "  "}}}) is None
+
+
+# 环境变量优先于 config.yaml
+def t_env_overrides_config():
+    result = resolve_allowed_device_id(
+        config_path="/nonexistent-path",
+        env={"Q5_TELEOP_ALLOWED_DEVICE_ID": "from-env"})
+    assert result == "from-env"
+
+
+# config.yaml 回退路径（mock yaml，避免本地依赖 PyYAML）
+def t_resolve_from_yaml():
+    import tempfile
+    import types
+    fake_yaml = types.ModuleType("yaml")
+
+    class _YamlError(Exception):
+        pass
+
+    fake_yaml.YAMLError = _YamlError
+    fake_yaml.safe_load = lambda handle: {
+        "plugins": {"teleop_control": {"allowed_device_id": "from-yaml"}}}
+    saved = sys.modules.get("yaml")
+    sys.modules["yaml"] = fake_yaml
+    path = os.path.join(tempfile.gettempdir(), "q5_test_config.yaml")
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("plugins: {}")
+        assert resolve_allowed_device_id(config_path=path, env={}) == "from-yaml"
+    finally:
+        sys.modules.pop("yaml", None)
+        if saved is not None:
+            sys.modules["yaml"] = saved
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -524,6 +570,9 @@ CASES = [
     ("签名错误拒绝", t_auth_bad_signature),
     ("正确签名通过", t_auth_signed_ok),
     ("外来源不触达卡片", t_forwarder_foreign_source),
+    ("config 提取配对设备", t_config_dict_extract),
+    ("环境变量优先于配置", t_env_overrides_config),
+    ("config.yaml 回退读取", t_resolve_from_yaml),
 ]
 
 for name, fn in CASES:
