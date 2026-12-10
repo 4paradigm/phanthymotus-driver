@@ -344,6 +344,11 @@ class HeadServoPlugin:
                         "enum": ["start", "stop", "pause", "resume", "info", "config"],
                     },
                     "input_topic": {"type": "string", "default": INPUT_TOPIC},
+                    "confirm": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "启用或恢复真机输出（dry_run=false）时必须显式传入 confirm=true 确认安全。",
+                    },
                 },
                 "x-resource": ["head"],
                 "x-is-dangerous": True,
@@ -353,8 +358,8 @@ class HeadServoPlugin:
                 },
                 "x-action-params": {
                     "start": {
-                        "params": ["input_topic", *CONFIG_KEYS],
-                        "description": "应用配置并订阅速度话题，准备接收头部角速度指令",
+                        "params": ["input_topic", *CONFIG_KEYS, "confirm"],
+                        "description": "应用配置并订阅速度话题，准备接收头部角速度指令；dry_run=false 时需 confirm=true",
                     },
                     "stop": {
                         "params": [],
@@ -364,14 +369,17 @@ class HeadServoPlugin:
                         "params": [],
                         "description": "暂停头部伺服并释放头部覆盖保持当前姿态",
                     },
-                    "resume": {"params": [], "description": "恢复头部伺服"},
+                    "resume": {
+                        "params": ["confirm"],
+                        "description": "恢复头部伺服；处于 dry_run=false 真机模式时需 confirm=true",
+                    },
                     "info": {
                         "params": [],
                         "description": "查看头部伺服状态、限位、模式与计数",
                     },
                     "config": {
-                        "params": list(CONFIG_KEYS),
-                        "description": "更新头部伺服参数（dry_run、角速度上限与软限位）",
+                        "params": [*CONFIG_KEYS, "confirm"],
+                        "description": "更新头部伺服参数（dry_run、角速度上限与软限位）；切换 dry_run=false 时需 confirm=true",
                     },
                 },
             },
@@ -461,17 +469,25 @@ class HeadServoPlugin:
         if action == "pause":
             return self._pause()
         if action == "resume":
-            return self._resume()
+            return self._resume(args)
         if action == "info":
             return self._info()
         if action == "config":
             return self._config(args)
         return None
 
-    def _apply_config(self, args: dict) -> str | None:
+    def _apply_config(self, args: dict, *, starting: bool = False) -> str | None:
         dry_run = args.get("dry_run", self._dry_run)
         if not isinstance(dry_run, bool):
             return "head_servo.dry_run must be boolean"
+        confirm = args.get("confirm", False)
+        if not isinstance(confirm, bool):
+            return "head_servo.confirm must be boolean"
+        enabling_live = (not dry_run) and (
+            starting or self._dry_run or ("dry_run" in args and args["dry_run"] is False)
+        )
+        if enabling_live and confirm is not True:
+            return "enabling live head_servo output (dry_run=false) requires confirm=true"
         try:
             max_wy = _positive(args.get("max_wy", self._max_wy), "max_wy", MAX_WY_CEILING)
             max_wz = _positive(args.get("max_wz", self._max_wz), "max_wz", MAX_WZ_CEILING)
@@ -499,6 +515,7 @@ class HeadServoPlugin:
         except (TypeError, ValueError) as exc:
             return str(exc)
 
+        switching_mode = dry_run != self._dry_run
         # Release any active hardware override BEFORE switching back to dry_run.
         if dry_run and not self._dry_run and self._override_active:
             self._publish_release()
@@ -511,6 +528,10 @@ class HeadServoPlugin:
         self._max_lead_deg = max_lead
         self._descriptor = descriptor
         self._parsed_descriptor = parsed
+        if switching_mode and self._sink is not None:
+            self._sink.rebase([0.0] * 6)
+            self._target_rad = None
+            self._last_apply_at = None
         return None
 
     def _config(self, args: dict) -> dict:
@@ -545,7 +566,7 @@ class HeadServoPlugin:
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
-            err = self._apply_config(args)
+            err = self._apply_config(args, starting=True)
             if err:
                 return {"state": "error", "error": err}
             try:
@@ -559,6 +580,7 @@ class HeadServoPlugin:
                 on_watchdog=self._hold,
                 on_abort=self._hold,
             )
+            self._sink.rebase([0.0] * 6)
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -637,7 +659,8 @@ class HeadServoPlugin:
                 self._announce("paused", "explicit pause")
         return self._info()
 
-    def _resume(self) -> dict:
+    def _resume(self, args: dict | None = None) -> dict:
+        args = args or {}
         with self._lock:
             if self._release_failed:
                 return {
@@ -646,6 +669,14 @@ class HeadServoPlugin:
                 }
             if not self._running:
                 return {"state": "idle", "message": "head_servo is not running"}
+            confirm = args.get("confirm", False)
+            if not isinstance(confirm, bool):
+                return {"state": "error", "error": "head_servo.confirm must be boolean"}
+            if not self._dry_run and confirm is not True:
+                return {
+                    "state": "error",
+                    "error": "resuming live head_servo output (dry_run=false) requires confirm=true",
+                }
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
@@ -654,6 +685,8 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._last_apply_at = None
+            if self._sink is not None:
+                self._sink.rebase([0.0] * 6)
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -837,6 +870,21 @@ class HeadServoPlugin:
                 self._counts["rejected"] += 1
                 self._last_error = f"invalid JSON: {exc}"
                 return
+            if not self._dry_run:
+                # Preflight hardware/state safety BEFORE submitting to ControlSink
+                # so blocked commands never advance the step-clamp ramp or renew
+                # the watchdog timer.
+                err, _ = self._safety_check()
+                if err:
+                    sink.rebase([0.0] * 6)
+                    self._last_command = [0.0] * 6
+                    self._last_apply_at = None
+                    if self._override_active:
+                        self._publish_release()
+                    self._last_error = err
+                    self._last = {"verdict": "BLOCKED", "reason": err}
+                    self._counts["publish_errors"] += 1
+                    return
             outcome = sink.submit(payload)
             if outcome.applied:
                 self._counts["accepted"] += 1
@@ -1122,6 +1170,8 @@ class HeadServoPlugin:
         self._counts["holds"] += 1
         self._last_command = [0.0] * 6
         self._last_apply_at = None
+        if self._sink is not None:
+            self._sink.rebase([0.0] * 6)
         actual, _, stale = self._read_head_snapshot()
         if actual is not None and not stale:
             self._target_rad = dict(actual)

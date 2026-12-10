@@ -374,7 +374,8 @@ def test_pause_stop_halt_dry_run_switch_and_fail_closed_release(monkeypatch):
     assert published[-1].weight == pytest.approx(0.0)
 
     # Re-enable live output, activate override, then simulate failed release on pause.
-    plugin.dispatch("config", {"dry_run": False})
+    res_live = plugin.dispatch("config", {"dry_run": False, "confirm": True})
+    assert res_live["dry_run"] is False
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
     assert plugin._override_active is True
 
@@ -384,7 +385,7 @@ def test_pause_stop_halt_dry_run_switch_and_fail_closed_release(monkeypatch):
     assert plugin.motion_active() is True
     assert plugin.reserves_head() is True
     # Resume is refused while previous release failed.
-    denied = plugin.dispatch("resume", {})
+    denied = plugin.dispatch("resume", {"confirm": True})
     assert denied["state"] == "error"
 
     # Once DDS recovers, stop succeeds and clears fail-closed gate.
@@ -404,10 +405,107 @@ def test_config_validation_rejects_invalid_limits():
     assert res2["state"] == "error"
     res3 = plugin.dispatch("config", {"dry_run": "yes"})
     assert res3["state"] == "error"
-    res4 = plugin.dispatch("config", {"dry_run": False, "max_wy": 0.8})
+    # Enabling live output without confirm=true must be rejected.
+    res_no_confirm = plugin.dispatch("config", {"dry_run": False, "max_wy": 0.8})
+    assert res_no_confirm["state"] == "error"
+    assert "confirm=true" in res_no_confirm["error"]
+    assert plugin._dry_run is True
+    res4 = plugin.dispatch("config", {"dry_run": False, "max_wy": 0.8, "confirm": True})
     assert res4["state"] == "idle"
     assert res4["dry_run"] is False
     assert res4["control_interface"]["limits"]["upper"][4] == pytest.approx(0.8)
+
+
+def test_live_output_requires_explicit_confirm_true(monkeypatch):
+    state = FakeState()
+    plugin = _make_plugin(dry_run=True, state=state)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    tool = plugin.get_tool()
+    assert "confirm" in tool["inputSchema"]["properties"]
+    assert "confirm" in tool["inputSchema"]["x-action-params"]["start"]["params"]
+    assert "confirm" in tool["inputSchema"]["x-action-params"]["config"]["params"]
+    assert "confirm" in tool["inputSchema"]["x-action-params"]["resume"]["params"]
+
+    # Refusal on config/start without confirm=true (missing, False, or non-bool string).
+    for bad_args in (
+        {"dry_run": False},
+        {"dry_run": False, "confirm": False},
+        {"dry_run": False, "confirm": "true"},
+    ):
+        r_cfg = plugin.dispatch("config", bad_args)
+        assert r_cfg["state"] == "error"
+        assert plugin._dry_run is True
+        r_start = plugin.dispatch("start", bad_args)
+        assert r_start["state"] == "error"
+        assert plugin._running is False
+
+    # Pre-configured dry_run=False still requires confirm=true on start and resume.
+    live_plugin = _make_plugin(dry_run=False, state=state)
+    monkeypatch.setattr(live_plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(live_plugin, "_start_watchdog", lambda: None)
+
+    assert live_plugin.dispatch("start", {})["state"] == "error"
+    assert live_plugin._running is False
+
+    started = live_plugin.dispatch("start", {"confirm": True})
+    assert started["state"] == "running"
+    assert live_plugin.dispatch("pause", {})["state"] == "paused"
+    assert live_plugin.dispatch("resume", {})["state"] == "error"
+    assert live_plugin.dispatch("resume", {"confirm": True})["state"] == "running"
+    live_plugin.stop()
+
+
+def test_safety_blocked_messages_do_not_advance_sink_ramp_or_watchdog(monkeypatch):
+    import json as _json
+
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    now_mono = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now_mono[0])
+
+    state = FakeState(motion="pd_stand")
+    plugin = _make_plugin(
+        dry_run=False,
+        expected_hz=15.0,
+        angular_acceleration=3.0,
+        max_wy=0.6,
+        max_wz=1.0,
+        state=state,
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    started = plugin.dispatch("start", {"confirm": True})
+    assert started["state"] == "running"
+    assert plugin._sink is not None
+
+    # Feed multiple valid high-speed commands while safety gate is closed (pd_stand).
+    # None may be submitted to ControlSink, advance its ramp baseline, or publish.
+    for seq in range(1, 6):
+        raw = types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 1.0, seq=seq)))
+        plugin._on_message(raw)
+        now_mono[0] += 0.07
+
+    assert len(published) == 0
+    assert plugin._counts["accepted"] == 0
+    assert plugin._counts["publish_errors"] == 5
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._sink._active is False
+    assert plugin._sink._last_values == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    # Open the gate: first published command MUST be acceleration-clamped from 0.0
+    # by max_delta_per_step = angular_acceleration / expected_hz = 3.0 / 15.0 = 0.2 rad/s.
+    state.motion = "lower_body_balance"
+    raw_open = types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 1.0, seq=6)))
+    plugin._on_message(raw_open)
+
+    assert len(published) == 1
+    assert plugin._counts["accepted"] == 1
+    assert published[-1].velocity[0] == pytest.approx(0.2, abs=1e-4)
+    assert published[-1].velocity[1] == pytest.approx(0.2, abs=1e-4)
+    plugin.stop()
 
 
 def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monkeypatch):

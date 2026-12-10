@@ -112,8 +112,10 @@ Gesture/Head 的 planner cancel 无论发布
 启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经
 `common.control.ControlSink` 校验后积分转换为 Domain 69 的
 `/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。默认开启
-`dry_run=true` 供首次上机空跑验流；真机下发要求机器人处于 `lower_body_balance`
-且 `/hardware/joint_state`、电源与头部电机均健康。卡片与 `head`、`gesture`、
+`dry_run=true` 供首次上机空跑验流；启用、启动或恢复真机输出（`dry_run=false`）
+必须显式传入 `confirm=true`，且要求机器人处于 `lower_body_balance` 且
+`/motion/motion_state`、`/hardware/joint_state`、`/hardware/power_info` 与
+`fault_summary` 均新鲜健康（任一路缺失/过期均 fail-closed 阻断且不推进速度斜坡）。卡片与 `head`、`gesture`、
 `motion_recorder`、`joint_plan`、`joint_override`、`joint_bridge` 实施双向头控
 仲裁，在 `pause`/`stop`/`halt`/安全阻断或切回 `dry_run` 时自动发送 `weight=0.0`
 释放头部覆盖；若释放包发送失败则保持 fail-closed 门禁直到重试成功。
