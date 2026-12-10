@@ -1,10 +1,14 @@
 from collections import deque
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
 import queue
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios.joint_move import Feedback, HeliosJointMove, MotionNotSubmitted
 
 
@@ -78,7 +82,10 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.addCleanup(self.card.stop)
 
     def call(self, action, **args):
-        return self.bundle.dispatch("arm_control", dict(action=action, **args))
+        reply = self.bundle.dispatch("arm_control", dict(action=action, **args))
+        if reply.get("state") == "running":
+            self.bundle.action_response_sent(reply["action_id"])
+        return reply
 
     def result(self, receipt, status):
         self.assertEqual(receipt["state"], "running")
@@ -86,6 +93,60 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(action_id, receipt["action_id"])
         self.assertEqual(terminal, status, details)
         return details
+
+    def test_fast_completion_waits_until_mcp_sends_action_id(self):
+        sending = threading.Event()
+        send_reply = threading.Event()
+        delivering = threading.Event()
+        deliver = self.card._deliver
+
+        def delivery_started(*args):
+            delivering.set()
+            deliver(*args)
+
+        self.card._deliver = delivery_started
+        handler = make_handler(lambda: self.bundle, "helios-test", "helios-test")
+
+        class DelayedResponseHandler(handler):
+            def send_json(self, status, payload):
+                sending.set()
+                send_reply.wait(3)
+                super().send_json(status, payload)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), DelayedResponseHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                conn.request("POST", "/mcp", json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "arm_control", "arguments": {
+                        "action": "move_j", "side": "left", "joint1_deg": 5, "confirm_move": True,
+                    }},
+                }), {"Content-Type": "application/json"})
+                self.assertTrue(sending.wait(1))
+                self.assertTrue(delivering.wait(1))
+                with self.assertRaises(queue.Empty):
+                    self.results.get(timeout=0.1)
+
+                send_reply.set()
+                response = json.load(conn.getresponse())
+                receipt = json.loads(response["result"]["content"][0]["text"])
+                self.assertEqual(self.result(receipt, "completed")["reason"], "already_at_target")
+                self.assertEqual(self.card._responses, {})
+            finally:
+                send_reply.set()
+                conn.close()
+                server.shutdown()
+                thread.join()
+
+    def test_completion_falls_back_if_mcp_response_hook_is_absent(self):
+        with patch("rokae.helios.joint_move.RESPONSE_WAIT_S", 0.05):
+            receipt = self.bundle.dispatch("arm_control", {
+                "action": "move_j", "side": "right", "joint1_deg": 91, "confirm_move": True,
+            })
+            self.assertIn("exceeds controller soft limits", self.result(receipt, "error")["reason"])
+        self.assertEqual(self.card._responses, {})
 
     def test_canvas_contract_preserves_motion_actions_and_requires_confirmation(self):
         schema = self.call("info")["inputSchema"]

@@ -33,6 +33,14 @@ RESET_TARGETS_DEG = {
 }
 STATIONARY_SPEED_DEG_S = 0.1
 TARGET_SETTLE_S = 1.0
+RESPONSE_WAIT_S = 5.0
+
+
+class ActionId(str):
+    """Opt in to the MCP handler's response_sent hook while serializing as a string."""
+
+    __slots__ = ()
+    response_mark = "helios_arm_control_action"
 
 
 @dataclass(frozen=True)
@@ -124,6 +132,7 @@ class HeliosJointMove:
         self._pool = None
         self._receipts = None
         self._job = None
+        self._responses = {}
         self._accepting = False
         self._side = None
         self._target = None
@@ -209,6 +218,13 @@ class HeliosJointMove:
             raise ValueError(f"unsupported joint motion action: {action}")
         return self._start_action(action, args)
 
+    def response_sent(self, action_id):
+        """Allow the receipt for this action to be posted after the MCP reply."""
+        with self._lock:
+            event = self._responses.get(action_id)
+            if event is not None:
+                event.set()
+
     def _start_action(self, action, args):
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for each motion request")
@@ -256,13 +272,16 @@ class HeliosJointMove:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-move")
                 self._receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-acp")
+            action_id = ActionId(f"rokae_helios_{action}_{uuid4().hex}")
             job = {"action": action, "side": side, "cancel": threading.Event(),
-                   "action_id": f"rokae_helios_{action}_{uuid4().hex}"}
+                   "action_id": action_id}
             if prior is not None:
                 prior["cancel"].set()
             self._job = job
             self._pool.submit(self._run, job, dict(args), context)
-        return {"state": "running", "action_id": job["action_id"]}
+            # _run must take this lock before handing off its completion.
+            self._responses[action_id] = threading.Event()
+        return {"state": "running", "action_id": action_id}
 
     def _sample(self, side, read_feedback=None):
         if read_feedback is None:
@@ -460,6 +479,13 @@ class HeliosJointMove:
         self._receipts.submit(self._deliver, job["action_id"], status, result, context)
 
     def _deliver(self, action_id, status, result, context):
+        # An action can finish before Core receives the ID from tools/call.
+        with self._lock:
+            event = self._responses[action_id]
+        if not event.wait(RESPONSE_WAIT_S):
+            print(f"[helios {TOOL_NAME} ACP] {action_id}: MCP response hook timed out; posting completion", flush=True)
+        with self._lock:
+            self._responses.pop(action_id)
         try:
             self._complete(action_id, status, result, context)
         except Exception as exc:
