@@ -123,6 +123,26 @@ def jsonable(value: Any) -> Any:
     return str(value)
 
 
+def marked_strings(value):
+    """Every string in *value* that carries ``response_mark``.
+
+    A card opts in by returning a ``str`` subclass with that attribute; plain
+    strings are never returned.  Lists, tuples and dicts are searched one level
+    at a time, so a result of any nesting reports its marked values.
+    """
+    found = []
+    if isinstance(value, str):
+        if getattr(type(value), "response_mark", None) is not None:
+            found.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.extend(marked_strings(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(marked_strings(item))
+    return found
+
+
 def action_schema(actions: dict[str, tuple[list[str], str]], properties: dict[str, dict]) -> dict:
     props = {"action": {"type": "string", "enum": list(actions), "description": "Action to perform"}}
     props.update(properties)
@@ -207,6 +227,25 @@ class DriverBundle:
             return plugin.dispatch(action, args)
         return None
 
+    def action_response_sent(self, action_id):
+        """Tell plugins that the MCP response carrying *action_id* was sent.
+
+        Async actuators must not emit their ACP completion before Agent Core has
+        registered the pending action; an immediate failure otherwise races the
+        dispatch response and the completion is lost.
+        """
+        if not action_id:
+            return
+        for plugin in self.plugins:
+            hook = getattr(plugin, "response_sent", None)
+            if hook is None:
+                continue
+            try:
+                hook(action_id)
+            except Exception as exc:
+                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
+                      flush=True)
+
 
 def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str):
     class Handler(BaseHTTPRequestHandler):
@@ -277,10 +316,21 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                 elif method == "tools/call":
                     name = params.get("name", "")
                     result = bundle.dispatch(name, params.get("arguments") or {})
+                    # A card may mark a string in its result to say "tell me
+                    # when this reply is out" (an admitted recording holds its
+                    # completion until then).  The runtime does not interpret
+                    # the mark; it returns the marked values after the write.
+                    marked = marked_strings(result)
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        finally:
+                            # Notify even if writing the response failed; the
+                            # card decides what an unconfirmed reply means.
+                            for value in marked:
+                                bundle.action_response_sent(value)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:
@@ -354,6 +404,8 @@ def run_driver(
     driver_id: str,
     server_name: str,
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
+    *,
+    listen_host: str = "",
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -378,7 +430,7 @@ def run_driver(
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
     start_registration(port, config, driver_id)
-    server = ThreadingHTTPServer(("", port), make_handler(lambda: bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
     stopping = threading.Event()
 
     def shutdown(signum, _frame):

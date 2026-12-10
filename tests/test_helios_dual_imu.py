@@ -58,7 +58,9 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
     assert descriptor["mcp_url"] == "http://localhost:15747/mcp"
     assert {card["name"]: card["type"] for card in descriptor["cards"]} == {
         "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
-        "imu": "sensor", "loco_state": "sensor", "mic": "sensor", "speaker": "actuator", "model": "resource",
+        "camera_depth": "sensor", "imu": "sensor", "loco_state": "sensor",
+        "loco_relative_move": "actuator", "mic": "sensor", "speaker": "actuator",
+        "model": "resource",
     }
 
 
