@@ -143,7 +143,8 @@ class Worker:
         timeout = float(args.get("timeout", 900))
         with self.jobs_lock:
             self.jobs[job_id] = {"handle": None, "loop": None,
-                                 "cancel": threading.Event()}
+                                 "cancel": threading.Event(),
+                                 "done": threading.Event()}
         threading.Thread(target=self._run_charge,
                          args=(job_id, pose, timeout),
                          name="helios-home-charge", daemon=True).start()
@@ -179,7 +180,9 @@ class Worker:
                         "ok": False, "error": str(exc) or type(exc).__name__})
         finally:
             with self.jobs_lock:
-                self.jobs.pop(job_id, None)
+                job = self.jobs.pop(job_id, None)
+            if job is not None:
+                job["done"].set()
 
     def cancel(self, args):
         job_id = str(args.get("job_id", ""))
@@ -191,7 +194,8 @@ class Worker:
         handle, loop = job.get("handle"), job.get("loop")
         if handle is not None and loop is not None:
             loop.call_soon_threadsafe(handle.cancel)
-        return {"job_id": job_id, "cancelled": True}
+        stopped = job["done"].wait(5.0)
+        return {"job_id": job_id, "cancelled": True, "stopped": stopped}
 
     def relay(self, args):
         state = args.get("state")

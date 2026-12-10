@@ -204,14 +204,14 @@ class VmrClient:
         return job
 
     def cancel(self, job_id):
-        try:
-            result = self._request("cancel", {"job_id": job_id}, timeout=5)
-        finally:
-            with self._lock:
-                job = self._jobs.pop(job_id, None)
-            if job is not None:
-                job.error = "charge task cancelled"
-                job.event.set()
+        result = self._request("cancel", {"job_id": job_id}, timeout=10)
+        if not isinstance(result, dict) or result.get("stopped") is not True:
+            raise RuntimeError("VMR did not confirm the charge task stopped")
+        with self._lock:
+            job = self._jobs.pop(job_id, None)
+        if job is not None:
+            job.error = "charge task cancelled"
+            job.event.set()
         return result
 
     def close(self):

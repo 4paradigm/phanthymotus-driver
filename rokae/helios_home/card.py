@@ -150,15 +150,31 @@ class HomeCard:
         with self._lock:
             self._accepting = False
             job = self._job
-            self._job = None
             if job is not None:
                 job["cancel"].set()
-            pool, self._pool = self._pool, None
-        if job is not None and job.get("job_id") and self._available:
+        if job is not None:
+            job_id = job.get("job_id")
+            if not job_id:
+                with self._lock:
+                    job["stop_error"] = "charge task has no VMR job id"
+                return {"state": "error", "error": job["stop_error"],
+                        "active_job": True}
+            if not self._available:
+                with self._lock:
+                    job["stop_error"] = "VMR backend is unavailable"
+                return {"state": "error", "error": job["stop_error"],
+                        "active_job": True}
             try:
-                self.client.cancel(job["job_id"])
-            except Exception:
-                pass
+                self.client.cancel(job_id)
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                with self._lock:
+                    job["stop_error"] = error
+                return {"state": "error", "error": error, "active_job": True}
+        with self._lock:
+            if self._job is job:
+                self._job = None
+            pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         self.client.close()
@@ -282,6 +298,12 @@ class HomeCard:
             raise RuntimeError(
                 "chassis motor_enable=0; switch the chassis to auto mode before go_home")
 
+    def _require_no_active_job(self, action):
+        with self._lock:
+            if self._job is not None:
+                raise RuntimeError(
+                    f"{action} rejected while a go_home task is active; cancel first")
+
     def _require_localization(self, snapshot):
         status = snapshot.get("status")
         try:
@@ -383,6 +405,7 @@ class HomeCard:
         self._deliver(job["action_id"], status, result)
 
     def _relay(self, args):
+        self._require_no_active_job("relay")
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for relay changes")
         state = args.get("state")
@@ -392,6 +415,7 @@ class HomeCard:
         return {"state": "completed", "result": self.client.relay(state)}
 
     def _undock(self, args):
+        self._require_no_active_job("undock")
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for undock")
         distance = args.get("distance_m", self.config.get("undock_distance_m", 0.4))

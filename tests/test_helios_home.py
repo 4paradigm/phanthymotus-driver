@@ -22,6 +22,23 @@ class FakeJob:
 
     def cancel(self):
         self.cancelled = True
+        return {"cancelled": True, "stopped": True}
+
+
+class BlockingJob:
+    def __init__(self):
+        self.job_id = "blocking-job"
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def wait(self, timeout):
+        self.entered.set()
+        self.release.wait(timeout)
+        return {"state": "completed"}
+
+    def cancel(self):
+        self.release.set()
+        return {"cancelled": True, "stopped": True}
 
 
 class FakeCharger:
@@ -69,7 +86,7 @@ class FakeClient:
 
     def cancel(self, job_id):
         self.cancelled.append(job_id)
-        return {"cancelled": True}
+        return {"cancelled": True, "stopped": True}
 
     def set_dock_type(self, value):
         return {"dock_type": value}
@@ -313,6 +330,41 @@ def test_registration_requires_ca():
     from rokae.helios_home import registration
     with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
         registration.start_registration(15753, {}, "rokae-helios-home-driver")
+
+
+def test_relay_and_undock_rejected_while_go_home_active(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    blocking = BlockingJob()
+    fake.job = blocking
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert blocking.entered.wait(3)
+    with pytest.raises(RuntimeError, match="go_home task is active"):
+        plugin.dispatch("relay", {"state": True, "confirm_move": True})
+    with pytest.raises(RuntimeError, match="go_home task is active"):
+        plugin.dispatch("undock", {"distance_m": 0.4, "angle_deg": 180,
+                                   "confirm_move": True})
+    assert fake.undocked is None
+    blocking.release.set()
+
+
+def test_stop_reports_cancel_failure(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    blocking = BlockingJob()
+    fake.job = blocking
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert blocking.entered.wait(3)
+
+    def fail_cancel(job_id):
+        raise RuntimeError("VMR cancel rejected")
+
+    fake.cancel = fail_cancel
+    result = plugin.stop()
+    assert result["state"] == "error"
+    assert "cancel rejected" in result["error"]
+    assert result["active_job"] is True
+    blocking.release.set()
 
 
 def test_charger_sensor_dispatches_lifecycle_and_status():
