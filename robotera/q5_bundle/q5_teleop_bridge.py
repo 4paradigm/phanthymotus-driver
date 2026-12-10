@@ -10,6 +10,9 @@ operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/su
 - 所有消息先过 common.teleop_contract 的版本/来源/序列号/新鲜度/单位四元数校验，
   再决定是否转发，杜绝任意 Domain-42 发布者冒充 PICO 或重放旧数据；
 - clock_id 取本机内核 boot_id，与 G1 一致，要求 PICO driver 与本 driver 同主机部署；
+- live 模式下 input 帧只缓存，绝不自动 start 或触发厂商准备（垂手/抬臂），必须等
+  操作员显式 operation(begin/calibrate) 才会移动硬件；shadow 模式才允许自动校准；
+- 转发给卡片的每帧都带 wall-clock 捕获时间，供 ControlSink 做观测新鲜度检查；
 - 进程不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
   白名单写死。核心转发逻辑不依赖 rclpy，可在无 ROS 环境用 mock MCP 单测。
 """
@@ -38,6 +41,7 @@ DEFAULT_FEEDBACK_HZ = 30.0
 DEFAULT_TIMEOUT_SECONDS = 2.0
 MAX_WIRE_BYTES = 65536
 WARN_THROTTLE_SECONDS = 2.0
+CAPTURE_WALL_FIELD = "capture_wall_ms"
 
 
 def _reject_duplicate_key(pairs):
@@ -110,10 +114,12 @@ class McpClient:
 class TeleopForwarder:
     """PICO 消息到 teleop_control 动作的状态机，与 ROS 解耦便于单测。"""
 
-    def __init__(self, mcp, auto_calibrate=True, *, clock_id=None,
-                 clock=time.monotonic_ns):
+    def __init__(self, mcp, auto_calibrate=True, *, mode="shadow",
+                 clock_id=None, clock=time.monotonic_ns):
         self._mcp = mcp
-        self._auto_calibrate = auto_calibrate
+        self._mode = mode if mode in ("shadow", "live") else "shadow"
+        # live 模式强制关闭自动校准：硬件准备只能由显式 operation 触发。
+        self._auto_calibrate = bool(auto_calibrate) and self._mode == "shadow"
         self.clock = clock
         self.clock_id = clock_id or _host_boot_id()
         if not self.clock_id:
@@ -171,10 +177,16 @@ class TeleopForwarder:
             return operation, False
         raise ValueError("unsupported_kind")
 
+    def _stamp(self, frame):
+        """附加 wall-clock 捕获时间，不修改 PICO 原始帧。"""
+        stamped = dict(frame)
+        stamped[CAPTURE_WALL_FIELD] = int(time.time() * 1000)
+        return stamped
+
     def _call_card(self, action, frame=None):
         arguments = {"action": action}
         if frame is not None:
-            arguments["frame"] = frame
+            arguments["frame"] = self._stamp(frame)
         return self._mcp.call_tool(CARD, arguments)
 
     def handle_operation(self, value):
@@ -199,16 +211,21 @@ class TeleopForwarder:
 
     def handle_input(self, value):
         self.inputs += 1
-        self._pending_frame = value
+        stamped = self._stamp(value)
+        self._pending_frame = stamped
         if not self.started:
+            if self._mode == "live":
+                # live：只缓存，等显式 begin，不自动建立会话。
+                return {"waiting_begin": True}
             self._call_card("start")
             self.started = True
         if not self.calibrated:
             if self._auto_calibrate:
                 self.calibrated = True
-                return self._call_card("calibrate", value)
+                return self._call_card("calibrate", stamped)
+            # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
-        return self._call_card("submit_frame", value)
+        return self._call_card("submit_frame", stamped)
 
     def handle_message(self, value):
         if not isinstance(value, dict):
@@ -237,10 +254,13 @@ def main() -> None:
     state_topic = os.environ.get("Q5_TELEOP_STATE_TOPIC", DEFAULT_STATE_TOPIC)
     feedback_hz = _positive_float("Q5_TELEOP_FEEDBACK_HZ", DEFAULT_FEEDBACK_HZ)
     auto_calibrate = _env_bool("Q5_TELEOP_AUTO_CALIBRATE", True)
+    mode = os.environ.get("Q5_TELEOP_MODE", "shadow").strip().lower()
 
     rclpy.init()
     node = Node("q5_teleop_bridge")
-    forwarder = TeleopForwarder(McpClient(driver_url), auto_calibrate)
+    forwarder = TeleopForwarder(
+        McpClient(driver_url), auto_calibrate,
+        mode=mode)
     state_publisher = node.create_publisher(String, state_topic, 16)
 
     qos = QoSProfile(
@@ -253,6 +273,7 @@ def main() -> None:
         message = String()
         message.data = json.dumps({
             "bridge": "q5_teleop_bridge",
+            "mode": mode,
             "started": forwarder.started,
             "calibrated": forwarder.calibrated,
             "inputs": forwarder.inputs,
@@ -298,7 +319,7 @@ def main() -> None:
     node.create_timer(1.0 / feedback_hz, feedback_tick)
     print(
         f"[q5-teleop] {command_topic} -> MCP {driver_url} -> {CARD}; "
-        f"state {state_topic} at {feedback_hz:g}Hz; "
+        f"mode={mode}; state {state_topic} at {feedback_hz:g}Hz; "
         f"Fast DDS profile={fastdds_profile or 'deployment-default'}",
         flush=True,
     )

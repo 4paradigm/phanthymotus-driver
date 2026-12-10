@@ -42,6 +42,7 @@ EPS = 1e-6
 HOME = (0.0, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0)  # 弯肘非奇异锚点构型
 WATCHDOG_MS = 300
 LIVE_TTL_MS = 300
+MAX_OBS_AGE_MS = 300
 MAX_STEP_RAD = 0.05
 MAX_VELOCITY_RADPS = 1.0
 
@@ -288,6 +289,7 @@ class Plugin:
         self._frames = 0
         self._seq = 0
         self._watchdog_held = False
+        self._escalated = False
         self._last_guard = None
         self._last = None
         # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
@@ -326,7 +328,8 @@ class Plugin:
                 "max_delta_per_step": [MAX_STEP_RAD] * 14,
             },
             "rate": {"max_hz": 50, "expected_hz": 30,
-                     "watchdog_ms": WATCHDOG_MS},
+                     "watchdog_ms": WATCHDOG_MS,
+                     "max_obs_age_ms": MAX_OBS_AGE_MS},
             "force_torque": None,
         }
         return raw, parse_descriptor(raw)
@@ -402,15 +405,26 @@ class Plugin:
             raise RuntimeError("publish_unavailable")
 
     def _on_watchdog(self):
+        # 首次超时：保持当前位置、暂停下发，等待新鲜输入恢复会话。
         self._watchdog_held = True
 
+    def _on_abort(self):
+        # 升级：释放位置控制租约并停止下发，厂商保持当前位置，需人工/新会话恢复。
+        self._watchdog_held = True
+        self._escalated = True
+        if self._available:
+            self._router.release(CARD)
+
     def _tick_sink(self):
-        if self._sink is None:
-            return
-        outcome = self._sink.tick()
-        if outcome is not None:
-            self._last_guard = {
-                "verdict": outcome.verdict.value, "reason": outcome.reason}
+        # 与 submit_frame 共用同一把锁，避免 tick/submit 在看门狗边界竞争。
+        with self._lock:
+            if self._sink is None:
+                return
+            outcome = self._sink.tick()
+            if outcome is not None:
+                self._last_guard = {
+                    "verdict": outcome.verdict.value,
+                    "reason": outcome.reason}
 
     def start(self):
         if not self._available:
@@ -421,11 +435,13 @@ class Plugin:
             self._frames = 0
             self._seq = 0
             self._watchdog_held = False
+            self._escalated = False
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
                     on_watchdog=self._on_watchdog,
-                    on_abort=self._on_watchdog)
+                    on_abort=self._on_abort,
+                    require_observation=True)
         return {"ok": True, "state": "ready",
                 "reason": "waiting_calibration", "mode": self._mode}
 
@@ -450,6 +466,8 @@ class Plugin:
         frame = self._check_frame(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
+        if self._escalated:
+            return _failure("ESCALATED", "看门狗已升级，请重新 start 建立会话")
         if not self._calibrated:
             return _failure("NOT_CALIBRATED", "请先 calibrate 再 submit_frame")
         result = {"mode": self._mode, "arms": {}}
@@ -470,10 +488,12 @@ class Plugin:
             self._frames += 1
             if self._mode == "live":
                 self._seq += 1
+                obs_ms = frame.get("capture_wall_ms")
                 message = {
                     "schema": SCHEMA, "mode": "joint_position",
                     "dof": 14, "source": CARD, "seq": self._seq,
                     "stamp_ms": int(time.time() * 1000),
+                    "obs_stamp_ms": int(obs_ms) if obs_ms is not None else None,
                     "ttl_ms": LIVE_TTL_MS, "values": values14,
                 }
                 outcome = self._sink.submit(message)
@@ -492,6 +512,7 @@ class Plugin:
             "mode": self._mode, "calibrated": self._calibrated,
             "frames_processed": self._frames,
             "watchdog_held": self._watchdog_held,
+            "escalated": self._escalated,
             "last_guard": self._last_guard,
             "sink_counters": (dict(self._sink.counters)
                                if self._sink is not None else {}),
@@ -505,6 +526,7 @@ class Plugin:
             self._started = False
             self._calibrated = False
             self._watchdog_held = False
+            self._escalated = False
         return {"ok": True, "state": "stopped"}
 
     def dispatch(self, action, args):
