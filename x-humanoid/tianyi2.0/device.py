@@ -8003,6 +8003,8 @@ class LaserScanPlugin:
         }
 
     def start(self):
+        if self._running:
+            return
         self._running = True
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
@@ -8010,6 +8012,10 @@ class LaserScanPlugin:
 
     def stop(self):
         self._running = False
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._thread = None
 
     def _enrich_scan(self, data: dict) -> dict:
         payload = dict(data)
@@ -8092,6 +8098,10 @@ class LaserScanPlugin:
         self._pub_viz.publish(viz_msg)
 
     def dispatch(self, action: str, args: dict) -> dict:
+        if action == "start":
+            self.start()
+        elif action == "stop":
+            self.stop()
         return {"state": "running" if self._running else "idle",
                 "scan_interface": dict(self._scan_interface),
                 "topic_out": [{"topic": self._topic, "format": "data/json"},
