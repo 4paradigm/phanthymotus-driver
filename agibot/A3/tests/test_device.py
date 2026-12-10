@@ -2271,7 +2271,7 @@ class RpcDispatchTests(unittest.TestCase):
         face = find_plugin(self.plugins, "face_play")
         self._face_library({"resource_id": 16, "resource_path": self.FACE_SMILE, "duration": 1250})
         with patch.object(device.threading, "Timer") as timer_class, patch.object(device, "_acp_notify") as notify:
-            accepted = face.dispatch("play", {"e_id": 16, "repeat": 2})
+            accepted = face.dispatch("play", {"index": 1, "repeat": 2})
             self.assertEqual(list(accepted)[:2], ["state", "action_id"])
             self.assertEqual(accepted["state"], "playing")
             self.assertEqual(accepted["expected_duration_s"], 2.5)
@@ -2406,15 +2406,15 @@ class RpcDispatchTests(unittest.TestCase):
         (definition,) = [tool for tool in bundle.get_all_tools() if tool["name"] == "face_play"]
         self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
         schema = definition["inputSchema"]
-        self.assertEqual(schema["x-action-params"]["play"]["params"], ["index", "e_id", "repeat"])
+        self.assertEqual(schema["x-action-params"]["play"]["params"], ["index", "repeat"])
         self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
-        self.assertEqual(set(schema["properties"]), {"action", "index", "e_id", "repeat"})
+        self.assertEqual(set(schema["properties"]), {"action", "index", "repeat"})
         self.assertNotIn("enum", schema["properties"]["index"])
 
         by_index = bundle.dispatch("face_play", {"action": "play", "index": 1, "repeat": 2})
-        by_id = bundle.dispatch("face_play", {"action": "play", "e_id": "16"})
+        looping = bundle.dispatch("face_play", {"action": "play", "index": "1"})
         self.assertEqual((by_index["state"], by_index["duration_ms"]), ("playing", 2000))
-        self.assertEqual((by_id["state"], by_id["expression"]["index"]), ("looping", 1))
+        self.assertEqual((looping["state"], looping["expression"]["index"]), ("looping", 1))
         play_msgs = [json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published]
         self.assertEqual([(msg["e_path"], msg["repeat"], msg["is_stop"]) for msg in play_msgs],
                          [(path, 2, False), ("", 0, True), (path, 0, False)])
@@ -2427,19 +2427,18 @@ class RpcDispatchTests(unittest.TestCase):
             {"resource_id": 18, "resource_path": "/emoticons/a.mp4", "duration": 1000},
             {"resource_id": 18, "resource_path": "/emoticons/b.mp4", "duration": 1000},
         )
-        for args, message in [({}, "index 和 e_id"), ({"index": 1, "e_id": 16}, "index 和 e_id"),
-                              ({"index": None, "e_id": None}, "index 和 e_id"), ({"index": 0}, "index"),
-                              ({"index": "one"}, "index 必须为整数"), ({"e_id": True}, "e_id 必须为整数"),
+        for args, message in [({}, "index"), ({"index": 1, "e_id": 16}, "仅支持"),
+                              ({"index": None}, "index"), ({"index": 0}, "index"),
+                              ({"index": "one"}, "index 必须为整数"),
+                              ({"e_id": 16}, "仅支持"), ({"e_id": True}, "仅支持"),
                               ({"index": 1, "repeat": -1}, "repeat")]:
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 face.dispatch("play", args)
-        for args, code in [({"index": 5}, "UNKNOWN_EXPRESSION"), ({"e_id": 99}, "UNKNOWN_EXPRESSION"),
-                           ({"e_id": 18}, "AMBIGUOUS_EXPRESSION"),
+        for args, code in [({"index": 5}, "UNKNOWN_EXPRESSION"),
                            ({"index": 2, "repeat": 3}, "DURATION_UNAVAILABLE"),
                            ({"index": 1, "repeat": 2}, "DURATION_TOO_LONG")]:
             with self.subTest(args=args):
                 self.assertEqual(face.dispatch("play", args)["code"], code)
-        self.assertEqual(face.dispatch("play", {"e_id": 18})["indexes"], [3, 4])
         self.assertEqual(self.nodes.face_play_pub.published, [])
 
         # Null optional fields fall back to defaults. A loop needs no duration and
@@ -2462,7 +2461,7 @@ class RpcDispatchTests(unittest.TestCase):
             started = face.dispatch("play", {"index": 1})
             self.assertEqual((started["state"], started["repeat"]), ("looping", 0))
             self.assertNotIn("action_id", started)
-            changed = face.dispatch("play", {"e_id": 17, "repeat": 0})
+            changed = face.dispatch("play", {"index": 2, "repeat": 0})
             self.assertEqual((changed["state"], changed["expression"]["index"]), ("looping", 2))
             self.assertEqual(face.dispatch("cancel", {})["state"], "published")
             self.assertIsNone(face._active_play)

@@ -4530,15 +4530,13 @@ class FacePlayPlugin:
         schema = action_schema(
             {"list": ([], "列出所有可用表情 expressions：序号 index、原始资源 ID e_id、名称 name、"
                              "单次时长 duration_ms；resources 为原始资源信息"),
-             "play": (["index", "e_id", "repeat"],
-                      "按 list 返回的序号 index 或原始资源 ID e_id 播放（二选一）；"
+             "play": (["index", "repeat"],
+                      "输入 list 返回的表情序号 index 播放；"
                       "默认持续播放，直到 cancel 或新的 play"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
                 "index": {"type": "integer", "minimum": 1,
-                          "description": "list 返回的表情序号（1、2、3…），与 e_id 二选一"},
-                "e_id": {"type": "integer",
-                         "description": "list 返回的表情原始资源 ID，与 index 二选一"},
+                          "description": "输入 list 返回的表情序号（1、2、3…）"},
                 "repeat": {"type": "integer", "minimum": 0, "default": 0,
                            "description": "省略或填 0 持续播放，正整数指定播放次数"},
             },
@@ -4548,15 +4546,15 @@ class FacePlayPlugin:
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
         return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
-                                             "GetResourceList RPC；先 list 查看序号和 ID，priority 固定 440）",
+                                             "GetResourceList RPC；先 list 查看表情序号，priority 固定 440）",
                     schema)
 
     def _expressions(self):
         """(expressions, raw resources) from one GetResourceList read.
 
         ``expressions`` keeps playable emoticons in resource order, one entry per
-        path; ``index`` is the 1-based position in it. play resolves both
-        ``index`` and ``e_id`` against a fresh read so the path and duration
+        path; ``index`` is the 1-based position in it. play resolves
+        ``index`` against a fresh read so the path and duration
         always come from the same resource record.
         """
         response = self.nodes.rpc.resource_list("emoticon")
@@ -4591,25 +4589,17 @@ class FacePlayPlugin:
             })
         return expressions, resources
 
-    def _resolve_expression(self, index, e_id):
+    def _resolve_expression(self, index):
         """(expression, None) on success, else (None, rejection)."""
         try:
             expressions, _ = self._expressions()
         except Exception as exc:
             return None, _rejected("NOT_READY", f"无法读取表情库: {exc}", "检查 HDU 连接后重试")
-        hint = "先调用 list 查看可用表情的 index 和 e_id"
-        if index is not None:
-            if 1 <= index <= len(expressions):
-                return expressions[index - 1], None
-            return None, _rejected("UNKNOWN_EXPRESSION",
-                                   f"index={index} 超出范围（共 {len(expressions)} 个表情）", hint)
-        matches = [item for item in expressions if str(item["e_id"]) == str(e_id)]
-        if len(matches) == 1:
-            return matches[0], None
-        if not matches:
-            return None, _rejected("UNKNOWN_EXPRESSION", f"表情库中没有 e_id={e_id}", hint)
-        return None, _rejected("AMBIGUOUS_EXPRESSION", f"e_id={e_id} 对应多个表情",
-                               "改用 index 指定", indexes=[item["index"] for item in matches])
+        if 1 <= index <= len(expressions):
+            return expressions[index - 1], None
+        return None, _rejected("UNKNOWN_EXPRESSION",
+                               f"index={index} 超出范围（共 {len(expressions)} 个表情）",
+                               "先调用 list 查看可用表情的 index")
 
     @staticmethod
     def _int_arg(args, key):
@@ -4732,15 +4722,14 @@ class FacePlayPlugin:
             return {"expressions": expressions, "resources": resources}
         if action == "play":
             index = self._int_arg(args, "index")
-            e_id = self._int_arg(args, "e_id")
             repeat = self._int_arg(args, "repeat") or 0
-            _require((index is None) != (e_id is None), "index 和 e_id 需且只能提供一个")
-            _require(index is None or index >= 1, "index 从 1 开始")
+            _require(args.get("e_id") is None, "仅支持通过表情序号 index 选择表情")
+            _require(index is not None and index >= 1, "需要提供从 1 开始的表情序号 index")
             _require(repeat >= 0, "repeat 必须为 0 或正整数")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
-            expression, rejected = self._resolve_expression(index, e_id)
+            expression, rejected = self._resolve_expression(index)
             if rejected:
                 return rejected
             selected = {key: expression[key] for key in ("index", "e_id", "name")}
