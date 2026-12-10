@@ -1,12 +1,10 @@
 """Motus actions for the Q1 walking controller."""
 import math
 import multiprocessing
-import time
-from threading import Lock
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from acp import notify_completion
+from acp import LocoAction
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -51,10 +49,8 @@ def move_parameters(args):
 class LocoCard:
     PREFIX = "loco"
 
-    def __init__(self):
-        self.commands, self.robot_end = multiprocessing.get_context("spawn").Pipe()
-        self.lock = Lock()
-        self.request_id = 0
+    def __init__(self, link):
+        self.link = link
 
     def get_tools(self):
         timed = action_schema({**TIMED, **CONTROLS}, {
@@ -79,10 +75,11 @@ class LocoCard:
         pass
 
     def stop(self):
-        # Keep the vendor endpoint available for a restarted DDS reader until shutdown.
-        with self.lock:
-            self.commands.close()
-            self.robot_end.close()
+        pass
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, LocoAction):
+            action_id.notify_completion()
 
     def dispatch(self, action, args):
         tool_name = args["_tool_name"]
@@ -112,8 +109,7 @@ class LocoCard:
                 reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
             if reply.get("accepted"):
                 action_id = f"q1_{tool_name}_{uuid4().hex}"
-                notify_completion(receiver, action_id, tool_name, action)
-                return {**reply, "action_id": action_id}
+                return {**reply, "action_id": LocoAction(action_id, receiver, tool_name, action)}
         except BaseException:
             receiver.close()
             raise
@@ -121,15 +117,7 @@ class LocoCard:
         return reply
 
     def request(self, action, values):
-        with self.lock:
-            self.request_id += 1
-            deadline = time.monotonic() + 2
-            try:
-                self.commands.send((self.request_id, deadline, action, values))
-                while self.commands.poll(max(0, deadline - time.monotonic())):
-                    request_id, result = self.commands.recv()
-                    if request_id == self.request_id:
-                        return result
-            except (EOFError, OSError):
-                return {"error": "Q1 运控进程已断开"}
-            return {"error": "等待 Q1 运控进程超时，请查看 info"}
+        result = self.link.request("locomotion", (action, values), 2)
+        if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
+            return {**result, "error": result["message"]}
+        return result

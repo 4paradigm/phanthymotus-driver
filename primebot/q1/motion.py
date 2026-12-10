@@ -6,6 +6,7 @@ from threading import Event, Lock, Thread
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
 
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
 from aimdk_msgs.msg import CommonState, McActionStatus, McFormState, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
@@ -38,6 +39,8 @@ class MotionCancelled(Exception):
 class MotionController:
     def __init__(self):
         self.node = rclpy.create_node("primebot_q1_loco", start_parameter_services=False)
+        self.executor = SingleThreadedExecutor()
+        self.executor.add_node(self.node)
         self.sample = None
         self.feedback = RelativeMotion()
         self.set_mode = self.node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
@@ -144,7 +147,7 @@ class MotionController:
         header = request.header if isinstance(request, SetMcAction.Request) else request.request.header
         header.stamp = self.node.get_clock().now().to_msg()
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(self.node, future, timeout_sec=2)
+        self.executor.spin_until_future_complete(future, timeout_sec=2)
         if not future.done():
             client.remove_pending_request(future)
             raise RuntimeError(f"服务超时：{client.srv_name}")
@@ -305,4 +308,5 @@ class MotionController:
         self.cancel.set()
         if self.worker:
             self.worker.join()
+        self.executor.shutdown()
         self.node.destroy_node()

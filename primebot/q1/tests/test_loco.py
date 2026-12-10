@@ -12,14 +12,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
-from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
+from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource, SetMcMotion, SetMcPresetMotion
 from nav_msgs.msg import Odometry
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common.vendor_runtime import DriverBundle, DualDomainROS2
+from common.vendor_runtime import DriverBundle, DualDomainROS2, make_handler
 from main import build_plugins
 from loco import move_parameters
 
@@ -88,6 +88,9 @@ class LocoTest(unittest.TestCase):
 
         for service, callback in ((GetMcAction, get_mode), (SetMcAction, set_mode), (SetMcInputSource, source)):
             self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
+        for service in (SetMcMotion, SetMcPresetMotion):
+            self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, lambda req, res: res)
+
         def record_velocity(msg):
             if self.advance_pose is not None:
                 self.advance_pose()
@@ -121,7 +124,7 @@ class LocoTest(unittest.TestCase):
         self.wait(lambda: self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["state"] == "live",
                   timeout=30)
 
-        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+        self.wait(lambda: self.call("info").get("last_mode") == self.mode)
 
     def wait(self, condition, timeout=8):
         deadline = time.monotonic() + timeout
@@ -132,7 +135,10 @@ class LocoTest(unittest.TestCase):
 
     def call(self, action, **args):
         card = "loco_relative_move" if action in ("rotate", "move_distance") else "loco"
-        return self.bundle.dispatch(card, {"action": action, **args})
+        result = self.bundle.dispatch(card, {"action": action, **args})
+        if result is not None:
+            self.bundle.action_response_sent(result.get("action_id"))
+        return result
 
     def finish(self, state):
         self.wait(lambda: not self.call("status").get("busy", True))
@@ -203,9 +209,9 @@ class LocoTest(unittest.TestCase):
         reply = self.call("move", vx=.2, duration=5)
         self.wait(lambda: any(f[1] != 0 for f in self.frames))
         battery = next(card for card in self.bundle.plugins if card.PREFIX == "battery")
+        reader = battery.link._process
         self.bundle.stop_all()
-        self.assertTrue(battery.motion_stopped.is_set())
-        self.assertEqual(battery.reader.exitcode, 0)
+        self.assertEqual(reader.exitcode, 0)
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
         self.assertEqual(self.sources[-1][:2], (1003, "phanthymotus_q1"))
         _, terminal = self.callbacks.get(timeout=4)
@@ -216,7 +222,7 @@ class LocoTest(unittest.TestCase):
         reply = self.call("move", vx=.25)
         self.assertTrue(reply["accepted"])
         self.wait(lambda: bool(self.mode_requests))
-        reader = next(plugin.reader for plugin in self.bundle.plugins if plugin.PREFIX == "battery")
+        reader = next(plugin.link._process for plugin in self.bundle.plugins if plugin.PREFIX == "battery")
         reader.kill()
         reader.join(3)
         _, completion = self.callbacks.get(timeout=4)
@@ -296,7 +302,6 @@ class LocoTest(unittest.TestCase):
     def test_fast_failure_waits_for_acceptance_response(self):
         import urllib.request
         from concurrent.futures import ThreadPoolExecutor
-        from acp import make_handler
 
         writing, release = threading.Event(), threading.Event()
         self.refuse = True

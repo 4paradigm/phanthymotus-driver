@@ -4,21 +4,7 @@ import os
 import ssl
 import time
 import urllib.request
-from contextvars import ContextVar
 from threading import Thread
-
-from common.vendor_runtime import make_handler as make_vendor_handler
-
-
-_after_reply = ContextVar("q1_after_reply", default=None)
-
-
-def _after_mcp_response(callback):
-    pending = _after_reply.get()
-    if pending is None:
-        callback()
-    else:
-        pending.append(callback)
 
 
 def _report_completion(receiver, action_id, tool_name, action):
@@ -44,28 +30,18 @@ def _report_completion(receiver, action_id, tool_name, action):
         print(f"[loco] ACP {action_id}: {exc}", flush=True)
 
 
-def notify_completion(receiver, action_id, tool_name, action):
-    args = receiver, action_id, tool_name, action
+class LocoAction(str):
+    """Hold the terminal result until the runtime writes the acceptance reply."""
 
-    def start_notifier():
+    response_mark = "q1_loco_accepted"
+
+    def __new__(cls, action_id, receiver, tool_name, action):
+        value = super().__new__(cls, action_id)
+        value.completion = (receiver, action_id, tool_name, action)
+        return value
+
+    def notify_completion(self):
         try:
-            Thread(target=_report_completion, args=args, daemon=False).start()
+            Thread(target=_report_completion, args=self.completion, daemon=False).start()
         except RuntimeError:
-            _report_completion(*args)
-
-    _after_mcp_response(start_notifier)
-
-
-def make_handler(bundle_getter, server_name, driver_id):
-    class Q1Handler(make_vendor_handler(bundle_getter, server_name, driver_id)):
-        def do_POST(self):
-            pending = []
-            token = _after_reply.set(pending)
-            try:
-                super().do_POST()
-            finally:
-                _after_reply.reset(token)
-                for callback in pending:
-                    callback()
-
-    return Q1Handler
+            _report_completion(*self.completion)

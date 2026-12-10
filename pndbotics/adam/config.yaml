@@ -16,6 +16,15 @@ dds_domain_id: 1
 dds_interface: "eno1"
 
 plugins:
+  mic:
+    enabled: true
+    # DJI Mic Mini 2 USB-C receiver on the head Jetson (USB Audio Class).
+    # Leave `device` empty to select the only USB audio capture endpoint.
+    device: ""
+    # What the receiver advertises; the card always publishes 16 kHz mono.
+    input_rate: 48000
+    input_channels: 2
+    channel: 0
   state:
     enabled: true
     publish_rate_hz: 50
