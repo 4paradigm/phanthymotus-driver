@@ -179,8 +179,14 @@ def test_descriptor_and_tool_contract():
     assert tool["inputSchema"]["x-resource"] == ["head"]
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert tool["topic_in"][0]["format"] == "control/velocity"
+    assert tool["topic_out"][0]["topic"] == "/ubuntu/state/head_servo/events"
+    assert tool["topic_out"][0]["format"] == "data/json"
 
-    desc = plugin._info()["control_interface"]
+    info = plugin._info()
+    assert info["max_ttl_ms"] == HS.MAX_TTL_MS
+    assert info["activity_topic"] == "/ubuntu/state/head_servo/events"
+    assert info["topic_out"] == [{"topic": "/ubuntu/state/head_servo/events", "format": "data/json"}]
+    desc = info["control_interface"]
     assert desc["control_interface"] == "motus.control/1"
     assert desc["mode"] == "twist"
     assert desc["dof"] == 6
@@ -205,6 +211,208 @@ def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
     ok = sink.submit(_twist_msg(0.2, -0.3, seq=2))
     assert ok.applied
     assert plugin._counts["dry_run_commands"] == 1
+
+
+def test_control_sink_requires_fresh_observation_and_bounded_ttl(monkeypatch):
+    import json as _json
+
+    plugin = _make_plugin(dry_run=True, state=FakeState())
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running"
+    assert plugin._sink is not None
+
+    try:
+        now_ms = int(time.time() * 1000)
+
+        # 1) Missing obs_stamp_ms must be rejected.
+        missing_obs = _twist_msg(0.2, -0.2, seq=1, now_ms=now_ms)
+        missing_obs.pop("obs_stamp_ms")
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(missing_obs)))
+        assert plugin._counts["rejected"] == 1
+        assert plugin._counts["accepted"] == 0
+        assert "obs_stamp_ms" in plugin._last_error
+
+        # 2) Explicit null obs_stamp_ms must be rejected.
+        null_obs = _twist_msg(0.2, -0.2, seq=2, now_ms=now_ms)
+        null_obs["obs_stamp_ms"] = None
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(null_obs)))
+        assert plugin._counts["rejected"] == 2
+        assert plugin._counts["accepted"] == 0
+
+        # 3) Stale observation older than MAX_OBS_AGE_MS must be dropped.
+        stale_obs = _twist_msg(0.2, -0.2, seq=3, now_ms=now_ms)
+        stale_obs["obs_stamp_ms"] = now_ms - (HS.MAX_OBS_AGE_MS + 100)
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(stale_obs)))
+        assert plugin._counts["dropped"] == 1
+        assert plugin._counts["accepted"] == 0
+        assert "observation" in plugin._last["reason"]
+
+        # 4) Excessive ttl_ms (> MAX_TTL_MS) must be rejected.
+        huge_ttl = _twist_msg(0.2, -0.2, seq=4, now_ms=now_ms)
+        huge_ttl["ttl_ms"] = HS.MAX_TTL_MS + 500
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(huge_ttl)))
+        assert plugin._counts["rejected"] == 3
+        assert plugin._counts["accepted"] == 0
+        assert "ttl_ms" in plugin._last_error
+
+        # 5) Future command stamp beyond tolerance must be rejected.
+        future_cmd = _twist_msg(
+            0.2, -0.2, seq=5, now_ms=now_ms + HS.FUTURE_TOLERANCE_MS + 200
+        )
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(future_cmd)))
+        assert plugin._counts["rejected"] == 4
+        assert plugin._counts["accepted"] == 0
+
+        # 6) Fresh observation and bounded ttl_ms pass cleanly.
+        fresh_msg = _twist_msg(0.2, -0.2, seq=6)
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(fresh_msg)))
+        assert plugin._counts["accepted"] == 1
+        assert plugin._counts["dry_run_commands"] == 1
+    finally:
+        plugin.stop()
+
+
+def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monkeypatch):
+    import json as _json
+
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    now_mono = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now_mono[0])
+    import common.control.sink as _sink_mod
+
+    monkeypatch.setattr(_sink_mod, "_monotonic_ms", lambda: int(now_mono[0] * 1000))
+
+    rclpy_mod = types.ModuleType("rclpy")
+    rclpy_mod.__path__ = []
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = object
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    rclpy_mod.node = node_mod
+    rclpy_mod.qos = qos_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+
+    class FakeString:
+        def __init__(self):
+            self.data = ""
+
+    std_pkg = types.ModuleType("std_msgs")
+    std_pkg.__path__ = []
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = FakeString
+    std_msg.UInt8MultiArray = object
+    std_pkg.msg = std_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+    sys.modules.pop("device", None)
+    DEVICE = importlib.import_module("device")
+
+    assert "head_servo" in DEVICE.MotionEventsPlugin._MOTION_TOOLS
+    assert "head" in DEVICE.MotionEventsPlugin._MOTION_TOOLS
+
+    recorded_motion_events = []
+
+    class RecordingMotionEvents:
+        def record_event(self, **kwargs):
+            recorded_motion_events.append(kwargs)
+            return kwargs
+
+    activity_topic_messages = []
+
+    class FakeActivityPub:
+        def publish(self, msg):
+            activity_topic_messages.append(_json.loads(msg.data))
+
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = RecordingMotionEvents()
+    bundle._motion_interrupt_group = None
+    bundle._head_command_lock = threading.RLock()
+
+    state = FakeState(motion="lower_body_balance")
+    servo = HS.HeadServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0},
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=state,
+        on_activity=bundle._report_head_servo_activity,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    servo._cmd_pub = pub
+    servo._activity_pub = FakeActivityPub()
+
+    try:
+        started = servo.dispatch("start", {"confirm": True})
+        assert started["state"] == "running"
+
+        # 1) Activate control sink with an initial valid command.
+        servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=1))))
+        assert len(published) == 1
+        assert recorded_motion_events == []
+        assert activity_topic_messages == []
+
+        # 2) Silence beyond WATCHDOG_MS triggers watchdog_hold once on both paths.
+        now_mono[0] += (HS.WATCHDOG_MS + 100) / 1000.0
+        servo._tick()
+        now_mono[0] += (HS.WATCHDOG_MS + 100) / 1000.0
+        servo._tick()
+
+        assert servo._info()["holding_state"] == "watchdog_hold"
+        assert [e["event_type"] for e in recorded_motion_events] == ["watchdog_hold"]
+        assert recorded_motion_events[0]["source_tool"] == "head_servo"
+        assert recorded_motion_events[0]["severity"] == "warning"
+        assert recorded_motion_events[0]["phase"] == "holding"
+        assert [m["event"] for m in activity_topic_messages] == ["watchdog_hold"]
+
+        # 3) Safety-blocked command while holding must NOT announce resume.
+        state.motion = "pd_stand"
+        servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=2))))
+        assert servo._info()["holding_state"] == "watchdog_hold"
+        assert [e["event_type"] for e in recorded_motion_events] == ["watchdog_hold"]
+        assert [m["event"] for m in activity_topic_messages] == ["watchdog_hold"]
+
+        # 4) Return to lower_body_balance and send two fresh valid commands ->
+        #    resumed_from_watchdog emitted exactly ONCE to MotionEvents & activity topic.
+        state.motion = "lower_body_balance"
+        now_mono[0] += 0.1
+        servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=3))))
+        now_mono[0] += 0.1
+        servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=4))))
+
+        assert servo._info()["holding_state"] == ""
+        assert [e["event_type"] for e in recorded_motion_events] == [
+            "watchdog_hold",
+            "resumed_from_watchdog",
+        ]
+        resume_ev = recorded_motion_events[-1]
+        assert resume_ev["source_tool"] == "head_servo"
+        assert resume_ev["severity"] == "warning"
+        assert resume_ev["phase"] == "resumed"
+        assert [m["event"] for m in activity_topic_messages] == [
+            "watchdog_hold",
+            "resumed_from_watchdog",
+        ]
+        assert activity_topic_messages[-1]["source"] == "head_servo"
+    finally:
+        servo.stop()
 
 
 def test_velocity_integration_publishes_clamped_head_override(monkeypatch):
@@ -634,12 +842,14 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     plugin._open_ros("/actucore/navi/cmd")
     assert len(added_robot) == 1 and added_robot[0].name == "t800_head_servo_pub"
     assert len(added_core) == 1 and added_core[0].name == "t800_head_servo_sub"
+    assert added_core[0].pubs == ["/ubuntu/state/head_servo/events"]
     first_sub = plugin._cmd_sub
 
     # Second start reuses persistent nodes without re-adding them.
     plugin._open_ros("/actucore/navi/head_cmd")
     assert len(added_robot) == 1
     assert len(added_core) == 1
+    assert added_core[0].pubs == ["/ubuntu/state/head_servo/events"]
     assert first_sub.destroyed is True
     assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
 

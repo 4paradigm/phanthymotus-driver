@@ -315,6 +315,7 @@ class T800DeviceBundle:
                 ros2,
                 state=state,
                 conflict=self._head_motion_problem,
+                on_activity=self._report_head_servo_activity,
             )
             instance.set_interrupt_group(motion_interrupt_group)
             motion_interrupt_group.register(
@@ -568,6 +569,34 @@ class T800DeviceBundle:
                     str(name) in head_names for name in raw_names
                 )
         return False
+
+    def _report_head_servo_activity(self, entry: dict) -> None:
+        motion_events = getattr(self, "_motion_events", None)
+        if motion_events is None:
+            return
+        event = str(entry.get("event") or "activity")
+        reason = str(entry.get("reason") or "")
+        severity = (
+            "warning"
+            if event in ("watchdog_hold", "resumed_from_watchdog")
+            else "info"
+        )
+        phase = (
+            "resumed"
+            if event.startswith("resumed")
+            else "holding"
+            if event in ("watchdog_hold", "paused")
+            else "transition"
+        )
+        summary = f"head_servo {event}" + (f": {reason}" if reason else "")
+        motion_events.record_event(
+            source_tool="head_servo",
+            event_type=event,
+            severity=severity,
+            phase=phase,
+            summary=summary,
+            detail=dict(entry),
+        )
 
     def _head_motion_problem(self) -> str:
         instances = getattr(self, "_head_instances", {})

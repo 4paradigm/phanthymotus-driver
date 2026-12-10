@@ -2037,6 +2037,8 @@ class MotionEventsPlugin:
         "joint_plan",
         "joint_plan_state",
         "gesture",
+        "head",
+        "head_servo",
         "joint_override",
         "joint_bridge",
         "motor_power",

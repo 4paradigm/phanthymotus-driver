@@ -110,8 +110,12 @@ Gesture/Head 的 planner cancel 无论发布
 描述符将 `vx/vy/vz/wx` 固定为 `[0, 0]`，仅开放 `wy`（俯仰，下正上负，默认
 `±0.6 rad/s`）与 `wz`（偏航，左正右负，默认 `±1.0 rad/s`）。卡片在 bundle
 启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经
-`common.control.ControlSink` 校验后积分转换为 Domain 69 的
-`/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。默认开启
+`common.control.ControlSink` 严格校验（强制 `obs_stamp_ms` 且年龄 ≤ 600 ms、
+`ttl_ms` ≤ 500 ms 且禁止未来/零余量租约）后积分转换为 Domain 69 的
+`/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。状态切换
+（`watchdog_hold`、`resumed_from_watchdog`、`paused`、`resumed_from_pause`）
+会同步上报至 `MotionEventsPlugin` 并发布到 Domain 42 活动流话题
+`/{ns}/state/head_servo/events`（`data/json`），不逐帧刷屏。默认开启
 `dry_run=true` 供首次上机空跑验流；启用、启动或恢复真机输出（`dry_run=false`）
 必须显式传入 `confirm=true`，且要求机器人处于 `lower_body_balance` 且
 `/motion/motion_state`、`/hardware/joint_state`、`/hardware/power_info` 与

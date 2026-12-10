@@ -35,6 +35,8 @@ HEAD_INDICES = (HEAD_PITCH_INDEX, HEAD_YAW_INDEX)
 
 WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
+MAX_TTL_MS = WATCHDOG_MS
+FUTURE_TOLERANCE_MS = 50
 STATUS_MAX_AGE_S = 2.0
 MAX_HZ = 30.0
 DEFAULT_HZ = 15.0
@@ -196,7 +198,8 @@ class HeadServoPlugin:
         self._override_topic = str(
             topics_cfg.get("joint_override", DEFAULT_OVERRIDE_TOPIC)
         )
-        self._ns = namespace
+        self._ns = str(namespace or "t800").strip("/") or "t800"
+        self._activity_topic = f"/{self._ns}/state/head_servo/events"
         self._ros2 = ros2
         self._state = state
         self._conflict = conflict or (lambda: "")
@@ -275,6 +278,7 @@ class HeadServoPlugin:
         self._sink = None
         self._sub_node = None
         self._cmd_sub = None
+        self._activity_pub = None
         self._pub_node = None
         self._cmd_pub = None
         self._watchdog_stop = threading.Event()
@@ -387,6 +391,13 @@ class HeadServoPlugin:
                 {
                     "format": "control/velocity",
                     "desc": "motus.control/1 twist 速度流（使用 wy 俯仰与 wz 偏航）",
+                }
+            ],
+            "topic_out": [
+                {
+                    "topic": self._activity_topic,
+                    "format": "data/json",
+                    "desc": "头部伺服状态切换活动流（watchdog_hold、resumed_from_watchdog、paused、resumed_from_pause）",
                 }
             ],
             "configSchema": {
@@ -579,6 +590,10 @@ class HeadServoPlugin:
                 self._apply,
                 on_watchdog=self._hold,
                 on_abort=self._hold,
+                max_ttl_ms=MAX_TTL_MS,
+                future_tolerance_ms=FUTURE_TOLERANCE_MS,
+                require_observation=True,
+                require_live_lease=True,
             )
             self._sink.rebase([0.0] * 6)
             self._input_topic = topic
@@ -627,16 +642,29 @@ class HeadServoPlugin:
 
     def _announce(self, event: str, reason: str = "") -> dict:
         """Emit an unthrottled state-transition announcement (not per-command)."""
+        msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
         entry = {
+            "source": "head_servo",
             "event": event,
             "reason": reason,
+            "dry_run": self._dry_run,
+            "summary": msg,
             "ts_ms": int(time.time() * 1000),
         }
         self._events.append(entry)
         if len(self._events) > 32:
             del self._events[:-32]
-        msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
         print(msg, flush=True)
+        pub = self._activity_pub
+        if pub is not None:
+            try:
+                from std_msgs.msg import String
+
+                ros_msg = String()
+                ros_msg.data = json.dumps(entry, ensure_ascii=False)
+                pub.publish(ros_msg)
+            except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+                print(f"[head_servo] activity publish error: {exc}", flush=True)
         cb = self._on_activity
         if cb is not None:
             try:
@@ -783,6 +811,11 @@ class HeadServoPlugin:
             return {
                 "state": state,
                 "input_topic": self._input_topic,
+                "activity_topic": self._activity_topic,
+                "topic_out": [
+                    {"topic": self._activity_topic, "format": "data/json"}
+                ],
+                "max_ttl_ms": MAX_TTL_MS,
                 "dry_run": self._dry_run,
                 "control_interface": descriptor,
                 "required_motion_state": REQUIRED_MOTION_STATE,
@@ -846,8 +879,12 @@ class HeadServoPlugin:
         # Persistent domain-42 node; only the velocity subscription is cycled.
         if self._sub_node is None:
             sub_node = Node("t800_head_servo_sub", context=self._ros2.ctx_core)
+            activity_pub = sub_node.create_publisher(
+                String, self._activity_topic, reliable_qos
+            )
             self._ros2.executor_core.add_node(sub_node)
             self._sub_node = sub_node
+            self._activity_pub = activity_pub
         self._destroy_subscription(self._cmd_sub)
         self._cmd_sub = self._sub_node.create_subscription(
             String, topic, self._on_message, cmd_qos
