@@ -15,24 +15,12 @@ def configure_body_dds(path):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((server.get("host", "10.21.31.103"), server.get("tcp_port", 30001)))
         address = sock.getsockname()[0]
-    locators = "".join(
-        f"<locator><udpv4><address>{ip}</address></udpv4></locator>"
-        for ip in dict.fromkeys(("127.0.0.1", address))
-    )
     path.write_text(f'''<dds xmlns="http://www.eprosima.com"><profiles>
   <transport_descriptors><transport_descriptor>
     <transport_id>m20_robot_udp</transport_id><type>UDPv4</type>
     <interfaceWhiteList><address>127.0.0.1</address><address>{address}</address></interfaceWhiteList>
-    <sendBufferSize>8388608</sendBufferSize><receiveBufferSize>8388608</receiveBufferSize>
   </transport_descriptor></transport_descriptors>
   <participant profile_name="m20_robot" is_default_profile="true"><rtps>
-    <defaultUnicastLocatorList>{locators}</defaultUnicastLocatorList>
-    <builtin>
-      <metatrafficUnicastLocatorList>{locators}</metatrafficUnicastLocatorList>
-      <metatrafficMulticastLocatorList>
-        <locator><udpv4><address>239.255.0.1</address></udpv4></locator>
-      </metatrafficMulticastLocatorList>
-    </builtin>
     <userTransports><transport_id>m20_robot_udp</transport_id></userTransports>
     <useBuiltinTransports>false</useBuiltinTransports>
   </rtps></participant>
