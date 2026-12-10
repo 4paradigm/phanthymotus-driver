@@ -72,6 +72,48 @@ class RelayTests(unittest.TestCase):
             fake.close.assert_called()
 
 class DeploymentTests(unittest.TestCase):
+    def test_deployment_authorization_and_fail_closed(self):
+        import os
+        from unittest.mock import patch
+        for env, yaml_allowed, expected in [
+            (None, False, False), (None, True, True),
+            ("true", False, True), ("false", True, False),
+            ("typo", True, False), ("", True, False),
+        ]:
+            with self.subTest(env=env, yaml_allowed=yaml_allowed):
+                cfg={"allow_exclusive_registration":yaml_allowed}
+                with patch.dict(os.environ, {}, clear=True):
+                    if env is not None:
+                        os.environ["M20_GAS_RELAY_EXCLUSIVE"]=env
+                    card=GasSensorPlugin(None,"test",cfg)
+                self.assertIs(card.dispatch("query",{})["exclusive_registration_authorized"],expected)
+                self.assertIs(cfg["allow_exclusive_registration"],yaml_allowed)
+                if not expected:
+                    with patch("gas_sensor.socket.socket") as sock:
+                        result=card.dispatch("start",{"allow_exclusive_registration":True})
+                        self.assertEqual("error",result["state"])
+                        sock.assert_not_called()
+
+    def test_authorized_deployment_starts_relay(self):
+        import os
+        from unittest.mock import patch, Mock
+        fake=Mock()
+        fake.recv.side_effect=[packet(),OSError("closed")]
+        std=types.ModuleType("std_msgs")
+        msg=types.ModuleType("std_msgs.msg")
+        msg.String=type("String",(),{"data":""})
+        std.msg=msg
+        with patch.dict(os.environ,{"M20_GAS_RELAY_EXCLUSIVE":"true"}):
+            card=GasSensorPlugin(Mock(),"test",{"allow_exclusive_registration":False})
+        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}),patch("gas_sensor.socket.socket",return_value=fake):
+            card.start()
+            fake.send.assert_not_called()
+            card.dispatch("start",{})
+            card.worker.join(1)
+            fake.send.assert_called_once_with(b"read")
+            self.assertTrue(any(json.loads(c.args[0].data)["fresh"] for c in card.publisher.publish.call_args_list))
+            self.assertEqual("idle",card.dispatch("stop",{})["state"])
+
     def test_required_gases_cannot_be_replaced_by_extension(self):
         rows=json.loads(packet()[6:])
         rows.pop()

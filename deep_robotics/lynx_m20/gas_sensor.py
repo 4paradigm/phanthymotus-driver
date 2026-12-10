@@ -1,6 +1,7 @@
 """Opt-in read-only interface to the installed gas-modbus UDP relay."""
 import json
 import math
+import os
 import socket
 import threading
 import time
@@ -74,7 +75,13 @@ class GasSensorPlugin:
     PREFIX = "gas_sensor"
 
     def __init__(self, nodes, namespace, cfg):
-        self.nodes, self.cfg = nodes, cfg
+        self.nodes, self.cfg = nodes, dict(cfg)
+        # Only deployment-controlled configuration can authorize receiver takeover.
+        # An explicit environment setting overrides YAML; invalid values fail closed.
+        override = os.environ.get("M20_GAS_RELAY_EXCLUSIVE")
+        if override is not None:
+            self.cfg["allow_exclusive_registration"] = override.strip().lower() == "true"
+        self.exclusive_authorized = self.cfg.get("allow_exclusive_registration") is True
         self.topic = f"/{namespace}/lynx_m20/gas_sensor"
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
@@ -103,6 +110,7 @@ class GasSensorPlugin:
                 values.update(self.sample)
             return {**values, "state": "running" if running else "idle",
                     "fresh": fresh, "received_at": self.received_at, "age_s": age,
+                    "exclusive_registration_authorized": self.exclusive_authorized,
                     "rejected_frames": self.rejected, "last_error": self.error,
                     "topic_out": self.get_tool()["topic_out"]}
 
@@ -152,8 +160,9 @@ class GasSensorPlugin:
                 self.sock = None
             # This changes the relay's destination. Never register without
             # an operator confirming exclusive use in the deployment config.
-            if self.cfg.get("allow_exclusive_registration") is not True:
-                return {"state":"error", "error":"exclusive relay registration not authorized"}
+            if not self.exclusive_authorized:
+                return {"state":"error", "error":"exclusive relay registration not authorized; ask the deployment operator to set M20_GAS_RELAY_EXCLUSIVE=true after confirming sole receiver use",
+                        "exclusive_registration_authorized": False}
             from std_msgs.msg import String
             if self.publisher is None:
                 self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
