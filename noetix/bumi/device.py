@@ -733,6 +733,16 @@ class LocoPlugin:
 
         handler = None
         if tool_name == "loco" and action == "move":
+            for field in ("vx", "vy", "vyaw", "duration"):
+                minimum, maximum = (0, math.inf) if field == "duration" else (-1, 1)
+                try:
+                    value = _finite_number(args.get(field, 0), field)
+                except (ValueError, OverflowError):
+                    return {"state": "error", "command_sent": False, "error": f"{field} must be a finite number"}
+                if not minimum <= value <= maximum:
+                    limit = "non-negative" if field == "duration" else "in [-1, 1]"
+                    return {"state": "error", "command_sent": False,
+                            "error": f"{field} must be {limit}, got {value!r}"}
             handler = lambda: self._do_move(args)
         elif tool_name == "loco_relative_move" and action == "rotate":
             return self._do_rotate(args)
