@@ -34,7 +34,6 @@ import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
@@ -46,9 +45,13 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
+    from .depth_image import compress_depth
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .loco_servo import LocoServoPlugin
 except ImportError:  # main.py loads this module as a top-level file in the image
+    from depth_image import compress_depth
     from domain_bridge import BridgePublisher, CoreBridge
+    from loco_servo import LocoServoPlugin
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -1456,28 +1459,16 @@ class A3Nodes:
             return None
 
     def _encode_depth(self, msg):
-        """sensor_msgs/Image (16UC1) → CompressedImage "16UC1; compressedDepth zlib"."""
+        """Publish the fixed Motus image/depth-zlib layout."""
         try:
-            import numpy as np
-        except ImportError:
+            data = compress_depth(msg)
+        except (ImportError, ValueError):
             return None
-        height, width = int(msg.height), int(msg.width)
-        if str(getattr(msg, "encoding", "16UC1")) != "16UC1" or not height or not width:
-            return None
-        try:
-            raw = np.frombuffer(bytes(msg.data), np.uint8)
-            step_value = getattr(msg, "step", 0)
-            step = int(step_value) if isinstance(step_value, (int, float)) else width * 2
-            if step < width * 2 or raw.size < step * height:
-                raise ValueError(f"invalid depth layout step={step} width={width} height={height} bytes={raw.size}")
-            depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
-            depth = depth.view(np.uint16).reshape(height, width)
-            out = self._CompressedImage()
-            out.format = "16UC1; compressedDepth zlib"
-            out.data = zlib.compress(depth.tobytes(), 1)
-            return out
-        except Exception:
-            return None
+        out = self._CompressedImage()
+        out.format = "16UC1; compressedDepth zlib"
+        out.header = msg.header
+        out.data = data
+        return out
 
     def _probe_wrapper_type(self):
         """Try importing ros2_plugin_proto's RosMsgWrapper; None when absent."""
@@ -3029,6 +3020,7 @@ class LocoPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._lock = threading.Lock()
+        self._servo_owner = None
         self._task = None          # {"id", "target", "deadline", "ending": None | (status, result)}
         self._velocity = dict.fromkeys(self.AXES, 0.0)
         self._stream_limits = dict.fromkeys(self.AXES, (0.0, 0.0))
@@ -3102,13 +3094,13 @@ class LocoPlugin:
         """Ramp to zero and end the current walk (cancelled). Returns its action_id."""
         with self._lock:
             task = self._task
-            if task is not None and task["ending"] is None:
-                task["target"] = dict.fromkeys(self.AXES, 0.0)
-                task["ending"] = ("cancelled", {"reason": reason})
+            self._motion_revision += 1
+            self._servo_owner = None
+            self._end_walk(reason)
             thread = self._thread
         if wait and thread is not None:
             thread.join(timeout=3.0)
-        return task["id"] if task else None
+        return (task["id"] or "loco_servo") if task else None
 
     def block(self, reason) -> bool:
         """Refuse new walks (BUSY) until unblock(), and stop the current stream.
@@ -3139,6 +3131,75 @@ class LocoPlugin:
     def unblock(self):
         with self._lock:
             self._blocked = None
+
+    def open_velocity_stream(self):
+        """Reserve the existing walk publisher and verify hardware readiness."""
+        with self._lock:
+            if self._blocked or self._task or self._thread or self._servo_owner or self._publish_error:
+                raise RuntimeError("A3 底盘未空闲或未确认停车")
+            revision = self._motion_revision
+        firmware = self._firmware_limits()
+        rejected = _motion_gate(self.nodes.rpc, "loco_servo")
+        if rejected:
+            raise RuntimeError(rejected["reason"])
+        self._require_velocity_subscriber()
+        with self._lock:
+            if (revision != self._motion_revision or self._blocked or self._task
+                    or self._thread or self._servo_owner or self._publish_error):
+                raise RuntimeError("A3 底盘状态已变化，请重试")
+            self._stream_limits = firmware
+            self._servo_owner = object()
+            self._state_at = time.monotonic()
+            return self._servo_owner
+
+    def submit_velocity_stream(self, owner, twist, deadline):
+        """Refresh one short-lived velocity target using the existing 20 Hz loop."""
+        target = {"forward": twist[0], "lateral": twist[1], "angular": math.degrees(twist[5])}
+        with self._lock:
+            now = time.monotonic()
+            if owner is None or owner is not self._servo_owner:
+                raise RuntimeError("A3 速度流未持有底盘控制权")
+            if not math.isfinite(deadline) or not now < deadline <= now + 0.5:
+                raise ValueError("A3 速度指令已过期或有效期超过 500 ms")
+            if self._thread is None and now - self._state_at >= self.MONITOR_S:
+                try:
+                    info = _mc_info(self.nodes.rpc, timeout=self.MONITOR_RPC_TIMEOUT_S)
+                except Exception as exc:
+                    raise RuntimeError("无法确认 A3 行走状态") from exc
+                now = time.monotonic()
+                if not _mc_settled(info, "MOTION") or now >= deadline:
+                    raise RuntimeError("A3 未处于 MOTION 或速度指令在校验时已过期")
+                self._state_at = now
+            for axis, value in target.items():
+                lo, hi = self._stream_limits[axis]
+                card_lo, card_hi = self.CARD_LIMITS[axis]
+                if not max(lo, card_lo) <= value <= min(hi, card_hi):
+                    raise ValueError(f"A3 速度 {axis}={value:g} 超出固件或卡片范围")
+            if self._task is not None:
+                if self._task["ending"] is not None:
+                    if any(target.values()):
+                        raise RuntimeError("A3 上一条速度正在减速，请重新启动速度流")
+                    return
+                self._task["target"] = target
+                self._task["deadline"] = deadline
+            elif any(target.values()):
+                self._task = {"id": None, "target": target, "request": target,
+                              "duration": None, "turn": None, "deadline": deadline,
+                              "ending": None}
+                if self._thread is None:
+                    self._start_stream()
+
+    def close_velocity_stream(self, owner):
+        """Release only this session's control and let the walking loop brake."""
+        with self._lock:
+            if owner is not None and owner is self._servo_owner:
+                self._servo_owner = None
+                self._end_walk("velocity_stream_closed")
+
+    def _end_walk(self, reason):
+        if self._task is not None and self._task["ending"] is None:
+            self._task["target"] = dict.fromkeys(self.AXES, 0.0)
+            self._task["ending"] = ("cancelled", {"reason": reason})
 
     # -- move -------------------------------------------------------------------
 
@@ -3190,6 +3251,8 @@ class LocoPlugin:
         with self._lock:
             if self._blocked is not None:
                 return self._busy()
+            if self._servo_owner is not None or (self._task and self._task["id"] is None):
+                return _rejected("BUSY", "请先停止 loco_servo 并等底盘停稳")
             motion_revision = self._motion_revision
         try:
             firmware = self._firmware_limits()
@@ -3231,6 +3294,8 @@ class LocoPlugin:
             if self._blocked is not None:
                 return self._busy()
             old = self._task
+            if self._servo_owner is not None or (old and old["id"] is None):
+                return _rejected("BUSY", "请先停止 loco_servo 并等底盘停稳")
             if self._motion_revision != motion_revision:
                 return _rejected("NOT_READY", "行走校验期间运动控制状态已变化，请重试")
             if old and old["ending"] and old["ending"][0] == "error":
@@ -3391,6 +3456,8 @@ class LocoPlugin:
                                                             "target": task["request"]})
                         if task["ending"] is not None:
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
+                            if task["id"] is None:
+                                self._servo_owner = None
                     target = task["target"] if task is not None else dict.fromkeys(self.AXES, 0.0)
                     self._ramp(target, dt)
                     velocity = dict(self._velocity)
@@ -3409,7 +3476,7 @@ class LocoPlugin:
                     if stopped and task is not None and task["ending"] is not None and self._task is task:
                         settle, self._task = task, None
                     zero_frames = zero_frames + 1 if stopped and self._task is None else 0
-                if settle is not None:
+                if settle is not None and settle["id"] is not None:
                     _notify_async(settle["id"], *settle["ending"], "loco")
                 next_tick += dt
                 time.sleep(max(0.0, next_tick - time.monotonic()))
@@ -3422,8 +3489,9 @@ class LocoPlugin:
             task, self._task, self._thread = self._task, None, None
             self._velocity = dict.fromkeys(self.AXES, 0.0)
             self._publish_error = str(exc)
+            self._servo_owner = None
         print(f"[loco] publish failed: {exc}", flush=True)
-        if task is not None:
+        if task is not None and task["id"] is not None:
             _notify_async(task["id"], "error", {"code": "PUBLISH_FAILED", "reason": str(exc)}, "loco")
 
     def _monitor(self, stop_event, stream_thread):
@@ -3440,6 +3508,7 @@ class LocoPlugin:
                     self._state_at = time.monotonic()
                     continue
                 self._motion_revision += 1
+                self._servo_owner = None
                 task = self._task
                 if task and (task["ending"] is None or task["ending"][0] == "completed"):
                     task["target"] = dict.fromkeys(self.AXES, 0.0)
@@ -6187,6 +6256,9 @@ def build_plugins(config, namespace, ros2):
     wrapper_cmds = nodes.wrapper_available
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
+    if enabled("loco_servo"):
+        # Keep Navi integration in preview until A3 timing and stopping are measured.
+        plugins["loco_servo"] = LocoServoPlugin(nodes, acceleration=LocoPlugin.ACCEL)
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
