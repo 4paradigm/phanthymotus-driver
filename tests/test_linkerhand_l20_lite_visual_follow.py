@@ -77,9 +77,9 @@ def test_pose2d_visibility_channel_uses_mean_threshold():
     assert pose2d_flexions(body + points + points, "right") == {}
 def test_schema_declares_pose2d_stream_and_single_motion_gate():
     tool = make_plugin().get_tool(); assert tool["name"] == "servo" and tool["type"] == "actuator"; assert tool["topic_in"][0]["format"] == "sensor/pose2d"; assert tool["inputSchema"]["x-is-dangerous"] is True; assert tool["multiInstance"] is True
-    assert tool["configSchema"]["properties"]["bound_side"]["scope"] == "instance"; enum = tool["inputSchema"]["properties"]["action"]["enum"]; assert {"start", "stop", "pause", "resume", "info", "config"} <= set(enum)
-    assert enum[0] == "execute" and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [False, True]; options = [a for a in enum if a not in {"start", "stop", "info", "config"}]
-    titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}; assert [titles[a] for a in options] == ["Start", "Pause", "Resume"]; assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
+    assert tool["configSchema"]["properties"]["bound_side"]["scope"] == "instance"; enum = tool["inputSchema"]["properties"]["action"]["enum"]; assert {"stop", "pause", "resume", "info", "config"} <= set(enum)
+    assert enum[0] == "execute" and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True]; options = [a for a in enum if a not in {"start", "stop", "info", "config"}]
+    titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}; assert [titles[a] for a in options] == ["start", "pause", "resume"]; assert "start" not in enum and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True]; assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
 @pytest.mark.parametrize("change", [
     {"speed": 111}, {"speed": True}, {"speed": 0},
     {"speed_ratio": 1.2}, {"torque": 0}, {"torque": 256},
