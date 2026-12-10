@@ -1,14 +1,15 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
-| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 
@@ -109,7 +110,7 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
 
 ## 相机 IMU
 
@@ -134,7 +135,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_helios_relative_move.py tests/test_odom_format.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
