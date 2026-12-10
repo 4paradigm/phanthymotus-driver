@@ -201,7 +201,8 @@ class Worker:
         return {"accepted": accepted is True, "relay": state}
 
     async def _undock_async(self, distance, angle):
-        self.robot_task.charge_relay(False)
+        if self.robot_task.charge_relay(False) is not True:
+            raise RuntimeError("VMR rejected charge relay open; undock aborted")
         move = self.nav.MoveRelativeInfo()
         move.move_dist = float(distance)
         move.move_angle = float(angle)

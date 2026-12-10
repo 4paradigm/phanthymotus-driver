@@ -17,6 +17,9 @@ from common.vendor_runtime import action_schema, tool
 from .store import DockStore
 from .vmr_client import VmrClient, VmrUnavailable
 
+_MAX_GO_HOME_TIMEOUT = 1800
+_COMPLETION_GRACE_S = 15 + 30 + 5
+
 
 def _dock_type(value):
     if value is None:
@@ -100,7 +103,10 @@ class HomeCard:
         )
         schema["x-resource"] = "base"
         schema["x-is-dangerous"] = True
-        schema["x-completion"] = {"actions": ["go_home"], "timeout": self.charge_timeout + 60}
+        schema["x-completion"] = {
+            "actions": ["go_home"],
+            "timeout": _MAX_GO_HOME_TIMEOUT + _COMPLETION_GRACE_S,
+        }
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
         return tool(
             "home",
@@ -308,7 +314,8 @@ class HomeCard:
             raise ValueError("confirm_move=true is required for go_home")
         name = args.get("name", self.default_dock)
         timeout = args.get("timeout", self.charge_timeout)
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 30 <= timeout <= 1800:
+        if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
+                or not 30 <= timeout <= _MAX_GO_HOME_TIMEOUT):
             raise ValueError("timeout must be between 30 and 1800 seconds")
         dock_type = _dock_type(args.get("dock_type"))
         self._require_motor_enabled()

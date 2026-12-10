@@ -1,3 +1,4 @@
+import asyncio
 import threading
 from types import SimpleNamespace
 
@@ -269,6 +270,30 @@ def test_undock_rejects_motor_disabled(home):
     with pytest.raises(RuntimeError, match="motor_enable=0"):
         plugin.dispatch("undock", {"confirm_move": True})
     assert fake.undocked is None
+
+
+def test_completion_timeout_covers_max_go_home(home):
+    plugin, _, _, _ = home
+    timeout = plugin.get_tool()["inputSchema"]["x-completion"]["timeout"]
+    assert timeout >= 1800 + 15 + 30
+
+
+def test_undock_aborts_when_relay_rejected():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        def charge_relay(self, state):
+            return False
+
+    class Nav:
+        def MoveRelativeInfo(self):
+            raise AssertionError("move must not be constructed")
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    worker.nav = Nav()
+    with pytest.raises(RuntimeError, match="relay"):
+        asyncio.run(worker._undock_async(0.4, 180))
 
 
 def test_registration_requires_ca():
