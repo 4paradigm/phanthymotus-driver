@@ -584,9 +584,12 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
   `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
   `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
-  emergency stop. A 500 ms watchdog anchors the target to actual head feedback
-  on stream silence, and live `config` updates call `ControlSink.reconfigure()`
-  in place so sequence arbitration and `max_delta_per_step` baselines survive.
+  emergency stop. Explicit zero-velocity braking after motion, the 500 ms
+  watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
+  command so the motor controller stops immediately without coasting to the
+  `max_lead_deg` lookahead, and live `config` updates call
+  `ControlSink.reconfigure()` in place so sequence arbitration and
+  `max_delta_per_step` baselines survive.
 
 ## Head camera snapshot card
 

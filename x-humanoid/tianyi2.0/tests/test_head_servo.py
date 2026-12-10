@@ -151,13 +151,22 @@ def test_velocity_integration_publishes_clamped_head_positions(monkeypatch):
     assert by_id[2].pos == pytest.approx(max_lead, abs=1e-4)
     assert by_id[3].pos == pytest.approx(-max_lead, abs=1e-4)
 
-    # Explicit zero anchors target back to actual (0, 0) without publishing.
+    # First explicit zero after motion publishes one feedback-anchored brake
+    # hold at actual (0, 0) so firmware stops chasing the 8-deg lead target;
+    # subsequent zero keepalives stay silent.
     count_before = len(published)
     now[0] += 0.1
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    assert len(published) == count_before
+    assert len(published) == count_before + 1
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.0)
+    assert by_id[3].pos == pytest.approx(0.0)
     assert plugin._target_rad[2] == pytest.approx(0.0)
     assert plugin._target_rad[3] == pytest.approx(0.0)
+
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert len(published) == count_before + 1
 
 
 def test_soft_limits_clamp_pitch_and_yaw(monkeypatch):
@@ -643,3 +652,16 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
     assert "dds disconnected" in info["last_error"]
     assert info["last"]["verdict"] == "ERROR"
     plugin.stop()
+
+
+def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
+    from test_camera_lifecycle import _Ros2, device as DEV
+
+    assert DEV.LaserScanPlugin.PREFIX == "laser_scan"
+    slamtec = types.SimpleNamespace(get_laser_scan=lambda: None)
+    plugin = DEV.LaserScanPlugin({}, "nvidia_desktop", _Ros2(), slamtec)
+
+    assert plugin.dispatch("unknown_verb", {}) is None
+    assert plugin.dispatch("info", {})["state"] == "idle"
+    assert plugin.dispatch("start", {})["state"] == "running"
+    assert plugin.dispatch("stop", {})["state"] == "idle"

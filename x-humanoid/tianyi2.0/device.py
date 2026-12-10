@@ -7953,11 +7953,14 @@ class HealthCheckPlugin:
 class LaserScanPlugin:
     """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)"""
 
+    PREFIX = "laser_scan"
+
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
         self._cfg = dict(plugin_config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._slamtec = slamtec_client
+        self._lock = threading.Lock()
         self._topic = f"/{namespace}/state/laser_scan"
         self._topic_viz = f"/{namespace}/state/laser_scan_viz"
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
@@ -8006,25 +8009,27 @@ class LaserScanPlugin:
         }
 
     def start(self):
-        if self._running:
-            return
-        self._running = True
-        self._viz_stop.clear()
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
-        if self._pub_viz is not None:
-            self._viz_thread = threading.Thread(target=self._viz_loop, daemon=True)
-            self._viz_thread.start()
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._viz_stop.clear()
+            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            self._thread.start()
+            if self._pub_viz is not None:
+                self._viz_thread = threading.Thread(target=self._viz_loop, daemon=True)
+                self._viz_thread.start()
         print("[LaserScanPlugin] polling started")
 
     def stop(self):
-        self._running = False
-        self._viz_stop.set()
-        for attr in ("_thread", "_viz_thread"):
-            thread = getattr(self, attr, None)
+        with self._lock:
+            self._running = False
+            self._viz_stop.set()
+            poll_thread, self._thread = self._thread, None
+            viz_thread, self._viz_thread = self._viz_thread, None
+        for thread in (poll_thread, viz_thread):
             if thread is not None and thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=1.0)
-            setattr(self, attr, None)
 
     def _enrich_scan(self, data: dict) -> dict:
         payload = dict(data)
@@ -8107,17 +8112,20 @@ class LaserScanPlugin:
             cv2.circle(img, (size // 2, size // 2), int(r * scale), (50, 50, 50), 1)
             cv2.putText(img, f"{r}m", (size // 2 + 5, size // 2 - int(r * scale) + 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, (80, 80, 80), 1)
+        from array import array
         _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
         viz_msg = CompressedImage()
         viz_msg.format = "jpeg"
-        viz_msg.data = buf.tobytes()
+        viz_msg.data = array("B", buf.tobytes())
         self._pub_viz.publish(viz_msg)
 
-    def dispatch(self, action: str, args: dict) -> dict:
+    def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             self.start()
         elif action == "stop":
             self.stop()
+        elif action != "info":
+            return None
         return {"state": "running" if self._running else "idle",
                 "scan_interface": dict(self._scan_interface),
                 "topic_out": [{"topic": self._topic, "format": "data/json"},

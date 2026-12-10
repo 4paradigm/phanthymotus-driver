@@ -198,6 +198,7 @@ class HeadServoPlugin:
         self._power_status_at: float | None = None
 
         self._target_rad: dict[int, float] | None = None
+        self._moving_cmd = False
         self._last_apply_at: float | None = None
         self._last_command: list[float] = [0.0] * 6
         self._last: dict | None = None
@@ -426,6 +427,7 @@ class HeadServoPlugin:
             self._paused = False
             self._holding_state = ""
             self._target_rad = None
+            self._moving_cmd = False
             self._last_apply_at = None
             self._last_command = [0.0] * 6
             self._last = None
@@ -500,6 +502,7 @@ class HeadServoPlugin:
             self._paused = False
             self._holding_state = ""
             self._target_rad = None
+            self._moving_cmd = False
             self._last_apply_at = None
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
@@ -754,19 +757,34 @@ class HeadServoPlugin:
                 "fresh command received after watchdog hold",
             )
 
-        # Zero velocity anchors target to actual angle; avoid spamming identical holds.
+        # Zero velocity anchors target to actual angle; publish one feedback-anchored
+        # brake hold right after active motion so firmware does not finish the 8-deg
+        # lead target, then stay silent on repeated zero keepalives.
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
-            self._last_error = ""
-            self._last = {"verdict": "HOLD", "reason": "zero velocity"}
+            if self._moving_cmd:
+                self._moving_cmd = False
+                self._publish_head_pos(
+                    roll_rad=target[MOTOR_ROLL],
+                    pitch_rad=target[MOTOR_PITCH],
+                    yaw_rad=target[MOTOR_YAW],
+                    pitch_spd=MIN_MOTOR_SPD,
+                    yaw_spd=MIN_MOTOR_SPD,
+                    verdict="HOLD",
+                    reason="zero velocity",
+                )
+            else:
+                self._last_error = ""
+                self._last = {"verdict": "HOLD", "reason": "zero velocity"}
             return
 
-        self._publish_head_pos(
+        if self._publish_head_pos(
             roll_rad=target[MOTOR_ROLL],
             pitch_rad=target[MOTOR_PITCH],
             yaw_rad=target[MOTOR_YAW],
             pitch_spd=max(MIN_MOTOR_SPD, abs(wy)),
             yaw_spd=max(MIN_MOTOR_SPD, abs(wz)),
-        )
+        ):
+            self._moving_cmd = True
 
     def _integrate_target(self, wy: float, wz: float, now: float, *,
                           require_status: bool) -> dict[int, float] | None:
@@ -851,6 +869,7 @@ class HeadServoPlugin:
     def _hold(self, source: str = "watchdog"):
         """Watchdog / pause / stop hold: anchor target to current feedback and publish hold."""
         self._counts["holds"] += 1
+        self._moving_cmd = False
         self._last_command = [0.0] * 6
         self._last_apply_at = None
         has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
