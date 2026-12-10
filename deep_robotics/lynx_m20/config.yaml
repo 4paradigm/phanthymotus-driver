@@ -18,8 +18,6 @@ gas_sensor:
   # Relay has ONE receiver; enable only after exclusive use is authorized.
   # Deployment override: M20_GAS_RELAY_EXCLUSIVE=true (false revokes authorization).
   allow_exclusive_registration: false
-  # Verified relay extension mapping only. Empty for the observed six-gas relay.
-  verified_extensions: {}
 
 topics:
   motion_info: "/MOTION_INFO"

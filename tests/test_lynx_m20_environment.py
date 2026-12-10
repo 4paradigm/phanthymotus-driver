@@ -1,49 +1,53 @@
-import sys,unittest
-from pathlib import Path
-DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
-sys.path.insert(0,str(DRIVER))
-from gas_sensor import GasSensorPlugin, decode_frame, UNITS, MAGIC
 import json
-def packet(extras=()):
-    rows=[dict(name=k,unit=v,value="0",alarmStatus="0",magnification="10") for k,v in UNITS.items()]+list(extras)
-    b=json.dumps(rows).encode()
-    return MAGIC+len(b).to_bytes(2,"big")+b
-class EnvironmentTests(unittest.TestCase):
-    def test_unavailable_not_zero(self):
-        s=decode_frame(packet())
-        self.assertIsNone(s["temperature_c"])
-        self.assertIsNone(s["humidity_pct"])
-        self.assertIsNone(s["pressure_pa"])
-        self.assertIsNone(s["instrument_fault"])
-    def test_verified_extension_only(self):
-        row={"name":"fixture_T","unit":"C","value":"27.7"}
-        with self.assertRaises(ValueError):decode_frame(packet([row]))
-        m={"temperature_c":{"name":"fixture_T","unit":"C"}}
-        self.assertEqual(27.7,decode_frame(packet([row]),m)["temperature_c"])
-        self.assertIsNone(decode_frame(packet(),m)["temperature_c"])
-    def test_raw_status_extensions_preserve_strings(self):
-        rows=[
-            {"name":"fixture_fault","unit":"status","value":"CALIBRATING"},
-            {"name":"fixture_calibration","unit":"status","value":"001"},
-        ]
-        mapping={
-            "instrument_fault":{"name":"fixture_fault","unit":"status"},
-            "calibration_status_raw":{"name":"fixture_calibration","unit":"status"},
+import sys
+import unittest
+from pathlib import Path
+
+DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics" / "lynx_m20"
+sys.path.insert(0, str(DRIVER))
+
+from gas_sensor import GasSensorPlugin, UNITS, MAGIC, decode_frame
+
+
+def packet():
+    rows = [
+        {"name": name, "unit": unit, "value": "20.91" if name == "O2" else "0",
+         "alarmStatus": "0", "magnification": "10"}
+        for name, unit in UNITS.items()
+    ]
+    payload = json.dumps(rows).encode()
+    return MAGIC + len(payload).to_bytes(2, "big") + payload
+
+
+class GasSensorContractTests(unittest.TestCase):
+    def test_decoder_returns_only_six_verified_concentrations(self):
+        sample = decode_frame(packet())
+        self.assertEqual(set(sample), {"co", "h2s", "o2", "ex", "co2", "nox"})
+        self.assertEqual(sample["o2"], 20.91)
+
+    def test_info_contains_six_values_units_and_minimal_runtime_metadata(self):
+        info = GasSensorPlugin(None, "test", {}).dispatch("query", {})
+        expected = {
+            "co", "h2s", "o2", "ex", "co2", "nox",
+            "co_unit", "h2s_unit", "o2_unit", "ex_unit", "co2_unit", "nox_unit",
+            "state", "fresh", "age_s", "topic_out",
         }
-        sample=decode_frame(packet(rows),mapping)
-        self.assertEqual("CALIBRATING",sample["instrument_fault"])
-        self.assertEqual("001",sample["calibration_status_raw"])
+        self.assertEqual(set(info), expected)
+        self.assertEqual(info["co_unit"], "PPM")
+        self.assertEqual(info["o2_unit"], "%VOL")
+        self.assertEqual(info["state"], "idle")
+        self.assertFalse(info["fresh"])
 
-    def test_raw_status_rejects_boolean_and_empty_values(self):
-        mapping={"instrument_fault":{"name":"fixture_fault","unit":"status"}}
-        for value in (True, "", 1.5):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                decode_frame(packet([{"name":"fixture_fault","unit":"status","value":value}]),mapping)
+    def test_unverified_alarm_environment_and_device_fields_are_not_exposed(self):
+        info = GasSensorPlugin(None, "test", {}).dispatch("query", {})
+        excluded = {
+            "co_alarm", "h2s_alarm", "o2_alarm", "ex_alarm", "co2_alarm", "nox_alarm",
+            "temperature_c", "humidity_pct", "pressure_pa", "instrument_fault",
+            "calibration_status_raw", "alarm_active", "alarm_semantics_verified",
+            "exclusive_registration_authorized", "rejected_frames", "last_error", "received_at",
+        }
+        self.assertTrue(excluded.isdisjoint(info))
 
-    def test_no_fake_alarm_meaning(self):
-        s=decode_frame(packet())
-        self.assertFalse(s["alarm_semantics_verified"])
-        self.assertIsNone(s["alarm_active"])
-    def test_stale_info_clears_extensions(self):
-        c=GasSensorPlugin(None,"test",{})
-        self.assertIsNone(c.dispatch("info",{})["temperature_c"])
+
+if __name__ == "__main__":
+    unittest.main()

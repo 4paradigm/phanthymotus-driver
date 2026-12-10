@@ -14,8 +14,7 @@ class Tests(unittest.TestCase):
     def test_decode(self):
         result=decode_frame(packet())
         self.assertEqual(result["o2"],20.91)
-        self.assertEqual(result["co2_alarm"],"0")
-        self.assertEqual(result["ex_unit"],"%LEL")
+        self.assertEqual(set(result), {"co", "h2s", "o2", "ex", "co2", "nox"})
     def test_bad_header_and_length(self):
         for value in [b"",b"bad!"+packet()[4:],packet()[:-1]]:
             with self.assertRaises(ValueError): decode_frame(value)
@@ -86,7 +85,7 @@ class DeploymentTests(unittest.TestCase):
                     if env is not None:
                         os.environ["M20_GAS_RELAY_EXCLUSIVE"]=env
                     card=GasSensorPlugin(None,"test",cfg)
-                self.assertIs(card.dispatch("query",{})["exclusive_registration_authorized"],expected)
+                self.assertIs(card.exclusive_authorized,expected)
                 self.assertIs(cfg["allow_exclusive_registration"],yaml_allowed)
                 if not expected:
                     with patch("gas_sensor.socket.socket") as sock:
@@ -114,12 +113,12 @@ class DeploymentTests(unittest.TestCase):
             self.assertTrue(any(json.loads(c.args[0].data)["fresh"] for c in card.publisher.publish.call_args_list))
             self.assertEqual("idle",card.dispatch("stop",{})["state"])
 
-    def test_required_gases_cannot_be_replaced_by_extension(self):
+    def test_extra_unverified_channels_are_rejected(self):
         rows=json.loads(packet()[6:])
         rows.pop()
         rows.append({"name":"fixture_T","unit":"C","value":"27.7"})
         with self.assertRaises(ValueError):
-            decode_frame(packet(rows), {"temperature_c":{"name":"fixture_T","unit":"C"}})
+            decode_frame(packet(rows))
 
     def test_prefix_and_query(self):
         card=GasSensorPlugin(None,"test",{})

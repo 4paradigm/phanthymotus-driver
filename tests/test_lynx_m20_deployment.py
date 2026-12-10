@@ -96,14 +96,18 @@ class DeploymentTest(unittest.TestCase):
         with patch.dict(sys.modules, {"std_msgs": std, "std_msgs.msg": msg}), \
              patch.dict(os.environ, {"M20_GAS_RELAY_EXCLUSIVE": "true"}, clear=True), \
              patch("device.M20Nodes", return_value=nodes), patch("gas_sensor.socket.socket") as sock:
-            bundle = DriverBundle(build_plugins({"model_variant": "pro"}, "test", None))
+            plugins = build_plugins({"model_variant": "pro"}, "test", None)
+            gas_plugin = next(plugin for plugin in plugins if getattr(plugin, "PREFIX", None) == "gas_sensor")
+            bundle = DriverBundle(plugins)
             bundle.start_all()
             sock.assert_not_called()
             from unittest.mock import call
             self.assertEqual([call.create_publisher(msg.String, "/test/lynx_m20/gas_sensor", 10),
                               call.start()], bridge.method_calls)
-            self.assertTrue(bundle.dispatch("gas_sensor", {"action": "query"})["exclusive_registration_authorized"])
-            self.assertFalse(bundle.dispatch("gas_sensor", {"action": "query"})["fresh"])
+            self.assertTrue(gas_plugin.exclusive_authorized)
+            info = bundle.dispatch("gas_sensor", {"action": "query"})
+            self.assertFalse(info["fresh"])
+            self.assertNotIn("exclusive_registration_authorized", info)
 
     def test_child_uses_core_profile_and_preserves_publisher_qos(self):
         from domain_bridge import _publish_core
