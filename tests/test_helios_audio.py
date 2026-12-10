@@ -191,7 +191,9 @@ def speaker(mixer):
         return processes[-1]
 
     ros = FakeRos()
-    return HeliosSpeaker({}, ros=ros, popen=popen, mixer=mixer), ros, processes
+    # Warm-up off: these tests look at the queue right after start (see the warm-up tests).
+    return (HeliosSpeaker({"speaker_preroll_ms": 0}, ros=ros, popen=popen, mixer=mixer),
+            ros, processes)
 
 
 def test_speaker_plays_input_topic_and_restores_muted_line_out():
@@ -901,4 +903,32 @@ def test_speaker_rejects_an_oversized_audio_message_before_splitting_it():
     # A normal 2 s TTS chunk at the limit's side still plays.
     callback(AUDIO_FORMAT, b"\x01\x00" * 16000 * 2)
     assert len(split) == 2 * 1000 // 32 + 1
+    spk.dispatch("stop", {})
+
+
+def test_tts_arriving_during_the_warm_up_keeps_its_first_frames():
+    # Core starts the speaker together with TTS: a 160 ms prebuffer, then real time. During the
+    # 300 ms warm-up that is more than the 400 ms queue; the oldest frames, the start of the
+    # first word, were dropped ("我" heard cut in half). Nothing may be dropped now.
+    stdin = RecordingStdin()
+
+    def popen(cmd, **kwargs):
+        process = FakePlayback()
+        process.stdin = stdin
+        return process
+    ros = FakeRos()
+    spk = HeliosSpeaker({"speaker_preroll_ms": 300}, ros=ros, popen=popen, mixer=FakeMixer())
+    spk.dispatch("start", {"input_topic": "/tts"})
+    callback = ros.subscriptions["/tts"]
+    frames = [array.array("h", [1000 + i] * FRAME_SAMPLES).tobytes() for i in range(30)]
+    for frame in frames[:5]:  # TTS prebuffer
+        callback(AUDIO_FORMAT, frame)
+    for frame in frames[5:]:  # then real time
+        time.sleep(FRAME_MS / 1000)
+        callback(AUDIO_FORMAT, frame)
+    assert spk.dispatch("info", {})["dropped"] == 0
+    audio = [w for w in stdin.writes if any(w)]
+    assert wait_for(lambda: any(w for w in stdin.writes if any(w)))
+    first = array.array("h"); first.frombytes(next(w for w in stdin.writes if any(w))[:4])
+    assert first[0] == 1000  # the very first frame of the word is the first audio played
     spk.dispatch("stop", {})

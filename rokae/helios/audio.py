@@ -598,7 +598,22 @@ class HeliosSpeaker:
         # first syllable (TTS "我爱第四范式" played as "爱第四范式"), so a freshly started aplay
         # gets speaker_preroll_ms of silence first; audio arriving meanwhile waits in the queue.
         warm_until = time.monotonic() + self._preroll_ms / 1000 if self._keep_alive else 0.0
+        # Audio that arrives during the warm-up must not overflow the queue: TTS sends a 160 ms
+        # prebuffer and then real time, so 300 ms of warm-up pushed it past the 400 ms cap and the
+        # oldest frames, the start of the first word, were dropped ("我" cut in half). The cap is
+        # raised by the warm-up length and goes back once the queue is under the normal cap again;
+        # the standing-backlog trimming below sheds the extra delay, quietest frames first.
+        raised = self._keep_alive and self._preroll_ms > 0
+        if raised:
+            with q.mutex:
+                q.maxsize += -(-self._preroll_ms // FRAME_MS)
         while True:
+            if raised and time.monotonic() >= warm_until:
+                normal = self._live_frames if self._live else self._queue_frames
+                if q.qsize() <= normal:
+                    with q.mutex:
+                        q.maxsize = normal
+                    raised = False
             if time.monotonic() < warm_until:
                 while fd is not None and _pipe_bytes(fd) >= out_frame:
                     if stop.wait(PIPE_POLL_S):
