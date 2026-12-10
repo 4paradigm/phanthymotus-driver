@@ -2586,6 +2586,7 @@ class ControlledSpatialPlugin:
             self.last_error = (
                 'Mapping start failed and host localization rollback also '
                 f'failed: {rollback_error}')
+        return rollback_error
 
     def _requires_localization(self):
         return self.config.get('require_origin_localization') or self.config.get('require_tag_localization')
@@ -2964,22 +2965,30 @@ class ControlledSpatialPlugin:
                 raise ValueError('Map already exists; use a new map name')
             self._require_scan()
             with self.lock:
-                previous_map = self.active_map
-            host_mode_switched = False
+                previous_map = self.active_map or self.static_map_name
+            host_mode_switch_attempted = False
             try:
+                # The mapping SLAM process owns the vendor /unix_slam services.
+                # They are not guaranteed to exist while static AMCL is active.
+                if self.static_map_mode:
+                    host_mode_switch_attempted = True
+                    self._localization_mode('mapping')
                 names = self._call('get_map_list').map_names
                 if name in names or any(
                         m['name'] == name for m in self.store.maps()):
                     raise ValueError('Map already exists; use a new map name')
-                if self.static_map_mode:
-                    self._localization_mode('mapping')
-                    host_mode_switched = True
                 self._transition()
                 self._call('reset')
                 self._call('set_localization_mode', data=False)
-            except Exception:
-                if self.static_map_mode and host_mode_switched:
-                    self._restore_after_mapping_failure(previous_map)
+            except Exception as exc:
+                rollback_error = ''
+                if self.static_map_mode and host_mode_switch_attempted:
+                    rollback_error = self._restore_after_mapping_failure(
+                        previous_map)
+                if rollback_error:
+                    raise RuntimeError(
+                        f'{exc}; host localization rollback also failed: '
+                        f'{rollback_error}') from exc
                 raise
             with self.lock:
                 self.active_map = name

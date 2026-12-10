@@ -848,7 +848,7 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
-    def test_start_mapping_rejects_vendor_name_before_mode_switch(self):
+    def test_start_mapping_rolls_back_when_vendor_name_exists(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
             plugin = MODULE.ControlledSpatialPlugin({
@@ -871,7 +871,118 @@ class StraightPlanTests(unittest.TestCase):
                 self.assertEqual(final["status"], "error")
                 self.assertEqual(plugin.active_map, "old")
                 self.assertFalse(plugin.mapping)
-                plugin._localization_mode.assert_not_called()
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[0].args,
+                    ("mapping",),
+                )
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[1].args,
+                    ("static", "old"),
+                )
+            finally:
+                plugin.store.close()
+
+    def test_start_mapping_rolls_back_when_mode_switch_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.scan_received = time.monotonic()
+            plugin.active_map = "old"
+            plugin.static_map_name = "old"
+            plugin._localization_mode = Mock(side_effect=[
+                RuntimeError("mapping service failed"),
+                None,
+            ])
+            plugin._notify = Mock()
+            plugin.node = object()
+            try:
+                result = plugin.dispatch(
+                    "start_mapping", {"map_name": "new"})
+                plugin.response_sent(result["action_id"])
+                final = wait_for_map_operation(plugin, result["action_id"])
+                self.assertEqual(final["status"], "error")
+                self.assertIn(
+                    "mapping service failed", final["result"]["error"])
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[0].args,
+                    ("mapping",),
+                )
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[1].args,
+                    ("static", "old"),
+                )
+                self.assertEqual(plugin.active_map, "old")
+                self.assertFalse(plugin.mapping)
+                self.assertFalse(plugin.localization_verified)
+            finally:
+                plugin.store.close()
+
+    def test_start_mapping_uses_static_map_for_rollback_without_active_map(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.scan_received = time.monotonic()
+            plugin.active_map = None
+            plugin.static_map_name = "old"
+            plugin._localization_mode = Mock(side_effect=[
+                RuntimeError("mapping service failed"),
+                None,
+            ])
+            plugin._notify = Mock()
+            plugin.node = object()
+            try:
+                result = plugin.dispatch(
+                    "start_mapping", {"map_name": "new"})
+                plugin.response_sent(result["action_id"])
+                final = wait_for_map_operation(plugin, result["action_id"])
+                self.assertEqual(final["status"], "error")
+                self.assertEqual(
+                    plugin._localization_mode.call_args_list[1].args,
+                    ("static", "old"),
+                )
+                self.assertEqual(plugin.active_map, "old")
+            finally:
+                plugin.store.close()
+
+    def test_start_mapping_reports_rollback_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "old",
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            plugin.scan_received = time.monotonic()
+            plugin.active_map = "old"
+            plugin.static_map_name = "old"
+            plugin._localization_mode = Mock(side_effect=[
+                RuntimeError("mapping service failed"),
+                RuntimeError("static restore failed"),
+                RuntimeError("idle restore failed"),
+            ])
+            plugin._notify = Mock()
+            plugin.node = object()
+            try:
+                result = plugin.dispatch(
+                    "start_mapping", {"map_name": "new"})
+                plugin.response_sent(result["action_id"])
+                final = wait_for_map_operation(plugin, result["action_id"])
+                self.assertEqual(final["status"], "error")
+                self.assertIn(
+                    "mapping service failed", final["result"]["error"])
+                self.assertIn(
+                    "static restore failed", final["result"]["error"])
             finally:
                 plugin.store.close()
 

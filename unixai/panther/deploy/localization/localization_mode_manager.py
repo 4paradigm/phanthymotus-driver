@@ -14,6 +14,8 @@ MAPS_DIR = Path('/opt/phanthy-motus/data/maps')
 MAP_PATH_FILE = Path('/home/unix_ai/config/static_map.path')
 STATE_FILE = CONTROL_DIR / 'state.json'
 LOCK = threading.Lock()
+STATIC_UNIT = 'panther-static-localization.service'
+MAPPING_UNIT = 'panther-mapping-slam.service'
 
 
 def systemctl(*args):
@@ -40,15 +42,59 @@ def wait_active(unit, timeout_s=20):
     raise RuntimeError(f'{unit} did not become active within {timeout_s}s')
 
 
+def is_active(unit):
+    result = subprocess.run(
+        ['systemctl', 'is-active', '--quiet', unit],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def write_state(**payload):
+    STATE_FILE.write_text(
+        json.dumps(payload, ensure_ascii=True) + '\n',
+        encoding='utf-8',
+    )
+
+
+def current_map_name():
+    try:
+        path = Path(MAP_PATH_FILE.read_text(encoding='utf-8').strip())
+    except OSError:
+        return None
+    return path.parent.name if path.name else None
+
+
 def switch_to_mapping():
     with LOCK:
-        systemctl('stop', 'panther-static-localization.service')
-        systemctl('start', 'panther-mapping-slam.service')
-        wait_active('panther-mapping-slam.service')
-        STATE_FILE.write_text(
-            json.dumps({'mode': 'mapping'}, ensure_ascii=True) + '\n',
-            encoding='utf-8',
-        )
+        static_was_active = is_active(STATIC_UNIT)
+        previous_map = current_map_name() if static_was_active else None
+        try:
+            if static_was_active:
+                systemctl('stop', STATIC_UNIT)
+            systemctl('start', MAPPING_UNIT)
+            wait_active(MAPPING_UNIT)
+        except Exception as exc:
+            rollback_error = ''
+            try:
+                systemctl('stop', MAPPING_UNIT)
+                if static_was_active and previous_map:
+                    systemctl('restart', STATIC_UNIT)
+                    wait_active(STATIC_UNIT)
+                    write_state(mode='static', map_name=previous_map)
+                else:
+                    systemctl('stop', STATIC_UNIT)
+                    write_state(mode='idle')
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+            if rollback_error:
+                raise RuntimeError(
+                    f'mapping switch failed: {exc}; rollback failed: '
+                    f'{rollback_error}') from exc
+            raise RuntimeError(
+                f'mapping switch failed: {exc}; previous mode restored') from exc
+        write_state(mode='mapping')
         return {'state': 'mapping'}
 
 
@@ -59,25 +105,55 @@ def switch_to_static(map_name):
     if not yaml_path.is_file():
         raise ValueError(f'map yaml not found: {yaml_path}')
     with LOCK:
-        systemctl('stop', 'panther-mapping-slam.service')
-        MAP_PATH_FILE.write_text(str(yaml_path) + '\n', encoding='utf-8')
-        systemctl('restart', 'panther-static-localization.service')
-        wait_active('panther-static-localization.service')
-        STATE_FILE.write_text(
-            json.dumps({'mode': 'static', 'map_name': map_name}, ensure_ascii=True) + '\n',
-            encoding='utf-8',
-        )
+        mapping_was_active = is_active(MAPPING_UNIT)
+        static_was_active = is_active(STATIC_UNIT)
+        previous_path = None
+        try:
+            previous_path = MAP_PATH_FILE.read_text(encoding='utf-8').strip()
+        except OSError:
+            pass
+        previous_map = Path(previous_path).parent.name if previous_path else None
+        try:
+            if mapping_was_active:
+                systemctl('stop', MAPPING_UNIT)
+            MAP_PATH_FILE.write_text(str(yaml_path) + '\n', encoding='utf-8')
+            systemctl('restart', STATIC_UNIT)
+            wait_active(STATIC_UNIT)
+        except Exception as exc:
+            rollback_error = ''
+            try:
+                if mapping_was_active:
+                    systemctl('stop', STATIC_UNIT)
+                    systemctl('start', MAPPING_UNIT)
+                    wait_active(MAPPING_UNIT)
+                    write_state(mode='mapping')
+                elif static_was_active and previous_path:
+                    MAP_PATH_FILE.write_text(
+                        previous_path + '\n', encoding='utf-8')
+                    systemctl('restart', STATIC_UNIT)
+                    wait_active(STATIC_UNIT)
+                    write_state(mode='static', map_name=previous_map)
+                else:
+                    systemctl('stop', MAPPING_UNIT)
+                    systemctl('stop', STATIC_UNIT)
+                    write_state(mode='idle')
+            except Exception as rollback_exc:
+                rollback_error = str(rollback_exc)
+            if rollback_error:
+                raise RuntimeError(
+                    f'static switch failed: {exc}; rollback failed: '
+                    f'{rollback_error}') from exc
+            raise RuntimeError(
+                f'static switch failed: {exc}; previous mode restored') from exc
+        write_state(mode='static', map_name=map_name)
         return {'state': 'static', 'map_name': map_name}
 
 
 def switch_to_idle():
     with LOCK:
-        systemctl('stop', 'panther-mapping-slam.service')
-        systemctl('stop', 'panther-static-localization.service')
-        STATE_FILE.write_text(
-            json.dumps({'mode': 'idle'}, ensure_ascii=True) + '\n',
-            encoding='utf-8',
-        )
+        systemctl('stop', MAPPING_UNIT)
+        systemctl('stop', STATIC_UNIT)
+        write_state(mode='idle')
         return {'state': 'idle'}
 
 
@@ -95,14 +171,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif action == 'status':
                 result = {
                     'state': 'status',
-                    'static': subprocess.run(
-                        ['systemctl', 'is-active', '--quiet',
-                         'panther-static-localization.service']
-                    ).returncode == 0,
-                    'mapping': subprocess.run(
-                        ['systemctl', 'is-active', '--quiet',
-                         'panther-mapping-slam.service']
-                    ).returncode == 0,
+                    'static': is_active(STATIC_UNIT),
+                    'mapping': is_active(MAPPING_UNIT),
                 }
             else:
                 raise ValueError(f'unknown action: {action}')
