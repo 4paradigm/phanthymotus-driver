@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""把 PICO 遥操命令转发给 Q5 teleop_control（跨 domain 的控制侧 bridge）。
+
+Q5 本体在 Domain 211（CycloneDDS），PICO driver 在共享层 Domain 42（Fast DDS）。
+本进程与 q5_bus_bridge 一样运行在 Domain 42，订阅 PICO 发布的 /teleop/command
+（std_msgs/String，data 为 JSON），把输入帧通过本地 MCP 转发给 teleop_control：
+operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/submit_frame。
+
+进程刻意不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
+白名单写死，避免 bridge 被构造消息触发其他 actuator。核心转发逻辑不依赖 rclpy，
+可在无 ROS 环境用 mock MCP 单测。
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+from fastdds_transport import configure_fastdds_transport
+
+CARD = "teleop_control"
+DEFAULT_DRIVER_URL = "http://127.0.0.1:15793/mcp"
+DEFAULT_COMMAND_TOPIC = "/teleop/command"
+DEFAULT_STATE_TOPIC = "/teleop/state"
+DEFAULT_FEEDBACK_HZ = 30.0
+DEFAULT_TIMEOUT_SECONDS = 2.0
+MAX_WIRE_BYTES = 65536
+
+
+def _reject_duplicate_key(pairs):
+    decoded = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError("duplicate_key:" + key)
+        decoded[key] = value
+    return decoded
+
+
+def _positive_float(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return value if value > 0 else default
+
+
+def _env_bool(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no")
+
+
+class McpClient:
+    """只走 tools/call 的最小 JSON-RPC 客户端，目标卡由调用方白名单约束。"""
+
+    def __init__(self, url, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
+        self._url = url
+        self._timeout_seconds = timeout_seconds
+        self._request_id = 0
+
+    def call_tool(self, name, arguments):
+        self._request_id += 1
+        payload = json.dumps({
+            "jsonrpc": "2.0", "id": self._request_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            self._url, data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
+            envelope = json.loads(response.read().decode("utf-8"))
+        if not isinstance(envelope, dict):
+            raise ValueError("MCP response is not an object")
+        if "error" in envelope:
+            raise RuntimeError(f"MCP error: {envelope['error']}")
+        result = envelope.get("result")
+        content = result.get("content") if isinstance(result, dict) else None
+        if not isinstance(content, list) or not content:
+            raise ValueError("MCP response has no content")
+        text = content[0].get("text") if isinstance(content[0], dict) else None
+        if not isinstance(text, str):
+            raise ValueError("MCP content is not text")
+        return json.loads(text)
+
+
+class TeleopForwarder:
+    """PICO 消息到 teleop_control 动作的状态机，与 ROS 解耦便于单测。"""
+
+    def __init__(self, mcp, auto_calibrate=True):
+        self._mcp = mcp
+        self._auto_calibrate = auto_calibrate
+        self.started = False
+        self.calibrated = False
+        self._pending_frame = None
+        self.inputs = 0
+        self.operations = 0
+        self.rejected = 0
+
+    def _call_card(self, action, frame=None):
+        arguments = {"action": action}
+        if frame is not None:
+            arguments["frame"] = frame
+        return self._mcp.call_tool(CARD, arguments)
+
+    def handle_operation(self, value):
+        self.operations += 1
+        action = value.get("action")
+        if action == "begin":
+            self.started = True
+            self.calibrated = False
+            return self._call_card("start")
+        if action == "calibrate":
+            frame = self._pending_frame or value
+            result = self._call_card("calibrate", frame)
+            self.calibrated = True
+            return result
+        if action in ("finish", "stop"):
+            result = self._call_card("stop")
+            self.started = False
+            self.calibrated = False
+            self._pending_frame = None
+            return result
+        return {"ignored_operation": action}
+
+    def handle_input(self, value):
+        self.inputs += 1
+        self._pending_frame = value
+        if not self.started:
+            self._call_card("start")
+            self.started = True
+        if not self.calibrated:
+            if self._auto_calibrate:
+                self.calibrated = True
+                return self._call_card("calibrate", value)
+            return {"waiting_calibration": True}
+        return self._call_card("submit_frame", value)
+
+    def handle_message(self, value):
+        if not isinstance(value, dict):
+            raise ValueError("invalid_message")
+        kind = value.get("kind")
+        if kind == "operation":
+            return self.handle_operation(value)
+        if kind == "input":
+            return self.handle_input(value)
+        self.rejected += 1
+        return {"ignored_kind": kind}
+
+
+def main() -> None:
+    fastdds_profile = configure_fastdds_transport()
+    try:
+        import rclpy
+        from rclpy.node import Node
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+        from std_msgs.msg import String
+    except ImportError as exc:
+        raise SystemExit(f"[q5-teleop] ROS 2 String support is required: {exc}")
+
+    driver_url = os.environ.get("Q5_DRIVER_URL", DEFAULT_DRIVER_URL)
+    command_topic = os.environ.get("Q5_TELEOP_COMMAND_TOPIC", DEFAULT_COMMAND_TOPIC)
+    state_topic = os.environ.get("Q5_TELEOP_STATE_TOPIC", DEFAULT_STATE_TOPIC)
+    feedback_hz = _positive_float("Q5_TELEOP_FEEDBACK_HZ", DEFAULT_FEEDBACK_HZ)
+    auto_calibrate = _env_bool("Q5_TELEOP_AUTO_CALIBRATE", True)
+
+    rclpy.init()
+    node = Node("q5_teleop_bridge")
+    forwarder = TeleopForwarder(McpClient(driver_url), auto_calibrate)
+    state_publisher = node.create_publisher(String, state_topic, 16)
+
+    qos = QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=16,
+    )
+
+    def publish_bridge_state(last_result):
+        message = String()
+        message.data = json.dumps({
+            "bridge": "q5_teleop_bridge",
+            "started": forwarder.started,
+            "calibrated": forwarder.calibrated,
+            "inputs": forwarder.inputs,
+            "operations": forwarder.operations,
+            "rejected": forwarder.rejected,
+            "last_result": last_result,
+        }, ensure_ascii=False)
+        state_publisher.publish(message)
+
+    def on_command(message):
+        raw = message.data
+        if len(raw.encode("utf-8")) > MAX_WIRE_BYTES:
+            forwarder.rejected += 1
+            return
+        try:
+            value = json.loads(raw, object_pairs_hook=_reject_duplicate_key)
+            result = forwarder.handle_message(value)
+        except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
+            forwarder.rejected += 1
+            node.get_logger().warning(f"teleop forward failed: {exc}")
+            result = {"error": str(exc)}
+        publish_bridge_state(result)
+
+    node.create_subscription(String, command_topic, on_command, qos)
+
+    def feedback_tick():
+        try:
+            card_info = forwarder._mcp.call_tool(CARD, {"action": "info"})
+        except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
+            card_info = {"error": str(exc)}
+        message = String()
+        message.data = json.dumps(
+            {"bridge_feedback": True, "card_info": card_info}, ensure_ascii=False)
+        state_publisher.publish(message)
+
+    node.create_timer(1.0 / feedback_hz, feedback_tick)
+    print(
+        f"[q5-teleop] {command_topic} -> MCP {driver_url} -> {CARD}; "
+        f"state {state_topic} at {feedback_hz:g}Hz; "
+        f"Fast DDS profile={fastdds_profile or 'deployment-default'}",
+        flush=True,
+    )
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

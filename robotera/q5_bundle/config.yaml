@@ -144,5 +144,10 @@ plugins:
     enabled: true
   teleop_state:
     enabled: true
+  teleop_control:
+    enabled: true
+    # shadow=只算不发（默认）；确认安全后再切 live 经 /wr1_controller/commands 下发
+    mode: "shadow"
+    position_scale: 0.5
   robot_status:
     enabled: true
