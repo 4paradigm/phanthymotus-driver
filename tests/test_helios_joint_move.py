@@ -1,12 +1,18 @@
 from collections import deque
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import queue
+import shutil
+import ssl
+import subprocess
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+
+import pytest
 
 from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios.joint_move import Feedback, HeliosJointMove, MotionNotSubmitted
@@ -69,6 +75,72 @@ class Controller:
         self.commands.append(("stop", side))
         self.state = "idle"
         self.motion_id = None
+
+
+def test_acp_completion_trusts_agent_core_certificate_without_san(tmp_path, monkeypatch):
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("OpenSSL is required for the local Agent Core certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    config = tmp_path / "openssl.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="utf-8")
+    subprocess.run([
+        openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-keyout", str(key), "-out", str(cert), "-config", str(config), "-subj", "/CN=phanthy-motus",
+    ], check=True, capture_output=True, timeout=10)
+    received = queue.Queue()
+
+    class CoreHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "action_id": payload["action_id"]}).encode())
+            received.put((self.path, payload))
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert, key)
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    core_url = "https://phanthy-motus:15678"
+    monkeypatch.setenv("AGENT_CORE_URL", core_url)
+    card = HeliosJointMove({}, Controller())
+    bundle = DriverBundle([card])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CoreHandler) as server:
+        server.socket = server_context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def post_to_loopback(request, *, timeout, context):
+            # Route the default Compose endpoint to the fixture without changing trust policy.
+            url = request.full_url.replace(core_url, f"https://127.0.0.1:{server.server_port}", 1)
+            loopback = Request(url, data=request.data, headers=dict(request.header_items()), method=request.method)
+            opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+            return opener.open(loopback, timeout=timeout)
+
+        try:
+            with patch("rokae.helios.joint_move.urlopen", side_effect=post_to_loopback) as callback:
+                card.start()
+                try:
+                    receipt = bundle.dispatch("arm_control", {
+                        "action": "move_j", "side": "left", "joint1_deg": 5, "confirm_move": True,
+                    })
+                    bundle.action_response_sent(receipt["action_id"])
+                    path, payload = received.get(timeout=3)
+                finally:
+                    card.stop()
+                callback.assert_called_once()
+                assert callback.call_args.args[0].full_url == core_url + "/api/acp/complete"
+                client_context = callback.call_args.kwargs["context"]
+                assert client_context.check_hostname is False
+                assert client_context.verify_mode == ssl.CERT_REQUIRED
+                assert path == "/api/acp/complete"
+                assert payload["action_id"] == receipt["action_id"]
+                assert payload["tool"] == "arm_control"
+                assert payload["status"] == "completed"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class HeliosJointMoveTests(unittest.TestCase):

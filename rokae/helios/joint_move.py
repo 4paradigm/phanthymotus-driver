@@ -244,6 +244,9 @@ class HeliosJointMove:
             if not ca and self.notify is None:
                 raise RuntimeError("AGENT_CORE_CA_CERT is required for motion completion callbacks")
             context = None if self.notify is not None else ssl.create_default_context(cafile=ca)
+            if context is not None:
+                # Agent Core's self-signed certificate has no SAN. Trust the mounted certificate.
+                context.check_hostname = False
         except (OSError, RuntimeError):
             if action != "stop_motion":
                 raise

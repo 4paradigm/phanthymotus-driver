@@ -30,7 +30,7 @@
 
 iNex 后端默认启用，单卡 `start` 返回 `ready`。Driver 和卡片启动时尚未建立运动会话。仅做表单联调时，使用下方的禁用手臂运动覆盖文件，`start` 返回 `unavailable`。
 
-标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，在容器内将 `phanthy-motus` 解析到 `127.0.0.1`，并用 `https://phanthy-motus:15678` 回传动作结果。标准主机不再需要手动追加运动或 TLS 覆盖文件；旧测试 Compose 重新生成后只需用新的基础文件。Core 须已安装并生成证书，缺少文件时部署会报错，不会把缺失路径创建成目录。自定义部署可用 `HELIOS_CORE_CA_FILE`、`HELIOS_CORE_HOSTNAME`、`HELIOS_CORE_ADDRESS` 和 `HELIOS_AGENT_CORE_URL` 覆盖，确保回调地址匹配证书。`ready` 只表示后端已启用，不代表回执的证书或连接已验证。
+标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，在容器内将 `phanthy-motus` 解析到 `127.0.0.1`，并用 `https://phanthy-motus:15678` 回传动作结果。Core 的自签证书没有 SAN，ACP 使用挂载的证书验证对端，跳过主机名校验。Core 须已安装并生成证书，缺少文件时部署会报错。自定义部署可用 `HELIOS_CORE_CA_FILE`、`HELIOS_CORE_HOSTNAME`、`HELIOS_CORE_ADDRESS` 和 `HELIOS_AGENT_CORE_URL` 覆盖，挂载目标 Core 的公共证书并确保回调地址可达。`ready` 只表示后端已启用，首次动作回执时才建立 TLS 连接。
 
 就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
 
