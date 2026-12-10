@@ -490,9 +490,20 @@ class T800DeviceBundle:
                     ):
                         safe_action = False
                     if tool_name == "head_servo" and action == "start":
-                        safe_action = False
+                        effective_dry_run = args.get(
+                            "dry_run",
+                            getattr(getattr(self, "_head_servo", None), "_dry_run", True),
+                        )
+                        if effective_dry_run is not True:
+                            safe_action = False
                     if not safe_action:
                         blocking_outputs = interrupt_group.blocking_outputs()
+                        if tool_name == "head_servo":
+                            # Speaker startup audio chime sets motion_active() during canvas
+                            # start-project and has no physical overlap with head joints.
+                            blocking_outputs = [
+                                name for name in blocking_outputs if name != "speaker"
+                            ]
                         if blocking_outputs:
                             return {
                                 "error": "motion output is active or still settling",

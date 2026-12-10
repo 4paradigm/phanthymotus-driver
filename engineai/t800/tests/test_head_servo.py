@@ -989,8 +989,11 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
     MAIN = importlib.import_module("main")
 
     class SettlingGroup:
+        def __init__(self, outputs):
+            self.outputs = list(outputs)
+
         def blocking_outputs(self):
-            return ["motion_recorder"]
+            return list(self.outputs)
 
     servo = HS.HeadServoPlugin(
         {"dry_run": True},
@@ -1001,18 +1004,21 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
 
+    group = SettlingGroup(["motion_recorder"])
     bundle = object.__new__(MAIN.T800DeviceBundle)
     bundle._motion_events = None
-    bundle._motion_interrupt_group = SettlingGroup()
+    bundle._motion_interrupt_group = group
     bundle._head_command_lock = threading.RLock()
     bundle._head_servo = servo
     bundle._head_instances = {}
     bundle._active_plugins = [servo]
 
-    # Starting or resuming head_servo is blocked while another motion output is settling.
-    blocked_start = bundle.dispatch("head_servo", {"action": "start"})
-    assert "error" in blocked_start
-    assert blocked_start["blocking_outputs"] == ["motion_recorder"]
+    # Live start or resume is blocked while a physical motion output is settling.
+    blocked_live_start = bundle.dispatch(
+        "head_servo", {"action": "start", "dry_run": False, "confirm": True}
+    )
+    assert "error" in blocked_live_start
+    assert blocked_live_start["blocking_outputs"] == ["motion_recorder"]
 
     blocked_resume = bundle.dispatch("head_servo", {"action": "resume"})
     assert "error" in blocked_resume
@@ -1025,6 +1031,23 @@ def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
     assert paused["state"] == "idle"
     stopped = bundle.dispatch("head_servo", {"action": "stop"})
     assert stopped["state"] == "idle"
+
+    # Regression: speaker's async startup chime during canvas start-project must NOT
+    # block head_servo start (dry_run or live) or resume.
+    group.outputs = ["speaker"]
+    dry_started = bundle.dispatch("head_servo", {"action": "start"})
+    assert dry_started["state"] == "running"
+    assert dry_started["dry_run"] is True
+    assert bundle.dispatch("head_servo", {"action": "pause"})["state"] == "paused"
+    assert bundle.dispatch("head_servo", {"action": "resume"})["state"] == "running"
+    assert bundle.dispatch("head_servo", {"action": "stop"})["state"] == "idle"
+
+    live_started = bundle.dispatch(
+        "head_servo", {"action": "start", "dry_run": False, "confirm": True}
+    )
+    assert live_started["state"] == "running"
+    assert live_started["dry_run"] is False
+    servo.stop()
 
 
 def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams(monkeypatch):
