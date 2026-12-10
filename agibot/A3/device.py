@@ -2044,8 +2044,12 @@ class A3Nodes:
                 print(f"[speaker] topic={input_topic} received={received} "
                       f"published={published} rejected={rejected}", flush=True)
 
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+        # Perception TTS publishes BEST_EFFORT. A RELIABLE reader cannot
+        # match it; BEST_EFFORT also accepts RELIABLE audio writers.
+        qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         self.speaker_subscription = self.core.create_subscription(
-            self._AudioChunk, input_topic, callback, 5)
+            self._AudioChunk, input_topic, callback, qos)
 
     def speaker_stop(self):
         sub = getattr(self, "speaker_subscription", None)

@@ -5967,6 +5967,43 @@ class SpeakerRegressionTests(unittest.TestCase):
         self.send()
         self.assertEqual(len(self.nodes.speaker_pub.published), 1)
 
+    def test_speaker_requests_best_effort_audio(self):
+        create_subscription = self.nodes.core.create_subscription
+        with patch.object(self.nodes.core, "create_subscription", wraps=create_subscription) as create:
+            self.plugin.dispatch("start", {"input_topic": "/perception/tts/audio"})
+        qos = create.call_args.args[3]
+        self.assertEqual(qos.reliability, FakeQoSReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(qos.depth, 5)
+
+    def test_bridge_preserves_audio_qos_and_integer_defaults(self):
+        import domain_bridge
+        import rclpy
+        from unittest.mock import MagicMock
+
+        policies = types.SimpleNamespace(BEST_EFFORT="BEST_EFFORT", RELIABLE="RELIABLE")
+        for requested, expected in ((FakeQoSProfile(5, policies.BEST_EFFORT), policies.BEST_EFFORT),
+                                    (5, policies.RELIABLE)):
+            with self.subTest(expected=expected):
+                context = MagicMock()
+                subscription = domain_bridge._BridgeSubscription(
+                    context, "/unused", 42, "/audio", FakeMsg, lambda msg: None, requested)
+                args = context.Process.call_args.kwargs["args"]
+                self.assertEqual(args[-2], 5)
+                node = MagicMock()
+                serialization = types.SimpleNamespace(serialize_message=bytes)
+                with (patch.object(rclpy.qos, "ReliabilityPolicy", policies, create=True),
+                      patch.object(sys.modules["rclpy.node"], "Node", return_value=node),
+                      patch.object(rclpy, "init", create=True),
+                      patch.object(rclpy, "ok", return_value=False, create=True),
+                      patch.dict(sys.modules, {"rclpy.serialization": serialization}),
+                      patch.object(os.path, "isfile", return_value=False),
+                      patch.dict(os.environ)):
+                    domain_bridge._run_subscription(
+                        *args[:5], "std_msgs/msg/String", *args[6:])
+                qos = node.create_subscription.call_args.args[3]
+                self.assertEqual(qos.depth, 5)
+                self.assertEqual(qos.reliability, expected)
+
     def test_failed_start_reports_idle(self):
         self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
         self.nodes._AudioPlayback = None
