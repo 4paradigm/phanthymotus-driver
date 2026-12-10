@@ -48,13 +48,21 @@ def decode_frame(raw, verified_extensions=None):
         name = row.get("name")
         if name in mapping:
             field,unit = mapping[name]
-            if name in seen or row.get("unit")!=unit or isinstance(row.get("value"),bool):
+            raw_value = row.get("value")
+            if name in seen or row.get("unit") != unit or isinstance(raw_value, bool):
                 raise ValueError("invalid extension")
-            value=float(row["value"])
-            if not math.isfinite(value) or (field=="humidity_pct" and not 0<=value<=100) or (field=="pressure_pa" and value<=0):
-                raise ValueError("invalid environment value")
+            if field in ("instrument_fault", "calibration_status_raw"):
+                # These are vendor status codes, not measurements: preserve
+                # strings (including leading zeros) and integer codes verbatim.
+                if type(raw_value) not in (str, int) or not str(raw_value) or len(str(raw_value)) > 128:
+                    raise ValueError("invalid raw status value")
+                value = raw_value
+            else:
+                value = float(raw_value)
+                if not math.isfinite(value) or (field == "humidity_pct" and not 0 <= value <= 100) or (field == "pressure_pa" and value <= 0):
+                    raise ValueError("invalid environment value")
             seen.add(name)
-            result[field]=value
+            result[field] = value
             continue
         if name not in UNITS or name in seen or row.get("unit") != UNITS[name]:
             raise ValueError("unexpected, duplicate or mismatched channel")

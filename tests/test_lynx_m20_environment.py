@@ -21,6 +21,25 @@ class EnvironmentTests(unittest.TestCase):
         m={"temperature_c":{"name":"fixture_T","unit":"C"}}
         self.assertEqual(27.7,decode_frame(packet([row]),m)["temperature_c"])
         self.assertIsNone(decode_frame(packet(),m)["temperature_c"])
+    def test_raw_status_extensions_preserve_strings(self):
+        rows=[
+            {"name":"fixture_fault","unit":"status","value":"CALIBRATING"},
+            {"name":"fixture_calibration","unit":"status","value":"001"},
+        ]
+        mapping={
+            "instrument_fault":{"name":"fixture_fault","unit":"status"},
+            "calibration_status_raw":{"name":"fixture_calibration","unit":"status"},
+        }
+        sample=decode_frame(packet(rows),mapping)
+        self.assertEqual("CALIBRATING",sample["instrument_fault"])
+        self.assertEqual("001",sample["calibration_status_raw"])
+
+    def test_raw_status_rejects_boolean_and_empty_values(self):
+        mapping={"instrument_fault":{"name":"fixture_fault","unit":"status"}}
+        for value in (True, "", 1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                decode_frame(packet([{"name":"fixture_fault","unit":"status","value":value}]),mapping)
+
     def test_no_fake_alarm_meaning(self):
         s=decode_frame(packet())
         self.assertFalse(s["alarm_semantics_verified"])
