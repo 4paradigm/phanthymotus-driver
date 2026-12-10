@@ -555,7 +555,8 @@ class Plugin:
 
         准备阶段不持有 _lock，避免十几秒的厂商序列卡住 info/tick/提交；
         基准标定与 sink rebase 在锁内完成。stop 经 _calib_stop 取消，
-        取消/失败都不会把半成品标成 ready。
+        取消/失败都不会把半成品标成 ready。注意 _lock 不可重入，锁内
+        不得再调用 _finish_calib（否则同一线程二次 acquire 自死锁）。
         """
         try:
             if self._calib_stop.is_set():
@@ -569,16 +570,20 @@ class Plugin:
             if not snap.get("fresh"):
                 self._finish_calib("failed", "joint_state_stale")
                 return
+            cancelled = False
             with self._lock:
                 if self._calib_stop.is_set():
-                    self._finish_calib("failed", "calibration_cancelled")
-                    return
-                robot_poses = self._robot_anchor_poses(snap)
-                self._mapping.calibrate(frame, robot_poses)
-                if self._sink is not None:
-                    joints = snap.get("joints", {})
-                    baseline = [float(joints[n]) for n in self._joint_order]
-                    self._sink.rebase(baseline)
+                    cancelled = True
+                else:
+                    robot_poses = self._robot_anchor_poses(snap)
+                    self._mapping.calibrate(frame, robot_poses)
+                    if self._sink is not None:
+                        joints = snap.get("joints", {})
+                        baseline = [float(joints[n]) for n in self._joint_order]
+                        self._sink.rebase(baseline)
+            if cancelled:
+                self._finish_calib("failed", "calibration_cancelled")
+                return
             self._finish_calib("ready", None)
         except Exception as exc:  # noqa: BLE001 - 后台线程不允许抛出未捕获异常
             self._finish_calib("failed", f"{type(exc).__name__}: {exc}")

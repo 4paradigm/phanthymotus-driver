@@ -154,6 +154,19 @@ def _wait_calib_state(plugin, target, timeout=2.0):
     return plugin.info().get("calibration_state") == target
 
 
+def _join_calib_worker(plugin, timeout=2.0):
+    """有界超时 join 校准 worker；返回线程是否已结束。
+
+    用 join 而非纯轮询状态，可暴露 worker 自死锁（线程永不结束），
+    避免被轮询 timing 掩盖。
+    """
+    thread = plugin._calib_thread
+    if thread is None:
+        return True
+    thread.join(timeout=timeout)
+    return not thread.is_alive()
+
+
 RESULTS = []
 
 
@@ -726,6 +739,7 @@ def t_live_calibrate_async():
     r = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r.get("ok") and r.get("state") == "preparing", r
     assert not plugin.info()["calibrated"]
+    assert _join_calib_worker(plugin), "calibration worker deadlocked"
     assert _wait_calib_state(plugin, "ready")
     info = plugin.info()
     assert info["calibrated"] is True and info["calibration_state"] == "ready"
@@ -740,6 +754,7 @@ def t_live_calibrate_failed():
         raise RuntimeError("prepare timed out")
     plugin = _live_async_plugin(_FakePreparer(boom))
     plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert _join_calib_worker(plugin), "calibration worker deadlocked"
     assert _wait_calib_state(plugin, "failed")
     info = plugin.info()
     assert info["calibrated"] is False
@@ -761,7 +776,26 @@ def t_live_calibrate_busy():
     assert r2.get("state") == "preparing"
     assert r2.get("reason") == "calibration_in_progress"
     release.set()
+    assert _join_calib_worker(plugin), "calibration worker deadlocked"
     assert _wait_calib_state(plugin, "ready")
+
+
+# 准备完成后、落基准前被取消：锁内取消分支不得自死锁，worker 能结束
+def t_live_calib_cancelled_inside_lock():
+    plugin = _live_async_plugin(_FakePreparer())
+
+    def prepare_then_stop():
+        # 模拟厂商准备刚返回、进入锁内基准标定前收到 stop。
+        plugin._calib_stop.set()
+        return {"ok": True}
+
+    plugin._preparer._prepare = prepare_then_stop
+    plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert _join_calib_worker(plugin), "calibration worker deadlocked in lock"
+    info = plugin.info()
+    assert info["calibration_state"] == "failed"
+    assert info["calibration_error"] == "calibration_cancelled"
+    assert not info["calibrated"]
 
 
 # stop 取消进行中的校准：状态回 idle，不残留就绪标记
@@ -902,6 +936,7 @@ CASES = [
     ("live 校准后台异步就绪", t_live_calibrate_async),
     ("后台准备失败不落就绪", t_live_calibrate_failed),
     ("校准中重复提交去重", t_live_calibrate_busy),
+    ("锁内取消不死锁", t_live_calib_cancelled_inside_lock),
     ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
     ("异步校准不被误判 rejected", t_bridge_async_calibrate_not_rejected),
     ("自动校准进行中不重复触发", t_bridge_auto_calibrate_debounced),
