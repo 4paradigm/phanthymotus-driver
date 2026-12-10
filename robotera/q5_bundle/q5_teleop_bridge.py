@@ -30,6 +30,7 @@ from pathlib import Path
 
 from common.logsafe import install as _install_logsafe
 from common.teleop_contract import (
+    MAX_OPERATION_AGE_NS,
     canonical_instance,
     validate_input,
     validate_operation,
@@ -46,6 +47,9 @@ DEFAULT_TIMEOUT_SECONDS = 1.0
 MAX_WIRE_BYTES = 65536
 WARN_THROTTLE_SECONDS = 2.0
 CAPTURE_WALL_FIELD = "capture_wall_ms"
+# 已处理 operation 的 request_id 去重缓存上限；超出后按插入序淘汰最旧，
+# 避免长跑 bridge 因唯一 request_id 无限增长而吃内存。
+MAX_HANDLED_REQUESTS = 256
 
 
 def _reject_duplicate_key(pairs):
@@ -377,9 +381,11 @@ class TeleopForwarder:
         self.operations += 1
         action = value.get("action")
         request_id = value.get("request_id")
-        if request_id and request_id in self._handled_requests:
-            # 重复 DDS 投递不重跑 lifecycle 动作
-            return self._handled_requests[request_id]
+        if request_id:
+            cached = self._cached_result(request_id)
+            if cached is not None:
+                # 重复 DDS 投递不重跑 lifecycle 动作
+                return cached
         if action == "begin":
             result = self._call_card("start")
             if result.get("ok"):
@@ -403,8 +409,32 @@ class TeleopForwarder:
         else:
             result = {"ignored_operation": action}
         if request_id:
-            self._handled_requests[request_id] = result
+            self._remember_request(request_id, result, value)
         return result
+
+    def _cached_result(self, request_id):
+        entry = self._handled_requests.get(request_id)
+        if entry is None:
+            return None
+        result, expires = entry
+        if self.clock() >= expires:
+            self._handled_requests.pop(request_id, None)
+            return None
+        return result
+
+    def _remember_request(self, request_id, result, value):
+        now = self.clock()
+        expiry = value.get("expires_monotonic_ns")
+        if (type(expiry) is not int or isinstance(expiry, bool)
+                or expiry <= now):
+            expiry = now + MAX_OPERATION_AGE_NS
+        self._handled_requests[request_id] = (result, expiry)
+        # 先清已过期项，再按插入序淘汰最旧，把缓存大小压住上限。
+        for old_id in list(self._handled_requests):
+            if self.clock() >= self._handled_requests[old_id][1]:
+                self._handled_requests.pop(old_id, None)
+        while len(self._handled_requests) > MAX_HANDLED_REQUESTS:
+            self._handled_requests.pop(next(iter(self._handled_requests)), None)
 
     def handle_input(self, value):
         self.inputs += 1

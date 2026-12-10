@@ -29,12 +29,20 @@ except Exception:  # pragma: no cover - 极小镜像缺 numpy 时降级
 
 from body_command import get_router
 from common.control import SCHEMA, ControlSink, parse_descriptor
+from common.teleop_contract import validate_input
 from control_contract import q5_is_control_ready
 from source_auth import SourceAuthenticator
 
 CARD = "teleop_control"
 TYPE = "actuator"
 URDF_PATH = Path(__file__).parent / "resource" / "q5_model.urdf"
+
+
+def _host_boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
 SIDES = ("left", "right")
 POS_TOL = 1e-3
 ROT_TOL = 1e-3
@@ -270,6 +278,10 @@ class Plugin:
         self._available = True
         self._client = client
         self._router = get_router(client, executor)
+        # 直连 MCP 纵深校验用：本机 boot_id（与 bridge 同口径）+ 单调时钟；
+        # 测试可覆写这两个属性注入假时钟/约定 clock_id。
+        self._clock_id = plugin_config.get("clock_id") or _host_boot_id() or "boot-1"
+        self._clock = time.monotonic_ns
         self._mode = plugin_config.get("mode", "shadow")
         if self._mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
@@ -403,6 +415,16 @@ class Plugin:
                 raise ValueError(f"{side}_invalid_pose")
         return frame
 
+    def _check_contract(self, frame):
+        """直连 MCP 纵深校验：完整输入契约 + 本机 clock_id + 观测新鲜度。
+
+        与 bridge DDS 侧走同一套 validate_input，避免直连方绕过契约/新鲜度边界，
+        把已签名但陈旧的旧会话帧当新鲜观测送进 IK 与下发链路。
+        """
+        return validate_input(
+            frame, clock_id=self._clock_id, now_ns=self._clock(),
+            instance_id=None)
+
     @staticmethod
     def _identity(frame):
         return (frame.get("device_id"),
@@ -475,9 +497,43 @@ class Plugin:
         if not self._router.publish(positions):
             raise RuntimeError("publish_unavailable")
 
+    def _current_joint_positions(self):
+        """读当前真实关节反馈；不可用/陈旧/缺失任一关节则返回 None。"""
+        if not self._available or self._client is None:
+            return None
+        try:
+            snap = self._client.snapshot()
+        except (ValueError, RuntimeError, OSError):
+            return None
+        if not isinstance(snap, dict) or not snap.get("fresh"):
+            return None
+        joints = snap.get("joints", {})
+        current = {}
+        for name in self._joint_order:
+            value = joints.get(name)
+            if value is None or not math.isfinite(float(value)):
+                return None
+            current[name] = float(value)
+        return current
+
+    def _publish_current_hold(self):
+        """回发当前关节位置一次，让控制器保持当前姿态而非延续上一条指令。
+
+        反馈不可用/陈旧时不臆造位置：只保留 hold 标志，等待升级回调处理。
+        """
+        current = self._current_joint_positions()
+        if not current:
+            return
+        try:
+            if self._router.acquire(CARD):
+                self._router.publish(current)
+        except (ValueError, RuntimeError, OSError):
+            pass
+
     def _on_watchdog(self):
-        # 首次超时：保持当前位置、暂停下发，等待新鲜输入恢复会话。
+        # 首次超时：先回发当前位置 hold 住姿态，再暂停下发，等待新鲜输入恢复会话。
         self._watchdog_held = True
+        self._publish_current_hold()
 
     def _on_abort(self):
         # 升级（stand-down）：显式 hold 当前真实位置再释放租约。不锁死：sink 保持
@@ -486,19 +542,7 @@ class Plugin:
         self._escalated = True
         if not self._available:
             return
-        try:
-            snap = self._client.snapshot()
-            if snap.get("fresh"):
-                joints = snap.get("joints", {})
-                current = {}
-                for name in self._joint_order:
-                    v = joints.get(name)
-                    if v is not None:
-                        current[name] = float(v)
-                if current and self._router.acquire(CARD):
-                    self._router.publish(current)
-        except (ValueError, RuntimeError, OSError):
-            pass
+        self._publish_current_hold()
         self._router.release(CARD)
 
     def _tick_sink(self):
@@ -612,6 +656,7 @@ class Plugin:
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
+        frame = self._check_contract(frame)
         self._check_source(frame)
         self._check_replay(frame)
         if not self._started:
@@ -632,6 +677,7 @@ class Plugin:
 
     def submit_frame(self, frame):
         frame = self._check_frame(frame)
+        frame = self._check_contract(frame)
         self._check_source(frame)
         self._check_replay(frame)
         if not self._started:

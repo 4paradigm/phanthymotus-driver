@@ -25,6 +25,7 @@ sys.path.insert(0, ROOT)
 from common.control import ControlSink  # noqa: E402
 from common.teleop_contract import COMMAND_SCHEMA, TRACKING_FRAME  # noqa: E402
 from q5_teleop_bridge import (  # noqa: E402
+    MAX_HANDLED_REQUESTS,
     TeleopForwarder,
     _allowed_from_dict,
     _wait_for_mcp_sync,
@@ -39,6 +40,13 @@ CLOCK = [1_000_000_000]
 
 def fake_clock():
     return CLOCK[0]
+
+
+def _arm_test_clock(plugin, now_ns=1_000_000_000):
+    """给直连卡片注入约定 clock_id 与假单调时钟，帧时间对齐 CLOCK。"""
+    CLOCK[0] = now_ns
+    plugin._clock_id = "boot-1"
+    plugin._clock = fake_clock
 
 
 class MockMcp:
@@ -135,6 +143,7 @@ class _FakePreparer:
 def _live_async_plugin(preparer):
     plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
                      LiveReadyClient(False))
+    _arm_test_clock(plugin)
     plugin.begin_session()
     plugin._source_auth = SourceAuthenticator(
         allowed_device_id="pico-device", pairing_secret=None,
@@ -172,6 +181,7 @@ RESULTS = []
 
 
 def check(name, fn):
+    CLOCK[0] = 1_000_000_000  # 用例间隔离假时钟，避免上一个用例推进污染新鲜度判定
     try:
         fn()
         RESULTS.append((name, True, ""))
@@ -285,6 +295,7 @@ def t_sync_reject():
 # ---- Plugin：无新鲜反馈拒绝校准 ----
 def t_no_feedback():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
+    _arm_test_clock(plugin)
     plugin.begin_session()
     r = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r.get("code") == "JOINT_STATE_UNAVAILABLE"
@@ -296,6 +307,7 @@ def t_shadow_flow():
                     MockClient(False))
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = MockClient(True, joints)
+    _arm_test_clock(plugin, 1_033_000_000)
     plugin.begin_session()
     assert plugin.calibrate(make_frame(1, 1_000_000_000)).get("ok")
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
@@ -306,6 +318,7 @@ def t_shadow_flow():
 # ---- Plugin：未校准拦截 ----
 def t_not_calibrated():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(True))
+    _arm_test_clock(plugin)
     plugin.begin_session()
     assert plugin.submit_frame(make_frame(1, 1_000_000_000)).get(
         "code") == "NOT_CALIBRATED"
@@ -366,6 +379,7 @@ def _live_plugin_ready():
     """无 rclpy 下构造已校准、sink 已 rebase 的 live plugin。"""
     plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
                     MockClient(False))
+    _arm_test_clock(plugin)
     plugin.begin_session()  # 创建 ControlSink
     # 注入已配对、不强制签名的准入器，隔离 live fail-closed 配置要求。
     plugin._source_auth = SourceAuthenticator(
@@ -387,6 +401,7 @@ def t_recover_after_standdown():
     plugin = _live_plugin_ready()
     plugin._on_abort()  # 模拟升级
     assert plugin._escalated is True
+    CLOCK[0] = 1_033_000_000
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r.get("code") != "ESCALATED", r
 
@@ -410,9 +425,9 @@ def t_ik_unsolved_rejected():
         "left": FakeArm(plugin._arms["left"].names),
         "right": FakeArm(plugin._arms["right"].names),
     }
+    CLOCK[0] = 1_033_000_000
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r.get("code") == "IK_UNSOLVED", r
-
 
 # 失败 start 不推进会话
 def t_failed_start():
@@ -454,6 +469,30 @@ def t_operation_dedup():
     before = len(mcp.calls)
     fwd.handle_operation(op)
     assert len(mcp.calls) == before
+
+
+# request_id 去重缓存有容量上限，长跑 bridge 不无限增长
+def t_request_id_cache_bounded():
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                          clock_id="boot-1", clock=fake_clock)
+    CLOCK[0] = 1_000_000_000
+    for i in range(MAX_HANDLED_REQUESTS + 10):
+        fwd.handle_operation(make_operation("begin", 1_000_000_000,
+                                            f"req-{i}"))
+    assert len(fwd._handled_requests) <= MAX_HANDLED_REQUESTS
+
+
+# 越过有效期的 request_id 缓存被惰性清理，不再命中旧结果
+def t_request_id_cache_expired_purged():
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                          clock_id="boot-1", clock=fake_clock)
+    CLOCK[0] = 1_000_000_000
+    fwd.handle_operation(make_operation("begin", 1_000_000_000, "req-old"))
+    CLOCK[0] = 2_000_000_000  # 越过 operation 有效期
+    assert fwd._cached_result("req-old") is None
+    assert "req-old" not in fwd._handled_requests
 
 
 # 未 begin 直接 calibrate 拒绝（生命周期绕过回归）
@@ -609,6 +648,7 @@ def t_resolve_from_yaml():
 
 # 未认证 input 被拒后不得绑定实例或推进代次，合法帧随后仍能接入
 def t_rejected_input_does_not_bind():
+    CLOCK[0] = 1_000_000_000
     auth = SourceAuthenticator(
         allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
         require_signature=False)
@@ -631,6 +671,7 @@ def t_rejected_input_does_not_bind():
 
 # 未认证 operation 被拒后不得绑定实例，合法 operation 随后仍能接入
 def t_rejected_operation_does_not_bind():
+    CLOCK[0] = 1_000_000_000
     auth = SourceAuthenticator(
         allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
         require_signature=False)
@@ -680,9 +721,48 @@ def t_card_paired_source_passes():
     plugin._check_source(frame)
 
 
+# 直连 live：签名正确但已陈旧的帧被契约新鲜度拦截，不触达 sink/router
+def t_direct_stale_signed_frame_rejected():
+    plugin = _live_plugin_ready()
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id=PAIRED_DEVICE, pairing_secret=PAIRING_SECRET,
+        require_signature=True)
+    applied = []
+    published = []
+    plugin._sink._apply = lambda values, gripper: applied.append(list(values))
+    plugin._router.publish = lambda positions: published.append(dict(positions))
+    frame = make_frame(2, 1_000_000_000)
+    frame["device_id"] = PAIRED_DEVICE
+    signed = sign_frame(PAIRING_SECRET, frame)
+    CLOCK[0] = 2_000_000_000  # 距接收已超 300ms 新鲜窗口
+    r = plugin.dispatch("submit_frame", {"frame": signed})
+    assert r.get("ok") is False
+    assert "input_stale" in r.get("message", "")
+    assert applied == [] and published == []
+
+
+# 首次看门狗超时即回发当前关节位置 hold，不等升级回调；反馈陈旧时不臆造位置
+def t_watchdog_hold_publishes_current_pose():
+    plugin = _live_plugin_ready()
+    hold = {n: 0.1 for n in plugin._joint_order}
+    plugin._client = MockClient(True, hold)
+    published = []
+    plugin._router.publish = lambda positions: published.append(dict(positions))
+    plugin._on_watchdog()
+    assert plugin._watchdog_held is True
+    assert len(published) == 1
+    assert published[0] == hold  # hold 为当前真实反馈，而非延续上一条指令
+    # 反馈不可用/陈旧时不臆造关节位置，仅保留 hold 标志等待升级回调
+    plugin._client = MockClient(False, {})
+    published.clear()
+    plugin._on_watchdog()
+    assert published == []
+
+
 # live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
 def t_live_unconfigured_rejects_direct():
     plugin = Plugin({"mode": "live"}, "", None, MockClient(False))
+    _arm_test_clock(plugin)
     assert plugin._source_auth is not None  # live 始终实例化准入器
     r = plugin.dispatch("submit_frame", {"frame": make_frame(1, 1_000_000_000)})
     assert r.get("ok") is False
@@ -704,6 +784,7 @@ def t_signed_frame_survives_stamp():
 # 同身份下重复或回退的输入序列被卡片拦截（防重放）
 def t_replay_sequence_rejected():
     plugin = _live_plugin_ready()
+    CLOCK[0] = 1_066_000_000
     good = make_frame(2, 1_033_000_000)
     assert plugin.dispatch("submit_frame", {"frame": good}).get("ok") is True
     dup = make_frame(2, 1_066_000_000)
@@ -717,6 +798,7 @@ def t_replay_sequence_rejected():
 # 连接/空间代次回退被拦截
 def t_old_generation_rejected():
     plugin = _live_plugin_ready()
+    CLOCK[0] = 1_066_000_000
     good = make_frame(2, 1_033_000_000)
     assert plugin.dispatch("submit_frame", {"frame": good}).get("ok") is True
     rolled = make_frame(3, 1_066_000_000)
@@ -745,6 +827,7 @@ def t_live_calibrate_async():
     info = plugin.info()
     assert info["calibrated"] is True and info["calibration_state"] == "ready"
     assert preparer.calls == 1
+    CLOCK[0] = 1_033_000_000
     r2 = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r2.get("ok"), r2
 
@@ -773,6 +856,7 @@ def t_live_calibrate_busy():
     plugin = _live_async_plugin(_FakePreparer(slow_prepare))
     r1 = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r1.get("state") == "preparing"
+    CLOCK[0] = 1_033_000_000
     r2 = plugin.calibrate(make_frame(2, 1_033_000_000))
     assert r2.get("state") == "preparing"
     assert r2.get("reason") == "calibration_in_progress"
@@ -840,6 +924,7 @@ def t_bridge_async_calibrate_not_rejected():
                            clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_operation("begin", 1_000_000_000))
     fwd.handle_message(make_frame(1, 1_000_000_000))
+    CLOCK[0] = 1_033_000_000
     fwd.handle_message(make_operation("calibrate", 1_033_000_000, "req-a"))
     assert fwd.started and not fwd.calibrated and fwd._calibrating
     fwd.sync_from_info({"ok": True, "calibrated": False,
@@ -867,6 +952,7 @@ def t_bridge_auto_calibrate_debounced():
     fwd.handle_message(make_frame(1, 1_000_000_000))
     first = sum(1 for _, a in mcp.calls if a == "calibrate")
     assert first == 1
+    CLOCK[0] = 1_033_000_000
     fwd.handle_message(make_frame(2, 1_033_000_000))
     second = sum(1 for _, a in mcp.calls if a == "calibrate")
     assert second == 1
@@ -962,6 +1048,8 @@ CASES = [
     ("失败校准不推进", t_failed_calibrate),
     ("无输入校准拒绝", t_calibrate_no_pending),
     ("operation 重复去重", t_operation_dedup),
+    ("request_id 缓存容量有界", t_request_id_cache_bounded),
+    ("过期 request_id 缓存清理", t_request_id_cache_expired_purged),
     ("未 begin 校准拒绝", t_calibrate_before_begin),
     ("生命周期钩子无副作用", t_lifecycle_hook),
     ("非配对源拒绝", t_auth_unpaired_rejected),
@@ -977,6 +1065,8 @@ CASES = [
     ("未认证 operation 不绑定", t_rejected_operation_does_not_bind),
     ("卡片拦截直连未配对帧", t_card_rejects_foreign_direct),
     ("配对源通过卡片白名单", t_card_paired_source_passes),
+    ("陈旧签名帧直连被新鲜度拦截", t_direct_stale_signed_frame_rejected),
+    ("首次看门狗即回发当前位置 hold", t_watchdog_hold_publishes_current_pose),
     ("live 未配置 fail-closed", t_live_unconfigured_rejects_direct),
     ("签名帧越过时间戳注解仍通过", t_signed_frame_survives_stamp),
     ("重复/回退序列拦截", t_replay_sequence_rejected),
