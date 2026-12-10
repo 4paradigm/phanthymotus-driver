@@ -125,25 +125,59 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Speaker
+
+Connect the `audio/pcm-16k` output of `remote_mic`, `remote_audio` or `tts` to the
+`speaker` actuator. It receives ROS 2 `audio_msgs/msg/AudioChunk` messages and
+converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
+
+- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
+  discards queued audio and closes the playback connection.
+- `get_volume` reads the current output volume. `set_volume` takes an integer
+  from 0 to 100.
+- `info` reports the input topic, sample counts, dropped samples and playback
+  errors. With Pulse it also reports the negotiated buffer duration.
+
+For live input on `/remote_control/mic`, the driver uses DDS depth 2, queues up
+to three 32 ms blocks and drops blocks waiting more than 80 ms. With Pulse it
+opens the stream before subscribing and writes as space becomes available. File
+and TTS streams retain paced playback.
+
+Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
+and uses the SDK volume services. On an external Jetson Orin connected via the wired
+Ethernet link (`Q1_ROBOT_IP`), the driver automatically targets `<Q1_ROBOT_IP>:6001`
+over that wired interface; set `Q1_SPEAKER_HOST` in the Compose environment or
+`speaker.host` in `config.yaml` to override the playback address explicitly.
+[PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
+For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
+board's audio user to identify the speaker. Apply the optional
+[Pulse override](deploy/compose.pulse.yaml) to the host's existing Compose
+project. Set `Q1_PULSE_DIR` to the directory containing the audio user's
+`native` socket and `Q1_PULSE_PLAYBACK_SINK` to the selected sink name.
+The override mounts the socket directory and sets `PULSE_SERVER` for the Q1
+service. The container needs permission to connect to that socket.
+Board-local playback uses `libpulse0` and volume control uses `pactl` from
+`pulseaudio-utils`.
+
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+The unit tests for the posture state machine, microphone capture and speaker buffering
+need no ROS and run anywhere, from the repository root:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Two tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+The DDS integration tests run inside the driver image against local publishers on isolated
+domains and never the robot: `test_battery.py` (domains 87/88), `test_dds_link.py` (domain 93),
+and `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88):
 
 ```bash
-docker run --rm --network none \
+docker run --rm --network none --platform linux/arm64 \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
-  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
+  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash &&
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
+    /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```

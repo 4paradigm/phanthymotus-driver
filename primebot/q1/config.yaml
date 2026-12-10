@@ -7,3 +7,7 @@ ros:
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
+speaker:
+  host: ""
+  port: 6001
+  timeout_s: 2
