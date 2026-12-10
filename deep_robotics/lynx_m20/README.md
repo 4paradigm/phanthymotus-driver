@@ -44,6 +44,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## network_status
 
-Read network links, counters and default route in the driver network namespace. Enabled by default; `network_status.enabled: false` explicitly disables registration. The optional ICMP default-gateway probe is disabled by default; it checks only the observed default gateway when explicitly enabled. Cellular authentication and signal metrics remain unknown; gateway probe failure remains unknown.
+Read network links, counters and default route in the driver network namespace. Enabled by default; `network_status.enabled: false` explicitly disables registration. The optional ICMP default-gateway probe is disabled by default; it checks only the observed default gateway when explicitly enabled. Cellular authentication and signal metrics remain unknown; gateway probe failure remains unknown. No ping package is added to the image. When explicitly enabled, the probe uses an existing compatible ping executable if available; missing executable, failure or timeout leaves reachability and RTT null.
+
+Dockerfile copies only the two required Python sources and suppresses ROS colour escapes for log safety, with no new package dependency. The driver.yaml entry advertises the default-enabled sensor without adding an extra metadata file.
 
 For M20 Pro deployment set `M20_MODEL_VARIANT=pro`; the deployment environment takes precedence over packaged YAML. The shared Standard/Pro capability boundary is retained. Official image and Card-specific hardware/Canvas acceptance are pending for this PR.

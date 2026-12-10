@@ -35,6 +35,40 @@ class CardTest(unittest.TestCase):
             ping.assert_not_called()
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
 
+    def test_probe_does_not_require_new_image_package(self):
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertNotIn("iputils-ping", dockerfile)
+
+    def test_explicit_gateway_probe(self):
+        import subprocess
+        base = {"default_ipv4_routes": [{"gateway": "10.0.0.1"}],
+                "gateway_reachable": None, "gateway_rtt_ms": None}
+        card = build(None, "test", {"enabled": True, "probe_default_gateway": True})
+        cases = [
+            (subprocess.CompletedProcess([], 0, stdout="64 bytes: time=0.42 ms"), True, 0.42),
+            (subprocess.CompletedProcess([], 1, stdout="time=9 ms"), None, None),
+            (subprocess.TimeoutExpired("ping", 2), None, None),
+            (FileNotFoundError("ping"), None, None),
+            (OSError("unavailable"), None, None),
+        ]
+        for outcome, reachable, rtt in cases:
+            with self.subTest(outcome=outcome):
+                with patch("network_status.snapshot", side_effect=lambda: dict(base)), patch("network_status.subprocess.run") as ping:
+                    if isinstance(outcome, Exception):
+                        ping.side_effect = outcome
+                    else:
+                        ping.return_value = outcome
+                    result = card.dispatch("query", {})
+                    self.assertEqual("ready", result["state"])
+                    self.assertIs(result["gateway_reachable"], reachable)
+                    self.assertEqual(rtt, result["gateway_rtt_ms"])
+                    ping.assert_called_once_with(
+                        ["ping", "-n", "-c", "1", "-W", "1", "10.0.0.1"],
+                        capture_output=True, text=True, timeout=2)
+        with patch("network_status.snapshot", return_value={**base, "default_ipv4_routes": []}), patch("network_status.subprocess.run") as ping:
+            self.assertIsNone(card.dispatch("query", {})["gateway_reachable"])
+            ping.assert_not_called()
+
     def test_default_registration_and_pro_deployment(self):
         import importlib.util, os
         from common.vendor_runtime import DriverBundle, load_config
