@@ -10,9 +10,11 @@ operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/su
 - 所有消息先过 common.teleop_contract 的版本/来源/序列号/新鲜度/单位四元数校验，
   再决定是否转发，杜绝任意 Domain-42 发布者冒充 PICO 或重放旧数据；
 - clock_id 取本机内核 boot_id，与 G1 一致，要求 PICO driver 与本 driver 同主机部署；
-- live 模式下 input 帧只缓存，绝不自动 start 或触发厂商准备（垂手/抬臂），必须等
-  操作员显式 operation(begin/calibrate) 才会移动硬件；shadow 模式才允许自动校准；
-- 转发给卡片的每帧都带 wall-clock 捕获时间，供 ControlSink 做观测新鲜度检查；
+- 模式真相源只有卡片 config：启动时通过 MCP info 同步卡片 mode，bridge 不自行决定；
+  若显式 Q5_TELEOP_MODE 与卡片不一致则拒绝启动。live 下 input 帧只缓存，绝不自动
+  start 或触发厂商准备，必须等显式 operation(begin/calibrate)；
+- 观测时间戳用 PICO driver 记录的 received_monotonic_ns 换算 wall 时间，DDS 排队
+  延迟不会让旧帧变新鲜；诊断 info 在后台线程拉取，不阻塞输入回调；
 - 进程不直接访问 Q5 SDK 或控制话题，只通过 MCP 调用 teleop_control 这一张卡，
   白名单写死。核心转发逻辑不依赖 rclpy，可在无 ROS 环境用 mock MCP 单测。
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -37,8 +40,8 @@ CARD = "teleop_control"
 DEFAULT_DRIVER_URL = "http://127.0.0.1:15793/mcp"
 DEFAULT_COMMAND_TOPIC = "/teleop/command"
 DEFAULT_STATE_TOPIC = "/teleop/state"
-DEFAULT_FEEDBACK_HZ = 30.0
-DEFAULT_TIMEOUT_SECONDS = 2.0
+DEFAULT_FEEDBACK_HZ = 10.0
+DEFAULT_TIMEOUT_SECONDS = 1.0
 MAX_WIRE_BYTES = 65536
 WARN_THROTTLE_SECONDS = 2.0
 CAPTURE_WALL_FIELD = "capture_wall_ms"
@@ -66,13 +69,6 @@ def _positive_float(name, default):
     except ValueError:
         value = default
     return value if value > 0 else default
-
-
-def _env_bool(name, default=True):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no")
 
 
 class McpClient:
@@ -111,15 +107,43 @@ class McpClient:
         return json.loads(text)
 
 
+class InfoPoller(threading.Thread):
+    """后台线程定期拉 info，缓存结果，避免在 spin 线程同步阻塞输入回调。"""
+
+    def __init__(self, mcp, interval_seconds):
+        super().__init__(name="q5-teleop-info", daemon=True)
+        self._mcp = mcp
+        self._interval = interval_seconds
+        self._stop = threading.Event()
+        self._latest = None
+        self._lock = threading.Lock()
+
+    def run(self):
+        while not self._stop.wait(self._interval):
+            try:
+                value = self._mcp.call_tool(CARD, {"action": "info"})
+            except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
+                value = {"error": str(exc)}
+            with self._lock:
+                self._latest = value
+
+    def latest(self):
+        with self._lock:
+            return self._latest
+
+    def stop(self):
+        self._stop.set()
+
+
 class TeleopForwarder:
     """PICO 消息到 teleop_control 动作的状态机，与 ROS 解耦便于单测。"""
 
-    def __init__(self, mcp, auto_calibrate=True, *, mode="shadow",
-                 clock_id=None, clock=time.monotonic_ns):
+    def __init__(self, mcp, *, explicit_mode=None, clock_id=None,
+                 clock=time.monotonic_ns):
         self._mcp = mcp
-        self._mode = mode if mode in ("shadow", "live") else "shadow"
-        # live 模式强制关闭自动校准：硬件准备只能由显式 operation 触发。
-        self._auto_calibrate = bool(auto_calibrate) and self._mode == "shadow"
+        self._explicit_mode = explicit_mode
+        self._mode = explicit_mode if explicit_mode in ("shadow", "live") else "shadow"
+        self._auto_calibrate = self._mode == "shadow"
         self.clock = clock
         self.clock_id = clock_id or _host_boot_id()
         if not self.clock_id:
@@ -133,6 +157,18 @@ class TeleopForwarder:
         self._instance_id = None
         self._input_identity = None
         self._input_sequence = -1
+
+    def sync_mode(self):
+        """以卡片 config 的 mode 为唯一真相源，显式覆盖值不一致则拒绝。"""
+        info = self._mcp.call_tool(CARD, {"action": "info"})
+        card_mode = info.get("mode")
+        if card_mode not in ("shadow", "live"):
+            raise ValueError("card_mode_unavailable")
+        if self._explicit_mode and self._explicit_mode != card_mode:
+            raise ValueError("mode_mismatch")
+        self._mode = card_mode
+        self._auto_calibrate = card_mode == "shadow"
+        return card_mode
 
     @staticmethod
     def _identity(frame):
@@ -178,9 +214,20 @@ class TeleopForwarder:
         raise ValueError("unsupported_kind")
 
     def _stamp(self, frame):
-        """附加 wall-clock 捕获时间，不修改 PICO 原始帧。"""
+        """用 PICO driver 的 received_monotonic_ns 换算 wall 时间（同主机同源）。
+
+        这是帧到达 PICO driver 的时间，比 bridge 的 DDS 到达更早，DDS 排队不会
+        让旧帧变新鲜。头显曝光到 driver 接收之间的小延迟不在此度量内。
+        """
         stamped = dict(frame)
-        stamped[CAPTURE_WALL_FIELD] = int(time.time() * 1000)
+        mono_now = time.monotonic_ns()
+        wall_now_ms = time.time() * 1000
+        received = frame.get("received_monotonic_ns")
+        if isinstance(received, (int, float)):
+            stamped[CAPTURE_WALL_FIELD] = int(
+                wall_now_ms - (mono_now - received) / 1e6)
+        else:
+            stamped[CAPTURE_WALL_FIELD] = int(wall_now_ms)
         return stamped
 
     def _call_card(self, action, frame=None):
@@ -253,15 +300,21 @@ def main() -> None:
     command_topic = os.environ.get("Q5_TELEOP_COMMAND_TOPIC", DEFAULT_COMMAND_TOPIC)
     state_topic = os.environ.get("Q5_TELEOP_STATE_TOPIC", DEFAULT_STATE_TOPIC)
     feedback_hz = _positive_float("Q5_TELEOP_FEEDBACK_HZ", DEFAULT_FEEDBACK_HZ)
-    auto_calibrate = _env_bool("Q5_TELEOP_AUTO_CALIBRATE", True)
-    mode = os.environ.get("Q5_TELEOP_MODE", "shadow").strip().lower()
+    explicit_mode = os.environ.get("Q5_TELEOP_MODE")
+    if explicit_mode is not None:
+        explicit_mode = explicit_mode.strip().lower()
 
     rclpy.init()
     node = Node("q5_teleop_bridge")
+    mcp_client = McpClient(driver_url)
     forwarder = TeleopForwarder(
-        McpClient(driver_url), auto_calibrate,
-        mode=mode)
+        mcp_client, explicit_mode=explicit_mode)
+    # 以卡片 config 为唯一真相源同步模式，不一致直接退出，不进入运行态。
+    resolved_mode = forwarder.sync_mode()
     state_publisher = node.create_publisher(String, state_topic, 16)
+
+    poller = InfoPoller(mcp_client, 1.0 / feedback_hz)
+    poller.start()
 
     qos = QoSProfile(
         reliability=ReliabilityPolicy.RELIABLE,
@@ -273,7 +326,7 @@ def main() -> None:
         message = String()
         message.data = json.dumps({
             "bridge": "q5_teleop_bridge",
-            "mode": mode,
+            "mode": resolved_mode,
             "started": forwarder.started,
             "calibrated": forwarder.calibrated,
             "inputs": forwarder.inputs,
@@ -307,10 +360,9 @@ def main() -> None:
     node.create_subscription(String, command_topic, on_command, qos)
 
     def feedback_tick():
-        try:
-            card_info = forwarder._mcp.call_tool(CARD, {"action": "info"})
-        except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
-            card_info = {"error": str(exc)}
+        card_info = poller.latest()
+        if card_info is None:
+            return
         message = String()
         message.data = json.dumps(
             {"bridge_feedback": True, "card_info": card_info}, ensure_ascii=False)
@@ -319,13 +371,14 @@ def main() -> None:
     node.create_timer(1.0 / feedback_hz, feedback_tick)
     print(
         f"[q5-teleop] {command_topic} -> MCP {driver_url} -> {CARD}; "
-        f"mode={mode}; state {state_topic} at {feedback_hz:g}Hz; "
+        f"mode={resolved_mode}; state {state_topic}, feedback {feedback_hz:g}Hz; "
         f"Fast DDS profile={fastdds_profile or 'deployment-default'}",
         flush=True,
     )
     try:
         rclpy.spin(node)
     finally:
+        poller.stop()
         node.destroy_node()
         rclpy.shutdown()
 

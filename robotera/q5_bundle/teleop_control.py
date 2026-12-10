@@ -409,11 +409,25 @@ class Plugin:
         self._watchdog_held = True
 
     def _on_abort(self):
-        # 升级：释放位置控制租约并停止下发，厂商保持当前位置，需人工/新会话恢复。
+        # 升级：显式 hold 当前真实位置，再释放租约，需人工/新会话恢复。
         self._watchdog_held = True
         self._escalated = True
-        if self._available:
-            self._router.release(CARD)
+        if not self._available:
+            return
+        try:
+            snap = self._client.snapshot()
+            if snap.get("fresh"):
+                joints = snap.get("joints", {})
+                current = {}
+                for name in self._joint_order:
+                    v = joints.get(name)
+                    if v is not None:
+                        current[name] = float(v)
+                if current and self._router.acquire(CARD):
+                    self._router.publish(current)
+        except (ValueError, RuntimeError, OSError):
+            pass
+        self._router.release(CARD)
 
     def _tick_sink(self):
         # 与 submit_frame 共用同一把锁，避免 tick/submit 在看门狗边界竞争。
