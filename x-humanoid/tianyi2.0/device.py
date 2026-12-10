@@ -7977,6 +7977,9 @@ class LaserScanPlugin:
         }
         self._running = False
         self._latest_raw = None
+        self._thread = None
+        self._viz_thread = None
+        self._viz_stop = threading.Event()
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
@@ -8006,16 +8009,22 @@ class LaserScanPlugin:
         if self._running:
             return
         self._running = True
+        self._viz_stop.clear()
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
+        if self._pub_viz is not None:
+            self._viz_thread = threading.Thread(target=self._viz_loop, daemon=True)
+            self._viz_thread.start()
         print("[LaserScanPlugin] polling started")
 
     def stop(self):
         self._running = False
-        thread = getattr(self, "_thread", None)
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-        self._thread = None
+        self._viz_stop.set()
+        for attr in ("_thread", "_viz_thread"):
+            thread = getattr(self, attr, None)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+            setattr(self, attr, None)
 
     def _enrich_scan(self, data: dict) -> dict:
         payload = dict(data)
@@ -8025,10 +8034,9 @@ class LaserScanPlugin:
         return payload
 
     def _poll_loop(self):
-        tick = 0
         period = 1.0 / self._poll_hz
-        viz_every = max(1, int(round(self._poll_hz)))
         while self._running:
+            t0 = time.monotonic()
             try:
                 data = self._slamtec.get_laser_scan()
                 if data and "error" not in data:
@@ -8037,16 +8045,24 @@ class LaserScanPlugin:
                     msg.data = json.dumps(self._enrich_scan(data))
                     self._pub.publish(msg)
 
-                    # 缓存点云供可视化
+                    # 缓存点云供独立可视化线程使用，不阻塞 8Hz 雷达轮询
                     laser_points = data.get("laser_points", data.get("data", []))
                     self._latest_raw = laser_points
             except Exception:
                 pass
-            # 每 1 秒生成一张可视化图片发到 viz topic
-            if self._pub_viz and self._latest_raw and tick % viz_every == 0:
-                self._publish_viz()
-            tick += 1
-            time.sleep(period)
+            remaining = period - (time.monotonic() - t0)
+            if remaining > 0.005:
+                time.sleep(remaining)
+
+    def _viz_loop(self):
+        while self._running:
+            try:
+                if self._pub_viz and self._latest_raw:
+                    self._publish_viz()
+            except Exception:
+                pass
+            if self._viz_stop.wait(1.0):
+                break
 
     def _publish_viz(self):
         """生成俯视图 JPEG 发到 viz topic."""
