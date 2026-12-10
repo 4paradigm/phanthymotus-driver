@@ -817,9 +817,10 @@ class HeadServoPlugin:
         return self._target_rad
 
     def _publish_head_pos(self, *, roll_rad: float, pitch_rad: float, yaw_rad: float,
-                          pitch_spd: float, yaw_spd: float):
+                          pitch_spd: float, yaw_spd: float,
+                          verdict: str = "APPLIED", reason: str = "") -> bool:
         if self._cmd_pub is None:
-            return
+            return False
         try:
             from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
             msg = CmdSetMotorPosition()
@@ -839,25 +840,54 @@ class HeadServoPlugin:
             self._cmd_pub.publish(msg)
             self._counts["published"] += 1
             self._last_error = ""
-            self._last = {"verdict": "APPLIED", "reason": ""}
+            self._last = {"verdict": verdict, "reason": reason}
+            return True
         except Exception as exc:
             self._counts["publish_errors"] += 1
             self._last_error = f"publish failed: {exc}"
             self._last = {"verdict": "ERROR", "reason": self._last_error}
+            return False
 
     def _hold(self, source: str = "watchdog"):
-        """Watchdog / pause / stop hold: anchor target to current head position."""
+        """Watchdog / pause / stop hold: anchor target to current feedback and publish hold."""
         self._counts["holds"] += 1
         self._last_command = [0.0] * 6
         self._last_apply_at = None
-        if all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)):
+        has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
+        if has_status:
             self._target_rad = {
                 mid: self._head_status[mid]["pos"]
                 for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
             }
+        else:
+            self._target_rad = None
+
+        already_held = (source == "watchdog" and self._holding_state == "watchdog_hold")
         if source == "watchdog" and self._running and not self._paused:
             if self._holding_state != "watchdog_hold":
                 self._holding_state = "watchdog_hold"
                 self._announce("watchdog_hold", "command stream timeout or abort")
-        else:
-            self._target_rad = None
+
+        if self._dry_run or self._cmd_pub is None or already_held:
+            return
+
+        now = time.monotonic()
+        err = self._safety_check(now)
+        if err:
+            if self._counts["published"] > 0:
+                self._counts["publish_errors"] += 1
+                self._last_error = f"{source} hold blocked: {err}"
+                self._last = {"verdict": "BLOCKED", "reason": self._last_error}
+            return
+
+        if self._target_rad is None:
+            return
+        self._publish_head_pos(
+            roll_rad=self._target_rad[MOTOR_ROLL],
+            pitch_rad=self._target_rad[MOTOR_PITCH],
+            yaw_rad=self._target_rad[MOTOR_YAW],
+            pitch_spd=MIN_MOTOR_SPD,
+            yaw_spd=MIN_MOTOR_SPD,
+            verdict="HOLD",
+            reason=f"{source} hold",
+        )

@@ -561,3 +561,85 @@ def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch
     assert res2.applied
     assert plugin._last_command[5] == pytest.approx(0.35, abs=1e-4)
     plugin.stop()
+
+
+def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0, max_lead_deg=8.0)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.01, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    # 1) Nonzero velocity pushes target ahead of actual feedback, then head moves partway.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    assert len(published) == 1
+    moved_pitch, moved_yaw = 0.02, -0.03
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.01, pitch=moved_pitch, yaw=moved_yaw))
+
+    # Watchdog fires -> must publish a feedback-anchored hold at (0.01, 0.02, -0.03).
+    plugin._hold()
+    assert len(published) == 2
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[1].pos == pytest.approx(0.01)
+    assert by_id[2].pos == pytest.approx(moved_pitch)
+    assert by_id[3].pos == pytest.approx(moved_yaw)
+    assert plugin._info()["last"] == {"verdict": "HOLD", "reason": "watchdog hold"}
+
+    # Repeated watchdog tick while already held must not spam /head/cmd_pos.
+    plugin._hold()
+    assert len(published) == 2
+
+    # 2) Resume with fresh motion, then explicit pause -> publishes feedback-anchored hold.
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.04, yaw=-0.05))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.4, -0.6])
+    assert len(published) == 3
+
+    now[0] += 0.05
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.05, yaw=-0.07))
+    pause_info = plugin.dispatch("pause", {})
+    assert pause_info["state"] == "paused"
+    assert len(published) == 4
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.05)
+    assert by_id[3].pos == pytest.approx(-0.07)
+    assert pause_info["last"] == {"verdict": "HOLD", "reason": "pause hold"}
+
+    # 3) Resume, move, then explicit stop -> publishes feedback-anchored hold.
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, -0.4, 0.6])
+    assert len(published) == 5
+
+    now[0] += 0.05
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.03, yaw=-0.04))
+    assert plugin.stop()["state"] == "idle"
+    assert len(published) == 6
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[2].pos == pytest.approx(0.03)
+    assert by_id[3].pos == pytest.approx(-0.04)
+
+    # 4) Publish failure during hold is visible in publish_errors & last_error.
+    class FailingPub:
+        def publish(self, _msg):
+            raise RuntimeError("dds disconnected")
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin._cmd_pub = FailingPub()
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.01, yaw=0.01))
+    plugin._on_power_status(_power_msg())
+    plugin._hold()
+    info = plugin._info()
+    assert info["counts"]["publish_errors"] == 1
+    assert "dds disconnected" in info["last_error"]
+    assert info["last"]["verdict"] == "ERROR"
+    plugin.stop()
