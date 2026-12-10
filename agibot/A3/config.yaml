@@ -132,24 +132,19 @@ plugins:
     enabled: true
   face_play:
     enabled: true
-    # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的 emoticon 路径，
-    # 留空 = 不绑这个状态；全部留空时行为和不加这一段一样。
+    # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的表情路径，留空 = 不绑。
+    # repeat：1 播一次，0 循环。on_speaking 由本驱动的 tts 卡 speak 触发。
     effects:
-      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词：播一次
-      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（perception VAD）：播一次；思考/说话时不生效
-      on_thinking:   {e_path: "", repeat: 0}   # 思考：0 = 循环
-      on_speaking:   {e_path: "", repeat: 0}   # 说话（tts 卡 speak 开始到结束）：0 = 循环
-      on_error:      {e_path: "", repeat: 1}   # 报错：播一次
-      on_idle:       {cancel: true}            # 回合结束：屏幕被本卡占用时交回原厂，不可配
-    # 收尾时接的画面文件：原厂默认画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4）
-    # 或自制表情。配了以后收尾循环表情时直接切过去；留空则重发循环文件、等当前一遍播完。
+      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词
+      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（VAD）；思考 / 说话表情在屏上时不生效
+      on_thinking:   {e_path: "", repeat: 0}   # agent 开始一轮
+      on_speaking:   {e_path: "", repeat: 0}   # tts 说话，说完交回
+      on_error:      {e_path: "", repeat: 1}   # agent 报错，至少显示 3 s
+    # 收尾时接的画面：原厂平时的画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4），
+    # 配了收尾立刻切过去；留空则等循环表情播完当前一遍。
     idle_e_path: ""
-    # 空闲时停在 idle_e_path（一般填中性表情）：收尾时循环播下去，不交回原厂画面。
-    # 需要同时配置 idle_e_path；默认关。
+    # 空闲时循环停在 idle_e_path（一般填自制中性脸），不回原厂画面。
     idle_hold: false
-    speech_end_grace_sec: 1                    # 说完后等多久再收尾（句间不闪回）
-    manual_hold_sec: 10                        # 手动 play 后状态表情让路的秒数（乘遍数）
-    error_hold_sec: 3                          # 报错表情最短显示秒数
   skill_play:
     enabled: true
   # --- advanced modules, opt-in like X2's slam ---

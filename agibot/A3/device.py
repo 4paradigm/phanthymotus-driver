@@ -150,6 +150,47 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
         print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr, flush=True)
 
 
+_hook_queue: queue.Queue = queue.Queue()
+
+
+def _hook_sender():
+    import urllib.request as _urllib
+    import ssl as _ssl
+
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678") + "/api/hooks/fire"
+    while True:
+        body = _hook_queue.get()
+        try:
+            req = _urllib.Request(url, data=json.dumps(body).encode(),
+                                  headers={"Content-Type": "application/json"}, method="POST")
+            _urllib.urlopen(req, timeout=2, context=ctx).close()
+        except Exception as e:
+            print(f"[hooks] {body['hook']} failed: {e}", flush=True)
+
+
+def _fire_hook(hook: str, params: dict | None = None):
+    """Fire an Agent Core hook (POST /api/hooks/fire), as perception's TTS does.
+
+    Non-blocking; one sender thread keeps hooks in the order they were raised, so a
+    speak replacing another delivers the old one's on_idle before the new on_speaking.
+    """
+    _hook_queue.put({"hook": hook, "params": params or {}})
+
+
+threading.Thread(target=_hook_sender, name="agent-core-hooks", daemon=True).start()
+
+
+def _tts_notify(action_id: str, status: str, result: dict):
+    """Settle a tts action; a finished speak also fires on_idle with ``after_speech``
+    (lets face_play tell the end of speech from the end of the agent's turn)."""
+    _acp_notify(action_id, status, result, "tts")
+    if action_id.startswith("tts_speak_"):
+        _fire_hook("on_idle", {"after_speech": True})
+
+
 # ---------------------------------------------------------------------------
 # Vendor constants (AimDK v3.2 dev guide §7 — values taken verbatim from the docs)
 # ---------------------------------------------------------------------------
@@ -2123,9 +2164,9 @@ class A3Rpc:
     # Dev guide v3.3 §7.10.5/§7.10.6. The v3.2 `/skill/pilot/face/play` ROS 2 topic is
     # not a working path on shipped robots: MDU skillpilot.yaml enables only the mqtt
     # backend for it, so RosMsgWrapper samples have no consumer (A3 Ultra, 2026-12-07).
-    def play_emoticon(self, e_path: str, e_id: int, repeat: int, priority: int) -> dict:
-        """PlayEmoticon: robot ``repeat`` −1 loops; ``e_id`` −1 when unset."""
-        payload = {"header": create_header(), "e_path": e_path, "e_id": int(e_id),
+    def play_emoticon(self, e_path: str, repeat: int, priority: int) -> dict:
+        """PlayEmoticon by file path (``e_id`` -1); robot ``repeat`` -1 loops."""
+        payload = {"header": create_header(), "e_path": e_path, "e_id": -1,
                    "repeat": int(repeat), "priority": int(priority)}
         return self._unit(self.mdu_port, 52893).call("SkillPilotService", "PlayEmoticon", payload)
 
@@ -4559,29 +4600,7 @@ class TtsPlugin:
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
         self._terminal_event = None
-        # 说话开始/结束通知（face_play 用）：只算 speak，不算 play_media。
-        self._speech_listeners = []
-        self._speaking_action_id = None
-        self._speaking_notified = False
         self._subscribe_playback_events()
-
-    def add_speech_listener(self, callback):
-        """callback(started: bool)：speak 开始 True，播完 / 被打断 / 被顶替为非 speak 时 False。"""
-        self._speech_listeners.append(callback)
-
-    def _notify_speaking(self):
-        """锁外调用：按当前是否有 speak 在播，向监听者报告变化（同一状态不重复报）。"""
-        with self._play_lock:
-            speaking = (self._play_action_id is not None
-                        and self._play_action_id == self._speaking_action_id)
-            if speaking == self._speaking_notified:
-                return
-            self._speaking_notified = speaking
-        for callback in list(self._speech_listeners):
-            try:
-                callback(speaking)
-            except Exception as exc:
-                print(f"[TTS] speech listener failed: {exc}", flush=True)
 
     def _subscribe_playback_events(self):
         try:
@@ -4648,7 +4667,7 @@ class TtsPlugin:
         """
         action_id, self._play_action_id = self._play_action_id, None
         if action_id is not None:
-            _acp_notify(action_id, status, detail, "tts")
+            _tts_notify(action_id, status, detail)
         return (action_id, self._play_trace_id) if action_id is not None else None
 
     def stop(self):
@@ -4662,7 +4681,6 @@ class TtsPlugin:
                 self.nodes.rpc.stop_tts_trace_id(prior[1] or "")
             except Exception:
                 pass
-        self._notify_speaking()
 
     def _audio_state(self, response, trace_id):
         """Return the normalized state, vendor value, and error detail."""
@@ -4781,8 +4799,7 @@ class TtsPlugin:
             if self._play_action_id != action_id:
                 return  # 已被取消/顶替，终态由对方回报
             self._play_action_id = None
-        self._notify_speaking()
-        _acp_notify(action_id, status, result, "tts")
+        _tts_notify(action_id, status, result)
 
     @staticmethod
     def _playback_trace_id(response, requested_trace):
@@ -4798,7 +4815,8 @@ class TtsPlugin:
         # 互相顶掉对方的 id。
         action_id = f"tts_{action}_{uuid4().hex[:8]}"
         self._play_action_id = action_id
-        self._speaking_action_id = action_id if action == "speak" else None
+        if action == "speak":
+            _fire_hook("on_speaking")
         self._terminal_event = None
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
@@ -4811,13 +4829,6 @@ class TtsPlugin:
                 "trace_id": trace_id, **detail}
 
     def dispatch(self, action, args):
-        try:
-            return self._dispatch(action, args)
-        finally:
-            # speak / play_media / stop 都可能改变「是否在说话」，统一在锁外报告。
-            self._notify_speaking()
-
-    def _dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
@@ -5114,119 +5125,70 @@ class InteractionPlugin:
 
 
 class FacePlayPlugin:
-    """face_play 卡片：表情播放 + 表情资源列表 + agent 状态表情。
+    """face_play 卡片：头部屏幕表情。
 
-    - list：HDU ResourceService/GetResourceList（emoticon 类）。
-    - play / cancel：MDU :52893 SkillPilotService/PlayEmoticon、StopEmoticon
-      （开发指南 v3.3）。v3.2 的 /skill/pilot/face/play ROS 2 话题在量产机上没有
-      接收端（MDU skillpilot 只开了 mqtt 后端），不再使用。
-    - x-hooks：agent-core 在唤醒 / 思考 / 报错 / 回合结束时、perception 在有人
-      开口时（on_hearing）调内部动作 effect，按 config.yaml 的
-      plugins.face_play.effects 播放；默认全空，行为不变。
-    - 说话：同一驱动的 tts 卡在 speak 开始、结束时调 on_speech（不经 agent-core），
-      按 effects.on_speaking 播放；结束后等 speech_end_grace_sec，免得一段话分
-      几句播时脸在句间闪回原厂。
-    - idle_e_path（可选）：收尾时接的画面文件；默认填原厂画面，收尾循环表情时直接切过去。
-    - idle_hold（可选）：空闲时停在 idle_e_path（一般填中性表情），循环播下去、
-      不交回原厂画面；需要 idle_e_path，默认关。
+    - list：HDU ResourceService/GetResourceList（emoticon 类），也是画布下拉框的缓存。
+    - play / cancel：MDU :52893 SkillPilotService/PlayEmoticon、StopEmoticon（开发指南
+      v3.3）。v3.2 的 /skill/pilot/face/play ROS 2 话题在量产机上没有接收端，不再使用。
+      有限遍数且表情库有时长时按时长回报 ACP（A3 没有播放回执）；循环不占屏障。
+    - x-hooks：按 plugins.face_play.effects 给 agent 状态配表情，默认全空、行为不变。
+      on_speaking 和带 after_speech 的 on_idle 由本驱动的 tts 卡经 agent-core 发出。
 
-    谁能占屏、何时交回原厂由 face_play.FaceArbiter 决定，固件细节在
-    face_play.SkillPilotFaceScreen 里；本类只做 schema、参数校验和站立检查。
+    仲裁规则和固件绕行在 face_play.py。
     """
 
+    # 说完到交回的间隔：一段话分几句播时，句间不闪回原厂画面。
     SPEECH_END_GRACE_SEC = 1.0
+    PLAY_TIMEOUT_S = 600
+    # 留出 RPC 和 ACP 回调的余量，不超过 x-completion 超时（motion_play 同款）。
+    MAX_PLAY_MS = (PLAY_TIMEOUT_S - 10) * 1000
+    _STYLES = {"style_anthropomorphic": "拟人风", "style_tech": "科技风"}
 
     def __init__(self, nodes):
         from face_play import FaceArbiter, SkillPilotFaceScreen
         self.nodes = nodes
-        config = nodes.config.get("plugins", {}).get("face_play", {}) or {}
-        idle_e_path = config.get("idle_e_path") or None
-        if idle_e_path is not None and not isinstance(idle_e_path, str):
-            raise ValueError("plugins.face_play.idle_e_path 必须是字符串")
-        idle_hold = config.get("idle_hold", False)
-        if not isinstance(idle_hold, bool):
-            raise ValueError("plugins.face_play.idle_hold 必须是布尔值")
-        if idle_hold and not idle_e_path:
-            raise ValueError("plugins.face_play.idle_hold 需要同时配置 idle_e_path")
-        self.speech_end_grace_sec = max(
-            float(config.get("speech_end_grace_sec", self.SPEECH_END_GRACE_SEC)), 0.0)
-        self.screen = SkillPilotFaceScreen(nodes.rpc, idle_e_path=idle_e_path,
-                                           idle_hold=idle_hold)
-        # 表情库缓存，给画布下拉框用。get_tool() 每次分派都会调，不能自己查机器人。
-        self._emoticons = []
-        self.arbiter = FaceArbiter.from_config(
-            self.screen, config,
+        config = nodes.config.get("plugins", {}).get("face_play") or {}
+        idle_e_path, idle_hold = config.get("idle_e_path") or None, config.get("idle_hold", False)
+        _require(idle_e_path is None or isinstance(idle_e_path, str),
+                 "plugins.face_play.idle_e_path 必须是字符串")
+        _require(isinstance(idle_hold, bool) and (idle_e_path or not idle_hold),
+                 "plugins.face_play.idle_hold 是布尔值，打开时需要 idle_e_path")
+        self.arbiter = FaceArbiter(
+            SkillPilotFaceScreen(nodes.rpc, idle_e_path, idle_hold), config.get("effects"),
             standing=lambda: _motion_gate(nodes.rpc, "face_play") is None)
-        # TTS 事件按到达顺序在独立线程里处理：屏幕 RPC 不能卡住 TTS 的 worker。
-        self._speech_events = queue.Queue()
-        threading.Thread(target=self._speech_loop, name="face_play-speech", daemon=True).start()
-
-    def on_speech(self, started: bool):
-        """tts 卡回调：True = 开始播报，False = 播完 / 被打断。"""
-        self._speech_events.put(bool(started))
-
-    def _speech_loop(self):
-        end_due = None  # 说完后的收尾时刻（monotonic）；期间又开口就取消
-        while True:
-            timeout = None if end_due is None else max(end_due - time.monotonic(), 0.0)
-            try:
-                started = self._speech_events.get(timeout=timeout)
-            except queue.Empty:
-                end_due = None
-                self._speech_call(self.arbiter.speaking_ended)
-                continue
-            if started:
-                end_due = None
-                self._speech_call(self.arbiter.speaking_started)
-            else:
-                end_due = time.monotonic() + self.speech_end_grace_sec
-
-    @staticmethod
-    def _speech_call(fn):
-        try:
-            fn()
-        except Exception as exc:  # 机器人拒绝或网络失败：记日志，不影响 TTS
-            print(f"[face_play] speech face update failed: {exc}", flush=True)
-
-    # 资源路径里的风格目录 → 下拉显示名后缀（拟人风、科技风同名表情的 resource_id 相同）。
-    _STYLE_LABELS = {"style_anthropomorphic": "拟人风", "style_tech": "科技风"}
+        self._emoticons = []   # 下拉框缓存：get_tool() 每次分派都调，不能自己查机器人
+        self._lock = threading.Lock()
+        self._play_action_id = None
 
     def get_tool(self):
-        expression = {"type": "string", "description": "表情 ID（list 返回的 id，如 default:144、custom:2）"}
+        expression = {"type": "string", "description": "list 返回的表情 ID，如 default:144、custom:2"}
         if self._emoticons:
-            # 画布执行器卡只在有 enum 时画下拉框，oneOf 只用来取显示名
-            # （agent-core web/js/canvas.js 的 actuator 分支），所以两个都给。
+            # 画布执行器卡只在有 enum 时画下拉框，显示名取 oneOf。
             expression["enum"] = [e["id"] for e in self._emoticons]
             expression["oneOf"] = [{"const": e["id"], "title": e["name"]} for e in self._emoticons]
         schema = action_schema(
-            {"list": ([], "列出机器人表情库里可播放的表情（ID、名称、风格、时长）"),
-             "play": (["expression", "repeat", "e_path", "e_id"],
-                      "播放所选表情（expression 为 list 返回的 ID；也可直接给 e_path / e_id；"
-                      "repeat 为重播次数，0 循环；手动播放期间 agent 状态表情让路）"),
-             "cancel": ([], "停止本卡播放的表情；也退出手动模式")},
-            {
-                "expression": expression,
-                "e_path": {"type": "string", "description": "可选：表情文件绝对路径（不经表情库）"},
-                "e_id": {"type": "integer", "description": "可选：表情资源 id（不经表情库，与 e_path 二选一）"},
-                "repeat": {"type": "integer", "default": 1,
-                           "description": "重播次数：1 播一次，0 循环播放"},
-            },
+            {"list": ([], "列出机器人表情库（ID、名称、风格、时长、文件路径）"),
+             "play": (["expression", "e_path", "repeat"],
+                      "播放表情：expression 为 list 返回的 ID，或直接给文件路径 e_path；repeat 为遍数，"
+                      "0 循环。有限遍数播完回报完成。手动播放后约 10 秒内 agent 状态表情让路"),
+             "cancel": ([], "停止本卡播放的表情，交回原厂画面")},
+            {"expression": expression,
+             "e_path": {"type": "string", "description": "表情文件绝对路径（不经表情库）"},
+             "repeat": {"type": "integer", "minimum": 0, "default": 1,
+                        "description": "播放遍数，0 循环"}},
         )
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
-        schema["x-hooks"] = {
-            hook_id: {"action": "effect", "params": {"hook_id": hook_id}}
-            for hook_id in self.arbiter.HOOKS
-        }
-        return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（MDU SkillPilotService "
-                                             "PlayEmoticon/StopEmoticon RPC + GetResourceList RPC；e_path 为 "
-                                             "emoticon 资源绝对路径，priority 固定 440；"
-                                             "支持按 agent 状态自动播放表情，配置 plugins.face_play.effects）",
+        schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
+        schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
+                             for hook in self.arbiter.HOOKS}
+        return tool("face_play", "actuator", "头部屏幕表情：从机器人表情库选表情播放 / 停止，可按 agent "
+                                             "状态自动换表情（SkillPilot PlayEmoticon/StopEmoticon RPC，"
+                                             "priority 440；状态表情配置 plugins.face_play.effects）",
                     schema)
 
     def start(self):
-        # 赶在 Agent Core 列工具前填好下拉框；机器人可能还在启动，后台重试
-        # （motion_play 同款：get_tool 只读缓存，不在 tools/list 里查机器人）。
+        # 赶在 Agent Core 列工具前填好下拉框；机器人可能还在启动，后台重试（motion_play 同款）。
         def load():
             while True:
                 try:
@@ -5237,92 +5199,132 @@ class FacePlayPlugin:
         threading.Thread(target=load, daemon=True, name="face-catalog").start()
 
     def stop(self):
-        pass
+        try:
+            self._stop("plugin_stopped")
+        except Exception:
+            pass
 
-    def _emoticon_resources(self):
+    def _list_emoticons(self):
+        """(可播放的表情, 原始 resources)，顺便刷新下拉框缓存。
+
+        选项 ID 是「来源:行 id」：拟人风、科技风同名表情的 resource_id 相同；自建资源的
+        行 id 又从 1 重新编号，会和原厂撞号（A3 实测 custom 2/3/4 与 style_tech 2/3/4）。
+        """
         response = self.nodes.rpc.resource_list("emoticon")
-        # 量产固件把 resources 放在顶层；旧格式嵌在 data 里，两种都认。
-        resources = response.get("resources")
-        if not isinstance(resources, list):
-            resources = (response.get("data") or {}).get("resources") or []
-        return resources
-
-    def _list_emoticons(self, resources=None):
-        """可播放的表情：要有行 id 和绝对路径。刷新下拉框缓存并返回。
-
-        选项 id 是 ``来源:行 id``（``default:144``、``custom:2``）。"""
-        resources = self._emoticon_resources() if resources is None else resources
-        emoticons = []
-        seen = set()
+        # 量产固件把 resources 放在顶层，旧固件嵌在 data 里。
+        resources = response.get("resources") or (response.get("data") or {}).get("resources") or []
+        emoticons, seen = [], set()
         for r in resources:
-            if not isinstance(r, dict):
+            path = str(r.get("resource_path") or r.get("path") or "") if isinstance(r, dict) else ""
+            if not path.startswith("/") or r.get("id") in (None, ""):
                 continue
-            path = str(r.get("resource_path") or r.get("path") or "")
-            if r.get("id") in (None, "") or not path.startswith("/"):
-                continue
-            # 行 id 只在同一来源内唯一：自建资源从 1 重新编号，会和原厂撞号
-            # （A3 实测 custom 2/3/4 与 style_tech 的 2/3/4 同号）。选项值带上来源。
             custom = "/resources/custom/" in path
-            option_id = f"{'custom' if custom else 'default'}:{r['id']}"
-            if option_id in seen:
+            option = f"{'custom' if custom else 'default'}:{r['id']}"
+            if option in seen:
                 continue
-            seen.add(option_id)
+            seen.add(option)
             names = (r.get("emoticon_extra_info") or {}).get("display_name") or {}
             name = names.get("zh_CN") or r.get("resource_name") or names.get("en_US") or str(r["id"])
-            if custom:
-                style = "自建"
-            else:
-                style = self._STYLE_LABELS.get(path.split("/emoticon/", 1)[-1].split("/")[0], "")
+            style = "自建" if custom else self._STYLES.get(path.split("/emoticon/", 1)[-1].split("/")[0], "")
             duration = r.get("duration")
-            # 原厂显示名已带风格（「已唤醒(拟人风)」），不再重复追加。
-            label = f"{name}（{style}）" if style and style not in name else name
             emoticons.append({
-                "id": option_id, "name": label,
-                "style": style, "path": path, "resource_id": r.get("resource_id"),
+                "id": option, "style": style, "path": path,
+                # 原厂显示名已带风格（「已唤醒(拟人风)」），不再重复追加。
+                "name": f"{name}（{style}）" if style and style not in name else name,
                 "duration_ms": duration if isinstance(duration, (int, float))
-                and not isinstance(duration, bool) else None})
+                and not isinstance(duration, bool) and duration > 0 else None})
         self._emoticons = emoticons
-        return emoticons
+        return emoticons, resources
+
+    def _settle(self, reason):
+        """结算挂起的有限播放（调用方持有 _lock）：取消必须显式回报，否则 barrier 挂到超时。"""
+        action_id, self._play_action_id = self._play_action_id, None
+        if action_id is not None:
+            _acp_notify(action_id, "cancelled", {"reason": reason}, "face_play")
+
+    def _play_worker(self, action_id, duration_ms, result):
+        time.sleep(duration_ms / 1000.0)
+        with self._lock:
+            if self._play_action_id != action_id:
+                return   # 已被取消 / 顶替，对方已回报
+            self._play_action_id = None
+        _acp_notify(action_id, "completed", result, "face_play")
+
+    def _play(self, args):
+        from face_play import repeat_arg
+        repeat = repeat_arg(args.get("repeat", 1))
+        expression = str(args.get("expression") or "").strip()
+        e_path = str(args.get("e_path") or "").strip()
+        _require(expression or e_path, "需要 expression（list 返回的 ID）或 e_path")
+        try:
+            emoticons, _ = self._list_emoticons()
+        except Exception:
+            if expression:
+                raise
+            emoticons = []   # 直接给路径时表情库只用来查时长，读不到就不跟踪完成
+        if expression:
+            chosen = next((e for e in emoticons if e["id"] == expression), None)
+            _require(chosen, f"表情库中没有 {expression!r}，请先执行 list")
+        else:
+            chosen = next((e for e in emoticons if e["path"] == e_path), None)
+        e_path = chosen["path"] if chosen else e_path
+        # 有限遍数按表情库时长估算完成；没有时长（或循环）就不跟踪，不占 head 屏障。
+        duration_ms = math.ceil(chosen["duration_ms"] * repeat) if chosen and chosen["duration_ms"] else 0
+        _require(duration_ms <= self.MAX_PLAY_MS,
+                 f"总时长 {duration_ms} ms 超过 {self.MAX_PLAY_MS} ms，减少 repeat 或用 0 循环")
+        rejected = _motion_gate(self.nodes.rpc, "face_play")
+        if rejected:
+            return rejected
+        with self._lock:
+            result = self.arbiter.manual_play(e_path, repeat)
+            self._settle("replaced_by_play")
+            if duration_ms:
+                action_id = self._play_action_id = f"face_play_{uuid4().hex[:8]}"
+                result = {**result, "action_id": action_id, "duration_ms": duration_ms}
+                threading.Thread(target=self._play_worker, args=(action_id, duration_ms, result),
+                                 daemon=True).start()
+        return result
+
+    def _stop(self, reason, only_if_showing=True):
+        with self._lock:
+            result = (self.arbiter.cancel() if self.arbiter.showing or not only_if_showing
+                      else {"state": "idle"})
+            self._settle(reason)
+        return result
+
+    def _after_speech(self, seq):
+        try:
+            self.arbiter.release_after_speech(seq)
+        except Exception as exc:   # 机器人拒绝或网络失败：记日志即可
+            print(f"[face_play] release after speech failed: {exc}", flush=True)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            # 「停止智能控制」：屏幕上有本卡的表情就收掉。
+            self._stop("project_stopped")
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready", **self.arbiter.info(),
-                    "loop_active": self.screen.loop_active,
-                    "idle_active": self.screen.idle_active}
+            return {"state": "ready", **self.arbiter.info()}
         if action == "effect":
-            return self.arbiter.on_hook(args.get("hook_id"))
+            hook = args.get("hook_id")
+            if hook == "on_idle" and args.get("after_speech"):
+                timer = threading.Timer(self.SPEECH_END_GRACE_SEC, self._after_speech,
+                                        (self.arbiter.speech_seq,))
+                timer.daemon = True
+                timer.start()
+                return {"state": "scheduled"}
+            return self.arbiter.on_hook(hook)
         if action == "list":
-            resources = self._emoticon_resources()
-            emoticons = self._list_emoticons(resources)
-            return {"emoticons": [{k: e[k] for k in ("id", "name", "style", "duration_ms")}
+            emoticons, resources = self._list_emoticons()
+            return {"emoticons": [{k: e[k] for k in ("id", "name", "style", "duration_ms", "path")}
                                   for e in emoticons],
                     "resources": resources}
         if action == "play":
-            from face_play import non_negative_int
-            repeat = non_negative_int(args.get("repeat", 1), "repeat")
-            expression = str(args.get("expression") or "").strip()
-            if expression:
-                # 下拉选的 ID：现查表情库（顺便刷新下拉缓存），查不到就拒绝。
-                chosen = next((e for e in self._list_emoticons() if e["id"] == expression), None)
-                _require(chosen, f"表情库中没有 {expression!r}，请先执行 list")
-                e_path = chosen["path"]
-                resource_id = chosen["resource_id"]
-                e_id = int(resource_id) if str(resource_id).isdigit() else None
-            else:
-                e_path = args.get("e_path", "")
-                e_id = args.get("e_id")
-                _require(e_path or e_id is not None, "需要 expression，或 e_path / e_id")
-                e_id = None if e_id is None else non_negative_int(e_id, "e_id")
-            rejected = _motion_gate(self.nodes.rpc, "face_play")
-            if rejected:
-                return rejected
-            return self.arbiter.manual_play(e_path, e_id, repeat)
+            return self._play(args)
         if action == "cancel":
-            return self.arbiter.cancel()
+            return self._stop("cancelled_by_request", only_if_showing=False)
         raise ValueError(f"face_play: unknown action {action!r}")
 
 
@@ -6970,8 +6972,6 @@ def build_plugins(config, namespace, ros2):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play"):
         plugins["face_play"] = FacePlayPlugin(nodes)
-        if "tts" in plugins:
-            plugins["tts"].add_speech_listener(plugins["face_play"].on_speech)
     if enabled("skill_play"):
         plugins["skill_play"] = SkillPlayPlugin(nodes)
     # --- advanced modules, config-gated (like X2's slam) ---
