@@ -246,7 +246,7 @@ def route_direction(route, start_tag, target_tag):
 
 
 def build_route_segment_target(route, tags_by_name, target_index,
-                               final_index, direction):
+                               final_index, direction, next_target_index=None):
     """Build a segment target using corner departure or final tag heading."""
     route = normalize_route_points(route)
     if direction not in (-1, 1):
@@ -262,7 +262,13 @@ def build_route_segment_target(route, tags_by_name, target_index,
     if target_index == final_index:
         return target
 
-    next_index = target_index + direction
+    if next_target_index is None:
+        next_index = target_index + direction
+    else:
+        next_index = int(next_target_index)
+        if (next_index - target_index) * direction <= 0:
+            raise ValueError(
+                "next route target must be ahead in the travel direction")
     if not 0 <= next_index < len(route):
         raise ValueError("route has no point after an intermediate corner")
     next_tag_name = route[next_index].tag_name
@@ -1930,12 +1936,18 @@ class ControlledSpatialPlugin:
                     return
 
                 route_target_index = target_indices[segment_index]
+                next_target_index = (
+                    target_indices[segment_index + 1]
+                    if segment_index + 1 < len(target_indices)
+                    else route_target_index
+                )
                 target = build_route_segment_target(
                     nav['route'],
                     nav['route_tags'],
                     route_target_index,
                     nav['route_final_index'],
                     nav['route_direction'],
+                    next_target_index=next_target_index,
                 )
                 pose, pose_age = self._strict_pose_snapshot()
                 if (pose is None

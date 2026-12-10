@@ -215,7 +215,8 @@ This follow-up adds no Docker packages, mounts or card declarations.
 
 ## Mapping workflow and ordered routes (2026-12-09)
 
-The Panther branch now carries the robot-tested implementation for:
+The Panther branch carries implementation that has been partially exercised on
+the robot for:
 
 - static-map plus AMCL localization and the host mode-manager socket
 - `p0`-tag or saved mapping-start seeds after `load_map`
@@ -223,18 +224,17 @@ The Panther branch now carries the robot-tested implementation for:
 - ordered bidirectional routes with corner and pass-through semantics
 - bounded straight-line obstacle probing and automatic resume after a clear hold
 - static-mode `delete_map` without requiring the vendor SLAM service
-- host EKF/AMCL/systemd assets under `deploy/localization/`
 
 Local verification:
 
-- `89` focused mapping/route/deployment tests passed
-- `35` existing spatial tests passed
-- `124` Panther spatial tests passed in total
+- `168` Panther driver tests passed
+- `51` repository-level Panther driver tests passed
 - Python compilation, YAML parsing, shell syntax and `git diff --check` passed
 - `scripts/check_service_yml.py unixai/panther` passed
 
-The host localization installer was syntax-checked but not run against a live
-host during this branch validation. The PR image still needs the documented
-real-robot acceptance run, including `unload_map -> start_mapping ->
-stop_mapping -> load_map`, route execution in both directions, obstacle stop,
-and deletion of a non-active map.
+The host EKF/AMCL/systemd assets were syntax- and statically checked, but the
+installer itself was not run as a clean installation on a live host during this
+branch validation. The PR image still needs one final-image acceptance run that
+covers the documented workflow end to end: `unload_map -> start_mapping ->
+stop_mapping -> load_map`, route execution in both directions, obstacle
+stop/recovery, and deletion of a non-active map.

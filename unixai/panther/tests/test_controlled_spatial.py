@@ -196,7 +196,7 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_route_corner_yaw_faces_next_point_but_final_keeps_tag_yaw(self):
+    def test_route_corner_yaw_faces_next_selected_target(self):
         route = MODULE.normalize_route_points([
             {"tag_name": "p0"},
             {"tag_name": "p1", "is_corner": True},
@@ -207,19 +207,20 @@ class StraightPlanTests(unittest.TestCase):
         tags = {
             "p0": {"name": "p0", "x": -2.0, "y": 0.0, "yaw": 0.0},
             "p1": {"name": "p1", "x": 0.0, "y": 0.0, "yaw": math.pi},
-            "p2": {"name": "p2", "x": 0.0, "y": 2.0, "yaw": 0.0},
+            "p2": {"name": "p2", "x": 2.0, "y": 0.0, "yaw": 0.0},
             "p3": {"name": "p3", "x": 0.0, "y": 5.0, "yaw": math.pi},
             "p4": {"name": "p4", "x": 5.0, "y": 5.0, "yaw": 1.75},
         }
         corner = MODULE.build_route_segment_target(
-            route, tags, 1, 4, 1)
+            route, tags, 1, 4, 1, next_target_index=3)
         final = MODULE.build_route_segment_target(
             route, tags, 4, 4, 1)
         reverse_corner = MODULE.build_route_segment_target(
-            route, tags, 3, 2, -1)
+            route, tags, 3, 2, -1, next_target_index=2)
         self.assertAlmostEqual(corner["yaw"], math.pi / 2)
         self.assertAlmostEqual(final["yaw"], 1.75)
-        self.assertAlmostEqual(reverse_corner["yaw"], -math.pi / 2)
+        self.assertAlmostEqual(
+            reverse_corner["yaw"], math.atan2(-5.0, 2.0))
 
     def test_route_executor_runs_corner_sequence_and_finishes_once(self):
         import threading
@@ -240,7 +241,7 @@ class StraightPlanTests(unittest.TestCase):
         tags = {
             "p0": {"name": "p0", "x": -2.0, "y": 0.0, "yaw": 0.0},
             "p1": {"name": "p1", "x": 0.0, "y": 0.0, "yaw": math.pi},
-            "p2": {"name": "p2", "x": 0.0, "y": 2.0, "yaw": 0.0},
+            "p2": {"name": "p2", "x": 2.0, "y": 0.0, "yaw": 0.0},
             "p3": {"name": "p3", "x": 0.0, "y": 5.0, "yaw": math.pi},
             "p4": {"name": "p4", "x": 5.0, "y": 5.0, "yaw": 1.75},
         }
