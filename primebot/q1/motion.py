@@ -18,20 +18,6 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 
 
-def timed_publish_duration(args):
-    duration = args["duration"]
-    if args["vx"] == args["vy"] == 0 and args["vyaw"] == 45.0:
-        # Four 2 s left turns averaged 72.57 degrees against a 90-degree target.
-        return min(5.0, duration * 1.24)
-    if args["vx"] != -0.20 or args["vy"] or args["vyaw"]:
-        return duration
-    # Q1 reverse, 0.20 m/s: the 40 cm tape trial took 2.4 s; 5 s met the
-    # 1 m tolerance. Interpolate smoothly to the original duration bounds.
-    if duration <= 2.0:
-        return duration + 0.4 * (duration - 0.1) / 1.9
-    return duration + 0.4 * (5.0 - duration) / 3.0
-
-
 class MotionCancelled(Exception):
     """The driver stopped dispatching an active mode transition."""
 
@@ -236,8 +222,7 @@ class MotionController:
             start_pose = self.feedback.pose
             if start_pose and time.monotonic() - start_pose[0] > 0.5:
                 start_pose = None
-            publish_duration = timed_publish_duration(args)
-            deadline = time.monotonic() + publish_duration
+            deadline = time.monotonic() + args["duration"]
             while time.monotonic() < deadline:
                 with self.lock:
                     if self.cancel.is_set():
@@ -260,10 +245,10 @@ class MotionController:
             return
         self.wait_for_standstill()
         if not self.cancel.is_set():
-            return self.timed_result(args, publish_duration, start_pose, brake)
+            return self.timed_result(args, start_pose, brake)
 
-    def timed_result(self, args, publish_duration, start_pose, brake):
-        result = {"requested_duration_s": args["duration"], "applied_duration_s": publish_duration}
+    def timed_result(self, args, start_pose, brake):
+        result = {"requested_duration_s": args["duration"]}
         if args["vyaw"] != 0:
             result["requested_turn_deg"] = args["vyaw"] * args["duration"]
             return result

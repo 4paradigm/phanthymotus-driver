@@ -158,19 +158,11 @@ class LocoTest(unittest.TestCase):
         self.assertEqual(body["result"], {k: v for k, v in result.items() if k != "last_mode"})
         return result
 
-    def test_timed_left_turn_calibration(self):
-        from motion import timed_publish_duration
-
-        for vx, vy, yaw, duration, applied in (
-                (0, 0, 45, 1, 1.24), (0, 0, 45, 5, 5), (0, 0, -45, 2, 2),
-                (0, 0, 40, 2, 2), (.2, 0, 45, 2, 2), (0, .2, 45, 2, 2), (-.2, 0, 0, 2, 2.4)):
-            with self.subTest(vx=vx, vy=vy, yaw=yaw, duration=duration):
-                self.assertAlmostEqual(timed_publish_duration(
-                    {"vx": vx, "vy": vy, "vyaw": yaw, "duration": duration}), applied)
-        result = self.expect_status(self.call("move", vyaw=45, duration=2), "completed")
-        self.assertEqual(result["requested_turn_deg"], 90)
-        self.assertEqual(result["requested_duration_s"], 2)
-        self.assertAlmostEqual(result["applied_duration_s"], 2.48)
+    def test_timed_turn_publishes_for_the_requested_duration(self):
+        result = self.expect_status(self.call("move", vyaw=45, duration=1), "completed")
+        self.assertEqual(result["requested_turn_deg"], 45)
+        self.assertEqual(result["requested_duration_s"], 1)
+        self.assertNotIn("applied_duration_s", result)
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
         self.assertTrue(any(math.isclose(frame[3], math.radians(45)) for frame in self.frames))
 

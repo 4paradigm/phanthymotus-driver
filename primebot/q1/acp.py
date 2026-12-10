@@ -1,10 +1,7 @@
 """Release Q1 completion reporting after the MCP request has been served."""
-import json
-import os
-import ssl
-import time
-import urllib.request
 from threading import Thread
+
+from common.snapshot_archive import acp_notify
 
 
 def _report_completion(receiver, action_id, tool_name, action):
@@ -17,17 +14,7 @@ def _report_completion(receiver, action_id, tool_name, action):
             result = {"state": "failed", "busy": False, "action": action,
                       "message": "Q1 运控进程在返回动作结果前退出"}
     status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
-    payload = {"tool": tool_name, "action_id": action_id, "status": status,
-               "result": result, "ts": time.time()}
-    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=3, context=ssl._create_unverified_context()) as response:
-            if json.load(response).get("ok") is not True:
-                raise ValueError("Core did not accept completion")
-    except (OSError, ValueError) as exc:
-        print(f"[loco] ACP {action_id}: {exc}", flush=True)
+    acp_notify(action_id, status, result, tool_name)
 
 
 class LocoAction(str):
