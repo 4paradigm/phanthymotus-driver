@@ -1209,7 +1209,7 @@ class GraspPlugin(_KuavoPlugin):
     PREFIX, CHANNEL = "grasp", "arms"
     CALIBRATION_KEYS = (
         "grasp_orientation_left_xyzw", "grasp_orientation_right_xyzw",
-        "table_z_m", "roi", "near_min_m", "near_max_m", "above_table_m",
+        "table_z_m", "roi", "near_min_m", "near_max_m", "above_table_m", "clamp_short",
         "plate_thickness_m", "squeeze_m", "retry_attempts", "retry_squeeze_delta_m",
         "grasp_z_offset_m", "lift_offset_z", "arrival_tolerance_m", "arrival_stable_s",
         "arm_arrival_timeout_s", "lift_verify_s",
@@ -1218,6 +1218,8 @@ class GraspPlugin(_KuavoPlugin):
     ACTIONS = {"detect": (["source", "box_center_base", "box_center_camera"], "仅检测：拍 RGB-D、求 6D 位姿与抓取位姿，不运动"),
                "grasp": (["source", "box_center_base", "box_center_camera"], "抓起并保持（holding），不松手不回零（异步 ACP）"),
                "put": (["place_depth_m", "release_open_m"], "把当前夹持的箱子放到当前位置：下降→两臂外移松开→回撤（异步 ACP）"),
+               "teach_grasp": ([], "示教抓取：保存当前左右 EE 位姿为夹紧接触位姿（不运动）"),
+               "pick_taught": ([], "按示教位姿抓取：预抓→内收 squeeze→抬升（异步 ACP，不需要视觉）"),
                "read_pose": ([], "读取左右末端位姿(position+quaternion)（只读，标定用）"),
                "read_depth": (["roi"], "读取深度统计（全幅+ROI 中值/min/max/有效点+粗网格，只读，标定 table_z/roi）"),
                "station": (["op"], "站点示教/校验：teach=记录当前底盘位姿；info=与当前对比；clear=清除"),
@@ -1240,6 +1242,10 @@ class GraspPlugin(_KuavoPlugin):
             if not isinstance(value, (list, tuple)) or len(value) != 2:
                 raise ValueError("above_table_m_must_be_2")
             return [float(value[0]), float(value[1])]
+        if key == "clamp_short":
+            if type(value) is not bool:
+                raise ValueError("clamp_short_must_be_boolean")
+            return value
         if key == "table_z_m" and value is None:
             return None
         if key == "retry_attempts":
@@ -1366,6 +1372,10 @@ class GraspPlugin(_KuavoPlugin):
             os.environ.get("KUAVO_STATE_DIR")
             or os.environ.get("KUAVO_DATA_DIR")
             or "/config", "grasp_calibration.json"))
+        self._taught_file = str(self._base_cfg.get("taught_file") or os.path.join(
+            os.environ.get("KUAVO_STATE_DIR")
+            or os.environ.get("KUAVO_DATA_DIR")
+            or "/config", "grasp_taught.json"))
         self._configure(self._merged_cfg())
         self._lock = threading.Lock()
         self._busy = False
@@ -1381,6 +1391,7 @@ class GraspPlugin(_KuavoPlugin):
         self._source = str(cfg.get("source", "depth"))
         self._frame = str(cfg.get("frame", "local"))
         self._clamp_axis = str(cfg.get("clamp_axis", "y"))
+        self._clamp_short = bool(cfg.get("clamp_short", False))
         self._plate_thickness = float(cfg.get("plate_thickness_m", 0.0))
         self._squeeze = float(cfg.get("squeeze_m", 0.005))
         self._pre_clearance = float(cfg.get("pre_clearance_m", 0.10))
@@ -1425,7 +1436,7 @@ class GraspPlugin(_KuavoPlugin):
 
     def tool(self):
         return self.schema(
-            "双臂对夹视觉抓取卡（固定板，无开合爪）：detect 拍RGB-D测箱体位姿；grasp 用双臂把两片固定板摆到箱子两侧，靠腕/臂内收压紧并抬升，结束时保持 holding（不松手不回零）；put 在当前位置下降→两臂外移松开→回撤。需标定手眼与左右臂抓取朝向。",
+            "双臂对夹视觉抓取卡（固定板，无开合爪）：detect 拍RGB-D测箱体位姿；grasp 用双臂把两片固定板摆到箱子两侧，靠腕/臂内收压紧并抬升，结束时保持 holding（不松手不回零）；put 在当前位置下降→两臂外移松开→回撤。简化模式：teach_grasp 保存当前夹紧位姿，pick_taught 直接按该位姿抓取（不需要视觉/table_z/roi/板厚）。",
             {"source": {"type": "string", "enum": ["depth", "manual"], "description": "检测来源；manual 需 box_center_base/camera"},
              "box_center_base": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "manual：箱心 base_link 坐标(m)"},
              "box_center_camera": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "manual：箱心相机坐标(m)"},
@@ -1443,7 +1454,7 @@ class GraspPlugin(_KuavoPlugin):
              "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "read_depth：ROI 像素 [x0,y0,x1,y1]，缺省仅全幅"}},
              self.ACTIONS,
              resource=["arm_r", "arm_l"],
-             async_actions=("grasp", "put", "move_pose"),
+             async_actions=("grasp", "put", "pick_taught", "move_pose"),
         )
 
     # ---- lifecycle / feedback ----
@@ -1577,7 +1588,8 @@ class GraspPlugin(_KuavoPlugin):
             raise RuntimeError('box_not_detected')
         # Measure in base_link and, for a yawed box, use the oriented box so
         # the clamp axis follows the box's real short side.
-        box = graspgeo.obb_base(detected['points_camera'], mount['matrix'])
+        box = graspgeo.obb_base(detected['points_camera'], mount['matrix'],
+                                clamp_short=self._clamp_short)
         box['pixels'] = detected.get('pixels')
         box['bbox_px'] = detected.get('bbox_px')
         return box
@@ -1674,6 +1686,100 @@ class GraspPlugin(_KuavoPlugin):
                        'quaternion': list(self._ee[side][1])}
                 for side in ('left', 'right')}
 
+    def _load_taught(self):
+        try:
+            with open(self._taught_file, encoding='utf-8') as stream:
+                data = json.load(stream)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            taught = {}
+            for side in ('left', 'right'):
+                item = data.get(side) or {}
+                taught[side] = {
+                    'position': graspgeo.vec3(item.get('position'), f'{side}_position'),
+                    'quaternion': graspgeo.quat_xyzw(item.get('quaternion'), f'{side}_quaternion')}
+            taught['frame'] = str(data.get('frame') or self._frame)
+            taught['taught_at'] = data.get('taught_at')
+            return taught
+        except (TypeError, ValueError):
+            return None
+
+    def _write_taught(self, data):
+        directory = os.path.dirname(self._taught_file) or '.'
+        os.makedirs(directory, exist_ok=True)
+        temp = self._taught_file + '.tmp'
+        with open(temp, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        os.replace(temp, self._taught_file)
+
+    def _teach_grasp(self):
+        if self._holding:
+            raise RuntimeError('holding_object; put it down first')
+        if self._busy:
+            raise RuntimeError('grasp_busy')
+        pair = self._current_pair(wait_s=1.0)
+        taught = {side: {
+            'position': list(pair[side]['position']),
+            'quaternion': list(graspgeo.quat_xyzw(pair[side]['quaternion'], f'{side}_quaternion'))}
+            for side in ('left', 'right')}
+        taught['frame'] = self._frame
+        taught['taught_at'] = time.time()
+        self._write_taught(taught)
+        return {'state': 'completed', 'op': 'teach', 'taught': taught,
+                'path': self._taught_file}
+
+    def _run_pick_taught(self, action_id, args):
+        try:
+            self._require_station()
+            self._subscribe_ee()
+            taught = self._load_taught()
+            if not taught:
+                raise RuntimeError('grasp_not_taught; run teach_grasp first')
+            frame = taught.get('frame') or self._frame
+            held = None
+            used_squeeze = None
+            attempts_used = 0
+            for attempt in range(self._retries + 1):
+                self._check_cancel()
+                squeeze = self._squeeze + attempt * self._retry_delta
+                pre_grasp = self._shift(taught, spread=self._pre_clearance)
+                grasp = self._shift(taught, spread=-squeeze)
+                lift = self._shift(grasp, dz=self._lift_z)
+                self._arm_move(pre_grasp, frame=frame)
+                self._arm_move(grasp, frame=frame)
+                self._arm_move(lift, frame=frame)
+                attempts_used = attempt + 1
+                if self._hold_stable():
+                    held = lift
+                    used_squeeze = squeeze
+                    break
+            if held is None:
+                raise RuntimeError('object_not_held')
+            saved_squeeze = {}
+            if self._auto_save_squeeze and used_squeeze is not None \
+                    and abs(used_squeeze - self._squeeze) > 1e-9:
+                try:
+                    saved_squeeze = self._persist_calibration({'squeeze_m': used_squeeze})
+                except Exception as exc:
+                    saved_squeeze = {'error': _safe_log(str(exc))}
+            self._holding = {'taught': taught, 'plan': held, 'frame': frame}
+            self._complete(action_id, 'pick_taught', 'completed',
+                           {'state': 'holding', 'taught': taught, 'poses': held,
+                            'pick_attempts': attempts_used,
+                            'squeeze_m': used_squeeze,
+                            'squeeze_saved': saved_squeeze})
+        except Exception as exc:
+            status = 'cancelled' if self._cancel.is_set() else 'error'
+            self._complete(action_id, 'pick_taught', status,
+                           {'state': status, 'error': _safe_log(str(exc))})
+        finally:
+            with self._lock:
+                self._busy = False
+            self._cancel.clear()
+
     @staticmethod
     def _wrap_angle(angle):
         return (angle + math.pi) % (2.0 * math.pi) - math.pi
@@ -1740,7 +1846,7 @@ class GraspPlugin(_KuavoPlugin):
                   'path': self._station_file}
         if taught:
             xy, yaw = self._station_error(taught, current)
-            result['error'] = {'xy_m': xy, 'yaw_rad': yaw}
+            result['deviation'] = {'xy_m': xy, 'yaw_rad': yaw}
             result['within'] = xy <= self._station_tol_xy and yaw <= self._station_tol_yaw
         return result
 
@@ -1844,7 +1950,9 @@ class GraspPlugin(_KuavoPlugin):
             return self._calibrate_action(args)
         if action == 'status':
             return self._status_result()
-        if action in ('grasp', 'move_pose') and self._holding:
+        if action == 'teach_grasp':
+            return self._teach_grasp()
+        if action in ('grasp', 'move_pose', 'pick_taught') and self._holding:
             raise RuntimeError('holding_object; put it down first')
         if action == 'move_pose':
             with self._lock:
@@ -1886,7 +1994,17 @@ class GraspPlugin(_KuavoPlugin):
             threading.Thread(target=self._run_put, args=(action_id, dict(args)),
                              daemon=True, name='kuavo-put').start()
             return {'state': 'putting', 'action_id': action_id}
-        raise ValueError(f"unknown action: {action}; use detect/grasp/put/read_pose/read_depth/move_pose")
+        if action == 'pick_taught':
+            with self._lock:
+                if self._busy:
+                    raise RuntimeError('grasp_busy')
+                self._busy = True
+                self._cancel.clear()
+            action_id = f"pick_taught_{uuid4().hex[:12]}"
+            threading.Thread(target=self._run_pick_taught, args=(action_id, dict(args)),
+                             daemon=True, name='kuavo-pick-taught').start()
+            return {'state': 'picking', 'action_id': action_id}
+        raise ValueError(f"unknown action: {action}; use detect/grasp/put/pick_taught/teach_grasp/read_pose/read_depth/move_pose")
 
     def _run_grasp(self, action_id, args):
         try:

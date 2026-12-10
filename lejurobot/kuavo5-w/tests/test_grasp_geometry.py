@@ -13,13 +13,16 @@ except Exception:
 class TestValidation(unittest.TestCase):
     def test_vec3(self):
         self.assertEqual(g.vec3([1, 2, 3]), [1.0, 2.0, 3.0])
-        for bad in ([1, 2], [1, 2, 3, 4], [1, 2, float('nan')], "123"):
+        self.assertEqual(g.vec3("1,2,3"), [1.0, 2.0, 3.0])
+        self.assertEqual(g.vec3("[1, 2, 3]"), [1.0, 2.0, 3.0])
+        for bad in ([1, 2], [1, 2, 3, 4], [1, 2, float('nan')], "123", "a,b,c"):
             with self.assertRaises(ValueError):
                 g.vec3(bad)
 
     def test_quat_normalises(self):
         q = g.quat_xyzw([0, 0, 0, 2])
         self.assertAlmostEqual(q[3], 1.0)
+        self.assertEqual(g.quat_xyzw("0,0,0,1"), [0.0, 0.0, 0.0, 1.0])
         with self.assertRaises(ValueError):
             g.quat_xyzw([0, 0, 0, 0])
 

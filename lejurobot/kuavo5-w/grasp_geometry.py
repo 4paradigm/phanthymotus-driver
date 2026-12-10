@@ -15,6 +15,7 @@ Conventions:
 
 from __future__ import annotations
 
+import json
 import math
 
 
@@ -22,13 +23,37 @@ def _is_num(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _coerce_sequence(value):
+    """Accept a JSON array, a comma/space separated string, or string items."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith('['):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                return value
+        else:
+            try:
+                return [float(part) for part in text.replace(',', ' ').split()]
+            except ValueError:
+                return value
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        try:
+            return [float(v) for v in value]
+        except ValueError:
+            return value
+    return value
+
+
 def vec3(value, field="vector"):
+    value = _coerce_sequence(value)
     if not isinstance(value, (list, tuple)) or len(value) != 3 or not all(_is_num(v) for v in value):
         raise ValueError(f"{field}_must_be_3_finite_numbers")
     return [float(v) for v in value]
 
 
 def quat_xyzw(value, field="quaternion"):
+    value = _coerce_sequence(value)
     if not isinstance(value, (list, tuple)) or len(value) != 4 or not all(_is_num(v) for v in value):
         raise ValueError(f"{field}_must_be_4_finite_numbers")
     q = [float(v) for v in value]

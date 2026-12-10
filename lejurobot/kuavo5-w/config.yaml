@@ -74,6 +74,7 @@ plugins:
     source: depth              # depth | manual
     frame: local               # arm set_pose frame：local=base_link（规划坐标所在系）
     calibration_file: null     # 默认 $KUAVO_STATE_DIR/grasp_calibration.json（calibrate 写入/覆盖）
+    taught_file: null          # 默认 $KUAVO_STATE_DIR/grasp_taught.json（teach_grasp 写入）
     # 站点示教（可选）：先用 station/teach 记录当前底盘位姿，再把 require 设 true；
     # grasp 前若不在站点容差内直接拒绝，避免站歪了硬抓。
     station:
@@ -82,6 +83,7 @@ plugins:
       tolerance_xy_m: 0.08
       tolerance_yaw_rad: 0.10
     clamp_axis: y              # 仅 manual/回退用；depth 已自动用点云 OBB 短边（支持斜放）
+    clamp_short: false         # 默认夹长边；true=夹短边（平行爪），false=沿长边搬运
     plate_thickness_m: 0.0     # 标定：末端固定板厚度/接触面到 TCP 的距离
     squeeze_m: 0.005           # 内收过盈量：贴住后再往箱内压多少米
     auto_save_squeeze: true    # 抓取成功后把实际生效的 squeeze_m 写回 calibration_file

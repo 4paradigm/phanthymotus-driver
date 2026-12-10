@@ -2251,18 +2251,21 @@ class GraspCardReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
             saved = grasp._dispatch('calibrate', {'op': 'save', 'fields': {
-                'squeeze_m': 0.02, 'roi': [10, 20, 30, 40], 'retry_attempts': 2}})
+                'squeeze_m': 0.02, 'roi': [10, 20, 30, 40], 'retry_attempts': 2,
+                'clamp_short': True}})
             self.assertEqual(saved['saved']['squeeze_m'], 0.02)
             self.assertAlmostEqual(grasp._squeeze, 0.02)
             self.assertEqual(grasp._cfg['roi'], [10, 20, 30, 40])
             self.assertEqual(grasp._retries, 2)
+            self.assertTrue(grasp._clamp_short)
             info = grasp._dispatch('calibrate', {'op': 'info'})
             self.assertEqual(info['calibration']['roi'], [10, 20, 30, 40])
             with self.assertRaises(ValueError):
                 grasp._dispatch('calibrate', {'op': 'save', 'fields': {'not_a_key': 1}})
             grasp._dispatch('calibrate', {'op': 'clear'})
             self.assertAlmostEqual(grasp._squeeze, 0.005)
-            self.assertFalse(grasp._cfg.get('roi') is not None)
+            self.assertIsNone(grasp._cfg.get('roi'))
+            self.assertFalse(grasp._clamp_short)
 
     def test_grasp_auto_saves_increased_squeeze(self):
         grasp = self._grasp_plugin()
@@ -2326,10 +2329,46 @@ class GraspCardReviewTests(unittest.TestCase):
     def test_grasp_and_move_pose_blocked_while_holding(self):
         grasp = self._grasp_plugin()
         grasp._holding = {'box': {}, 'plan': {}, 'frame': 'world'}
-        for action in ('grasp', 'move_pose'):
+        for action in ('grasp', 'move_pose', 'pick_taught'):
             with self.assertRaises(RuntimeError) as ctx:
                 grasp._dispatch(action, {})
             self.assertIn('holding_object', str(ctx.exception))
+
+    def test_teach_grasp_and_pick_taught(self):
+        grasp = self._grasp_plugin()
+        current = {'left': {'position': [0.6, 0.2, 0.9], 'quaternion': [0, 0, 0, 1]},
+                   'right': {'position': [0.6, -0.2, 0.9], 'quaternion': [0, 0, 0, 1]}}
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._taught_file = str(Path(directory) / 'grasp_taught.json')
+            grasp._calibration_file = str(Path(directory) / 'grasp_calibration.json')
+            with patch.object(grasp, '_current_pair', return_value=current):
+                taught = grasp._dispatch('teach_grasp', {})
+            self.assertEqual(taught['state'], 'completed')
+            self.assertTrue(Path(grasp._taught_file).exists())
+            grasp._squeeze = 0.0
+            grasp._retry_delta = 0.01
+            grasp._retries = 1
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_arm_move') as arm_move, \
+                    patch.object(grasp, '_hold_stable', side_effect=[False, True]), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_pick_taught('aid', {})
+        self.assertTrue(grasp._holding)
+        self.assertEqual(complete.call_args[0][2], 'completed')
+        self.assertEqual(complete.call_args[0][3]['squeeze_m'], 0.01)
+        self.assertEqual(arm_move.call_count, 6)
+        first = arm_move.call_args_list[0][0][0]
+        self.assertGreater(first['left']['position'][1], current['left']['position'][1])
+
+    def test_pick_taught_requires_taught_file(self):
+        grasp = self._grasp_plugin()
+        with tempfile.TemporaryDirectory() as directory:
+            grasp._taught_file = str(Path(directory) / 'missing.json')
+            with patch.object(grasp, '_require_station'), \
+                    patch.object(grasp, '_complete') as complete:
+                grasp._run_pick_taught('aid', {})
+        self.assertEqual(complete.call_args[0][2], 'error')
+        self.assertIn('grasp_not_taught', complete.call_args[0][3]['error'])
 
     def test_move_pose_stop_cancels_and_pauses(self):
         grasp = self._grasp_plugin()
