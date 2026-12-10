@@ -1,0 +1,522 @@
+"""Real Kuavo model and session tests, runnable without ROS, pytest or a PICO.
+
+python3 -m unittest discover -s tests -p test_kuavo_teleop.py -v
+Transport doubles verify ownership/lifecycle only, not actual DDS communication.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import importlib.util
+import json
+import math
+from pathlib import Path
+import random
+import subprocess
+import sys
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "lejurobot/kuavo5-w"
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(DRIVER))
+
+from common.teleop_contract import validate_feedback
+from kuavo_teleop import KuavoTeleopPlugin
+from kuavo_teleop.model import (
+    PreviewModel, SIDES, axis_rotation, identity, matrix_quaternion, multiply,
+    quaternion_matrix, rotation_error, norm, rpy_matrix,
+)
+from kuavo_teleop.offline import VirtualClock, demo, sample
+from kuavo_teleop.session import PreviewSession
+from kuavo_teleop.transport import PreviewBus, decode_input
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = VirtualClock()
+        self.session = PreviewSession(clock=self.clock, clock_id="offline-demo")
+        self.session.start("/teleop/command")
+        self.sequence = 0
+
+    def send(self, *, delta=50_000_000, step=True, mutate=None, **options):
+        self.clock.now += delta
+        self.sequence += 1
+        frame = sample(self.sequence, self.clock.now, **options)
+        if mutate:
+            mutate(frame)
+        result = self.session.receive(frame)
+        if step:
+            self.session.step()
+        return result
+
+    def calibrate(self):
+        for _ in range(22):
+            self.assertTrue(self.send(confirm=True))
+        self.assertTrue(self.session.info()["mapped"])
+        self.send()
+
+    def engage(self):
+        self.calibrate()
+        self.send(grip=1.)
+        self.assertTrue(self.session.info()["preview_engaged"])
+
+    def test_first_frame_and_grips_do_not_implicitly_calibrate(self):
+        self.send(grip=1.)
+        self.assertFalse(self.session.info()["mapped"])
+        self.assertIsNone(self.session.info()["preview"])
+
+    def test_one_second_confirmation_requires_continuous_fresh_samples(self):
+        self.send(confirm=True)
+        self.send(delta=1_100_000_000, confirm=True)
+        self.assertFalse(self.session.info()["mapped"])
+
+    def test_confirmation_is_cancelled_by_button_release(self):
+        for _ in range(12):
+            self.send(confirm=True)
+        self.send()
+        for _ in range(12):
+            self.send(confirm=True)
+        self.assertFalse(self.session.info()["mapped"])
+
+    def test_confirmation_fires_once_until_buttons_are_released(self):
+        for _ in range(50):
+            self.send(confirm=True)
+        self.assertEqual(self.session.mapping_epoch, 1)
+        self.assertFalse(self.session.engaged)
+
+    def test_calibration_requires_a_subsequent_release_and_grip(self):
+        for _ in range(22):
+            self.send(confirm=True)
+        self.assertEqual(self.session.info()["reason"], "release_buttons_then_regrip")
+        self.send(grip=1., confirm=True)
+        self.assertFalse(self.session.engaged)
+        self.send()
+        self.send(grip=1.)
+        self.assertTrue(self.session.engaged)
+
+    def test_preview_uses_both_arms_and_head_without_claiming_actuation(self):
+        self.engage()
+        def movement(frame):
+            frame["left"]["position"][0] += .02
+            frame["right"]["position"][0] += .01
+            frame["head_reference"]["orientation_xyzw"] = matrix_quaternion(rpy_matrix(.1, -.1, .2))
+        self.send(grip=1., mutate=movement)
+        info = self.session.info()
+        self.assertFalse(info["actuation_enabled"])
+        self.assertEqual(info["reason"], "preview_only_no_motion")
+        self.assertEqual(len(info["preview"]["arms"]["left"]["joints"]), 7)
+        self.assertEqual(len(info["preview"]["head"]["radians"]), 2)
+        for actual, expected in zip(info["preview"]["head"]["radians"], [.2, -.1]):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_release_edge_survives_a_burst_before_step(self):
+        self.engage()
+        self.send(step=False, mutate=lambda f: f["left"].update(grip=0.), grip=1.)
+        self.send(grip=1., step=False)
+        self.session.step()
+        self.assertFalse(self.session.engaged)
+        self.assertIsNone(self.session.preview)
+
+    def test_regrip_preserves_the_original_mapping(self):
+        self.engage()
+        anchor = copy.deepcopy(self.session.anchor)
+        self.send()
+        self.send(grip=1.)
+        self.assertEqual(self.session.anchor, anchor)
+        self.assertTrue(self.session.engaged)
+
+    def test_confirmation_clears_preview_before_the_long_press_completes(self):
+        self.engage()
+        self.assertIsNotNone(self.session.preview)
+        self.send(confirm=True)
+        self.assertIsNone(self.session.preview)
+        self.assertFalse(self.session.engaged)
+        self.assertFalse(self.session.feedback()["visualization"]["available"])
+
+    def test_conflicting_or_gripped_chords_require_button_release_then_regrip(self):
+        self.engage()
+        epoch = self.session.mapping_epoch
+        self.send(grip=1., confirm=True, reset=True)
+        self.assertFalse(self.session.engaged)
+        self.assertIsNone(self.session.preview)
+        self.send(grip=1., confirm=True)
+        self.assertFalse(self.session.engaged)
+        self.send(grip=1.)
+        self.assertFalse(self.session.engaged)
+        self.send()
+        self.send(grip=1.)
+        self.assertTrue(self.session.engaged)
+        self.assertEqual(self.session.mapping_epoch, epoch)
+
+    def test_mapping_rotates_displacement_out_of_initial_head_yaw(self):
+        def initial_heading(frame):
+            frame["head_reference"]["orientation_xyzw"] = matrix_quaternion(axis_rotation([0, 0, 1], math.pi/2))
+        for _ in range(22):
+            self.send(confirm=True, mutate=initial_heading)
+        self.send(mutate=initial_heading)
+        def movement(frame):
+            initial_heading(frame)
+            for side in SIDES:
+                frame[side]["position"][1] += .02
+        self.send(grip=1., mutate=movement)
+        self.assertIsNotNone(self.session.preview)
+        for side in SIDES:
+            origin = self.session.anchor["poses"][side]
+            target = self.session.preview["targets"][side]
+            self.assertAlmostEqual(target[0]-origin[0], .01)
+            self.assertAlmostEqual(target[1]-origin[1], 0.)
+        self.assertAlmostEqual(self.session.preview["head"]["radians"][0], 0.)
+
+    def test_reset_clears_the_baseline_without_stopping_the_device_binding(self):
+        self.engage()
+        for _ in range(22):
+            self.send(reset=True)
+        self.assertIsNone(self.session.anchor)
+        self.assertTrue(self.session.running)
+        self.assertEqual(self.session.input_topic, "/teleop/command")
+
+    def test_old_quaternion_or_clock_cannot_feed_the_session(self):
+        self.engage()
+        for mutate in [lambda f: f.update(clock_id="other-boot"),
+                       lambda f: f["left"].update(orientation_xyzw=[0, 0, 0, 0]),
+                       lambda f: f.update(received_monotonic_ns=self.clock.now-400_000_000),
+                       lambda f: f.update(received_monotonic_ns=self.clock.now+1_000_000)]:
+            with self.subTest(mutate=mutate):
+                self.assertFalse(self.send(grip=1., mutate=mutate))
+                self.assertFalse(self.session.engaged)
+                self.assertIsNone(self.session.preview)
+
+    def test_sequence_and_receive_time_regression_are_rejected(self):
+        self.send()
+        self.assertFalse(self.send(mutate=lambda f: f.update(sequence=1)))
+        self.assertFalse(self.send(mutate=lambda f: f.update(received_monotonic_ns=self.clock.now-150_000_000)))
+
+    def test_source_conflict_is_latched_until_stop_and_start(self):
+        self.send()
+        self.assertFalse(self.send(mutate=lambda f: f.update(device_id="different-headset")))
+        self.assertFalse(self.send())
+        self.session.stop()
+        self.session.start("/teleop/command")
+        self.assertTrue(self.send(mutate=lambda f: f.update(device_id="different-headset")))
+
+    def test_new_connection_can_restart_sequence_and_space_but_needs_calibration(self):
+        self.engage()
+        self.assertTrue(self.send(grip=1., mutate=lambda f: f.update(connection_epoch=2, space_epoch=0, sequence=0)))
+        self.assertFalse(self.session.info()["mapped"])
+        self.assertFalse(self.session.engaged)
+        self.assertFalse(self.send(mutate=lambda f: f.update(connection_epoch=1)))
+
+    def test_new_tracking_space_invalidates_the_baseline(self):
+        self.engage()
+        self.send(grip=1., mutate=lambda f: f.update(space_epoch=2))
+        self.assertIsNone(self.session.anchor)
+        self.assertIsNone(self.session.preview)
+
+    def test_tracking_loss_requires_regrip(self):
+        self.engage()
+        self.send(grip=1., mutate=lambda f: f["left"].update(tracked=False, position=None, orientation_xyzw=None))
+        self.send(grip=1.)
+        self.assertFalse(self.session.engaged)
+        self.send()
+        self.send(grip=1.)
+        self.assertTrue(self.session.engaged)
+
+    def test_timeouts_clear_targets_without_refreshing_input_time(self):
+        self.engage()
+        stamp = self.session.latest["received_monotonic_ns"]
+        self.clock.now += 301_000_000
+        self.session.step()
+        self.assertEqual(self.session.info()["reason"], "input_stale")
+        self.assertIsNone(self.session.preview)
+        self.assertEqual(self.session.latest["received_monotonic_ns"], stamp)
+        self.send(grip=1.)
+        self.assertFalse(self.session.engaged)
+
+    def test_unreachable_input_discards_the_previous_ik_result(self):
+        self.engage()
+        self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
+        self.assertEqual(self.session.info()["reason"], "ik_unreachable")
+        self.assertIsNone(self.session.preview)
+
+    def test_info_and_feedback_are_detached_and_pass_the_real_pico_validator(self):
+        self.engage()
+        feedback = self.session.feedback()
+        validate_feedback(feedback, instance_id="offline_pico", clock_id="offline-demo", now_ns=self.clock())
+        spec = importlib.util.spec_from_file_location("pico_display_validation", ROOT / "pico/4ultra/ext_vr/feedback.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.validate_display(feedback)
+        self.assertEqual(feedback["visualization"]["measured"], [])
+        self.assertFalse(feedback["execution"]["armed"])
+        self.assertAlmostEqual(feedback["visualization"]["shoulder_height"], 1.19601)
+        self.assertEqual(len(feedback["visualization"]["targets"]), 2)
+        feedback["preview"]["head"]["radians"][0] = 99
+        self.assertNotEqual(self.session.preview["head"]["radians"][0], 99)
+
+    def test_info_alone_detects_expired_input(self):
+        self.engage()
+        self.clock.now += 301_000_000
+        self.assertFalse(self.session.info()["input_fresh"])
+        self.assertIsNone(self.session.info()["preview"])
+
+    def test_idempotent_start_and_stopped_generation_fencing(self):
+        self.engage()
+        old = self.session.run_id
+        self.assertEqual(self.session.start("/teleop/command"), old)
+        self.assertTrue(self.session.engaged)
+        self.session.stop()
+        self.assertIsNone(self.session.feedback())
+        self.session.start("/renamed/command")
+        self.assertFalse(self.session.receive(sample(100, self.clock()), old))
+        self.assertEqual(self.session.info()["reason"], "waiting_input")
+
+    def test_missing_or_feedback_alias_topic_is_rejected(self):
+        for topic in [None, "", "/teleop/state", "relative", "/bad-name", "/a//b"]:
+            with self.subTest(topic=topic), self.assertRaises(ValueError):
+                self.session.start(topic)
+
+    def test_late_callbacks_cannot_reject_step_or_publish_for_a_new_run(self):
+        self.engage()
+        old = self.session.run_id
+        self.session.stop()
+        self.session.start("/teleop/command")
+        self.engage()
+        before = self.session.info()
+        self.session.reject("late_failure", old)
+        self.session.step(old)
+        self.assertIsNone(self.session.feedback(old))
+        self.assertEqual(self.session.info(), before)
+
+    def test_optional_extensions_do_not_break_input(self):
+        self.assertTrue(self.send(mutate=lambda f: f.update(extensions={"future": [1, 2]})))
+
+
+class ModelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = PreviewModel()
+
+    def test_neutral_fk_matches_independent_link_lengths_and_side(self):
+        # v63 zero-joint geometry: shoulder 1.19601m; arm/TCP drop 0.7082m.
+        # Independent origin sums give x=.093-.46521+.48296=.11075m.
+        for side, y in [("left", .253), ("right", -.253)]:
+            pose, points = self.model.forward(side, [0.]*7)
+            for actual, expected in zip(pose[:3], [.11075, y, .48781]):
+                self.assertAlmostEqual(actual, expected, places=7)
+            self.assertEqual(len(points), 8)
+
+    def test_jacobian_matches_finite_difference_fk(self):
+        q = [.1, .1, -.1, -.6, .2, .2, -.1]
+        p, _, _, j = self.model._fk("left", q)
+        for column in range(7):
+            perturbed = list(q)
+            perturbed[column] += 1e-6
+            result = self.model.forward("left", perturbed)[0]
+            for axis in range(3):
+                self.assertAlmostEqual(j[axis][column], (result[axis]-p[axis])/1e-6, places=5)
+
+    def test_reachable_poses_round_trip_on_both_real_urdf_chains(self):
+        rng = random.Random(42)
+        for side in SIDES:
+            seed = self.model.neutral()[side]
+            for _ in range(12):
+                desired = [v+rng.uniform(-.08, .08) for v in seed]
+                target = self.model.forward(side, desired)[0]
+                solved = self.model.solve(side, target, seed)
+                self.assertTrue(solved["converged"], solved)
+                self.assertLess(solved["position_error_m"], .003)
+                self.assertLess(solved["orientation_error_rad"], .03)
+
+    def test_unreachable_target_has_explicit_residual_and_bounded_joints(self):
+        result = self.model.solve("left", [8., 0., 2., 0., 0., 0., 1.], self.model.neutral()["left"])
+        self.assertFalse(result["converged"])
+        self.assertGreater(result["position_error_m"], 1.)
+        for value, name in zip(result["joints"], self.model.names["left"]):
+            self.assertTrue(self.model.limits[name][0] <= value <= self.model.limits[name][1])
+
+    def test_head_joint_order_and_v63_model_ranges(self):
+        head = self.model.head(rpy_matrix(.8, -.7, 2.))
+        self.assertEqual(head["joint_names"], ["zhead_1_joint", "zhead_2_joint"])
+        self.assertEqual(len(head["radians"]), 2)
+        self.assertTrue(head["limited"])
+        for value, bound in zip(head["radians"], [1.57, -.526]):
+            self.assertAlmostEqual(value, bound)
+        self.assertAlmostEqual(head["ignored_roll_rad"], .8)
+
+    def test_head_roll_is_not_sent_to_another_axis(self):
+        head = self.model.head(rpy_matrix(.3, 0., 0.))
+        self.assertEqual(head["radians"], [0., 0.])
+        self.assertFalse(head["limited"])
+        self.assertAlmostEqual(head["ignored_roll_rad"], .3)
+
+    def test_quaternions_are_stable_at_pi_and_double_cover(self):
+        for axis in ([1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 2, 3]):
+            for angle in (0., 1e-8, math.pi, math.pi-1e-8, -2.8):
+                r = axis_rotation(axis, angle)
+                q = matrix_quaternion(r)
+                self.assertLess(norm(rotation_error(quaternion_matrix(q), r)), 1e-7)
+                self.assertLess(norm(rotation_error(quaternion_matrix([-v for v in q]), r)), 1e-7)
+
+    def test_model_never_claims_measurement_or_collision_validation(self):
+        info = self.model.description()
+        self.assertFalse(info["hardware_calibrated"])
+        self.assertFalse(info["collision_checked"])
+        self.assertIn("synthetic", info["baseline"])
+
+
+class PluginTest(unittest.TestCase):
+    def make(self, factory=None):
+        return KuavoTeleopPlugin({}, "test", None, bus_factory=factory)
+
+    def test_live_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "live_not_implemented"):
+            KuavoTeleopPlugin({"mode": "live"}, "test", None)
+
+    def test_discovery_and_bundle_start_are_inert(self):
+        plugin = self.make()
+        plugin.start()
+        tool = plugin.get_tool()
+        self.assertEqual(tool["type"], "actuator")
+        self.assertEqual(tool["topic_in"][0]["format"], "data/teleop-cmd")
+        self.assertIn("info", tool["inputSchema"]["properties"]["action"]["enum"])
+        self.assertFalse(plugin.session.running)
+        self.assertNotIn("configSchema", tool)
+        self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
+        plugin.stop()
+        plugin.stop()
+
+    def test_start_requires_canvas_input_and_ros(self):
+        plugin = self.make()
+        self.assertEqual(plugin.dispatch("start", {})["state"], "error")
+        self.assertIn("ros2_required", plugin.dispatch("start", {"input_topic": "/teleop/command"})["error"])
+        self.assertFalse(plugin.session.running)
+
+    def test_constructor_failure_rolls_back_the_session(self):
+        def failure(*args):
+            raise ValueError("wrong_ros_domain")
+        plugin = self.make(failure)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": "/teleop/command"})["state"], "error")
+        self.assertFalse(plugin.session.running)
+
+    def test_start_stop_restart_and_rebind_with_a_transport_double(self):
+        class Bus:
+            def __init__(self, *args): self.closed = False
+            def start(self): pass
+            def status(self): return {"state": "running"}
+            def close(self): self.closed = True
+        plugin = self.make(Bus)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": "/test/input"})["state"], "ready")
+        first = plugin._bus
+        plugin.dispatch("start", {"input_topic": "/test/input"})
+        self.assertIs(plugin._bus, first)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": "/other"})["state"], "error")
+        plugin.dispatch("stop", {})
+        self.assertTrue(first.closed)
+        self.assertEqual(plugin.dispatch("start", {"input_topic": "/other"})["state"], "ready")
+        plugin.stop()
+
+    def test_stop_cancels_pending_start_without_stopping_a_new_session(self):
+        entered, release = threading.Event(), threading.Event()
+        count = [0]
+        class Bus:
+            def __init__(self, *args):
+                count[0] += 1
+                self.first = count[0] == 1
+            def start(self):
+                if self.first:
+                    entered.set()
+                    release.wait(2)
+                    raise RuntimeError("cancelled_old_start")
+            def status(self): return {"state": "running"}
+            def close(self): pass
+        plugin = self.make(Bus)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(plugin.dispatch("start", {"input_topic": "/old"})))
+        thread.start()
+        self.assertTrue(entered.wait(2))
+        plugin.stop()
+        plugin.dispatch("start", {"input_topic": "/new"})
+        release.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(plugin.session.running)
+        self.assertEqual(plugin.session.input_topic, "/new")
+        self.assertEqual(results[0]["state"], "error")
+        plugin.stop()
+
+    def test_real_bundle_discovers_the_card_without_ros_or_vendor_imports(self):
+        # Run the real bundle methods, with existing unrelated cards replaced
+        # by inert collaborators. No ROS1 publisher or controller can be used.
+        import __future__
+        class Inert:
+            PREFIX = "unrelated"
+            enabled = False
+            archive = store = preview_pose_updates = provisioner = None
+            def __init__(self, *args, **kwargs): pass
+            def tools(self): return []
+        collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
+                         "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
+                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo")
+        namespace = {name: Inert for name in collaborators}
+        namespace.update(SENSOR_CARDS=(), PERIPHERAL_CARDS=())
+        tree = ast.parse((DRIVER / "device.py").read_text())
+        node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "KuavoBundle")
+        node.body = [method for method in node.body if isinstance(method, ast.FunctionDef)
+                     and method.name in ("__init__", "get_all_tools", "dispatch")]
+        code = compile(ast.Module(body=[node], type_ignores=[]), str(DRIVER / "device.py"), "exec",
+                       flags=__future__.annotations.compiler_flag)
+        exec(code, namespace)
+        ros1 = types.SimpleNamespace(advertise=lambda *args: None)
+        bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
+        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["teleop_control"])
+        self.assertEqual(bundle.dispatch("teleop_control", {"action": "info"})["state"], "idle")
+        self.assertFalse(bundle.plugins[-1].session.running)
+        self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
+        disabled = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": False}}}, "test", ros1, None)
+        self.assertEqual(disabled.get_all_tools(), [])
+
+
+class WireAndOfflineTest(unittest.TestCase):
+    def test_duplicate_fields_non_objects_and_oversize_packets_fail(self):
+        for text in ['{"sequence":1,"sequence":2}', '[]', 'null', '"x"', 'x'*65537]:
+            with self.subTest(text=text[:40]), self.assertRaises(ValueError):
+                decode_input(text)
+
+    def test_wrong_domain_is_rejected_before_ros_import(self):
+        context = types.SimpleNamespace(get_domain_id=lambda: 0)
+        with self.assertRaisesRegex(ValueError, "domain_42"):
+            PreviewBus(types.SimpleNamespace(context=context), None, 1)
+
+    def test_complete_synthetic_demo(self):
+        result = demo()
+        self.assertFalse(result["actuation_enabled"])
+        self.assertEqual([v["stage"] for v in result["stages"]], ["input", "mapped", "released", "timeout", "stopped"])
+
+    def test_demo_is_runnable_from_a_clean_process_without_ros(self):
+        import os
+        env = dict(os.environ, PYTHONPATH=f"{ROOT}:{DRIVER}")
+        result = subprocess.run([sys.executable, "-m", "kuavo_teleop.offline", "--demo"],
+                                env=env, cwd=ROOT, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["synthetic_input"])
+
+    def test_device_preview_help_and_bad_arguments_need_no_ros(self):
+        import os
+        env = dict(os.environ, PYTHONPATH=f"{ROOT}:{DRIVER}")
+        for options, expected in [(["--help"], 0), (["--duration", "nan"], 2),
+                                  (["--status-period", "0"], 2),
+                                  (["--input-topic", "/teleop/state"], 2)]:
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, "-m", "kuavo_teleop.preview", *options],
+                                        env=env, cwd=ROOT, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertNotIn("ModuleNotFoundError", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1211,6 +1211,11 @@ class KuavoBundle:
         self._stop_epoch = 0
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
+        teleop_config = config.get('plugins', {}).get('teleop_control',
+                                                    {'enabled': 'plugins' not in config})
+        if teleop_config.get('enabled', False):
+            from kuavo_teleop import KuavoTeleopPlugin
+            self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
@@ -1226,7 +1231,7 @@ class KuavoBundle:
                 plugin_config.setdefault('spatial_map', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "teleop_control", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
@@ -1774,6 +1779,9 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        for plugin in self.plugins:
+            if plugin.PREFIX == 'teleop_control':
+                plugin.stop()
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()

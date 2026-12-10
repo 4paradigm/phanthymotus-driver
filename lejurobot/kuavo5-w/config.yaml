@@ -59,6 +59,10 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
+  teleop_control:
+    enabled: true
+    # PICO input and v63 model preview; no ROS1 motor commands.
+    mode: preview
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}

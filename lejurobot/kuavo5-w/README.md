@@ -6,6 +6,13 @@
 2026-11-16 真机上位机的双机 ROS 拓扑、控制接口状态及 DDS 配置检查见 [ROBOT_INSPECTION.md](ROBOT_INSPECTION.md)。
 SDK 底层同样是 `roslibpy → rosbridge → ROS1`。本驱动保留同协议的薄适配层，不要求在 ROS2 容器里安装完整机器人 SDK。
 
+## PICO 双臂与头部预览
+
+新增 `teleop_control` 卡片，接收现有 `teleop_device` 的标准输入，计算双臂各 7 关节
+和头部 yaw/pitch 两轴的模型目标，当前仅支持 `mode: preview`，不向机器人发送运动指令。
+模型使用随仓库保存的 v63 显示骨架，不能替代实测基准或真机标定。
+无机器人时可使用独立预览入口；运行和配对步骤见 [遥操预览说明](kuavo_teleop/README.md)。
+
 ## 接入架构
 
 机器人侧已确认只有 `/opt/ros/noetic`。本驱动采用两个独立运行环境：
