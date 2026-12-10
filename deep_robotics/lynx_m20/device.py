@@ -25,6 +25,11 @@ NATIVE_REPORTS = {
 }
 
 
+def _native_report_items(report):
+    items = report.get("PatrolDevice", {}).get("Items")
+    return items if isinstance(items, dict) and items else None
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -71,6 +76,7 @@ class M20Nodes:
         self._last_motion_state = None
         self._last_gait = None
         self.odom_publisher = None
+        self.last_odom_sample_at = None
         if self.is_pro:
             odom_topic = f"/{namespace}/lynx_m20/state/odom"
             self.odom_output = {"topic": odom_topic, "format": "state/odom"}
@@ -124,8 +130,8 @@ class M20Nodes:
 
         for name, publisher in self._native_publishers.items():
             report = self.native.report(NATIVE_REPORTS[name][0])
-            items = report.get("PatrolDevice", {}).get("Items")
-            if not isinstance(items, dict) or not items or report is self._published_reports.get(name):
+            items = _native_report_items(report)
+            if items is None or report is self._published_reports.get(name):
                 continue
             message = String()
             message.data = json.dumps(items, ensure_ascii=False)
@@ -166,6 +172,14 @@ class M20Nodes:
         return callback
 
     def _publish_odometry(self, motion, string_type):
+        vx, vy, wz = (motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw"))
+        twist = [
+            value if type(value) in (float, int) and math.isfinite(value) else None
+            for value in (vx, vy, None, None, None, wz)
+        ]
+        if all(value is None for value in twist):
+            return
+
         report = self.native.report(7)
         location = report.get("PatrolDevice", {}).get("Items", {}).get("LocationStatus", {})
         confidence = location.get("Confidence")
@@ -176,11 +190,9 @@ class M20Nodes:
             "confidence": confidence,
             "report_state": report.get("state", "received"),
         }
-        vx, vy, wz = (motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw"))
-        twist = [vx, vy, None, None, None, wz]
         sample = build_sample(
             stamp_ms=time.time_ns() // 1_000_000,
-            twist=[value if type(value) in (float, int) and math.isfinite(value) else None for value in twist],
+            twist=twist,
             vendor={"motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
                     "localization": localization},
         )
@@ -189,6 +201,7 @@ class M20Nodes:
         message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
                                   allow_nan=False, separators=(",", ":"))
         self.odom_publisher.publish(message)
+        self.last_odom_sample_at = time.monotonic()
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -403,6 +416,8 @@ class M20Nodes:
 
 
 class M20StatePlugin:
+    ODOM_STALE_SECONDS = 3.0
+
     def __init__(self, nodes): self.nodes = nodes
 
     def _topic_out(self, name):
@@ -410,6 +425,22 @@ class M20StatePlugin:
             return [self.nodes.odom_output]
         stream = self.nodes.streams[name]
         return [{"topic": stream["topic"], "format": stream["format"]}]
+
+    def _stream_response(self, name, state):
+        result = {"state": state, "topic_out": self._topic_out(name)}
+        if name == "odometry":
+            result["odom_interface"] = self.nodes.odom_interface
+            last_sample = self.nodes.last_odom_sample_at
+            if last_sample is None:
+                result["stream_state"] = "waiting"
+            else:
+                result["stream_state"] = (
+                    "running" if time.monotonic() - last_sample <= self.ODOM_STALE_SECONDS else "stale"
+                )
+        elif name in NATIVE_REPORTS:
+            report = self.nodes.native.report(NATIVE_REPORTS[name][0])
+            result["stream_state"] = "running" if _native_report_items(report) else report.get("state", "waiting")
+        return result
 
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
@@ -429,15 +460,13 @@ class M20StatePlugin:
         name = args.get("_tool_name")
         if action == "info":
             if name in self.nodes.streams:
-                result = {
-                    "state": "ready",
-                    "topic_out": self._topic_out(name),
-                }
-                if name == "odometry":
-                    result["odom_interface"] = self.nodes.odom_interface
-                return result
+                return self._stream_response(name, "ready")
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "running" if action == "start" else "idle"}
+        if action in ("start", "stop"):
+            state = "running" if action == "start" else "idle"
+            if name in self.nodes.streams and (name == "odometry" or name in NATIVE_REPORTS):
+                return self._stream_response(name, state)
+            return {"state": state}
         if name == "state": return self.nodes.snapshot()
         if name in NATIVE_REPORTS:
             report = self.nodes.native.report(NATIVE_REPORTS[name][0])

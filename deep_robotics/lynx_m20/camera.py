@@ -32,6 +32,7 @@ class M20CameraPlugin:
         self._stop.set()
         self._process = None
         self._thread = None
+        self._startup_deadline = 0.0
         self._last_frame_at = None
         self._last_error = None
 
@@ -39,7 +40,7 @@ class M20CameraPlugin:
         return tool(
             self.name,
             "sensor",
-            f"山猫 M20 {self.name} H.265 相机流",
+            f"山猫 M20 {self.name} JPEG 图像流",
             topic_out=self.topic_out,
         )
 
@@ -58,23 +59,26 @@ class M20CameraPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            self._start_stream()
+            if not self._start_stream():
+                return {"state": "error", "error": "相机上一轮拉流仍在停止", "topic_out": self.topic_out}
         elif action == "stop":
             self.stop()
-        result = self._status()
-        if action == "start":
-            result.update(state="running", stream_state=result["state"])
-        elif action == "info":
-            result.update(state="ready", stream_state=result["state"])
-        elif action == self.name:
+        result = self._status(action)
+        if action == self.name:
             result.update(url=self.url, format="video/h265")
         return result
 
     def _start_stream(self):
         with self._lifecycle:
-            if self._thread and self._thread.is_alive():
-                return
             with self._lock:
+                now = time.monotonic()
+                if self._thread and self._thread.is_alive():
+                    if self._stop.is_set():
+                        return False
+                    if now >= self._startup_deadline:
+                        self._startup_deadline = now + self.STARTUP_SECONDS
+                    return True
+                self._startup_deadline = now + self.STARTUP_SECONDS
                 self._stop.clear()
                 self._last_frame_at = None
                 self._last_error = None
@@ -84,6 +88,7 @@ class M20CameraPlugin:
                 daemon=True,
             )
             self._thread.start()
+            return True
 
     def _run(self):
         while not self._stop.is_set():
@@ -214,19 +219,30 @@ class M20CameraPlugin:
             self._last_frame_at = time.monotonic()
             self._last_error = None
 
-    def _status(self):
+    def _status(self, action):
         with self._lock:
             result = {"state": "idle", "topic_out": self.topic_out}
             if self._stop.is_set():
+                if action == "info":
+                    result.update(state="ready", stream_state="idle")
                 return result
+            now = time.monotonic()
             result["state"] = "waiting"
             if self._last_error:
                 result.update(state="unavailable", error=self._last_error)
             if self._last_frame_at is not None:
-                age = time.monotonic() - self._last_frame_at
+                age = now - self._last_frame_at
                 result["last_frame_age_s"] = round(age, 3)
                 if age <= self.STALE_SECONDS and self._process and self._process.poll() is None:
                     result["state"] = "running"
                 elif self._last_error is None:
                     result.update(state="unavailable", error="RTSP stream stopped delivering frames")
+            if action in ("start", "info"):
+                result["stream_state"] = result["state"]
+                if result["state"] != "running":
+                    if now < self._startup_deadline:
+                        result.update(state="loading", message="等待相机首帧")
+                    else:
+                        result["state"] = "error"
+                        result.setdefault("error", "相机未收到有效帧")
             return result
