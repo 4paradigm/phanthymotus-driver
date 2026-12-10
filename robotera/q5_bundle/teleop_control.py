@@ -442,6 +442,14 @@ class Plugin:
                     "reason": outcome.reason}
 
     def start(self):
+        # Bundle 生命周期钩子（start_all 调用）：无副作用，仅返回状态，
+        # 不建立操作员会话。真正的会话开始走 begin_session（MCP action=start）。
+        if not self._available:
+            return {"state": "unavailable", "reason": "numpy_unavailable"}
+        return {"ok": True, "state": "ready" if self._started else "idle",
+                "mode": self._mode, "started": self._started}
+
+    def begin_session(self):
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
         with self._lock:
@@ -569,7 +577,7 @@ class Plugin:
     def dispatch(self, action, args):
         try:
             if action == "start":
-                return self.start()
+                return self.begin_session()
             if action == "calibrate":
                 return self.calibrate(args.get("frame"))
             if action == "submit_frame":

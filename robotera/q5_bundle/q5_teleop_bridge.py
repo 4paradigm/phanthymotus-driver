@@ -262,7 +262,9 @@ class TeleopForwarder:
                 self.started = True
                 self.calibrated = False
         elif action == "calibrate":
-            # 校准必须基于已缓存的真实输入帧，operation 本身不是 pose
+            # 必须先 begin 建立会话，且校准基于已缓存的真实输入帧
+            if not self.started:
+                raise ValueError("calibrate_before_begin_rejected")
             if self._pending_frame is None:
                 raise ValueError("no_pending_input_for_calibration")
             result = self._call_card("calibrate", self._pending_frame)

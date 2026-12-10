@@ -219,7 +219,7 @@ def t_sync_reject():
 # ---- Plugin：无新鲜反馈拒绝校准 ----
 def t_no_feedback():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
-    plugin.start()
+    plugin.begin_session()
     r = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r.get("code") == "JOINT_STATE_UNAVAILABLE"
 
@@ -230,7 +230,7 @@ def t_shadow_flow():
                     MockClient(False))
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = MockClient(True, joints)
-    plugin.start()
+    plugin.begin_session()
     assert plugin.calibrate(make_frame(1, 1_000_000_000)).get("ok")
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r.get("published") is False
@@ -240,7 +240,7 @@ def t_shadow_flow():
 # ---- Plugin：未校准拦截 ----
 def t_not_calibrated():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(True))
-    plugin.start()
+    plugin.begin_session()
     assert plugin.submit_frame(make_frame(1, 1_000_000_000)).get(
         "code") == "NOT_CALIBRATED"
 
@@ -300,7 +300,7 @@ def _live_plugin_ready():
     """无 rclpy 下构造已校准、sink 已 rebase 的 live plugin。"""
     plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
                     MockClient(False))
-    plugin.start()  # 创建 ControlSink
+    plugin.begin_session()  # 创建 ControlSink
     joints = {n: 0.0 for n in plugin._joint_order}
     plugin._client = MockClient(True, joints)
     robot_poses = plugin._robot_anchor_poses(plugin._client.snapshot())
@@ -384,6 +384,31 @@ def t_operation_dedup():
     assert len(mcp.calls) == before
 
 
+# 未 begin 直接 calibrate 拒绝（生命周期绕过回归）
+def t_calibrate_before_begin():
+    mcp = ScriptedMcp({})
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                          clock_id="boot-1", clock=fake_clock)
+    fwd.handle_input(make_frame(1, 1_000_000_000))  # 仅缓存 pending
+    assert fwd.started is False
+    try:
+        fwd.handle_operation(
+            make_operation("calibrate", 1_033_000_000, "req-9"))
+        raise AssertionError("should reject")
+    except ValueError:
+        pass
+    assert fwd.calibrated is False
+
+
+# Bundle 生命周期 start() 无副作用；MCP action=start 才建立会话
+def t_lifecycle_hook():
+    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
+    plugin.start()  # start_all 调用，无副作用
+    assert plugin._started is False
+    r = plugin.dispatch("start", {})  # 操作者 begin
+    assert r.get("ok") and plugin._started is True
+
+
 CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
@@ -406,6 +431,8 @@ CASES = [
     ("失败校准不推进", t_failed_calibrate),
     ("无输入校准拒绝", t_calibrate_no_pending),
     ("operation 重复去重", t_operation_dedup),
+    ("未 begin 校准拒绝", t_calibrate_before_begin),
+    ("生命周期钩子无副作用", t_lifecycle_hook),
 ]
 
 for name, fn in CASES:
