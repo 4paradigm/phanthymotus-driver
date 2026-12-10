@@ -32,7 +32,7 @@ class ExpressionContracts(unittest.TestCase):
         self.assertEqual(playback_spec("reset", {})["emotion"], "calm")
 
     def test_invalid_selection_rejected_before_transport(self):
-        for value in (None, "", "跳舞", 3001, [], {}):
+        for value in (None, "", "跳舞", "开心", 3001, [], {}):
             with self.assertRaises(ValueError):
                 playback_spec("play", {"emotion": value})
 
