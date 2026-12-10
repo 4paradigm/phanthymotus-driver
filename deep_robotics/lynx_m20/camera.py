@@ -16,11 +16,13 @@ class M20CameraPlugin:
 
     STALE_SECONDS = 5.0
     STARTUP_SECONDS = 10.0
+    MISSING_REFERENCE = b"Could not find ref with POC"
 
-    def __init__(self, core_node, namespace: str, name: str, url: str):
+    def __init__(self, core_node, namespace: str, name: str, url: str, *, native):
         from sensor_msgs.msg import CompressedImage
 
         self.core = core_node
+        self.native = native
         self.name = name
         self.url = url
         self.topic = f"/{namespace}/lynx_m20/{name}"
@@ -64,6 +66,16 @@ class M20CameraPlugin:
         elif action == "stop":
             self.stop()
         result = self._status(action)
+        if result["state"] in ("error", "unavailable"):
+            side = "Front" if self.name == "camera_front" else "Back"
+            report = self.native.report(5)
+            items = report.get("PatrolDevice", {}).get("Items")
+            enabled = items.get("DevEnable") if isinstance(items, dict) else None
+            video = enabled.get("Video") if isinstance(enabled, dict) else None
+            power = video.get(side) if isinstance(video, dict) else None
+            if type(power) is int and power == 0:
+                position = "前" if side == "Front" else "后"
+                result["error"] = f"机器人上报{position}相机电源关闭。{result['error']}"
         if action == self.name:
             result.update(url=self.url, format="video/h265")
         return result
@@ -93,6 +105,8 @@ class M20CameraPlugin:
     def _run(self):
         while not self._stop.is_set():
             process = None
+            stderr_tail = bytearray()
+            failure = None
             try:
                 process = subprocess.Popen(
                     [
@@ -101,6 +115,7 @@ class M20CameraPlugin:
                         "-hide_banner",
                         "-loglevel",
                         "error",
+                        "-xerror",
                         "-rtsp_transport",
                         "tcp",
                         "-stimeout",
@@ -109,6 +124,8 @@ class M20CameraPlugin:
                         "2",
                         "-fflags",
                         "+discardcorrupt",
+                        "-flags",
+                        "low_delay",
                         "-err_detect",
                         "explode",
                         "-filter_threads",
@@ -119,7 +136,7 @@ class M20CameraPlugin:
                         "0:v:0",
                         "-an",
                         "-vf",
-                        "scale='min(480,iw)':-2:flags=fast_bilinear",
+                        r"select=if(key\,st(0\,1)\,ld(0)),scale='min(480,iw)':-2:flags=fast_bilinear",
                         "-vsync",
                         "vfr",
                         "-fpsmax",
@@ -135,7 +152,7 @@ class M20CameraPlugin:
                         "pipe:1",
                     ],
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     bufsize=0,
                 )
                 with self._lock:
@@ -143,10 +160,9 @@ class M20CameraPlugin:
                     self._last_frame_at = None
                     if self._stop.is_set() and process.poll() is None:
                         process.terminate()
-                self._read_frames(self._read_pipe(process.stdout))
+                self._read_frames(self._read_pipe(process, stderr_tail))
             except (OSError, ValueError) as exc:
-                with self._lock:
-                    self._last_error = str(exc)
+                failure = str(exc)
             finally:
                 if process is not None:
                     if process.poll() is None:
@@ -158,26 +174,47 @@ class M20CameraPlugin:
                         process.wait(timeout=1)
                     if process.stdout:
                         process.stdout.close()
+                    if process.stderr:
+                        process.stderr.close()
+                    lines = stderr_tail.decode(errors="replace").strip().splitlines()
+                    if not failure:
+                        if lines:
+                            failure = lines[-1].replace(self.url, "RTSP")[:180]
+                        elif process.returncode not in (None, 0, -15):
+                            failure = f"ffmpeg exited with {process.returncode}"
                 with self._lock:
                     if self._process is process:
                         self._process = None
-                    if process is not None and process.returncode not in (None, 0, -15):
-                        self._last_error = f"ffmpeg exited with {process.returncode}"
+                    if failure and not self._stop.is_set():
+                        self._last_error = failure
             self._stop.wait(1.0)
 
-    def _read_pipe(self, stream):
+    def _read_pipe(self, process, stderr_tail):
         startup_deadline = time.monotonic() + self.STARTUP_SECONDS
         with selectors.DefaultSelector() as selector:
-            selector.register(stream, selectors.EVENT_READ)
-            while not self._stop.is_set():
+            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stderr, selectors.EVENT_READ)
+            while selector.get_map() and not self._stop.is_set():
                 with self._lock:
                     last_frame_at = self._last_frame_at
                 deadline = startup_deadline if last_frame_at is None else last_frame_at + self.STALE_SECONDS
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("RTSP stream stopped delivering frames")
-                if selector.select(min(remaining, 0.25)):
-                    yield stream.read(65536)
+                events = selector.select(min(remaining, 0.25))
+                # FFmpeg 4.4 can conceal a missing HEVC reference with gray
+                # pixels and still encode a valid JPEG. Check errors first.
+                for key, _ in sorted(events, key=lambda item: item[0].fileobj is not process.stderr):
+                    chunk = key.fileobj.read(65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    elif key.fileobj is process.stderr:
+                        stderr_tail.extend(chunk)
+                        del stderr_tail[:-4096]
+                        if self.MISSING_REFERENCE in stderr_tail:
+                            raise ValueError("H.265 缺少参考帧，正在重新连接相机")
+                    else:
+                        yield chunk
 
     def _read_frames(self, chunks):
         buffer = bytearray()
@@ -185,6 +222,7 @@ class M20CameraPlugin:
             if not chunk or self._stop.is_set():
                 return
             buffer.extend(chunk)
+            latest_frame = None
             while True:
                 start = buffer.find(b"\xff\xd8")
                 if start < 0:
@@ -201,9 +239,11 @@ class M20CameraPlugin:
                     if len(buffer) > 8 * 1024 * 1024:
                         buffer.clear()
                     break
-                frame = bytes(buffer[start : end + 2])
+                latest_frame = bytes(buffer[start : end + 2])
                 del buffer[: end + 2]
-                self._publish(frame)
+            # Catch up to the newest complete frame after a burst from FFmpeg.
+            if latest_frame is not None:
+                self._publish(latest_frame)
 
     def _publish(self, frame):
         from sensor_msgs.msg import CompressedImage

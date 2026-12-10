@@ -675,7 +675,7 @@ def build_plugins(config, namespace, ros2):
         plugins.append(M20ProNavigationPlugin(nodes))
     for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
         url = f"rtsp://{nodes.native.host}:8554/{stream}"
-        plugins.append(M20CameraPlugin(nodes.core, namespace, name, url))
+        plugins.append(M20CameraPlugin(nodes.core, namespace, name, url, native=nodes.native))
     if nodes.core_bridge:
         nodes.core_bridge.start()
     return plugins
