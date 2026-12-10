@@ -702,7 +702,8 @@ def make_device(can=None, **settings):
     device._response_hook_supported = True
     device.bridge = types.SimpleNamespace(
         _state_topic="/s", _battery_topic="/b", _remote_controller_topic="/r",
-        _odom_topic="/o", bind_control=lambda topic, cb: object(),
+        _odom_topic="/o", _odom_summary_topic="/os",
+        publish_odom_summary=lambda value: None, bind_control=lambda topic, cb: object(),
         unbind_control=lambda handle: None)
     device.config = {"max_linear_m_s": 1.0, "max_angular_deg_s": 60,
                      "loco_relative_move": {"wheel_track_m": TRACK, "settle_s": 0.1,

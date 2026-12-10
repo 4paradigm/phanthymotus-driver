@@ -70,8 +70,18 @@ voltage; unavailable battery measurements are omitted. `remote_controller` expos
 values and frame counter (`0x241`). No IMU frame appears in the Bunker Mini
 interfaces you provided, so this driver does not advertise an `imu` card.
 
-`odom` publishes a single `state/odom` output in standard `motus.odom/1`
-format, compatible with ActuCore navi. Steering angle and wheel counters
+`odom` publishes two outputs. `state/odom` is the standard `motus.odom/1`
+stream at 10 Hz, compatible with ActuCore navi. `state/odom_summary` is a flat
+`data/json` snapshot at 1 Hz for the canvas monitor: it shows the latest
+`speed_m_s`, `yaw_rate_deg_s`, `distance_m` (signed travel since the card
+started), `heading_deg` (wheel-integrated, wrapped to ±180°), `steering_deg`,
+per-side travel, feedback age and reset count. Values come from the same
+bilateral pulse travel the relative-move card trusts; a counter reset or an
+implausible jump restarts distance and heading from zero. In the monitor, add
+the summary topic and switch its card to "最新" (KV) once; the layout remembers
+the mode. The 10 Hz stream still scrolls in the log view by design.
+
+Steering angle and wheel counters
 (`0x311`) are included in the same message under `vendor`. The manual
 defines wheel counters in millimeters; they are not integrated into pose. The
 motion feedback does not contain yaw rate, so `wz` remains `null` rather than

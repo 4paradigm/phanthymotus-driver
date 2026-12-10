@@ -53,6 +53,8 @@ STOP_WHEEL_TOL_MM = 10
 STOP_DIFF_TOL_MM = 14
 STOP_LINEAR_TOL_M_S = 0.02
 FEEDBACK_FRESH_MS = 500
+# Per-sample travel larger than this is a reboot/reset, not motion.
+ODOM_SUMMARY_JUMP_M = 0.5
 
 RELATIVE_DEFAULTS = {
     "distance_scale": 1.0,
@@ -267,6 +269,16 @@ class BunkerMiniDevice:
         self._stop = threading.Event()
         self._enabled_sensors = set()
         self._last_battery_publish = 0.0
+        # Canvas monitor: one flat, low-rate summary of the latest odometry,
+        # instead of the 10 Hz state/odom stream (which keeps scrolling in the
+        # log view). The stream still feeds navigation consumers.
+        self._last_odom_summary_publish = 0.0
+        self._last_odom_summary = None
+        self._odom_summary_state = {
+            "seq": None, "left_m": None, "right_m": None, "at": 0.0,
+            "distance_m": 0.0, "yaw_rad": 0.0, "rebases": 0,
+            "rate_m_s": None, "yaw_rate_rad_s": None,
+        }
         self._motion_enabled = os.environ.get("BUNKER_MOTION_ENABLED", "1") == "1"
         self._direct_until = 0.0
         self._motion_lock = threading.Lock()
@@ -334,6 +346,7 @@ class BunkerMiniDevice:
                     self.bridge.publish_remote_controller(remote)
             rows, _ = self.can.odometry_window()
             if rows and "odom" in self._enabled_sensors:
+                now = time.monotonic()
                 stamp_ms, twist = rows[-1]
                 interface = build_interface(provides=["vx"], rate_hz=10,
                                             pose_drift="none")
@@ -344,6 +357,86 @@ class BunkerMiniDevice:
                     vendor={"steering_angle_deg": motion_state.get("steering_angle_deg"),
                             **wheel})
                 self.bridge.publish_odom({"odom_interface": interface, **sample})
+                if now - self._last_odom_summary_publish >= 1.0:
+                    summary = self._odom_summary(snapshot, now)
+                    self._last_odom_summary = summary
+                    self.bridge.publish_odom_summary(summary)
+                    self._last_odom_summary_publish = now
+
+    def _odom_track_m(self) -> float | None:
+        block = self.config.get(RELATIVE_TOOL) or {}
+        value = _as_float(block.get("wheel_track_m"))
+        return value if value is not None and value > 0 else None
+
+    def _odom_summary(self, snapshot: dict, now: float) -> dict:
+        """Flat, human-readable latest odometry for the canvas KV panel.
+
+        Values are integrated from the same bilateral pulse travel that feeds
+        the relative-move controller, so speed, distance and heading describe
+        what the card actually trusts. A counter reset or an implausible jump
+        restarts distance and heading from zero.
+        """
+        state = self._odom_summary_state
+        raw = snapshot.get("wheel_odometry_raw")
+        age = snapshot.get("wheel_odometry_age_ms")
+        seq = snapshot.get("wheel_odometry_seq")
+        rebases = snapshot.get("wheel_pulse_rebases")
+        motion = snapshot.get("motion_state") or {}
+        motion_age = snapshot.get("motion_state_age_ms")
+        fresh = bool(raw) and age is not None and age <= FEEDBACK_FRESH_MS \
+            and seq is not None
+        track = self._odom_track_m()
+        left_m = right_m = None
+
+        if fresh:
+            left_m = float(raw["left_wheel_mm"]) / 1000.0
+            right_m = float(raw["right_wheel_mm"]) / 1000.0
+            if state["seq"] is None:
+                pass  # First sample: only establishes the baseline.
+            elif (rebases is not None and rebases != state["rebases"]) \
+                    or abs(left_m - state["left_m"]) > ODOM_SUMMARY_JUMP_M \
+                    or abs(right_m - state["right_m"]) > ODOM_SUMMARY_JUMP_M:
+                state.update(distance_m=0.0, yaw_rad=0.0,
+                             rate_m_s=None, yaw_rate_rad_s=None)
+            else:
+                dt = max(1e-3, now - state["at"])
+                dl = left_m - state["left_m"]
+                dr = right_m - state["right_m"]
+                ds = (dl + dr) / 2.0
+                state["distance_m"] += ds
+                state["rate_m_s"] = ds / dt
+                if track:
+                    state["yaw_rad"] += (dr - dl) / track
+                    state["yaw_rate_rad_s"] = (dr - dl) / track / dt
+            state["left_m"], state["right_m"] = left_m, right_m
+            state["seq"], state["at"] = seq, now
+            if rebases is not None:
+                state["rebases"] = rebases
+
+        speed = None
+        if motion_age is not None and motion_age <= FEEDBACK_FRESH_MS \
+                and motion.get("linear_velocity_m_s") is not None:
+            speed = round(float(motion["linear_velocity_m_s"]), 3)
+        steering = None
+        if motion_age is not None and motion_age <= FEEDBACK_FRESH_MS \
+                and motion.get("steering_angle_deg") is not None:
+            steering = round(float(motion["steering_angle_deg"]), 1)
+        yaw_rate = state["yaw_rate_rad_s"]
+        return {
+            "source": snapshot.get("odometry_source"),
+            "fresh": fresh,
+            "speed_m_s": speed,
+            "yaw_rate_deg_s": round(math.degrees(yaw_rate), 1)
+            if yaw_rate is not None else None,
+            "distance_m": round(state["distance_m"], 3),
+            "heading_deg": round(math.degrees(wrap(state["yaw_rad"])), 1)
+            if track else None,
+            "steering_deg": steering,
+            "left_m": round(left_m, 3) if left_m is not None else None,
+            "right_m": round(right_m, 3) if right_m is not None else None,
+            "resets": state["rebases"],
+            "odom_age_ms": age,
+        }
 
     @staticmethod
     def _motor_state(snapshot: dict) -> dict:
@@ -960,7 +1053,12 @@ class BunkerMiniDevice:
             },
             "x-resource": "base",
         }
-        odom_topics = [{"topic": self.bridge._odom_topic, "format": "state/odom"}]
+        odom_topics = [
+            {"topic": self.bridge._odom_topic, "format": "state/odom",
+             "desc": "motus.odom/1 stream for navigation consumers"},
+            {"topic": self.bridge._odom_summary_topic, "format": "data/json",
+             "desc": "Latest speed, heading, distance and feedback age for the monitor panel"},
+        ]
         return [
             tool("motor_state", "sensor", "Bunker Mini chassis feedback, motor telemetry and faults",
                  topic_out=[{"topic": self.bridge._state_topic, "format": "data/json"}]),
@@ -999,6 +1097,7 @@ class BunkerMiniDevice:
                 else:
                     result["odom_interface"] = build_interface(
                         provides=["vx"], rate_hz=10, pose_drift="none")
+                    result["summary"] = self._last_odom_summary
                 return result
         if tool_name == "base_drive" and action == "start":
             return {"state": "ready"}
