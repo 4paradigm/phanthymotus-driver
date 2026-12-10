@@ -24,6 +24,19 @@ class DeployContract(unittest.TestCase):
         self.assertIn('ICEORYX_SHA256}  /tmp/iceoryx.tar.gz', dockerfile)
         self.assertIn('codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/', dockerfile)
 
+    def test_iceoryx_is_pruned_in_the_builder_not_after_the_runtime_copy(self):
+        # A rm in a layer after COPY only adds a whiteout: the deleted bytes
+        # still ship. Prune before the artefacts cross into the final stage.
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        runtime = dockerfile.rindex('FROM ${ROS_BASE_IMAGE}')
+        self.assertIn('/opt/iceoryx/lib/libiceoryx_posh_roudi*', dockerfile[:runtime])
+        self.assertNotIn('/opt/iceoryx/lib/libiceoryx', dockerfile[runtime:].replace(
+            'COPY --from=builder /opt/iceoryx/lib /opt/iceoryx/lib', ''))
+
+    def test_dockerfile_keeps_asserting_the_microphone_dependency(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
+
 
 
 if __name__ == '__main__':

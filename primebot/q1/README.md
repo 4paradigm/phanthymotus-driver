@@ -1,6 +1,7 @@
 # PrimeBot Q1 Explorer Bundle
 
-Jetson 板外接入与原版 Core 实时骨架说明见 [JETSON.md](JETSON.md)。新入口恢复仅运动学的 `model` 资源，不含实体 mesh，也不修改前端。
+Running the joints and expression cards from a separate Jetson, beside a stock Core, is
+documented in [JETSON.md](JETSON.md).
 
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
@@ -160,11 +161,11 @@ Read-only 22-joint skeleton stream. The `model` resource serves only kinematics 
 
 ### Dual transport
 
-Official high-level control publishes joint/IMU on iceoryx; low-level development mode publishes the same data on ROS 2. Both are listened to and the freshest source whose vendor stamp is fresh wins; a source repeating an old stamp is ignored while a healthy source exists. A failed iceoryx reader is retried every 30 s. `Q1_JOINT_TRANSPORT=iceoryx|ros2` forces one path for debugging.
+Official high-level control publishes joint/IMU on iceoryx; low-level development mode publishes the same data on ROS 2. Both are listened to and the freshest source whose vendor stamp is fresh wins; a source repeating an old stamp is ignored while a healthy source exists. A failed iceoryx reader is retried every 30 s. `Q1_JOINT_TRANSPORT=iceoryx|ros2` forces one path for debugging. `Q1_JOINT_TOPIC` and `Q1_IMU_TOPIC` apply to both transports: the reader binary receives them on its command line, percent-encoded the way AimRT names an iceoryx channel.
 
 ### Runtime and build
 
-The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the read-only model directory `/opt/phanthy-motus/models/q1`. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only the four iceoryx libraries the reader resolves (binding_c, posh, hoofs, platform) and the message install; cmake files and RouDi/gateway/introspection variants are removed.
+The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the read-only model directory `/opt/phanthy-motus/models/q1`. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only the four iceoryx libraries the reader resolves (binding_c, posh, hoofs, platform) and the message install; cmake files and RouDi/gateway/introspection variants are removed **in the builder stage**, before the artefacts are copied across — deleting them in a later layer would leave the bytes in the image and only add a whiteout.
 
 ### Image size
 
@@ -196,7 +197,7 @@ The pinned `ros-base` digest (`sha256:82d45949...`) is exactly what `ros-base:la
 
 ### Integrated image size
 
-Measured from the registry manifest for `release.261208.d05a922` (the build of this branch): the sum of compressed layer sizes is 264,048,960 bytes (~252 MiB); config digest `sha256:fbeb3cbaef62b57929615984789afdece694b3f57ae9412f6a7604f33e93c077`. This is the transfer size. The uncompressed `docker image inspect` size should be recorded on a reachable board; the earlier joints/expression numbers above remain the uncompressed reference points. Reproduce with:
+Measured from the registry manifest for `release.261208.d05a922` (the build of this branch): the sum of compressed layer sizes is 264,048,960 bytes (~252 MiB); config digest `sha256:fbeb3cbaef62b57929615984789afdece694b3f57ae9412f6a7604f33e93c077`. This is the transfer size, and it was measured before the iceoryx prune moved into the builder stage, so the next build should be at or below it. The uncompressed `docker image inspect` size should be recorded on a reachable board; the earlier joints/expression numbers above remain the uncompressed reference points. Reproduce with:
 
 ```bash
 TOKEN=$(curl -s 'https://bj-warehouse.tencentcloudcr.com/service/token?service=harbor-registry&scope=repository:phanthy-motus/drivers/primebot/q1:pull' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')

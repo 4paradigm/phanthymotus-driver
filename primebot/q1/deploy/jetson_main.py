@@ -5,7 +5,7 @@ from expression import ExpressionCard
 
 def plugins(config, namespace, ros):
     domain = config["ros"]["robot_domain_id"]
-    return [JointsCard(namespace, ros, domain), ExpressionCard(namespace, ros, domain)]
+    return [JointsCard(namespace, ros, domain), ExpressionCard(domain)]
 
 if __name__ == "__main__":
     run_driver(__file__, "primebot-q1-driver", "q1-jetson-joints-expression", plugins)

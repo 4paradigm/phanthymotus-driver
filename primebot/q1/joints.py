@@ -5,16 +5,15 @@ import math
 import multiprocessing
 import os
 import time
-from pathlib import Path
 from threading import Lock
+
+# Freshness policy and vendor topic names live in joints_dual, which both the
+# reader process and this card read, so the two cannot drift apart.
+from joints_dual import (IMU_STALE_AFTER, IMU_TOPIC, JOINT_TOPIC, read_dual,
+                         stamp_problem)
 
 INTERVAL = 0.05
 STALE_AFTER = 1.0
-SOURCE = os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state")
-IMU_SOURCE = os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state")
-IMU_STALE_AFTER = 0.5
-STAMP_STALE_AFTER = 1.5
-STAMP_MAX_FUTURE = 5.0
 
 def decode_orientation(msg):
     """Return a normalized body-to-reference quaternion, in renderer wxyz order."""
@@ -35,7 +34,7 @@ def attach_orientation(data, now):
     age = max(0, now - sample["received"]) if sample else None
     valid = bool(sample and sample["quat"] is not None and age <= IMU_STALE_AFTER)
     result["imu_quat"] = sample["quat"] if valid else None
-    result["imu_source"] = IMU_SOURCE
+    result["imu_source"] = IMU_TOPIC
     result["imu_age_s"] = round(age, 3) if age is not None else None
     result["imu_state"] = "live" if valid else "stale" if sample else "waiting"
     return result
@@ -92,11 +91,6 @@ def decode_joints(msg, expected):
             "stamp_valid": sec > 0 and 0 <= nanosec < 1_000_000_000,
             "frame_id": msg.header.frame_id}
 
-def read_joints(domain, output, stopping, expected):
-    """Forward joint/IMU samples from whichever vendor transport is live."""
-    from joints_dual import read_dual
-    return read_dual(domain, output, stopping, expected)
-
 class JointsCard:
     PREFIX = "joints"
 
@@ -115,7 +109,7 @@ class JointsCard:
         ctx = multiprocessing.get_context("spawn")
         self.receiver, self.sender = ctx.Pipe(duplex=False)
         self.stopping = ctx.Event()
-        self.reader = ctx.Process(target=read_joints,
+        self.reader = ctx.Process(target=read_dual,
                                   args=(robot_domain, self.sender, self.stopping, self.expected))
         self.lock = Lock()
         self.sample = None
@@ -161,24 +155,12 @@ class JointsCard:
             state = "error"
         if self.reader.pid and not self.reader.is_alive() and not self.stopping.is_set():
             state = "error"
-        # A republished/buffered vendor message refreshes receive time but not its
-        # header stamp, so freshness is decided from the source clock too.
         source_age = None
         source_error = None
         if self.sample and state == "live":
-            sample = self.sample[1]
-            if not sample.get("stamp_valid", False):
+            source_age, source_error = stamp_problem(self.sample[1], time.time())
+            if source_error:
                 state = "stale"
-                source_error = "invalid source stamp"
-            else:
-                stamp = sample["stamp"]
-                source_age = time.time() - (stamp["sec"] + stamp["nanosec"] / 1e9)
-                if source_age < -STAMP_MAX_FUTURE:
-                    state = "stale"
-                    source_error = "source stamp is in the future"
-                elif source_age > STAMP_STALE_AFTER:
-                    state = "stale"
-                    source_error = "stale source stamp"
         data = attach_orientation(self.sample[1], now) if self.sample and state == "live" else {
             "joints": [], "imu_quat": None, "imu_state": "waiting"}
         error = self.error or source_error
@@ -186,7 +168,7 @@ class JointsCard:
                 "age_s": round(age, 3) if age is not None else None,
                 "source_age_s": round(max(0, source_age), 3) if source_age is not None else None,
                 "timestamp_ms": time.time_ns() // 1_000_000,
-                "source": SOURCE, "position_unit": "rad",
+                "source": JOINT_TOPIC, "position_unit": "rad",
                 "expected_count": len(self.expected), "error": error}
 
     def _tick(self):

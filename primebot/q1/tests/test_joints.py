@@ -113,10 +113,6 @@ class JointIndex(unittest.TestCase):
         self.assertEqual(JointsCard.PREFIX, "joints")
 
 
-class _Unused:
-    pass
-
-
 class SourceStampFreshness(unittest.TestCase):
     def payload(self, stamp, age=0.0):
         from joints import JointsCard, decode_joints

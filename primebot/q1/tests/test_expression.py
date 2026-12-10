@@ -46,7 +46,6 @@ class ExpressionContracts(unittest.TestCase):
         card.stopping = NS(set=lambda: None)
         card.channel = NS(close=lambda: None, closed=False)
         card.child = NS(close=lambda: None)
-        card.latest = {}
         card.counter = 0
         return card
 

@@ -1,17 +1,37 @@
-"""Read-only Q1 joint/IMU telemetry: freshest iceoryx or ROS 2 sample wins."""
+"""Read-only Q1 joint/IMU telemetry: freshest iceoryx or ROS 2 sample wins.
+
+This module owns the telemetry freshness policy and the vendor topic names for
+both transports and for the card that publishes them, so a threshold or a topic
+override cannot mean two different things in two places.
+"""
 import os
 import selectors
-from contextlib import ExitStack, contextmanager
-from pathlib import Path
+from contextlib import ExitStack
 import struct
 import subprocess
 import time
+from urllib.parse import quote
+
+from sdk_network import configure_robot_dds  # re-exported: joints and expression workers share it
 
 STALE_SOURCE = 2.0
 STAMP_STALE_AFTER = 1.5
 STAMP_MAX_FUTURE = 5.0
+IMU_STALE_AFTER = 0.5
 LOOP = 0.05
 READER = "/work/primebot/q1/iox_reader"
+JOINT_TOPIC = os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state")
+IMU_TOPIC = os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state")
+
+
+def iox_topic(topic):
+    """AimRT names an iceoryx channel after the percent-encoded ROS topic."""
+    return "/" + quote(topic, safe="")
+
+
+def reader_argv():
+    """The reader subscribes to whatever topics the deployment selected."""
+    return [READER, iox_topic(JOINT_TOPIC), iox_topic(IMU_TOPIC)]
 
 def _packet(raw):
     if len(raw) < 6 or struct.unpack_from("<I", raw)[0] != len(raw):
@@ -34,12 +54,25 @@ def _packet(raw):
         raise ValueError("Unsupported serialization: " + encoding)
     return raw[pos:]
 
-def stamp_fresh(data, now_wall):
+def stamp_problem(data, now_wall):
+    """(age, error) for a sample's own clock; error is None while it is fresh.
+
+    A republished or buffered vendor message refreshes receive time but not its
+    header stamp, so both the reader and the card decide freshness from here.
+    """
     if not isinstance(data, dict) or not data.get("stamp_valid", False):
-        return False
+        return None, "invalid source stamp"
     stamp = data.get("stamp") or {}
     age = now_wall - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
-    return -STAMP_MAX_FUTURE <= age <= STAMP_STALE_AFTER
+    if age < -STAMP_MAX_FUTURE:
+        return age, "source stamp is in the future"
+    if age > STAMP_STALE_AFTER:
+        return age, "stale source stamp"
+    return age, None
+
+
+def stamp_fresh(data, now_wall):
+    return stamp_problem(data, now_wall)[1] is None
 
 def select_source(latest, now, now_wall, stale=STALE_SOURCE):
     fresh = []
@@ -53,7 +86,7 @@ def select_source(latest, now, now_wall, stale=STALE_SOURCE):
         return None
     return max(fresh)[1]
 
-def newest_attitude(samples, now, max_age=0.5):
+def newest_attitude(samples, now, max_age=IMU_STALE_AFTER):
     newest = None
     for received, quat in samples.values():
         if newest is None or received > newest[0]:
@@ -64,21 +97,6 @@ def newest_attitude(samples, now, max_age=0.5):
 
 def reader_due(present, retry_at, now):
     return (not present) and now >= retry_at
-
-@contextmanager
-def configure_robot_dds():
-    """Select the same direct-wired vendor profile VendorLink uses.
-
-    The yielded scope must outlive rclpy.init() and the node, because the
-    generated profile lives in a temporary directory.
-    """
-    from ament_index_python.packages import get_package_share_directory
-    from sdk_network import vendor_profile
-    default = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
-    with vendor_profile(default) as profile:
-        for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
-            os.environ[key] = profile
-        yield profile
 
 def read_dual(domain, output, stopping, expected):
     from common import logsafe
@@ -116,9 +134,8 @@ def read_dual(domain, output, stopping, expected):
         attitude["ros2"] = (time.monotonic(), decode_orientation(msg))
 
     if use_ros:
-        node.create_subscription(JointStateArray, os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state"), ros_joints,
-                                 qos_profile_sensor_data)
-        node.create_subscription(Imu, os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state"), ros_imu, qos_profile_sensor_data)
+        node.create_subscription(JointStateArray, JOINT_TOPIC, ros_joints, qos_profile_sensor_data)
+        node.create_subscription(Imu, IMU_TOPIC, ros_imu, qos_profile_sensor_data)
 
     reader = None
     pipe = None
@@ -129,7 +146,7 @@ def read_dual(domain, output, stopping, expected):
     def start_reader():
         nonlocal reader, pipe, selector, next_reader_start
         try:
-            reader = subprocess.Popen([READER], stdout=subprocess.PIPE)
+            reader = subprocess.Popen(reader_argv(), stdout=subprocess.PIPE)
             pipe = reader.stdout
             selector = selectors.DefaultSelector()
             selector.register(pipe, selectors.EVENT_READ)
@@ -198,14 +215,19 @@ def read_dual(domain, output, stopping, expected):
                     next_reader_start = time.monotonic() + 30
             if use_ros:
                 rclpy.spin_once(node, timeout_sec=LOOP)
+            else:
+                # Nothing blocks in an iceoryx-only run; pace the loop here.
+                time.sleep(LOOP)
 
             now = time.monotonic()
             now_wall = time.time()
             source = select_source(joints, now, now_wall)
             if source is None:
                 for name, (received, data) in joints.items():
-                    if 0 <= now - received <= STALE_SOURCE and not stamp_fresh(data, now_wall):
-                        errors[name] = (now, "stale source stamp")
+                    if 0 <= now - received <= STALE_SOURCE:
+                        problem = stamp_problem(data, now_wall)[1]
+                        if problem:
+                            errors[name] = (now, problem)
             if source is not None:
                 received, data = joints[source]
                 if received > last_forwarded:
@@ -222,7 +244,6 @@ def read_dual(domain, output, stopping, expected):
                     if now - when <= .5:
                         output.send((now, None, f"{name}: {message}"))
                         errors.pop(name, None)
-                time.sleep(LOOP)
     finally:
         if selector:
             selector.close()

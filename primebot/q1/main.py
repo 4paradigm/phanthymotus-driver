@@ -15,7 +15,7 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
         JointsCard(namespace, ros, domain),
-        ExpressionCard(namespace, ros, domain),
+        ExpressionCard(domain),
     ]
 
 if __name__ == "__main__":

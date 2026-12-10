@@ -41,7 +41,7 @@ def expression_worker(domain, channel, stopping):
     from common import logsafe
     logsafe.install(check_fd=False)
     import rclpy
-    from joints_dual import configure_robot_dds
+    from sdk_network import configure_robot_dds
     from aimdk_msgs.srv import PlayEmotion
 
     node = None
@@ -108,7 +108,7 @@ def expression_worker(domain, channel, stopping):
 class ExpressionCard:
     PREFIX = "expression"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, robot_domain):
         ctx = multiprocessing.get_context("spawn")
         self.channel, child = ctx.Pipe()
         self.child = child
@@ -119,7 +119,6 @@ class ExpressionCard:
         self.io_lock = threading.Lock()
         self.closed = threading.Event()
         self.counter = 0
-        self.latest = {"state": "idle", "request_sent": False, "message": "等待查询或播放"}
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
@@ -174,7 +173,6 @@ class ExpressionCard:
                     break
                 if isinstance(reply, dict) and reply.get("id") == request_id:
                     reply.pop("id", None)
-                    self.latest = reply
                     return reply
         return {"state": "error", "request_sent": False, "accepted": False,
                 "message": "表情进程未在预期时间内响应；未确认是否已发送"}
@@ -193,8 +191,6 @@ class ExpressionCard:
         if not self.lock.acquire(blocking=False):
             return {"state": "busy", "request_sent": False, "message": "正在处理另一个表情请求"}
         try:
-            result = self._request(action, args)
-            self.latest = result
-            return result
+            return self._request(action, args)
         finally:
             self.lock.release()

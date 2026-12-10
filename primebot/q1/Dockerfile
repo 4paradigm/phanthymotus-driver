@@ -42,6 +42,15 @@ RUN g++ -std=c++17 -O2 \
       -Wl,-rpath,/opt/iceoryx/lib \
       -Wl,--start-group -liceoryx_binding_c -liceoryx_posh -liceoryx_hoofs -liceoryx_platform -Wl,--end-group \
       -lpthread -lrt -o /iox_reader
+# Prune here, in the builder: a rm after the runtime COPY would only add a
+# whiteout layer and ship the deleted bytes anyway. Keep the shared libraries
+# the reader resolves; drop cmake packaging and the RouDi/gateway/introspection
+# variants a client container cannot use.
+RUN rm -rf /opt/iceoryx/lib/cmake && \
+    rm -f /opt/iceoryx/lib/libiceoryx_introspection* \
+          /opt/iceoryx/lib/libiceoryx_posh_config* \
+          /opt/iceoryx/lib/libiceoryx_posh_gateway* \
+          /opt/iceoryx/lib/libiceoryx_posh_roudi*
 WORKDIR /q1_ws
 ARG Q1_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/q1-sdk-v1.1.8.0.zip
 RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
@@ -61,13 +70,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 1000 run && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin run
 WORKDIR /work
 COPY --from=builder /opt/iceoryx/lib /opt/iceoryx/lib
-# Keep only the shared libraries the reader resolves; drop tools, cmake and
-# RouDi/gateway variants that cannot be used inside a client container.
-RUN rm -rf /opt/iceoryx/lib/cmake && \
-    rm -f /opt/iceoryx/lib/libiceoryx_introspection* \
-          /opt/iceoryx/lib/libiceoryx_posh_config* \
-          /opt/iceoryx/lib/libiceoryx_posh_gateway* \
-          /opt/iceoryx/lib/libiceoryx_posh_roudi*
 COPY --from=builder /iox_reader /work/primebot/q1/iox_reader
 COPY --from=builder /q1_ws/install /q1_ws/install
 COPY deploy/service.yml /deploy/service.yml
@@ -77,6 +79,7 @@ COPY main.py battery.py vendor_link.py sdk_network.py preset_postures.py preset_
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
+RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 EXPOSE 15748
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]

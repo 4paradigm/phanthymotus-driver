@@ -16,14 +16,18 @@ static bool write_all(const void* data, size_t size) {
   return true;
 }
 
-int main() {
-  std::string name = "pengyu_telemetry_" + std::to_string(getpid());
+int main(int argc, char** argv) {
+  std::string name = "primebot_q1_telemetry_" + std::to_string(getpid());
   iox_runtime_init(name.c_str());
   iox_sub_storage_t storage[2];
   iox_sub_options_t options;
   iox_sub_options_init(&options);
   options.queueCapacity = 1;
+  // Defaults match the stock Q1; the driver passes the deployment's own
+  // Q1_JOINT_TOPIC / Q1_IMU_TOPIC, percent-encoded as AimRT names them.
   const char* topics[] = {"/%2Faima%2Fhal%2Fjoint%2Fstate", "/%2Faima%2Fhal%2Fimu%2Fstate"};
+  if (argc > 1) topics[0] = argv[1];
+  if (argc > 2) topics[1] = argv[2];
   const char* types[] = {"/ros2%3Aaimdk_msgs%2Fmsg%2FJointStateArray", "/ros2%3Asensor_msgs%2Fmsg%2FImu"};
   iox_sub_t subscribers[2];
   for (int i=0; i<2; ++i) subscribers[i] = iox_sub_init(&storage[i], "/channel", topics[i], types[i], &options);
