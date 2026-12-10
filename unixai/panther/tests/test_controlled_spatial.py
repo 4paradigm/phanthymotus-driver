@@ -941,6 +941,7 @@ class StraightPlanTests(unittest.TestCase):
             "panther-ekf.service",
             "panther-localization-mode-manager.service",
             "panther-mapping-slam.service",
+            "panther-slam-launcher.conf",
             "panther-static-localization.service",
             "slam-ekf-order.conf",
             "slam_start.sh",
@@ -952,7 +953,20 @@ class StraightPlanTests(unittest.TestCase):
         )
         installer = (deploy_dir / "install_host_localization.sh").read_text()
         self.assertIn("panther-localization-mode-manager.service", installer)
+        self.assertIn("--lidar-mode", installer)
+        self.assertIn("panther_lidar_mode", installer)
         self.assertIn("static_map.path", installer)
+        launcher = (deploy_dir / "slam_start.sh").read_text()
+        self.assertIn('LIDAR_MODE_FILE="/home/unix_ai/config/panther_lidar_mode"',
+                      launcher)
+        self.assertIn('if [[ "${LIDAR_MODE}" == "dual" ]]', launcher)
+        self.assertIn('wait -n "${PIDS[@]}"', launcher)
+        launcher_dropin = (
+            deploy_dir / "panther-slam-launcher.conf"
+        ).read_text()
+        self.assertIn("Type=simple", launcher_dropin)
+        self.assertIn("Restart=on-failure", launcher_dropin)
+        self.assertIn("KillMode=control-group", launcher_dropin)
         amcl = (deploy_dir / "amcl_formal.yaml").read_text()
         self.assertIn("set_initial_pose: false", amcl)
         self.assertNotIn("\n    initial_pose:", amcl)

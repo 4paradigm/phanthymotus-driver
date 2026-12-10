@@ -5,17 +5,19 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CONFIG_DIR=/home/unix_ai/config
 UNIT_DIR=/etc/systemd/system
 DROPIN_DIR="${UNIT_DIR}/slam.service.d"
+LAUNCHER_DROPIN="${DROPIN_DIR}/20-panther-launcher.conf"
 MANAGER_DIR=/usr/local/libexec
 MAP_ROOT=/opt/phanthy-motus/data/maps
 STAMP=$(date +%Y%m%d_%H%M%S)
 MAP_NAME=
+LIDAR_MODE=front
 INSTALL_SLAM_START=true
 
 usage() {
     cat <<'EOF'
 Usage:
-  sudo ./install_host_localization.sh --map-name <map_name>
-  sudo ./install_host_localization.sh --map-name <map_name> --skip-slam-start
+  sudo ./install_host_localization.sh --map-name <map_name> [--lidar-mode front|dual]
+  sudo ./install_host_localization.sh --map-name <map_name> [--lidar-mode front|dual] --skip-slam-start
 
 The map must already exist at:
   /opt/phanthy-motus/data/maps/<map_name>/<map_name>.yaml
@@ -45,6 +47,11 @@ while [[ $# -gt 0 ]]; do
             INSTALL_SLAM_START=false
             shift
             ;;
+        --lidar-mode)
+            [[ $# -ge 2 ]] || fail "--lidar-mode requires front or dual"
+            LIDAR_MODE=$2
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -59,6 +66,8 @@ done
 [[ -n "$MAP_NAME" ]] || fail "--map-name is required"
 [[ "$MAP_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || \
     fail "map name contains unsupported characters"
+[[ "$LIDAR_MODE" == "front" || "$LIDAR_MODE" == "dual" ]] || \
+    fail "--lidar-mode must be front or dual"
 [[ -f "${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml" ]] || \
     fail "map manifest not found: ${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml"
 
@@ -72,6 +81,7 @@ for file in \
     panther-mapping-slam.service \
     panther-localization-mode-manager.service \
     slam-ekf-order.conf \
+    panther-slam-launcher.conf \
     slam_start.sh; do
     [[ -f "${SCRIPT_DIR}/${file}" ]] || fail "missing installer asset: ${file}"
 done
@@ -83,6 +93,7 @@ backup_file "${CONFIG_DIR}/amcl_formal.yaml"
 backup_file "${CONFIG_DIR}/start_static_localization.sh"
 backup_file "${CONFIG_DIR}/ros_domain_id.env"
 backup_file "${CONFIG_DIR}/static_map.path"
+backup_file "${CONFIG_DIR}/panther_lidar_mode"
 backup_file "${MANAGER_DIR}/panther_localization_mode_manager.py"
 backup_file "${UNIT_DIR}/panther-ekf.service"
 backup_file "${UNIT_DIR}/panther-static-localization.service"
@@ -91,6 +102,7 @@ backup_file "${UNIT_DIR}/panther-localization-mode-manager.service"
 backup_file "${DROPIN_DIR}/10-imu-ekf.conf"
 if [[ "$INSTALL_SLAM_START" == true ]]; then
     backup_file /opt/unix/scripts/slam_start.sh
+    backup_file "$LAUNCHER_DROPIN"
 fi
 
 install -m 0644 "${SCRIPT_DIR}/ekf_mh3.yaml" "${CONFIG_DIR}/ekf_mh3.yaml"
@@ -105,6 +117,8 @@ if [[ ! -f "${CONFIG_DIR}/ros_domain_id.env" ]]; then
 fi
 printf '%s\n' "${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml" \
     > "${CONFIG_DIR}/static_map.path"
+printf '%s\n' "${LIDAR_MODE}" > "${CONFIG_DIR}/panther_lidar_mode"
+chmod 0644 "${CONFIG_DIR}/panther_lidar_mode"
 
 install -m 0644 "${SCRIPT_DIR}/panther-ekf.service" \
     "${UNIT_DIR}/panther-ekf.service"
@@ -120,6 +134,11 @@ install -m 0644 "${SCRIPT_DIR}/slam-ekf-order.conf" \
 if [[ "$INSTALL_SLAM_START" == true ]]; then
     install -m 0755 "${SCRIPT_DIR}/slam_start.sh" \
         /opt/unix/scripts/slam_start.sh
+    install -m 0644 "${SCRIPT_DIR}/panther-slam-launcher.conf" \
+        "$LAUNCHER_DROPIN"
+else
+    backup_file "$LAUNCHER_DROPIN"
+    rm -f "$LAUNCHER_DROPIN"
 fi
 
 systemctl daemon-reload
@@ -129,5 +148,6 @@ systemctl enable panther-static-localization.service
 
 echo "[panther-localization] Installed host localization assets."
 echo "[panther-localization] Static map: ${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml"
+echo "[panther-localization] Lidar mode: ${LIDAR_MODE}"
 echo "[panther-localization] Services were enabled but not started."
 echo "[panther-localization] Review the unit files, then start them explicitly."
