@@ -142,7 +142,8 @@ def test_adjust_live_dance_without_restarting_or_changing_joint_targets(tmp_path
         ticker.join(1)
 
 
-def test_speed_preset_applies_to_normal_recording_play(tmp_path, monkeypatch):
+@pytest.mark.parametrize('preset,scale', [('1.5x', 1.5), ('2x', 2.)])
+def test_speed_preset_applies_to_normal_recording_play(tmp_path, monkeypatch, preset, scale):
     control, arm, sample, _, _, done, ticker, _ = clocked_api_rig(tmp_path, monkeypatch)
     try:
         control.stop()
@@ -160,13 +161,13 @@ def test_speed_preset_applies_to_normal_recording_play(tmp_path, monkeypatch):
         def write(command):
             write_replay(command)
             if not applied:
-                applied.append(speed.dispatch('preset', {'preset': '1.5x'}))
+                applied.append(speed.dispatch('preset', {'preset': preset}))
 
         monkeypatch.setattr(arm, 'write_replay', write)
         started = control.dispatch('play', {'filename': 'test.jsonl'})
         trajectory.thread.join(5)
         assert control.dispatch('action_status', started)['status'] == 'completed'
-        assert applied[0]['speed_scale'] == 1.5
+        assert applied[0]['speed_scale'] == scale
         assert applied[0]['action_id'] == started['action_id']
         assert not speed.dispatch('info', {})['active']
         frames[1]['target_q'] = [1.] * 10

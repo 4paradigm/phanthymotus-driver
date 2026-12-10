@@ -5,7 +5,7 @@ import threading
 
 
 SPEED_PRESETS = {'0.5x': .5, '0.75x': .75, '1x': 1., '1.05x': 1.05,
-                 '1.1x': 1.1, '1.25x': 1.25, '1.5x': 1.5}
+                 '1.1x': 1.1, '1.25x': 1.25, '1.5x': 1.5, '2x': 2.}
 
 
 def recording_speed_bounds(recording, joint_velocity):
@@ -29,7 +29,7 @@ def recording_speed_bounds(recording, joint_velocity):
 
 class ReplayTempo:
     MIN_SCALE = .5
-    MAX_SCALE = 1.5
+    MAX_SCALE = 2.
     RAMP_RATE = 2.0  # Change in speed multiplier per wall-clock second.
 
     def __init__(self, now_ns, max_scale, *, min_scale=MIN_SCALE):
@@ -93,7 +93,7 @@ class PlaybackSpeedCard:
 
     def get_tool(self):
         return {'name': self.PREFIX, 'title': 'Motion Speed Control', 'type': 'actuator', 'multiInstance': False,
-                'description': '实时调整 G1 正在进行的双臂动作速度，在限速范围内支持 0.5 到 1.5 倍速。',
+                'description': '实时调整 G1 正在进行的双臂动作速度，在限速范围内支持 0.5 到 2 倍速。',
                 'inputSchema': {'type': 'object', 'required': ['action'],
                     # This card changes the owning replay's clock. It does not
                     # acquire arm control; TrajectoryControl checks the active run.
