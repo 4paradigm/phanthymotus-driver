@@ -1,4 +1,4 @@
-"""CA-pinned registration loop scoped to the Helios waist driver."""
+"""CA-pinned registration loop scoped to the Helios home driver."""
 
 import json
 import os
@@ -18,13 +18,11 @@ def start_registration(port, config, driver_id, ca_cert=None,
         "transport": "http",
         "category": "driver",
     }).encode()
-    if ca_cert:
-        context = ssl.create_default_context(cafile=ca_cert)
-        context.check_hostname = False
-    else:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    if not ca_cert:
+        raise RuntimeError(
+            "AGENT_CORE_CA_CERT is required for authenticated Core registration")
+    context = ssl.create_default_context(cafile=ca_cert)
+    context.check_hostname = False
 
     def loop():
         announced = False

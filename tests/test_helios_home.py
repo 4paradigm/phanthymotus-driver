@@ -44,6 +44,7 @@ class FakeClient:
         self.job = job or FakeJob()
         self.started = False
         self.charged = None
+        self.undocked = None
         self.cancelled = []
 
     def start(self):
@@ -76,6 +77,7 @@ class FakeClient:
         return {"accepted": True, "relay": state}
 
     def undock(self, distance_m=0.4, angle_deg=180):
+        self.undocked = (distance_m, angle_deg)
         return {"undock": {"distance_m": distance_m, "angle_deg": angle_deg}}
 
 
@@ -258,6 +260,21 @@ def test_go_home_rejects_low_confidence(home):
     with pytest.raises(RuntimeError, match="confidence"):
         plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
     assert fake.charged is None
+
+
+def test_undock_rejects_motor_disabled(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state["motor_enable"] = "0"
+    with pytest.raises(RuntimeError, match="motor_enable=0"):
+        plugin.dispatch("undock", {"confirm_move": True})
+    assert fake.undocked is None
+
+
+def test_registration_requires_ca():
+    from rokae.helios_home import registration
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        registration.start_registration(15753, {}, "rokae-helios-home-driver")
 
 
 def test_charger_sensor_dispatches_lifecycle_and_status():

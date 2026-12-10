@@ -187,7 +187,7 @@ class HomeCard:
             return self._relay(args)
         if action == "undock":
             return self._undock(args)
-        raise ValueError(f"unsupported home action: {action}")
+        return None
 
     def _require_available(self):
         if not self._available:
@@ -394,6 +394,9 @@ class HomeCard:
         if not isinstance(angle, (int, float)) or isinstance(angle, bool):
             raise ValueError("angle_deg must be numeric")
         self._require_available()
+        self._require_motor_enabled()
+        _, snapshot = self._map_and_snapshot()
+        self._require_localization(snapshot)
         return {"state": "completed", "result": self.client.undock(distance, angle)}
 
     def _cancel(self):

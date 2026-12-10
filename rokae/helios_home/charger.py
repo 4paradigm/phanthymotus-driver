@@ -254,4 +254,4 @@ class ChargerSensor:
             return self.stop()
         if action == "status":
             return self.status()
-        raise ValueError(f"unsupported charger action: {action}")
+        return None
