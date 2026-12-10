@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import urllib.error
 
@@ -107,6 +108,50 @@ class MockClient:
 
     def snapshot(self):
         return {"fresh": self._fresh, "joints": self._joints}
+
+
+class LiveReadyClient(MockClient):
+    """sensor_snapshot 报告 ACTIVE，让 q5_is_control_ready 判定就绪。"""
+
+    def sensor_snapshot(self, _topic):
+        return {"available": True, "fresh": True, "state": 4}
+
+
+class _FakePreparer:
+    """打桩厂商位置直控准备；可注入会抛错或阻塞的准备函数。"""
+
+    def __init__(self, prepare=None):
+        self._prepare_fn = prepare
+        self.calls = 0
+
+    def _prepare(self):
+        self.calls += 1
+        if self._prepare_fn is not None:
+            return self._prepare_fn()
+        return {"ok": True, "state": "active"}
+
+
+def _live_async_plugin(preparer):
+    plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
+                     LiveReadyClient(False))
+    plugin.begin_session()
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id="pico-device", pairing_secret=None,
+        require_signature=False)
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = LiveReadyClient(True, joints)
+    plugin._preparer = preparer
+    plugin._router.publish = lambda positions: True
+    return plugin
+
+
+def _wait_calib_state(plugin, target, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if plugin.info().get("calibration_state") == target:
+            return True
+        time.sleep(0.01)
+    return plugin.info().get("calibration_state") == target
 
 
 RESULTS = []
@@ -674,6 +719,125 @@ def t_info_exposes_descriptor():
     assert len(desc["joint_names"]) == 14
 
 
+# live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧
+def t_live_calibrate_async():
+    preparer = _FakePreparer()
+    plugin = _live_async_plugin(preparer)
+    r = plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert r.get("ok") and r.get("state") == "preparing", r
+    assert not plugin.info()["calibrated"]
+    assert _wait_calib_state(plugin, "ready")
+    info = plugin.info()
+    assert info["calibrated"] is True and info["calibration_state"] == "ready"
+    assert preparer.calls == 1
+    r2 = plugin.submit_frame(make_frame(2, 1_033_000_000))
+    assert r2.get("ok"), r2
+
+
+# 后台准备失败：落 failed 且不置就绪，info 暴露错误原因
+def t_live_calibrate_failed():
+    def boom():
+        raise RuntimeError("prepare timed out")
+    plugin = _live_async_plugin(_FakePreparer(boom))
+    plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert _wait_calib_state(plugin, "failed")
+    info = plugin.info()
+    assert info["calibrated"] is False
+    assert info["calibration_error"]
+
+
+# preparing 中重复校准被去重，不另起 worker
+def t_live_calibrate_busy():
+    release = threading.Event()
+
+    def slow_prepare():
+        release.wait(timeout=2.0)
+        return {"ok": True}
+
+    plugin = _live_async_plugin(_FakePreparer(slow_prepare))
+    r1 = plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert r1.get("state") == "preparing"
+    r2 = plugin.calibrate(make_frame(2, 1_033_000_000))
+    assert r2.get("state") == "preparing"
+    assert r2.get("reason") == "calibration_in_progress"
+    release.set()
+    assert _wait_calib_state(plugin, "ready")
+
+
+# stop 取消进行中的校准：状态回 idle，不残留就绪标记
+def t_live_calibrate_stop_cancels():
+    release = threading.Event()
+
+    def slow_prepare():
+        release.wait(timeout=2.0)
+        return {"ok": True}
+
+    plugin = _live_async_plugin(_FakePreparer(slow_prepare))
+    plugin.calibrate(make_frame(1, 1_000_000_000))
+    plugin.stop()
+    info = plugin.info()
+    assert info["calibration_state"] == "idle"
+    assert not info["calibrated"]
+    release.set()
+
+
+# bridge：异步校准 preparing 不被误判 rejected，info 回写 ready 后才就绪
+def t_bridge_async_calibrate_not_rejected():
+    class _Script:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, action):
+            self.calls += 1
+            if action == "start":
+                return {"ok": True}
+            if action == "calibrate":
+                return {"ok": True, "state": "preparing"}
+            if action == "info":
+                return {"ok": True, "calibrated": False,
+                        "calibration_state": "preparing"}
+            return {"ok": True}
+
+    script = _Script()
+    mcp = ScriptedMcp({})
+    mcp.call_tool = lambda name, arguments: script(arguments.get("action"))
+    fwd = TeleopForwarder(mcp, explicit_mode="live",
+                           clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_operation("begin", 1_000_000_000))
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    fwd.handle_message(make_operation("calibrate", 1_033_000_000, "req-a"))
+    assert fwd.started and not fwd.calibrated and fwd._calibrating
+    fwd.sync_from_info({"ok": True, "calibrated": False,
+                        "calibration_state": "preparing"})
+    assert not fwd.calibrated
+    fwd.sync_from_info({"ok": True, "calibrated": True,
+                        "calibration_state": "ready"})
+    assert fwd.calibrated and not fwd._calibrating
+
+
+# shadow 自动校准进行中：后续帧不重复触发 calibrate
+def t_bridge_auto_calibrate_debounced():
+    mcp = MockMcp()
+
+    def call_tool(name, arguments):
+        mcp.calls.append((name, arguments.get("action")))
+        if arguments.get("action") == "calibrate":
+            return {"ok": True, "state": "preparing"}
+        if arguments.get("action") == "info":
+            return {"ok": True, "mode": "shadow"}
+        return {"ok": True}
+
+    mcp.call_tool = call_tool
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    first = sum(1 for _, a in mcp.calls if a == "calibrate")
+    assert first == 1
+    fwd.handle_message(make_frame(2, 1_033_000_000))
+    second = sum(1 for _, a in mcp.calls if a == "calibrate")
+    assert second == 1
+    assert not fwd.calibrated
+
+
 class _FlakyForwarder:
     def __init__(self, fails):
         self.calls = 0
@@ -735,6 +899,12 @@ CASES = [
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
+    ("live 校准后台异步就绪", t_live_calibrate_async),
+    ("后台准备失败不落就绪", t_live_calibrate_failed),
+    ("校准中重复提交去重", t_live_calibrate_busy),
+    ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
+    ("异步校准不被误判 rejected", t_bridge_async_calibrate_not_rejected),
+    ("自动校准进行中不重复触发", t_bridge_auto_calibrate_debounced),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

@@ -288,6 +288,13 @@ class Plugin:
         self._lock = threading.Lock()
         self._started = False
         self._calibrated = False
+        # live 校准走后台 worker：厂商位置直控准备是十几秒的长动作，不能在
+        # MCP 请求线程里同步阻塞，否则桥接侧超时会把进行中的准备误判为失败，
+        # 而卡片线程仍在后台执行物理准备。状态机：idle/preparing/ready/failed。
+        self._calib_state = "idle"
+        self._calib_error = None
+        self._calib_thread = None
+        self._calib_stop = threading.Event()
         self._frames = 0
         self._seq = 0
         self._watchdog_held = False
@@ -512,6 +519,10 @@ class Plugin:
     def begin_session(self):
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
+        self._calib_stop.set()
+        old_calib = self._calib_thread
+        if old_calib is not None and old_calib is not threading.current_thread():
+            old_calib.join(timeout=1.0)
         with self._lock:
             self._started = True
             self._calibrated = False
@@ -521,6 +532,9 @@ class Plugin:
             self._escalated = False
             self._input_identity = None
             self._input_sequence = -1
+            self._calib_state = "idle"
+            self._calib_error = None
+            self._calib_thread = None
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
@@ -529,6 +543,63 @@ class Plugin:
                     require_observation=True)
         return {"ok": True, "state": "ready",
                 "reason": "waiting_calibration", "mode": self._mode}
+
+    def _finish_calib(self, state, error):
+        with self._lock:
+            self._calib_state = state
+            self._calib_error = error
+            self._calibrated = (state == "ready")
+
+    def _run_calibration(self, frame):
+        """后台 worker：先跑厂商长动作准备，再基于新鲜反馈落基准。
+
+        准备阶段不持有 _lock，避免十几秒的厂商序列卡住 info/tick/提交；
+        基准标定与 sink rebase 在锁内完成。stop 经 _calib_stop 取消，
+        取消/失败都不会把半成品标成 ready。
+        """
+        try:
+            if self._calib_stop.is_set():
+                self._finish_calib("failed", "calibration_cancelled")
+                return
+            self._ensure_live_ready()
+            if self._calib_stop.is_set():
+                self._finish_calib("failed", "calibration_cancelled")
+                return
+            snap = self._client.snapshot()
+            if not snap.get("fresh"):
+                self._finish_calib("failed", "joint_state_stale")
+                return
+            with self._lock:
+                if self._calib_stop.is_set():
+                    self._finish_calib("failed", "calibration_cancelled")
+                    return
+                robot_poses = self._robot_anchor_poses(snap)
+                self._mapping.calibrate(frame, robot_poses)
+                if self._sink is not None:
+                    joints = snap.get("joints", {})
+                    baseline = [float(joints[n]) for n in self._joint_order]
+                    self._sink.rebase(baseline)
+            self._finish_calib("ready", None)
+        except Exception as exc:  # noqa: BLE001 - 后台线程不允许抛出未捕获异常
+            self._finish_calib("failed", f"{type(exc).__name__}: {exc}")
+
+    def _begin_live_calibration(self, frame):
+        with self._lock:
+            if self._calib_state == "preparing":
+                return {"ok": True, "state": "preparing",
+                        "reason": "calibration_in_progress"}
+            if self._calib_state == "ready":
+                return {"ok": True, "state": "calibrated"}
+            self._calib_state = "preparing"
+            self._calib_error = None
+            self._calibrated = False
+            self._calib_stop.clear()
+            self._calib_thread = threading.Thread(
+                target=self._run_calibration, args=(frame,),
+                daemon=True, name="q5-teleop-calib")
+            self._calib_thread.start()
+        return {"ok": True, "state": "preparing",
+                "reason": "calibration_queued"}
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
@@ -541,17 +612,13 @@ class Plugin:
             return _failure(
                 "JOINT_STATE_UNAVAILABLE",
                 "缺少新鲜关节反馈，拒绝基于虚构姿态校准")
+        if self._mode == "live":
+            return self._begin_live_calibration(frame)
+        # shadow：纯数值标定，毫秒级，保持同步。
         with self._lock:
-            if self._mode == "live":
-                self._ensure_live_ready()
             robot_poses = self._robot_anchor_poses(snap)
             self._mapping.calibrate(frame, robot_poses)
             self._calibrated = True
-            if self._mode == "live" and self._sink is not None:
-                # 用真实关节建立 slew 基线，首帧也受步长/速度限制，不会大跳变。
-                joints = snap.get("joints", {})
-                baseline = [float(joints[n]) for n in self._joint_order]
-                self._sink.rebase(baseline)
         return {"ok": True, "state": "calibrated"}
 
     def submit_frame(self, frame):
@@ -623,6 +690,8 @@ class Plugin:
             "ok": True,
             "state": ("active" if self._started else "idle"),
             "mode": self._mode, "calibrated": self._calibrated,
+            "calibration_state": self._calib_state,
+            "calibration_error": self._calib_error,
             "frames_processed": self._frames,
             "watchdog_held": self._watchdog_held,
             "escalated": self._escalated,
@@ -634,11 +703,18 @@ class Plugin:
         }
 
     def stop(self):
+        self._calib_stop.set()
+        calib_thread = self._calib_thread
+        if calib_thread is not None and calib_thread is not threading.current_thread():
+            calib_thread.join(timeout=1.0)
         with self._lock:
             if self._available:
                 self._router.release(CARD)
             self._started = False
             self._calibrated = False
+            self._calib_state = "idle"
+            self._calib_error = None
+            self._calib_thread = None
             self._watchdog_held = False
             self._escalated = False
             self._input_identity = None

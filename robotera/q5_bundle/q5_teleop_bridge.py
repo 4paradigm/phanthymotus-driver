@@ -212,6 +212,7 @@ class TeleopForwarder:
         self._source_auth = source_auth
         self.started = False
         self.calibrated = False
+        self._calibrating = False
         self._pending_frame = None
         self.inputs = 0
         self.operations = 0
@@ -311,6 +312,39 @@ class TeleopForwarder:
             arguments["frame"] = self._stamp(frame)
         return self._mcp.call_tool(CARD, arguments)
 
+    def _admit_calibration_result(self, result):
+        """归并卡片校准响应。
+
+        live 校准是后台长动作：返回 preparing 时既不判成功也不判失败，
+        就绪/失败靠 info 轮询回写；只有 state=calibrated 才置就绪，避免
+        桥接侧超时把进行中的准备误判为 rejected。
+        """
+        if not isinstance(result, dict) or not result.get("ok"):
+            self.calibrated = False
+            self._calibrating = False
+            return
+        state = result.get("state")
+        if state == "calibrated":
+            self.calibrated = True
+            self._calibrating = False
+        elif state == "preparing":
+            self._calibrating = True
+            self.calibrated = False
+        else:
+            # 兼容未返回 state 的旧响应：ok 即视为就绪。
+            self.calibrated = True
+            self._calibrating = False
+
+    def sync_from_info(self, info):
+        """把后台轮询到的卡片 info 回写会话状态（异步校准就绪/失败）。"""
+        if not isinstance(info, dict) or info.get("error"):
+            return
+        if info.get("calibrated") is True:
+            self.calibrated = True
+            self._calibrating = False
+        elif info.get("calibration_state") == "failed":
+            self._calibrating = False
+
     def handle_operation(self, value):
         self.operations += 1
         action = value.get("action")
@@ -323,6 +357,7 @@ class TeleopForwarder:
             if result.get("ok"):
                 self.started = True
                 self.calibrated = False
+                self._calibrating = False
         elif action == "calibrate":
             # 必须先 begin 建立会话，且校准基于已缓存的真实输入帧
             if not self.started:
@@ -330,12 +365,12 @@ class TeleopForwarder:
             if self._pending_frame is None:
                 raise ValueError("no_pending_input_for_calibration")
             result = self._call_card("calibrate", self._pending_frame)
-            if result.get("ok"):
-                self.calibrated = True
+            self._admit_calibration_result(result)
         elif action in ("finish", "stop"):
             result = self._call_card("stop")
             self.started = False
             self.calibrated = False
+            self._calibrating = False
             self._pending_frame = None
         else:
             result = {"ignored_operation": action}
@@ -357,9 +392,10 @@ class TeleopForwarder:
             self.started = True
         if not self.calibrated:
             if self._auto_calibrate:
+                if self._calibrating:
+                    return {"waiting_calibration": True}
                 result = self._call_card("calibrate", stamped)
-                if result.get("ok"):
-                    self.calibrated = True
+                self._admit_calibration_result(result)
                 return result
             # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
@@ -449,6 +485,7 @@ def main() -> None:
             return
         try:
             value = json.loads(raw, object_pairs_hook=_reject_duplicate_key)
+            forwarder.sync_from_info(poller.latest())
             result = forwarder.handle_message(value)
         except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
             forwarder.rejected += 1
@@ -467,6 +504,7 @@ def main() -> None:
         card_info = poller.latest()
         if card_info is None:
             return
+        forwarder.sync_from_info(card_info)
         message = String()
         message.data = json.dumps(
             {"bridge_feedback": True, "card_info": card_info}, ensure_ascii=False)
