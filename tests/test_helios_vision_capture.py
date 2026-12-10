@@ -181,6 +181,7 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
     card = VisionCapture(pool, folder=tmp_path)
     start = card.dispatch("record_video", {"camera": "head_front_fisheye", "video_name": "clip", "duration": 1})
     assert start["state"] == "recording" and "path" not in start
+    card.response_sent(start["action_id"])
     preview = pool.acquire("head_front_fisheye")
     pool.release("head_front_fisheye")
     assert preview.snapshot()["available"] and len(workers) == 1
@@ -289,6 +290,33 @@ def test_attachment_paths_follow_persistent_mount(monkeypatch):
     assert info["channel_output_dir"] == "/work/resource/images"
     custom = VisionCapture(CameraSources({}), folder=DATA_DIR / "media" / "captures")
     assert custom.dispatch("info", {})["channel_output_dir"] == "/work/resource/media/captures"
+
+
+def test_record_video_waits_for_mcp_response_before_acp_callback(camera_rig, tmp_path, monkeypatch):
+    pool, _ = camera_rig
+    completed = threading.Event()
+    received = []
+
+    real_popen = subprocess.Popen
+
+    def fail_immediately(command, *args, **kwargs):
+        if command and command[0] == "gst-launch-1.0":
+            raise OSError("encoder launch failed")
+        return real_popen(command, *args, **kwargs)
+
+    def notify(self, job, result):
+        received.append((str(job["id"]), result))
+        completed.set()
+
+    monkeypatch.setattr(vision_capture.subprocess, "Popen", fail_immediately)
+    monkeypatch.setattr(VisionCapture, "notify", notify)
+    bundle = DriverBundle([VisionCapture(pool, folder=tmp_path)])
+    start = bundle.dispatch("vision_capture", {"action": "record_video", "camera": "head_rgb", "duration": 1})
+    assert start["state"] == "recording"
+    assert not completed.wait(0.05)
+    bundle.action_response_sent(start["action_id"])
+    assert completed.wait(2)
+    assert received == [(start["action_id"], {"state": "error", "error": "encoder launch failed"})]
 
 
 def test_custom_media_directory_needs_explicit_channel_mount(tmp_path, monkeypatch):

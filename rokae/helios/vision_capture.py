@@ -22,8 +22,21 @@ CORE_RESOURCE_DIR = PurePosixPath("/work/resource")
 FRAME_STALE_S = 2.0
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 60
+RESPONSE_WAIT_S = 5.0
 LIFECYCLE_ACTIONS = ("start", "stop")
 CAMERA_ACTIONS = ("capture_image", "record_video", "start_recording", "stop_recording")
+
+
+class _CaptureActionId(str):
+    """Carry an MCP response gate through serialization as a plain string."""
+
+    __slots__ = ("response_written",)
+    response_mark = "vision_capture_action"
+
+    def __new__(cls, action_id):
+        value = super().__new__(cls, action_id)
+        value.response_written = Event()
+        return value
 
 
 class _MediaSession:
@@ -90,6 +103,7 @@ class _MediaSession:
         temp = path.with_name("." + job["id"] + ".mp4")
         process = None
         watchdog = None
+        job["result"] = {"state": "error", "error": "Recording aborted"}
         try:
             fps = self.cameras.fps
             width, height = jpeg_dimensions(job["first_frame"])
@@ -128,6 +142,9 @@ class _MediaSession:
                     job["result"] = {**self.result(path, "recorded"), "camera": job["camera"]}
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             job["result"] = {"state": "cancelled"} if job["cancel"].is_set() else {"state": "error", "error": str(exc)}
+        except Exception as exc:
+            job["result"] = {"state": "cancelled"} if job["cancel"].is_set() else {
+                "state": "error", "error": str(exc) or type(exc).__name__}
         finally:
             if watchdog is not None:
                 watchdog.cancel()
@@ -143,6 +160,8 @@ class _MediaSession:
                 self.last_recording = job["result"]
                 self.recording = None
             if job["duration"]:
+                if isinstance(job["id"], _CaptureActionId):
+                    job["id"].response_written.wait(RESPONSE_WAIT_S)
                 self.notify(job, job["result"])
 
     def media(self, action, args, camera):
@@ -152,18 +171,17 @@ class _MediaSession:
             if path.exists():
                 raise ValueError(f"File already exists: {path.name}")
             requested = time.monotonic()
-            with self.control:
-                capture = self.cameras.acquire(camera)
+            capture = self.cameras.acquire(camera)
+            try:
+                frame = capture.frame_since(requested)
+                temp = self.folder / ("." + uuid4().hex + ".jpg")
                 try:
-                    frame = capture.frame_since(requested)
-                    temp = self.folder / ("." + uuid4().hex + ".jpg")
-                    try:
-                        temp.write_bytes(frame)
-                        self.publish_file(temp, path)
-                    finally:
-                        temp.unlink(missing_ok=True)
+                    temp.write_bytes(frame)
+                    self.publish_file(temp, path)
                 finally:
-                    self.cameras.release(camera)
+                    temp.unlink(missing_ok=True)
+            finally:
+                self.cameras.release(camera)
             return {**self.result(path, "captured"), "camera": camera}
         if action == "list":
             return {"state": "listed", "files": [self.result(p, "saved") for p in sorted(self.folder.iterdir())
@@ -191,22 +209,33 @@ class _MediaSession:
             with self.control:
                 if self.recording:
                     raise ValueError("A recording is already in progress")
-                if path.exists():
-                    raise ValueError(f"File already exists: {path.name}")
-                requested = time.monotonic()
-                capture = self.cameras.acquire(camera)
-                try:
-                    job = {"id": uuid4().hex, "camera": camera, "capture": capture,
-                           "instance_id": args.get("instance_id", ""),
-                           "first_frame": capture.frame_since(requested), "path": path, "duration": duration,
-                           "cancel": Event(), "finish": Event()}
-                    job["thread"] = Thread(target=self.record, args=(job,), daemon=True)
+            if path.exists():
+                raise ValueError(f"File already exists: {path.name}")
+            requested = time.monotonic()
+            capture = self.cameras.acquire(camera)
+            started = False
+            try:
+                first_frame = capture.frame_since(requested)
+                action_id = _CaptureActionId(uuid4().hex) if duration is not None else uuid4().hex
+                job = {"id": action_id, "camera": camera, "capture": capture,
+                       "instance_id": args.get("instance_id", ""),
+                       "first_frame": first_frame, "path": path, "duration": duration,
+                       "cancel": Event(), "finish": Event(),
+                       "result": {"state": "error", "error": "Recording aborted"}}
+                job["thread"] = Thread(target=self.record, args=(job,), daemon=True)
+                with self.control:
+                    if self.recording:
+                        raise ValueError("A recording is already in progress")
                     self.recording = job
                     job["thread"].start()
-                except Exception:
-                    self.recording = None
+                    started = True
+            except Exception:
+                if not started:
+                    with self.control:
+                        if self.recording and self.recording is locals().get("job"):
+                            self.recording = None
                     self.cameras.release(camera)
-                    raise
+                raise
             return {"state": "recording", "action_id": job["id"], "camera": camera}
         raise ValueError("Unsupported vision_capture action")
 
@@ -263,7 +292,7 @@ class VisionCapture:
         return [definition]
 
     def notify(self, job, result):
-        action_id = job["id"]
+        action_id = str(job["id"])
         url = os.environ.get("AGENT_CORE_URL", "").rstrip("/")
         if not url:
             print(f"[vision_capture] ACP delivery skipped for action_id={action_id}: AGENT_CORE_URL is unset",
@@ -283,6 +312,10 @@ class VisionCapture:
         except (OSError, ValueError) as exc:
             print(f"[vision_capture] ACP delivery failed for action_id={action_id}: {exc}",
                   file=sys.stderr, flush=True)
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _CaptureActionId):
+            action_id.response_written.set()
 
     def start(self):
         pass  # The driver can start before any camera is needed.

@@ -299,8 +299,9 @@ class CameraCapture:
                             self._sequence += 1
                             self._jpeg = frame
                             self._frames.notify_all()
-                            for listener in self._listeners:
-                                listener(frame, received_ns)
+                            listeners = tuple(self._listeners)
+                        for listener in listeners:
+                            listener(frame, received_ns)
                         self._ready.set()
                 if process.poll() is not None or time.monotonic() - last_frame > self._stall_timeout:
                     detail = errors.decode("utf-8", errors="replace").strip()[-500:]

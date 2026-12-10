@@ -14,7 +14,7 @@ rokae-helios:
   # whole container when a node is missing; on Helios the sensor nodes appear a
   # few seconds after dockerd at boot, which left joints/battery down as well.
   # The cgroup allowlist keeps the five RGB nodes (81:26/38/44/46/48).
-  # For IMU, Orbbec enumerates the two Gemini cameras through their RGB nodes
+  # For depth and IMU, Orbbec enumerates the two Gemini cameras through their RGB nodes
   # and opens the depth, metadata and subdevice nodes for each camera:
   # 81:29/30/31 for the chest and 81:41/42/43 for the head.
   # No other V4L2 nodes are allowed. Tegra VI minors are tied to the
