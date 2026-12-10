@@ -1152,8 +1152,37 @@ def costmap_cost_at(message, x, y):
     return int(message.data[row * width + col]), ""
 
 
-def filter_body_returns(scan, base_from_laser, box):
-    """Invalidate endpoints inside the chassis without changing sensor geometry."""
+def self_filter_regions(config):
+    """Return validated base-frame self-filter rectangles."""
+    configured = config.get('self_filter_boxes_m')
+    if configured is None:
+        single = config.get('self_filter_box_m')
+        configured = None if single is None else [single]
+    if configured is None:
+        return None
+    if not isinstance(configured, (list, tuple)) or not configured:
+        raise ValueError(
+            'self_filter_boxes_m must be a non-empty list of '
+            '[xmin, xmax, ymin, ymax] boxes in base_frame'
+        )
+    regions = []
+    for index, box in enumerate(configured):
+        if len(box) != 4 or not all(math.isfinite(v) for v in box):
+            raise ValueError(
+                f'self_filter_boxes_m[{index}] must be '
+                '[xmin, xmax, ymin, ymax] in base_frame'
+            )
+        if box[0] >= box[1] or box[2] >= box[3]:
+            raise ValueError(
+                f'self_filter_boxes_m[{index}] must satisfy '
+                'xmin < xmax and ymin < ymax'
+            )
+        regions.append(tuple(box))
+    return tuple(regions)
+
+
+def filter_body_returns(scan, base_from_laser, boxes):
+    """Invalidate endpoints inside robot-owned regions without changing sensor geometry."""
     import numpy as np
 
     ranges = np.asarray(scan.ranges)
@@ -1162,9 +1191,11 @@ def filter_body_returns(scan, base_from_laser, box):
     angles = scan.angle_min + indices * scan.angle_increment
     points = ranges[indices] * np.stack((np.cos(angles), np.sin(angles)))
     endpoints = base_from_laser[:2, :2] @ points + base_from_laser[:2, 3, None]
-    xmin, xmax, ymin, ymax = box
     x, y = endpoints
-    inside = (xmin <= x) & (x <= xmax) & (ymin <= y) & (y <= ymax)
+    regions = (boxes,) if len(boxes) == 4 else boxes
+    inside = np.zeros(x.shape, dtype=bool)
+    for xmin, xmax, ymin, ymax in regions:
+        inside |= (xmin <= x) & (x <= xmax) & (ymin <= y) & (y <= ymax)
     if not inside.any():
         return scan, 0
     filtered = copy(scan)
@@ -1390,11 +1421,7 @@ class ControlledSpatialPlugin:
         self.relayed_scans = 0
         self.filtered_returns = 0
         self.scan_filter_error = ''
-        self.self_filter = config.get('self_filter_box_m')
-        if self.self_filter is not None:
-            if (len(self.self_filter) != 4 or not all(math.isfinite(v) for v in self.self_filter)
-                    or self.self_filter[0] >= self.self_filter[1] or self.self_filter[2] >= self.self_filter[3]):
-                raise ValueError('self_filter_box_m must be [xmin, xmax, ymin, ymax] in base_frame')
+        self.self_filter = self_filter_regions(config)
         self.grid = None
         self.grid_received = 0.0
         self.global_costmap = None

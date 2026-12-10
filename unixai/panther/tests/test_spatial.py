@@ -11,7 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from controlled_spatial import ControlledSpatialPlugin, SpatialStore, filter_body_returns, safe_name
+from controlled_spatial import (
+    ControlledSpatialPlugin,
+    SpatialStore,
+    filter_body_returns,
+    safe_name,
+    self_filter_regions,
+)
 import audio
 
 
@@ -256,6 +262,44 @@ class SpatialTest(unittest.TestCase):
         self.assertTrue(math.isnan(result.ranges[1]))
         self.assertTrue(math.isinf(result.ranges[2]))
         self.assertIs(result.header, scan.header)
+
+    def test_body_filter_covers_arms_but_keeps_front_and_side_gaps(self):
+        import math
+        import numpy as np
+
+        scan = SimpleNamespace(
+            header=object(),
+            angle_min=-math.pi / 2,
+            angle_increment=math.pi / 4,
+            range_min=.1,
+            range_max=50.,
+            ranges=[.30, .38, .30, .38, .30],
+        )
+        transform = np.eye(4)
+        boxes = self_filter_regions({
+            'self_filter_boxes_m': [
+                [-.15, .15, -.14, .14],
+                [.10, .38, .16, .38],
+                [.10, .38, -.38, -.16],
+            ],
+        })
+        result, count = filter_body_returns(scan, transform, boxes)
+        self.assertEqual(count, 2)
+        self.assertFalse(math.isnan(result.ranges[0]))
+        self.assertTrue(math.isnan(result.ranges[1]))
+        self.assertFalse(math.isnan(result.ranges[2]))
+        self.assertTrue(math.isnan(result.ranges[3]))
+        self.assertFalse(math.isnan(result.ranges[4]))
+
+    def test_self_filter_regions_reject_empty_configuration(self):
+        with self.assertRaises(ValueError):
+            self_filter_regions({'self_filter_boxes_m': []})
+
+    def test_self_filter_regions_accept_legacy_single_box(self):
+        self.assertEqual(
+            self_filter_regions({'self_filter_box_m': [-.15, .15, -.14, .14]}),
+            ((-.15, .15, -.14, .14),),
+        )
 
     def test_unverified_loaded_pose_cannot_start_navigation(self):
         p = self.plugin

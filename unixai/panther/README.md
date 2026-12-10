@@ -297,10 +297,12 @@ The development robot has one observed live lidar topic, `/lidar_front/scan`.
 The vendor defaults start a dual-lidar merger that waits for an absent rear
 input (`rear_missing`), so `/scan` and consequently SLAM have no data.
 `controlled_spatial.single_lidar_topic` explicitly selects the live sensor and
-relays its `LaserScan` to the vendor `/scan` input. `self_filter_box_m` uses the
-TF at scan time to identify chassis returns in `base_link`. Those rays become
-invalid (`NaN`). The sensor frame, timestamps and beam geometry are preserved
-for the vendor SLAM node. `info` shows the number of filtered returns.
+relays its `LaserScan` to the vendor `/scan` input. `self_filter_boxes_m` uses
+the TF at scan time to identify robot-owned returns in `base_link`, including
+the folded arms without blanking the center corridor. Those rays become
+invalid (`NaN`). The legacy `self_filter_box_m` remains accepted as one
+rectangle. The sensor frame, timestamps and beam geometry are preserved for
+the vendor SLAM node. `info` shows the number of filtered returns.
 If the vendor merger starts publishing real merged scans, the relay yields.
 Set this setting to `""` on a verified dual-lidar model with working native
 fusion. A second USB serial interface is not evidence of a second physical
