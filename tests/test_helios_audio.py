@@ -230,8 +230,8 @@ def test_speaker_switches_topic_and_bounds_its_queue():
     spk.dispatch("start", {"input_topic": "/b"})
     assert "/a" not in ros.subscriptions and "/b" in ros.subscriptions and len(processes) == 2
     spk._writer = None  # freeze the writer: queue fills and drops oldest instead of blocking
-    for _ in range(200):
-        ros.subscriptions["/b"](AUDIO_FORMAT, b"\x00\x00")
+    for _ in range(200):  # 200 whole frames into a 94-frame queue
+        ros.subscriptions["/b"](AUDIO_FORMAT, b"\x00\x00" * FRAME_SAMPLES)
     assert spk.dispatch("info", {})["dropped"] > 0
     spk.dispatch("stop", {})
 
@@ -290,7 +290,7 @@ def test_speaker_uses_small_alsa_buffer_and_bounded_queue():
     spk, ros, processes = speaker(FakeMixer())
     spk.dispatch("start", {"input_topic": "/a"})
     assert "--buffer-time=64000" in spk._command() and "--period-time=16000" in spk._command()
-    assert spk._queue.maxsize == 13  # 400 ms / 32 ms, rounded up
+    assert spk._queue.maxsize == 94  # 3000 ms / 32 ms, rounded up
     spk.dispatch("stop", {})
     with pytest.raises(ValueError):
         HeliosSpeaker({"speaker_buffer_ms": 10}, ros=FakeRos(), mixer=FakeMixer())
@@ -432,13 +432,14 @@ def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
     spk.dispatch("start", {"input_topic": "/tts"})
     spk._writer = None  # freeze the writer so the queue is not drained
     callback = ros.subscriptions["/tts"]
-    callback(AUDIO_FORMAT, b"\x00\x00" * 16000 * 2)  # one 2 s chunk
+    data = b"\x00\x00" * (16000 * 4 + 100)  # one 4 s chunk: 125 whole frames and a partial tail
+    callback(AUDIO_FORMAT, data)
     queued = spk._queue.qsize()
-    assert queued == spk._queue_frames  # ~400 ms of 32 ms frames, not 2 s in one slot
-    assert spk.dispatch("info", {})["dropped"] == 2 * 1000 // 32 + 1 - queued  # 63 frames in, rest dropped
+    assert queued == spk._queue_frames  # ~3 s of 32 ms frames, not 4 s in one slot
+    assert spk.dispatch("info", {})["dropped"] == 125 - queued  # 125 frames in, rest dropped
     frames = list(spk._queue.queue)
-    assert all(len(f) == FRAME_SAMPLES * 2 for f in frames[:-1])  # 32 ms frames, newest kept
-    assert len(frames[-1]) == (16000 * 2 * 2) % (FRAME_SAMPLES * 2)  # the 2 s chunk's partial tail
+    assert all(len(f) == FRAME_SAMPLES * 2 for f in frames)  # whole 32 ms frames, newest kept
+    assert len(spk._partial) == len(data) % (FRAME_SAMPLES * 2)  # the tail waits for more
     spk.dispatch("stop", {})
 
 
@@ -506,7 +507,11 @@ def _write_one(spk, stdin, now, at):
 def _gated_speaker():
     now = [0.0]
     stdin = RecordingStdin(gated=True)
-    spk, ros, _ = speaker_with(stdin, clock=lambda: now[0])
+    # Backlog trimming is for live talk-through (remote_mic); "/a" is made live here, with a
+    # queue wide enough for these sequences and without the quiet-frame skipping.
+    config = {"speaker_live_topics": ["/a"], "speaker_live_queue_ms": 400,
+              "speaker_live_quiet_peak": 0}
+    spk, ros, _ = speaker_with(stdin, config, clock=lambda: now[0])
     spk.dispatch("start", {"input_topic": "/a"})
     assert wait_for(lambda: stdin.entered == 1)  # keep-alive silence blocked in write at t=0
     return spk, ros, stdin, now
@@ -795,7 +800,7 @@ def test_latency_can_be_switched_at_run_time_like_the_q1_speaker():
         info = spk.dispatch("set_latency", {"live_queue_ms": 96})
         assert info["queue_limit_ms"] == 96 and info["queue_ms"] == 96 and info["dropped"] == 5
         assert info["live_queue_ms"] == 96
-        for bad in ({"live_queue_ms": 10}, {"live_queue_ms": 1000}, {"live_queue_ms": "96"},
+        for bad in ({"live_queue_ms": 10}, {"live_queue_ms": 4000}, {"live_queue_ms": "96"},
                     {"live_queue_ms": 96.0}, {"live_queue_ms": True}, {}, {"buffer_ms": 20},
                     {"buffer_ms": "64"}):
             with pytest.raises(ValueError):
@@ -902,7 +907,7 @@ def test_speaker_rejects_an_oversized_audio_message_before_splitting_it():
     assert info["queue_ms"] == 0
     # A normal 2 s TTS chunk at the limit's side still plays.
     callback(AUDIO_FORMAT, b"\x01\x00" * 16000 * 2)
-    assert len(split) == 2 * 1000 // 32 + 1
+    assert len(split) == 2 * 1000 // 32  # whole frames; the 16 ms tail waits for the next chunk
     spk.dispatch("stop", {})
 
 
@@ -931,4 +936,55 @@ def test_tts_arriving_during_the_warm_up_keeps_its_first_frames():
     assert wait_for(lambda: any(w for w in stdin.writes if any(w)))
     first = array.array("h"); first.frombytes(next(w for w in stdin.writes if any(w))[:4])
     assert first[0] == 1000  # the very first frame of the word is the first audio played
+    spk.dispatch("stop", {})
+
+
+def test_tts_prebuffer_and_catch_up_bursts_are_played_whole():
+    # Perception TTS sends a 500 ms prebuffer (5 x 100 ms) at once and, when synthesis falls
+    # behind, catches up in bursts of up to 2 s. A 400 ms queue dropped the oldest frames, the
+    # start of the utterance ("我爱第四范式" lost its "我"); TTS is not trimmed either.
+    spk, ros, stdin, now = None, None, RecordingStdin(gated=True), [0.0]
+    spk, ros, _ = speaker_with(stdin, clock=lambda: now[0])
+    spk.dispatch("start", {"input_topic": "/perception/tts"})
+    assert wait_for(lambda: stdin.entered == 1)
+    callback = ros.subscriptions["/perception/tts"]
+    tts_frame = 3200  # 100 ms
+    sent = 0
+    for _ in range(5 + 20):  # prebuffer, then a 2 s catch-up burst, all before playback moves
+        callback(AUDIO_FORMAT, array.array("h", [1000 + sent] * (tts_frame // 2)).tobytes())
+        sent += 1
+    t = 0.0
+    for _ in range(40):  # 1.3 s of playback with that backlog standing
+        t += FRAME_MS / 1000
+        _write_one(spk, stdin, now, t)
+    info = spk.dispatch("info", {})
+    assert info["dropped"] == 0 and info["trimmed"] == 0
+    played = [array.array("h", w)[0] for w in stdin.writes if any(w)]
+    assert played[0] == 1000  # the utterance starts at its first frame
+    for _ in range(200):
+        stdin.gate.release()
+    spk.dispatch("stop", {})
+
+
+def test_tts_chunks_fill_whole_frames_and_the_last_bit_still_plays():
+    # 100 ms TTS chunks are not a whole number of 32 ms frames. The remainder joins the next
+    # chunk instead of taking a queue slot of its own; the very end plays once nothing follows.
+    stdin = RecordingStdin()
+    spk, ros, _ = speaker_with(stdin)
+    spk.dispatch("start", {"input_topic": "/perception/tts"})
+    spk._writer_stop.set()  # hold the writer to count the queue first
+    spk._writer.join(timeout=2)
+    callback = ros.subscriptions["/perception/tts"]
+    for i in range(10):  # 1 s of TTS
+        callback(AUDIO_FORMAT, array.array("h", [1000 + i] * 1600).tobytes())
+    assert spk._queue.qsize() == 31 and len(spk._partial) == 16000 * 2 - 31 * FRAME_SAMPLES * 2
+    spk.dispatch("stop", {})
+    # The writer flushes the tail when the queue runs dry.
+    stdin = RecordingStdin()
+    spk, ros, _ = speaker_with(stdin)
+    spk.dispatch("start", {"input_topic": "/perception/tts"})
+    ros.subscriptions["/perception/tts"](AUDIO_FORMAT, array.array("h", [777] * 1600).tobytes())
+    assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) == 4)
+    lengths = [len(w) for w in stdin.writes if any(w)]
+    assert lengths == [2048, 2048, 2048, 256]  # 3 whole stereo frames, then the 4 ms tail
     spk.dispatch("stop", {})

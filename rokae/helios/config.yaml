@@ -34,8 +34,8 @@ speaker_card: APE
 speaker_line_out_control: CVB-RT OUT
 speaker_channels: 2  # speaker sits on one side of the line-out; mono input is duplicated to L/R
 speaker_buffer_ms: 64   # aplay hardware buffer (lower = less delay, more risk of underrun)
-speaker_queue_ms: 400   # max audio waiting to play; oldest dropped beyond this to bound delay
-speaker_jitter_ms: 64  # standing backlog (lowest queue depth over 1 s) kept against late bursts; the rest is dropped, quietest frames first
+speaker_queue_ms: 3000  # TTS and other paced inputs: holds a 500 ms prebuffer and 2 s catch-up bursts; oldest dropped beyond
+speaker_jitter_ms: 64  # live inputs only: standing backlog (lowest queue depth over 1 s) kept against late bursts; the rest is dropped, quietest frames first
 speaker_live_topics: [/remote_control/mic]  # live talk-through inputs (Core remote_mic): short queue, oldest dropped at once
 speaker_live_quiet_peak: 800  # live input: a frame quieter than this (peak of 32767) is skipped when newer audio waits behind it; 0 = off
 speaker_live_queue_ms: 288  # live queue cap: one 256 ms browser burst + one frame; lower only once Core sends smaller frames

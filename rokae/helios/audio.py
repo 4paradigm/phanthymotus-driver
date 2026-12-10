@@ -48,7 +48,11 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512           # 32 ms at 16 kHz
 SAMPLE_BYTES = 2              # S16_LE
 FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
-DEFAULT_SPEAKER_QUEUE_MS = 400   # > browser mic 256 ms bursts and TTS 160 ms prebuffer; oldest dropped beyond
+# Non-live inputs (TTS) are complete utterances, paced in real time by the sender, so nothing of
+# them may be dropped: Perception TTS sends a 500 ms prebuffer (5 x 100 ms) at once and catches up
+# in bursts of up to 2 s (MIX_VITS_MAX_BURST_FRAMES 20), which a 400 ms queue cut from the front
+# ("我爱第四范式" lost its "我"). Oldest dropped only beyond this.
+DEFAULT_SPEAKER_QUEUE_MS = 3000
 DEFAULT_SPEAKER_BUFFER_MS = 64   # aplay hardware buffer; the paced keep-alive keeps it fed, ALSA default ~500 ms
 DEFAULT_SPEAKER_JITTER_MS = 64  # standing backlog kept as a cushion against late bursts; the rest is dropped
 DEFAULT_SPEAKER_LIVE_TOPICS = ("/remote_control/mic",)  # Core's browser mic (remote_mic card)
@@ -427,6 +431,11 @@ class HeliosSpeaker:
         self._frames = 0
         self._dropped = 0
         self._rejected = 0
+        # Bytes of an incoming chunk short of a whole 32 ms frame, carried into the next chunk.
+        # Queued on their own they took a slot each: a 100 ms TTS chunk filled 4 slots (3 frames
+        # and 4 ms), so the time-bounded queue held about 22% less audio than its size.
+        self._partial = b""
+        self._partial_lock = threading.Lock()
         self._filled = 0
         self._trimmed = 0
         self._max_queue_ms = 0
@@ -519,6 +528,8 @@ class HeliosSpeaker:
                                  name="helios-speaker-stderr").start()
                 live = topic in self._live_topics
                 self._queue = queue.Queue(maxsize=self._live_frames if live else self._queue_frames)
+                with self._partial_lock:
+                    self._partial = b""
                 self._last_write = None  # new aplay process: the first audio gets the preroll
                 self._writer_stop = threading.Event()
                 self._writer = threading.Thread(target=self._write_loop,
@@ -568,9 +579,14 @@ class HeliosSpeaker:
         if len(data) % SAMPLE_BYTES:
             data = data[:-1]
         # Queue whole 32 ms frames so the queue bound is a time bound whatever chunk size the
-        # producer uses (a 2 s TTS chunk must not occupy a single slot).
+        # producer uses (a 2 s TTS chunk must not occupy a single slot). A short remainder waits
+        # for the next chunk; the writer plays it out when nothing else arrives.
         frame_bytes = FRAME_SAMPLES * SAMPLE_BYTES
-        for offset in range(0, len(data), frame_bytes):
+        with self._partial_lock:
+            data = self._partial + bytes(data)
+            whole = len(data) - len(data) % frame_bytes
+            self._partial = data[whole:]
+        for offset in range(0, whole, frame_bytes):
             self._enqueue(q, data[offset:offset + frame_bytes])
 
     def _enqueue(self, q, frame):
@@ -650,9 +666,14 @@ class HeliosSpeaker:
                     # would ever fail): clean up as stop would, so the line-out goes back off.
                     self._playback_failed(process, f"aplay exited with code {process.poll()}")
                     return
-                if not self._keep_alive:
+                with self._partial_lock:
+                    tail, self._partial = self._partial, b""
+                if tail:
+                    data, filler = tail, False  # the end of an utterance, short of a whole frame
+                elif not self._keep_alive:
                     continue
-                data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
+                else:
+                    data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
             else:
                 filler = False
             if data is None:
@@ -674,7 +695,9 @@ class HeliosSpeaker:
                 window_start, window_min = now, depth_ms
             else:
                 window_min = min(window_min, depth_ms)
-                if now - window_start >= BACKLOG_WINDOW_S:
+                # Live talk-through only: TTS is paced by its sender and its prebuffer is a
+                # deliberate cushion; trimming it would cut syllables out of the utterance.
+                if self._live and now - window_start >= BACKLOG_WINDOW_S:
                     cushion = min(self._jitter_ms, q.maxsize * FRAME_MS)
                     excess = (window_min - cushion) // FRAME_MS
                     if excess > 0:
