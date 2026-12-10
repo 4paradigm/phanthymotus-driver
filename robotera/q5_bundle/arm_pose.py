@@ -31,6 +31,8 @@ MAX_CARTESIAN_STEP_M = 0.008
 MAX_CARTESIAN_SPEED_M_S = 0.08
 MAX_JOINT_SPEED_RAD_S = 0.15
 MAX_JOINT_TRACKING_GAP_RAD = 0.02
+HOLD_REPETITIONS = 3
+STOP_JOIN_TIMEOUT_S = 1.0
 NON_TARGET_POSITION_LIMIT_M = 0.02
 NON_TARGET_JOINT_LIMIT_RAD = 0.02
 FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint",
@@ -41,6 +43,7 @@ DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
 CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
 DEPTH_MAX_AGE_S = 0.5
 CAMERA_SAMPLE_WAIT_S = 2.0
+DEPTH_RECONNECT_AFTER_S = 5.0
 CAMERA_TF_WAIT_S = 0.5
 HEAD_CAMERA_MOUNT = "head_rs_link"
 CAMERA_ROOT = "camera_link"
@@ -190,9 +193,13 @@ class _RosTransport:
         self._camera_data = threading.Condition()
         self._depth = None
         self._camera_info = None
+        self._image_type = Image
+        self._depth_qos = qos_profile_sensor_data
+        self._depth_subscribed_at = time.monotonic()
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self.node)
-        self.node.create_subscription(Image, DEPTH_TOPIC, self._on_depth, qos_profile_sensor_data)
+        self._depth_subscription = self.node.create_subscription(Image, DEPTH_TOPIC, self._on_depth,
+                                                                 qos_profile_sensor_data)
         self.node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info, qos_profile_sensor_data)
         executor.add_node(self.node)
 
@@ -206,6 +213,24 @@ class _RosTransport:
             self._camera_info = info
             self._camera_data.notify_all()
 
+    def _recover_depth_subscription(self, depth_max_age_s):
+        # Called with the camera condition held so concurrent requests share one retry.
+        now = time.monotonic()
+        last_frame = self._depth[1] if self._depth is not None else self._depth_subscribed_at
+        if now - max(last_frame, self._depth_subscribed_at) < max(DEPTH_RECONNECT_AFTER_S, depth_max_age_s):
+            return
+        # Keep the last receive timestamp for diagnostics if the replacement also stalls.
+        self._depth_subscribed_at = now
+        try:
+            replacement = self.node.create_subscription(self._image_type, DEPTH_TOPIC, self._on_depth,
+                                                        self._depth_qos)
+        except Exception as exc:
+            self.node.get_logger().warning(f"Could not recreate aligned depth subscription: {exc}")
+            return
+        self.node.destroy_subscription(self._depth_subscription)
+        self._depth_subscription = replacement
+        self.node.get_logger().info(f"Recreated aligned depth subscription after {now - last_frame:.1f} s without depth")
+
     def locate(self, x, y, *, depth_max_age_s=DEPTH_MAX_AGE_S,
                allow_mount_estimate=False, camera_link_from_optical=None):
         from rclpy.duration import Duration
@@ -217,6 +242,8 @@ class _RosTransport:
                     and time.monotonic() - self._depth[1] <= depth_max_age_s)
 
         with self._camera_data:
+            if not camera_ready():
+                self._recover_depth_subscription(depth_max_age_s)
             ready = self._camera_data.wait_for(camera_ready, timeout=CAMERA_SAMPLE_WAIT_S)
             sample, info = self._depth, self._camera_info
         if not ready:
@@ -276,6 +303,7 @@ class _RosTransport:
                 "depth_stamp_ns": stamp.nanoseconds, "transform_source": transform_source}
 
     def query_mpc(self):
+        """Read the controller interlock for direct joint commands."""
         if not self.service.wait_for_service(timeout_sec=1.0):
             raise MotionError("MPC_UNAVAILABLE", "MPC service is unavailable")
         request = self.service_type.Request()
@@ -331,6 +359,9 @@ class Plugin:
         self._active = None
         self._cancel = threading.Event()
         self._latest = None
+        self._moving_joints = ()
+        self._last_positions = None
+        self._worker = None
         self._rate = 10.0
         self._tolerance = 0.01
         self._speed = float(config.get("max_cartesian_speed_m_s", MAX_CARTESIAN_SPEED_M_S))
@@ -418,13 +449,18 @@ class Plugin:
     def stop(self):
         with self._state_lock:
             self._cancel.set()
-        # Acknowledge the lifecycle stop. The worker owns cleanup and ACP completion.
+            worker = self._worker
+        # The worker publishes a current-position hold before it releases the
+        # body-command lease, so wait for it instead of reporting idle while the
+        # controller may still travel to the last setpoint.
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=STOP_JOIN_TIMEOUT_S)
         return {"state": "idle"}
 
     def _info(self):
         return {"state": "moving" if self._active else "idle",
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
-                "action_id": self._active, "mpc_cleanup_fault": None}
+                "action_id": self._active}
 
     def dispatch(self, action, args):
         if action == "start":
@@ -494,6 +530,7 @@ class Plugin:
             except RuntimeError:
                 self._active = None
                 return _error("INTERNAL_ERROR", "Could not start arm_pose worker")
+            self._worker = worker
         return {"state": "moving", "action_id": action_id}
 
     def _on_feedback(self, message):
@@ -538,13 +575,22 @@ class Plugin:
             raise MotionError("MPC_ACTIVE", "Stop the Q5 MPC before issuing direct arm commands")
 
     def _require_exclusive_publisher(self):
+        """Reject a second Q5 driver, but tolerate the vendor's idle endpoints.
+
+        The Q5 stack keeps mpc_policy_node registered as a publisher on the body
+        command topic even with MPC stopped, and it sends nothing in that state
+        (verified on the robot: silence for 10 s). MPC activity is gated on every
+        frame by _require_mpc_idle, so any remaining publisher is reported for
+        diagnostics instead of blocking motion.
+        """
         status = self._router.status()
         if not (status["ros_publisher_available"] and status["endpoint_query_available"]):
             raise MotionError("ROS_UNAVAILABLE", "Cannot verify the Q5 body command publisher")
-        if status["other_publishers"] or status["same_name_publisher_count"] > 1:
-            raise MotionError("COMMAND_IN_PROGRESS", "Another publisher can command Q5 body joints")
+        if status["same_name_publisher_count"] > 1:
+            raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body command publisher is present")
         if status["same_name_publisher_count"] != 1:
             raise MotionError("ROS_UNAVAILABLE", "Q5 body command publisher is missing from the ROS graph")
+        return tuple(status["other_publishers"])
 
     def _joint_feedback(self, names=()):
         snapshot = self._client.snapshot()
@@ -554,6 +600,23 @@ class Plugin:
                 or any(name not in joints or not math.isfinite(joints[name]) for name in names)):
             raise MotionError("NOT_READY", "Fresh, complete Q5 joint feedback is required")
         return joints
+
+    def _hold(self, names, positions=None):
+        """Command a final position for the moved joints so a cancel or fault does
+        not leave the controller travelling to the last published setpoint."""
+        if positions is None:
+            snapshot = self._client.snapshot()
+            joints = snapshot.get("joints", {})
+            if not snapshot.get("fresh") or any(name not in joints for name in names):
+                return False
+            positions = {name: float(joints[name]) for name in names}
+        published = False
+        for index in range(HOLD_REPETITIONS):
+            with self._state_lock:
+                published = self._router.publish(positions) or published
+            if index + 1 < HOLD_REPETITIONS:
+                time.sleep(1.0 / self._rate)
+        return published
 
     def _check_reach(self, channel, target, joints):
         try:
@@ -604,7 +667,7 @@ class Plugin:
         except MotionError as exc:
             result = _error(exc.code, str(exc))
             if exc.details is not None:
-                result["details"] = {**exc.details, "mpc_started_here": False}
+                result["details"] = exc.details
                 print(f"[{CARD}] action_id={action_id} {exc.code} {json.dumps(result['details'])}", flush=True)
             if exc.code == "CANCELLED":
                 status = "cancelled"
@@ -613,9 +676,25 @@ class Plugin:
             result = _error("INTERNAL_ERROR", str(exc))
         finally:
             with self._state_lock:
+                names = self._moving_joints
+                exact = self._last_positions if status == "completed" else None
+                self._moving_joints = ()
+                self._last_positions = None
+            if acquired and names:
+                # Re-command the moved joints so cancel/error/success never leaves
+                # the Q5 controller travelling to the last published setpoint. A
+                # completed move holds the planned target instead of the lagging
+                # measurement, matching the other Q5 body cards.
+                try:
+                    self._hold(names, exact)
+                except Exception:
+                    pass
+            with self._state_lock:
                 if acquired:
                     self._router.release(CARD)
                 self._active = None
+                if self._worker is threading.current_thread():
+                    self._worker = None
         notify(action_id, status, result, CARD)
 
     def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed):
@@ -758,7 +837,12 @@ class Plugin:
             self._guard()
             self._require_mpc_idle()
             self._require_active_motion_manager()
-            self._require_exclusive_publisher()
+            others = self._require_exclusive_publisher()
+            if others and "other_body_publishers" not in tracking:
+                tracking["other_body_publishers"] = [
+                    {"node_name": other.get("node_name"), "node_namespace": other.get("node_namespace")}
+                    for other in others
+                ]
             self._guard()
             joints = self._joint_feedback(names + tuple(stationary))
             feedback = self._motion_feedback(baseline, channel, stationary, joints, tracking)
@@ -786,6 +870,9 @@ class Plugin:
                     self._guard()
                     if not self._router.publish(positions):
                         raise MotionError("ROS_UNAVAILABLE", "Q5 arm command could not be published")
+                    # Only an arm that has received a command needs the final hold.
+                    self._moving_joints = names
+                    self._last_positions = positions
                 tracking["published_frames"] += 1
                 tracking["last_published_m"] = waypoint.position
                 return feedback

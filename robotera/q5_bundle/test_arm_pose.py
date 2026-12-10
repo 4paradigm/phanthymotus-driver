@@ -179,6 +179,10 @@ class ArmPoseTests(unittest.TestCase):
         transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
         transport.node = Mock()
         transport._camera_data = threading.Condition()
+        transport._image_type = object()
+        transport._depth_qos = object()
+        transport._depth_subscription = object()
+        transport._depth_subscribed_at = time.monotonic()
         stamp = SimpleNamespace(nanoseconds=123)
         header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
         depth = SimpleNamespace(header=header, width=2, height=2, encoding="16UC1",
@@ -299,6 +303,22 @@ class ArmPoseTests(unittest.TestCase):
             with patch.object(transport._camera_data, "wait_for", side_effect=deliver_fresh_depth):
                 result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
                 self.assertEqual(result["state"], "located")
+
+            # A long-running stall recreates only the depth subscription. Failed
+            # retries share the same cooldown, keeping the original cache stale.
+            transport._depth_subscribed_at = time.monotonic() - 120
+            transport._depth = depth, transport._depth_subscribed_at
+            previous_subscription = transport._depth_subscription
+            with patch.object(transport._camera_data, "wait_for", side_effect=lambda check, timeout: check()):
+                for _ in range(2):
+                    result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+                    self.assertEqual(result["error_code"], "DEPTH_UNAVAILABLE")
+            transport.node.destroy_subscription.assert_called_once_with(previous_subscription)
+            transport.node.create_subscription.assert_called_once_with(
+                transport._image_type, arm_pose.DEPTH_TOPIC, transport._on_depth, transport._depth_qos)
+            with patch.object(transport._camera_data, "wait_for", side_effect=deliver_fresh_depth):
+                result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+                self.assertEqual(result["state"], "located")
         self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 2})["error_code"], "BAD_ARGUMENT")
         self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0, "name": "cup"})["error_code"],
                          "BAD_ARGUMENT")
@@ -402,10 +422,10 @@ class ArmPoseTests(unittest.TestCase):
         status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
         self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
         details = result["details"]
-        self.assertFalse(details["mpc_started_here"])
         self.assertGreater(details["published_frames"], 0)
-        self.assertEqual(details["published_frames"], len(self.mpc.waypoints))
-        self.assertLess(math.dist(details["last_published_m"], self.mpc.waypoints[-1][1].position), 0.00002)
+        self.assertEqual(len(self.mpc.waypoints), details["published_frames"] + arm_pose.HOLD_REPETITIONS)
+        last_motion_point = self.mpc.waypoints[details["published_frames"] - 1]
+        self.assertLess(math.dist(details["last_published_m"], last_motion_point[1].position), 0.00002)
         self.assertEqual(details["start_m"], START_POSITION)
         self.assertEqual(details["actual_m"], START_POSITION)
         self.assertEqual(details["actual_displacement_m"], 0)
@@ -490,7 +510,7 @@ class ArmPoseTests(unittest.TestCase):
         card._router.publish.side_effect = deactivate
         status, result = self.run_move(card)
         self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
-        self.assertEqual(len(self.mpc.commands), 1)
+        self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
     def test_tracking_deadline_blocks_publication_even_after_feedback_recovers(self):
         card = self.start_card(hardware_enable=True)
@@ -506,11 +526,32 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "TRACKING_LOST")
         self.assertFalse(self.mpc.commands)
 
-    def test_other_body_publisher_blocks_motion(self):
+    def test_idle_vendor_body_publisher_is_reported_but_not_blocking(self):
+        # The Q5 stack keeps mpc_policy_node registered on the body command topic
+        # while MPC is stopped; it sends nothing, so it must not block motion.
         card = self.start_card(hardware_enable=True)
-        card._router.status.return_value["other_publishers"] = [{"node_name": "external"}]
+        card._router.status.return_value["other_publishers"] = [
+            {"node_name": "mpc_policy_node", "node_namespace": "/"}]
         status, result = self.run_move(card)
-        self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
+        self.assertEqual(status, "completed")
+        self.assertTrue(self.mpc.commands)
+
+    def test_idle_vendor_publisher_is_recorded_in_tracking_details(self):
+        card = self.start_card(hardware_enable=True)
+        card._router.status.return_value["other_publishers"] = [
+            {"node_name": "mpc_policy_node", "node_namespace": "/"}]
+        baseline = self.mpc.feedback(1)
+        names = arm_pose._arm_joint_names("right")
+        point = arm_pose.Waypoint(START_POSITION, START_ORIENTATION, tuple(START_JOINTS[name] for name in names))
+        tracking = {"start_m": START_POSITION, "published_frames": 0}
+        with (patch.object(arm_pose.time, "monotonic", side_effect=[1.0, 2.01]),
+              patch.object(card, "_feedback", return_value=(baseline, 2.0, (1, 1, 1)))):
+            with self.assertRaises(arm_pose.MotionError) as failure:
+                card._send(baseline, "right_pose", names, {"knee_joint": START_JOINTS["knee_joint"]}, point,
+                           tracking, deadline=3.0)
+        self.assertEqual(failure.exception.code, "TRACKING_LOST")
+        self.assertEqual(failure.exception.details["other_body_publishers"],
+                         [{"node_name": "mpc_policy_node", "node_namespace": "/"}])
         self.assertFalse(self.mpc.commands)
 
     def test_missing_or_duplicate_body_publisher_blocks_motion(self):
@@ -540,7 +581,7 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual((status, result["error_code"]), ("error", "NON_TARGET_MOVED"))
         self.assertEqual(result["details"]["non_target"], "knee_joint")
         self.assertEqual(result["details"]["published_frames"], 1)
-        self.assertEqual(len(self.mpc.commands), 1)
+        self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
     def test_head_displacement_reports_poses_and_frames(self):
         card = self.start_card(hardware_enable=True)
@@ -570,7 +611,7 @@ class ArmPoseTests(unittest.TestCase):
         card._router.publish.side_effect = activate_mpc
         status, result = self.run_move(card)
         self.assertEqual((status, result["error_code"]), ("error", "MPC_ACTIVE"))
-        self.assertEqual(len(self.mpc.commands), 1)
+        self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
     def test_direct_arm_owner_blocks_pose_move_and_jog(self):
         card = self.start_card(hardware_enable=True)
@@ -588,10 +629,42 @@ class ArmPoseTests(unittest.TestCase):
         router = self.client._q5_body_command_router
         status, result = self.run_move(card, cancel=True)
         self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
-        self.assertEqual(len(self.mpc.commands), 1)
+        self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
         self.assertEqual(set(self.mpc.requests), {"query"})
         self.assertTrue(router.acquire("arm_gesture"))
         router.release("arm_gesture")
+
+    def test_cancel_commands_the_measured_joint_positions_as_hold(self):
+        card = self.start_card(hardware_enable=True)
+        self.mpc.follow = False
+        status, result = self.run_move(card, cancel=True)
+        self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
+        names = arm_pose._arm_joint_names("right")
+        holds = self.mpc.commands[-arm_pose.HOLD_REPETITIONS:]
+        self.assertEqual(len(holds), arm_pose.HOLD_REPETITIONS)
+        for hold in holds:
+            self.assertEqual(tuple(hold), names)
+            for name in names:
+                self.assertAlmostEqual(hold[name], START_JOINTS[name], places=9)
+
+    def test_failed_move_also_commands_the_measured_joint_positions(self):
+        self.mpc = FakeMotion(follow=False)
+        status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
+        self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
+        names = arm_pose._arm_joint_names("right")
+        holds = self.mpc.commands[-arm_pose.HOLD_REPETITIONS:]
+        self.assertEqual(len(holds), arm_pose.HOLD_REPETITIONS)
+        for hold in holds:
+            self.assertEqual(tuple(hold), names)
+            for name in names:
+                self.assertAlmostEqual(hold[name], START_JOINTS[name], places=9)
+
+    def test_no_hold_is_sent_when_nothing_was_commanded(self):
+        self.mpc.follow = False
+        self.client.fsm_state = 3
+        status, result = self.run_move(self.start_card(hardware_enable=True))
+        self.assertEqual((status, result["error_code"]), ("error", "NOT_READY"))
+        self.assertEqual(self.mpc.commands, [])
 
 
 if __name__ == "__main__":
