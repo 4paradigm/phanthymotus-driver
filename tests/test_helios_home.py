@@ -278,6 +278,17 @@ def test_completion_timeout_covers_max_go_home(home):
     assert timeout >= 1800 + 15 + 30
 
 
+@pytest.mark.parametrize("angle", [1e308, 181, -181])
+def test_undock_rejects_out_of_range_angle(home, angle):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    with pytest.raises(ValueError, match="angle_deg"):
+        plugin.dispatch("undock", {
+            "distance_m": 0.4, "angle_deg": angle, "confirm_move": True,
+        })
+    assert fake.undocked is None
+
+
 def test_undock_aborts_when_relay_rejected():
     from rokae.helios_home.vmr_worker import Worker
 
@@ -294,6 +305,8 @@ def test_undock_aborts_when_relay_rejected():
     worker.nav = Nav()
     with pytest.raises(RuntimeError, match="relay"):
         asyncio.run(worker._undock_async(0.4, 180))
+    with pytest.raises(ValueError, match="angle"):
+        asyncio.run(worker._undock_async(0.4, 181))
 
 
 def test_registration_requires_ca():

@@ -18,7 +18,6 @@ from .store import DockStore
 from .vmr_client import VmrClient, VmrUnavailable
 
 _MAX_GO_HOME_TIMEOUT = 1800
-_COMPLETION_GRACE_S = 15 + 30 + 5
 
 
 def _dock_type(value):
@@ -105,7 +104,7 @@ class HomeCard:
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {
             "actions": ["go_home"],
-            "timeout": _MAX_GO_HOME_TIMEOUT + _COMPLETION_GRACE_S,
+            "timeout": int(_MAX_GO_HOME_TIMEOUT + 20 + self.charge_confirm_timeout),
         }
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
         return tool(
@@ -398,8 +397,9 @@ class HomeCard:
         if (not isinstance(distance, (int, float)) or isinstance(distance, bool)
                 or not 0.1 <= distance <= 1.5):
             raise ValueError("distance_m must be between 0.1 and 1.5")
-        if not isinstance(angle, (int, float)) or isinstance(angle, bool):
-            raise ValueError("angle_deg must be numeric")
+        if (not isinstance(angle, (int, float)) or isinstance(angle, bool)
+                or not math.isfinite(angle) or not -180.0 <= angle <= 180.0):
+            raise ValueError("angle_deg must be finite and between -180 and 180")
         self._require_available()
         self._require_motor_enabled()
         _, snapshot = self._map_and_snapshot()

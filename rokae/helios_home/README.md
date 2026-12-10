@@ -13,7 +13,7 @@ Standalone MCP actuator card for charging-point management and VMR auto-charging
 - `set_dock_type`: select VMR `ChargeDockType` 0/1/2
 - `start` / `stop`: create or clean up the VMR worker and event subscription
 - `relay`: switch the VMR charging relay on/off
-- `undock`: stop charging and move backward a bounded distance
+- `undock`: stop charging and move backward 0.1–1.5 m with an angle in -180..180 degrees
 - `charger` sensor: SOC, current, voltage, `charge_arrive`, on-dock and confirmed-charge state
 
 Docks are stored per map in a SQLite database. The card uses the vendor VMR

@@ -201,6 +201,9 @@ class Worker:
         return {"accepted": accepted is True, "relay": state}
 
     async def _undock_async(self, distance, angle):
+        if (not _finite(distance, angle) or not 0.1 <= distance <= 1.5
+                or not -180.0 <= angle <= 180.0):
+            raise ValueError("undock requires distance 0.1..1.5 m and angle -180..180 deg")
         if self.robot_task.charge_relay(False) is not True:
             raise RuntimeError("VMR rejected charge relay open; undock aborted")
         move = self.nav.MoveRelativeInfo()
@@ -216,8 +219,9 @@ class Worker:
     def undock(self, args):
         distance = args.get("distance_m", 0.4)
         angle = args.get("angle_deg", 180)
-        if not _finite(distance, angle) or not 0.1 <= distance <= 1.5:
-            raise ValueError("distance_m must be finite and between 0.1 and 1.5")
+        if (not _finite(distance, angle) or not 0.1 <= distance <= 1.5
+                or not -180.0 <= angle <= 180.0):
+            raise ValueError("undock requires distance 0.1..1.5 m and angle -180..180 deg")
         return {"undock": _jsonable(asyncio.run(self._undock_async(distance, angle)))}
 
     def dispatch(self, action, args):
