@@ -41,6 +41,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
+| `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi`（`rotate_to`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
 | `gesture` | actuator | 官方完整挥手/握手多步序列及任意自定义关节动作队列 |
 | `joint_override` | actuator | 指定关节 100 Hz 覆盖控制 |
@@ -103,6 +104,19 @@ Gesture/Head 的 planner cancel 无论发布
 成功还是重试，都会保留 request-id 门禁直到 planner 反馈 `IDLE`；发布失败
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
+
+`head_servo` 提供 `motus.control/1` `twist`（`control/velocity`，6-DOF）头部连续
+角速度伺服接口，用于对接 ActuCore `navi`（`rotate_to`）等通用头部视觉跟随卡。
+描述符将 `vx/vy/vz/wx` 固定为 `[0, 0]`，仅开放 `wy`（俯仰，下正上负，默认
+`±0.6 rad/s`）与 `wz`（偏航，左正右负，默认 `±1.0 rad/s`）。卡片在 bundle
+启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经
+`common.control.ControlSink` 校验后积分转换为 Domain 69 的
+`/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。默认开启
+`dry_run=true` 供首次上机空跑验流；真机下发要求机器人处于 `lower_body_balance`
+且 `/hardware/joint_state`、电源与头部电机均健康。卡片与 `head`、`gesture`、
+`motion_recorder`、`joint_plan`、`joint_override`、`joint_bridge` 实施双向头控
+仲裁，在 `pause`/`stop`/`halt`/安全阻断或切回 `dry_run` 时自动发送 `weight=0.0`
+释放头部覆盖；若释放包发送失败则保持 fail-closed 门禁直到重试成功。
 
 `virtual_gamepad` 使用 Native SDK 官方通道
 `virtual_gamepad/gamepad_keys`，默认连接 `udpm://239.255.76.67:7667?ttl=1`。

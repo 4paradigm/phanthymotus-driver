@@ -101,6 +101,20 @@ plugins:
       right: {pitch_rad: 0.0, yaw_rad: -0.6}
       up: {pitch_rad: -0.3, yaw_rad: 0.0}
       down: {pitch_rad: 0.3, yaw_rad: 0.0}
+  head_servo:
+    enabled: true
+    dry_run: true
+    expected_hz: 15.0
+    angular_acceleration: 3.0
+    max_wy: 0.6
+    max_wz: 1.0
+    pitch_min_deg: -25.0
+    pitch_max_deg: 25.0
+    yaw_min_deg: -55.0
+    yaw_max_deg: 55.0
+    max_lead_deg: 8.0
+    stiffness: [100.0, 100.0]
+    damping: [3.0, 3.0]
   joint_override:
     enabled: true
   joint_bridge:

@@ -1,0 +1,619 @@
+"""Unit tests for EngineAI T800 `head_servo` continuous angular-velocity card."""
+
+from __future__ import annotations
+
+import importlib
+import math
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+DRIVER = Path(__file__).resolve().parents[1]
+REPO = DRIVER.parents[1]
+for path in (str(REPO), str(DRIVER)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+import head_servo as HS
+
+from common.control import ControlSink, Verdict
+
+
+class FakeState:
+    """Minimal stand-in for StatePlugin exposing joints, motion_state, battery and faults."""
+
+    def __init__(
+        self,
+        *,
+        pitch: float = 0.0,
+        yaw: float = 0.0,
+        joints_age: float = 0.02,
+        joints_stale: bool = False,
+        motion: str = "lower_body_balance",
+        battery_enabled: bool = True,
+        power_error_code: int = 0,
+        offline_joints: list[int] | None = None,
+        disabled_joints: list[int] | None = None,
+        motor_errors: list[dict] | None = None,
+        hot_motors: list[dict] | None = None,
+    ):
+        self.positions = [0.0] * 25
+        self.positions[HS.HEAD_PITCH_INDEX] = pitch
+        self.positions[HS.HEAD_YAW_INDEX] = yaw
+        self.joints_age = joints_age
+        self.joints_stale = joints_stale
+        self.motion = motion
+        self.battery_enabled = battery_enabled
+        self.power_error_code = power_error_code
+        self.offline_joints = list(offline_joints or [])
+        self.disabled_joints = list(disabled_joints or [])
+        self.motor_errors = list(motor_errors or [])
+        self.hot_motors = list(hot_motors or [])
+
+    def current_motion(self) -> tuple[str, list[str]]:
+        return self.motion, ["passive", "lower_body_balance", "rl_basic"]
+
+    def dispatch(self, name: str, _args: dict) -> dict:
+        if name == "joints":
+            return {
+                "positions": list(self.positions),
+                "age_sec": self.joints_age,
+                "stale": self.joints_stale,
+            }
+        if name == "battery":
+            return {
+                "enabled": self.battery_enabled,
+                "error_code": self.power_error_code,
+                "stale": False,
+            }
+        if name == "fault_summary":
+            return {
+                "state": "ok",
+                "offline_joints": list(self.offline_joints),
+                "disabled_joints": list(self.disabled_joints),
+                "motor_errors": list(self.motor_errors),
+                "hot_motors": list(self.hot_motors),
+                "power_error_code": self.power_error_code,
+                "source_stale": False,
+            }
+        return {}
+
+
+def _install_fake_interface_protocol(monkeypatch, *, fail_on_publish: list[bool] | None = None):
+    published = []
+    should_fail = fail_on_publish if fail_on_publish is not None else [False]
+
+    class Header:
+        def __init__(self):
+            self.stamp = None
+
+    class JointOverrideCommand:
+        def __init__(self):
+            self.header = Header()
+            self.weight = 0.0
+            self.joint_indices = []
+            self.position = []
+            self.velocity = []
+            self.feed_forward_torque = []
+            self.torque = []
+            self.stiffness = []
+            self.damping = []
+
+    class FakePub:
+        def publish(self, msg):
+            if should_fail[0]:
+                raise RuntimeError("dds publish failure")
+            published.append(msg)
+
+    pkg = types.ModuleType("interface_protocol")
+    msg_mod = types.ModuleType("interface_protocol.msg")
+    msg_mod.JointOverrideCommand = JointOverrideCommand
+    pkg.msg = msg_mod
+    monkeypatch.setitem(sys.modules, "interface_protocol", pkg)
+    monkeypatch.setitem(sys.modules, "interface_protocol.msg", msg_mod)
+    return FakePub(), published
+
+
+def _twist_msg(wy: float, wz: float, seq: int = 1, now_ms: int | None = None, vx: float = 0.0):
+    ts = int(time.time() * 1000) if now_ms is None else now_ms
+    return {
+        "schema": "motus.control/1",
+        "seq": seq,
+        "stamp_ms": ts,
+        "obs_stamp_ms": ts,
+        "ttl_ms": 200,
+        "priority": 50,
+        "source": "mcp__actucore__navi",
+        "mode": "twist",
+        "dof": 6,
+        "values": [vx, 0.0, 0.0, 0.0, wy, wz],
+    }
+
+
+def _make_plugin(*, state=None, conflict=None, **cfg):
+    return HS.HeadServoPlugin(
+        cfg,
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=state,
+        conflict=conflict,
+    )
+
+
+def test_descriptor_and_tool_contract():
+    plugin = _make_plugin(state=FakeState())
+    assert plugin.PREFIX == "head_servo"
+    tool = plugin.get_tool()
+    assert tool["name"] == "head_servo"
+    assert tool["type"] == "actuator"
+    assert tool["inputSchema"]["x-resource"] == ["head"]
+    assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
+    assert tool["topic_in"][0]["format"] == "control/velocity"
+
+    desc = plugin._info()["control_interface"]
+    assert desc["control_interface"] == "motus.control/1"
+    assert desc["mode"] == "twist"
+    assert desc["dof"] == 6
+    assert desc["limits"]["lower"][:4] == [0.0, 0.0, 0.0, 0.0]
+    assert desc["limits"]["upper"][:4] == [0.0, 0.0, 0.0, 0.0]
+    assert desc["limits"]["upper"][4] == pytest.approx(HS.DEFAULT_MAX_WY)
+    assert desc["limits"]["upper"][5] == pytest.approx(HS.DEFAULT_MAX_WZ)
+
+
+def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
+    plugin = _make_plugin(dry_run=True, state=FakeState())
+    sink = ControlSink(
+        plugin._parsed_descriptor,
+        plugin._apply,
+        on_watchdog=plugin._hold,
+        on_abort=plugin._hold,
+    )
+
+    bad = sink.submit(_twist_msg(0.0, 0.0, seq=1, vx=0.2))
+    assert bad.verdict is Verdict.REJECTED
+
+    ok = sink.submit(_twist_msg(0.2, -0.3, seq=2))
+    assert ok.applied
+    assert plugin._counts["dry_run_commands"] == 1
+
+
+def test_velocity_integration_publishes_clamped_head_override(monkeypatch):
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    state = FakeState(pitch=0.0, yaw=0.0)
+    plugin = _make_plugin(dry_run=False, expected_hz=10.0, max_lead_deg=8.0, state=state)
+    plugin._cmd_pub = pub
+
+    # wy=+0.5 rad/s (pitch down), wz=-0.8 rad/s (yaw right) for dt=0.1s.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    assert len(published) == 1
+    msg = published[-1]
+    assert msg.weight == pytest.approx(1.0)
+    assert list(msg.joint_indices) == [23, 24]
+    assert msg.position[0] == pytest.approx(0.05, abs=1e-4)
+    assert msg.position[1] == pytest.approx(-0.08, abs=1e-4)
+    assert msg.stiffness == [100.0, 100.0]
+    assert msg.damping == [3.0, 3.0]
+    assert plugin._override_active is True
+
+    # Keep commanding while actual head stays at 0 -> lead clamp caps at 8 deg.
+    for _ in range(10):
+        now[0] += 0.1
+        plugin._apply([0.0, 0.0, 0.0, 0.0, 0.5, -0.8])
+    max_lead = math.radians(8.0)
+    assert published[-1].position[0] == pytest.approx(max_lead, abs=1e-4)
+    assert published[-1].position[1] == pytest.approx(-max_lead, abs=1e-4)
+
+    # Explicit zero anchors target back to actual (0, 0) without publishing.
+    count_before = len(published)
+    now[0] += 0.1
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert len(published) == count_before
+    assert plugin._target_rad[HS.HEAD_PITCH_INDEX] == pytest.approx(0.0)
+    assert plugin._target_rad[HS.HEAD_YAW_INDEX] == pytest.approx(0.0)
+
+
+def test_soft_limits_clamp_pitch_and_yaw(monkeypatch):
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+
+    state = FakeState(pitch=math.radians(9.5), yaw=math.radians(29.5))
+    plugin = _make_plugin(
+        dry_run=False,
+        expected_hz=10.0,
+        pitch_min_deg=-10.0,
+        pitch_max_deg=10.0,
+        yaw_min_deg=-30.0,
+        yaw_max_deg=30.0,
+        max_lead_deg=20.0,
+        state=state,
+    )
+    plugin._cmd_pub = pub
+
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.6, 1.0])
+    assert published[-1].position[0] == pytest.approx(math.radians(10.0), abs=1e-4)
+    assert published[-1].position[1] == pytest.approx(math.radians(30.0), abs=1e-4)
+
+
+def test_safety_blocks_wrong_mode_stale_joints_power_and_head_faults(monkeypatch):
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    state = FakeState(motion="pd_stand")
+    plugin = _make_plugin(dry_run=False, state=state)
+    plugin._cmd_pub = pub
+
+    # Wrong motion state -> blocked.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "lower_body_balance" in plugin._last_error
+
+    # Stale joint state -> blocked.
+    state.motion = "lower_body_balance"
+    state.joints_stale = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "joint_state" in plugin._last_error
+
+    # Head motor offline -> blocked (non-head motor fault should not block head_servo).
+    state.joints_stale = False
+    state.offline_joints = [23]
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "offline" in plugin._last_error
+
+    # Power disabled -> blocked.
+    state.offline_joints = []
+    state.battery_enabled = False
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert "power" in plugin._last_error
+
+    # Healthy -> publishes, then switching out of lower_body_balance releases override.
+    state.battery_enabled = True
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 1
+    assert published[-1].weight == pytest.approx(1.0)
+
+    state.motion = "passive"
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 2
+    assert published[-1].weight == pytest.approx(0.0)
+    assert plugin._override_active is False
+
+
+def test_pause_stop_halt_dry_run_switch_and_fail_closed_release(monkeypatch):
+    fail_flag = [False]
+    pub, published = _install_fake_interface_protocol(monkeypatch, fail_on_publish=fail_flag)
+    state = FakeState()
+    plugin = _make_plugin(dry_run=False, state=state)
+    plugin._cmd_pub = pub
+    plugin._running = True
+
+    # Activate hardware override.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.3, 0.3])
+    assert plugin._override_active is True
+    assert published[-1].weight == pytest.approx(1.0)
+
+    # Switching back to dry_run=True releases active hardware override first.
+    res_cfg = plugin.dispatch("config", {"dry_run": True})
+    assert res_cfg["dry_run"] is True
+    assert plugin._override_active is False
+    assert published[-1].weight == pytest.approx(0.0)
+
+    # Re-enable live output, activate override, then simulate failed release on pause.
+    plugin.dispatch("config", {"dry_run": False})
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert plugin._override_active is True
+
+    fail_flag[0] = True
+    plugin.halt()
+    assert plugin._release_failed is True
+    assert plugin.motion_active() is True
+    assert plugin.reserves_head() is True
+    # Resume is refused while previous release failed.
+    denied = plugin.dispatch("resume", {})
+    assert denied["state"] == "error"
+
+    # Once DDS recovers, stop succeeds and clears fail-closed gate.
+    fail_flag[0] = False
+    stopped = plugin.stop()
+    assert stopped["state"] == "idle"
+    assert plugin._release_failed is False
+    assert plugin.motion_active() is False
+    assert published[-1].weight == pytest.approx(0.0)
+
+
+def test_config_validation_rejects_invalid_limits():
+    plugin = _make_plugin(state=FakeState())
+    res = plugin.dispatch("config", {"pitch_max_deg": 40.0})
+    assert res["state"] == "error"
+    res2 = plugin.dispatch("config", {"yaw_max_deg": 80.0})
+    assert res2["state"] == "error"
+    res3 = plugin.dispatch("config", {"dry_run": "yes"})
+    assert res3["state"] == "error"
+    res4 = plugin.dispatch("config", {"dry_run": False, "max_wy": 0.8})
+    assert res4["state"] == "idle"
+    assert res4["dry_run"] is False
+    assert res4["control_interface"]["limits"]["upper"][4] == pytest.approx(0.8)
+
+
+def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monkeypatch):
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    state = FakeState(joints_stale=True)
+    plugin = _make_plugin(dry_run=False, state=state)
+    plugin._cmd_pub = pub
+
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    info = plugin._info()
+    assert "error" not in info
+    assert "joint_state" in info["last_error"]
+    assert info["last"]["verdict"] == "BLOCKED"
+
+    state.joints_stale = False
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, -0.2])
+    assert len(published) == 1
+    info2 = plugin._info()
+    assert "error" not in info2
+    assert info2["last_error"] == ""
+    assert info2["last"]["verdict"] == "APPLIED"
+
+
+def test_stop_destroys_only_subscription_and_keeps_persistent_nodes():
+    destroyed = []
+
+    class FakeSub:
+        def destroy(self):
+            destroyed.append("sub")
+
+    class FakeNode:
+        def destroy_node(self):
+            destroyed.append("node")
+
+    plugin = _make_plugin(state=FakeState())
+    plugin._running = True
+    plugin._pub_node = FakeNode()
+    plugin._sub_node = FakeNode()
+    plugin._cmd_sub = FakeSub()
+
+    res = plugin.stop()
+    assert res["state"] == "idle"
+    assert destroyed == ["sub"]
+    assert plugin._pub_node is not None
+    assert plugin._sub_node is not None
+
+
+def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
+    _install_fake_interface_protocol(monkeypatch)
+    added_core = []
+    added_robot = []
+
+    class FakeSub:
+        def __init__(self, topic):
+            self.topic = topic
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    class FakeNode:
+        def __init__(self, name, context=None):
+            self.name = name
+            self.context = context
+            self.subs = []
+            self.pubs = []
+
+        def create_publisher(self, msg_type, topic, qos):
+            self.pubs.append(topic)
+            return types.SimpleNamespace(topic=topic)
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            sub = FakeSub(topic)
+            self.subs.append(sub)
+            return sub
+
+    class FakeExec:
+        def __init__(self, bucket):
+            self._bucket = bucket
+
+        def add_node(self, node):
+            self._bucket.append(node)
+
+    rclpy_mod = types.ModuleType("rclpy")
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = FakeNode
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=0)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=0)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=0, RELIABLE=1)
+    qos_mod.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    std_pkg = types.ModuleType("std_msgs")
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = object
+    std_pkg.msg = std_msg
+
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    ros2 = types.SimpleNamespace(
+        ctx_core="ctx42",
+        ctx_robot="ctx69",
+        executor_core=FakeExec(added_core),
+        executor_robot=FakeExec(added_robot),
+    )
+    plugin = HS.HeadServoPlugin({}, "ubuntu", ros2=ros2, state=FakeState())
+
+    plugin._open_ros("/actucore/navi/cmd")
+    assert len(added_robot) == 1 and added_robot[0].name == "t800_head_servo_pub"
+    assert len(added_core) == 1 and added_core[0].name == "t800_head_servo_sub"
+    first_sub = plugin._cmd_sub
+
+    # Second start reuses persistent nodes without re-adding them.
+    plugin._open_ros("/actucore/navi/head_cmd")
+    assert len(added_robot) == 1
+    assert len(added_core) == 1
+    assert first_sub.destroyed is True
+    assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
+
+
+def test_bidirectional_head_arbitration_in_bundle(monkeypatch):
+    rclpy_mod = types.ModuleType("rclpy")
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = None
+    bundle._head_command_lock = threading.RLock()
+
+    head_active = [True]
+    dispatched = []
+
+    class DummyPlugin:
+        def __init__(self, name, active_box=None):
+            self._name = name
+            self._active_box = active_box
+
+        def get_tool(self):
+            return {"name": self._name, "type": "actuator", "inputSchema": {"properties": {}}}
+
+        def motion_active(self):
+            return bool(self._active_box[0]) if self._active_box is not None else False
+
+        def dispatch(self, action, args):
+            dispatched.append((self._name, action))
+            return {"state": "ok"}
+
+    head_plugin = DummyPlugin("head", head_active)
+    loco_plugin = DummyPlugin("loco")
+    override_plugin = DummyPlugin("joint_override")
+
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True},
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=FakeState(),
+        conflict=bundle._head_motion_problem,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+
+    bundle._head_servo = servo
+    bundle._head_instances = {"head": head_plugin}
+    bundle._active_plugins = [head_plugin, loco_plugin, override_plugin, servo]
+
+    # 1) While head action is active, head_servo start is rejected.
+    blocked = bundle.dispatch("head_servo", {"action": "start"})
+    assert blocked["state"] == "error"
+    assert "head" in blocked["error"]
+    assert not servo.reserves_head()
+
+    # 2) Once head is idle, head_servo starts and blocks head-touching actions only.
+    head_active[0] = False
+    started = bundle.dispatch("head_servo", {"action": "start"})
+    assert started["state"] == "running"
+    assert servo.reserves_head()
+
+    denied_head = bundle.dispatch("head", {"action": "nod"})
+    assert denied_head["state"] == "error"
+    assert denied_head["owner"] == "head_servo"
+
+    denied_override_head = bundle.dispatch(
+        "joint_override", {"action": "command", "joint_indices": [23, 24]}
+    )
+    assert denied_override_head["state"] == "error"
+
+    # Non-head actions (loco, arm-only joint_override, head.status) remain allowed.
+    ok_loco = bundle.dispatch("loco", {"action": "move", "vx": 0.1})
+    assert ok_loco == {"state": "ok"}
+    ok_arm = bundle.dispatch(
+        "joint_override", {"action": "command", "joint_indices": [13, 14]}
+    )
+    assert ok_arm == {"state": "ok"}
+    ok_status = bundle.dispatch("head", {"action": "status"})
+    assert ok_status == {"state": "ok"}
+
+    # 3) Pausing head_servo releases reservation so head actions succeed again.
+    paused = bundle.dispatch("head_servo", {"action": "pause"})
+    assert paused["state"] == "paused"
+    assert not servo.reserves_head()
+    ok_nod = bundle.dispatch("head", {"action": "nod"})
+    assert ok_nod == {"state": "ok"}
+
+    servo.stop()
+
+
+def test_head_servo_start_blocked_while_motion_interrupt_settling(monkeypatch):
+    rclpy_mod = types.ModuleType("rclpy")
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+
+    class SettlingGroup:
+        def blocking_outputs(self):
+            return ["motion_recorder"]
+
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True},
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=FakeState(),
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = SettlingGroup()
+    bundle._head_command_lock = threading.RLock()
+    bundle._head_servo = servo
+    bundle._head_instances = {}
+    bundle._active_plugins = [servo]
+
+    # Starting or resuming head_servo is blocked while another motion output is settling.
+    blocked_start = bundle.dispatch("head_servo", {"action": "start"})
+    assert "error" in blocked_start
+    assert blocked_start["blocking_outputs"] == ["motion_recorder"]
+
+    blocked_resume = bundle.dispatch("head_servo", {"action": "resume"})
+    assert "error" in blocked_resume
+    assert blocked_resume["blocking_outputs"] == ["motion_recorder"]
+
+    # Safe stop/pause/info actions remain allowed while settling.
+    info = bundle.dispatch("head_servo", {"action": "info"})
+    assert info["state"] == "idle"
+    paused = bundle.dispatch("head_servo", {"action": "pause"})
+    assert paused["state"] == "idle"
+    stopped = bundle.dispatch("head_servo", {"action": "stop"})
+    assert stopped["state"] == "idle"
+
+
+def test_driver_metadata_config_and_dockerfile_include_head_servo():
+    assert "name: head_servo" in (DRIVER / "driver.yaml").read_text(encoding="utf-8")
+    assert "head_servo:" in (DRIVER / "config.yaml").read_text(encoding="utf-8")
+    assert "head_servo.py" in (DRIVER / "Dockerfile").read_text(encoding="utf-8")

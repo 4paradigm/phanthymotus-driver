@@ -1,0 +1,1129 @@
+"""EngineAI T800 head continuous angular velocity servo: domain 42 twist -> domain 69 /motion/joint_override_command.
+
+Consumes `motus.control/1` `twist` messages (e.g. from ActuCore `navi` in
+`rotate_to` mode) on domain 42 (`ctx_core`) and converts angular velocity
+`(wy, wz)` into bounded head joint position targets on domain 69 (`ctx_robot`):
+
+- `wy` (index 4): head pitch angular velocity, rad/s, down-positive
+  (matches T800 `J23_HEAD_PITCH` and `HeadActuatorPlugin` convention: up < 0, down > 0).
+- `wz` (index 5): head yaw angular velocity, rad/s, left-positive
+  (matches T800 `J24_HEAD_YAW` and `HeadActuatorPlugin` convention: left > 0, right < 0).
+- `vx`, `vy`, `vz`, `wx` are pinned to `[0, 0]` in the descriptor so `navi`
+  automatically disables linear translation and enables pitch + yaw following.
+
+No motion occurs on bundle startup; only MCP `action: "start"` subscribes.
+Hardware output requires T800 to be in `lower_body_balance` mode and releases
+head joint override (`weight=0.0`) on pause, stop, interrupt, or safety block.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import threading
+import time
+
+from common.control import ControlSink, parse_descriptor
+
+INPUT_TOPIC = "/actucore/navi/cmd"
+DEFAULT_OVERRIDE_TOPIC = "/motion/joint_override_command"
+
+HEAD_PITCH_INDEX = 23  # J23_HEAD_PITCH
+HEAD_YAW_INDEX = 24    # J24_HEAD_YAW
+HEAD_INDICES = (HEAD_PITCH_INDEX, HEAD_YAW_INDEX)
+
+WATCHDOG_MS = 500
+MAX_OBS_AGE_MS = 600
+STATUS_MAX_AGE_S = 2.0
+MAX_HZ = 30.0
+DEFAULT_HZ = 15.0
+
+# T800 head hardware limits (slightly inside HeadActuatorPlugin ±0.5 rad / ±1.0 rad).
+HARD_PITCH_MIN_DEG = -28.6
+HARD_PITCH_MAX_DEG = 28.6
+HARD_YAW_MIN_DEG = -57.0
+HARD_YAW_MAX_DEG = 57.0
+
+DEFAULT_PITCH_MIN_DEG = -25.0
+DEFAULT_PITCH_MAX_DEG = 25.0
+DEFAULT_YAW_MIN_DEG = -55.0
+DEFAULT_YAW_MAX_DEG = 55.0
+
+DEFAULT_MAX_WY = 0.6
+DEFAULT_MAX_WZ = 1.0
+MAX_WY_CEILING = 1.5
+MAX_WZ_CEILING = 2.0
+DEFAULT_ANGULAR_ACCEL = 3.0
+DEFAULT_MAX_LEAD_DEG = 8.0
+
+# Official T800 head PD gains matching config.yaml motion_recorder last two joints.
+DEFAULT_STIFFNESS = (100.0, 100.0)
+DEFAULT_DAMPING = (3.0, 3.0)
+REQUIRED_MOTION_STATE = "lower_body_balance"
+
+CONFIG_KEYS = (
+    "dry_run",
+    "max_wy",
+    "max_wz",
+    "pitch_min_deg",
+    "pitch_max_deg",
+    "yaw_min_deg",
+    "yaw_max_deg",
+    "max_lead_deg",
+)
+
+
+def _positive(value, name: str, ceiling: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"head_servo.{name} must be a positive finite number")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"head_servo.{name} must be a positive finite number")
+    if ceiling is not None and val > ceiling:
+        raise ValueError(f"head_servo.{name} must be <= {ceiling:g}")
+    return val
+
+
+def _finite_range(
+    low,
+    high,
+    hard_low: float,
+    hard_high: float,
+    name: str,
+) -> tuple[float, float]:
+    for val in (low, high):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"head_servo.{name} limits must be finite numbers")
+    lo, hi = float(low), float(high)
+    if lo >= hi:
+        raise ValueError(f"head_servo.{name}_min_deg must be < {name}_max_deg")
+    if lo < hard_low or hi > hard_high:
+        raise ValueError(
+            f"head_servo.{name} limits [{lo:g}, {hi:g}] exceed hardware [{hard_low:g}, {hard_high:g}]"
+        )
+    return lo, hi
+
+
+def _gain_pair(value, default: tuple[float, float], name: str) -> tuple[float, float]:
+    if value is None:
+        return default
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"head_servo.{name} must be a 2-element list for [pitch, yaw]")
+    out = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise TypeError(f"head_servo.{name} values must be finite non-negative numbers")
+        val = float(item)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"head_servo.{name} values must be finite non-negative numbers")
+        out.append(val)
+    return (out[0], out[1])
+
+
+def build_descriptor(
+    hz: float = DEFAULT_HZ,
+    max_wy: float = DEFAULT_MAX_WY,
+    max_wz: float = DEFAULT_MAX_WZ,
+    angular_acceleration: float = DEFAULT_ANGULAR_ACCEL,
+) -> dict:
+    """Build the `motus.control/1` descriptor advertised to `navi`."""
+    hz = _positive(hz, "expected_hz", MAX_HZ)
+    max_wy = _positive(max_wy, "max_wy", MAX_WY_CEILING)
+    max_wz = _positive(max_wz, "max_wz", MAX_WZ_CEILING)
+    accel = _positive(angular_acceleration, "angular_acceleration")
+    step = accel / hz
+    return {
+        "control_interface": "motus.control/1",
+        "mode": "twist",
+        "dof": 6,
+        "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
+        "frame": "head_link",
+        "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+        "limits": {
+            "lower": [0.0, 0.0, 0.0, 0.0, -max_wy, -max_wz],
+            "upper": [0.0, 0.0, 0.0, 0.0, max_wy, max_wz],
+            "min_magnitude": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "max_delta_per_step": [step, step, step, step, step, step],
+            "zero_immediate": True,
+        },
+        "groups": [
+            {
+                "name": "head",
+                "offset": 0,
+                "count": 6,
+                "unit": "rad/s",
+                "resource": "head",
+            }
+        ],
+        "rate": {
+            "max_hz": MAX_HZ,
+            "expected_hz": hz,
+            "watchdog_ms": WATCHDOG_MS,
+            "max_obs_age_ms": MAX_OBS_AGE_MS,
+        },
+        "force_torque": None,
+    }
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+class HeadServoPlugin:
+    """Continuous head pitch/yaw angular-velocity servo for EngineAI T800."""
+
+    PREFIX = "head_servo"
+
+    def __init__(
+        self,
+        config: dict,
+        namespace: str,
+        ros2,
+        state=None,
+        conflict=None,
+        on_activity=None,
+    ):
+        raw_cfg = dict(config or {})
+        if isinstance(raw_cfg.get("plugins"), dict):
+            plugin_cfg = dict(raw_cfg["plugins"].get("head_servo") or {})
+            topics_cfg = dict(raw_cfg.get("topics") or {})
+        else:
+            plugin_cfg = raw_cfg
+            topics_cfg = dict(raw_cfg.get("topics") or {})
+
+        self._cfg = plugin_cfg
+        self._override_topic = str(
+            topics_cfg.get("joint_override", DEFAULT_OVERRIDE_TOPIC)
+        )
+        self._ns = namespace
+        self._ros2 = ros2
+        self._state = state
+        self._conflict = conflict or (lambda: "")
+        self._on_activity = on_activity
+        self._interrupt_group = None
+        self._lock = threading.RLock()
+
+        self._hz = _positive(
+            self._cfg.get("expected_hz", DEFAULT_HZ),
+            "expected_hz",
+            MAX_HZ,
+        )
+        self._angular_accel = _positive(
+            self._cfg.get("angular_acceleration", DEFAULT_ANGULAR_ACCEL),
+            "angular_acceleration",
+        )
+        self._max_wy = _positive(
+            self._cfg.get("max_wy", DEFAULT_MAX_WY),
+            "max_wy",
+            MAX_WY_CEILING,
+        )
+        self._max_wz = _positive(
+            self._cfg.get("max_wz", DEFAULT_MAX_WZ),
+            "max_wz",
+            MAX_WZ_CEILING,
+        )
+        self._pitch_min_deg, self._pitch_max_deg = _finite_range(
+            self._cfg.get("pitch_min_deg", DEFAULT_PITCH_MIN_DEG),
+            self._cfg.get("pitch_max_deg", DEFAULT_PITCH_MAX_DEG),
+            HARD_PITCH_MIN_DEG,
+            HARD_PITCH_MAX_DEG,
+            "pitch",
+        )
+        self._yaw_min_deg, self._yaw_max_deg = _finite_range(
+            self._cfg.get("yaw_min_deg", DEFAULT_YAW_MIN_DEG),
+            self._cfg.get("yaw_max_deg", DEFAULT_YAW_MAX_DEG),
+            HARD_YAW_MIN_DEG,
+            HARD_YAW_MAX_DEG,
+            "yaw",
+        )
+        self._max_lead_deg = _positive(
+            self._cfg.get("max_lead_deg", DEFAULT_MAX_LEAD_DEG),
+            "max_lead_deg",
+            30.0,
+        )
+        self._stiffness = _gain_pair(
+            self._cfg.get("stiffness"),
+            DEFAULT_STIFFNESS,
+            "stiffness",
+        )
+        self._damping = _gain_pair(
+            self._cfg.get("damping"),
+            DEFAULT_DAMPING,
+            "damping",
+        )
+        dry_run = self._cfg.get("dry_run", True)
+        if not isinstance(dry_run, bool):
+            raise TypeError("head_servo.dry_run must be boolean")
+        self._dry_run = dry_run
+
+        self._descriptor = build_descriptor(
+            self._hz,
+            self._max_wy,
+            self._max_wz,
+            self._angular_accel,
+        )
+        self._parsed_descriptor = parse_descriptor(self._descriptor)
+
+        self._running = False
+        self._paused = False
+        self._override_active = False
+        self._release_failed = False
+        self._holding_state = ""
+        self._events: list[dict] = []
+        self._input_topic = ""
+        self._sink = None
+        self._sub_node = None
+        self._cmd_sub = None
+        self._pub_node = None
+        self._cmd_pub = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+
+        self._target_rad: dict[int, float] | None = None
+        self._last_apply_at: float | None = None
+        self._last_command: list[float] = [0.0] * 6
+        self._last: dict | None = None
+        self._last_error = ""
+        self._counts = {
+            "received": 0,
+            "accepted": 0,
+            "published": 0,
+            "dry_run_commands": 0,
+            "rejected": 0,
+            "dropped": 0,
+            "holds": 0,
+            "releases": 0,
+            "publish_errors": 0,
+        }
+
+    # ── interrupt group & tool schema ────────────────────────────────────────
+
+    def set_interrupt_group(self, group) -> None:
+        self._interrupt_group = group
+
+    def motion_active(self) -> bool:
+        """Fail-closed only if an override release failed; normal servo does not block speaker/loco."""
+        with self._lock:
+            return self._release_failed
+
+    def reserves_head(self) -> bool:
+        with self._lock:
+            return (self._running and not self._paused) or self._release_failed
+
+    def halt(self) -> None:
+        """Immediately pause head servo and release any active JointOverrideCommand."""
+        with self._lock:
+            if not self._running:
+                if self._override_active or self._release_failed:
+                    self._publish_release()
+                return
+            was_paused = self._paused
+            self._paused = True
+            self._holding_state = "paused"
+            self._hold(source="halt", release_override=True)
+            if not was_paused:
+                self._announce("paused", "motion interrupt")
+
+    def get_tool(self) -> dict:
+        tool = {
+            "name": "head_servo",
+            "type": "actuator",
+            "multiInstance": False,
+            "description": (
+                "众擎 T800 头部连续角速度伺服：接收 navi（rotate_to）的 twist 速度流，"
+                "按 wy（俯仰下正上负）和 wz（偏航左正右负）平滑积分驱动 J23/J24 头部跟踪目标；"
+                "真机输出需处于 lower_body_balance 模式，默认空跑（dry_run=true）。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "pause", "resume", "info", "config"],
+                    },
+                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
+                },
+                "x-resource": ["head"],
+                "x-is-dangerous": True,
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "pause"},
+                    "on_interrupt_all": {"action": "pause"},
+                },
+                "x-action-params": {
+                    "start": {
+                        "params": ["input_topic", *CONFIG_KEYS],
+                        "description": "应用配置并订阅速度话题，准备接收头部角速度指令",
+                    },
+                    "stop": {
+                        "params": [],
+                        "description": "停止头部伺服、释放头部覆盖并取消速度订阅",
+                    },
+                    "pause": {
+                        "params": [],
+                        "description": "暂停头部伺服并释放头部覆盖保持当前姿态",
+                    },
+                    "resume": {"params": [], "description": "恢复头部伺服"},
+                    "info": {
+                        "params": [],
+                        "description": "查看头部伺服状态、限位、模式与计数",
+                    },
+                    "config": {
+                        "params": list(CONFIG_KEYS),
+                        "description": "更新头部伺服参数（dry_run、角速度上限与软限位）",
+                    },
+                },
+            },
+            "topic_in": [
+                {
+                    "format": "control/velocity",
+                    "desc": "motus.control/1 twist 速度流（使用 wy 俯仰与 wz 偏航）",
+                }
+            ],
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": self._dry_run,
+                        "description": "空跑：照常接收、检查与计数，但不下发 /motion/joint_override_command。",
+                    },
+                    "max_wy": {
+                        "type": "number",
+                        "default": self._max_wy,
+                        "exclusiveMinimum": 0,
+                        "maximum": MAX_WY_CEILING,
+                        "description": "头部俯仰最大角速度（rad/s），默认 0.6。",
+                    },
+                    "max_wz": {
+                        "type": "number",
+                        "default": self._max_wz,
+                        "exclusiveMinimum": 0,
+                        "maximum": MAX_WZ_CEILING,
+                        "description": "头部偏航最大角速度（rad/s），默认 1.0。",
+                    },
+                    "pitch_min_deg": {
+                        "type": "number",
+                        "default": self._pitch_min_deg,
+                        "minimum": HARD_PITCH_MIN_DEG,
+                        "maximum": HARD_PITCH_MAX_DEG,
+                        "description": "俯仰软下限（度，负为抬头），硬件范围 [-28.6, 28.6]。",
+                    },
+                    "pitch_max_deg": {
+                        "type": "number",
+                        "default": self._pitch_max_deg,
+                        "minimum": HARD_PITCH_MIN_DEG,
+                        "maximum": HARD_PITCH_MAX_DEG,
+                        "description": "俯仰软上限（度，正为低头），硬件范围 [-28.6, 28.6]。",
+                    },
+                    "yaw_min_deg": {
+                        "type": "number",
+                        "default": self._yaw_min_deg,
+                        "minimum": HARD_YAW_MIN_DEG,
+                        "maximum": HARD_YAW_MAX_DEG,
+                        "description": "偏航软下限（度，负为右转），硬件范围 [-57, 57]。",
+                    },
+                    "yaw_max_deg": {
+                        "type": "number",
+                        "default": self._yaw_max_deg,
+                        "minimum": HARD_YAW_MIN_DEG,
+                        "maximum": HARD_YAW_MAX_DEG,
+                        "description": "偏航软上限（度，正为左转），硬件范围 [-57, 57]。",
+                    },
+                    "max_lead_deg": {
+                        "type": "number",
+                        "default": self._max_lead_deg,
+                        "exclusiveMinimum": 0,
+                        "maximum": 30.0,
+                        "description": "位置前瞻钳位上限（度），防止目标角超前实际角导致甩尾。",
+                    },
+                },
+            },
+        }
+        action_settings = copy.deepcopy(tool["configSchema"]["properties"])
+        for field in action_settings.values():
+            field.pop("default", None)
+        tool["inputSchema"]["properties"].update(action_settings)
+        return tool
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        """Bundle startup hook, intentionally inert (no subscription or motion)."""
+
+    def dispatch(self, action: str, args: dict):
+        args = args or {}
+        if action == "start":
+            return self._start(args)
+        if action == "stop":
+            return self.stop()
+        if action == "pause":
+            return self._pause()
+        if action == "resume":
+            return self._resume()
+        if action == "info":
+            return self._info()
+        if action == "config":
+            return self._config(args)
+        return None
+
+    def _apply_config(self, args: dict) -> str | None:
+        dry_run = args.get("dry_run", self._dry_run)
+        if not isinstance(dry_run, bool):
+            return "head_servo.dry_run must be boolean"
+        try:
+            max_wy = _positive(args.get("max_wy", self._max_wy), "max_wy", MAX_WY_CEILING)
+            max_wz = _positive(args.get("max_wz", self._max_wz), "max_wz", MAX_WZ_CEILING)
+            pitch_min, pitch_max = _finite_range(
+                args.get("pitch_min_deg", self._pitch_min_deg),
+                args.get("pitch_max_deg", self._pitch_max_deg),
+                HARD_PITCH_MIN_DEG,
+                HARD_PITCH_MAX_DEG,
+                "pitch",
+            )
+            yaw_min, yaw_max = _finite_range(
+                args.get("yaw_min_deg", self._yaw_min_deg),
+                args.get("yaw_max_deg", self._yaw_max_deg),
+                HARD_YAW_MIN_DEG,
+                HARD_YAW_MAX_DEG,
+                "yaw",
+            )
+            max_lead = _positive(
+                args.get("max_lead_deg", self._max_lead_deg),
+                "max_lead_deg",
+                30.0,
+            )
+            descriptor = build_descriptor(self._hz, max_wy, max_wz, self._angular_accel)
+            parsed = parse_descriptor(descriptor)
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+
+        # Release any active hardware override BEFORE switching back to dry_run.
+        if dry_run and not self._dry_run and self._override_active:
+            self._publish_release()
+
+        self._dry_run = dry_run
+        self._max_wy = max_wy
+        self._max_wz = max_wz
+        self._pitch_min_deg, self._pitch_max_deg = pitch_min, pitch_max
+        self._yaw_min_deg, self._yaw_max_deg = yaw_min, yaw_max
+        self._max_lead_deg = max_lead
+        self._descriptor = descriptor
+        self._parsed_descriptor = parsed
+        return None
+
+    def _config(self, args: dict) -> dict:
+        with self._lock:
+            err = self._apply_config(args)
+            if err:
+                return {"state": "error", "error": err}
+            if self._sink is not None:
+                try:
+                    self._sink.reconfigure(self._parsed_descriptor)
+                except ValueError as exc:
+                    return {"state": "error", "error": str(exc)}
+        return self._info()
+
+    def _start(self, args: dict) -> dict:
+        topic = (args.get("input_topic") or "").strip()
+        if not topic:
+            topics = args.get("input_topics")
+            if isinstance(topics, list) and topics:
+                topic = str(topics[0]).strip()
+        if not topic:
+            topic = INPUT_TOPIC
+
+        with self._lock:
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": "previous head_servo override release failed; retry stop or pause",
+                }
+            if self._running:
+                return {"state": "error", "error": "head_servo is already running"}
+            conflict = self._conflict()
+            if conflict:
+                return {"state": "error", "error": conflict}
+            err = self._apply_config(args)
+            if err:
+                return {"state": "error", "error": err}
+            try:
+                self._open_ros(topic)
+            except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+                self._close_ros()
+                return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
+            self._sink = ControlSink(
+                self._parsed_descriptor,
+                self._apply,
+                on_watchdog=self._hold,
+                on_abort=self._hold,
+            )
+            self._input_topic = topic
+            self._running = True
+            self._paused = False
+            self._holding_state = ""
+            self._target_rad = None
+            self._last_apply_at = None
+            self._last_command = [0.0] * 6
+            self._last = None
+            self._last_error = ""
+            self._start_watchdog()
+        print(f"[head_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
+        return self._info()
+
+    def stop(self) -> dict:
+        with self._lock:
+            if not self._running:
+                if self._override_active or self._release_failed:
+                    self._publish_release()
+                return {
+                    "state": "error" if self._release_failed else "idle",
+                    **({"error": self._last_error} if self._release_failed else {}),
+                }
+            self._running = False
+            self._paused = False
+            self._holding_state = ""
+            self._hold(source="stop", release_override=True)
+            self._sink = None
+            topic = self._input_topic
+            self._input_topic = ""
+            cmd_sub, self._cmd_sub = self._cmd_sub, None
+            self._watchdog_stop.set()
+            watchdog, self._watchdog_thread = self._watchdog_thread, None
+            release_failed = self._release_failed
+            last_error = self._last_error
+        # Tear down subscription and watchdog outside _lock; keep persistent
+        # domain-69/domain-42 nodes intact so executor spin threads are never disturbed.
+        self._destroy_subscription(cmd_sub)
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join(timeout=1.0)
+        print(f"[head_servo] stopped ({topic})", flush=True)
+        if release_failed:
+            return {"state": "error", "error": last_error}
+        return {"state": "idle"}
+
+    def _announce(self, event: str, reason: str = "") -> dict:
+        """Emit an unthrottled state-transition announcement (not per-command)."""
+        entry = {
+            "event": event,
+            "reason": reason,
+            "ts_ms": int(time.time() * 1000),
+        }
+        self._events.append(entry)
+        if len(self._events) > 32:
+            del self._events[:-32]
+        msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
+        print(msg, flush=True)
+        cb = self._on_activity
+        if cb is not None:
+            try:
+                cb(dict(entry))
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                print(f"[head_servo] activity callback error: {exc}", flush=True)
+        return entry
+
+    def _pause(self) -> dict:
+        with self._lock:
+            if not self._running:
+                if self._override_active or self._release_failed:
+                    self._publish_release()
+                return self._info()
+            was_paused = self._paused
+            self._paused = True
+            self._holding_state = "paused"
+            self._hold(source="pause", release_override=True)
+            if not was_paused:
+                self._announce("paused", "explicit pause")
+        return self._info()
+
+    def _resume(self) -> dict:
+        with self._lock:
+            if self._release_failed:
+                return {
+                    "state": "error",
+                    "error": "previous head_servo override release failed; retry stop or pause",
+                }
+            if not self._running:
+                return {"state": "idle", "message": "head_servo is not running"}
+            conflict = self._conflict()
+            if conflict:
+                return {"state": "error", "error": conflict}
+            was_paused = self._paused
+            self._paused = False
+            self._holding_state = ""
+            self._target_rad = None
+            self._last_apply_at = None
+            if was_paused:
+                self._announce("resumed_from_pause", "explicit resume")
+        return self._info()
+
+    def _read_head_snapshot(self) -> tuple[dict[int, float] | None, float | None, bool]:
+        """Read current J23/J24 angles and freshness from StatePlugin."""
+        if self._state is None:
+            return None, None, True
+        snap = self._state.dispatch("joints", {})
+        if not isinstance(snap, dict):
+            return None, None, True
+        positions = snap.get("positions")
+        age = snap.get("age_sec")
+        stale = bool(snap.get("stale", True))
+        if age is not None and isinstance(age, (int, float)) and math.isfinite(age):
+            age_val = float(age)
+            if age_val > STATUS_MAX_AGE_S:
+                stale = True
+        else:
+            age_val = None
+            stale = True
+        if not isinstance(positions, list) or len(positions) <= HEAD_YAW_INDEX:
+            return None, age_val, True
+        try:
+            pitch = float(positions[HEAD_PITCH_INDEX])
+            yaw = float(positions[HEAD_YAW_INDEX])
+        except (TypeError, ValueError):
+            return None, age_val, True
+        if not (math.isfinite(pitch) and math.isfinite(yaw)):
+            return None, age_val, True
+        return {HEAD_PITCH_INDEX: pitch, HEAD_YAW_INDEX: yaw}, age_val, stale
+
+    def _info(self) -> dict:
+        with self._lock:
+            state = (
+                "paused"
+                if self._running and self._paused
+                else "running"
+                if self._running
+                else "idle"
+            )
+            descriptor = copy.deepcopy(self._descriptor)
+            descriptor["dry_run"] = self._dry_run
+            actual, status_age, _ = self._read_head_snapshot()
+            actual_deg = (
+                {
+                    "pitch": round(math.degrees(actual[HEAD_PITCH_INDEX]), 2),
+                    "yaw": round(math.degrees(actual[HEAD_YAW_INDEX]), 2),
+                }
+                if actual is not None
+                else None
+            )
+            target_deg = (
+                {
+                    "pitch": round(math.degrees(self._target_rad[HEAD_PITCH_INDEX]), 2),
+                    "yaw": round(math.degrees(self._target_rad[HEAD_YAW_INDEX]), 2),
+                }
+                if self._target_rad is not None
+                else None
+            )
+            current_motion = ""
+            if self._state is not None and hasattr(self._state, "current_motion"):
+                current_motion, _ = self._state.current_motion()
+            return {
+                "state": state,
+                "input_topic": self._input_topic,
+                "dry_run": self._dry_run,
+                "control_interface": descriptor,
+                "required_motion_state": REQUIRED_MOTION_STATE,
+                "current_motion_state": current_motion or "unknown",
+                "override_active": self._override_active,
+                "release_failed": self._release_failed,
+                "limits_deg": {
+                    "pitch": [self._pitch_min_deg, self._pitch_max_deg],
+                    "yaw": [self._yaw_min_deg, self._yaw_max_deg],
+                    "max_lead": self._max_lead_deg,
+                },
+                "head_status_age_s": round(status_age, 3) if status_age is not None else None,
+                "actual_deg": actual_deg,
+                "target_deg": target_deg,
+                "last_command": list(self._last_command),
+                "last": copy.deepcopy(self._last),
+                "holding_state": self._holding_state,
+                "events": copy.deepcopy(self._events),
+                "counts": dict(self._counts),
+                # Never return top-level "error" from info(): main.py flags any
+                # truthy "error" field as MCP isError=True even when running.
+                "last_error": self._last_error,
+            }
+
+    # ── ROS 2 wiring ─────────────────────────────────────────────────────────
+
+    def _open_ros(self, topic: str) -> None:
+        from interface_protocol.msg import JointOverrideCommand
+        from rclpy.node import Node
+        from rclpy.qos import (
+            DurabilityPolicy,
+            HistoryPolicy,
+            QoSProfile,
+            ReliabilityPolicy,
+        )
+        from std_msgs.msg import String
+
+        cmd_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        reliable_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        # Persistent domain-69 node so executor_robot is never disturbed on stop.
+        if self._pub_node is None:
+            pub_node = Node("t800_head_servo_pub", context=self._ros2.ctx_robot)
+            cmd_pub = pub_node.create_publisher(
+                JointOverrideCommand, self._override_topic, reliable_qos
+            )
+            self._ros2.executor_robot.add_node(pub_node)
+            self._pub_node = pub_node
+            self._cmd_pub = cmd_pub
+
+        # Persistent domain-42 node; only the velocity subscription is cycled.
+        if self._sub_node is None:
+            sub_node = Node("t800_head_servo_sub", context=self._ros2.ctx_core)
+            self._ros2.executor_core.add_node(sub_node)
+            self._sub_node = sub_node
+        self._destroy_subscription(self._cmd_sub)
+        self._cmd_sub = self._sub_node.create_subscription(
+            String, topic, self._on_message, cmd_qos
+        )
+
+    def _close_ros(self) -> None:
+        cmd_sub, self._cmd_sub = self._cmd_sub, None
+        self._destroy_subscription(cmd_sub)
+
+    def _destroy_subscription(self, sub) -> None:
+        if sub is None:
+            return
+        if hasattr(sub, "destroy"):
+            try:
+                sub.destroy()
+            except (RuntimeError, OSError, AttributeError) as exc:
+                print(f"[head_servo] subscription destroy ignored: {exc}", flush=True)
+        elif self._sub_node is not None:
+            try:
+                self._sub_node.destroy_subscription(sub)
+            except (RuntimeError, OSError, AttributeError) as exc:
+                print(f"[head_servo] node destroy_subscription ignored: {exc}", flush=True)
+
+    def _start_watchdog(self) -> None:
+        self._watchdog_stop = threading.Event()
+        stop_ev = self._watchdog_stop
+
+        def _loop() -> None:
+            interval = WATCHDOG_MS / 2000.0
+            while not stop_ev.wait(interval):
+                self._tick()
+
+        thread = threading.Thread(
+            target=_loop, name="t800-head-servo-wd", daemon=True
+        )
+        self._watchdog_thread = thread
+        thread.start()
+
+    # ── callbacks & control execution ────────────────────────────────────────
+
+    def _on_message(self, message) -> None:
+        with self._lock:
+            sink = self._sink
+            if sink is None or not self._running or self._paused:
+                return
+            self._counts["received"] += 1
+            try:
+                payload = json.loads(message.data)
+            except (ValueError, TypeError) as exc:
+                self._counts["rejected"] += 1
+                self._last_error = f"invalid JSON: {exc}"
+                return
+            outcome = sink.submit(payload)
+            if outcome.applied:
+                self._counts["accepted"] += 1
+            elif outcome.verdict.value == "dropped":
+                self._counts["dropped"] += 1
+                self._last = {"verdict": "DROPPED", "reason": outcome.reason or ""}
+            else:
+                self._counts["rejected"] += 1
+                self._last = {
+                    "verdict": outcome.verdict.value.upper(),
+                    "reason": outcome.reason or "",
+                }
+                if outcome.reason:
+                    self._last_error = outcome.reason
+
+    def _tick(self) -> None:
+        with self._lock:
+            sink = self._sink
+            if sink is None or not self._running or self._paused:
+                return
+            sink.tick()
+
+    def _safety_check(self) -> tuple[str | None, dict[int, float] | None]:
+        if self._state is None:
+            return "head_servo state plugin is unavailable", None
+
+        motion, _ = self._state.current_motion()
+        if motion != REQUIRED_MOTION_STATE:
+            return (
+                f"head_servo requires {REQUIRED_MOTION_STATE} "
+                f"(current: {motion or 'unknown'})"
+            ), None
+
+        battery = self._state.dispatch("battery", {})
+        if isinstance(battery, dict) and not battery.get("stale", True):
+            if battery.get("enabled") is False:
+                return "head_servo blocked: robot power is disabled", None
+            if int(battery.get("error_code", 0) or 0) != 0:
+                return (
+                    f"head_servo blocked: power error_code={battery.get('error_code')}"
+                ), None
+
+        actual, _, stale = self._read_head_snapshot()
+        if actual is None or stale:
+            return "head_servo waiting for fresh /hardware/joint_state", None
+
+        faults = self._state.dispatch("fault_summary", {})
+        if isinstance(faults, dict) and not faults.get("source_stale", True):
+            head_set = set(HEAD_INDICES)
+            offline = sorted(head_set & set(faults.get("offline_joints", [])))
+            if offline:
+                return f"head_servo blocked: head joint offline ({offline})", None
+            disabled = sorted(head_set & set(faults.get("disabled_joints", [])))
+            if disabled:
+                return f"head_servo blocked: head joint disabled ({disabled})", None
+            errors = [
+                item
+                for item in faults.get("motor_errors", [])
+                if isinstance(item, dict) and item.get("joint_index") in head_set
+            ]
+            if errors:
+                return f"head_servo blocked: head motor fault ({errors})", None
+            hot = [
+                item
+                for item in faults.get("hot_motors", [])
+                if isinstance(item, dict) and item.get("joint_index") in head_set
+            ]
+            if hot:
+                return f"head_servo blocked: head motor over-temperature ({hot})", None
+
+        return None, actual
+
+    def _apply(self, values: list[float], _raw: dict | None = None) -> None:
+        """Convert validated 6-DOF twist `[0, 0, 0, 0, wy, wz]` into head override position."""
+        now = time.monotonic()
+        wy = float(values[4])
+        wz = float(values[5])
+        self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
+
+        if self._dry_run:
+            if self._holding_state == "watchdog_hold":
+                self._holding_state = ""
+                self._announce(
+                    "resumed_from_watchdog",
+                    "fresh command received after watchdog hold",
+                )
+            actual, _, stale = self._read_head_snapshot()
+            self._integrate_target(
+                wy, wz, now, actual=None if stale else actual, require_status=False
+            )
+            self._counts["dry_run_commands"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "DRY_RUN", "reason": ""}
+            return
+
+        err, actual = self._safety_check()
+        if err:
+            if self._override_active:
+                self._publish_release()
+            self._last_error = err
+            self._last = {"verdict": "BLOCKED", "reason": err}
+            self._counts["publish_errors"] += 1
+            return
+
+        target = self._integrate_target(wy, wz, now, actual=actual, require_status=True)
+        if target is None:
+            return
+
+        if self._holding_state == "watchdog_hold":
+            self._holding_state = ""
+            self._announce(
+                "resumed_from_watchdog",
+                "fresh command received after watchdog hold",
+            )
+
+        # Explicit zero anchors target to actual angle; avoid spamming identical holds.
+        if abs(wy) < 1e-6 and abs(wz) < 1e-6:
+            self._last_error = ""
+            self._last = {"verdict": "HOLD", "reason": "zero velocity"}
+            return
+
+        self._publish_head_override(
+            pitch_rad=target[HEAD_PITCH_INDEX],
+            yaw_rad=target[HEAD_YAW_INDEX],
+            wy=wy,
+            wz=wz,
+        )
+
+    def _integrate_target(
+        self,
+        wy: float,
+        wz: float,
+        now: float,
+        *,
+        actual: dict[int, float] | None,
+        require_status: bool,
+    ) -> dict[int, float] | None:
+        has_status = actual is not None
+        if require_status and not has_status:
+            return None
+
+        measured = (
+            dict(actual)
+            if has_status
+            else {HEAD_PITCH_INDEX: 0.0, HEAD_YAW_INDEX: 0.0}
+        )
+        if self._target_rad is None:
+            self._target_rad = dict(measured)
+
+        if abs(wy) < 1e-6 and abs(wz) < 1e-6:
+            # Explicit zero: anchor target to actual feedback (anti-windup).
+            if has_status:
+                self._target_rad[HEAD_PITCH_INDEX] = measured[HEAD_PITCH_INDEX]
+                self._target_rad[HEAD_YAW_INDEX] = measured[HEAD_YAW_INDEX]
+            self._last_apply_at = now
+            return self._target_rad
+
+        if self._last_apply_at is None:
+            dt = 1.0 / self._hz
+        else:
+            dt = _clamp(now - self._last_apply_at, 1.0 / (self._hz * 4.0), 0.25)
+        self._last_apply_at = now
+
+        pitch_min = math.radians(self._pitch_min_deg)
+        pitch_max = math.radians(self._pitch_max_deg)
+        yaw_min = math.radians(self._yaw_min_deg)
+        yaw_max = math.radians(self._yaw_max_deg)
+        max_lead = math.radians(self._max_lead_deg)
+
+        next_pitch = _clamp(
+            self._target_rad[HEAD_PITCH_INDEX] + wy * dt, pitch_min, pitch_max
+        )
+        next_yaw = _clamp(
+            self._target_rad[HEAD_YAW_INDEX] + wz * dt, yaw_min, yaw_max
+        )
+
+        if has_status:
+            next_pitch = _clamp(
+                next_pitch,
+                measured[HEAD_PITCH_INDEX] - max_lead,
+                measured[HEAD_PITCH_INDEX] + max_lead,
+            )
+            next_yaw = _clamp(
+                next_yaw,
+                measured[HEAD_YAW_INDEX] - max_lead,
+                measured[HEAD_YAW_INDEX] + max_lead,
+            )
+            next_pitch = _clamp(next_pitch, pitch_min, pitch_max)
+            next_yaw = _clamp(next_yaw, yaw_min, yaw_max)
+
+        self._target_rad[HEAD_PITCH_INDEX] = next_pitch
+        self._target_rad[HEAD_YAW_INDEX] = next_yaw
+        return self._target_rad
+
+    def _stamp_header(self, msg) -> None:
+        if self._pub_node is not None and hasattr(self._pub_node, "get_clock"):
+            msg.header.stamp = self._pub_node.get_clock().now().to_msg()
+
+    def _publish_head_override(
+        self,
+        *,
+        pitch_rad: float,
+        yaw_rad: float,
+        wy: float,
+        wz: float,
+    ) -> None:
+        if self._cmd_pub is None:
+            return
+        try:
+            from interface_protocol.msg import JointOverrideCommand
+
+            msg = JointOverrideCommand()
+            self._stamp_header(msg)
+            msg.weight = 1.0
+            msg.joint_indices = list(HEAD_INDICES)
+            msg.position = [float(pitch_rad), float(yaw_rad)]
+            msg.velocity = [float(wy), float(wz)]
+            msg.feed_forward_torque = [0.0, 0.0]
+            msg.torque = [0.0, 0.0]
+            msg.stiffness = list(self._stiffness)
+            msg.damping = list(self._damping)
+            self._cmd_pub.publish(msg)
+            self._override_active = True
+            self._release_failed = False
+            self._counts["published"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "APPLIED", "reason": ""}
+        except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+            self._counts["publish_errors"] += 1
+            self._last_error = f"publish failed: {exc}"
+            self._last = {"verdict": "ERROR", "reason": self._last_error}
+
+    def _publish_release(self) -> bool:
+        """Publish weight=0.0 to release head joint override."""
+        if self._cmd_pub is None:
+            self._override_active = False
+            self._release_failed = False
+            return True
+        try:
+            from interface_protocol.msg import JointOverrideCommand
+
+            actual, _, stale = self._read_head_snapshot()
+            if actual is not None and not stale:
+                pos = [actual[HEAD_PITCH_INDEX], actual[HEAD_YAW_INDEX]]
+            elif self._target_rad is not None:
+                pos = [
+                    self._target_rad[HEAD_PITCH_INDEX],
+                    self._target_rad[HEAD_YAW_INDEX],
+                ]
+            else:
+                pos = [0.0, 0.0]
+
+            msg = JointOverrideCommand()
+            self._stamp_header(msg)
+            msg.weight = 0.0
+            msg.joint_indices = list(HEAD_INDICES)
+            msg.position = pos
+            msg.velocity = [0.0, 0.0]
+            msg.feed_forward_torque = [0.0, 0.0]
+            msg.torque = [0.0, 0.0]
+            msg.stiffness = [0.0, 0.0]
+            msg.damping = [0.0, 0.0]
+            self._cmd_pub.publish(msg)
+            self._override_active = False
+            self._release_failed = False
+            self._counts["releases"] += 1
+            return True
+        except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
+            self._release_failed = True
+            self._counts["publish_errors"] += 1
+            self._last_error = f"override release failed: {exc}"
+            self._last = {"verdict": "ERROR", "reason": self._last_error}
+            return False
+
+    def _hold(self, source: str = "watchdog", *, release_override: bool = False) -> None:
+        """Watchdog / pause / stop / halt hold: anchor target and optionally release override."""
+        self._counts["holds"] += 1
+        self._last_command = [0.0] * 6
+        self._last_apply_at = None
+        actual, _, stale = self._read_head_snapshot()
+        if actual is not None and not stale:
+            self._target_rad = dict(actual)
+        if release_override and (self._override_active or self._release_failed):
+            self._publish_release()
+        if source == "watchdog" and self._running and not self._paused:
+            if self._holding_state != "watchdog_hold":
+                self._holding_state = "watchdog_hold"
+                self._announce("watchdog_hold", "command stream timeout or abort")
+        else:
+            self._target_rad = None
