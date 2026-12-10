@@ -225,8 +225,11 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                  "cancel_after_ms": CANCEL_AFTER_MS},
         "force_torque": None,
         # Measured static chassis half-width for the normal navigation posture.
+        # Tianyi's Slamtec base is rounded rather than a sharp square; declare
+        # turn_radius_m so in-place pivot checks do not inflate phantom corners.
         # Navi adds its own separate dynamic clearance margin.
         "footprint": {"half_width": FOOTPRINT_HALF_WIDTH_M,
+                      "turn_radius_m": 0.32,
                       "source": "measured"},
     }
     if response is not None:
