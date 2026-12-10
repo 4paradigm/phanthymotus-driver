@@ -327,6 +327,9 @@ class Worker:
 
     def charge(self, args):
         x, y, theta = args.get("x"), args.get("y"), args.get("theta")
+        coarse_max_distance = float(args.get("coarse_max_distance", 0.3))
+        if not _finite(coarse_max_distance) or not 0.01 <= coarse_max_distance <= 1.0:
+            raise ValueError("coarse_max_distance must be between 0.01 and 1.0 m")
         if not _finite(x, y, theta):
             raise ValueError("charge pose must contain finite x, y and theta")
         dock_type = args.get("dock_type")
@@ -344,7 +347,8 @@ class Worker:
                                  "cancel": threading.Event(),
                                  "done": threading.Event()}
         threading.Thread(target=self._run_charge,
-                         args=(job_id, pose, timeout, approach, avoidance, coarse_dock),
+                         args=(job_id, pose, timeout, approach, avoidance, coarse_dock,
+                               coarse_max_distance),
                          name="helios-home-charge", daemon=True).start()
         return {"job_id": job_id, "accepted": True, "avoidance": avoidance}
 
@@ -374,12 +378,13 @@ class Worker:
         return result
 
     async def _reverse_align(self, job, timeout, reverse_speed=0.12,
-                             max_duration=20.0, tick=0.05):
-        """Last-30cm closed-loop reverse, correcting from the rear point cloud.
+                             max_distance=0.3, max_duration=20.0, tick=0.05):
+        """Last-N-cm closed-loop reverse, correcting from the rear point cloud.
 
-        Uses SDK third-party speed control (20 Hz) so the chassis keeps its own
-        obstacle stopping active.  Stops as soon as the corridor leaves view or
-        the budget expires; the chassis then performs the final V-block dock.
+        Uses SDK third-party speed control (~20 Hz) so the chassis keeps its own
+        obstacle stopping active.  Hard-bounded by travelled distance so the
+        base can never reverse past the dock; on_dock/charge confirmation also
+        stops it.  The chassis then performs the final V-block dock.
         """
         from . import dock_align
         nav = self.nav
@@ -390,13 +395,31 @@ class Worker:
         if result:
             return {"state": "skipped", "reason": result}
         started = time.monotonic()
+        last = started
+        travelled = 0.0
         corrections = 0
+        reason = "corridor_lost"
         try:
             while time.monotonic() - started < max_duration:
                 if job["cancel"].is_set():
+                    reason = "cancelled"
+                    break
+                # Hard distance bound: integrate commanded speed over elapsed
+                # time so we never reverse further than max_distance.
+                if travelled >= max_distance:
+                    reason = "distance_reached"
+                    break
+                if self._on_dock():
+                    reason = "on_dock"
                     break
                 alignment = self._latest_alignment()
                 if alignment is None:
+                    reason = "corridor_lost"
+                    break
+                # Predict this tick's travel before commanding it, so the hard
+                # cap is never exceeded (not even by one tick of overshoot).
+                if travelled + abs(reverse_speed) * tick > max_distance:
+                    reason = "distance_reached"
                     break
                 omega = dock_align.reverse_correction(alignment)
                 twist = nav.Twist()
@@ -404,19 +427,38 @@ class Worker:
                 twist.angular.z = omega
                 sent = nav.async_send_third_expected_speed(twist)
                 if _task_error(sent, "VMR speed command"):
+                    reason = "speed_command_rejected"
                     break
                 corrections += 1
                 await asyncio.sleep(tick)
+                now = time.monotonic()
+                travelled += abs(reverse_speed) * (now - last)
+                last = now
         finally:
             try:
                 nav.async_close_third_speed_ctrl()
             except Exception:
                 pass
         return {"state": "completed", "corrections": corrections,
+                "distance_m": round(travelled, 3), "reason": reason,
                 "duration_s": round(time.monotonic() - started, 2)}
 
+    def _on_dock(self):
+        """True when VMR reports charge-arrive (best-effort stop signal)."""
+        sensor = getattr(self, "_sensor_module", None)
+        if sensor is None:
+            try:
+                import sensor as sensor_module
+                sensor = self._sensor_module = sensor_module
+            except Exception:
+                return False
+        try:
+            return bool(sensor.get_charge_arrive())
+        except Exception:
+            return False
+
     async def _charge_async(self, job_id, pose, timeout, approach=True,
-                            avoidance=None, coarse_dock=True):
+                            avoidance=None, coarse_dock=True, coarse_max_distance=0.3):
         with self.jobs_lock:
             job = self.jobs.get(job_id)
         if job is None:
@@ -427,7 +469,8 @@ class Worker:
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             if coarse_dock and self.point_cloud is not None:
-                coarse = await self._reverse_align(job, min(timeout, 30.0))
+                coarse = await self._reverse_align(job, min(timeout, 30.0),
+                                                   max_distance=coarse_max_distance)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
         handle = self.robot_task.async_charge_task(pose)
@@ -465,10 +508,11 @@ class Worker:
         return result
 
     def _run_charge(self, job_id, pose, timeout, approach=True, avoidance=None,
-                    coarse_dock=True):
+                    coarse_dock=True, coarse_max_distance=0.3):
         try:
             result = asyncio.run(self._charge_async(job_id, pose, timeout,
-                                                    approach, avoidance, coarse_dock))
+                                                    approach, avoidance, coarse_dock,
+                                                    coarse_max_distance))
             self._emit({"event": "charge_done", "job_id": job_id,
                         "ok": True, "result": _jsonable(result)})
         except Exception as exc:

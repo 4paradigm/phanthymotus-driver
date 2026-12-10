@@ -20,6 +20,7 @@ navigate_approach: true       # 先用 nav.async_NavigateTo 自由导航避障�
 nav_stop_dist_m: 0.35         # 停障距离，VMR 运行时生效
 nav_slow_dist_m: 0.8          # 减速距离，-1 表示不启用
 coarse_dock: true             # 最后30cm用车尾点云做粗对齐，再交给底盘对正
+coarse_max_distance_m: 0.3    # 粗对齐最多倒车距离，硬上限，防止冲过充电桩
 undock_distance_m: 0.4
 undock_angle_deg: 180
 ros_namespace: rokae_helios

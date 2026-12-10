@@ -63,6 +63,7 @@ class HomeCard:
         self.slow_dist = config.get("nav_slow_dist_m")
         self.approach_first = bool(config.get("navigate_approach", True))
         self.coarse_dock = bool(config.get("coarse_dock", True))
+        self.coarse_max_distance = float(config.get("coarse_max_distance_m", 0.3))
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
@@ -406,6 +407,7 @@ class HomeCard:
                 dock_type=dock_type, timeout=int(timeout),
                 stop_dist=self.stop_dist, slow_dist=self.slow_dist,
                 approach=self.approach_first, coarse_dock=self.coarse_dock,
+                coarse_max_distance=self.coarse_max_distance,
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id

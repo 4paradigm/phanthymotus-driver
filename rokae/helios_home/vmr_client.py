@@ -244,9 +244,11 @@ class VmrClient:
         return self._request("relay", {"state": bool(state)})
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
-               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True):
+               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
+               coarse_max_distance=0.3):
         args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout,
-                "approach": bool(approach), "coarse_dock": bool(coarse_dock)}
+                "approach": bool(approach), "coarse_dock": bool(coarse_dock),
+                "coarse_max_distance": float(coarse_max_distance)}
         if dock_type is not None:
             args["dock_type"] = int(dock_type)
         if stop_dist is not None:

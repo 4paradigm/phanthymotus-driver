@@ -81,10 +81,12 @@ class FakeClient:
         }
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
-               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True):
+               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
+               coarse_max_distance=0.3):
         self.charged = (x, y, theta, dock_type, timeout)
         self.avoidance = (stop_dist, slow_dist, approach)
         self.coarse_dock = coarse_dock
+        self.coarse_max_distance = coarse_max_distance
         return self.job
 
     def cancel(self, job_id):
@@ -699,6 +701,73 @@ def test_worker_rejects_locations_without_timestamp():
         "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
         "status": 0, "timestamp_ns": 12345})())
     assert worker.latest["x"] == 1.0
+
+
+def test_reverse_align_hard_distance_bound(monkeypatch):
+    """Hardware-free proof that coarse reverse cannot exceed the distance cap."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": {"alignment": {
+        "lateral": 0.0, "heading_error": 0.0,
+    }, "received_at": __import__("time").monotonic()}}
+    worker.sensors_lock = threading.Lock()
+    worker._on_dock = lambda: False
+    # Simulate a live point cloud that keeps refreshing the alignment timestamp.
+    def keep_fresh():
+        with worker.sensors_lock:
+            worker.sensors["point_cloud"]["received_at"] = __import__("time").monotonic()
+    worker._latest_alignment = lambda max_age_s=0.5: (keep_fresh(),
+        worker.sensors["point_cloud"]["alignment"])[1]
+    job = {"cancel": threading.Event()}
+
+    # 0.2 m at 0.12 m/s; with a long time budget it must stop at the cap.
+    result = asyncio.run(worker._reverse_align(
+        job, 10.0, reverse_speed=0.12, max_distance=0.2,
+        max_duration=10.0, tick=0.01))
+    assert result["reason"] == "distance_reached"
+    assert result["distance_m"] <= 0.2 + 1e-6
+    # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
+    assert result["duration_s"] < 3.0
+    assert worker.nav.commands and all(v < 0 for v in worker.nav.commands)
+
+
+def test_charge_rejects_bad_coarse_distance():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        pass
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    with pytest.raises(ValueError, match="coarse_max_distance"):
+        worker.charge({"x": 0, "y": 0, "theta": 0, "coarse_max_distance": 5.0})
 
 
 def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
