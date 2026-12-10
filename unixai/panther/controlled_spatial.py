@@ -435,17 +435,26 @@ class StraightNavigator:
     def _zero(phase, reason, terminal=False):
         return StraightMotion(0.0, 0.0, phase, reason, terminal)
 
-    def start(self, plan, now=None, pass_through=False):
+    def start(self, plan, now=None, pass_through=False, start_blocked=False):
         now = time.monotonic() if now is None else float(now)
         self.plan = plan
         self.pass_through = bool(pass_through)
-        self.phase = "drive" if self.pass_through else "turn_to_travel"
+        initial_probe = bool(
+            start_blocked and self.settings["obstacle_probe_enabled"])
+        self.phase = (
+            "wait_for_clear"
+            if initial_probe
+            else "drive" if self.pass_through else "turn_to_travel"
+        )
         self.deadline = now + self.timeout_s
         self.clear_since = None
         self.failed_reason = ""
         self.final_settle_since = None
         self._reset_tracking_filter()
-        self.blocked_since = None
+        self.blocked_since = (
+            now - self.settings["obstacle_probe_after_s"]
+            if initial_probe else None
+        )
         self.obstacle_probe_attempts = 0
         self.probe_sides_tried = set()
         self.probe_side = ""
@@ -455,6 +464,11 @@ class StraightNavigator:
         self.probe_hold_distance_used = 0.0
         self.cross_track_retries = 0
         self._reset_motion_progress()
+        if initial_probe:
+            return self._zero(
+                self.phase,
+                "start is blocked; selecting the clearer side for a recovery probe",
+            )
         return self._zero(self.phase, "turning to the straight-line heading")
 
     def cancel(self):
@@ -1599,7 +1613,7 @@ class ControlledSpatialPlugin:
             self._stop_straight_cmd()
             time.sleep(0.05)
 
-    def _start_straight_executor(self, target, plan):
+    def _start_straight_executor(self, target, plan, initial_probe=False):
         """Start the internal straight executor without exposing a new tool action."""
         if self.node is None:
             raise RuntimeError('Start controlled_spatial before straight navigation')
@@ -1626,6 +1640,7 @@ class ControlledSpatialPlugin:
                 'cancel_event': cancel_event,
                 'navigator': navigator,
                 'plan': plan,
+                'initial_probe': bool(initial_probe),
             }
             thread = threading.Thread(
                 target=self._run_straight_nav,
@@ -1714,16 +1729,22 @@ class ControlledSpatialPlugin:
 
     def _run_straight_nav(self, nav, plan):
         """Run one turn-drive-turn navigation and publish its terminal result."""
-        status, message = self._execute_straight_segment(nav, plan)
+        status, message = self._execute_straight_segment(
+            nav, plan, initial_probe=nav.get('initial_probe', False))
         if self.nav is nav:
             self._finish(nav, status, message)
 
-    def _execute_straight_segment(self, nav, plan, pass_through=False):
+    def _execute_straight_segment(
+            self, nav, plan, pass_through=False, initial_probe=False):
         """Run one straight segment without publishing an action completion."""
         navigator = nav['navigator']
         period = 1.0 / self.straight_settings['command_rate_hz']
         try:
-            navigator.start(plan, pass_through=pass_through)
+            navigator.start(
+                plan,
+                pass_through=pass_through,
+                start_blocked=initial_probe,
+            )
             while True:
                 with self.lock:
                     current = self.nav is nav
@@ -3177,28 +3198,45 @@ class ControlledSpatialPlugin:
         plan = build_straight_plan(start, target)
         check = self._straight_clear(start, target)
         allow_initial_probe = False
-        if (check.get('reason') == 'blocked_or_unknown'
-                and self.straight_settings['obstacle_probe_enabled']
-                and all(key in check for key in ('x', 'y'))):
-            try:
-                blocked_distance = math.hypot(
-                    float(check['x']) - float(start['x']),
-                    float(check['y']) - float(start['y']),
-                )
-            except (TypeError, ValueError, OverflowError):
-                blocked_distance = float("inf")
+        start_blocked_probe = False
+        reason = check.get('reason')
+        probe_candidate = (
+            reason == 'start_blocked'
+            or (
+                reason == 'blocked_or_unknown'
+                and all(key in check for key in ('x', 'y'))
+            )
+        )
+        if probe_candidate and self.straight_settings['obstacle_probe_enabled']:
+            if reason == 'start_blocked':
+                blocked_distance = 0.0
+            else:
+                try:
+                    blocked_distance = math.hypot(
+                        float(check['x']) - float(start['x']),
+                        float(check['y']) - float(start['y']),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    blocked_distance = float("inf")
             if blocked_distance <= self.straight_settings['obstacle_lookahead_m']:
                 rotation_clear, rotation_reason = self._rotation_clear()
                 allow_initial_probe = rotation_clear
+                start_blocked_probe = bool(
+                    rotation_clear and reason == 'start_blocked')
                 check = dict(check)
                 check['probe_start_rotation_clear'] = rotation_clear
                 check['probe_start_rotation_reason'] = rotation_reason
         if check['clear'] or allow_initial_probe:
-            result = self._start_straight_executor(target, plan)
+            if start_blocked_probe:
+                result = self._start_straight_executor(
+                    target, plan, initial_probe=True)
+            else:
+                result = self._start_straight_executor(target, plan)
             result.update(
                 mode='straight',
                 straight_check=check,
                 recovery_pending=bool(allow_initial_probe),
+                recovery_starts_before_motion=start_blocked_probe,
                 plan={
                     'distance_m': round(plan.distance_m, 3),
                     'travel_yaw': plan.travel_yaw,

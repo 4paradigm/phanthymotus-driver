@@ -1423,6 +1423,44 @@ class StraightPlanTests(unittest.TestCase):
         self.assertTrue(started)
         self.assertEqual(navigator.probe_side, "right")
 
+    def test_start_blocked_probe_turns_before_any_forward_motion(self):
+        settings = MODULE.straight_nav_settings({
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plan = MODULE.build_straight_plan(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+        )
+        navigator = MODULE.StraightNavigator(settings, timeout_s=60)
+        navigator.start(plan, now=0.0, start_blocked=True)
+        probe_started = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0,
+            costmap_age_s=0.0,
+            rotation_clear=True,
+            segment_clear=False,
+            probe_left_clear=True,
+            probe_right_clear=True,
+            probe_left_clearance_m=0.60,
+            probe_right_clearance_m=1.00,
+            now=0.0,
+        )
+        self.assertEqual(probe_started.phase, "probe_turn")
+        self.assertEqual(probe_started.linear_x, 0.0)
+        self.assertEqual(navigator.probe_side, "right")
+        self.assertEqual(navigator.obstacle_probe_attempts, 1)
+        turning = navigator.tick(
+            {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            pose_age_s=0.0,
+            costmap_age_s=0.0,
+            rotation_clear=True,
+            segment_clear=False,
+            now=0.1,
+        )
+        self.assertEqual(turning.phase, "probe_turn")
+        self.assertEqual(turning.linear_x, 0.0)
+        self.assertNotEqual(turning.angular_z, 0.0)
+
     def test_probe_hold_does_not_rejoin_when_target_corridor_is_blocked(self):
         settings = MODULE.straight_nav_settings({
             "straight_nav_obstacle_probe_enabled": True,
@@ -2570,6 +2608,66 @@ class StraightPlanTests(unittest.TestCase):
             "clear": False, "reason": "start_blocked", "cost": 99,
         }
         plugin._navigate_owned = lambda target: self.fail("Nav2 fallback must not run")
+        with self.assertRaises(RuntimeError):
+            plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+
+    def test_straight_mode_starts_initial_probe_when_start_is_blocked(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False,
+            "reason": "start_blocked",
+            "x": 0.0,
+            "y": 0.0,
+            "cost": 99,
+        }
+        plugin._rotation_clear = lambda: (True, "rotation footprint is clear")
+        starts = []
+
+        def start_straight(target, plan, initial_probe=False):
+            starts.append(initial_probe)
+            return {"status": "accepted", "path": "straight"}
+
+        plugin._start_straight_executor = start_straight
+        plugin._navigate_owned = lambda target: self.fail("Nav2 must not run")
+        result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
+        self.assertEqual(starts, [True])
+        self.assertTrue(result["recovery_pending"])
+        self.assertTrue(result["recovery_starts_before_motion"])
+        self.assertTrue(result["straight_check"]["probe_start_rotation_clear"])
+
+    def test_straight_mode_start_probe_requires_clear_rotation_sweep(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False,
+            "reason": "start_blocked",
+            "x": 0.0,
+            "y": 0.0,
+            "cost": 99,
+        }
+        plugin._rotation_clear = lambda: (
+            False, "rotation footprint is blocked")
+        plugin._start_straight_executor = lambda *args, **kwargs: self.fail(
+            "An unsafe rotation must not start")
         with self.assertRaises(RuntimeError):
             plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
 
