@@ -1,18 +1,14 @@
-import importlib.util
 import sys
-from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("q1_native_tts", Path(__file__).parents[1] / "tts.py")
-tts = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tts)
+from primebot.q1_native_tts import tts
 
 
 @pytest.mark.parametrize("action,args,status,success,volume,error", [
-    ("speak", {"text": "Hi"}, 0, True, 0, None),
+    ("speak", {"text": "Hi", "voice": "0"}, 0, True, 0, None),
     ("speak", {"text": "Hi"}, 0, False, 0, "vendor_rejected"),
     ("speak", {"text": "Hi"}, 2, True, 0, "inconsistent_vendor_response"),
     ("speak", {"text": "Hi"}, 0, True, 0, "service_unavailable"),

@@ -47,23 +47,20 @@ class NativeTtsCard:
                 self.node = None
 
     def dispatch(self, action, args):
-        if action == "start":
-            self.start()
-            return {"state": "ready"}
-        if action == "stop":
-            self.stop()
-            return {"state": "idle"}
-        if action not in SERVICES:
-            return None
+        lifecycle = {"start": (self.start, "ready"), "stop": (self.stop, "idle")}
+        if action in lifecycle:
+            transition, state = lifecycle[action]
+            transition()
+            return {"state": state}
         if action == "speak" and (not isinstance(args.get("text"), str) or not args["text"].strip()):
             raise ValueError("text must be a non-empty string")
         volume = args.get("volume")
         if action == "set_volume" and (type(volume) is not int or not 0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
         try:
-            return self._call(action, args)
+            return self._call(action, args) if action in SERVICES else None
         except Exception as exc:
-            return failure("sdk_error", type(exc).__name__ + ": " + str(exc), action)
+            return failure("sdk_error", str(exc), action)
 
     def _call(self, action, args):
         with self._lock:
@@ -71,8 +68,7 @@ class NativeTtsCard:
                 return failure("stopped", "Start this card before calling it", action, execution_uncertain=False)
             client = self._clients[action]
             if not client.wait_for_service(timeout_sec=5):
-                return failure("service_unavailable", "Q1 vendor service was not discovered", action,
-                               execution_uncertain=False)
+                return failure("service_unavailable", "Q1 service not found", action, execution_uncertain=False)
             request, stamp = self._kinds[action].Request(), self.node.get_clock().now().to_msg()
             if action == "speak":
                 request.header.header.stamp, req = stamp, request.tts_req
@@ -80,8 +76,8 @@ class NativeTtsCard:
                 req.domain, req.trace_id, req.is_interrupted = "motus_q1_native_tts", "q1-tts-" + uuid.uuid4().hex, False
             else:
                 request.request.header.stamp = stamp
-                if action == "set_volume":
-                    request.audio_volume = args["volume"]
+            if action == "set_volume":
+                request.audio_volume = args["volume"]
             future = client.call_async(request)
             done = threading.Event()
             future.add_done_callback(lambda _: done.set())
