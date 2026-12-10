@@ -1,10 +1,14 @@
+import json
 import math
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
 import zlib
 from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 
 import pytest
@@ -29,11 +33,81 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     assert list(template) == ["rokae-helios"]
     svc = template["rokae-helios"]
     assert svc["container_name"] == "embodied-rokae-helios"
-    assert set(svc["volumes"]) == {
+    assert {mount for mount in svc["volumes"] if isinstance(mount, str)} == {
         "/dev:/dev:ro", "/run/udev:/run/udev:ro",
         "/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro",
     }
+    read_only_binds = {mount["target"]: mount for mount in svc["volumes"] if isinstance(mount, dict)}
+    assert set(read_only_binds) == {
+        "/run/helios-core-ca/cert.pem", "/opt/helios-inex-sdk", "/opt/helios-inex-config",
+    }
+    assert all(mount["type"] == "bind" and mount["read_only"] is True
+               for mount in read_only_binds.values())
+    # The vendor artefacts are optional: a missing bind source must not stop
+    # the container, or joints, cameras, depth and odometry go down with the
+    # arm. Both are directories, so Docker cannot materialise a missing path as
+    # a directory standing where the vendor's own file belongs. The Core
+    # certificate stays required -- Agent Core writes it on this same host.
+    assert read_only_binds["/opt/helios-inex-sdk"]["bind"]["create_host_path"] is True
+    assert read_only_binds["/opt/helios-inex-config"]["bind"]["create_host_path"] is True
+    assert read_only_binds["/run/helios-core-ca/cert.pem"]["bind"]["create_host_path"] is False
     assert not svc.get("privileged")
+
+
+def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, monkeypatch):
+    standalone = shutil.which("docker-compose")
+    compose = [standalone] if standalone else ["docker", "compose"]
+    if not shutil.which(compose[0]) or subprocess.run(
+        [*compose, "version"], capture_output=True, timeout=10
+    ).returncode:
+        pytest.skip("Docker Compose is required to resolve the deployment override")
+
+    deploy = DRIVER / "deploy"
+    fragment = (deploy / "service.yml").read_text(encoding="utf-8")
+    base = "services:\n" + indent(fragment.replace("__IMAGE__", "helios:compose-test"), "  ")
+    config = [*compose, "-p", "helios-compose-test", "-f", "-"]
+
+    artifact_targets = {
+        "HELIOS_CORE_CA_FILE": "/run/helios-core-ca/cert.pem",
+        "HELIOS_INEX_SDK_DIR": "/opt/helios-inex-sdk",
+        "HELIOS_INEX_CONFIG_DIR": "/opt/helios-inex-config",
+    }
+    expected_sources = {}
+    for variable, target in artifact_targets.items():
+        source = str((tmp_path / variable).resolve())
+        monkeypatch.setenv(variable, source)
+        expected_sources[target] = source
+
+    def resolve(compose_yaml, *overrides):
+        result = subprocess.run(
+            [*config, *overrides, "config", "--format", "json"],
+            input=compose_yaml, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["services"]["rokae-helios"]
+
+    monkeypatch.delenv("HELIOS_JOINT_MOVE_ENABLED", raising=False)
+    defaults = resolve(base)
+    assert defaults["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "1"
+    default_sources = {mount["target"]: mount["source"] for mount in defaults["volumes"]}
+    assert set(artifact_targets.values()) <= default_sources.keys()
+    assert {target: default_sources[target] for target in artifact_targets.values()} == expected_sources
+
+    monkeypatch.setenv("HELIOS_JOINT_MOVE_ENABLED", "1")
+    base_without_logging = yaml.safe_load(base)
+    del base_without_logging["services"]["rokae-helios"]["logging"]
+    disabled = resolve(yaml.safe_dump(base_without_logging), "-f", str(deploy / "compose.no-arm-motion.yml"))
+    assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
+    assert {mount["target"] for mount in disabled["volumes"]} == {
+        "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
+    }
+    assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
+    assert defaults["environment"]["AGENT_CORE_URL"] == "https://127.0.0.1:15678"
+    # `check_hostname` is off for Core's SAN-less certificate, so the callback
+    # needs no host alias to resolve.
+    assert "extra_hosts" not in defaults
+    assert disabled["device_cgroup_rules"] == defaults["device_cgroup_rules"]
+    assert disabled["logging"] == {"driver": "local", "options": {"max-size": "10m", "max-file": "3"}}
 
 
 def test_depth_encodes_millimetres_and_preserves_invalid_pixels():

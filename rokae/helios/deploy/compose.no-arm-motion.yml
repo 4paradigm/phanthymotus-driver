@@ -1,0 +1,15 @@
+# Apply after the Helios service file with Docker Compose v2.24.4 or newer.
+services:
+  rokae-helios:
+    environment:
+      HELIOS_JOINT_MOVE_ENABLED: "0"
+    # Replace the volume list so Compose does not create the arm-specific binds.
+    volumes: !override
+      - /dev:/dev:ro
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+      - /run/udev:/run/udev:ro
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -2610,6 +2610,11 @@ def _camera_subprocess(namespace: str):
             except Exception as _e:
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
+    from camera_specs import CaptureClock
+    import zlib as _zlib
+
+    color_clock, depth_clock = CaptureClock("color"), CaptureClock("depth")
+    optical_frame_id = f"{namespace}_rgb_optical"
     frame_count = 0
     t_start = _time.monotonic()
     try:
@@ -2620,32 +2625,46 @@ def _camera_subprocess(namespace: str):
             _rclpy.spin_once(node, timeout_sec=0)
             t0 = _time.monotonic()
             source_frames = pipeline.wait_for_frames(timeout_ms=1000)
+            received_ns = _time.time_ns()
             t_wait = _time.monotonic() - t0
 
             frames = align_to_color.process(source_frames)
+            t_enc = None
 
             color_frame = frames.get_color_frame()
+            color_reason = depth_reason = None
             if color_frame:
-                color_image = _np.asanyarray(color_frame.get_data())
-                t1 = _time.monotonic()
-                jpeg_bytes = encode_jpeg(color_image)
-                t_enc = _time.monotonic() - t1
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "jpeg"
-                msg.data = array('B', jpeg_bytes)
-                color_pub.publish(msg)
+                color_stamp_ns, color_reason = color_clock.map(color_frame, received_ns)
+                if color_stamp_ns is not None:
+                    color_image = _np.asanyarray(color_frame.get_data())
+                    t1 = _time.monotonic()
+                    jpeg_bytes = encode_jpeg(color_image)
+                    t_enc = _time.monotonic() - t1
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = color_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = color_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "jpeg"
+                    msg.data = array('B', jpeg_bytes)
+                    color_pub.publish(msg)
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
-                depth_image = _np.asanyarray(depth_frame.get_data())
-                import zlib as _zlib
-                compressed = _zlib.compress(depth_image.tobytes(), 1)
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "16UC1; compressedDepth zlib"
-                msg.data = array('B', compressed)
-                depth_pub.publish(msg)
+                # Both streams come out of one frameset: anchoring depth on its
+                # own first frame would replace their real skew with a constant
+                # bias between the two published topics.
+                depth_clock.adopt_offset(color_clock)
+                depth_stamp_ns, depth_reason = depth_clock.map(depth_frame, received_ns)
+                if depth_stamp_ns is not None:
+                    depth_image = _np.asanyarray(depth_frame.get_data())
+                    compressed = _zlib.compress(depth_image.tobytes(), 1)
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = depth_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = depth_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "16UC1; compressedDepth zlib"
+                    msg.data = array('B', compressed)
+                    depth_pub.publish(msg)
 
             if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
                 try:
@@ -2659,12 +2678,26 @@ def _camera_subprocess(namespace: str):
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
+            # A dropped frame means that topic published nothing at all, so
+            # it has to be visible. Throttled like the raw branch above: the
+            # loop runs at 30 Hz and a persistent fault must not become 30
+            # log records a second.
+            for clock, reason in ((color_clock, color_reason), (depth_clock, depth_reason)):
+                if reason and (clock.dropped == 1 or clock.dropped % 100 == 0):
+                    print(f"[camera_subprocess] dropped {clock.name} frame "
+                          f"(drop #{clock.dropped}, {clock.re_anchors} clock re-anchors): "
+                          f"{reason}", flush=True)
+
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
                 elapsed = _time.monotonic() - t_start
                 fps = frame_count / elapsed
-                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, last: wait={t_wait*1000:.1f}ms enc={t_enc*1000:.1f}ms", flush=True)
+                enc_text = f"{t_enc*1000:.1f}ms" if t_enc is not None else "skipped"
+                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, "
+                      f"last: wait={t_wait*1000:.1f}ms enc={enc_text}, "
+                      f"clock drops color={color_clock.dropped}/{color_clock.re_anchors} "
+                      f"depth={depth_clock.dropped}/{depth_clock.re_anchors}", flush=True)
 
             _time.sleep(0.001)  # yield CPU
     except Exception as e:
@@ -2744,6 +2777,12 @@ class CameraPlugin:
         # fallback — the declaration has to be answerable before the camera runs.
         self._intrinsics: dict = {}
         self._intrinsics_lock = threading.Lock()
+        calibration = plugin_config.get("calibration") if isinstance(plugin_config, dict) else None
+        self._mount_config = (
+            calibration.get("camera_to_body") if isinstance(calibration, dict) else None
+        )
+        self._body_frame = os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._mount_epoch = uuid.uuid4().hex
 
     def _camera_info(self, tool_name: str, topic: str, fmt: str) -> list:
         """This port's optics — `motus.camera/1`, see `camera_specs.py`.
@@ -2758,7 +2797,13 @@ class CameraPlugin:
         with self._intrinsics_lock:
             intrinsics = dict(self._intrinsics)
         try:
-            return declare(tool_name, topic, fmt, intrinsics)
+            return declare(
+                tool_name, topic, fmt, intrinsics,
+                namespace=self._namespace,
+                mount_config=self._mount_config,
+                body_frame=self._body_frame,
+                epoch=self._mount_epoch,
+            )
         except Exception as exc:                              # noqa: BLE001
             # A declaration this driver cannot build is a bug in this driver,
             # and it must not take the camera's `info()` down with it — the
