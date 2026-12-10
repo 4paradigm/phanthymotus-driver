@@ -31,8 +31,8 @@ def test_contract_and_lifecycle(card):
     plugin, clients, _ = card
     schema = plugin.get_tool()["inputSchema"]
     assert schema["x-resource"] == "mouth" and schema["x-hooks"] == {"on_notify": {"action": "speak"}}
-    assert schema["properties"]["voice"]["type"] == ["integer", "string"]
-    assert schema["x-action-params"]["speak"]["params"] == ["text", "voice"]
+    assert "voice" not in schema["properties"]
+    assert schema["x-action-params"]["speak"]["params"] == ["text"]
     assert plugin.dispatch("start", {}) == {"state": "ready"}
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
     assert plugin.dispatch("speak", {"text": "Hi", "voice": "0"})["error"] == "stopped"
