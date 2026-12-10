@@ -113,14 +113,16 @@ class LocoStateTest(unittest.TestCase):
 
         def send_until(predicate, timeout, *, send_odom=True, send_motion=True):
             deadline = time.monotonic() + timeout
-            while not predicate() and time.monotonic() < deadline:
+            while not predicate():
+                if time.monotonic() >= deadline:
+                    return False
                 if send_odom:
                     pub.publish(native_odom())
                 if send_motion:
                     motion_pub.publish(motion)
                 battery_pub.publish(bms)
                 time.sleep(0.05)
-            return predicate()
+            return True
 
         def combined():
             return frames[0] and frames[0][-1]["odom_state"] == frames[0][-1]["motion_state"] == "live" and frames[1]
