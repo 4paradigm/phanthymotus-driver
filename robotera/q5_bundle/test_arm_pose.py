@@ -32,6 +32,11 @@ GOAL = (START_POSITION[0] + 0.02, *START_POSITION[1:])
 
 
 class FakeClient:
+    lifecycle_state = "active"
+
+    def get_lifecycle_state(self):
+        return self.lifecycle_state
+
     def sensor_snapshot(self, name):
         return {"available": True, "fresh": True, "state": 4} if name == "robot_status" else {}
 
@@ -107,7 +112,7 @@ class ArmPoseTests(unittest.TestCase):
               patch.object(arm_pose, "notify") as notify):
             card._on_feedback(self.mpc.feedback(frame))
             now += feedback_age
-            args = {"side": "right", "confirm": True}
+            args = {"side": "right"}
             if direction is None:
                 args.update(zip("xyz", target))
                 started = card.dispatch("move", args)
@@ -132,15 +137,16 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
-        self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
-        self.assertIn("confirm", schema["x-action-params"]["move"]["params"])
+        self.assertNotIn("confirm", schema["properties"])
+        self.assertEqual(schema["x-action-params"]["move"]["params"], ["side", "x", "y", "z"])
+        self.assertEqual(schema["x-action-params"]["jog"]["params"], ["side", "direction", "distance_m"])
         self.assertEqual(schema["x-action-params"]["locate_xy"]["params"], ["image_x", "image_y"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head"})
         self.assertEqual(schema["x-completion"]["actions"], ["move", "jog"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
-        reply = card.dispatch("move", {"side": "right", "confirm": True, **dict(zip("xyz", GOAL))})
+        reply = card.dispatch("move", {"side": "right", **dict(zip("xyz", GOAL))})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
@@ -179,7 +185,7 @@ class ArmPoseTests(unittest.TestCase):
         }
         with patch.dict("sys.modules", modules):
             result = card.dispatch("locate_xy", {
-                "image_x": 0, "image_y": 0, "side": "left", "x": 0.2, "confirm": True,
+                "image_x": 0, "image_y": 0, "side": "left", "x": 0.2,
             })
             self.assertEqual(result, {"state": "located", "frame_id": "base_link",
                                       "point": {"x": 3.0, "y": 4.0, "z": 6.0}, "depth_m": 2.0,
@@ -273,29 +279,24 @@ class ArmPoseTests(unittest.TestCase):
                          "BAD_ARGUMENT")
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
 
-    def test_move_requires_explicit_boolean_confirmation_before_starting_worker(self):
-        card = self.start_card(hardware_enable=True)
-        args = {"side": "right", **dict(zip("xyz", GOAL))}
-        with patch.object(arm_pose, "threading") as threads:
-            for confirmation in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1}, {"confirm": None}):
-                with self.subTest(confirmation=confirmation):
-                    reply = card.dispatch("move", {**args, **confirmation})
-                    self.assertEqual(reply["error_code"], "CONFIRM_REQUIRED")
-            threads.Thread.assert_not_called()
-            self.assertEqual(card.dispatch("info", {})["state"], "idle")
-            self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
-            self.assertFalse(self.mpc.requests or self.mpc.waypoints)
-            reply = card.dispatch("move", {**args, "confirm": True})
-            self.assertEqual(reply["state"], "moving")
-            threads.Thread.return_value.start.assert_called_once()
-
     def test_rejects_invalid_arguments(self):
         card = self.start_card(hardware_enable=True)
-        for invalid in ({"x": float("nan")}, {"z": True}, {"side": "head"}, {"extra": 1}):
+        for invalid in ({"x": float("nan")}, {"z": True}, {"side": "head"}, {"extra": 1}, {"confirm": False}):
             with self.subTest(invalid=invalid):
-                args = {"side": "right", "confirm": True, **dict(zip("xyz", GOAL)), **invalid}
+                args = {"side": "right", **dict(zip("xyz", GOAL)), **invalid}
                 self.assertEqual(card.dispatch("move", args)["error_code"], "BAD_ARGUMENT")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_move_and_jog_require_active_motion_manager_before_mpc(self):
+        for lifecycle_state in ("unconfigured", "inactive", "unknown"):
+            self.client.lifecycle_state = lifecycle_state
+            for direction in (None, "up"):
+                with self.subTest(lifecycle_state=lifecycle_state, direction=direction):
+                    status, result = self.run_move(
+                        self.start_card(hardware_enable=True), direction=direction, distance_m=0.03,
+                    )
+                    self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
+                    self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
     def test_stale_feedback_and_unreachable_target_never_start_mpc(self):
         for target, age, error in ((GOAL, 0.6, "NOT_READY"), ((5.0, 0.0, 0.0), 0.0, "UNREACHABLE")):
@@ -341,13 +342,13 @@ class ArmPoseTests(unittest.TestCase):
 
     def test_jog_validation_and_hardware_gate(self):
         card = self.start_card()
-        args = {"side": "right", "direction": "left", "distance_m": 0.01, "confirm": True}
+        args = {"side": "right", "direction": "left", "distance_m": 0.01}
         for field, value, error in (
             ("distance_m", 0.0, "BAD_ARGUMENT"),
             ("distance_m", 0.051, "BAD_ARGUMENT"),
             ("distance_m", float("nan"), "BAD_ARGUMENT"),
             ("direction", "diagonal", "BAD_ARGUMENT"),
-            ("confirm", False, "CONFIRM_REQUIRED"),
+            ("confirm", False, "BAD_ARGUMENT"),
         ):
             with self.subTest(field=field, value=value):
                 self.assertEqual(card.dispatch("jog", {**args, field: value})["error_code"], error)

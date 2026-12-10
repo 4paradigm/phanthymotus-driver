@@ -43,7 +43,7 @@ JOG_AXES = {
 MIN_JOG_DISTANCE_M = 0.001
 MAX_JOG_DISTANCE_M = 0.05
 MAX_JOG_SPEED_M_S = 0.02
-ACTION_FIELDS = {"image_x", "image_y", "side", "x", "y", "z", "confirm", "direction", "distance_m"}
+ACTION_FIELDS = {"image_x", "image_y", "side", "x", "y", "z", "direction", "distance_m"}
 
 
 class InvalidPath(Exception):
@@ -364,26 +364,22 @@ class Plugin:
                                 "description": "VOP color-image X, unitless: left -1, center 0, right +1."},
                     "image_y": {"type": "number", "minimum": -1, "maximum": 1,
                                 "description": "VOP color-image Y, unitless: top -1, center 0, bottom +1."},
-                    "confirm": {"type": "boolean", "description": "Confirm this physical arm move."},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
-                "if": {"properties": {"action": {"const": "move"}}},
-                "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
                 "allOf": [{
                     "if": {"properties": {"action": {"const": "locate_xy"}}},
                     "then": {"required": ["image_x", "image_y"]},
                 }, {
                     "if": {"properties": {"action": {"const": "jog"}}},
-                    "then": {"required": ["side", "direction", "distance_m", "confirm"],
-                             "properties": {"confirm": {"const": True}}},
+                    "then": {"required": ["side", "direction", "distance_m"]},
                 }],
                 "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
-                    "move": {"params": ["side", "x", "y", "z", "confirm"],
+                    "move": {"params": ["side", "x", "y", "z"],
                              "description": "Move the wrist flange to an absolute XYZ target in the Q5 chassis frame."},
-                    "jog": {"params": ["side", "direction", "distance_m", "confirm"],
+                    "jog": {"params": ["side", "direction", "distance_m"],
                             "description": "Move the wrist flange relative to its current position."},
                     "locate_xy": {"params": ["image_x", "image_y"],
                                   "description": "Use recent aligned depth to return a stationary surface point in base_link (meters)."},
@@ -465,8 +461,6 @@ class Plugin:
                     raise ValueError
             except (KeyError, OverflowError, ValueError):
                 return _error("BAD_ARGUMENT", "Provide finite x, y, z")
-        if args.get("confirm") is not True:
-            return _error("CONFIRM_REQUIRED", "Physical arm movement requires confirm=true")
         with self._state_lock:
             if self._active:
                 return _error("BUSY", "Another arm_pose move is in progress")
@@ -502,6 +496,8 @@ class Plugin:
             raise MotionError("CANCELLED", "Move cancelled")
         if not q5_is_control_ready(self._client)[0]:
             raise MotionError("NOT_READY", "Q5 FSM must report fresh READY or ACTIVE")
+        if self._client.get_lifecycle_state() != "active":
+            raise MotionError("LIFECYCLE_NOT_ACTIVE", "Q5 motion_manager must be active")
 
     def _feedback(self, newer_than=None):
         with self._state_lock:
