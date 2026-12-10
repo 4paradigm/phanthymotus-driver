@@ -112,6 +112,12 @@ class StraightPlanTests(unittest.TestCase):
         self.assertEqual(MODULE.route_direction(route, "p9", "p1"), -1)
         self.assertEqual(MODULE.route_direction(route, "p0", "p4"), 1)
 
+    def test_simple_route_rejects_unknown_and_overlapping_roles(self):
+        with self.assertRaisesRegex(ValueError, "not in ordered_tags"):
+            MODULE.simple_route_points("p0,p1", "p2", "")
+        with self.assertRaisesRegex(ValueError, "both corner and pass-through"):
+            MODULE.simple_route_points("p0,p1", "p1", "p1")
+
     def test_route_rejects_invalid_points_and_unknown_tags(self):
         with self.assertRaises(ValueError):
             MODULE.normalize_route_points([{"tag_name": "p0"}])
@@ -411,6 +417,13 @@ class StraightPlanTests(unittest.TestCase):
         }.issubset(schema["x-completion"]["actions"]))
         self.assertEqual(schema["x-action-params"]["save_route"]["params"],
                          ["route_name", "points"])
+        self.assertEqual(
+            schema["x-action-params"]["save_route_simple"]["params"],
+            ["route_name", "ordered_tags", "is_corner", "pass_through"],
+        )
+        self.assertEqual(schema["properties"]["ordered_tags"]["type"], "string")
+        self.assertEqual(schema["properties"]["is_corner"]["type"], "string")
+        self.assertEqual(schema["properties"]["pass_through"]["type"], "string")
         self.assertEqual(schema["properties"]["points"]["type"], "array")
         self.assertIn("is_corner",
                       schema["properties"]["points"]["items"]["properties"])
@@ -448,10 +461,25 @@ class StraightPlanTests(unittest.TestCase):
                     {"tag_name": "p0", "is_corner": False},
                     {"tag_name": "p1", "is_corner": True},
                 ])
-                self.assertEqual(
-                    plugin._dispatch("list_routes", {})["routes"][0]["name"],
-                    "corridor",
+                simple = plugin._dispatch(
+                    "save_route_simple",
+                    {
+                        "route_name": "simple",
+                        "ordered_tags": "p0，p1",
+                        "is_corner": "p1",
+                        "pass_through": "",
+                    },
                 )
+                self.assertEqual(simple["state"], "saved")
+                self.assertEqual(simple["route"]["points"], [
+                    {"tag_name": "p0", "is_corner": False},
+                    {"tag_name": "p1", "is_corner": True},
+                ])
+                route_names = {
+                    route["name"]
+                    for route in plugin._dispatch("list_routes", {})["routes"]
+                }
+                self.assertEqual(route_names, {"corridor", "simple"})
                 with self.assertRaises(ValueError):
                     plugin._dispatch("save_route", {
                         "route_name": "invalid",
@@ -463,6 +491,11 @@ class StraightPlanTests(unittest.TestCase):
                 deleted = plugin._dispatch(
                     "delete_route", {"route_name": "corridor"})
                 self.assertEqual(deleted["state"], "deleted")
+                self.assertEqual(
+                    [route["name"] for route in store.routes("floor3")],
+                    ["simple"],
+                )
+                plugin._dispatch("delete_route", {"route_name": "simple"})
                 self.assertEqual(store.routes("floor3"), [])
             finally:
                 store.close()
@@ -1426,7 +1459,9 @@ class StraightPlanTests(unittest.TestCase):
             pose_age_s=0.0, costmap_age_s=0.0,
             rotation_clear=True, segment_clear=True, now=1.51,
         )
-        self.assertEqual(resumed.phase, "drive")
+        self.assertEqual(resumed.phase, "turn_to_travel")
+        self.assertEqual(resumed.linear_x, 0.0)
+        self.assertAlmostEqual(navigator.plan.start_x, 0.2)
 
     def test_blocked_path_probes_clear_side_and_rebuilds_plan(self):
         settings = MODULE.straight_nav_settings({
@@ -1738,11 +1773,13 @@ class StraightPlanTests(unittest.TestCase):
             pose_age_s=0.0, costmap_age_s=0.0,
             rotation_clear=True, segment_clear=True, now=1.6,
         )
-        self.assertEqual(resumed.phase, "drive")
+        self.assertEqual(resumed.phase, "turn_to_travel")
+        self.assertEqual(resumed.linear_x, 0.0)
+        self.assertAlmostEqual(navigator.plan.start_x, 0.1)
         self.assertEqual(navigator.obstacle_probe_attempts, 0)
         self.assertEqual(navigator.probe_sides_tried, set())
 
-    def test_cross_track_guard_runs_before_obstacle_probe(self):
+    def test_large_cross_track_during_obstacle_does_not_terminate(self):
         settings = MODULE.straight_nav_settings({
             "straight_nav_obstacle_probe_enabled": True,
             "straight_nav_obstacle_probe_after_s": 1.0,
@@ -1761,16 +1798,24 @@ class StraightPlanTests(unittest.TestCase):
             pose_age_s=0.0, costmap_age_s=0.0,
             rotation_clear=True, segment_clear=True, now=0.1,
         )
-        recovered = navigator.tick(
-            {"x": 0.5, "y": 0.12, "yaw": 0.0},
+        blocked = navigator.tick(
+            {"x": 0.5, "y": 0.30, "yaw": 0.0},
+            pose_age_s=0.0, costmap_age_s=0.0,
+            rotation_clear=True, segment_clear=False,
+            now=0.2,
+        )
+        self.assertEqual(blocked.phase, "wait_for_clear")
+        probing = navigator.tick(
+            {"x": 0.5, "y": 0.30, "yaw": 0.0},
             pose_age_s=0.0, costmap_age_s=0.0,
             rotation_clear=True, segment_clear=False,
             probe_left_clear=True, probe_right_clear=True,
-            now=1.5,
+            now=1.3,
         )
-        self.assertEqual(recovered.phase, "turn_to_travel")
-        self.assertEqual(navigator.cross_track_retries, 1)
-        self.assertEqual(navigator.obstacle_probe_attempts, 0)
+        self.assertEqual(probing.phase, "probe_turn")
+        self.assertFalse(probing.terminal)
+        self.assertEqual(navigator.cross_track_retries, 0)
+        self.assertEqual(navigator.obstacle_probe_attempts, 1)
 
     def test_probe_stops_when_heading_or_lateral_track_is_lost(self):
         settings = MODULE.straight_nav_settings({
@@ -2702,6 +2747,85 @@ class StraightPlanTests(unittest.TestCase):
         result = plugin._navigate_auto({"x": 2.0, "y": 0.0, "yaw": 0.0})
         self.assertEqual(result["mode"], "nav2")
         self.assertFalse(result["straight_check"]["enabled"])
+
+    def test_navigate_to_tag_falls_back_to_nav2_when_straight_is_blocked(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+            "straight_nav_obstacle_probe_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": False,
+            "reason": "blocked_or_unknown",
+            "x": 1.0,
+            "y": 0.0,
+            "cost": 99,
+        }
+        plugin._rotation_clear = lambda: (True, "rotation clear")
+        plugin._start_straight_executor = lambda *args, **kwargs: self.fail(
+            "Straight executor must not run after static blockage")
+        plugin._navigate_owned = lambda target: {
+            "status": "accepted", "path": "nav2"}
+        result = plugin._navigate_auto(
+            {"x": 2.0, "y": 1.0, "yaw": 0.0},
+            nav2_fallback=True,
+        )
+        self.assertEqual(result["mode"], "nav2")
+        self.assertTrue(result["straight_check"]["fallback"])
+        self.assertEqual(
+            result["straight_check"]["fallback_reason"],
+            "blocked_or_unknown",
+        )
+
+    def test_navigate_to_tag_prefers_straight_when_path_is_clear(self):
+        import threading
+
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        plugin.lock = threading.RLock()
+        plugin.nav = None
+        plugin.straight_settings = MODULE.straight_nav_settings({
+            "straight_nav_enabled": True,
+        })
+        plugin._strict_pose_snapshot = lambda: (
+            {"x": 0.0, "y": 0.0, "yaw": 0.0}, 0.0)
+        plugin._straight_clear = lambda start, target: {
+            "clear": True, "distance_m": 2.0, "samples": 41,
+        }
+        plugin._start_straight_executor = lambda target, plan: {
+            "status": "accepted", "path": "straight",
+        }
+        plugin._navigate_owned = lambda target: self.fail(
+            "Nav2 must not run when the straight path is clear")
+        result = plugin._navigate_auto(
+            {"x": 2.0, "y": 0.0, "yaw": 0.0},
+            nav2_fallback=True,
+        )
+        self.assertEqual(result["mode"], "straight")
+
+    def test_navigate_to_tag_action_enables_nav2_fallback(self):
+        plugin = MODULE.ControlledSpatialPlugin.__new__(MODULE.ControlledSpatialPlugin)
+        target = {"name": "p1", "x": 1.0, "y": 2.0, "yaw": 0.3}
+        plugin.mapping = False
+        plugin.active_map = "map"
+        plugin.localization_verified = True
+        plugin.store = SimpleNamespace(tags=lambda map_name: [target])
+        plugin.current_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        plugin._require_scan = lambda: None
+        plugin._requires_localization = lambda: True
+        calls = []
+        plugin._navigate = lambda target, nav2_fallback=False: (
+            calls.append((target, nav2_fallback)) or {"status": "accepted"}
+        )
+        result = plugin._dispatch(
+            "navigate_to_tag", {"tag_name": "p1"})
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(calls, [(target, True)])
 
     def test_navigation_uses_straight_executor_when_path_is_clear(self):
         import threading

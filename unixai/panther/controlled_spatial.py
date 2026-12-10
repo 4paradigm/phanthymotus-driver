@@ -206,6 +206,47 @@ def route_points_payload(points):
     return payload
 
 
+def parse_route_name_list(value, field_name):
+    """Parse a comma/whitespace-separated tag list or a JSON string array."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        names = [item for item in re.split(r"[,，\s]+", value.strip()) if item]
+    elif isinstance(value, (list, tuple)):
+        names = [str(item).strip() for item in value]
+    else:
+        raise ValueError(f"{field_name} must be a string or string array")
+    return [safe_name(name) for name in names]
+
+
+def simple_route_points(ordered_tags, corner_tags=None, pass_through_tags=None):
+    """Build route point objects from three human-editable tag lists."""
+    ordered = parse_route_name_list(ordered_tags, "ordered_tags")
+    corners = set(parse_route_name_list(corner_tags, "is_corner"))
+    pass_through = set(parse_route_name_list(
+        pass_through_tags, "pass_through"))
+    if len(ordered) < 2:
+        raise ValueError("ordered_tags must contain at least two tag names")
+    unknown = (corners | pass_through) - set(ordered)
+    if unknown:
+        raise ValueError(
+            "corner/pass-through tags are not in ordered_tags: "
+            + ", ".join(sorted(unknown)))
+    overlap = corners & pass_through
+    if overlap:
+        raise ValueError(
+            "tags cannot be both corner and pass-through: "
+            + ", ".join(sorted(overlap)))
+    return normalize_route_points([
+        {
+            "tag_name": name,
+            "is_corner": name in corners,
+            "pass_through": name in pass_through,
+        }
+        for name in ordered
+    ])
+
+
 def find_route_index(route, tag_name):
     """Return the exact route index for a tag name."""
     for index, point in enumerate(route):
@@ -754,9 +795,9 @@ class StraightNavigator:
             ))
 
         if self.phase == "wait_for_clear":
-            guard_result = guard_cross_track()
-            if guard_result is not None:
-                return guard_result
+            # Lateral offset accumulated while avoiding a dynamic obstruction
+            # must not terminate the whole route. Once the path clears, the
+            # plan is rebuilt from the current pose below.
             if not segment_clear:
                 self.clear_since = None
                 if self.blocked_since is None:
@@ -784,7 +825,12 @@ class StraightNavigator:
                     self.phase,
                     "path is clear; confirming stability before resuming",
                 ))
-            self.phase = "drive"
+            self._replace_plan_from_pose(pose)
+            self.phase = (
+                "turn_to_final"
+                if self.plan.distance_m <= self.settings["position_tolerance_m"]
+                else "turn_to_travel"
+            )
             self.clear_since = None
             self.obstacle_probe_attempts = 0
             self.probe_sides_tried.clear()
@@ -992,9 +1038,6 @@ class StraightNavigator:
                 self.failed_reason = "straight-line target was overshot"
                 return done(self._zero(
                     self.phase, self.failed_reason, terminal=True))
-            guard_result = guard_cross_track()
-            if guard_result is not None:
-                return guard_result
             if not segment_clear:
                 self.phase = "wait_for_clear"
                 self.clear_since = None
@@ -1002,6 +1045,9 @@ class StraightNavigator:
                 self.obstacle_probe_attempts = 0
                 self.probe_sides_tried.clear()
                 return done(self._zero(self.phase, "path became blocked; stopping"))
+            guard_result = guard_cross_track()
+            if guard_result is not None:
+                return guard_result
             if progress["remaining_m"] <= self.settings["position_tolerance_m"]:
                 if self.pass_through:
                     self.phase = "completed"
@@ -1282,7 +1328,10 @@ class ControlledSpatialPlugin:
         'tag_place': ['name', 'description'], 'untag_place': ['name'], 'list_tags': [],
         'navigate_to_tag': ['tag_name'], 'navigate_to_pose': ['x', 'y', 'yaw'],
         'check_straight_path': ['tag_name'],
-        'save_route': ['route_name', 'points'], 'list_routes': [],
+        'save_route': ['route_name', 'points'],
+        'save_route_simple': [
+            'route_name', 'ordered_tags', 'is_corner', 'pass_through'],
+        'list_routes': [],
         'delete_route': ['route_name'],
         'start_route': ['route_name', 'start_tag', 'target_tag'],
         'stop_nav': [], 'get_pose': [],
@@ -1369,7 +1418,8 @@ class ControlledSpatialPlugin:
         props = {'action': {'type': 'string', 'enum': list(self.ACTION_PARAMS)},
                  **{key: {'type': 'string'} for key in (
                      'map_name', 'name', 'tag_name', 'description',
-                     'route_name', 'start_tag', 'target_tag')},
+                     'route_name', 'start_tag', 'target_tag',
+                     'ordered_tags', 'is_corner', 'pass_through')},
                  **{key: {'type': 'number'} for key in ('x', 'y', 'yaw')},
                  'points': {
                      'type': 'array',
@@ -1385,6 +1435,12 @@ class ControlledSpatialPlugin:
                          'additionalProperties': False,
                      },
                  }}
+        props['ordered_tags']['description'] = (
+            'Simplified route order, comma-separated: p0,p1,p2,p3')
+        props['is_corner']['description'] = (
+            'Tags requiring a turn/stop, comma-separated: p2,p3')
+        props['pass_through']['description'] = (
+            'Tags that must be traversed without a terminal stop, comma-separated')
         return {'name': 'controlled_spatial', 'type': 'actuator', 'multiInstance': False,
                 'description': 'Panther controlled SLAM: map manually and tag places. Routes store ordered tag references with marked corners and execute the required straight segments in one action. Navigation yaw is in radians.',
                 'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
@@ -3240,11 +3296,18 @@ class ControlledSpatialPlugin:
                 if not self.store.untag(safe_name(args.get('name', '')), self.active_map):
                     raise ValueError('Unknown tag')
             return {'map_name': self.active_map, 'tags': self.store.tags(self.active_map)}
-        if action == 'save_route':
+        if action in ('save_route', 'save_route_simple'):
             if self.mapping or not self.active_map:
                 raise ValueError('Load a saved map before saving a route')
             route_name = safe_name(args.get('route_name', ''))
-            points = normalize_route_points(args.get('points'))
+            if action == 'save_route_simple':
+                points = simple_route_points(
+                    args.get('ordered_tags'),
+                    args.get('is_corner'),
+                    args.get('pass_through'),
+                )
+            else:
+                points = normalize_route_points(args.get('points'))
             tags_by_name = {
                 tag['name']: tag for tag in self.store.tags(self.active_map)
             }
@@ -3380,17 +3443,21 @@ class ControlledSpatialPlugin:
                 target = {key: float(args[key]) for key in ('x', 'y', 'yaw')}
             if not all(math.isfinite(target[key]) for key in ('x', 'y', 'yaw')):
                 raise ValueError('Pose values must be finite')
-            return self._navigate(target)
+            return self._navigate(
+                target,
+                nav2_fallback=(action == 'navigate_to_tag'),
+            )
         raise ValueError('Unknown action: ' + action)
 
-    def _navigate(self, target):
+    def _navigate(self, target, nav2_fallback=False):
         device = self.base_device
         with device._base_gate if device is not None else nullcontext():
             if device is not None:
                 if device._base_servo is not None:
                     device._base_servo.pause_for_explicit_command()
                 device.base_check_available("controlled_spatial")
-            return self._navigate_auto(target)
+            return self._navigate_auto(
+                target, nav2_fallback=nav2_fallback)
 
     def _start_route(self, route_name, route, target_indices, direction,
                      start_tag, target_tag, tags_by_name):
@@ -3410,14 +3477,20 @@ class ControlledSpatialPlugin:
                 tags_by_name,
             )
 
-    def _navigate_auto(self, target):
+    def _navigate_auto(self, target, nav2_fallback=False):
         """Run exactly one configured navigation mode."""
         with self.lock:
             if self.nav:
                 raise RuntimeError('Navigation is already active')
         if not self.straight_settings['enabled']:
             result = self._navigate_owned(target)
-            result.update(mode='nav2', straight_check={'enabled': False})
+            result.update(
+                mode='nav2',
+                straight_check={
+                    'enabled': False,
+                    'fallback': False,
+                },
+            )
             return result
 
         start, start_age = self._strict_pose_snapshot()
@@ -3456,7 +3529,7 @@ class ControlledSpatialPlugin:
                 check = dict(check)
                 check['probe_start_rotation_clear'] = rotation_clear
                 check['probe_start_rotation_reason'] = rotation_reason
-        if check['clear'] or allow_initial_probe:
+        if check['clear'] or (allow_initial_probe and not nav2_fallback):
             if start_blocked_probe:
                 result = self._start_straight_executor(
                     target, plan, initial_probe=True)
@@ -3470,6 +3543,22 @@ class ControlledSpatialPlugin:
                 plan={
                     'distance_m': round(plan.distance_m, 3),
                     'travel_yaw': plan.travel_yaw,
+                },
+            )
+            return result
+
+        if (
+            nav2_fallback
+            and check.get('reason') in ('start_blocked', 'blocked_or_unknown')
+        ):
+            result = self._navigate_owned(target)
+            result.update(
+                mode='nav2',
+                straight_check={
+                    **check,
+                    'enabled': False,
+                    'fallback': True,
+                    'fallback_reason': check.get('reason'),
                 },
             )
             return result

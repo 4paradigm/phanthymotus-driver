@@ -236,6 +236,10 @@ the required pose checks complete.
   ordered bidirectional tag sequence. Only `is_corner` points are mandatory
   turns; ordinary points are not forced stops. `pass_through` requests a
   traversed intermediate point without a terminal stop.
+- `save_route_simple(route_name, ordered_tags, is_corner, pass_through)`:
+  the same route format with three comma-separated text rows. For example:
+  `ordered_tags="p0,p1,p2,p3"`, `is_corner="p2"`,
+  `pass_through="p1"`.
 - `start_route(route_name, start_tag, target_tag)`: infer route direction and
   execute corner segments in order. Reverse travel uses the same route.
 - `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
