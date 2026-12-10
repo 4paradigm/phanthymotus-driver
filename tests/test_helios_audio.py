@@ -287,7 +287,7 @@ def test_speaker_rejects_bad_channel_config():
 def test_speaker_uses_small_alsa_buffer_and_bounded_queue():
     spk, ros, processes = speaker(FakeMixer())
     spk.dispatch("start", {"input_topic": "/a"})
-    assert "--buffer-time=96000" in spk._command() and "--period-time=24000" in spk._command()
+    assert "--buffer-time=64000" in spk._command() and "--period-time=16000" in spk._command()
     assert spk._queue.maxsize == 13  # 400 ms / 32 ms, rounded up
     spk.dispatch("stop", {})
     with pytest.raises(ValueError):
@@ -629,6 +629,8 @@ def test_ros_audio_spins_its_own_executor(monkeypatch):
 def _gated_live_speaker(config=None):
     now = [0.0]
     stdin = RecordingStdin(gated=True)
+    # Marker frames are quiet (values ~100-200): keep quiet-frame skipping out of these tests.
+    config = {"speaker_live_quiet_peak": 0, **(config or {})}
     spk, ros, _ = speaker_with(stdin, config=config, clock=lambda: now[0])
     spk.dispatch("start", {"input_topic": "/remote_control/mic"})
     assert wait_for(lambda: stdin.entered == 1)
@@ -776,11 +778,11 @@ def test_latency_can_be_switched_at_run_time_like_the_q1_speaker():
         spk.dispatch("start", {"input_topic": "/remote_control/mic"})  # the setting stays
         assert spk.dispatch("info", {})["queue_limit_ms"] == 96
         # A new ALSA buffer restarts aplay on the same input; the live cap is kept.
-        info = spk.dispatch("set_latency", {"buffer_ms": 64})
-        assert len(reads) == 3 and info["playing"] and info["alsa_buffer_ms"] == 64
+        info = spk.dispatch("set_latency", {"buffer_ms": 96})
+        assert len(reads) == 3 and info["playing"] and info["alsa_buffer_ms"] == 96
         assert info["topic_in"][0]["topic"] == "/remote_control/mic" and info["queue_limit_ms"] == 96
-        assert "--buffer-time=64000" in spk._command()
-        spk.dispatch("set_latency", {"buffer_ms": 64})  # unchanged: no restart
+        assert "--buffer-time=96000" in spk._command()
+        spk.dispatch("set_latency", {"buffer_ms": 96})  # unchanged: no restart
         assert len(reads) == 3
     finally:
         _release(spk, reads)
@@ -796,3 +798,36 @@ def test_aplay_stderr_is_drained_and_underruns_are_counted():
         assert wait_for(lambda: spk.dispatch("info", {})["underruns"] == 3)
     finally:
         _release(spk, reads)
+
+
+def test_live_mode_skips_a_pause_in_front_of_newer_audio():
+    # Speech that starts in the middle of a 256 ms browser burst used to wait behind the silence
+    # sent before it. In live mode that silence is skipped; the speech and its own pauses with
+    # nothing behind them still play.
+    now = [0.0]
+    stdin = RecordingStdin(gated=True)
+    spk, ros, _ = speaker_with(stdin, clock=lambda: now[0])
+    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    assert wait_for(lambda: stdin.entered == 1)  # keep-alive frame blocked in write
+    cb = ros.subscriptions["/remote_control/mic"]
+    burst = [_frame(5), _frame(-7), _frame(9), _frame(3), _frame(6000), _frame(7000), _frame(-5000), _frame(4)]
+    for f in burst:
+        cb(AUDIO_FORMAT, f)
+    for _ in range(12):
+        stdin.gate.release()
+    assert wait_for(lambda: len(stdin.writes) >= 5)
+    played = [array.array("h", w)[0] for w in stdin.writes[1:5]]
+    assert played == [6000, 7000, -5000, 4]  # the trailing pause plays: nothing waits behind it
+    assert spk.dispatch("info", {})["skipped_quiet"] == 4
+    for _ in range(40):
+        stdin.gate.release()
+    spk.dispatch("stop", {})
+    # TTS (not live) plays its pauses.
+    stdin = RecordingStdin()
+    spk, ros, _ = speaker_with(stdin)
+    spk.dispatch("start", {"input_topic": "/tts"})
+    for f in burst:
+        ros.subscriptions["/tts"](AUDIO_FORMAT, f)
+    assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) == 8)
+    assert spk.dispatch("info", {})["skipped_quiet"] == 0
+    spk.dispatch("stop", {})

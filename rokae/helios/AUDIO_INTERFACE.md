@@ -77,10 +77,18 @@ browser bursts, delay counted from browser capture:
 | Setting | Audio played | Delay |
 |---|---|---|
 | 8976a85 (before the pipe fix) | all | ~1.4 s |
-| `live_queue_ms` 288, `buffer_ms` 96 (default) | all | ~390 ms |
-| `live_queue_ms` 288, `buffer_ms` 64 | all | ~320 ms |
+| `live_queue_ms` 288, `buffer_ms` 96 | all | ~390 ms |
+| `live_queue_ms` 288, `buffer_ms` 64 (default) | all | ~320 ms |
 | `live_queue_ms` 96, `buffer_ms` 64 | newest ~37% of each burst | ~160 ms |
 | PrimeBot Q1 speaker (PR #637), same input | newest ~37% of each burst | ~100 ms |
+
+In live mode a quiet frame (peak below `speaker_live_quiet_peak`, default 800 of 32767) is skipped
+whenever newer audio is already waiting behind it (`skipped_quiet` in `info`). Speech that starts in
+the middle of a browser burst then plays at once instead of after the silence sent before it; speech
+frames are never dropped by this, and a pause with nothing behind it still plays. `speaker_buffer_ms`
+now defaults to 64 ms. Simulated with utterances starting anywhere in a burst, the delay from browser
+capture to the first word dropped from ~390 ms (96 ms buffer, no skipping) to ~250 ms, with every
+speech frame played.
 
 Playing every frame costs up to 224 ms because the browser sends 256 ms at once (Core's
 `mic-stream.js`, `bufferSize = 4096`); keeping only the newest audio, as the Q1 speaker does, is the

@@ -49,9 +49,10 @@ FRAME_SAMPLES = 512           # 32 ms at 16 kHz
 SAMPLE_BYTES = 2              # S16_LE
 FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
 DEFAULT_SPEAKER_QUEUE_MS = 400   # > browser mic 256 ms bursts and TTS 160 ms prebuffer; oldest dropped beyond
-DEFAULT_SPEAKER_BUFFER_MS = 96   # aplay hardware buffer; the keep-alive keeps it fed, ALSA default is ~500 ms
+DEFAULT_SPEAKER_BUFFER_MS = 64   # aplay hardware buffer; the paced keep-alive keeps it fed, ALSA default ~500 ms
 DEFAULT_SPEAKER_JITTER_MS = 64  # standing backlog kept as a cushion against late bursts; the rest is dropped
 DEFAULT_SPEAKER_LIVE_TOPICS = ("/remote_control/mic",)  # Core's browser mic (remote_mic card)
+DEFAULT_SPEAKER_LIVE_QUIET_PEAK = 800  # live input: a frame quieter than this (of 32767) is a pause
 DEFAULT_SPEAKER_LIVE_QUEUE_MS = 288  # live input: one 256 ms browser burst + one frame; older audio dropped at once
 BACKLOG_WINDOW_S = 1.0  # the standing backlog is the lowest queue depth seen over this window
 MIC_PERIOD_US = FRAME_SAMPLES * 1_000_000 // SAMPLE_RATE  # 32 ms periods: no 125 ms default batches
@@ -395,6 +396,14 @@ class HeliosSpeaker:
             raise ValueError(f"speaker_live_queue_ms must be {FRAME_MS}-{queue_ms}")
         self._live_frames = max(1, live_queue_ms // FRAME_MS)
         self._live = False
+        # Live input arrives in 256 ms browser bursts. A pause in front of newer audio would only
+        # delay it, so in live mode a quiet frame is skipped whenever more audio is waiting: speech
+        # that starts mid-burst plays at once instead of after the silence before it. Speech itself
+        # is never dropped by this, and a pause with nothing behind it still plays. 0 disables it.
+        self._quiet_peak = int(config.get("speaker_live_quiet_peak", DEFAULT_SPEAKER_LIVE_QUIET_PEAK))
+        if not 0 <= self._quiet_peak <= 32767:
+            raise ValueError("speaker_live_quiet_peak must be 0-32767")
+        self._skipped = 0
         volume = config.get("speaker_volume")
         self._volume = None if volume is None else _volume_percent(volume)
         self._clock = clock
@@ -433,7 +442,7 @@ class HeliosSpeaker:
                                     "set_volume": (["volume"], "Set the speaker volume (0-100)"),
                                     "set_latency": (["live_queue_ms", "buffer_ms"],
                                                     "Tune delay (either or both): live_queue_ms 288 + "
-                                                    "buffer_ms 96 plays every frame (default); 96 + 64 "
+                                                    "buffer_ms 64 plays every frame (default); 96 + 64 "
                                                     "keeps only the newest audio of each browser burst, "
                                                     "like the PrimeBot Q1 speaker (lower delay, choppier)")},
                                    {"volume": {"type": "integer", "minimum": 0, "maximum": 100,
@@ -444,8 +453,8 @@ class HeliosSpeaker:
                                                                      "wait, ms (288 default: no loss; 96: like "
                                                                      "the PrimeBot Q1 speaker)"},
                                     "buffer_ms": {"type": "integer", "minimum": 40, "maximum": 2000,
-                                                  "description": "aplay (ALSA) buffer, ms (96 default; 64 "
-                                                                 "for less delay; raise if underruns grows). "
+                                                  "description": "aplay (ALSA) buffer, ms (64 default; 96 "
+                                                                 "if underruns grows). "
                                                                  "Restarts playback if it is running"}}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
         # Speaker actions hold only the "mouth" channel, not every physical resource
@@ -517,7 +526,7 @@ class HeliosSpeaker:
                 raise
             self._topic, self._frames, self._dropped, self._last_error = topic, 0, 0, None
             self._live = live
-            self._filled = self._trimmed = self._max_queue_ms = 0
+            self._filled = self._trimmed = self._max_queue_ms = self._skipped = 0
             return self._status()
 
     def _out_frame_bytes(self):
@@ -594,6 +603,10 @@ class HeliosSpeaker:
                 filler = False
             if data is None:
                 break
+            if (not filler and self._live and q.qsize() > 0
+                    and _frame_peak(data) < self._quiet_peak):
+                self._skipped += 1  # a pause with newer audio waiting behind it: skip it
+                continue
             # The standing delay is what waits in the queue and in aplay's pipe.
             depth_ms = q.qsize() * FRAME_MS + self._pipe_ms(fd)
             self._max_queue_ms = max(self._max_queue_ms, depth_ms)
@@ -740,6 +753,7 @@ class HeliosSpeaker:
                   "live": self._live,
                   "queue_limit_ms": q.maxsize * FRAME_MS if q is not None else None,
                   "live_queue_ms": self._live_frames * FRAME_MS,
+                  "skipped_quiet": self._skipped,
                   "keep_alive": self._keep_alive, "device": self._device, "last_error": self._last_error}
         if self._topic:
             status["topic_in"] = [{"topic": self._topic, "format": AUDIO_FORMAT}]
