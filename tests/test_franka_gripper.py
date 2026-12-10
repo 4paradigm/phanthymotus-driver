@@ -221,6 +221,23 @@ class GripperCardTests(unittest.TestCase):
             self.call("stopmotion")
         self.assertFalse(self.plugin.PUBLISH_STATE)
 
+    def test_native_channel_failure_returns_error_for_stop_and_stopmotion(self):
+        message = "Native command channel failed: Broken pipe"
+        for action in ("stopmotion", "stop"):
+            with self.subTest(action=action):
+                session = self.start()
+                if action == "stop":
+                    # Parent lifecycle sends a native STOP when releasing an active owner.
+                    session.command(next(iter(session._owners)), "set_position", width_m=.02)
+                session.stop_error = fixtures.hardware.NativeCommandChannelError(message)
+                result = self.call(action)
+                self.assertEqual(result["state"], "error")
+                self.assertIs(result["adapter_ok"], False)
+                self.assertIn(message, result["error"])
+                self.assertIn(message, result["message"])
+                self.assertNotIn("motion", result)
+                self.assertFalse(self.completions)
+
     def test_invalid_input_and_rejected_ip_never_submit(self):
         session = self.start()
         for args in ({}, {"width_mm": True}, {"width_mm": float("nan")},

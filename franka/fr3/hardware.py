@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import ipaddress
 import json
+import logging
 import math
 import os
 import selectors
@@ -19,6 +20,11 @@ JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
+log = logging.getLogger(__name__)
+
+
+class NativeCommandChannelError(RuntimeError):
+    """The native reader could not receive a command; delivery is uncertain."""
 
 
 def _joints(values, name):
@@ -152,10 +158,7 @@ class RobotSession:
             command_id = self._active
             if command_id is None or self._motions[command_id]["owner"] != owner:
                 return
-            try:
-                self._stop_motion_locked(command_id)
-            except RuntimeError:
-                pass  # The supervisor will close the broken connection.
+            self._stop_motion_locked(command_id)
         try:
             result = self.wait(command_id, self._motion_stop_timeout)
         except TimeoutError:
@@ -328,7 +331,7 @@ class RobotSession:
                     remaining = remaining[written:]
         except (OSError, ValueError) as exc:
             self._break_locked(f"Native command channel failed: {exc}")
-            raise RuntimeError(self._error) from exc
+            raise NativeCommandChannelError(self._error) from exc
 
     def _finish_locked(self, status, error=None):
         if self._active is not None:
@@ -575,7 +578,7 @@ class SessionManager:
             entry = self._sessions.get(address)
         return entry[0].snapshot() if entry else {}
 
-    def acquire(self, address, owner, *, exclusive=False):
+    def acquire(self, address, owner, *, exclusive=False, reason=None):
         address = canonical_ip(address)
         hash(owner)
         while True:
@@ -583,12 +586,12 @@ class SessionManager:
                 if self._closed:
                     raise RuntimeError("Franka session manager is closed")
                 reserved = self._exclusive.get(address)
-                if reserved is not None and reserved != owner:
-                    raise RuntimeError(f"Franka connection {address} is reserved for visual motion")
+                if reserved is not None and reserved[0] != owner:
+                    raise RuntimeError(f"Franka connection {address} is reserved for {reserved[1]}")
                 retired = self._retiring.get(address)
                 if retired is None:
                     existing = self._sessions.get(address)
-                    if existing is not None and existing[0].stopping:
+                    if existing is not None and (existing[0].stopping or not existing[1]):
                         if not existing[0].stopped:
                             raise RuntimeError(f"Previous reader for {address} is still stopping; retry shortly")
                         del self._sessions[address]
@@ -610,7 +613,7 @@ class SessionManager:
                     session.register_owner(owner)
                     owners.add(owner)
                     if exclusive:
-                        self._exclusive[address] = owner
+                        self._exclusive[address] = (owner, "visual motion" if reason is None else reason)
                     return session
             # Wait only for this address; stopping another robot cannot block us.
             if not retired[1].wait(timeout=retired[0].close_deadline):
@@ -620,12 +623,13 @@ class SessionManager:
         address = canonical_ip(address)
         with self._lock:
             entry = self._sessions.get(address)
-            if entry is None:
+            if entry is None or owner not in entry[1]:
                 return
             session, owners = entry
-            owners.discard(owner)
-            if self._exclusive.get(address) == owner:
-                self._exclusive.pop(address, None)
+            owners.remove(owner)
+            reservation = self._exclusive.get(address)
+            if reservation is not None and reservation[0] == owner:
+                self._exclusive.pop(address)
             last_owner = not owners
             if last_owner:
                 del self._sessions[address]
@@ -637,13 +641,20 @@ class SessionManager:
         try:
             try:
                 session.release_owner(owner)
-            finally:
+            except Exception:
+                try:
+                    session.close()
+                except Exception:
+                    log.exception("Reader cleanup after owner release failed for %s", address)
+                raise
+            else:
                 session.close()
             if self._joint_streams:
                 self._joint_streams.resume(address)
-        except RuntimeError:
+        except Exception:
             with self._lock:
                 if not self._closed:
+                    # Keep a failed close quarantined until the old reader is known gone.
                     self._sessions[address] = (session, set())
             raise
         finally:
