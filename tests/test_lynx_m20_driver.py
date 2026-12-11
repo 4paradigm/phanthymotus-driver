@@ -355,6 +355,14 @@ class LynxM20ContractTests(unittest.TestCase):
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):
+    def test_compose_model_variant_default_matches_driver(self):
+        import yaml
+
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        deploy = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
+        environ = deploy["deep-robotics-lynx-m20"]["environment"]
+        self.assertIn("M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-" + config["model_variant"] + "}", environ)
+
     @staticmethod
     def cloud(points, endian="<", padding=0):
         fields = [SimpleNamespace(name=name, offset=offset, count=1, datatype=datatype)
