@@ -172,7 +172,7 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
   errors. With Pulse it also reports the negotiated buffer duration.
 
 For live input on `/remote_control/mic`, the driver uses DDS depth 2, queues up
-to three 32 ms blocks and drops blocks waiting more than 80 ms. With Pulse it
+to one legacy browser burst (eight 32 ms blocks). Frames in a burst keep their playback order, and frames more than 80 ms late for their scheduled time are dropped. With Pulse it
 opens the stream before subscribing and writes as space becomes available. File
 and TTS streams retain paced playback.
 

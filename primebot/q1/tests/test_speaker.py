@@ -67,14 +67,14 @@ class SpeakerTest(unittest.TestCase):
                 return 0  # The output accepted nothing before its deadline.
             if value == 40:
                 return 6  # One of two input samples reached the output.
-            if value == 50:
+            if value == 60:
                 last_write.set()
             return len(pcm)
 
         output = Mock()
         output.sendall.side_effect = sendall
         open_output = Mock(return_value=output)
-        with patch("speaker.time") as clock:
+        with patch("speaker.time") as clock, patch("speaker.LIVE_MAX_BLOCKS", 3):
             clock.monotonic.return_value = 10.0
             clock.time_ns.return_value = 2_000_000_000
             stream = Stream(open_output, live=True, open_immediately=True)
@@ -86,21 +86,53 @@ class SpeakerTest(unittest.TestCase):
                 offer(10)
                 self.assertTrue(first_write.wait(5))
                 offer(20)  # Evicted when the three-block queue fills.
-                offer(30, stamp_sec=1)  # Still queued, but already one second old.
+                offer(30, stamp_sec=1)  # One second old, so never queued.
                 offer(40)
                 offer(50)
+                offer(60)  # Evicts 20 from the bounded queue.
                 resume_output.set()
                 self.assertTrue(last_write.wait(5))
             finally:
                 resume_output.set()
                 stream.close()
 
-        self.assertEqual(writes, [10, 40, 50])
-        self.assertEqual((stream.received, stream.dropped, stream.sent), (10, 7, 9))
+        self.assertEqual(writes, [10, 40, 50, 60])
+        self.assertEqual((stream.received, stream.dropped, stream.sent), (12, 7, 15))
         self.assertEqual(stream.output_write_timeouts, 2)
         self.assertEqual(stream.error, "")
         open_output.assert_called_once_with()
         output.close.assert_called_once_with()
+
+    def test_live_browser_burst_preserves_all_eight_frames_in_order(self):
+        frames = [struct.pack("<h", index) * 512 for index in range(1, 9)]
+        for packets in ([b"".join(frames)], frames):
+            with self.subTest(packet_count=len(packets)):
+                resume = threading.Event()
+                complete = threading.Event()
+                writes = []
+                with patch("speaker.time") as clock:
+                    clock.monotonic.return_value = 10.0
+
+                    def sendall(pcm):
+                        resume.wait(2)
+                        writes.append(struct.unpack("<h", pcm[-2:])[0])
+                        clock.monotonic.return_value += 0.032
+                        if len(writes) == 8:
+                            complete.set()
+                        return len(pcm)
+
+                    output = Mock(sendall=sendall)
+                    stream = Stream(lambda: output, live=True, open_immediately=True)
+                    try:
+                        for packet in packets:
+                            stream.offer(_make_chunk(packet))
+                        resume.set()
+                        self.assertTrue(complete.wait(2))
+                    finally:
+                        resume.set()
+                        stream.close()
+                self.assertEqual(writes, list(range(1, 9)))
+                self.assertEqual((stream.received, stream.dropped, stream.sent), (4096, 0, 12288))
 
     def test_live_stream_ignores_mismatched_clock_domain_stamps(self):
         played = threading.Event()

@@ -16,12 +16,13 @@ FORMAT = "audio/pcm-16k"
 PCM_FORMATS = {FORMAT, "pcm_16k_16bit_mono"}
 EOF_MARKER = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 OUTPUT_RATE = 48000
+INPUT_BYTES_PER_SECOND = 32000  # 16 kHz mono S16LE.
 BLOCK_BYTES = 640  # 20 ms of mono PCM16 at 16 kHz
 LIVE_MIC_TOPIC = "/remote_control/mic"
 LIVE_BLOCK_BYTES = 1024  # One 32 ms remote_mic frame.
 LIVE_MAX_QUEUE_AGE_S = 0.08
-LIVE_MAX_BLOCKS = 3
-LIVE_DDS_DEPTH = 2
+LIVE_MAX_BLOCKS = 8  # One legacy 4096-sample browser burst.
+LIVE_MAX_BURST_S = LIVE_MAX_BLOCKS * LIVE_BLOCK_BYTES / INPUT_BYTES_PER_SECOND
 MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
 
@@ -57,6 +58,7 @@ class Stream:
         self.stopping = Event()
         self.received = self.sent = self.dropped = self.invalid = 0
         self.last_input_at = None
+        self.next_live_at = None
         self.max_input_gap_ms = 0.0
         self.max_queue_wait_ms = 0.0
         self.max_output_write_ms = 0.0
@@ -83,12 +85,12 @@ class Stream:
         size = len(msg.data)
         if not size:
             return
-        if msg.format not in PCM_FORMATS or size % 2 or size > 32000:
+        if msg.format not in PCM_FORMATS or size % 2 or size > INPUT_BYTES_PER_SECOND:
             self.invalid += 1
             return
         pcm = bytes(msg.data)
         marker = pcm == EOF_MARKER
-        arrival = time.monotonic()
+        received_at = arrival = time.monotonic()
         if not marker:
             self.received += size // 2
             if self.live:
@@ -101,9 +103,23 @@ class Stream:
                     lag_ns = time.time_ns() - stamped_at
                     if 0 < lag_ns <= MAX_STAMP_AGE_NS:
                         arrival -= lag_ns / 1_000_000_000
+                if received_at - arrival > LIVE_MAX_QUEUE_AGE_S:
+                    self.dropped += size // 2
+                    return
+                if self.next_live_at is not None:
+                    arrival = max(arrival, self.next_live_at)
+        elif self.live:
+            self.next_live_at = None
         block_bytes = LIVE_BLOCK_BYTES if self.live else BLOCK_BYTES
         for offset in range(0, size, block_bytes):
             block = None if marker else pcm[offset:offset + block_bytes]
+            if self.live and block is not None:
+                # Give co-arriving frames successive playout times in their wire order.
+                # Bound lookahead so an overproducing sender cannot extend the delay.
+                if arrival - received_at >= LIVE_MAX_BURST_S:
+                    self.dropped += (size - offset) // 2
+                    break
+                self.next_live_at = arrival + len(block) / INPUT_BYTES_PER_SECOND
             try:
                 self.blocks.put_nowait((block, arrival))
             except queue.Full:
@@ -119,6 +135,8 @@ class Stream:
                 if previous is not None:
                     self.dropped += len(previous) // 2
                 self.blocks.put_nowait((block, arrival))
+            if self.live and block is not None:
+                arrival = self.next_live_at
 
     def run(self, output=None):
         next_send = retry_after = 0.0
@@ -199,7 +217,7 @@ class Stream:
                 self.sent += accepted // 2
                 if not self.live:
                     # File/TTS input can arrive in bursts; the browser already paces live PCM.
-                    deadline = (next_send if now - next_send < 0.05 else now) + len(block) / 32000
+                    deadline = (next_send if now - next_send < 0.05 else now) + len(block) / INPUT_BYTES_PER_SECOND
                     next_send = max(deadline, time.monotonic())
         except Exception as exc:
             self.error = f"播放线程停止：{exc}"
@@ -303,7 +321,7 @@ class SpeakerCard:
                                  open_immediately=live and bool(self.pulse_sink))
             qos = qos_profile_sensor_data
             if live:
-                qos = QoSProfile(depth=LIVE_DDS_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
+                qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.node.create_subscription(AudioChunk, topic, self.stream.offer, qos)
             self.ros.executor_core.add_node(self.node)
             self.topic = topic
