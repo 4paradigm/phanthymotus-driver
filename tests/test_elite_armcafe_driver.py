@@ -1,0 +1,505 @@
+"""Unit tests for the Elite Robots ArmCafe dual-channel driver."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+from enum import Enum
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from common.vendor_runtime import DriverBundle, marked_strings
+from elite_robots.armcafe.arm_client import ArmClient, ArmPowerRequiredError
+from elite_robots.armcafe.arm_plugin import ArmPlugin
+from elite_robots.armcafe.coffee_client import CoffeeApiClient, compute_md5_sign
+from elite_robots.armcafe.coffee_plugin import CoffeePlugin
+from elite_robots.armcafe.model import JOINT_NAMES, SUPPORTED_MODELS, model_resource
+from elite_robots.armcafe.ownership import ArmBusyError, ArmOwnership
+
+
+# ── Fake Elite CS SDK ────────────────────────────────────────────────────────
+
+class FakeRobotMode(Enum):
+    POWER_OFF = 3
+    POWER_ON = 4
+    IDLE = 5
+    RUNNING = 7
+
+
+class FakeSafetyMode(Enum):
+    NORMAL = 1
+    PROTECTIVE_STOP = 3
+    ROBOT_EMERGENCY_STOP = 7
+
+
+class FakeTaskStatus(Enum):
+    STOPPED = 0
+    PLAYING = 1
+    PAUSED = 2
+
+
+class FakeTrajectoryMotionResult(Enum):
+    SUCCESS = 0
+    CANCELED = 1
+    FAILURE = 2
+
+
+class FakeTrajectoryControlAction(Enum):
+    CANCEL = 0
+    NOOP = 1
+    START = 2
+
+
+class FakeFreedriveAction(Enum):
+    FREEDRIVE_END = 0
+    FREEDRIVE_NOOP = 1
+    FREEDRIVE_START = 2
+
+
+class FakeEliteSDK:
+    RobotMode = FakeRobotMode
+    SafetyMode = FakeSafetyMode
+    TaskStatus = FakeTaskStatus
+    TrajectoryMotionResult = FakeTrajectoryMotionResult
+    TrajectoryControlAction = FakeTrajectoryControlAction
+    FreedriveAction = FakeFreedriveAction
+
+    def __init__(self, *, robot_mode=FakeRobotMode.POWER_OFF, safety_mode=FakeSafetyMode.NORMAL, robot_type="CS612"):
+        self.state = {
+            "robot_mode": robot_mode,
+            "safety_mode": safety_mode,
+            "robot_type": robot_type,
+            "speed_scaling": 50.0,
+            "task_status": FakeTaskStatus.STOPPED,
+            "joints_rad": [0.0, -math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0],
+            "tcp_pose": [0.3, 0.1, 0.4, 0.0, 0.0, 0.0],
+            "trajectory_points": [],
+            "freedrive_actions": [],
+        }
+        outer = self
+
+        class DashboardClientInterface:
+            def connect(self, ip, port=29999):
+                return True
+
+            def disconnect(self):
+                return True
+
+            def robotType(self):
+                return outer.state["robot_type"]
+
+            def robotMode(self):
+                return outer.state["robot_mode"]
+
+            def safetyMode(self):
+                return outer.state["safety_mode"]
+
+            def runningStatus(self):
+                return outer.state["task_status"]
+
+            def speedScaling(self):
+                return outer.state["speed_scaling"]
+
+            def setSpeedScaling(self, val):
+                outer.state["speed_scaling"] = float(val)
+                return True
+
+            def powerOn(self):
+                outer.state["robot_mode"] = FakeRobotMode.IDLE
+                return True
+
+            def brakeRelease(self):
+                outer.state["robot_mode"] = FakeRobotMode.RUNNING
+                return True
+
+            def powerOff(self):
+                outer.state["robot_mode"] = FakeRobotMode.POWER_OFF
+                return True
+
+            def unlockProtectiveStop(self):
+                outer.state["safety_mode"] = FakeSafetyMode.NORMAL
+                return True
+
+            def closeSafetyDialog(self):
+                return True
+
+            def loadTask(self, path):
+                outer.state["task_path"] = path
+                return True
+
+            def playProgram(self):
+                outer.state["task_status"] = FakeTaskStatus.PLAYING
+                return True
+
+            def pauseProgram(self):
+                outer.state["task_status"] = FakeTaskStatus.PAUSED
+                return True
+
+            def stopProgram(self):
+                outer.state["task_status"] = FakeTaskStatus.STOPPED
+                return True
+
+            def getTaskStatus(self):
+                return outer.state["task_status"]
+
+        class RtsiIOInterface:
+            def __init__(self, out_recipe, in_recipe, freq):
+                self.out_recipe = out_recipe
+                self.in_recipe = in_recipe
+                self.freq = freq
+
+            def connect(self, ip):
+                return True
+
+            def disconnect(self):
+                return True
+
+            def getActualJointPositions(self):
+                return list(outer.state["joints_rad"])
+
+            def getActualJointVelocity(self):
+                return [0.0] * 6
+
+            def getActualJointTorques(self):
+                return [1.0] * 6
+
+            def getActualJointCurrent(self):
+                return [0.5] * 6
+
+            def getJointTemperatures(self):
+                return [32.0] * 6
+
+            def getActualTCPPose(self):
+                return list(outer.state["tcp_pose"])
+
+            def getActualTCPSpeed(self):
+                return [0.0] * 6
+
+            def getActualTCPForce(self):
+                return [0.0] * 6
+
+            def getPayloadMass(self):
+                return 1.2
+
+            def getActualRobotVoltage(self):
+                return 48.0
+
+            def getActualRobotCurrent(self):
+                return 2.1
+
+        class EliteDriverConfig:
+            robot_ip = ""
+            local_ip = ""
+            headless_mode = True
+            script_file_path = ""
+
+        class EliteDriver:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self._cb = None
+                self._connected = True
+
+            def isRobotConnected(self):
+                return self._connected
+
+            def sendExternalControlScript(self):
+                self._connected = True
+                return True
+
+            def setTrajectoryResultCallback(self, cb):
+                self._cb = cb
+
+            def writeTrajectoryControlAction(self, action, count, timeout):
+                return True
+
+            def writeTrajectoryPoint(self, point, point_time, blend, is_cartesian):
+                outer.state["trajectory_points"].append((list(point), point_time, blend, is_cartesian))
+                if self._cb is not None:
+                    self._cb(FakeTrajectoryMotionResult.SUCCESS)
+                return True
+
+            def writeIdle(self, timeout):
+                return True
+
+            def writeFreedrive(self, action, timeout):
+                outer.state["freedrive_actions"].append(action)
+                return True
+
+            def stopControl(self):
+                self._connected = False
+
+        self.DashboardClientInterface = DashboardClientInterface
+        self.RtsiIOInterface = RtsiIOInterface
+        self.EliteDriverConfig = EliteDriverConfig
+        self.EliteDriver = EliteDriver
+
+
+# ── Schema & Lifecycle Contract Tests ────────────────────────────────────────
+
+def test_driver_yaml_and_tool_schemas_contract():
+    driver_yaml = yaml.safe_load((ROOT / "elite_robots/armcafe/driver.yaml").read_text(encoding="utf-8"))
+    assert driver_yaml["id"] == "elite-robots-armcafe-driver"
+    assert driver_yaml["hardware_model"] == "armcafe"
+    assert driver_yaml["port"] == 15752
+    assert "../../common" in driver_yaml["build_context_extras"]
+    yaml_cards = [c["name"] for c in driver_yaml["cards"]]
+    assert len(yaml_cards) == 9
+
+    ownership = ArmOwnership()
+    coffee = CoffeePlugin({}, ownership=ownership)
+    arm = ArmPlugin({}, ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    bundle = DriverBundle([coffee, arm])
+    tools = bundle.get_all_tools()
+    tool_map = {t["name"]: t for t in tools}
+    assert set(tool_map.keys()) == set(yaml_cards)
+
+    # Every actuator must declare x-resource and describe every input parameter.
+    for name, definition in tool_map.items():
+        if definition["type"] == "actuator":
+            schema = definition["inputSchema"]
+            assert "x-resource" in schema, f"{name} missing x-resource"
+            for prop_name, prop_def in schema["properties"].items():
+                assert prop_def.get("description"), f"{name}.{prop_name} missing description"
+
+    assert "make" in tool_map["coffee_maker"]["inputSchema"]["x-completion"]["actions"]
+    assert set(tool_map["arm_control"]["inputSchema"]["x-completion"]["actions"]) == {"move_j", "rel_move_j", "move_l"}
+    assert tool_map["teach"]["inputSchema"]["x-completion"]["actions"] == ["replay"]
+    for dangerous in ("motor_power", "arm_control", "teach"):
+        assert tool_map[dangerous]["inputSchema"]["x-is-dangerous"] is True
+
+    # Every non-resource card must answer start/stop/info with a dict containing state.
+    for name, definition in tool_map.items():
+        if definition["type"] == "resource":
+            res = bundle.dispatch(name, {})
+            assert res["available"] is True
+            continue
+        for action in ("info", "start", "stop"):
+            res = bundle.dispatch(name, {"action": action})
+            assert isinstance(res, dict), f"{name}.{action} returned non-dict"
+            assert "state" in res, f"{name}.{action} missing state"
+
+
+# ── Coffee Client & Plugin Tests ─────────────────────────────────────────────
+
+def test_coffee_md5_signing_and_order_create_unsigned():
+    # Verify MD5 formula directly
+    params = {"equipmentId": 81, "corpUUID": "abc", "unused": None, "sign": "old"}
+    expected = hashlib.md5(b"13800138000&corpUUID=abc&equipmentId=81&13800138000").hexdigest()
+    assert compute_md5_sign(params, "13800138000") == expected
+
+    calls = []
+
+    def fake_requester(url, payload, headers, timeout):
+        calls.append((url, dict(payload), dict(headers)))
+        if url.endswith("/user/auth/login"):
+            return {
+                "code": 200,
+                "result": {"token": "tok_123", "corpUUID": "corp_1", "mobile": "13800138000", "expire": 86400},
+            }
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {
+                "code": 200,
+                "result": {"list": [{"makeConfigId": 10, "mcUUID": "mc_10", "goodsName": "美式咖啡", "price": 12.0}]},
+            }
+        if url.endswith("/order/place/create"):
+            assert "sign" not in payload, "/order/place/create must NOT include sign"
+            return {
+                "code": 200,
+                "result": {"orderCode": "ORD001", "orderUUID": "ord_u1", "items": [{"otdUUID": "otd_1", "makeConfigId": 10}]},
+            }
+        return {"code": 200, "result": {}}
+
+    client = CoffeeApiClient(
+        {"coffee": {"account": "u", "password": "p", "equipment_id": 81}},
+        requester=fake_requester,
+    )
+    menu = client.query_menu()
+    assert len(menu) == 1 and menu[0]["goodsName"] == "美式咖啡"
+    assert calls[1][1]["sign"] == compute_md5_sign(
+        {"corpUUID": "corp_1", "equipmentId": 81, "state": 1}, "13800138000"
+    )
+    assert calls[1][2]["Access-Token"] == "tok_123"
+
+    res = client.create_order([{"makeConfigId": 10, "mcUUID": "mc_10", "goodsName": "美式咖啡", "count": 1, "price": 12.0, "sum": 12.0}])
+    assert res["orderCode"] == "ORD001"
+
+
+def test_coffee_maker_multi_cup_acp_and_decoupling():
+    otd_polls = {"otd_a": 0, "otd_b": 0}
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "13900000000", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {
+                "code": 200,
+                "result": [
+                    {"makeConfigId": 1, "mcUUID": "u1", "goodsName": "拿铁", "price": 15.0},
+                    {"makeConfigId": 2, "mcUUID": "u2", "goodsName": "美式", "price": 12.0},
+                ],
+            }
+        if url.endswith("/order/place/create"):
+            return {
+                "code": 200,
+                "result": {
+                    "orderCode": "ORD_MULTI",
+                    "orderUUID": "ou_multi",
+                    "items": [{"otdUUID": "otd_a", "makeConfigId": 1}, {"otdUUID": "otd_b", "makeConfigId": 2}],
+                },
+            }
+        if url.endswith("/order/place/otdstatus"):
+            uid = payload["otdUUID"]
+            otd_polls[uid] += 1
+            state = "SUCCESS" if otd_polls[uid] >= 2 else "MAKING"
+            return {"code": 200, "result": {"makeState": state}}
+        return {"code": 200, "result": {}}
+
+    completed = []
+    done_ev = threading.Event()
+
+    def on_notify(action_id, status, result):
+        completed.append((action_id, status, result))
+        done_ev.set()
+
+    cfg = {
+        "coffee": {"account": "a", "password": "b", "equipment_id": 81, "order_poll_interval_s": 0.05},
+        "arm": {"controller_ip": ""},  # Decoupled: no arm IP configured
+    }
+    ownership = ArmOwnership()
+    coffee = CoffeePlugin(
+        cfg,
+        client=CoffeeApiClient(cfg, requester=fake_requester),
+        ownership=ownership,
+        notify=on_notify,
+    )
+    arm = ArmPlugin(cfg, ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    bundle = DriverBundle([coffee, arm])
+
+    res = bundle.dispatch(
+        "coffee_maker",
+        {"action": "make", "items": [{"goodsName": "拿铁", "count": 1}, {"goodsName": "美式", "count": 1}]},
+    )
+    assert res["state"] == "running"
+    marked = marked_strings(res)
+    assert len(marked) == 1
+
+    # ACP callback must wait for response_sent barrier.
+    time.sleep(0.15)
+    assert not done_ev.is_set()
+
+    bundle.action_response_sent(marked[0])
+    assert done_ev.wait(timeout=3.0)
+    assert completed[0][1] == "completed"
+    assert completed[0][2]["otd_states"] == {"otd_a": "SUCCESS", "otd_b": "SUCCESS"}
+    assert ownership.owner is None
+
+
+# ── Arm Safety, Power Gate, Ownership, Teach & Model Tests ───────────────────
+
+def test_arm_power_gate_and_motor_power_flow():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.POWER_OFF)
+    cfg = {"arm": {"controller_ip": "192.168.1.200", "model_name": "cs66"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    completed = []
+    done_ev = threading.Event()
+
+    def on_notify(aid, status, result):
+        completed.append((aid, status, result))
+        done_ev.set()
+
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=on_notify)
+    bundle = DriverBundle([arm])
+
+    # Calling arm_control while unpowered must fail and explicitly point to motor_power.
+    with pytest.raises(ArmPowerRequiredError) as exc_info:
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 10.0, "confirm_move": True})
+    assert "motor_power" in str(exc_info.value)
+
+    # Enable via motor_power.
+    res_power = bundle.dispatch("motor_power", {"action": "enable", "confirm": True})
+    assert res_power["ok"] is True
+    assert res_power["robot_mode"] == "RUNNING"
+
+    # Now move_j succeeds and completes via ACP after response_sent.
+    res_move = bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 15.0, "move_time_s": 1.0, "confirm_move": True})
+    assert res_move["state"] == "running"
+    marked = marked_strings(res_move)
+    assert len(marked) == 1
+    bundle.action_response_sent(marked[0])
+    assert done_ev.wait(timeout=3.0)
+    assert completed[0][1] == "completed"
+
+
+def test_arm_blocked_when_coffee_machine_busy():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(
+        cfg,
+        client=arm_client,
+        coffee_busy_check=lambda: (True, "coffee machine reports isBusy=423"),
+    )
+    bundle = DriverBundle([arm])
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+
+
+def test_teach_freedrive_record_and_replay(tmp_path):
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200", "teach_data_dir": str(tmp_path), "freedrive_sample_hz": 50.0}}
+    completed = []
+    done_ev = threading.Event()
+
+    def on_notify(aid, status, result):
+        completed.append((aid, status, result))
+        done_ev.set()
+
+    arm = ArmPlugin(cfg, client=ArmClient(cfg, sdk=sdk), notify=on_notify)
+    bundle = DriverBundle([arm])
+
+    res_start = bundle.dispatch("teach", {"action": "start_freedrive", "trajectory_name": "pour_demo", "confirm_move": True})
+    assert res_start["state"] == "recording"
+    time.sleep(0.08)
+    res_stop = bundle.dispatch("teach", {"action": "stop_freedrive", "trajectory_name": "pour_demo"})
+    assert res_stop["saved"] is True
+    assert res_stop["point_count"] >= 1
+
+    listed = bundle.dispatch("teach", {"action": "list_trajectories"})
+    assert "pour_demo" in listed["trajectories"]
+
+    res_replay = bundle.dispatch("teach", {"action": "replay", "trajectory_name": "pour_demo", "point_time_s": 0.1, "confirm_move": True})
+    assert res_replay["state"] == "running"
+    marked = marked_strings(res_replay)
+    bundle.action_response_sent(marked[0])
+    assert done_ev.wait(timeout=3.0)
+    assert completed[0][1] == "completed"
+
+
+def test_model_urdf_all_models_and_autodetect():
+    assert len(SUPPORTED_MODELS) == 10
+    default_res = model_resource()
+    assert default_res["model_name"] == "cs66"
+    assert default_res["model_source"] == "default_fallback"
+
+    auto_res = model_resource(detected_type="CS612-V2", configured_name="cs66")
+    assert auto_res["model_name"] == "cs612"
+    assert auto_res["model_source"] == "dashboard_robot_type"
+
+    for m in SUPPORTED_MODELS:
+        res = model_resource(configured_name=m)
+        assert res["model_name"] == m
+        root = ET.fromstring(res["urdf"])
+        revolute = [j.get("name") for j in root.findall("joint") if j.get("type") == "revolute"]
+        assert revolute == list(JOINT_NAMES)
