@@ -276,6 +276,8 @@ def test_driver_yaml_and_tool_schemas_contract():
     ownership = ArmOwnership()
     coffee = CoffeePlugin({}, ownership=ownership)
     arm = ArmPlugin({}, ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    assert CoffeePlugin.PREFIX == "coffee" and coffee.PREFIX == "coffee"
+    assert ArmPlugin.PREFIX == "arm" and arm.PREFIX == "arm"
     bundle = DriverBundle([coffee, arm])
     tools = bundle.get_all_tools()
     tool_map = {t["name"]: t for t in tools}

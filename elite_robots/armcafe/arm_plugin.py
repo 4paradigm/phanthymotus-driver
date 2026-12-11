@@ -49,6 +49,8 @@ class _FreedriveSession:
 class ArmPlugin:
     """Provides model, joints, robot_state, estop, motor_power, arm_control and teach cards."""
 
+    PREFIX = "arm"
+
     def __init__(
         self,
         config: dict[str, Any],

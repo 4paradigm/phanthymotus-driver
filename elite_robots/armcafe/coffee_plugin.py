@@ -25,6 +25,8 @@ TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CAN
 class CoffeePlugin:
     """Provides coffee_state (sensor) and coffee_maker (actuator, with merged menu)."""
 
+    PREFIX = "coffee"
+
     def __init__(
         self,
         config: dict[str, Any],
