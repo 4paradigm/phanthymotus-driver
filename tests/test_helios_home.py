@@ -338,7 +338,8 @@ def test_undock_rejects_motor_disabled(home):
 def test_completion_timeout_covers_max_go_home(home):
     plugin, _, _, _ = home
     timeout = plugin.get_tool()["inputSchema"]["x-completion"]["timeout"]
-    assert timeout >= 1800 + 15 + 30
+    # Single shared 1800 s budget for all motion legs + confirm + margin.
+    assert timeout >= 1800 + 30 + 30
 
 
 @pytest.mark.parametrize("angle", [1e308, 181, -181])

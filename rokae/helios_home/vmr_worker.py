@@ -463,16 +463,25 @@ class Worker:
             job = self.jobs.get(job_id)
         if job is None:
             raise RuntimeError("charge job disappeared")
+        # A single wall-clock budget shared by all legs: navigation, coarse
+        # reverse and charge.  Each leg uses only the time still remaining, so
+        # a valid action can never exceed `timeout` overall (the ACP completion
+        # deadline in card.py is sized for exactly this one budget).
+        deadline = time.monotonic() + timeout
         coarse = None
         if approach and self.nav is not None:
-            await self._navigate_async(job, pose, timeout)
+            await self._navigate_async(job, pose, max(0.1, deadline - time.monotonic()))
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             if coarse_dock and self.point_cloud is not None:
-                coarse = await self._reverse_align(job, min(timeout, 30.0),
-                                                   max_distance=coarse_max_distance)
+                coarse = await self._reverse_align(
+                    job, max(0.1, deadline - time.monotonic()),
+                    max_distance=coarse_max_distance)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"charge task exceeded total {timeout:g}s budget")
         handle = self.robot_task.async_charge_task(pose)
         with self.jobs_lock:
             job = self.jobs.get(job_id)
@@ -485,10 +494,10 @@ class Worker:
             handle.cancel()
         future = handle.future
         try:
-            result = await asyncio.wait_for(future, timeout)
+            result = await asyncio.wait_for(future, remaining)
         except asyncio.TimeoutError:
             handle.cancel()
-            raise TimeoutError(f"charge task did not finish within {timeout:g}s")
+            raise TimeoutError(f"charge task did not finish within total {timeout:g}s budget")
         if job["cancel"].is_set():
             raise RuntimeError("charge task cancelled")
         error = _task_error(result, "VMR charge task")

@@ -109,9 +109,12 @@ class HomeCard:
         )
         schema["x-resource"] = "base"
         schema["x-is-dangerous"] = True
+        # go_home uses ONE shared wall-clock budget (timeout) for navigation +
+        # charge in the worker, then adds charge-confirmation telemetry.  The
+        # completion deadline must cover that total plus the ACP delivery margin.
         schema["x-completion"] = {
             "actions": ["go_home"],
-            "timeout": int(_MAX_GO_HOME_TIMEOUT + 20 + self.charge_confirm_timeout),
+            "timeout": int(_MAX_GO_HOME_TIMEOUT + self.charge_confirm_timeout + 30),
         }
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
         return tool(
