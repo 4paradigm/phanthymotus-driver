@@ -45,7 +45,10 @@ an incompatible format.
 
 - This card runs in dry-run mode only. The Core DDS subscriber processes the
   stream locally, and `info` reports the accepted source, verdict, simulated
-  output and any fault. The card rejects `dry_run: false`.
+  output and any fault. The card rejects `dry_run: false`. Actions from `loco`
+  and `loco_relative_move` stop the stream before requesting motion. After an
+  attempted move, restarting the stream requires the motion worker to confirm
+  that the base is idle.
 - For simulation, translation is capped at a combined 0.30 m/s and yaw at
   0.30 rad/s. Each accepted frame can change `vx` or `vy` by at most 0.20 m/s,
   and `wz` by at most 0.20 rad/s, before deadband and planar shaping. A valid

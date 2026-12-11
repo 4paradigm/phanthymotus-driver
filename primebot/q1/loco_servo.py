@@ -8,7 +8,6 @@ import time
 from common.control import ControlSink
 from common.vendor_runtime import action_schema, tool
 
-NAME = "loco_servo"
 WATCHDOG_MS = 500
 WATCHDOG_POLL_S = .05
 LINEAR_LIMIT = .30
@@ -113,9 +112,12 @@ class VelocityStream:
 
 
 class LocoServoCard:
-    def __init__(self, ros):
+    PREFIX = "loco_servo"
+
+    def __init__(self, ros, loco=None):
         self.ros = ros
-        self.lock = threading.Lock()
+        self.loco = loco
+        self.lock = loco.handoff_lock if loco is not None else threading.RLock()
         self.stream = self.topic = self.node = None
 
     def get_tools(self):
@@ -132,7 +134,7 @@ class LocoServoCard:
         schema["x-resource"] = "base"
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
-        definition = tool(NAME, "actuator", "Q1 连续速度空跑，检查速度、来源优先级和超时。", schema,
+        definition = tool(self.PREFIX, "actuator", "Q1 连续速度空跑，检查速度、来源优先级和超时。", schema,
                           topic_in=[{"format": "control/velocity", "desc": "motus.control/1 机身速度"}])
         return [definition]
 
@@ -199,7 +201,7 @@ class LocoServoCard:
 
     def dispatch(self, action, args):
         with self.lock:
-            if action in (NAME, "info"):
+            if action in (self.PREFIX, "info"):
                 status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
                 return {**status, "control_interface": deepcopy(DESCRIPTOR), "input_topic": self.topic}
             if action == "stop":
@@ -213,6 +215,10 @@ class LocoServoCard:
                 return {"state": "error", "message": "请连接 control/velocity 或填写绝对 ROS 话题名"}
             if self.ros.executor_core is None:
                 return {"state": "error", "message": "Core DDS 未启用"}
+            if self.loco is not None:
+                error = self.loco.servo_start_error()
+                if error is not None:
+                    return error
             self._stop()
             stream = VelocityStream()
             try:

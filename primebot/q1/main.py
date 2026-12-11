@@ -18,13 +18,16 @@ def build_plugins(config, namespace, ros):
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    loco = LocoCard(link)
+    servo = LocoServoCard(ros, loco)
+    loco.bind_servo(servo)
     return [
         state,
         BatteryCard(namespace, ros, link),
         PresetPosturesCard(link),
         mic,
-        LocoCard(link),
-        LocoServoCard(ros),
+        loco,
+        servo,
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         VisionCaptureCard(config.get("vision_capture", {}),

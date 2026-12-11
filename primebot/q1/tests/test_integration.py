@@ -20,6 +20,7 @@ class IntegratedEntryContract(unittest.TestCase):
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope['MicCard'].from_ros = Mock(return_value=Mock(pulse_server='pulse-server', source='pulse-source'))
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
+        scope['LocoCard'].return_value = Mock(name="loco")
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -31,12 +32,14 @@ class IntegratedEntryContract(unittest.TestCase):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         state = constructors["LocoStateCard"].return_value
         mic = constructors["MicCard"].from_ros.return_value
-        self.assertEqual(result, [state, "BatteryCard", "PresetPosturesCard", mic, "LocoCard",
+        loco = constructors["LocoCard"].return_value
+        self.assertEqual(result, [state, "BatteryCard", "PresetPosturesCard", mic, loco,
                                   "LocoServoCard", "JointsCard", "ExpressionCard", "VisionCaptureCard"])
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
         ros = constructors["LocoStateCard"].call_args.args[1]
-        constructors["LocoServoCard"].assert_called_once_with(ros)
+        constructors["LocoServoCard"].assert_called_once_with(ros, loco)
+        loco.bind_servo.assert_called_once_with(constructors["LocoServoCard"].return_value)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

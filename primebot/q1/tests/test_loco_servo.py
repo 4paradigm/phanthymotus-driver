@@ -1,15 +1,18 @@
 """Velocity admission and dry-run card lifecycle without ROS or hardware."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import sys
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
+from loco import LocoCard, RELATIVE_TOOL
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
 
 
@@ -90,6 +93,8 @@ class CardTest(unittest.TestCase):
         card = LocoServoCard(Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
+        self.assertEqual(LocoServoCard.PREFIX, "loco_servo")
+        self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertEqual(schema["properties"]["dry_run"]["enum"], [True])
         self.assertNotIn("confirm", schema["properties"])
@@ -159,3 +164,83 @@ class CardTest(unittest.TestCase):
             self.assertEqual(card.dispatch("info", {})["holder"], "navi")
         card.stop()
         next_node.destroy_node.assert_called_once()
+
+
+class HandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.ros, self.link = Mock(), Mock()
+        self.loco = LocoCard(self.link)
+        self.servo = LocoServoCard(self.ros, self.loco)
+        self.loco.bind_servo(self.servo)
+        subscribe_patch = patch.object(self.servo, "_subscription_node", side_effect=lambda *_: Mock())
+        self.subscribe = subscribe_patch.start()
+        self.addCleanup(subscribe_patch.stop)
+        self.addCleanup(self.servo.stop)
+
+    def start_stream(self):
+        return self.servo.dispatch("start", {"input_topic": "/test"})
+
+    def test_timed_and_relative_actions_stop_stream_before_ipc(self):
+        for tool, action, params in ((LocoCard.PREFIX, "move", {"vx": .2}),
+                                     (RELATIVE_TOOL, "move_distance", {"x_m": .4}),
+                                     (RELATIVE_TOOL, "rotate", {"angle_deg": 20})):
+            with self.subTest(action=action):
+                self.link.request.side_effect = None
+                self.link.request.return_value = {"state": "completed", "busy": False}
+                self.assertEqual(self.start_stream()["state"], "running")
+                old_node, old_stream = self.servo.node, self.servo.stream
+
+                def request(kind, payload, timeout):
+                    self.assertEqual((kind, payload[0]), ("locomotion", action))
+                    old_node.destroy_node.assert_called_once()
+                    self.assertIsNone(self.servo.stream)
+                    with patch.object(old_stream, "submit") as submit:
+                        self.servo._receive(old_stream, json.dumps(command()))
+                        submit.assert_not_called()
+                    return {"accepted": True, "busy": True, "state": "preparing"}
+
+                self.link.request.side_effect = request
+                reply = self.loco.dispatch(action, {"_tool_name": tool, **params})
+                self.addCleanup(reply["action_id"].completion[0].close)
+                self.assertTrue(reply["accepted"])
+
+    def test_servo_refuses_until_worker_confirms_idle_including_uncertain_admission(self):
+        self.link.request.side_effect = [
+            {"state": "unknown", "message": "IPC timeout"},
+            {"state": "settling", "busy": True},
+            {"state": "initializing", "message": "Link reconnecting"},
+            {"state": "completed", "busy": False},
+        ]
+        reply = self.loco.dispatch("move", {"_tool_name": LocoCard.PREFIX, "vx": .2})
+        self.assertEqual(reply["state"], "unknown")
+        self.assertEqual(self.start_stream()["state"], "busy")
+        self.assertEqual(self.start_stream()["state"], "error")
+        self.subscribe.assert_not_called()
+        self.assertEqual(self.start_stream()["state"], "running")
+        self.subscribe.assert_called_once()
+        self.link.request.assert_called_with("locomotion", ("info", {"_tool_name": LocoCard.PREFIX}), 2)
+        self.link.request.reset_mock()
+        self.assertEqual(self.start_stream()["state"], "running")
+        self.link.request.assert_not_called()
+
+    def test_motion_ipc_holds_the_shared_handoff_lock(self):
+        entered, release = Event(), Event()
+
+        def delayed_request(*_):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError("test did not release the IPC")
+            return {"state": "busy"}
+
+        self.link.request.side_effect = delayed_request
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            action = executor.submit(self.loco.dispatch, "move", {"_tool_name": LocoCard.PREFIX, "vx": .2})
+            try:
+                self.assertTrue(entered.wait(3))
+                acquired = self.servo.lock.acquire(blocking=False)
+                if acquired:
+                    self.servo.lock.release()
+                self.assertFalse(acquired)
+            finally:
+                release.set()
+            self.assertEqual(action.result(timeout=3)["state"], "busy")
