@@ -160,6 +160,9 @@ class LocalizationModeManagerTest(unittest.TestCase):
         self.assertIn("--backup-dir", installer)
         self.assertIn("systemctl disable panther-mapping-slam.service", installer)
         self.assertNotIn("systemctl enable panther-mapping-slam.service", installer)
+        self.assertIn("LOCALIZATION_STATE_FILE", installer)
+        self.assertIn('{"mode":"static","map_name"', installer)
+        self.assertIn("mktemp", installer)
         self.assertIn("Wants=panther-ekf.service", manager_unit)
         self.assertIn("After=network.target panther-ekf.service", manager_unit)
 

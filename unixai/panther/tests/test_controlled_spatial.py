@@ -821,6 +821,28 @@ class StraightPlanTests(unittest.TestCase):
             finally:
                 plugin.store.close()
 
+    def test_static_map_state_file_overrides_configured_default(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            control_dir = root_path / "control"
+            control_dir.mkdir()
+            state_file = control_dir / "state.json"
+            state_file.write_text(
+                json.dumps({"mode": "static", "map_name": "installed_map"}),
+                encoding="utf-8",
+            )
+            plugin = MODULE.ControlledSpatialPlugin({
+                "static_map_mode": True,
+                "static_map_name": "configured_default",
+                "localization_state_file": str(state_file),
+                "native_slam_pcd_dir": str(root_path / "maps"),
+                "native_slam_db_path": str(root_path / "spatial.db"),
+            }, namespace="", executor=None)
+            try:
+                self.assertEqual(plugin.static_map_name, "installed_map")
+            finally:
+                plugin.store.close()
+
     def test_archive_generates_map_server_yaml_and_pgm(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)

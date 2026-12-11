@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CONFIG_DIR=/home/unix_ai/config
+LOCALIZATION_CONTROL_DIR=/opt/phanthy-motus/data/localization_control
+LOCALIZATION_STATE_FILE="${LOCALIZATION_CONTROL_DIR}/state.json"
 UNIT_DIR=/etc/systemd/system
 DROPIN_DIR="${UNIT_DIR}/slam.service.d"
 LAUNCHER_DROPIN="${DROPIN_DIR}/20-panther-launcher.conf"
@@ -137,6 +139,9 @@ for file in \
 done
 
 install -d -m 0755 "$CONFIG_DIR" "$MANAGER_DIR" "$DROPIN_DIR"
+install -d -m 0755 -o root -g root "$LOCALIZATION_CONTROL_DIR"
+chown root:root "$LOCALIZATION_CONTROL_DIR"
+chmod 0755 "$LOCALIZATION_CONTROL_DIR"
 
 backup_file "${CONFIG_DIR}/ekf_mh3.yaml"
 backup_file "${CONFIG_DIR}/amcl_formal.yaml"
@@ -144,6 +149,7 @@ backup_file "${CONFIG_DIR}/start_static_localization.sh"
 backup_file "${CONFIG_DIR}/ros_domain_id.env"
 backup_file "${CONFIG_DIR}/static_map.path"
 backup_file "${CONFIG_DIR}/panther_lidar_mode"
+backup_file "$LOCALIZATION_STATE_FILE"
 backup_file "${MANAGER_DIR}/panther_localization_mode_manager.py"
 backup_file "${UNIT_DIR}/panther-ekf.service"
 backup_file "${UNIT_DIR}/panther-static-localization.service"
@@ -169,6 +175,13 @@ printf '%s\n' "${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml" \
     > "${CONFIG_DIR}/static_map.path"
 printf '%s\n' "${LIDAR_MODE}" > "${CONFIG_DIR}/panther_lidar_mode"
 chmod 0644 "${CONFIG_DIR}/panther_lidar_mode"
+trap 'rm -f "${STATE_TMP:-}"' EXIT
+STATE_TMP=$(mktemp "${LOCALIZATION_STATE_FILE}.tmp.XXXXXX")
+printf '{"mode":"static","map_name":"%s"}\n' "$MAP_NAME" > "$STATE_TMP"
+chmod 0644 "$STATE_TMP"
+chown root:root "$STATE_TMP"
+mv -f "$STATE_TMP" "$LOCALIZATION_STATE_FILE"
+trap - EXIT
 
 install -m 0644 "${SCRIPT_DIR}/panther-ekf.service" \
     "${UNIT_DIR}/panther-ekf.service"

@@ -66,6 +66,9 @@ The installer:
 - installs but explicitly disables `panther-mapping-slam.service`; the mode
   manager starts it only when `start_mapping` requests mapping mode
 - writes `static_map.path` for the selected map
+- atomically seeds `/opt/phanthy-motus/data/localization_control/state.json`
+  with `{"mode":"static","map_name":"<map_name>"}` so the driver starts on the
+  installer-selected map rather than the hard-coded config default
 - requires an explicit Nav2 policy choice on every installation:
   `--apply-nav2-policy` applies the reviewed policy with a separate backup
   directory, while `--skip-nav2-policy` intentionally leaves vendor Nav2 files
