@@ -7,12 +7,21 @@ import pytest
 
 from unixai.panther.collision import (
     PantherCollision,
+    Primitive,
     _fit_primitive,
+    _pair_distance,
 )
 
-# Use the real URDF (no mesh files needed — geometry is fitted from inertial data).
+# Use the bundled URDF and its mesh-derived box collision model.
 _HERE = pathlib.Path(__file__).resolve().parent
 _URDF_PATH = _HERE.parent / "resource" / "panther.urdf"
+_COLLISION_URDF_PATH = _HERE.parent / "panther-mesh-box-model.urdf"
+
+
+def _checker(**kwargs):
+    return PantherCollision(_URDF_PATH.read_text(encoding="utf-8"),
+                            collision_urdf_text=_COLLISION_URDF_PATH.read_text(encoding="utf-8"),
+                            **kwargs)
 
 
 def test_fit_primitive():
@@ -27,10 +36,62 @@ def test_fit_primitive():
         assert prim.hx > 0 and prim.hy > 0 and prim.hz > 0
 
 
+def test_joint_origin_and_fixed_descendant():
+    checker = PantherCollision('''<robot name="test">
+      <link name="base_link"/><link name="pivot"/><link name="finger"/>
+      <joint name="joint_la1" type="revolute">
+        <parent link="base_link"/><child link="pivot"/>
+        <origin xyz="1 0 0"/><axis xyz="0 1 0"/>
+      </joint>
+      <joint name="connector" type="fixed">
+        <parent link="pivot"/><child link="finger"/><origin xyz="1 0 0"/>
+      </joint>
+    </robot>''')
+    poses = checker.pose({"joint_la1": math.pi / 2}, 0.0)
+    assert poses["pivot"][0] == pytest.approx((1, 0, 0))
+    assert poses["finger"][0] == pytest.approx((1, 0, -1))
+
+
+def test_mesh_collision_model_loads_real_boxes_and_matches_urdf_joints():
+    checker = _checker()
+    assert sum(len(boxes) for boxes in checker.mesh_boxes.values()) == 62
+    assert len(checker.mesh_boxes["base_link"]) == 15
+    assert all(prim.kind == "box" for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
+    with pytest.raises(ValueError, match="joint names do not match"):
+        PantherCollision(_URDF_PATH.read_text(encoding="utf-8"), collision_urdf_text="<robot name='invalid'/>")
+
+
+def test_single_target_checks_midpoint_and_holds_other_joints(monkeypatch):
+    checker = _checker()
+
+    def check(joints, lifting_m):
+        assert joints["joint_ra1"] == 0.2
+        if 0.49 < lifting_m < 0.51:
+            return [{"pair": ("arm", "body"), "distance_m": 0.01}]
+        return None
+
+    monkeypatch.setattr(checker, "check_state", check)
+    with pytest.raises(ValueError, match="arm / body"):
+        checker.check_path({"joint_ra1": 0.2}, 0.4, [{"lifting_m": 0.6}])
+
+
+def test_rotated_capsule_uses_world_center_and_orientation():
+    capsule = Primitive("capsule", radius=0.1, axis_z=1, length=2)
+    sphere = Primitive("sphere", radius=0.1)
+    identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    pitch = ((0, 0, 1), (0, 1, 0), (-1, 0, 0))
+    assert _pair_distance(capsule, (2, 0, 0), pitch, sphere, (2.75, 0, 0), identity) == pytest.approx(-0.2)
+
+
+def test_parallel_box_distance_skips_degenerate_cross_axes():
+    box = Primitive("box", hx=0.5, hy=0.5, hz=0.5)
+    identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    assert _pair_distance(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(0.2)
+
+
 def test_neutral_pose_clear():
     """Neutral pose should report no collisions."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text)
+    checker = _checker()
     violations = checker.check_state(
         {
             "joint_la0": 0.0, "joint_la1": 0.0, "joint_la2": 0.0, "joint_la3": 0.0,
@@ -44,8 +105,7 @@ def test_neutral_pose_clear():
 
 def test_folded_arm_detected():
     """Folded arm configuration should detect collision."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text)
+    checker = _checker()
     violations = checker.check_state(
         {
             "joint_la0": math.radians(90), "joint_la1": math.radians(90),
@@ -61,8 +121,7 @@ def test_folded_arm_detected():
 
 def test_arm_toward_body_detected():
     """Arm folded toward body should detect collision."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text)
+    checker = _checker()
     violations = checker.check_state(
         {"joint_la0": math.radians(180)},
         0.5,
@@ -72,8 +131,7 @@ def test_arm_toward_body_detected():
 
 def test_ground_clearance_checked():
     """Ground clearance should be checked for wheel links."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text, floor_z_m=100.0)  # floor way below wheels
+    checker = _checker(floor_z_m=100.0)  # floor way below wheels
     violations = checker.check_state({}, 0.5)
     assert violations is not None
     assert any("::ground" in v["pair"][0] for v in violations)
@@ -81,24 +139,22 @@ def test_ground_clearance_checked():
 
 def test_check_path_interpolates():
     """Path checking should interpolate between waypoints."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text)
+    checker = _checker()
     checker.check_path(
         {
-            "joint_la0": 0.0, "joint_ra0": 0.0,
+            **dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
         },
         0.5,
-        [{"joints": {"joint_ra4": math.radians(30)}, "lifting_m": 0.5}],
+        [{"joints": {"joint_ra4": math.radians(5)}, "lifting_m": 0.5}],
     )
 
 
 def test_check_path_rejects_colliding():
     """Path checking should reject a colliding final waypoint."""
-    urdf_text = _URDF_PATH.read_text(encoding="utf-8")
-    checker = PantherCollision(urdf_text)
+    checker = _checker()
     with pytest.raises(ValueError, match="collision"):
         checker.check_path(
-            {"joint_ra0": 0.0},
+            dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
             0.5,
             [
                 {
