@@ -12,7 +12,7 @@ ros_namespace: "agibot_a3"
 rpc:
   hdu: "10.42.10.10"   # :59301 TTS/AgentControl, :56666 HalAudio, :51049 Resource
   adu: "10.42.10.11"   # :50807 Mapping/Localization, :53176 Pnc navi, :50583 SLAM relocalization
-  mdu: "10.42.10.12"   # :56322 MotionControlAction/Motion, :56444 MotionCommand
+  mdu: "10.42.10.12"   # :52893 SkillPilot (posture, emoticon), :56322 MotionControlAction/Motion, :56444 MotionCommand
   timeout: 5.0
 
 ros:
@@ -132,6 +132,20 @@ plugins:
     enabled: true
   face_play:
     enabled: true
+    # agent 状态表情（x-hooks）。e_path 填 face_play list 返回的表情路径，留空 = 不绑。
+    # repeat：1 播一次，0 循环；on_error 例外，固定循环 3 s 后自动收尾。
+    # on_speaking 由本驱动的 tts 卡 speak 触发。
+    effects:
+      on_kws_wakeup: {e_path: "", repeat: 1}   # 唤醒词
+      on_hearing:    {e_path: "", repeat: 1}   # 有人开口（VAD）；思考 / 说话表情在屏上时不生效
+      on_thinking:   {e_path: "", repeat: 0}   # agent 开始一轮
+      on_speaking:   {e_path: "", repeat: 0}   # tts 说话，说完交回
+      on_error:      {e_path: "", repeat: 1}   # agent 报错：忽略 repeat，循环显示 3 s 后自动收尾
+    # 收尾时接的画面：原厂平时的画面（如 .../emoticon/current_style/disable_voice/emoticon.mp4），
+    # 配了收尾立刻切过去；留空则等循环表情播完当前一遍。
+    idle_e_path: ""
+    # 空闲时循环停在 idle_e_path（一般填自制中性脸），不回原厂画面。
+    idle_hold: false
   skill_play:
     enabled: true
   # --- advanced modules, opt-in like X2's slam ---
