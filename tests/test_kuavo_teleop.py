@@ -489,6 +489,39 @@ class RecordingTest(unittest.TestCase):
             self.assertIsNone(player.status()["error"])
 
 
+class TeachingCardTest(unittest.TestCase):
+    def make(self, folder):
+        from kuavo_teleop.teaching import KuavoTeachingPlugin
+        bundle = FakeBundle([0.] * 20)
+        return KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle), bundle
+
+    def test_record_then_play_from_the_teaching_card(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            self.assertIn("teaching", plugin.get_tool()["name"])
+            self.assertEqual(plugin.dispatch("info", {})["recordings"], [])
+            self.assertTrue(plugin.dispatch("record_start", {})["recording"])
+            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
+            plugin.recorder.append([0.2] * 14, [0.0, 0.0])
+            summary = plugin.dispatch("record_stop", {})
+            self.assertEqual(summary["frames"], 2)
+            self.assertEqual(len(plugin.dispatch("recordings", {})["recordings"]), 1)
+            played = plugin.dispatch("play", {})
+            self.assertEqual(played["state"], "playing")
+            plugin.stop()
+            self.assertTrue(bundle.ros1.published)
+
+    def test_empty_recording_is_rejected_and_play_says_so(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, _ = self.make(folder)
+            plugin.dispatch("record_start", {})
+            summary = plugin.dispatch("record_stop", {})
+            self.assertEqual(summary["error"], "recording_too_short")
+            self.assertIn("no_recordings", plugin.dispatch("play", {})["error"])
+
+
 class ModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -677,9 +710,10 @@ class PluginTest(unittest.TestCase):
         exec(code, namespace)
         ros1 = types.SimpleNamespace(advertise=lambda *args: None)
         bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
-        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["teleop_control"])
+        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["teleop_control", "teaching"])
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "info"})["state"], "idle")
-        self.assertFalse(bundle.plugins[-1].session.running)
+        teleop = next(t for t in bundle.plugins if t.PREFIX == "teleop_control")
+        self.assertFalse(teleop.session.running)
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
         disabled = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": False}}}, "test", ros1, None)
         self.assertEqual(disabled.get_all_tools(), [])

@@ -18,6 +18,7 @@ cards:
   - { name: leg,         type: actuator }
   - { name: head,        type: actuator }
   - { name: teleop_control, type: actuator }
+  - { name: teaching,       type: actuator }
   - { name: speaker,     type: actuator }
   - { name: ext_mic,     type: sensor }
   - { name: joints, type: sensor }

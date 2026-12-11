@@ -109,6 +109,8 @@ class Recorder:
         with self._lock:
             if self._stream is None:
                 return {'recording': False, 'frames': 0}
+            if not self._error and self._frames < 2:
+                self._error = 'recording_too_short'
             summary = {'type': 'complete', 'frames': self._frames,
                        'duration_ns': self._last_t, 'error': self._error}
             try:

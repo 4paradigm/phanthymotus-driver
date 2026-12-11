@@ -27,7 +27,6 @@ class KuavoTeleopPlugin:
         self._lock = threading.RLock()
         self._generation = 0
         self._executor = None
-        self._player = None
         self._live_error = None
         if self.mode not in ("preview", "live"):
             self._live_error = "teleop_mode_must_be_preview_or_live"
@@ -58,8 +57,7 @@ class KuavoTeleopPlugin:
                 "inputSchema": {"type": "object", "required": ["action"],
                                 "properties": {"action": {"type": "string",
                                                           "enum": ["info", "start", "stop", "calibrate",
-                                                                   "prepare", "record_start", "record_stop",
-                                                                   "recordings", "play", "play_stop"]},
+                                                                   "prepare"]},
                                                "input_topic": {"type": "string"}},
                                 "x-resource": ["arm_l", "arm_r", "head"],
                                 "x-is-dangerous": self._executor is not None,
@@ -69,13 +67,6 @@ class KuavoTeleopPlugin:
                                     "info": {"params": []},
                                     "start": {"params": ["input_topic"]},
                                     "stop": {"params": []},
-                                    "record_start": {"params": [],
-                                                     "description": "开始录制实际下发的双臂+头部指令"},
-                                    "record_stop": {"params": [], "description": "结束录制并落盘"},
-                                    "recordings": {"params": [], "description": "列出已录制文件"},
-                                    "play": {"params": ["file", "speed"],
-                                             "description": "回放录制；遥操必须先松开"},
-                                    "play_stop": {"params": [], "description": "停止回放"},
                                     "prepare": {"params": [],
                                                 "description": "mode=live 时显式恢复 BaseArm 控制；只发布实测姿态，不动手臂"},
                                     "calibrate": {"params": [],
@@ -91,8 +82,6 @@ class KuavoTeleopPlugin:
             self._generation += 1
             self.session.stop()
             executor, bus = self._executor, self._bus
-        if self._player is not None:
-            self._player.stop()
         if executor is not None:
             executor.close()
             self.session.set_execution(executor.status())
@@ -124,8 +113,6 @@ class KuavoTeleopPlugin:
         result = {"transport": bus.status() if bus is not None else {"state": "stopped"}}
         if self._executor is not None:
             result["live"] = self._executor.status()
-        if self._player is not None:
-            result["playback"] = self._player.status()
         if self._live_error:
             result["live_error"] = self._live_error
         return result
@@ -142,44 +129,6 @@ class KuavoTeleopPlugin:
             if action == "stop":
                 self.stop()
                 return self.dispatch("info", {})
-            if action == "record_start":
-                if self._executor is None:
-                    raise ValueError(self._live_error or "recording_requires_mode_live")
-                return self._executor.recorder.start({"mode": self.mode})
-            if action == "record_stop":
-                if self._executor is None:
-                    raise ValueError(self._live_error or "recording_requires_mode_live")
-                return self._executor.recorder.stop()
-            if action == "recordings":
-                from .teach import list_recordings
-                return {"recordings": list_recordings()}
-            if action == "play":
-                if self._bundle is None:
-                    raise ValueError("playback_requires_the_robot_bundle")
-                if self.session.engaged:
-                    raise ValueError("stop_teleop_grips_before_playback")
-                if self._player is None:
-                    from .teach import Player
-                    self._player = Player(self._bundle)
-                if self._executor is not None:
-                    # Playback writes the same topics as live output, so it needs
-                    # the same resume/mode preparation. require_motion alone only
-                    # checks the driver's own flags and can be stale.
-                    self._executor.prepare()
-                name = args.get("file")
-                if not name:
-                    # The canvas renders no parameters for this action, so a bare
-                    # play replays the newest recording with the default speed.
-                    from .teach import latest_recording
-                    name = latest_recording()
-                    if not name:
-                        raise ValueError("no_recordings: record_start then record_stop first")
-                if not str(name).endswith(".jsonl"):
-                    name = str(name) + ".jsonl"
-                speed = args.get("speed") or 1.
-                return self._player.play(name, speed=speed)
-            if action == "play_stop":
-                return self._player.stop() if self._player is not None else {"state": "idle"}
             if action == "prepare":
                 if self._executor is None:
                     raise ValueError(self._live_error or "prepare_requires_mode_live")

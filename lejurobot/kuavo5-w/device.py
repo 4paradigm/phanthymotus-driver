@@ -1224,6 +1224,15 @@ class KuavoBundle:
             from kuavo_teleop import KuavoTeleopPlugin
             self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node,
                                                  bundle=self))
+        teaching_config = plugins_cfg.get('teaching')
+        if teaching_config is None:
+            # Teaching only makes sense next to the teleop card that feeds it.
+            teaching_config = {'enabled': self._teleop_loaded}
+        self._teaching_loaded = bool(teaching_config.get('enabled', False))
+        if self._teaching_loaded:
+            from kuavo_teleop.teaching import KuavoTeachingPlugin
+            self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
+                                                   bundle=self))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
@@ -1246,6 +1255,8 @@ class KuavoBundle:
             # Loaded either from an explicit config entry or the shipped default;
             # _enabled is built from config alone, so add it back here.
             self._enabled.add('teleop_control')
+        if getattr(self, '_teaching_loaded', False):
+            self._enabled.add('teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
 

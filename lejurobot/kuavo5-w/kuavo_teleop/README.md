@@ -179,7 +179,9 @@ docker run --rm -it --network host --read-only --tmpfs /tmp \
 缺少连线时报错。重复启动同一输入幂等，更换输入先 stop。
 不要同时运行独立预览入口和 Canvas 控制卡，否则 PICO 会收到两个反馈来源。
 
-## 录制与回放
+## 录制与回放（teaching 卡）
+
+录制与回放已独立成 `teaching` 卡，`teleop_control` 不再提供这些动作；两张卡共用同一个录制器。
 
 `record_start` 开始录制，`record_stop` 结束并落盘。录的是**实际下发的关节指令**
 （双臂 14 维 + 头部 2 维，弧度），不是实测反馈，所以回放复现的是操作者的指令路径。

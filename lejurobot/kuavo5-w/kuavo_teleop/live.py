@@ -67,6 +67,11 @@ class LiveExecutor:
         self._measurement_ns = None
         self._faulted = False
         self.recorder = Recorder(cfg.get('recording_dir') or None)
+        # The teaching card drives this same recorder; one owner per bundle.
+        try:
+            self.bundle.teleop_recorder = self.recorder
+        except AttributeError:
+            pass
 
     def _snapshot(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
