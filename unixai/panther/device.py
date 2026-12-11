@@ -176,6 +176,7 @@ class PantherDevice:
         self._base_gate = threading.RLock()
         self._base_servo = None
         self._controlled_spatial = None
+        self._base_move = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
         self._callback_errors: dict[str, dict] = {}
@@ -1132,6 +1133,9 @@ class PantherDevice:
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
+        mover = getattr(self, "_base_move", None)
+        if owner != "base_move" and mover is not None and mover.goal is not None:
+            raise RuntimeError("base_move owns the chassis; cancel it and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
 
@@ -1183,6 +1187,9 @@ class PantherDevice:
                     self._base_servo.pause_for_explicit_command()
                 if action in ("stop", "cancel") and self._controlled_spatial is not None and self._controlled_spatial.nav:
                     return self._controlled_spatial.stop_nav()
+                mover = getattr(self, "_base_move", None)
+                if action in ("stop", "cancel") and mover is not None and mover.goal is not None:
+                    return mover.cancel()
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)
