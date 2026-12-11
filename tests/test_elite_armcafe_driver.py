@@ -95,6 +95,7 @@ class FakeEliteSDK:
             "trajectory_points": [],
             "trajectory_control_actions": [],
             "idle_calls": 0,
+            "play_program_calls": 0,
             "freedrive_actions": [],
             "auto_complete_trajectory": auto_complete_trajectory,
             "cancel_delay_s": cancel_delay_s,
@@ -151,6 +152,7 @@ class FakeEliteSDK:
                 return True
 
             def playProgram(self):
+                outer.state["play_program_calls"] += 1
                 outer.state["task_status"] = FakeTaskStatus.PLAYING
                 return True
 
@@ -1118,11 +1120,14 @@ def test_sensitive_fields_redacted_in_mcp_responses():
     coffee = CoffeePlugin(cfg, client=coffee_client, ownership=ownership, notify=lambda *_: None)
     bundle = DriverBundle([coffee, arm])
 
+    arm_client._last_error = f"dial tcp {secrets['controller_ip']}:29999 via {secrets['local_ip']}: refused"
     arm_summary = arm_client.config_summary()
     assert arm_summary["controller_ip_configured"] is True
     assert arm_summary["local_ip_configured"] is True
+    assert arm_summary["has_error"] is True
     assert "controller_ip" not in arm_summary
     assert "local_ip" not in arm_summary
+    assert "last_error" not in arm_summary
 
     coffee_summary = coffee_client.config_summary()
     assert coffee_summary["base_url_configured"] is True
@@ -1529,4 +1534,80 @@ def test_concurrent_coffee_make_rejected_without_overwriting_active_order():
     assert completions[0][1] == "completed"
     assert completions[0][2]["order_code"] == "ORD-1"
     assert ownership.owner is None
+    coffee.stop()
+
+
+def test_task_play_rejects_second_call_while_task_active():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    res = bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert res["state"] == "running"
+    assert sdk.state["play_program_calls"] == 1
+    assert ownership.owner == "arm_control"
+
+    # A second task_play while the controller task lease is held must be rejected
+    # without triggering another Dashboard.playProgram() call.
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert sdk.state["play_program_calls"] == 1
+    assert ownership.owner == "arm_control"
+
+    # After task_stop releases the lease, task_play is allowed again.
+    bundle.dispatch("arm_control", {"action": "task_stop"})
+    assert ownership.owner is None
+    res2 = bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert res2["state"] == "running"
+    assert sdk.state["play_program_calls"] == 2
+    arm.stop()
+
+
+def test_coffee_cloud_error_body_not_leaked_in_status_or_busy_reason(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    import elite_robots.armcafe.coffee_client as coffee_client_mod
+
+    secret_sentinel = "INTERNAL_CLOUD_SECRET_998877"
+    raw_body = (secret_sentinel + chr(0) + chr(27) + "[31m" + chr(13) + chr(10) + "stacktrace-line").encode("utf-8")
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url
+        if url.endswith("/user/auth/login"):
+            body = json.dumps(
+                {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "13900000000", "expire": 86400}}
+            ).encode("utf-8")
+            class _Resp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def read(self):
+                    return body
+            return _Resp()
+        raise HTTPError(url, 502, "Bad Gateway", hdrs={}, fp=io.BytesIO(raw_body))
+
+    monkeypatch.setattr(coffee_client_mod, "urlopen", fake_urlopen)
+
+    cfg = {"coffee": {"account": "u", "password": "p", "equipment_id": 81, "poll_interval_s": 60.0}}
+    ownership = ArmOwnership()
+    client = CoffeeApiClient(cfg)
+    coffee = CoffeePlugin(cfg, client=client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([coffee])
+
+    status_res = bundle.dispatch("coffee_state", {"action": "status"})
+    serialized_status = json.dumps(status_res, ensure_ascii=False)
+    assert secret_sentinel not in serialized_status
+    msg = status_res["machine"]["message"]
+    for ch in (chr(0), chr(27), chr(13), chr(10)):
+        assert ch not in msg
+    assert msg == "CoffeeApiError(code=502)"
+
+    busy, reason = coffee.is_machine_busy()
+    assert busy is True
+    assert secret_sentinel not in reason
+    assert "CoffeeApiError(code=502)" in reason
     coffee.stop()

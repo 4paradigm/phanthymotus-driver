@@ -146,7 +146,7 @@ class ArmClient:
                 "headless_mode": self.headless_mode,
                 "configured": bool(self.controller_ip),
                 "connected": self._connected,
-                "last_error": self._last_error,
+                "has_error": bool(self._last_error),
             }
 
     @staticmethod

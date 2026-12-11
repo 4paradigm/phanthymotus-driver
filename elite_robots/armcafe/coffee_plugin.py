@@ -82,7 +82,15 @@ class CoffeePlugin:
         }
 
     @staticmethod
-    def _unknown_busy_state(exc: Exception) -> dict[str, Any]:
+    def _format_cloud_error(exc: Exception) -> str:
+        if isinstance(exc, CoffeeApiError):
+            if exc.code is not None:
+                return f"CoffeeApiError(code={exc.code})"
+            return "CoffeeApiError"
+        return type(exc).__name__
+
+    @classmethod
+    def _unknown_busy_state(cls, exc: Exception) -> dict[str, Any]:
         return {
             "status": 500,
             "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
@@ -90,7 +98,7 @@ class CoffeePlugin:
             "idle": False,
             "online": False,
             "unknown": True,
-            "message": str(exc),
+            "message": cls._format_cloud_error(exc),
         }
 
     def is_machine_busy(self) -> tuple[bool, str]:
@@ -110,7 +118,7 @@ class CoffeePlugin:
             except Exception as exc:
                 with self._lock:
                     self._last_busy = self._unknown_busy_state(exc)
-                return True, f"coffee machine status unknown (isBusy check failed: {exc})"
+                return True, f"coffee machine status unknown (isBusy check failed: {self._format_cloud_error(exc)})"
             with self._lock:
                 self._last_busy = busy
             if busy.get("busy") or busy.get("status") == 423:
@@ -562,7 +570,7 @@ class CoffeePlugin:
                             error_msg = "driver shut down during coffee polling"
                 except Exception as exc:
                     final_status = "failed"
-                    error_msg = str(exc)
+                    error_msg = self._format_cloud_error(exc)
                 finally:
                     result_payload = {
                         "order_code": order.get("orderCode"),

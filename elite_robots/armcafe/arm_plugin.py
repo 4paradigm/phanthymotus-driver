@@ -566,28 +566,24 @@ class ArmPlugin:
         confirm: Any,
         confirm_msg: str,
         require_power: bool = True,
-        allow_existing_task_lease: bool = False,
-    ) -> tuple[object, dict[str, Any] | None, bool]:
+    ) -> tuple[object, dict[str, Any] | None]:
         if confirm is not True:
             raise ValueError(confirm_msg)
         self._check_coffee_not_busy()
         with self._lock:
             if self._active_motion is not None:
                 raise ArmBusyError(f"{self._active_motion.owner} already has an active motion")
-            if self._task_lease is not None and not allow_existing_task_lease:
+            if self._task_lease is not None:
                 raise ArmBusyError("arm_control has an active controller task; call task_stop first")
-            existing_lease = self._task_lease if allow_existing_task_lease else None
-        acquired_new = existing_lease is None
-        lease = self.ownership.acquire(owner, reason=reason) if acquired_new else existing_lease
+        lease = self.ownership.acquire(owner, reason=reason)
         try:
             # Re-check coffee busy after acquiring lease to close race window.
             self._check_coffee_not_busy()
             snap = self.client.require_powered_and_released() if require_power else None
         except Exception:
-            if acquired_new:
-                self.ownership.release(lease)
+            self.ownership.release(lease)
             raise
-        return lease, snap, acquired_new
+        return lease, snap
 
     def _launch_trajectory_action(
         self,
@@ -664,7 +660,7 @@ class ArmPlugin:
             raise ValueError("confirm_move=true is required for arm motion")
         move_time = self._validate_move_time(args)
 
-        lease, snap, _ = self._acquire_arm_gate(
+        lease, snap = self._acquire_arm_gate(
             "arm_control",
             action,
             confirm=True,
@@ -761,7 +757,7 @@ class ArmPlugin:
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required to start freedrive")
         name = self._validate_traj_name(args.get("trajectory_name") or f"traj_{int(time.time())}")
-        lease, _, _ = self._acquire_arm_gate(
+        lease, _ = self._acquire_arm_gate(
             "teach",
             "freedrive",
             confirm=True,
@@ -853,7 +849,7 @@ class ArmPlugin:
         if not points:
             raise ValueError(f"trajectory {name} has no recorded points")
 
-        lease, _, _ = self._acquire_arm_gate(
+        lease, _ = self._acquire_arm_gate(
             "teach",
             f"replay:{name}",
             confirm=True,
@@ -1004,7 +1000,7 @@ class ArmPlugin:
                     raise cancel_err
                 return {"state": "idle", "stopped": True}
             if action == "set_speed_scaling":
-                lease, _, _ = self._acquire_arm_gate(
+                lease, _ = self._acquire_arm_gate(
                     "arm_control",
                     "set_speed_scaling",
                     confirm=args.get("confirm_move"),
@@ -1025,19 +1021,17 @@ class ArmPlugin:
                     raise ValueError("task_path is required")
                 return {"state": "ok", **self.client.load_task(task_path)}
             if action == "task_play":
-                lease, _, acquired_new = self._acquire_arm_gate(
+                lease, _ = self._acquire_arm_gate(
                     "arm_control",
                     "task_play",
                     confirm=args.get("confirm_move"),
                     confirm_msg="confirm_move=true is required for task_play",
                     require_power=False,
-                    allow_existing_task_lease=True,
                 )
                 try:
                     res = self.client.play_task()
                 except Exception:
-                    if acquired_new:
-                        self.ownership.release(lease)
+                    self.ownership.release(lease)
                     raise
                 with self._lock:
                     self._task_lease = lease

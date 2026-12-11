@@ -169,18 +169,13 @@ class CoffeeApiClient:
             with urlopen(req, timeout=timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
         except HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            raise CoffeeApiError(f"HTTP {exc.code} calling {path}: {detail}", code=exc.code) from exc
+            raise CoffeeApiError(f"HTTP {exc.code} calling {path}", code=exc.code) from exc
         except URLError as exc:
-            raise CoffeeApiError(f"network error calling {path}: {exc.reason}") from exc
+            raise CoffeeApiError(f"network error calling {path}") from exc
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise CoffeeApiError(f"invalid JSON response from {path}: {raw[:200]}") from exc
+            raise CoffeeApiError(f"invalid JSON response from {path}") from exc
         if not isinstance(data, dict):
             raise CoffeeApiError(f"unexpected response type from {path}: {type(data).__name__}")
         return data
@@ -213,7 +208,7 @@ class CoffeeApiClient:
             )
             if data.get("code") != 200:
                 raise CoffeeApiError(
-                    f"login failed: {data.get('message') or data.get('msg') or data}",
+                    f"login failed (code={data.get('code')})",
                     code=data.get("code"),
                     payload=data,
                 )
@@ -254,7 +249,7 @@ class CoffeeApiClient:
                 self.login(force=True)
                 continue
             raise CoffeeApiError(
-                f"{path} failed (code={code}): {data.get('message') or data.get('msg') or data}",
+                f"{path} failed (code={code})",
                 code=code,
                 payload=data,
             )
