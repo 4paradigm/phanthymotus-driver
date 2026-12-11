@@ -1,8 +1,10 @@
+from pathlib import Path
 import unittest
+
+import yaml
 
 from common.vendor_runtime import DriverBundle
 from primebot.q1_navi_preview.preview import (
-    CARD_NAME,
     PLAN_TOPIC,
     PREVIEW_SCHEMA,
     VIEW_TOPIC,
@@ -17,11 +19,15 @@ class NavigationPreviewTest(unittest.TestCase):
         self.addCleanup(self.bundle.stop_all)
 
     def call(self, action, **args):
-        return self.bundle.dispatch(CARD_NAME, {"action": action, **args})
+        return self.bundle.dispatch("navi", {"action": action, **args})
 
     def test_only_advertises_preview_streams(self):
         definition, = self.bundle.get_all_tools()
-        self.assertEqual((definition["name"], definition["type"]), (CARD_NAME, "processor"))
+        self.assertEqual((definition["name"], definition["type"]), ("navi", "processor"))
+        metadata = Path(__file__).resolve().parents[1] / "driver.yaml"
+        self.assertEqual(yaml.safe_load(metadata.read_text(encoding="utf-8"))["cards"],
+                         [{"name": "navi", "type": "processor"}])
+        self.assertEqual(self.bundle.dispatch("navi", {}), self.call("info"))
         self.assertEqual([(p["topic"], p["format"]) for p in definition["topic_out"]],
                          [(PLAN_TOPIC, "data/json"), (VIEW_TOPIC, "image/jpeg")])
         self.assertNotIn("x-completion", definition["inputSchema"])

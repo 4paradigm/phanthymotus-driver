@@ -2,7 +2,7 @@
 
 from .vendor.plugins.navi import NaviPlugin
 
-CARD_NAME = "q1_navi_preview"
+CARD_NAME = "navi"
 PLAN_TOPIC = "/primebot_q1/navi_preview/plan"
 VIEW_TOPIC = "/primebot_q1/navi_preview/view"
 PREVIEW_SCHEMA = "motus.navi_preview/1"

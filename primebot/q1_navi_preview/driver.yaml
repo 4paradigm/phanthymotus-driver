@@ -10,4 +10,4 @@ description: Preview Q1 visual navigation decisions from detection, depth and od
 build_context_extras:
   - ../../common
 cards:
-  - { name: q1_navi_preview, type: processor }
+  - { name: navi, type: processor }

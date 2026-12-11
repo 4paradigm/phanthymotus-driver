@@ -1,15 +1,15 @@
-# Q1 视觉导航预览
+# Q1 navi
 
-`q1_navi_preview` 是作用于画布的 processor。它使用 `vop` 的目标检测和 `visual_depth` 的深度图计算接近、转向和避障决策，并将计划速度和调试画面发布到本机 DDS。导航目标由画布操作指定。
+`navi` 是 **PrimeBot Q1 Navigation Preview** 下的视觉导航 processor，沿用山猫 S10-Pro 画布中 ActuCore `navi` 的操作方式。它使用 `vop` 的目标检测和 `visual_depth` 的深度图计算接近、转向和避障决策，并将计划速度和调试画面发布到本机 DDS。导航目标由画布操作指定。
 
 ## 接线和测试
 
-1. 将同一张 `camera_rgb` 的输出接到 `vop`、`visual_depth` 和 `q1_navi_preview`。RGB 直连用于调试图叠加。
+1. 将同一张 `camera_rgb` 的输出接到 `vop`、`visual_depth` 和 Q1 的 `navi`。RGB 直连用于调试图叠加。
 2. 将 `vop` 的 `data/json` 检测输出、`visual_depth` 的 `image/depth-zlib` 和 `loco_state` 的 `state/odom` 接到预览卡。
 3. 启动画布，调用 `list_visible_objects`，将可见物体的 `key` 填入 `navigate_to` 的 `target`。
 4. 查看 `/primebot_q1/navi_preview/view` 的叠加图和 `/primebot_q1/navi_preview/plan` 的 `planned_twist`。`info.last` 显示当前决策和原因。测试结束可执行 `stop_navigation`。
 
-预览的计划流格式为 `data/json`，消息 schema 为 `motus.navi_preview/1`。卡片拒绝底盘控制接口。底盘静止时，持续发布前进计划可能触发 ActuCore 原有的无位移检测。模型默认标定和镜头视场兜底适用于接线、可视化和策略验证，距离精度需要静态实测。
+预览的计划流格式为 `data/json`，消息 schema 为 `motus.navi_preview/1`。山猫 S10-Pro 的实机执行由 `loco_servo` 接收连续速度。Q1 当前的驱动没有对应的接收卡，此组件运行预览模式，并拒绝底盘控制接口。底盘静止时，持续发布前进计划可能触发 ActuCore 原有的无位移检测。模型默认标定和镜头视场兜底适用于接线、可视化和策略验证，距离精度需要静态实测。
 
 ## 策略来源和镜像
 
