@@ -1,0 +1,13 @@
+id: primebot-q1-navi-preview
+name: PrimeBot Q1 Navigation Preview
+category: driver
+hardware_provider: primebot
+hardware_model: q1
+image_name: primebot-q1-navi-preview
+port: 15787
+mcp_url: "http://localhost:15787/mcp"
+description: Preview Q1 visual navigation decisions from detection, depth and odometry
+build_context_extras:
+  - ../../common
+cards:
+  - { name: q1_navi_preview, type: processor }

@@ -1,0 +1,31 @@
+ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+FROM ${ROS_BASE_IMAGE}
+ARG DEBIAN_FRONTEND=noninteractive
+ARG UBUNTU_PORTS_MIRROR
+ARG PIP_INDEX_URL
+COPY requirements.txt /tmp/q1-navi-requirements.txt
+RUN set -eu; missing=""; \
+    for package in python3-numpy python3-pip ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp; do \
+      if ! dpkg -s "$package" >/dev/null 2>&1; then missing="$missing $package"; fi; \
+    done; \
+    if [ -n "$missing" ]; then \
+      if [ -n "${UBUNTU_PORTS_MIRROR:-}" ]; then \
+        sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_PORTS_MIRROR%/}|g" /etc/apt/sources.list; \
+      fi; \
+      apt-get -o APT::Update::Error-Mode=any update; \
+      apt-get install -y --no-install-recommends $missing; \
+      rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    if ! /usr/bin/python3 -c "import cv2" 2>/dev/null; then \
+      /usr/bin/python3 -m pip install --progress-bar off --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /tmp/q1-navi-requirements.txt; \
+    fi; \
+    rm -f /tmp/q1-navi-requirements.txt
+WORKDIR /work
+COPY deploy/service.yml /deploy/service.yml
+COPY common/ common/
+COPY main.py preview.py primebot/q1_navi_preview/
+COPY vendor/ primebot/q1_navi_preview/vendor/
+ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+EXPOSE 15787
+ENTRYPOINT []
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -m primebot.q1_navi_preview.main"]
