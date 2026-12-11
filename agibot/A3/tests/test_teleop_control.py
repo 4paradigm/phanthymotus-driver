@@ -245,6 +245,49 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.dispatch("play", filename="../other.json")["error"], "invalid_trajectory_filename")
         self.factory.assert_called_once()
 
+    def test_stop_releases_lifecycle_lock_before_saving_with_concurrent_record_start(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        self.motion.take_recording.side_effect = [capture, None]
+        saving, release_save, record_requested = Event(), Event(), Event()
+        save = self.store.save
+        results = {}
+
+        def stalled_save(recording):
+            saving.set()
+            if not release_save.wait(2):
+                raise RuntimeError("save_test_timeout")
+            return save(recording)
+
+        def request_recording():
+            record_requested.set()
+            results["record_start"] = self.dispatch("record_start")
+
+        stop = Thread(target=lambda: results.update(stop=self.dispatch("stop")), daemon=True)
+        record = Thread(target=request_recording, daemon=True)
+        with patch.object(self.store, "save", side_effect=stalled_save):
+            stop.start()
+            try:
+                self.assertTrue(saving.wait(1))
+                self.motion.stop.assert_called_once()
+                lifecycle_lock = self.plugin._lifecycle_lock
+                self.assertTrue(lifecycle_lock.acquire(blocking=False), "保存期间仍持有生命周期锁")
+                lifecycle_lock.release()
+                record.start()
+                self.assertTrue(record_requested.wait(1))
+            finally:
+                release_save.set()
+                stop.join(2)
+                if record.ident is not None:
+                    record.join(2)
+        self.assertFalse(stop.is_alive())
+        self.assertFalse(record.is_alive())
+        self.assertEqual(results["stop"]["state"], "idle")
+        self.assertTrue(results["stop"]["last_recording"]["complete"])
+        self.assertEqual(results["record_start"]["error"], "start_teleop_before_recording")
+
     def test_stop_during_file_load_prevents_replay_from_starting(self):
         loading, proceed = Event(), Event()
 

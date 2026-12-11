@@ -119,6 +119,7 @@ class TeleopControlPlugin:
         with self._lifecycle_lock:
             self._generation += 1
             motion = self._shutdown_locked()
+        # 已停止下发，释放生命周期锁后才获取录制锁并写盘。
         return self._save_recording(motion)
 
     def _shutdown_locked(self):
