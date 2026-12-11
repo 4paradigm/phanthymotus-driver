@@ -729,6 +729,9 @@ def _output_one(key, messages):
 
 
 def _relay_localization(profile, servers, output_path):
+    # 定位子进程使用独立解释器，启动 ROS 前幂等地初始化日志输出。
+    if logsafe is not None:
+        logsafe.install()
     # The SLAM discovery network is separate from the media relay's DDS setup.
     os.environ["ROS_DOMAIN_ID"] = "232"
     os.environ["ROS_DISCOVERY_SERVER"] = servers
