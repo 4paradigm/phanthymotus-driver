@@ -33,6 +33,7 @@ from q5_teleop_bridge import (  # noqa: E402
     resolve_allowed_device_id,
 )
 from source_auth import SourceAuthenticator, sign_frame  # noqa: E402
+import teleop_control  # noqa: E402
 from teleop_control import Plugin  # noqa: E402
 
 CLOCK = [1_000_000_000]
@@ -898,6 +899,17 @@ def t_descriptor_declares_completion():
     assert completion["timeout"] > 0
 
 
+# 同一毫秒内生成两个校准 action_id 也必须唯一，避免新 pending 与旧 completion 错配
+def t_calibration_action_id_unique_same_ms():
+    original = teleop_control.time.time
+    teleop_control.time.time = lambda: 1_700_000_000.0
+    try:
+        ids = [Plugin._new_calib_action_id() for _ in range(2)]
+    finally:
+        teleop_control.time.time = original
+    assert len(set(ids)) == 2, ids
+
+
 # live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧
 def t_live_calibrate_async():
     preparer = _FakePreparer()
@@ -1207,6 +1219,7 @@ CASES = [
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
     ("descriptor 声明 completion 动作", t_descriptor_declares_completion),
+    ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),
     ("live 校准后台异步就绪", t_live_calibrate_async),

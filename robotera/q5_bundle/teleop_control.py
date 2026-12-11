@@ -18,6 +18,7 @@ import math
 import os
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -750,6 +751,13 @@ class Plugin:
             self._finish_calib(state, error, generation)
             self._notify_calib_completion(state, error, action_id)
 
+    @staticmethod
+    def _new_calib_action_id():
+        # 不能只用毫秒 wall clock：失败/取消后同一毫秒内重试会拿到相同 ID，
+        # Agent Core 会把新 pending 与旧 worker 的 completion 错配。uuid4
+        # 不依赖时钟，进程/重试/并发下都唯一。
+        return f"teleop_control_calibrate_{uuid.uuid4().hex}"
+
     def _begin_live_calibration(self, frame):
         with self._lock:
             if self._calib_state == "preparing":
@@ -762,7 +770,7 @@ class Plugin:
                     "上一次校准仍在停止厂商准备序列，请稍后再 calibrate")
             if self._calib_state == "ready":
                 return {"ok": True, "state": "calibrated"}
-            action_id = f"teleop_control_calibrate_{int(time.time() * 1000)}"
+            action_id = self._new_calib_action_id()
             self._calib_generation += 1
             generation = self._calib_generation
             cancel_event = threading.Event()
