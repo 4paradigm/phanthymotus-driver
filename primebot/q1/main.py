@@ -22,7 +22,7 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
         LocoCard(link),
-        LocoServoCard(link, ros),
+        LocoServoCard(ros),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
     ]

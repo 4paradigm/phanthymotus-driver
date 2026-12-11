@@ -27,10 +27,12 @@ class IntegratedEntryContract(unittest.TestCase):
         return result, scope
 
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
-        result, _ = self.build(Q1 / "main.py", "build_plugins")
+        result, constructors = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
                           "LocoCard", "LocoServoCard", "JointsCard", "ExpressionCard"])
+        ros = constructors["LocoStateCard"].call_args.args[1]
+        constructors["LocoServoCard"].assert_called_once_with(ros)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

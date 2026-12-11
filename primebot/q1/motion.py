@@ -3,7 +3,6 @@ import math
 import time
 from threading import Event, Lock, Thread
 
-from loco_servo import NAME as SERVO, ZERO, VelocityStream
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
 
 import rclpy
@@ -16,6 +15,7 @@ WALK = "BIPED_WALK_RUN"
 # Stationary biped modes with a direct SDK transition to WALK.
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
+ZERO = (0.0, 0.0, 0.0)
 
 
 def timed_publish_duration(args):
@@ -52,7 +52,6 @@ class MotionController:
         self.worker = None
         self.disabled_tools = set()
         self.active_tool = None
-        self.servo = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
 
@@ -123,132 +122,6 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             return {**self.state, "accepted": True}
 
-    def servo_handle(self, action, token, payload, *, preset_busy):
-        with self.lock:
-            if action == "arm":
-                if not payload and (preset_busy or self.state["busy"]):
-                    return {"state": "busy", "message": "底盘正在执行其他动作"}
-                if self.servo is not None:
-                    return {"state": "busy", "message": "请先停止当前速度卡"}
-                self.servo = VelocityStream(token, payload)
-                return {"state": "ready"}
-
-            stream = self.servo
-            if stream is None or stream.token != token:
-                return {"state": "idle" if action == "stop" else "inactive"}
-            if action == "stop":
-                stream.halt("速度卡已停止")
-                self.servo = None
-                if self.active_tool == SERVO and self.state["busy"]:
-                    self.cancel.set()
-                    self.state = {**self.state, "state": "stopping"}
-                return {"state": "idle"}
-            if action == "info":
-                info = stream.info()
-                if self.active_tool == SERVO and self.state["busy"]:
-                    state = self.state["state"]
-                else:
-                    state = "stopped" if stream.fault else "running"
-                return {**info, "state": state}
-            if action != "command":
-                return {"state": "error", "message": "未知的速度卡动作"}
-
-            running = self.active_tool == SERVO and self.state["busy"]
-            if not stream.dry_run and (preset_busy or (self.state["busy"] and not running)):
-                stream.halt("底盘控制权被其他卡片占用，请重新启动速度卡")
-            if running and self.cancel.is_set():
-                stream.halt("移动已取消，请重新启动速度卡")
-            result = stream.submit(payload)
-            if (not stream.dry_run and not running and result["verdict"] in ("applied", "clamped")
-                    and stream.velocity != ZERO):
-                self.cancel.clear()
-                self.active_tool = SERVO
-                self.state = {"state": "preparing", "busy": True, "action": SERVO}
-                self.worker = Thread(target=self.run_servo, args=(stream,), daemon=True)
-                try:
-                    self.worker.start()
-                except RuntimeError as exc:
-                    self.state = {"state": "failed", "busy": False, "message": str(exc)}
-                    stream.halt(str(exc))
-                    return {"verdict": "rejected", "reason": str(exc)}
-            return result
-
-    def check_servo_lease(self, stream):
-        # Called under self.lock, including immediately before every publish.
-        stream.expire()
-        if self.cancel.is_set() or self.servo is not stream or stream.fault:
-            raise MotionCancelled(stream.fault or "速度控制已取消，请重新启动卡片")
-
-    def servo_feedback(self):
-        sample = self.sample
-        if sample is None or time.monotonic() - sample[0] > .5:
-            raise RuntimeError("Q1 运控反馈超时")
-        stamp, msg = sample
-        if (msg.is_fallen or msg.lift_state.is_lifted or msg.held_state.is_held
-                or msg.form_state.current_form != McFormState.BIPEDAL
-                or msg.action_info.action_desc != WALK or msg.action_info.status.value != McActionStatus.RUNNING
-                or msg.motion_status.player_state.value != 0
-                or not (math.isfinite(msg.posture.roll) and math.isfinite(msg.posture.pitch)
-                        and math.cos(msg.posture.roll) * math.cos(msg.posture.pitch) > .85)):
-            raise RuntimeError("Q1 姿态或行走模式发生变化")
-        return stamp, msg.input_source.name
-
-    def run_servo(self, stream):
-        def check():
-            with self.lock:
-                self.check_servo_lease(stream)
-                if self.sample is not None and self.sample[1].held_state.is_held:
-                    raise RuntimeError("请松开 Q1 的手后再启动速度控制")
-
-        source_attempted = False
-        reason = "速度控制已停止"
-        try:
-            self.prepare_walking(check=check)
-            check()
-            if not self.publisher.get_subscription_count():
-                raise RuntimeError("行走速度话题没有订阅者")
-            if self.cleanup_source:
-                self.input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
-            check()
-            source_attempted = self.cleanup_source = True
-            self.input_source(McInputAction.INPUTACTION_ADD)
-            registered_at = time.monotonic()
-            owned = False
-            while True:
-                with self.lock:
-                    self.check_servo_lease(stream)
-                    if not self.publisher.get_subscription_count():
-                        raise RuntimeError("行走速度话题没有订阅者")
-                    feedback_stamp, source = self.servo_feedback()
-                    if feedback_stamp > registered_at and source == SOURCE:
-                        owned = True
-                    if owned and source != SOURCE:
-                        raise RuntimeError("Q1 底盘已被其他输入源接管")
-                    if not owned and time.monotonic() - registered_at >= .5:
-                        raise RuntimeError("未收到 Q1 底盘控制权确认")
-                    self.state = {**self.state, "state": "publishing" if owned else "acquiring"}
-                    self.publish(stream.velocity if owned else ZERO)
-                self.cancel.wait(.02)
-        except Exception as exc:
-            reason = str(exc) or reason
-        finally:
-            with self.lock:
-                stream.halt(reason)
-                self.state = {**self.state, "state": "stopping"}
-            if source_attempted:
-                try:
-                    self.publish(ZERO)
-                except Exception as exc:
-                    reason = f"{reason}，发送零速度失败：{exc}"
-                try:
-                    self.input_source(McInputAction.INPUTACTION_DELETE)
-                    self.cleanup_source = False
-                except Exception as exc:
-                    reason = f"{reason}，释放控制权失败：{exc}"
-            with self.lock:
-                stream.halt(reason)
-                self.state = {"state": "stopped", "busy": False, "action": SERVO, "message": reason}
-
     def run(self, action, args, completion):
         try:
             result = self.move(action, args) or {}
@@ -286,12 +159,8 @@ class MotionController:
             raise RuntimeError(f"GetMcAction 返回 {response.header.code}")
         return response.info
 
-    def prepare_walking(self, check=None):
-        if check is not None:
-            check()
+    def prepare_walking(self):
         rpc = self.read_mode()
-        if check is not None:
-            check()
         native = self.standing_mode()
         if (rpc.action_desc, rpc.status.value) != (native.action_desc, native.status.value):
             raise RuntimeError("运控模式正在变化，请等 Q1 站稳后重试")
@@ -309,8 +178,6 @@ class MotionController:
                                f"state={response.state.value}, reason={response.state.reason}）")
         deadline = time.monotonic() + 30
         while not self.cancel.is_set():
-            if check is not None:
-                check()
             live = self.standing_mode(transitioning=True)
             if live.action_desc not in (native.action_desc, WALK):
                 raise RuntimeError(f"机器人已切换到 {live.action_desc}，本次移动已终止")

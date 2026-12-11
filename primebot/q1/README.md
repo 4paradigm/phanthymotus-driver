@@ -43,28 +43,23 @@ Unix millisecond command and observation timestamps, and a positive TTL.
 Navigation preview output in `motus.navi_preview/1` is a diagnostic stream and uses
 an incompatible format.
 
-- Start with `dry_run: true` and inspect `info` for the accepted source, disposition,
-  shaped output and any fault. Dry run neither registers a vendor input source nor
-  switches the robot's mode. Live testing requires an explicit `dry_run: false` and
-  `confirm: true` on start.
-- Translation is capped at a combined 0.30 m/s and yaw at 0.30 rad/s. The receiver
-  rejects out-of-range axes and nonzero `vz/wx/wy`. After shaping, individual speeds
-  below the existing Q1 gait minimum of 0.20 m/s or rad/s are set to zero. These are
-  initial command limits, pending real-robot validation. The nominal input is 10 Hz.
-- The timed and relative move cards, preset motions and the live stream share the
-  Q1 motion controller. Competing velocity producers are arbitrated by `priority`
-  and freshness. Before sending nonzero speed, the receiver requires fresh vendor
-  feedback confirming walking mode and the selected input source. Loss of that
-  ownership, a posture fault, an expired command/observation, or 500 ms without an
-  accepted frame ends the stream, sends zero and relinquishes the vendor source.
-  Start the card again after resolving the fault. The vendor source also has a
-  1000 ms lease as a fallback if the driver process exits unexpectedly.
+- This card runs in dry-run mode only. The Core DDS subscriber processes the
+  stream locally, and `info` reports the accepted source, verdict, simulated
+  output and any fault. The card rejects `dry_run: false`.
+- For simulation, translation is capped at a combined 0.30 m/s and yaw at
+  0.30 rad/s. Each accepted frame can change `vx` or `vy` by at most 0.20 m/s,
+  and `wz` by at most 0.20 rad/s, before deadband and planar shaping. A valid
+  zero takes effect immediately. Nonzero `vz/wx/wy` is rejected, and shaped
+  speeds below the 0.20 m/s or rad/s deadband become zero.
+- The nominal input is 10 Hz. Arbitration uses `priority` and freshness. An
+  expired command or observation, or 500 ms without a valid frame, clears
+  the simulated output and requires a fresh start. These settings are for
+  input and policy validation. Enabling live motion requires hardware
+  validation of the envelope, deadbands and timing.
 
-For acceptance, first use a standard velocity producer in dry run. Verify rejected
-frames, zero output on dropout, and source priority under `info`. With the Q1 master
-present in a cleared area and the factory stop available, verify a short low-speed
-run, upstream dropout and stop, and manual takeover before routing a live navigation
-producer to the card.
+For acceptance, connect a standard velocity producer and use `info` to verify
+source priority, a `clamped` transition, rejected commands, and zero simulated
+output after expiry.
 
 ## Factory motions with `preset_postures`
 
