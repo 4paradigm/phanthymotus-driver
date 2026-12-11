@@ -23,7 +23,7 @@ HEAD_ACTIONS = {
     "neck_pitch": {
         "joint_name": "neck_pitch_joint", "title": "俯仰：抬头/低头",
         "field": "neck_pitch_rad",
-        "description": "范围[-0.26,0.70]rad；正抬头负低头。",
+        "description": "范围[-0.26,0.70]rad；正值低头，负值抬头。",
     },
 }
 DESC = "Q5 头部控制：偏航（左右转头）和俯仰（抬头/低头）"
@@ -134,13 +134,11 @@ class Plugin:
         finally:
             # Joint feedback can lag the last command. Reusing it after a
             # successful move sends the neck back to its start angle.
-            try:
-                self._hold_position(name, target) if not event.is_set() else self._hold_current(name)
-            finally:
-                with self._lock:
-                    self._router.release(CARD)
-                    if self._stop_event is event:
-                        self._stop_event = self._thread = self._active = None
+            self._hold_position(name, target) if not event.is_set() else self._hold_current(name)
+            self._router.release(CARD)
+            with self._lock:
+                if self._stop_event is event:
+                    self._stop_event = self._thread = self._active = None
 
     def _stop(self, reason):
         with self._lock:
@@ -182,12 +180,13 @@ class Plugin:
         # Retain the established per-sample interpolation bound. A large but
         # legal target takes longer; it is not sent as a fast jump.
         duration = max(0.5, abs(target - current) / (self._max_step * self._rate))
+        if not self._router.acquire(CARD):
+            return _failure("COMMAND_IN_PROGRESS", "Another Q5 body card currently owns the command publisher",
+                            status=self._router.status())
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
+                self._router.release(CARD)
                 return _failure("MOTION_IN_PROGRESS", "A head adjustment is already active; call stop first")
-            if not self._router.acquire(CARD):
-                return _failure("COMMAND_IN_PROGRESS", "Another Q5 body card currently owns the command publisher",
-                                status=self._router.status())
             event = threading.Event()
             self._stop_event = event
             self._active = {"joint_name": name, "start_position_rad": current, "target_position_rad": target, "duration_s": duration, "started_at_ms": int(time.time() * 1000)}
