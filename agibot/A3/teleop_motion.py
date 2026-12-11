@@ -103,6 +103,9 @@ class ArmFollower:
         self._last_write = None
         self._applied_sequence = None
         self._last_solve_ms = None
+        self._last_solve_feedback_ms = None
+        self._last_output_feedback_ms = None
+        self._output_feedback_started_at = None
         self._last_publish_ms = None
         self._deadline_status = None
         self._guard_at = None
@@ -143,9 +146,14 @@ class ArmFollower:
     def _inhibit(self, reason, *, keep_confirmation=False):
         missed_deadline = reason == "command_deadline_missed" and self._last_write is not None
         if missed_deadline:
+            now = self._clock()
+            pending = self._output_feedback_started_at
             self._deadline_status = {
-                "command_gap_ms": round((self._clock() - self._last_write) / 1e6, 3),
+                "command_gap_ms": round((now - self._last_write) / 1e6, 3),
                 "last_solve_ms": self._last_solve_ms,
+                "last_solve_feedback_ms": self._last_solve_feedback_ms,
+                "last_output_feedback_ms": self._last_output_feedback_ms,
+                "output_feedback_pending_ms": round((now - pending) / 1e6, 3) if pending is not None else None,
                 "last_publish_ms": self._last_publish_ms,
             }
         if self._capture is not None and self._capture.frames:
@@ -162,6 +170,7 @@ class ArmFollower:
         self._reference = None
         self._solution = None
         self._applied_sequence = None
+        self._output_feedback_started_at = None
         self._last_write = None
         self._reason = reason
         if self._claimed:
@@ -217,6 +226,7 @@ class ArmFollower:
                 self._released = False
                 self._gripping = True
                 self._last_solve_ms = self._last_publish_ms = self._deadline_status = None
+                self._last_solve_feedback_ms = self._last_output_feedback_ms = None
                 self._reason = "waiting_robot_state"
             if self._gripping:
                 self._solve_wake.set()
@@ -398,6 +408,7 @@ class ArmFollower:
 
         try:
             feedback = self._robot.teleop_joint_feedback()
+            feedback_read_at = self._clock()
             if reference is None:
                 reference = self._make_reference(frame, feedback)
             desired = self._targets(frame, reference, feedback)
@@ -414,6 +425,7 @@ class ArmFollower:
                 return
             now = self._clock()
             self._last_solve_ms = round((now - started) / 1e6, 3)
+            self._last_solve_feedback_ms = round((feedback_read_at - started) / 1e6, 3)
             if now - frame["received_monotonic_ns"] >= INPUT_AGE_NS:
                 self._inhibit("solved_input_expired")
                 return
@@ -444,9 +456,11 @@ class ArmFollower:
             revision = self._revision
             first = self._last_write is None
             previous = self._reference.joints if first else self._previous
+            feedback_started_at = self._output_feedback_started_at = self._clock()
 
         try:
             feedback = self._robot.teleop_joint_feedback()
+            feedback_read_at = self._clock()
             if any(abs(reported - command) > MAX_FOLLOWING_ERROR for side in self._names
                    for reported, command in zip(feedback[side], previous[side])):
                 raise ValueError("arm_feedback_deviation")
@@ -459,6 +473,8 @@ class ArmFollower:
         with self._lock:
             if revision != self._revision or self._stop.is_set():
                 return
+            self._output_feedback_started_at = None
+            self._last_output_feedback_ms = round((feedback_read_at - feedback_started_at) / 1e6, 3)
             if first:
                 # 首帧从当前实测关节角开始。
                 positions = feedback

@@ -875,6 +875,7 @@ class A3Nodes:
                 self._json_stream_pubs[key] = pub
 
             def callback(msg):
+                joint_sample = None
                 if (re_encode is not None or key in ("lidar_cloud", "mic", "ext_mic")
                         or (self._jazzy_relay and key.startswith("camera_"))):
                     count = self._media_received.get(key, 0) + 1
@@ -883,11 +884,14 @@ class A3Nodes:
                     if count == 1 or count % interval == 0:
                         print(f"[media] received={count} key={key} topic={robot_topic}", flush=True)
                 if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
+                    received_at = time.monotonic_ns() if key == "arm_state" else None
+                    joint_sample = jsonable(msg)
                     with self._joint_cache_lock:
-                        self._joint_cache[key] = jsonable(msg)
-                        if key == "arm_state":
-                            self._arm_received_at = time.monotonic_ns()
-                        self._publish_joint_streams()
+                        self._joint_cache[key] = joint_sample
+                        if received_at is not None:
+                            self._arm_received_at = received_at
+                    # 控臂读取只等待缓存更新。全身可视化编码和发布在锁外进行。
+                    self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
                     # The IMU quaternion is the root orientation in the
@@ -946,7 +950,10 @@ class A3Nodes:
                     return
                 if as_json:
                     try:
-                        value = json_filter(msg) if json_filter else jsonable(msg)
+                        if json_filter:
+                            value = json_filter(msg)
+                        else:
+                            value = joint_sample if joint_sample is not None else jsonable(msg)
                     except Exception as exc:
                         count = self._stream_errors.get(key, 0) + 1
                         self._stream_errors[key] = count

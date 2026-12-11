@@ -4446,6 +4446,52 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
 
+    def test_teleop_reads_fresh_arm_feedback_while_joint_visualization_is_blocked(self):
+        msg = FakeMsg()
+        msg.name = device.ARM_JOINTS["left"] + device.ARM_JOINTS["right"]
+        msg.position = [index / 100 for index in range(len(msg.name))]
+        msg.velocity = msg.effort = [0.0] * len(msg.name)
+        expected = {"left": tuple(msg.position[:7]), "right": tuple(msg.position[7:])}
+        publishing, release = threading.Event(), threading.Event()
+        feedback_read = threading.Event()
+        feedback = Future()
+        publisher = self.nodes._joint_state_pub
+        publish = publisher.publish
+
+        def delayed_publish(frame):
+            publishing.set()
+            release.wait()
+            publish(frame)
+
+        def read_feedback():
+            try:
+                feedback.set_result(self.nodes.teleop_joint_feedback())
+            except Exception as error:
+                feedback.set_exception(error)
+            finally:
+                feedback_read.set()
+
+        callback = threading.Thread(target=self._callback("/motion/control/arm_joint_state"),
+                                    args=(msg,), daemon=True)
+        reader = threading.Thread(target=read_feedback, daemon=True)
+        # 固定样本年龄，只验证可视化发布阻塞时的锁隔离。
+        with patch.object(device.time, "monotonic_ns", return_value=1_000_000_000), \
+                patch.object(publisher, "publish", side_effect=delayed_publish):
+            callback.start()
+            try:
+                self.assertTrue(publishing.wait(2))
+                reader.start()
+                self.assertTrue(feedback_read.wait(2), "可视化发布阻塞了控臂反馈读取")
+                self.assertEqual(feedback.result(), expected)
+                self.assertTrue(callback.is_alive())
+            finally:
+                release.set()
+                callback.join(2)
+                if reader.ident is not None:
+                    reader.join(2)
+        self.assertFalse(callback.is_alive())
+        self.assertFalse(reader.is_alive())
+
     def test_battery_and_estop_cached_state_republish_is_limited_to_1hz(self):
         timers = self.nodes.robot.timers
         slow_state_timer = next(timer for timer in timers
