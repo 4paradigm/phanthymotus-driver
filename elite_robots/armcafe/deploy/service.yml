@@ -1,0 +1,34 @@
+elite-robots-armcafe:
+  container_name: embodied-elite-robots-armcafe
+  image: __IMAGE__
+  network_mode: host
+  extra_hosts:
+    - "${ELITE_AGENT_CORE_HOSTNAME:-phanthy-motus}:${ELITE_AGENT_CORE_ADDRESS:-127.0.0.1}"
+  volumes:
+    - ${ELITE_TEACH_DATA_DIR:-/opt/phanthy-motus/data/elite-armcafe-teach}:/work/data/elite-armcafe-teach
+    - ${ELITE_CA_DIR:-/opt/phanthy-motus/data/certs}:/opt/phanthy-motus/data/certs:ro
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - ROS_LOCALHOST_ONLY=0
+    - PYTHONUNBUFFERED=1
+    - RCUTILS_COLORIZED_OUTPUT=0
+    - AGENT_CORE_URL=${ELITE_AGENT_CORE_URL:-https://phanthy-motus:15678}
+    - AGENT_CORE_CA_CERT=${ELITE_AGENT_CORE_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}
+    - ARMCAFE_API_BASE_URL=${ARMCAFE_API_BASE_URL:-https://coffee.armaster.cn/api}
+    - ARMCAFE_ACCOUNT=${ARMCAFE_ACCOUNT:-}
+    - ARMCAFE_PASSWORD=${ARMCAFE_PASSWORD:-}
+    - ARMCAFE_CORP_UUID=${ARMCAFE_CORP_UUID:-}
+    - ARMCAFE_EQUIPMENT_ID=${ARMCAFE_EQUIPMENT_ID:-0}
+    - ELITE_CONTROLLER_IP=${ELITE_CONTROLLER_IP:-}
+    - ELITE_LOCAL_IP=${ELITE_LOCAL_IP:-}
+    - ELITE_MODEL_NAME=${ELITE_MODEL_NAME:-cs66}
+    - ELITE_TEACH_DATA_DIR=/work/data/elite-armcafe-teach
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always

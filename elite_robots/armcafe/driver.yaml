@@ -1,0 +1,21 @@
+id: elite-robots-armcafe-driver
+name: Elite Robots ArmCafe Coffee & CS Arm Driver
+category: driver
+hardware_provider: elite_robots
+hardware_model: armcafe
+image_name: elite-robots-armcafe
+port: 15752
+mcp_url: "http://localhost:15752/mcp"
+description: "千臂智能咖啡机（ArmBot 云端 API）与艾利特 CS 系列六轴协作臂（Python SDK）双通道驱动"
+build_context_extras:
+  - ../../common
+cards:
+  - { name: coffee_state, type: sensor }
+  - { name: coffee_maker, type: actuator }
+  - { name: model, type: resource }
+  - { name: joints, type: sensor }
+  - { name: robot_state, type: sensor }
+  - { name: estop, type: sensor }
+  - { name: motor_power, type: actuator }
+  - { name: arm_control, type: actuator }
+  - { name: teach, type: actuator }

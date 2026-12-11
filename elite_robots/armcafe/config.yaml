@@ -1,0 +1,36 @@
+mcp_port: 15752
+name: "Elite Robots ArmCafe 咖啡机与协作臂驱动"
+ros_namespace: elite_armcafe
+
+coffee:
+  base_url: "https://coffee.armaster.cn/api"
+  account: ""
+  password: ""
+  corp_uuid: ""
+  equipment_id: 0
+  lang: "zh_cn"
+  poll_interval_s: 3.0
+  request_timeout_s: 10.0
+  order_poll_interval_s: 2.0
+  order_timeout_s: 600.0
+  max_cups_per_order: 10
+
+arm:
+  # 留空时仅运行咖啡机通道，不主动连接机械臂控制柜
+  controller_ip: ""
+  local_ip: ""
+  dashboard_port: 29999
+  rtsi_frequency_hz: 50.0
+  publish_hz: 20.0
+  model_name: "cs66"
+  headless_mode: true
+  connect_timeout_s: 3.0
+  motion_timeout_s: 120.0
+  teach_data_dir: "data/elite-armcafe-teach"
+  freedrive_sample_hz: 20.0
+  max_recording_s: 300.0
+
+ros:
+  robot_domain_id: 42
+  core_domain_id: 42
+  robot_interface: eth0
