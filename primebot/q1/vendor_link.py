@@ -33,11 +33,12 @@ def battery_state(msg):
 class LinkSession:
     """Child-side command handling, separate from ROS so it can be tested with a fake transport."""
 
-    def __init__(self, transport, send, motion=None):
+    def __init__(self, transport, send, motion=None, light=None):
         from preset_postures import PresetController, MotionTracker
         self._controller, self._tracker_type = PresetController, MotionTracker
         self.transport, self.send = transport, send
         self.motion = motion
+        self.light = light
         self.tracker = self.tracker_id = self.outcome = None
         transport.on_common = self.observe
 
@@ -46,6 +47,14 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "light":
+            if self.light is None:
+                self.send(("reply", rid, {"state": "unavailable", "accepted": False,
+                                          "command_sent": False, "execution_confirmed": False,
+                                          "message": "灯带服务未启用"}))
+            else:
+                self.light.handle(rid, payload, deadline)
+            return
         if kind == "locomotion":
             action, args = payload
             completion = args.pop("_completion", None)
@@ -102,6 +111,8 @@ class LinkSession:
         self.send(("reply", rid, result))
 
     def tick(self):
+        if self.light is not None:
+            self.light.tick()
         if self.tracker is None:
             return
         if self.outcome is None:
@@ -129,6 +140,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
             import rclpy
             from rclpy.qos import qos_profile_sensor_data
             from aimdk_msgs.msg import Bms
+            from led_robot import LedTransport
             from preset_robot import RobotTransport
 
             node.create_subscription(
@@ -156,7 +168,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                 node.create_subscription(McCommonState, "/aima/mc/common/state",
                                          observe_motion, qos_profile_sensor_data)
             transport = RobotTransport(node, cancelled, float("inf"))
-            session = LinkSession(transport, conn.send, motion)
+            session = LinkSession(transport, conn.send, motion, LedTransport(node, conn.send))
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
             # Nothing but a close (None) can arrive before "initialized".
@@ -194,7 +206,11 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
 
 
 class VendorLink:
-    """Driver-side handle: one request at a time, events routed by a reader thread."""
+    """Driver-side handle: events routed by a reader thread.
+
+    One motion RPC at a time, with a light request able to await its own SDK
+    reply alongside it so a pending light never delays a stop.
+    """
 
     def __init__(self, domain, target=run_link):
         self.domain, self.target = domain, target
@@ -206,7 +222,7 @@ class VendorLink:
         self._thread = None
         self._process = self._conn = None
         self._ready = False
-        self._pending = None
+        self._pending = {}
         self._tracked = set()
         self._battery = None
         self._unreachable = None
@@ -242,8 +258,9 @@ class VendorLink:
             thread.join(timeout=3)
 
     def state(self):
-        with self._lock:
-            return "ready" if self._ready else "initializing" if self._process else "idle"
+        # Diagnostic snapshot only. Lifecycle and info calls must not wait for
+        # process.start() under the link lock. request() checks readiness under lock.
+        return "ready" if self._ready else "initializing" if self._process else "idle"
 
     def busy(self):
         return self._call.locked()
@@ -259,25 +276,51 @@ class VendorLink:
 
     def request(self, kind, payload, timeout):
         deadline = time.monotonic() + timeout
-        none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-        if not self._call.acquire(timeout=timeout):
-            return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
+        light = kind == "light"
+        if light:
+            # Concurrent light writes are held off where the constraint really
+            # lives: the card serialises its own dispatch and the child transport
+            # carries one pending future. A lock here as well gated nothing.
+            none_sent = {"accepted": False, "command_sent": False, "execution_confirmed": False}
+        else:
+            none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
+            if not self._call.acquire(timeout=timeout):
+                return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
+        rid = None
         try:
-            with self._lock:
+            # A light change never queues behind process startup or a motion RPC.
+            if not self._lock.acquire(blocking=not light):
+                return {"state": "busy", **none_sent, "message": "厂家连接正忙，本次未发送"}
+            try:
                 if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
-                            "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队任何动作"}
+                            "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队指令"}
+                if light and self._call.locked():
+                    # Checked while holding the link lock, which a motion request
+                    # also takes before sending: the child reads one message at a
+                    # time, so a light command posted behind a motion RPC would sit
+                    # unread until it timed out as an unknown outcome. Refusing it
+                    # here keeps the result honest. The reverse never happens — a
+                    # light awaiting its reply holds neither lock.
+                    return {"state": "busy", **none_sent,
+                            "message": "厂家链路正在处理运控请求，本次未发送灯效"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
+                if light and payload is not None:
+                    # On IPC failure we cannot tell whether call_async reached the controller.
+                    slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
-                self._pending = (rid, slot)
-                self._cancel.clear()
+                self._pending[rid] = slot
+                if not light:
+                    self._cancel.clear()
                 try:
                     # Leave the child time to answer its own timeout through the pipe.
                     conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
                             "message": f"厂家连接已断开：{exc}"}
+            finally:
+                self._lock.release()
             if slot["done"].wait(max(0, deadline - time.monotonic())):
                 return slot["result"]
             if kind == "status":
@@ -285,9 +328,11 @@ class VendorLink:
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                     "message": "请求超时，结果未知；不自动重试"}
         finally:
-            with self._lock:
-                self._pending = None
-            self._call.release()
+            if rid is not None:
+                with self._lock:
+                    self._pending.pop(rid, None)
+            if not light:
+                self._call.release()
 
     # -- reader thread ---------------------------------------------------------
 
@@ -328,18 +373,16 @@ class VendorLink:
             print("[q1] vendor link ready", flush=True)
         elif kind in ("reply", "progress"):
             with self._lock:
-                pending = self._pending
-            if pending is None or pending[0] != event[1]:
-                return  # a reply to a request that already timed out
-            slot = pending[1]
-            if kind == "progress":
-                slot["progress"].update(event[2])
-            else:
-                if event[2].get("tracking"):
-                    with self._lock:
+                slot = self._pending.get(event[1])
+                if slot is None:
+                    return  # a reply to a request that already timed out
+                if kind == "progress":
+                    slot["progress"].update(event[2])
+                else:
+                    if event[2].get("tracking"):
                         self._tracked.add(event[2]["tracking"])
-                slot["result"] = event[2]
-                slot["done"].set()
+                    slot["result"] = event[2]
+                    slot["done"].set()
         elif kind == "done":
             _, action_id, status, result = event
             with self._lock:
@@ -355,13 +398,12 @@ class VendorLink:
         with self._lock:
             self._ready = False
             self._conn = self._process = None
-            pending, self._pending = self._pending, None
+            pending, self._pending = self._pending, {}
             tracked, self._tracked = self._tracked, set()
         if not self._closing.is_set() and self._unreachable is None:
             print(f"[q1] vendor link exited ({process.exitcode}); restarting in {RESTART_DELAY_S}s",
                   flush=True)
-        if pending is not None:
-            rid, slot = pending
+        for slot in pending.values():
             slot["result"] = {"state": "unknown", **slot["progress"], "execution_confirmed": False,
                               "message": "厂家连接进程退出，结果未知；不自动重试"}
             slot["done"].set()

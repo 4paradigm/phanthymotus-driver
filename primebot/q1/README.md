@@ -23,6 +23,54 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Chest light
+
+In Core, add **Actuator → light** to control the Q1's chest strip. The card
+uses the same wired SDK link as the other Q1 controls to call
+`/aimdk_5Fmsgs/srv/LedStripCommand`.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `steady` | `r`, `g`, `b` (integers 0–255) | Hold a single colour. |
+| `breathe` | RGB and `period_ms` (1–65535) | Fade from brightest to off over the chosen interval. |
+| `blink` | RGB and `period_ms` (1–65535) | Hold each of the on and off phases for the chosen interval. |
+| `effect` | `effect` | Choose one of nine built-in effects, including `rainbow` and `twinkle`. |
+| `off` | None | Turn off the strip. Refused while a warning is active, like any other write. |
+
+`start` and `stop` manage the card without writing to the strip. `info` shows
+service availability, the warning interlock below and the last request. A
+successful SDK reply gives `accepted=true`. The physical colour and effect remain
+unknown because the service provides no readback. A write whose reply is lost has
+an unknown outcome and the Driver does not repeat it.
+
+### The warning interlock, and what it does not cover
+
+The firmware uses this same strip to show its own state: a fault, the two
+low-battery levels and the power-off fade are all strip modes
+([Q1 SDK interface reference, §2.3.4.1](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)).
+An application write paints over whatever one of those is being displayed, which
+is how a warning stops reaching the person standing next to the robot.
+
+So every write, **including `off`**, is refused with `code: WARNING_ACTIVE` while
+the BMS reports a fault bit, a power-off trigger, or a charge at or below
+`light.low_battery_percent` in `config.yaml` (default 25, the level at which the
+firmware starts its own indication; set 15 to respect only the second stage).
+The bits come from the same `/aima/hal/bms/state` feed the `battery` card reads,
+off the shared vendor link. Charging, discharging, "full", the battery key and
+the firmware-version bits are state rather than warnings and do not block a
+write. `info.interlock` lists the active reasons and the threshold in force.
+
+Two limits to know. A sample older than 5 s, or none yet, reports
+`interlock.battery_sample_known: false` and does **not** block — the card says it
+cannot tell rather than silently treating silence as safe. And **an emergency
+stop is not interlocked**: the vendor's `McCommonState` carries `is_fallen` and
+`is_lifted` but no e-stop field, and it is not surfaced on the driver side, so
+nothing here can see one. Avoid light commands during an emergency stop.
+
+A light write is also refused with a `busy` state while a motion RPC is in
+flight, because the link process answers one request at a time; the reverse does
+not hold, so a light awaiting its receipt never delays a stop.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -100,7 +148,7 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the preset and locomotion cards. The
+profile for battery, walking state, and commands from the light, preset and locomotion cards. The
 driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
