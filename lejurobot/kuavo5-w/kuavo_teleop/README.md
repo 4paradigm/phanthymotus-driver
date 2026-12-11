@@ -187,7 +187,8 @@ docker run --rm -it --network host --read-only --tmpfs /tmp \
 - 文件：`/config/kuavo5w/teleop_recordings/kuavo5w-<id>.jsonl`（可用
   `live.recording_dir` 改目录），写完才原子重命名，中途失败留 `.partial`
 - 上限：20000 帧或 64 MB；时间戳必须单调
-- `recordings` 列出已录文件；`play` 回放（`file`、可选 `speed` 0.1–2）
+- `recordings` 列出已录文件；`play` 回放。**不传参数时自动回放最新一条完整录制**，
+  `speed` 默认 1.0（0.1–2）。画布不渲染这个动作的参数，所以直接点执行即可
 
 回放规则：
 

@@ -168,17 +168,16 @@ class KuavoTeleopPlugin:
                     self._executor.prepare()
                 name = args.get("file")
                 if not name:
-                    # The canvas does not render this action's parameters, so a
-                    # bare play must still be usable: replay the newest file.
-                    from .teach import list_recordings
-                    complete = [r for r in list_recordings() if r.get("complete")]
-                    if len(complete) != 1:
-                        raise ValueError(
-                            "file_required: pass file, or keep exactly one complete recording")
-                    name = complete[0]["file"]
+                    # The canvas renders no parameters for this action, so a bare
+                    # play replays the newest recording with the default speed.
+                    from .teach import latest_recording
+                    name = latest_recording()
+                    if not name:
+                        raise ValueError("no_recordings: record_start then record_stop first")
                 if not str(name).endswith(".jsonl"):
                     name = str(name) + ".jsonl"
-                return self._player.play(name, speed=args.get("speed", 1.))
+                speed = args.get("speed") or 1.
+                return self._player.play(name, speed=speed)
             if action == "play_stop":
                 return self._player.stop() if self._player is not None else {"state": "idle"}
             if action == "prepare":

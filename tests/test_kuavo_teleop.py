@@ -454,6 +454,22 @@ class RecordingTest(unittest.TestCase):
             self.assertFalse(summary["file"])
             self.assertTrue(summary["error"])
 
+    def test_latest_recording_prefers_the_newest_complete_file(self):
+        import tempfile
+        from kuavo_teleop.teach import Recorder, latest_recording
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(latest_recording(folder))
+            names = []
+            for stamp in (100, 300, 200):
+                rec = Recorder(folder)
+                rec._clock_fixed = stamp
+                rec.start({"created_unix": stamp})
+                rec.append([0.0] * 14, [0.0, 0.0])
+                rec.append([0.0] * 14, [0.0, 0.0])
+                names.append(rec.stop()["file"])
+            newest = latest_recording(folder)
+            self.assertEqual(newest, names[1])
+
     def test_player_clamps_the_first_frame_to_the_measured_pose(self):
         import tempfile
         from kuavo_teleop.teach import Player, Recorder

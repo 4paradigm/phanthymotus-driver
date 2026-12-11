@@ -157,6 +157,15 @@ def list_recordings(directory=None):
     return items
 
 
+def latest_recording(directory=None):
+    """Newest complete recording, or None. Used when play gets no file."""
+    complete = [r for r in list_recordings(directory) if r.get('complete')]
+    if not complete:
+        return None
+    complete.sort(key=lambda r: r.get('created_unix') or 0)
+    return complete[-1]['file']
+
+
 def read_recording(path):
     frames, header = [], None
     with Path(path).open() as stream:
