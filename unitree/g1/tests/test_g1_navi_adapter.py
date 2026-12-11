@@ -363,7 +363,8 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(servo._info()["applied"], 1)
 
         # Switch to live + standing FSM 500 -> bounded SetVelocity(duration=0.5)
-        servo.dispatch("config", {"dry_run": False})
+        res_live = servo.dispatch("config", {"dry_run": False, "confirm": True})
+        self.assertTrue(res_live["ok"])
         servo._on_message(self._make_cmd(101, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
         vx, vy, wz, dur = client.vel_calls[-1]
@@ -477,6 +478,8 @@ class TestG1LocoServo(unittest.TestCase):
         # Every declared action must have an x-action-params entry whose params exist in properties.
         self.assertEqual(set(actions), set(x_params.keys()))
         self.assertIn("input_topic", x_params["start"]["params"])
+        self.assertIn("confirm", x_params["start"]["params"])
+        self.assertIn("confirm", x_params["config"]["params"])
         self.assertEqual(x_params["stop"]["params"], [])
         for act, spec in x_params.items():
             for param in spec["params"]:
@@ -523,6 +526,51 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 4)
         self.assertEqual(client.stop_calls, stops_before + 1)
         self.assertEqual(servo._info()["last_twist"], [0.0, 0.0, 0.0])
+
+    def test_live_transition_requires_explicit_confirm(self):
+        """Regression test: disabling dry_run or require_standing via either
+        config or start without confirm=True must be rejected and must not
+        permit SetVelocity()."""
+        client = _FakeLocoClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": True},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+
+        # Unconfirmed start(dry_run=False) is rejected and card stays idle.
+        bad_start = servo.dispatch("start", {
+            "input_topic": "/actucore/navi/cmd",
+            "dry_run": False,
+        })
+        self.assertEqual(bad_start["code"], "CONFIRM_REQUIRED")
+        self.assertTrue(servo._dry_run)
+        self.assertEqual(servo._info()["state"], "idle")
+
+        # Start normally in dry_run=True, then attempt unconfirmed live config.
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "running",
+        )
+        bad_cfg = servo.dispatch("config", {"dry_run": False})
+        self.assertEqual(bad_cfg["code"], "CONFIRM_REQUIRED")
+        self.assertTrue(servo._dry_run)
+
+        # Unconfirmed require_standing=False is also rejected.
+        bad_gate = servo.dispatch("config", {"require_standing": False})
+        self.assertEqual(bad_gate["code"], "CONFIRM_REQUIRED")
+        self.assertTrue(servo._require_standing)
+
+        # Incoming twist after unconfirmed transition still cannot call SetVelocity.
+        servo._on_message(self._make_cmd(200, vx=0.15, wz=0.20))
+        self.assertEqual(len(client.vel_calls), 0)
+
+        # Explicit confirm=True enables live control.
+        ok_cfg = servo.dispatch("config", {"dry_run": False, "confirm": True})
+        self.assertTrue(ok_cfg["ok"])
+        self.assertFalse(servo._dry_run)
+        servo._on_message(self._make_cmd(201, vx=0.15, wz=0.20))
+        self.assertEqual(len(client.vel_calls), 1)
 
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()

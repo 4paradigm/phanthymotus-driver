@@ -232,12 +232,16 @@ class G1LocoServoPlugin:
                         "type": "boolean",
                         "description": "要求 G1 处于站立主运控状态（FSM 500/501/801/802）才允许执行",
                     },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "关闭 dry_run（启用真实底盘运动）或关闭 require_standing 时必须显式传 true",
+                    },
                 },
                 "required": ["action"],
                 "x-action-params": {
                     "start": {
-                        "params": ["input_topic"],
-                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服",
+                        "params": ["input_topic", "dry_run", "rotate_only", "require_standing", "confirm"],
+                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服（关闭 dry_run 须传 confirm=true）",
                     },
                     "stop": {
                         "params": [],
@@ -247,8 +251,8 @@ class G1LocoServoPlugin:
                     "pause": {"params": [], "description": "立即停稳底盘并暂停消费指令流"},
                     "resume": {"params": [], "description": "恢复消费指令流"},
                     "config": {
-                        "params": ["dry_run", "rotate_only", "require_standing"],
-                        "description": "更新安全开关（dry_run / rotate_only / require_standing）",
+                        "params": ["dry_run", "rotate_only", "require_standing", "confirm"],
+                        "description": "更新安全开关；关闭 dry_run 或 require_standing 必须显式传 confirm=true",
                     },
                 },
                 "x-hooks": {
@@ -288,6 +292,12 @@ class G1LocoServoPlugin:
                         "description": "校验 G1 FSM 处于可走运控状态（500/501/801/802）才执行",
                         "scope": "instance",
                     },
+                    "confirm": {
+                        "type": "boolean", "default": False,
+                        "title": "确认启用真实底盘运动 (confirm)",
+                        "description": "关闭 dry_run 或 require_standing 时必须同时勾选确认",
+                        "scope": "instance",
+                    },
                 },
             },
         }
@@ -314,12 +324,23 @@ class G1LocoServoPlugin:
         for key in self._TOGGLES:
             if key in args and args[key] is not None:
                 if not isinstance(args[key], bool):
-                    return {"error": f"{key} 必须是布尔值"}
+                    return {"error": f"{key} 必须是布尔值", "code": "INVALID_ARGUMENT"}
                 changed[key] = args[key]
+        if "confirm" in args and args["confirm"] is not None and not isinstance(args["confirm"], bool):
+            return {"error": "confirm 必须是布尔值", "code": "INVALID_ARGUMENT"}
         if not changed:
             return None
         need_stop = False
         with self._lock:
+            dangerous_transition = (
+                (changed.get("dry_run") is False and self._dry_run)
+                or (changed.get("require_standing") is False and self._require_standing)
+            )
+            if dangerous_transition and args.get("confirm") is not True:
+                return {
+                    "error": "关闭 dry_run 或姿态保护会启用真实底盘运动或移除站立准入门，必须显式提供 confirm=true",
+                    "code": "CONFIRM_REQUIRED",
+                }
             if "dry_run" in changed:
                 if not self._dry_run and changed["dry_run"] and self._running:
                     need_stop = True
@@ -368,9 +389,17 @@ class G1LocoServoPlugin:
     def _config(self, args: dict) -> dict:
         changed = self._apply_toggles(args)
         if isinstance(changed, dict) and "error" in changed:
-            return {"state": "error", "message": changed["error"]}
+            return {
+                "ok": False,
+                "state": "error",
+                "code": changed.get("code", "INVALID_ARGUMENT"),
+                "message": changed["error"],
+                "dry_run": self._dry_run,
+                "require_standing": self._require_standing,
+            }
         self._publish_state()
         return {
+            "ok": True,
             "status": "configured",
             "config": changed or {},
             **self._status_summary(),
@@ -379,7 +408,12 @@ class G1LocoServoPlugin:
     def _start(self, args: dict) -> dict:
         toggle_res = self._apply_toggles(args)
         if isinstance(toggle_res, dict) and "error" in toggle_res:
-            return {"state": "error", "message": toggle_res["error"]}
+            return {
+                "ok": False,
+                "state": "error",
+                "code": toggle_res.get("code", "INVALID_ARGUMENT"),
+                "message": toggle_res["error"],
+            }
 
         topic = (args.get("input_topic") or "").strip()
         if not topic:
