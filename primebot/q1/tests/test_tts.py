@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
 from tts import DOMAIN, NativeTtsCard, SERVICES, SpeechAction, TtsSession
+from tts_bootstrap import INSTALL_REQUIRED, install_outcomes
 from tts_outcome_bridge import Outcomes, RETENTION_S, follow_agent, read_records
 from loco import LocoCard
 
@@ -126,6 +127,54 @@ def test_missing_outcome_service_rejects_speech_before_vendor_send(env):
     session.tick()
     assert replies[-1][2]["error"] == "completion_unavailable"
     clients["speak"].call_async.assert_not_called()
+
+
+def test_bootstrap_waits_for_new_heartbeat_and_preserves_pending_outcome(env):
+    s, clients, _ = env
+    s.bootstrap.enabled = True
+    with patch.object(s.bootstrap, "_install") as install:
+        item = begin(env)
+        s.bootstrap.worker.join()
+        install.assert_called_once()
+    s.bootstrap.verified_at = time.monotonic()
+    s.tick()
+    assert item["future"] is None
+    with ExitStack() as cleanup:
+        reader, writer = mp.Pipe(duplex=False)
+        cleanup.enter_context(reader)
+        cleanup.enter_context(writer)
+        s.observe_outcomes(N(data="{}"))
+        s.tick()
+        assert item["future"] is not None
+        begin(env, args={"text": "long", "_trace": "trace", "_completion": writer}, rid="playing")
+        s.outcomes_seen = 0
+        s.bootstrap.retry_at = 0
+        with patch.object(s.bootstrap, "_install") as install:
+            waiting = begin(env, rid="waiting")
+            assert waiting["future"] is None
+            install.assert_not_called()
+        s.observe_outcomes(N(data='{"trace":"completed"}'))
+        s.tick()
+        assert reader.poll()
+        assert reader.recv()["state"] == "completed" and waiting["future"] is not None
+
+
+@pytest.mark.parametrize("status, uploads", [(0, False), (INSTALL_REQUIRED, True), (255, False)])
+def test_ssh_only_uploads_if_service_needs_setup(tmp_path, status, uploads):
+    import subprocess
+    from tts_bootstrap import FILES
+    for name in FILES:
+        (tmp_path / name).write_text(name)
+    with patch("tts_bootstrap.subprocess.run") as run, patch("tts_bootstrap.subprocess.check_output") as tar:
+        run.return_value = subprocess.CompletedProcess(["ssh"], status)
+        if status == 255:
+            with pytest.raises(subprocess.CalledProcessError):
+                install_outcomes("10.1.1.100", "run", tmp_path, tmp_path)
+        else:
+            install_outcomes("10.1.1.100", "run", tmp_path, tmp_path)
+        assert tar.called is uploads
+        command = run.call_args_list[0].args[0]
+        assert "BatchMode=yes" in command and "StrictHostKeyChecking=yes" in command
 
 
 def test_outcome_reader_waits_for_complete_record_and_follows_rotation(tmp_path):

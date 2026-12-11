@@ -186,26 +186,34 @@ are never retried. An action with no result within 120 s reports an error.
 
 ### Install the required outcome service
 
-Firmware `release-v1.2.1.18` (`545ff518`) is supported. Extract the outcome
-service from `/deploy/q1-tts/` in the candidate image, or use the two files
-from the matching source revision:
+Firmware `release-v1.2.1.18` (`545ff518`) is supported. The driver and Core
+stay on the Orin. For automatic setup with Try it or a regular deployment,
+provide an authorized Q1 SSH identity on the Orin:
 
-- [`tts_outcome_bridge.py`](tts_outcome_bridge.py)
-- [`motus-q1-tts-outcomes.service`](deploy/motus-q1-tts-outcomes.service)
+- Place `id_ed25519` and a verified `known_hosts` in
+  `/opt/phanthy-motus/q1-tts-ssh` (override with `Q1_TTS_SSH_AUTH_DIR`).
+  Keep the private key on the Orin with mode `0600`. Grant the corresponding
+  public key access on the Q1.
+- Use `Q1_ROBOT_IP` for the controller address and `Q1_TTS_SSH_USER` for its
+  AudioSDK user (defaults to `run`). This account needs its systemd user bus
+  and access to the local AudioSDK socket.
 
-Place both files on the Q1 controller. As its `run` user, from that directory:
+On the first `speak`, the driver checks the service over SSH and installs
+or starts it on the Q1 if necessary. It reuses an active service with matching
+files. Automatic setup does not enable it at controller boot. Try it's
+`--down` stops the Orin container, while the controller service continues
+running. The driver waits for a fresh DDS heartbeat before sending the OEM
+playback request. A previously installed service also works without SSH
+credentials. To install manually, copy the three files from the image's
+`/deploy/q1-tts/` to the controller and run the following as the AudioSDK user
+from that directory.
 
 ```bash
-install -D -m 0644 tts_outcome_bridge.py ~/.local/libexec/motus-q1/tts_outcome_bridge.py
-install -D -m 0644 motus-q1-tts-outcomes.service ~/.config/systemd/user/motus-q1-tts-outcomes.service
-systemctl --user daemon-reload
-systemctl --user enable --now motus-q1-tts-outcomes.service
-systemctl --user status motus-q1-tts-outcomes.service
+bash install_tts_outcomes.sh
 ```
 
-Deploy the Q1 driver image normally. Speech requires a fresh result-service
-heartbeat and is rejected before calling the firmware if the service is
-unavailable. Volume remains available. The service publishes results for
+If the outcome service is unavailable, speech returns `completion_unavailable`
+before sending to the firmware. Volume remains available. The service publishes results for
 180 s so a driver that reconnects before its action deadline can recover them.
 It rotates diagnostic captures at 32 MiB and retains results across rotations.
 Restarting either process can lose pending actions.

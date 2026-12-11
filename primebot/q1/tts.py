@@ -13,12 +13,15 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
+from tts_bootstrap import OutcomeBootstrap
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}
 DOMAIN = "motus_q1_native_tts"
 PLAYBACK_TIMEOUT_S = 120      # no terminal event by then: report an error, never success
 REQUEST_TIMEOUT_S = 13
+BOOTSTRAP_WAIT_S = 24
+SPEAK_REQUEST_TIMEOUT_S = 37
 MAX_PLAYING = 16
 PRIORITY_LEVEL = 6
 # ERROR and NOT_INQUE are failures when the firmware echoes our domain and trace.
@@ -132,7 +135,8 @@ class NativeTtsCard:
             return result
 
     def _request(self, action, payload, cancelled):
-        result = self.link.request("tts", (action, payload), REQUEST_TIMEOUT_S, cancelled=cancelled)
+        timeout = SPEAK_REQUEST_TIMEOUT_S if action == "speak" else REQUEST_TIMEOUT_S
+        result = self.link.request("tts", (action, payload), timeout, cancelled=cancelled)
         if "ret" in result:
             return result
         return failure(result["state"], result["message"], result["state"] == "unknown")
@@ -152,6 +156,7 @@ class TtsSession:
         self.clients = {action: node.create_client(getattr(srv, name), "/aimdk_5Fmsgs/srv/" + name)
                         for action, name in SERVICES.items()}
         self.outcomes_seen = float("-inf")
+        self.bootstrap = OutcomeBootstrap()
         node.create_subscription(String, COMPLETION_TOPIC, self.observe_outcomes, 1)
         node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
 
@@ -185,6 +190,13 @@ class TtsSession:
         return (now - self.outcomes_seen <= COMPLETION_STALE_S and
                 self.node.count_publishers(COMPLETION_TOPIC) == 1)
 
+    def _can_speak(self, now, start=False):
+        ready = self.outcomes_ready(now)
+        heartbeat = self.outcomes_seen if ready else float("-inf")
+        # An installer must never restart the bridge while it owes a terminal result.
+        may_repair = start and all(expiry == float("inf") for _, expiry in self.playing.values())
+        return self.bootstrap.prepare(now, heartbeat, may_repair) and ready
+
     def close(self):
         for trace in list(self.playing):
             self.ended(trace, "failed", "厂家连接关闭，无法确认播报结束")
@@ -209,10 +221,11 @@ class TtsSession:
                 return
         trace, completion = args.pop("_trace", None), args.pop("_completion", None)
         if completion is not None:
-            self.playing[trace] = (completion, time.monotonic() + PLAYBACK_TIMEOUT_S)
+            self.playing[trace] = (completion, float("inf"))
             args["trace"] = trace
+        wait = BOOTSTRAP_WAIT_S if action == "speak" and self.bootstrap.enabled else 5
         self.pending[rid] = {"action": action, "args": args, "future": None,
-                             "deadline": deadline, "until": min(deadline, time.monotonic() + 5)}
+                             "deadline": deadline, "until": min(deadline, time.monotonic() + wait)}
         if completion is not None and len(self.playing) > MAX_PLAYING:
             self.finish(rid, failure("busy", "播报任务过多，未发送"))
 
@@ -240,7 +253,7 @@ class TtsSession:
         for rid, item in list(self.pending.items()):
             if now >= item["until"]:
                 sent = item["future"] is not None
-                if not sent and item["action"] == "speak" and not self.outcomes_ready(now):
+                if not sent and item["action"] == "speak" and not self._can_speak(now):
                     result = failure("completion_unavailable", "Q1 原生播报终态服务未就绪，本次未发送")
                 else:
                     result = failure("response_timeout" if sent else "service_unavailable",
@@ -261,7 +274,7 @@ class TtsSession:
         client = self.clients[action]
         if not client.service_is_ready():
             return
-        if action == "speak" and not self.outcomes_ready(now):
+        if action == "speak" and not self._can_speak(now, start=True):
             return
         request = client.srv_type.Request()
         header = request.header if action in ("speak", "interrupt") else request.request
@@ -271,6 +284,9 @@ class TtsSession:
             req.text, req.priority_level.value, req.priority_weight = args["text"], PRIORITY_LEVEL, 0
             req.domain, req.trace_id = DOMAIN, args.get("trace") or "q1-tts-" + uuid4().hex
             req.is_interrupted = args.get("interrupt", False)
+            if req.trace_id in self.playing:
+                writer, _ = self.playing[req.trace_id]
+                self.playing[req.trace_id] = (writer, now + PLAYBACK_TIMEOUT_S)
         elif action == "interrupt":
             request.trace_id = args["targets"][0]
         elif action == "set_volume":

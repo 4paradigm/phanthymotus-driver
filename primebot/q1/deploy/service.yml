@@ -6,6 +6,7 @@ primebot-q1:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
     - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture
+    - ${Q1_TTS_SSH_AUTH_DIR:-/opt/phanthy-motus/q1-tts-ssh}:/run/motus/q1-tts-ssh:ro
   environment:
     # Q1 Explorer commissioning values from the Orin straight-line trials.
     Q1_FORWARD_COAST_M: "0.1423"
@@ -14,6 +15,7 @@ primebot-q1:
     ROS_LOG_DIR: /tmp/q1-ros-log
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
+    Q1_TTS_SSH_USER: "${Q1_TTS_SSH_USER:-run}"
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
     Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"
