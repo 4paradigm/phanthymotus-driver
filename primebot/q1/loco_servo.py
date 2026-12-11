@@ -10,6 +10,7 @@ from common.vendor_runtime import action_schema, tool
 
 NAME = "loco_servo"
 WATCHDOG_MS = 500
+WATCHDOG_POLL_S = .05
 LINEAR_LIMIT = .30
 YAW_LIMIT = .30
 MIN_SPEED = .20
@@ -127,6 +128,8 @@ class LocoServoCard:
             "stop": ([], "停止速度流空跑"),
             "info": ([], "查看速度接口与模拟输出"),
         }, properties)
+        # Core scheduling metadata. A future SDK path needs shared base arbitration.
+        schema["x-resource"] = "base"
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
         definition = tool(NAME, "actuator", "Q1 连续速度空跑，检查速度、来源优先级和超时。", schema,
@@ -140,6 +143,7 @@ class LocoServoCard:
         self.dispatch("stop", {})
 
     def _subscription_node(self, topic, stream):
+        from rclpy.clock import Clock, ClockType
         from rclpy.qos import QoSProfile, QoSReliabilityPolicy
         from std_msgs.msg import String
 
@@ -148,6 +152,8 @@ class LocoServoCard:
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(stream, msg.data),
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
+            node.create_timer(WATCHDOG_POLL_S, lambda: self._watchdog(stream),
+                              clock=Clock(clock_type=ClockType.STEADY_TIME))
             self.ros.executor_core.add_node(node)
         except Exception:
             node.destroy_node()
@@ -170,6 +176,16 @@ class LocoServoCard:
         try:
             if self.stream is stream:
                 stream.submit(message)
+        finally:
+            self.lock.release()
+
+    def _watchdog(self, stream):
+        # The node owns the timer. Ignore ticks racing with stop or restart.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.stream is stream:
+                stream.expire()
         finally:
             self.lock.release()
 

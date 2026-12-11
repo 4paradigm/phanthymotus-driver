@@ -4,12 +4,13 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
-from loco_servo import DESCRIPTOR, ZERO, LocoServoCard, VelocityStream
+from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -92,7 +93,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
         self.assertEqual(schema["properties"]["dry_run"]["enum"], [True])
         self.assertNotIn("confirm", schema["properties"])
-        self.assertNotIn("x-resource", schema)
+        self.assertEqual(schema["x-resource"], "base")
         self.assertIn("input_topic", schema["x-action-params"]["start"]["params"])
         self.assertEqual(card.dispatch("info", {})["control_interface"], DESCRIPTOR)
         with patch.object(card, "_subscription_node") as subscribe:
@@ -101,6 +102,36 @@ class CardTest(unittest.TestCase):
                 self.assertEqual(result["state"], "error")
             subscribe.assert_not_called()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
+
+    def test_watchdog_timer_expires_silent_stream_without_info(self):
+        ros = Mock()
+        node = ros.rclpy.create_node.return_value
+        card = LocoServoCard(ros)
+        now = 10.
+        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        with patch.dict(sys.modules, fake_modules), patch("loco_servo.VelocityStream", return_value=stream):
+            self.assertEqual(card.dispatch("start", {"input_topic": "/test"})["state"], "running")
+        self.addCleanup(card.stop)
+        node.create_timer.assert_called_once()
+        period, tick = node.create_timer.call_args.args
+        self.assertGreater(period, 0.)
+        self.assertLess(period, WATCHDOG_MS / 1000)
+        clock_module = fake_modules["rclpy.clock"]
+        clock_module.Clock.assert_called_once_with(clock_type=clock_module.ClockType.STEADY_TIME)
+        self.assertIs(node.create_timer.call_args.kwargs["clock"], clock_module.Clock.return_value)
+
+        receive = node.create_subscription.call_args.args[2]
+        receive(SimpleNamespace(data=json.dumps(command(ttl_ms=WATCHDOG_MS))))
+        self.assertNotEqual(stream.velocity, ZERO)
+        now += WATCHDOG_MS / 1000 - period
+        tick()
+        self.assertNotEqual(stream.velocity, ZERO)
+        now += period + .001
+        tick()
+        self.assertEqual(stream.velocity, ZERO)
+        self.assertIsNone(stream.deadline)
+        self.assertIn("超时", stream.fault)
 
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()
@@ -120,6 +151,9 @@ class CardTest(unittest.TestCase):
             node.destroy_node.assert_called_once()
             self.assertEqual(card.dispatch("start", {"input_topic": "/next"})["state"], "running")
             card._receive(stream, json.dumps(command(2)))
+            with patch.object(stream, "expire") as expire:
+                card._watchdog(stream)
+                expire.assert_not_called()
             self.assertEqual(card.dispatch("info", {})["last_command"], {})
             card._receive(next_stream, json.dumps(command()))
             self.assertEqual(card.dispatch("info", {})["holder"], "navi")
