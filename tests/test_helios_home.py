@@ -685,7 +685,9 @@ def test_worker_snapshot_reports_sensor_channels():
         "points": points, "timestamp_ns": 123, "location": -1})())
     snap = worker._sensor_snapshot()
     assert snap["point_cloud"]["points"] == 24
-    assert snap["point_cloud"]["alignment"] is not None
+    # Heavy alignment is computed on demand, not in the SDK callback.
+    assert len(snap["point_cloud"]["sample"]) == 24
+    assert worker._latest_alignment() is not None
     assert snap["virtual_obstacle_count"] == 0
 
 
@@ -804,6 +806,23 @@ def test_reverse_align_hard_distance_bound(monkeypatch):
     # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
     assert result["duration_s"] < 3.0
     assert worker.nav.commands and all(v < 0 for v in worker.nav.commands)
+
+
+def test_point_cloud_callback_is_bounded(home):
+    """SDK callback must stay O(1500), never fit the full 60k-point frame."""
+    plugin, fake, _, _ = home
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    big = [type("P", (), {"x": -0.5 - i * 0.001, "y": 0.3, "z": 0.0})()
+           for i in range(60000)]
+    worker._receive_point_cloud(type("C", (), {
+        "points": big, "timestamp_ns": 1, "location": -1})())
+    with worker.sensors_lock:
+        sample = worker.sensors["point_cloud"]["sample"]
+    assert len(sample) <= 1501
 
 
 def test_reverse_align_respects_near_expired_budget():

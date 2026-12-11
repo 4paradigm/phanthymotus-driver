@@ -155,6 +155,13 @@ class Worker:
                 pass
 
     def _receive_point_cloud(self, cloud):
+        """Keep only a tiny summary; never do heavy fitting in the SDK callback.
+
+        The SDK invokes this at frame rate (~tens of Hz) with up to 60k points.
+        Doing list comprehension + least-squares here blocks the worker's event
+        loop and starves RPC replies.  Store only a down-sampled rear-sector
+        snapshot; the alignment is computed on demand by _reverse_align.
+        """
         try:
             points = getattr(cloud, "points", None)
             reading = {
@@ -162,26 +169,38 @@ class Worker:
                 "timestamp_ns": _jsonable(getattr(cloud, "timestamp_ns", None)),
                 "received_at": time.monotonic(),
             }
-            from . import dock_align
-            # Only the rear sensor (charger side) matters for docking.
+            # Only the rear sensor (charger side) matters; cap to 1500 points
+            # (uniform stride) so the callback stays O(1500), not O(60000).
             if getattr(cloud, "location", None) in (None, -1) and points:
-                xyz = [(p.x, p.y, p.z) for p in points
-                       if _finite(p.x, p.y, p.z)]
-                reading["alignment"] = dock_align.estimate_alignment(xyz)
+                stride = max(1, len(points) // 1500)
+                reading["sample"] = [(p.x, p.y, p.z)
+                                     for p in points[::stride]
+                                     if _finite(p.x, p.y, p.z)]
         except Exception:
             return
         with self.sensors_lock:
             self.sensors["point_cloud"] = reading
             self.sensors["received_at"] = time.monotonic()
 
-    def _latest_alignment(self, max_age_s=0.5):
+    def _latest_alignment(self, max_age_s=0.5, min_interval_s=0.1):
+        from . import dock_align
         with self.sensors_lock:
-            value = self.sensors.get("point_cloud") or {}
-            age = (time.monotonic() - value.get("received_at", 0)
-                   if value.get("received_at") else 999)
-            if age > max_age_s:
-                return None
-            return value.get("alignment")
+            value = dict(self.sensors.get("point_cloud") or {})
+        age = (time.monotonic() - value.get("received_at", 0)
+               if value.get("received_at") else 999)
+        if age > max_age_s:
+            return None
+        now = time.monotonic()
+        # Throttle fitting to ~10 Hz and cache per frame.
+        cached = getattr(self, "_align_cache", None)
+        if cached and cached[0] == value.get("timestamp_ns") and now - cached[2] < min_interval_s:
+            return cached[1]
+        sample = value.get("sample")
+        if not sample:
+            return None
+        alignment = dock_align.estimate_alignment(sample)
+        self._align_cache = (value.get("timestamp_ns"), alignment, now)
+        return alignment
 
     def _receive_obstacle(self, info):
         try:
