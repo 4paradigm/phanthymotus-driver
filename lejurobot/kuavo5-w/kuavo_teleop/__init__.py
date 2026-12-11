@@ -56,7 +56,8 @@ class KuavoTeleopPlugin:
                 "description": description,
                 "inputSchema": {"type": "object", "required": ["action"],
                                 "properties": {"action": {"type": "string",
-                                                          "enum": ["info", "start", "stop", "calibrate"]},
+                                                          "enum": ["info", "start", "stop", "calibrate",
+                                                                   "prepare"]},
                                                "input_topic": {"type": "string"}},
                                 "x-resource": ["arm_l", "arm_r", "head"],
                                 "x-is-dangerous": self._executor is not None,
@@ -66,6 +67,8 @@ class KuavoTeleopPlugin:
                                     "info": {"params": []},
                                     "start": {"params": ["input_topic"]},
                                     "stop": {"params": []},
+                                    "prepare": {"params": [],
+                                                "description": "mode=live 时显式恢复 BaseArm 控制；只发布实测姿态，不动手臂"},
                                     "calibrate": {"params": [],
                                                   "description": "松开双握把，读取当前机器人与PICO姿态作为基准，不点动电机"}}},
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT}],
@@ -126,6 +129,10 @@ class KuavoTeleopPlugin:
             if action == "stop":
                 self.stop()
                 return self.dispatch("info", {})
+            if action == "prepare":
+                if self._executor is None:
+                    raise ValueError(self._live_error or "prepare_requires_mode_live")
+                return self._executor.prepare()
             if action == "calibrate":
                 if 'joint' in args or 'delta_rad' in args:
                     raise ValueError('calibrate_is_read_only_baseline_capture_remove_joint_and_delta_rad')

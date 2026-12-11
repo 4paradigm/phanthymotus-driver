@@ -706,6 +706,12 @@ class FakeBundle:
     def zero_head(self):
         self.head_zeroed += 1
 
+    def start_motion(self, channel, tool, modes, publish, validate=None, notify=True):
+        validate and validate()
+        publish()
+        aid, _ = self.tracker.begin(channel, tool, notify=notify)
+        return (aid, False, 1, time.monotonic(), {'automatic': True, 'mode': 3})
+
 
 URDF_TEXT = (ROOT / "lejurobot/kuavo5-w/resource/kuavo5w_model.urdf").read_text()
 
@@ -801,6 +807,18 @@ class LiveExecutorTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "live_faulted_recalibrate:.*teleop_target_stale"):
             executor.tick(self.preview(), True)
         self.assertIn("teleop_target_stale", executor.status()["error"])
+
+    def test_prepare_holds_the_measured_pose_and_clears_the_fault(self):
+        executor, bundle = self.make()
+        result = executor.prepare()
+        self.assertTrue(result['prepared'])
+        self.assertEqual(result['state'], 'ready')
+        arms = [e for e in bundle.ros1.published if e[0] == '/kuavo_arm_traj'][-1]
+        self.assertEqual(len(arms[2]['position']), 14)
+        self.assertAlmostEqual(arms[2]['position'][0], 0.)
+        self.assertFalse(bundle.tracker.active)
+        self.assertFalse(executor.status()['faulted'])
+        self.assertFalse(executor.status()['calibrated'])
 
     def test_config_rejects_legacy_sign_mapping(self):
         from kuavo_teleop.live import LiveExecutor

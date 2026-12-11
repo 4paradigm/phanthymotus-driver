@@ -98,6 +98,38 @@ class LiveExecutor:
             self._error = None
             return {'model': model, 'arms': arms, 'head': q[18:20]}
 
+    def prepare(self):
+        """Resume and verify BaseArm control with a measured-pose hold.
+
+        This is the operator's explicit action. It publishes the measured pose,
+        so it cannot move an arm; it only performs the resume/mode preparation
+        that the teleop card refuses to do on its own.
+        """
+        with self._lock, self.bundle.tracker.lock:
+            snapshot, q = self._snapshot()
+            hold = q[4:18]
+            self.bundle.sensors.validate_joint_target('arm', hold)
+            lease = self.bundle.start_motion(
+                'arms', 'teleop_control', MODES,
+                lambda: self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
+                    'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+                    'name': [f'joint{i}' for i in range(1, 15)],
+                    'position': [math.degrees(v) for v in hold], 'velocity': [], 'effort': []}),
+                lambda: self.bundle.sensors.validate_joint_target('arm', hold),
+                notify=False)
+            aid, _, _, _, preparation = lease
+            if self.bundle.tracker.current('arms', aid):
+                self.bundle.tracker.finish('arms', aid, 'teleop_control', 'completed',
+                                           {'reason': 'prepare_hold'})
+            self._baseline = None
+            self._faulted = False
+            self._error = None
+            self._measured = []
+            self._measurement_ns = None
+            return {'state': 'ready', 'prepared': True, 'preparation': preparation,
+                    'model_sha256': snapshot['model_sha256'],
+                    'note': 'held the measured pose; recalibrate before streaming'}
+
     def status(self):
         with self._lock:
             return {'enabled': True, 'calibrated': self._baseline is not None,
