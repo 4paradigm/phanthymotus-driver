@@ -213,6 +213,22 @@ sudo systemctl start noetix-video-capture.service
 
 镜头换了必须重来一遍：`phanthymotus/actucore/tools/measure_fov.py`。
 
+`camera` / `depth` 的 `camera_info.vendor.body_mount` 同时声明静态机身外参
+（`motus.camera_mount/1`，`mode: "static"`，`parent_frame: "base_link"`，
+`origin: "ground_projected"`，`accuracy_validated: false`），默认读取
+`config.yaml` 中 `plugins.camera.calibration.camera_to_body` 的实测位姿
+（离地 0.9 m、下倾 10°）供 Navi 3D 机身投影与地面滤除使用；可通过环境变量
+`CAMERA_BODY_FRAME` 覆盖 `parent_frame`（非 `base_link` 时不自动声明 `origin`）。
+
+`camera` / `depth` 的头部时间戳由 RealSense 采集时刻映射到 `host_realtime`
+（`camera_specs.CaptureClock`，复用 `visual_odometry_contract.ClockMap`）。映射不
+成立的帧**整帧丢掉**，不会退回到达时间冒充采集时间；连续丢 10 帧且故障属于「域变了
+／时钟重置／漂移超出传输窗口」这类使映射本身失效的，就重建 `ClockMap` 重新对齐
+（和 `visual_inputs.py` 的做法一致），否则一次抖动帧就会把它的传输延迟烙进之后所有
+时间戳。深度流沿用彩色流的 offset，这样同一帧组里两条流的真实时差不会被抹成常量偏置。
+丢帧在 `docker logs` 里按首次/每 100 次限流打印，300 帧一次的状态行也会带
+`clock drops color=<丢帧>/<重对齐> depth=…`。
+
 ## `vision_capture` card
 
 Persistent RGB photo/video capture, with the card/action names and file layout
@@ -221,19 +237,28 @@ the new card. State scopes, JSON snapshots, labels and interval logging are no
 longer supported. Historical files under `/opt/phanthy-motus/data/bumi/state-records`
 are left untouched.
 
-- `start`: check whether the camera process is ready (does not take a photo).
+- `start`: immediately return the actuator lifecycle marker `ready`. Camera
+  readiness is checked by the photo/video actions, not canvas activation.
 - `capture_photo`: save one current RGB JPEG.
-- `record_video`: asynchronously save an RGB MP4/H.264 video; `duration_s` is
-  an integer from 1 to 30, default 5 seconds.
+- `record_video`: asynchronously save an MP4/H.264 video; `duration_s` is
+  an integer from 1 to 30, default 5 seconds. `include_audio: true` (default)
+  includes microphone AAC audio. Set `include_audio: false` for video only.
 - `info`: return storage directories, camera/frame freshness and active recording.
-- `stop`: cancel recording and remove the incomplete video. This is not
-  “finish early and save”. It does not stop the existing camera sensor card.
+- `stop`: immediately return lifecycle `idle` and request cancellation. If a
+  recording exists, `cancellation_pending=true` means cleanup is still running;
+  ACP/`info.last_recording` reports the terminal result. This does not stop the
+  camera/mic or “finish early and save”. Bundle shutdown separately waits for cleanup.
 
 Bumi reuses its existing 640x480 JPEG topic `/<namespace>/camera/color`.
 A recent cached frame is used for a photo; if none is available or it is older
 than 3 seconds, capture waits for a fresh frame (up to 5 seconds per wait).
-Recording requests a strictly later frame sequence for each encoded frame.
-No second RealSense pipeline, depth capture, audio or state JSON is added.
+Recording subscribes to the existing timestamped JPEG producer. It maps source
+timestamps onto the output frame clock, repeating missing frames instead of
+accelerating playback. A camera gap over one second fails the recording.
+Optional audio uses `/<namespace>/mic/audio_recording`, published by the existing
+mic process with host chunk-end stamps. No second SDK capture client is opened.
+The original mic topic keeps its SDK timestamp contract; SDK audio at a different
+sample rate is resampled to the declared 16 kHz instead of changing playback speed.
 
 Default persistent output:
 
@@ -254,13 +279,43 @@ Photo failure returns `CAPTURE_FAILED` without creating a JSON sidecar.
 Video requests return `state=queued` and an `action_id`; completion/failure/
 cancellation is sent to `AGENT_CORE_URL/api/acp/complete` (default Agent Core
 URL: `https://localhost:15678`), matching Q5's ACP contract. Only one video
-recording may run at a time. A callback delivery failure is logged; it does not
-delete a successfully saved video.
+recording may run at a time. `info.last_recording` retains its terminal result.
+A callback delivery failure is logged; it does not delete a successfully saved video.
 
 Configuration is under `plugins.vision_capture`: `output_dir`, `fps`
-(default/max 15), and `max_duration_s` (default/max 30). Rebuild the driver
-image to install the new FFmpeg dependency. All runtime implementation remains
-in `device.py`; no extra runtime Python file is required.
+(output fps, default/max 15), and `max_duration_s` (default/max 30). The existing
+Dockerfile installs FFmpeg and copies the recording module with the driver source.
+The recorder uses host timestamps for software synchronization and exposes the
+file path only after encoding.
+
+## `live_stream` card
+
+Pushes a camera and a microphone to any platform that gives out an RTMP push
+address (Huya, Xiaohongshu, Bilibili, ...). Implemented in `live_stream.py`.
+
+On the canvas, connect `camera` (`image/jpeg`) and `mic` (`audio/pcm-16k`)
+into `live_stream`, and enter the platform's full push address — server plus
+stream key, e.g. `rtmp://<server>/live/<key>` — in the card's settings
+(`rtmp_url`, a password field excluded from exported solutions).
+
+- `start`: subscribe to the connected inputs. Does **not** go live.
+- `go_live`: start one ffmpeg (H.264 + AAC, FLV) to the saved address. Returns
+  `live` once ffmpeg has stayed up for 3 seconds, or the redacted ffmpeg error
+  if the platform rejected the address or key.
+- `end_live` / `stop`: stop the stream (`stop` also drops the subscriptions).
+- `info`: `state` (`idle` / `live` / `error`), `duration_s`, and the age of
+  the last video frame and audio chunk.
+
+`go_live`, `end_live` and `info` are agent-callable, so the agent can start a
+broadcast when asked to. The address itself is only a card setting.
+
+Video runs at `plugins.live_stream.fps` (default 15) with the latest frame
+repeated when the camera is late; audio is padded with silence when the mic is
+late, so the two stay in sync. A camera silent for 10 seconds ends the stream.
+The address is on ffmpeg's command line, so it is visible to anyone who can
+list processes on the robot — the same people who can read the card settings.
+Confirm picture and sound from the platform's viewer side; `live` only means
+ffmpeg is sending.
 
 ## New cards
 
@@ -328,7 +383,8 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时：
+姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时
+（速度标定只在仅腿部行走上做过，全身行走 `workmode 3` 下同样拒绝）：
 启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
@@ -408,8 +464,25 @@ playback, use `action_recording.stop_playback`; it is accepted only from
 play-teach mode and confirms the return to walking.
 
 `finish_and_save_recording` maps to the supported `SAVETEACH` command. The
-vendor-deprecated `ENDTEACH` command and unavailable `RUN` command remain
-unexposed.
+vendor-deprecated `ENDTEACH` command remains unexposed.
+
+### Walking mode: `loco.walking_mode`
+
+`walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
+`whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
+sends. It switches only between the two walking modes, stops any running move
+first, waits for every joint to stay below 0.5 rad/s for 0.3 s (refusing without
+sending anything if the legs have not settled within 3 s), and reports the
+workmode observed within 3 s. A preset or teaching
+action started from whole-body walking returns to workmode 2 first.
+
+`loco.move`, `loco_relative_move` and the rotation accept either walking mode.
+Velocity frames carry `RUN` in workmode 3 and `DEFAULT` in workmode 2, and a
+move or rotation ends with an error if the mode changes under it. Whole-body
+walking needs forward input `vx >= 0.9` to start stepping. Target moves use
+the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
+whole-body row was measured on one robot and brakes 0.33 m early, so its
+targets must be longer than that. `loco_servo` stays lower-body only.
 
 ## `speaker`
 

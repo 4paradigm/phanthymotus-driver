@@ -1,0 +1,11 @@
+name: PrimeBot Q1 Explorer Bundle
+mcp_port: 15748
+ros_namespace: primebot_q1
+ros:
+  robot_domain_id: 0
+  core_domain_id: 42
+mic:
+  pulse_server: ""
+  source: alsa_input.platform-aw89403_sound.pro-input-0
+vision_capture:
+  rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"

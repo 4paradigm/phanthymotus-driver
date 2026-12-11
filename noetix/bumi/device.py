@@ -18,9 +18,8 @@ import json
 import math
 import os
 import struct
-import select
+import shutil
 import ssl
-import tempfile
 import urllib.request
 import subprocess
 import threading
@@ -128,8 +127,30 @@ def _get_default_cmd():
     """Get DEFAULT command."""
     return _get_control_cmd("DEFAULT")
 
+
+# Gait selected by loco.walking_mode: (SDK edge command, resulting workmode).
+# The same two commands the vendor App sends ("walk" / "run").
+_WALKING_MODELS = {"lower_body": ("WALK", 2), "whole_body": ("RUN", 3)}
+_WALKING_WORKMODES = {2, 3}
+# A gait switch waits for the legs to settle after the last move: every joint
+# below this speed for this long, or the switch is refused without an edge.
+_GAIT_SWITCH_STILL_RAD_S = 0.5
+_GAIT_SWITCH_STILL_S = 0.3
+_GAIT_SWITCH_SETTLE_TIMEOUT_S = 3.0
+
+
+def _velocity_cmd(workmode):
+    """Command field for a velocity frame in the given walking workmode.
+
+    Whole-body walking takes its velocity on RUN frames, lower-body on DEFAULT.
+    RUN is also the edge that enters whole-body walking, so callers pass a
+    workmode they have just read as 3, and zero/brake frames stay on DEFAULT.
+    """
+    return _get_control_cmd("RUN") if workmode == 3 else _get_default_cmd()
+
+
 _WORKMODE_NAMES = {
-    0: "enabled", 1: "ready", 2: "walking", 5: "dance",
+    0: "enabled", 1: "ready", 2: "walking", 3: "whole_body_walking", 5: "dance",
     8: "greet", 9: "shake", 10: "cheer", 11: "start_teach",
     12: "end_teach", 14: "save_teach_1", 23: "play_teach",
     26: "protection", 27: "fall_to_stand", 28: "stand_to_fall",
@@ -492,16 +513,24 @@ class LocoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["move", "stop_move"],
+                        "enum": ["move", "stop_move", "walking_mode"],
+                    },
+                    "walking_model": {
+                        "type": "string", "enum": list(_WALKING_MODELS),
+                        "description": "lower_body=仅腿部行走（workmode 2）；whole_body=全身行走（workmode 3）",
                     },
                     "vx": {
                         "type": "number",
-                        "description": "Forward velocity [-1, 1] (>0 forward)",
+                        "description": "Forward velocity [-1, 1] (>0 forward). "
+                                       "Single-axis start reference is 0.45 in lower_body "
+                                       "and 0.9 in whole_body (0.8 starts intermittently).",
                         "minimum": -1, "maximum": 1,
                     },
                     "vy": {
                         "type": "number",
-                        "description": "Lateral velocity [-1, 1] (>0 left)",
+                        "description": "Lateral velocity [-1, 1] (>0 left). "
+                                       "Single-axis start reference is 0.6 in lower_body "
+                                       "and 0.6 in whole_body (1 s whole_body trial).",
                         "minimum": -1, "maximum": 1,
                     },
                     "vyaw": {
@@ -519,7 +548,11 @@ class LocoPlugin:
                 "x-action-params": {
                     "move": {
                         "params": ["vx", "vy", "vyaw", "duration"],
-                        "description": "Move with specified velocities. Requires walking mode.",
+                        "description": "Move with specified velocities in either walking mode. Whole-body walking needs vx >= 0.9 to start stepping.",
+                    },
+                    "walking_mode": {
+                        "params": ["walking_model"],
+                        "description": "切换仅腿部/全身行走。只在两种行走模式之间切换；会先停止移动并等腿部静止（3 秒内不静止则不切换），确认周围无人无障碍。",
                     },
                     "stop_move": {
                         "params": [],
@@ -705,6 +738,16 @@ class LocoPlugin:
 
         handler = None
         if tool_name == "loco" and action == "move":
+            for field in ("vx", "vy", "vyaw", "duration"):
+                minimum, maximum = (0, math.inf) if field == "duration" else (-1, 1)
+                try:
+                    value = _finite_number(args.get(field, 0), field)
+                except (ValueError, OverflowError):
+                    return {"state": "error", "command_sent": False, "error": f"{field} must be a finite number"}
+                if not minimum <= value <= maximum:
+                    limit = "non-negative" if field == "duration" else "in [-1, 1]"
+                    return {"state": "error", "command_sent": False,
+                            "error": f"{field} must be {limit}, got {value!r}"}
             handler = lambda: self._do_move(args)
         elif tool_name == "loco_relative_move" and action == "rotate":
             return self._do_rotate(args)
@@ -716,6 +759,8 @@ class LocoPlugin:
             handler = self._stop_move
         elif tool_name == "loco" and action == "stop_move":
             handler = self._stop_move
+        elif tool_name == "loco" and action == "walking_mode":
+            handler = lambda: self._do_walking_mode(args)
         elif tool_name == "stand_up_lie_prone" and action in _POSTURE_ACTIONS:
             handler = lambda: self._do_posture_action(action, args)
         elif tool_name == "semantic_action" and action in _PRESET_ACTIONS:
@@ -729,7 +774,8 @@ class LocoPlugin:
         # policy's next one race, and which one the robot ends up obeying
         # depends on timing nobody controls. Every action reachable from here
         # moves the body, so every one of them preempts.
-        body_action = tool_name in ("stand_up_lie_prone", "semantic_action", "action_recording")
+        body_action = (tool_name in ("stand_up_lie_prone", "semantic_action", "action_recording")
+                       or action == "walking_mode")
         if body_action:
             with self._rotate_lock:
                 if self._body_action:
@@ -783,19 +829,10 @@ class LocoPlugin:
             return self._do_move_impl(args)
 
     def _do_move_impl(self, args: dict) -> dict:
-        # Check if in walking mode
         mode = int(self._high_ctrl.get_mode())
-        if mode == 26:
-            return {"state": "error", "error": "Robot in protection mode, cannot move"}
-        if mode != 2:
-            return {
-                "state": "error",
-                "error": (
-                    f"movement requires workmode=2 (walking); current mode is "
-                    f"{mode} ({_WORKMODE_NAMES.get(mode, 'unknown')}). "
-                    "Use switch_mode switch=walk first."
-                ),
-            }
+        mode_error = self._rotate_mode_error(mode)
+        if mode_error is not None:
+            return mode_error
 
         vx = float(args.get("vx", 0))
         vy = float(args.get("vy", 0))
@@ -809,6 +846,16 @@ class LocoPlugin:
 
         self._move_stop_event.clear()
         default_cmd = _get_default_cmd()
+        move_cmd = _velocity_cmd(mode)
+
+        def _publish_move():
+            # A gait change mid-move ends it: RUN frames into lower-body
+            # walking would switch the robot back.
+            if int(self._high_ctrl.get_mode()) != mode:
+                return False
+            self._publish_cmd(vx, vy, vyaw, move_cmd, 0)
+            return True
+
         # The servo keeps refreshing zero until this point.  From here until
         # this move's final zero, this loop is the sole velocity publisher.
         self._set_servo_velocity_owner(True)
@@ -818,8 +865,8 @@ class LocoPlugin:
             def _move_timed():
                 try:
                     end_time = time.monotonic() + duration
-                    while not self._move_stop_event.is_set() and time.monotonic() < end_time:
-                        self._publish_cmd(vx, vy, vyaw, default_cmd, 0)
+                    while (not self._move_stop_event.is_set() and time.monotonic() < end_time
+                           and _publish_move()):
                         time.sleep(0.02)  # 50 Hz
                 finally:
                     # Stop before returning zero refresh to the paused servo,
@@ -837,8 +884,8 @@ class LocoPlugin:
             def _move_continuous():
                 try:
                     watchdog_end = time.monotonic() + 5.0
-                    while not self._move_stop_event.is_set() and time.monotonic() < watchdog_end:
-                        self._publish_cmd(vx, vy, vyaw, default_cmd, 0)
+                    while (not self._move_stop_event.is_set() and time.monotonic() < watchdog_end
+                           and _publish_move()):
                         time.sleep(0.02)
                 finally:
                     try:
@@ -986,17 +1033,25 @@ class LocoPlugin:
             return angle_deg, None
         return angle_deg, self._rotate_mode_error()
 
-    def _rotate_mode_error(self) -> dict | None:
+    def _rotate_mode_error(self, workmode: int | None = None) -> dict | None:
+        """Refuse motion outside the walking modes, or outside `workmode`.
+
+        A running move passes the mode it started in: its commands and
+        calibration belong to that gait, so a switch mid-move is an error.
+        """
         mode = int(self._high_ctrl.get_mode())
         if mode == 26:
             return {"state": "error", "error": "Robot in protection mode, cannot move"}
-        if mode != 2:
+        if workmode is not None and mode in _WALKING_WORKMODES and mode != workmode:
+            return {"state": "error", "error": (
+                f"walking mode changed from {workmode} to {mode} during the move")}
+        if mode not in _WALKING_WORKMODES:
             return {
                 "state": "error",
                 "error": (
-                    f"movement requires workmode=2 (walking); current mode is "
-                    f"{mode} ({_WORKMODE_NAMES.get(mode, 'unknown')}). "
-                    "Use switch_mode switch=walk first."
+                    f"movement requires workmode=2 (walking) or 3 (whole_body_walking); "
+                    f"current mode is {mode} ({_WORKMODE_NAMES.get(mode, 'unknown')}). "
+                    "Stand the robot up with stand_up_lie_prone first."
                 ),
             }
         return None
@@ -1008,9 +1063,11 @@ class LocoPlugin:
         """The 21 SDK joint positions used by the leg-odometry distance estimate."""
         return self._high_ctrl.get_joint_state()
 
-    def _distance_publish(self, vx, vyaw=0, *, vy=0):
-        self._publish_cmd(vx, vy, vyaw, _get_default_cmd(), 0,
-                          cancel_event=self._rotate_stop_event if vx or vy or vyaw else None)
+    def _distance_publish(self, vx, vyaw=0, *, vy=0, workmode=None):
+        moving = bool(vx or vy or vyaw)
+        self._publish_cmd(vx, vy, vyaw,
+                          _velocity_cmd(workmode) if moving else _get_default_cmd(), 0,
+                          cancel_event=self._rotate_stop_event if moving else None)
 
     _SLIP_CONFIG_FIELDS = {'slip_forward': 'forward'}
 
@@ -1055,6 +1112,21 @@ class LocoPlugin:
         decode_imu(self._read_distance_imu())
         return math.hypot(x, y), None
 
+    def _target_gait(self, workmode):
+        """The target-walk profile for `workmode`, with this card's settings.
+
+        `slip_forward` and the servo's `full_scale_vx_mps` were measured on
+        lower-body walking; whole-body walking keeps its own table values.
+        """
+        from imu_distance_control import TARGET_GAITS
+        gait = dict(TARGET_GAITS[workmode])
+        if workmode == 2:
+            gait['slip'] = self._slip_scales['forward']
+            full_scale = self._distance_full_scale()
+            if full_scale is not None:
+                gait['full_scale'] = full_scale['forward']
+        return gait
+
     def _do_target_impl(self, args):
         from imu_distance_control import run_target
         self._move_stop_event.set()
@@ -1064,8 +1136,7 @@ class LocoPlugin:
                 return {"state": "error", "error": "previous move has not stopped"}
         self._set_servo_velocity_owner(True)
         result = run_target(self, float(args['x_m']), float(args['y_m']),
-                            full_scale=self._distance_full_scale(),
-                            slip_scale=self._slip_scales['forward'])
+                            self._target_gait(int(self._high_ctrl.get_mode())))
         result['estimated_quality'] = 'experimental_unvalidated'
         return result
 
@@ -1108,6 +1179,8 @@ class LocoPlugin:
         # otherwise that finalizer can re-enable servo zero refresh mid-turn.
         self._set_servo_velocity_owner(True)
         default_cmd = _get_default_cmd()
+        workmode = int(self._high_ctrl.get_mode())
+        move_cmd = _velocity_cmd(workmode)
         start_yaw, _ = self._read_rotate_imu()
         start_time = time.monotonic()
         # Timeout budget covers the whole request, every segment included.
@@ -1163,7 +1236,7 @@ class LocoPlugin:
                 if self._rotate_stop_event.is_set():
                     result_state = "stopped"
                     break
-                mode_error = self._rotate_mode_error()
+                mode_error = self._rotate_mode_error(workmode)
                 if mode_error is not None:
                     return mode_error
                 cur_yaw, wz = self._read_rotate_imu()
@@ -1213,7 +1286,7 @@ class LocoPlugin:
                     # signs with err; _ROTATE_VYAW_SIGN is the axis calibration.
                     self._publish_cmd(0.0, 0.0,
                                       _ROTATE_VYAW_SIGN * _fine_vyaw(err),
-                                      default_cmd, 0,
+                                      move_cmd, 0,
                                       cancel_event=self._rotate_stop_event)
                 else:
                     if stage == "cruise":
@@ -1247,7 +1320,7 @@ class LocoPlugin:
                         if ((not pulse_motion_started or now < pulse_end)
                                 and abs(err) > _ROTATE_TOL_DEG
                                 and err * err_at_pulse > 0):
-                            self._publish_cmd(0.0, 0.0, pulse_cmd, default_cmd, 0,
+                            self._publish_cmd(0.0, 0.0, pulse_cmd, move_cmd, 0,
                                               cancel_event=self._rotate_stop_event)
                         else:
                             # Reaching the band brakes early, but never skips
@@ -1315,7 +1388,7 @@ class LocoPlugin:
                                 pulse_cmd = (_ROTATE_VYAW_SIGN * math.copysign(
                                     amplitude, err_at_pulse))
                                 pulse_phase = "pulse"
-                                self._publish_cmd(0.0, 0.0, pulse_cmd, default_cmd, 0,
+                                self._publish_cmd(0.0, 0.0, pulse_cmd, move_cmd, 0,
                                                   cancel_event=self._rotate_stop_event)
                 time.sleep(0.02)  # 50 Hz
         finally:
@@ -1435,6 +1508,60 @@ class LocoPlugin:
             action, command_name, expected_modes, steps, safety,
             index=recording_id or 0, recording_id=recording_id)
 
+    def _do_walking_mode(self, args: dict) -> dict:
+        model = args.get("walking_model")
+        if model not in _WALKING_MODELS:
+            return {"state": "error", "command_sent": False,
+                    "error": f"walking_model must be one of {list(_WALKING_MODELS)}"}
+        command_name, target = _WALKING_MODELS[model]
+        self._stop_move()
+        mode = int(self._high_ctrl.get_mode())
+        if mode == 26:
+            return self._protection_error("walking_mode", [], mode)
+        result = {"requested_walking_model": model, "workmode": mode,
+                  "workmode_name": _WORKMODE_NAMES.get(mode, "unknown")}
+        if mode == target:
+            return {"state": "completed", "command_sent": False, **result}
+        if mode not in _WALKING_WORKMODES:
+            return {"state": "error", "command_sent": False, **result,
+                    "error": "walking_mode only switches between the two walking modes; "
+                             "stand the robot up first."}
+        if not self._wait_until_still():
+            return {"state": "error", "command_sent": False, **result,
+                    "error": "the legs did not settle within "
+                             f"{_GAIT_SWITCH_SETTLE_TIMEOUT_S:g} s after stopping; "
+                             "walking mode was not switched."}
+        observed = self._send_edge_and_wait(
+            _get_control_cmd(command_name), {target, 26}, timeout_s=3.0)
+        if observed == 26:
+            return self._protection_error("walking_mode", [], observed, command_sent=True)
+        return {"state": "completed" if observed == target else "error", "command_sent": True,
+                **result, "workmode": observed,
+                "workmode_name": _WORKMODE_NAMES.get(observed, "unknown"),
+                **({} if observed == target else {
+                    "error": f"{command_name} was sent but workmode {target} was not observed within 3 s"})}
+
+    def _wait_until_still(self) -> bool:
+        """True once every joint has stayed below the still speed for a while.
+
+        `_stop_move` only ends this driver's velocity frames; the legs can
+        still be finishing a step, and that is no moment to change gait.
+        """
+        deadline = time.monotonic() + _GAIT_SWITCH_SETTLE_TIMEOUT_S
+        still_since = None
+        while True:
+            now = time.monotonic()
+            joints = self._high_ctrl.get_joint_state()
+            if joints and max(abs(float(j.vel)) for j in joints) <= _GAIT_SWITCH_STILL_RAD_S:
+                still_since = now if still_since is None else still_since
+                if now - still_since >= _GAIT_SWITCH_STILL_S:
+                    return True
+            else:
+                still_since = None
+            if now >= deadline:
+                return False
+            time.sleep(0.05)
+
     def _do_semantic_reset(self, safety: str) -> dict:
         self._move_stop_event.set()
         if self._move_thread and self._move_thread.is_alive():
@@ -1546,7 +1673,7 @@ class LocoPlugin:
         if mode == 26:
             return self._protection_error(requested_action, steps, mode)
 
-        stable_modes = {0, 1, 2, 30}
+        stable_modes = {0, 1, 2, 3, 30}
         if mode not in stable_modes:
             mode = self._wait_for_workmode(stable_modes, timeout_s=15.0)
             steps.append({
@@ -1580,7 +1707,7 @@ class LocoPlugin:
                 return self._preparation_error(requested_action, steps, mode, "The robot did not enter the ready mode required for standing up.")
             return {"state": "completed", "steps": steps, "workmode": mode}
 
-        if mode == 1:
+        if mode in (1, 3):
             mode = self._run_preparation_step("enter_walking", "WALK", {2}, steps)
         if mode == 26:
             return self._protection_error(requested_action, steps, mode)
@@ -1729,6 +1856,7 @@ def _mic_subprocess(namespace: str):
     import time as _time
     import struct as _struct
     import numpy as _np
+    import audioop as _audioop
 
     import rclpy as _rclpy
     from rclpy.node import Node as _Node
@@ -1751,6 +1879,10 @@ def _mic_subprocess(namespace: str):
     node = _Node("bumi_mic_sub")
     topic = f"/{namespace}/mic/audio"
     pub = node.create_publisher(_AudioChunk, topic, _QOS)
+    # The original topic retains SDK start stamps (possibly zero). Recording
+    # needs a shared host clock and chunk-END stamps, as used by G1's recorder.
+    # Publish the same PCM once more; do not open a second SDK capture client.
+    recording_pub = node.create_publisher(_AudioChunk, f"/{namespace}/mic/audio_recording", _QOS)
 
     print(f"[mic_subprocess] publishing to {topic}", flush=True)
 
@@ -1758,22 +1890,41 @@ def _mic_subprocess(namespace: str):
     t_start = _time.monotonic()
     buffer = _np.array([], dtype=_np.int16)
     buffer_start_us = 0
+    previous_rate = None
+    resample_state = None
     MIN_CHUNK_SAMPLES = 512  # 1024 bytes = 32ms @ 16kHz
 
     while True:
         try:
             audio = media_ctrl.get_audio_capture_data()
+            capture_end_ns = _time.time_ns()
             if audio.channels == 0 or len(audio.audio_data) == 0:
                 _time.sleep(0.005)
                 continue
 
             # Downmix 8ch → mono (channel 0) using numpy for speed
             samples = _np.array(audio.audio_data, dtype=_np.int16)
+            if len(samples) % audio.channels:
+                raise ValueError("SDK audio payload is not a whole number of channel frames")
+            source_rate = int(getattr(audio, "sample_rate", 0))
+            if not 8000 <= source_rate <= 192000:
+                raise ValueError(f"Invalid SDK microphone sample_rate: {source_rate}")
+            if source_rate != previous_rate:
+                buffer = _np.array([], dtype=_np.int16)
+                buffer_start_us = 0
+                resample_state = None
+                previous_rate = source_rate
             mono = samples[::audio.channels]
 
             # SDK returns low-amplitude signal (~8-bit dynamic range in 16-bit container)
             # Apply moderate gain to reach usable 16-bit level without clipping
             mono = _np.clip(mono.astype(_np.int32) * 50, -32768, 32767).astype(_np.int16)
+            if source_rate != 16000:
+                # Respect the SDK sample rate: labelling 48 kHz samples as
+                # 16 kHz makes counting sound slow and breaks A/V duration.
+                converted, resample_state = _audioop.ratecv(
+                    mono.tobytes(), 2, 1, source_rate, 16000, resample_state)
+                mono = _np.frombuffer(converted, dtype=_np.int16)
 
             # Accumulate until we have enough for a proper chunk
             if len(buffer) == 0:
@@ -1790,6 +1941,13 @@ def _mic_subprocess(namespace: str):
                     msg.header.stamp.sec = buffer_start_us // 1_000_000
                     msg.header.stamp.nanosec = (buffer_start_us % 1_000_000) * 1000
                 pub.publish(msg)
+                recording_msg = _AudioChunk()
+                recording_msg.format = "audio/pcm-16k"
+                recording_msg.data = msg.data
+                end_ns = capture_end_ns
+                recording_msg.header.stamp.sec = end_ns // 1_000_000_000
+                recording_msg.header.stamp.nanosec = end_ns % 1_000_000_000
+                recording_pub.publish(recording_msg)
                 buffer = _np.array([], dtype=_np.int16)
                 buffer_start_us = 0
 
@@ -2462,6 +2620,11 @@ def _camera_subprocess(namespace: str):
             except Exception as _e:
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
+    from camera_specs import CaptureClock
+    import zlib as _zlib
+
+    color_clock, depth_clock = CaptureClock("color"), CaptureClock("depth")
+    optical_frame_id = f"{namespace}_rgb_optical"
     frame_count = 0
     t_start = _time.monotonic()
     try:
@@ -2472,32 +2635,46 @@ def _camera_subprocess(namespace: str):
             _rclpy.spin_once(node, timeout_sec=0)
             t0 = _time.monotonic()
             source_frames = pipeline.wait_for_frames(timeout_ms=1000)
+            received_ns = _time.time_ns()
             t_wait = _time.monotonic() - t0
 
             frames = align_to_color.process(source_frames)
+            t_enc = None
 
             color_frame = frames.get_color_frame()
+            color_reason = depth_reason = None
             if color_frame:
-                color_image = _np.asanyarray(color_frame.get_data())
-                t1 = _time.monotonic()
-                jpeg_bytes = encode_jpeg(color_image)
-                t_enc = _time.monotonic() - t1
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "jpeg"
-                msg.data = array('B', jpeg_bytes)
-                color_pub.publish(msg)
+                color_stamp_ns, color_reason = color_clock.map(color_frame, received_ns)
+                if color_stamp_ns is not None:
+                    color_image = _np.asanyarray(color_frame.get_data())
+                    t1 = _time.monotonic()
+                    jpeg_bytes = encode_jpeg(color_image)
+                    t_enc = _time.monotonic() - t1
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = color_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = color_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "jpeg"
+                    msg.data = array('B', jpeg_bytes)
+                    color_pub.publish(msg)
 
             depth_frame = frames.get_depth_frame()
             if depth_frame:
-                depth_image = _np.asanyarray(depth_frame.get_data())
-                import zlib as _zlib
-                compressed = _zlib.compress(depth_image.tobytes(), 1)
-                msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
-                msg.format = "16UC1; compressedDepth zlib"
-                msg.data = array('B', compressed)
-                depth_pub.publish(msg)
+                # Both streams come out of one frameset: anchoring depth on its
+                # own first frame would replace their real skew with a constant
+                # bias between the two published topics.
+                depth_clock.adopt_offset(color_clock)
+                depth_stamp_ns, depth_reason = depth_clock.map(depth_frame, received_ns)
+                if depth_stamp_ns is not None:
+                    depth_image = _np.asanyarray(depth_frame.get_data())
+                    compressed = _zlib.compress(depth_image.tobytes(), 1)
+                    msg = _CompressedImage()
+                    msg.header.stamp.sec = depth_stamp_ns // 1_000_000_000
+                    msg.header.stamp.nanosec = depth_stamp_ns % 1_000_000_000
+                    msg.header.frame_id = optical_frame_id
+                    msg.format = "16UC1; compressedDepth zlib"
+                    msg.data = array('B', compressed)
+                    depth_pub.publish(msg)
 
             if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
                 try:
@@ -2511,12 +2688,26 @@ def _camera_subprocess(namespace: str):
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
+            # A dropped frame means that topic published nothing at all, so
+            # it has to be visible. Throttled like the raw branch above: the
+            # loop runs at 30 Hz and a persistent fault must not become 30
+            # log records a second.
+            for clock, reason in ((color_clock, color_reason), (depth_clock, depth_reason)):
+                if reason and (clock.dropped == 1 or clock.dropped % 100 == 0):
+                    print(f"[camera_subprocess] dropped {clock.name} frame "
+                          f"(drop #{clock.dropped}, {clock.re_anchors} clock re-anchors): "
+                          f"{reason}", flush=True)
+
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
                 elapsed = _time.monotonic() - t_start
                 fps = frame_count / elapsed
-                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, last: wait={t_wait*1000:.1f}ms enc={t_enc*1000:.1f}ms", flush=True)
+                enc_text = f"{t_enc*1000:.1f}ms" if t_enc is not None else "skipped"
+                print(f"[camera_subprocess] {frame_count} frames, {fps:.1f} fps, "
+                      f"last: wait={t_wait*1000:.1f}ms enc={enc_text}, "
+                      f"clock drops color={color_clock.dropped}/{color_clock.re_anchors} "
+                      f"depth={depth_clock.dropped}/{depth_clock.re_anchors}", flush=True)
 
             _time.sleep(0.001)  # yield CPU
     except Exception as e:
@@ -2596,6 +2787,12 @@ class CameraPlugin:
         # fallback — the declaration has to be answerable before the camera runs.
         self._intrinsics: dict = {}
         self._intrinsics_lock = threading.Lock()
+        calibration = plugin_config.get("calibration") if isinstance(plugin_config, dict) else None
+        self._mount_config = (
+            calibration.get("camera_to_body") if isinstance(calibration, dict) else None
+        )
+        self._body_frame = os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._mount_epoch = uuid.uuid4().hex
 
     def _camera_info(self, tool_name: str, topic: str, fmt: str) -> list:
         """This port's optics — `motus.camera/1`, see `camera_specs.py`.
@@ -2610,7 +2807,13 @@ class CameraPlugin:
         with self._intrinsics_lock:
             intrinsics = dict(self._intrinsics)
         try:
-            return declare(tool_name, topic, fmt, intrinsics)
+            return declare(
+                tool_name, topic, fmt, intrinsics,
+                namespace=self._namespace,
+                mount_config=self._mount_config,
+                body_frame=self._body_frame,
+                epoch=self._mount_epoch,
+            )
         except Exception as exc:                              # noqa: BLE001
             # A declaration this driver cannot build is a bug in this driver,
             # and it must not take the camera's `info()` down with it — the
@@ -2704,7 +2907,7 @@ class CameraPlugin:
 
 
 _WORKMODE_NAMES = {
-    0: "enabled", 1: "ready", 2: "walking", 5: "dance",
+    0: "enabled", 1: "ready", 2: "walking", 3: "whole_body_walking", 5: "dance",
     8: "greet", 9: "shake", 10: "cheer", 11: "start_teach",
     12: "end_teach", 14: "save_teach_1", 23: "play_teach",
     26: "protection", 27: "fall_to_stand", 28: "stand_to_fall",
@@ -3088,34 +3291,46 @@ def _acp_notify(action_id, status, result, tool):
 class VisionCapturePlugin:
     PREFIX = "vision_capture"
 
-    def __init__(self, plugin_config, camera_plugin):
+    def __init__(self, plugin_config, camera_plugin, namespace="bumi", executor=None, mic_enabled=True):
         self._worker = camera_plugin
+        self._executor = executor
+        self._video_topic = getattr(camera_plugin, "_color_topic", f"/{namespace}/camera/color")
+        self._audio_topic = f"/{namespace}/mic/audio_recording"
+        self._mic_enabled = mic_enabled
         self._output_dir = Path(str(plugin_config.get(
             "output_dir", "/opt/phanthy-motus/data/vision_capture"))).expanduser()
         self._fps = max(1, min(15, int(plugin_config.get("fps", 15))))
         self._max_duration_s = max(1, min(30, int(plugin_config.get("max_duration_s", 30))))
         self._recording_lock = threading.Lock()
         self._active_recording = None
+        self._last_recording = None
 
     def get_tool(self):
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
-            "description": "Capture a Bumi RGB photo or record a video (1–30 seconds) to persistent storage.",
+            "description": "Capture a Bumi RGB photo or record a real-time video (1–30 seconds), optionally with microphone AAC audio. Software A/V synchronization.",
             "inputSchema": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["start", "capture_photo", "record_video", "info", "stop"]},
-                "duration_s": {"type": "integer", "minimum": 1, "maximum": 30, "default": 5,
+                "duration_s": {"type": "integer", "minimum": 1, "maximum": self._max_duration_s,
+                               "default": min(5, self._max_duration_s),
                                "description": "默认值为5秒（可填写1–30秒）"},
+                "include_audio": {
+                    "type": "boolean", "default": True, "enum": [True, False],
+                    "oneOf": [{"const": True, "title": "true（有声，默认）"},
+                              {"const": False, "title": "false（无声）"}],
+                    "description": "true 为有声（默认），false 为无声。有声模式下麦克风不可用时返回错误。",
+                },
             }, "required": ["action"], "additionalProperties": False,
                 "x-action-params": {
-                    "start": {"params": [], "description": "检查相机 worker 是否就绪。"},
+                    "start": {"params": [], "description": "启用卡片；拍照与录像操作各自检查设备是否就绪。"},
                     "capture_photo": {"params": [], "description": "拍摄并保存一张当前 RGB 照片。"},
-                    "record_video": {"params": ["duration_s"], "description": "录制并保存 1–30 秒 RGB 视频，默认 5 秒。"},
+                    "record_video": {"params": ["duration_s", "include_audio"], "description": "录像默认 5 秒、带现场声音。include_audio=true 为有声，false 为无声。"},
                     "info": {"params": [], "description": "查看保存目录与相机状态。"},
-                    "stop": {"params": [], "description": "取消当前录像并删除未完成的视频。"},
+                    "stop": {"params": [], "description": "停用卡片并请求取消当前录像；立即返回 idle，清理终态由 ACP/info 报告。"},
                 },
                 "x-completion": {
                     "actions": ["record_video"],
-                    "timeout": self._max_duration_s + 15,
+                    "timeout": self._max_duration_s + 45,
                 }},
         }
 
@@ -3123,7 +3338,9 @@ class VisionCapturePlugin:
         return [self.get_tool()]
 
     def start(self):
-        return {"state": "ready" if self._camera_ready() else "error"}
+        # Actuator lifecycle marker. Device readiness belongs to business
+        # actions, not canvas activation (README_dev.md lifecycle contract).
+        return {"state": "ready"}
 
     def stop(self):
         # ``BumiDeviceBundle.stop_all`` calls this during SIGTERM/redeploy. Completing
@@ -3145,13 +3362,16 @@ class VisionCapturePlugin:
         age = round(max(0.0, time.time() - timestamp_ms / 1000), 2) if timestamp_ms else None
         with self._recording_lock:
             active = ({key: self._active_recording.get(key) for key in
-                       ("action_id", "state", "duration_s", "started_at", "path")}
+                       ("action_id", "state", "duration_s", "include_audio", "started_at")}
                       if self._active_recording else None)
+            last_recording = self._last_recording
         return {"ok": self._camera_ready(), "output_dir": str(self._output_dir),
                 "photos_dir": str(self._output_dir / "photos"),
                 "videos_dir": str(self._output_dir / "videos"), "fps": self._fps,
                 "max_duration_s": self._max_duration_s, "latest_frame_age_s": age,
-                "source": "bumi_camera", "active_recording": active}
+                "source": "bumi_camera", "active_recording": active,
+                "audio_topic": self._audio_topic, "mic_enabled": self._mic_enabled,
+                "last_recording": last_recording}
 
     def _frame(self, after_sequence=None, timeout_s=_FIRST_FRAME_TIMEOUT_S):
         if not self._camera_ready():
@@ -3193,154 +3413,64 @@ class VisionCapturePlugin:
         return {"ok": False, "code": "RECORD_CANCELLED",
                 "message": "Video recording was cancelled"}
 
-    def _set_recording_value(self, active, key, value):
-        if active is None:
-            return
-        with self._recording_lock:
-            if self._active_recording is active:
-                active[key] = value
-
     def _finish_recording(self, active, status, result):
         """Send one ACP terminal event and release the active-recording slot."""
         with self._recording_lock:
-            if active.get("finished"):
-                return False
-            active["finished"] = True
-            if self._active_recording is active:
-                self._active_recording = None
-            action_id = active["action_id"]
-        _acp_notify(action_id, status, result, CARD)
-        return True
-
-    @staticmethod
-    def _terminate_encoder(process):
-        if process is None:
-            return
-        try:
-            if process.stdin and not process.stdin.closed:
-                process.stdin.close()
-        except Exception:
-            pass
-        try:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=2)
-        except Exception:
-            try:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=2)
-            except Exception:
-                pass
-
-    @staticmethod
-    def _write_video_frame(process, data, cancel_event):
-        # A stalled encoder must not block stop/shutdown indefinitely.
-        fd = process.stdin.fileno()
-        pending = memoryview(data)
-        deadline = time.monotonic() + 5.0
-        while pending:
-            if cancel_event.is_set():
-                return False
-            if process.poll() is not None:
-                raise RuntimeError("ffmpeg exited while encoding")
-            if time.monotonic() >= deadline:
-                raise RuntimeError("ffmpeg input timed out")
-            if not select.select([], [fd], [], 0.1)[1]:
-                continue
-            try:
-                written = os.write(fd, pending)
-                pending = pending[written:]
-            except BlockingIOError:
-                continue
-        return True
-
-    def _record_video(self, requested, cancel_event, active=None):
-        process = None
-        path = None
-        completed = False
-        try:
-            _, sequence = self._frame()
-            if cancel_event.is_set():
-                return self._cancelled_result()
-            directory = self._output_dir / "videos"
-            directory.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            candidate = directory / f"video_{stamp}.mp4"
-            # Reserve this exact name; cleanup may only remove our own file.
-            with candidate.open("xb"):
-                pass
-            path = candidate
-            self._set_recording_value(active, "path", str(path))
-            # A file avoids the stderr pipe filling up and deadlocking ffmpeg.
-            with tempfile.TemporaryFile() as error_log:
-                process = subprocess.Popen([
-                    "ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg",
-                    "-r", str(self._fps), "-i", "-", "-an", "-c:v", "libx264",
-                    "-pix_fmt", "yuv420p", str(path),
-                ], stdin=subprocess.PIPE, stderr=error_log, bufsize=0)
-                self._set_recording_value(active, "process", process)
-                os.set_blocking(process.stdin.fileno(), False)
-                frames, deadline = 0, time.monotonic() + requested
-                while time.monotonic() < deadline and not cancel_event.is_set():
-                    tick = time.monotonic()
-                    frame, sequence = self._frame(
-                        after_sequence=sequence,
-                        timeout_s=max(0.25, 2.0 / self._fps),
-                    )
-                    if not self._write_video_frame(process, frame["data"], cancel_event):
-                        break
-                    frames += 1
-                    cancel_event.wait(min(
-                        max(0.0, 1.0 / self._fps - (time.monotonic() - tick)),
-                        max(0.0, deadline - time.monotonic())))
-                if cancel_event.is_set():
-                    return self._cancelled_result()
-                process.stdin.close()
-                if process.wait(timeout=10) != 0 or not frames or not path.stat().st_size:
-                    error_log.seek(0)
-                    message = error_log.read(4096).decode("utf-8", "replace")
-                    raise RuntimeError(message.strip() or "ffmpeg failed to create MP4")
-                if cancel_event.is_set():
-                    return self._cancelled_result()
-                completed = True
-                return {"ok": True, "media_type": "video", "file_path": str(path),
-                        "recorded_duration_s": requested, "frames": frames,
-                        "captured_at": datetime.now().isoformat(timespec="seconds")}
-        except Exception as exc:
-            if cancel_event.is_set():
-                return self._cancelled_result()
-            return {"ok": False, "code": "RECORD_FAILED", "message": str(exc)}
-        finally:
-            self._terminate_encoder(process)
-            self._set_recording_value(active, "process", None)
-            if not completed and path is not None:
+            if self._active_recording is not active:
+                return
+            # A stop can race the worker after encoding but before terminal
+            # notification. Whichever takes this lock first decides the result.
+            if result.get("ok") and active["cancel_event"].is_set():
                 try:
-                    path.unlink(missing_ok=True)
+                    Path(result["file_path"]).unlink(missing_ok=True)
+                    result, status = self._cancelled_result(), "cancelled"
                 except OSError as exc:
-                    print(f"[vision_capture] could not remove partial video {path}: {exc}", flush=True)
+                    result = {"ok": False, "code": "CLEANUP_FAILED", "message": str(exc)}
+                    status = "error"
+            self._last_recording = {**result, "status": status, "action_id": active["action_id"]}
+            self._active_recording = None
+        _acp_notify(active["action_id"], status, result, CARD)
 
-    def _record_video_async(self, active, requested):
-        result = self._record_video(requested, active["cancel_event"], active)
-        if result.get("ok"):
-            status = "completed"
-        elif result.get("code") == "RECORD_CANCELLED":
-            status = "cancelled"
+    def _record_video_async(self, active):
+        def on_encoding():
+            with self._recording_lock:
+                if not active["cancel_event"].is_set():
+                    active["state"] = "encoding"
+
+        try:
+            from bumi_av_recording import record
+
+            result = record(
+                executor=self._executor, video_topic=self._video_topic,
+                audio_topic=self._audio_topic if active["include_audio"] else None,
+                directory=self._output_dir / "videos", duration_s=active["duration_s"],
+                fps=self._fps, cancel=active["cancel_event"], on_encoding=on_encoding,
+            )
+        except Exception as exc:
+            code = getattr(exc, "code", "AV_RECORD_FAILED")
+            status = "cancelled" if code == "RECORD_CANCELLED" else "error"
+            result = {"ok": False, "code": code, "message": str(exc)}
         else:
-            status = "error"
+            status = "completed"
         self._finish_recording(active, status, result)
 
     def _start_video_recording(self, args):
-        try:
-            requested = args.get("duration_s", 5)
-            if isinstance(requested, bool) or not isinstance(requested, int):
-                raise ValueError("duration_s must be an integer")
-        except (TypeError, ValueError):
+        requested = args.get("duration_s", min(5, self._max_duration_s))
+        if type(requested) is not int:
             return {"ok": False, "code": "INVALID_DURATION", "message": "duration_s must be an integer"}
         if not 1 <= requested <= self._max_duration_s:
             return {"ok": False, "code": "INVALID_DURATION", "message": f"duration_s must be between 1 and {self._max_duration_s}"}
+        include_audio = args.get("include_audio", True)
+        if type(include_audio) is not bool:
+            return {"ok": False, "code": "INVALID_AUDIO_OPTION", "message": "include_audio must be a boolean"}
         if not self._camera_ready():
             return {"ok": False, "code": "RECORD_FAILED", "message": "Bumi camera worker is unavailable"}
+        if self._executor is None:
+            return {"ok": False, "code": "RECORD_UNAVAILABLE", "message": "Recording requires the bundle ROS executor"}
+        if include_audio and not self._mic_enabled:
+            return {"ok": False, "code": "AUDIO_UNAVAILABLE", "message": "Enable the Bumi mic card to record audio"}
+        if not shutil.which("ffmpeg"):
+            return {"ok": False, "code": "ENCODER_UNAVAILABLE", "message": "ffmpeg is not installed"}
         with self._recording_lock:
             if self._active_recording:
                 return {"ok": False, "code": "RECORD_IN_PROGRESS", "message": "A video recording is already in progress",
@@ -3348,27 +3478,37 @@ class VisionCapturePlugin:
             action_id = f"vision_capture_record_video_{time.time_ns()}"
             cancel_event = threading.Event()
             active = {"action_id": action_id, "state": "recording", "duration_s": requested,
+                      "include_audio": include_audio,
                       "started_at": datetime.now().isoformat(timespec="seconds"),
-                      "cancel_event": cancel_event, "process": None, "path": None,
-                      "finished": False}
+                      "cancel_event": cancel_event}
             thread = threading.Thread(target=self._record_video_async,
-                                      args=(active, requested), daemon=True,
+                                      args=(active,), daemon=True,
                                       name="bumi_vision_capture_record_video")
             active["thread"] = thread
             self._active_recording = active
-            thread.start()
+            try:
+                thread.start()
+            except Exception as exc:
+                self._active_recording = None
+                return {"ok": False, "code": "RECORD_START_FAILED", "message": str(exc)}
         return {"ok": True, "state": "queued", "action_id": action_id, "media_type": "video",
+                "include_audio": include_audio,
                 "requested_duration_s": requested, "message": "Video recording started; completion will be reported asynchronously."}
 
-    def _stop_recording(self):
+    def _stop_recording(self, *, wait=True):
         with self._recording_lock:
             active = self._active_recording
             if not active:
-                return {"state": "idle", "message": "No video recording is in progress"}
+                return {"state": "idle", "cancellation_pending": False,
+                        "message": "No video recording is in progress"}
             active["state"] = "stopping"
             active["cancel_event"].set()
-            process = active.get("process")
-        self._terminate_encoder(process)
+        if not wait:
+            # Canvas stop is an immediate lifecycle marker. The worker still
+            # owns the slot until cleanup and the actual ACP terminal result.
+            return {"ok": True, "state": "idle", "recording_state": "stopping",
+                    "cancellation_pending": True, "action_id": active["action_id"],
+                    "message": "Cancellation requested; cleanup completion is reported by ACP/info"}
         # Keep the slot until the worker has removed its partial output. A new
         # recording must not race cleanup of a cancelled recording.
         active["thread"].join(timeout=6)
@@ -3379,8 +3519,7 @@ class VisionCapturePlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            return {"state": "ready" if self._camera_ready() else "error",
-                    "message": "" if self._camera_ready() else "Bumi camera worker is unavailable"}
+            return self.start()
         if action == "info":
             return self._info()
         if action == "capture_photo":
@@ -3388,5 +3527,5 @@ class VisionCapturePlugin:
         if action == "record_video":
             return self._start_video_recording(args)
         if action == "stop":
-            return self._stop_recording()
+            return self._stop_recording(wait=False)
         return None

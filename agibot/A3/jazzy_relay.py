@@ -8,9 +8,12 @@ packet used by Phanthy Motus.
 """
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
+from pathlib import Path
 import queue
+import signal
 import struct
 import threading
 import time
@@ -26,6 +29,9 @@ except ImportError:
 if logsafe is not None:
     logsafe.install()
 
+# Must match cameras.STREAMS (robot_topic per key). This file is copied onto the
+# host and run with the host's Python, where cameras.py is not importable, so
+# the list is duplicated here; tests/test_cameras.py checks that they agree.
 CAMERAS = {
     "head_left_fisheye": "/hal/head_left_fisheye_camera/rgb",
     "head_right_fisheye": "/hal/head_right_fisheye_camera/rgb",
@@ -57,19 +63,270 @@ _default_active = {item.strip() for item in os.environ.get(
     "",
 ).split(",") if item.strip()}
 
+# Recording-quality profile requested by the driver card. The card writes a
+# small JSON file before a take / photo and removes it afterwards; the relay
+# polls it with the same 0.25 s cadence as the control file. Values are clamped
+# here, so a malformed file can never push a stream above the panel's native
+# resolution or at absurd rates.
+_hq_file = os.environ.get(
+    "A3_RELAY_HQ_FILE", "/opt/phanthy-motus/data/a3-relay/hq_request.json"
+)
+DEFAULT_MAX_DIMENSION = 384
+DEFAULT_QUALITY = 30
+DEFAULT_FPS = 6.0
+PROFILE_LIMITS = {
+    "max_dimension": (256, 1280),
+    "quality": (10, 90),
+    "fps": (1.0, 20.0),
+}
+
 
 def _active_streams():
-    """Return every configured stream.
+    """Return the camera streams currently enabled via the control file.
 
-    Camera DDS subscriptions are intentionally process-lifetime resources.
-    Frontend card lifecycle events are not reliable across reconnects and
-    must never tear down a raw subscription or leave a camera with one frame.
+    A raw DDS subscription exists only while its stream is active: the spin
+    loop in `_media_all` creates it on start and destroys it on stop. An empty
+    control file means no camera card is running. Before the driver creates the
+    file, fall back to `A3_RELAY_ACTIVE_STREAMS` (default empty).
     """
-    return set(CAMERAS)
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            requested = {line.strip() for line in handle if line.strip()}
+        return requested & set(CAMERAS)
+    except OSError:
+        return _default_active & set(CAMERAS)
 
 
-def _encode_image(msg, key):
+def _sync_camera_subscriptions(node, subscriptions, wanted, make_subscription):
+    """Reconcile raw ROS subscriptions with `wanted` stream keys.
+
+    Call only from the thread that spins `node`'s executor: destroying a
+    subscription from any other thread races the wait-set build and crashed the
+    relay on the A3 (`InvalidHandle: ... destruction was requested`).
+    """
+    target = set(wanted) & set(CAMERAS)
+    for key in sorted(set(subscriptions) - target):
+        try:
+            node.destroy_subscription(subscriptions.pop(key))
+        except Exception as exc:
+            print(f"[relay] failed to destroy subscription key={key}: {exc}", flush=True)
+        print(f"[relay] raw subscription stopped key={key}", flush=True)
+    for key in sorted(target - set(subscriptions)):
+        subscriptions[key] = make_subscription(key)
+        print(f"[relay] raw subscription enabled key={key}", flush=True)
+
+
+def _next_due(keys, active, pending, last_emit, now, min_interval):
+    """The due stream encoded longest ago, so no stream on a busy worker starves.
+
+    Taking the first due key in a fixed order starved the last one on a
+    saturated worker (waist_front_d415_depth went dark with ten cards open).
+    """
+    due = [k for k in keys if k in active and pending[k] is not None
+           and now - last_emit[k] >= min_interval(k)]
+    return min(due, key=last_emit.__getitem__, default=None)
+
+
+def _spin_once_tolerant(executor, timeout_sec=0.05):
+    """One executor step that survives a take on a just-destroyed subscription."""
+    try:
+        executor.spin_once(timeout_sec=timeout_sec)
+    except Exception as exc:
+        if type(exc).__name__ != "InvalidHandle":
+            raise
+        print(f"[relay] dropped callback of a destroyed subscription: {exc}", flush=True)
+
+
+# README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 uint16
+# payload with no shape in the message. Must match cameras.DEPTH_CONTRACT.
+DEPTH_CONTRACT = (640, 480)
+
+# Native size of each raw input, for the driver's camera_info. The relay is the
+# only process that sees the raw frames, so it writes them where the driver can
+# read them: the same host directory as the control file, which the driver
+# container mounts at the same path.
+_source_sizes_file = os.environ.get(
+    "A3_RELAY_SOURCE_SIZES_FILE",
+    os.path.join(os.path.dirname(_control_file), "source_sizes.json"),
+)
+_source_sizes = {}
+_source_sizes_lock = threading.Lock()
+_source_sizes_failed = []
+
+_status_lock = threading.Lock()
+_status_failed = []
+HEARTBEAT_INTERVAL = 1.5
+
+DEFAULT_MAX_DIMENSION = 384
+DEFAULT_JPEG_QUALITY = 30
+DEFAULT_MAX_FPS = 6.0
+
+
+def _parse_env(name, default, cast, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = cast(str(raw).strip())
+    except ValueError:
+        return default
+    if minimum is not None and value < minimum:
+        return default if cast is float else minimum
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
+
+
+def _preview_config():
+    """Runtime preview encoding parameters from environment variables."""
+    return {
+        "max_dimension": _parse_env("A3_RELAY_MAX_DIMENSION", DEFAULT_MAX_DIMENSION, int, minimum=0),
+        "jpeg_quality": _parse_env("A3_RELAY_JPEG_QUALITY", DEFAULT_JPEG_QUALITY, int, minimum=1, maximum=100),
+        "max_fps": _parse_env("A3_RELAY_MAX_FPS", DEFAULT_MAX_FPS, float, minimum=0.1),
+    }
+
+
+def _write_status(active_keys, emitted, failures, preview=None, path=None):
+    """Atomically publish relay heartbeat and per-stream counters for the driver."""
+    import json
+
+    target = path or os.environ.get(
+        "A3_RELAY_STATUS_FILE",
+        os.path.join(os.path.dirname(_control_file), "status.json"),
+    )
+    payload = {
+        "version": 1,
+        "pid": os.getpid(),
+        "timestamp": time.time(),
+        "active_streams": sorted(active_keys),
+        "preview": dict(preview if preview is not None else _preview_config()),
+        "streams": {
+            key: {
+                "emitted": int(emitted.get(key, 0)),
+                "failures": int(failures.get(key, 0)),
+            }
+            for key in CAMERAS
+        },
+    }
+    temporary = f"{target}.tmp.{os.getpid()}"
+    with _status_lock:
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(temporary, target)
+            return True
+        except OSError as exc:
+            if not _status_failed:
+                _status_failed.append(True)
+                print(f"[relay] cannot write {target}: {exc}", flush=True)
+            return False
+
+
+def _depth_to_contract(depth):
+    """Resize a (height, width) uint16 depth image to DEPTH_CONTRACT.
+
+    Nearest neighbour, never interpolation: averaging two depths across an
+    object edge invents a surface between them. The whole frame is stretched,
+    not cropped, so the horizontal field of view is unchanged.
+    """
+    import numpy as np
+    height, width = depth.shape
+    out_w, out_h = DEPTH_CONTRACT
+    if (width, height) == (out_w, out_h):
+        return depth
+    rows = (np.arange(out_h) * height) // out_h
+    cols = (np.arange(out_w) * width) // out_w
+    return depth[rows[:, None], cols]
+
+
+def _record_source_size(key, width, height):
+    """Publish a stream's native size to the shared file, only when it changes."""
+    import json
+    size = [int(width), int(height)]
+    with _source_sizes_lock:
+        if _source_sizes.get(key) == size:
+            return
+        _source_sizes[key] = size
+        payload = {"version": 1, "sizes": dict(_source_sizes)}
+        temporary = f"{_source_sizes_file}.tmp.{os.getpid()}"
+        try:
+            os.makedirs(os.path.dirname(_source_sizes_file), exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(temporary, _source_sizes_file)
+            print(f"[relay] source size key={key} size={size[0]}x{size[1]}", flush=True)
+        except OSError as exc:
+            if not _source_sizes_failed:
+                _source_sizes_failed.append(True)
+                print(f"[relay] cannot write {_source_sizes_file}: {exc}", flush=True)
+
+
+def _map_cloud_active():
+    """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            return any(line.strip() == "map_cloud" for line in handle)
+    except OSError:
+        return False
+
+
+def _read_profiles(now=None):
+    """Return the requested per-stream encoding profiles.
+
+    Missing, stale or malformed requests mean "use the preview defaults": the
+    recorder already falls back to preview when the first frame is not wide
+    enough, and a crashed card must never leave the relay in a heavy profile.
+    """
+    try:
+        with open(_hq_file, "r", encoding="utf-8") as handle:
+            request = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(request, dict):
+        return {}
+    try:
+        expires = float(request.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if expires <= (time.time() if now is None else now):
+        return {}
+    streams = request.get("streams")
+    if not isinstance(streams, dict):
+        return {}
+    profiles = {}
+    for key, spec in streams.items():
+        if key not in CAMERAS or not isinstance(spec, dict):
+            continue
+        profile = {}
+        for field, (low, high) in PROFILE_LIMITS.items():
+            value = spec.get(field)
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not low <= number <= high:
+                continue
+            profile[field] = int(number) if field != "fps" else number
+        if profile:
+            profiles[key] = profile
+    return profiles
+
+
+def _profile_or_default(profiles, key):
+    profile = profiles.get(key) or {}
+    return {
+        "max_dimension": profile.get("max_dimension", _preview_config()["max_dimension"]),
+        "quality": profile.get("quality", _preview_config()["jpeg_quality"]),
+        "fps": profile.get("fps", _preview_config()["max_fps"]),
+    }
+
+
+def _encode_image(msg, key, profile=None, *, preview=None):
     from sensor_msgs.msg import CompressedImage
+    profile = profile or {}
     out = CompressedImage()
     if key.endswith("_depth"):
         import numpy as np
@@ -77,8 +334,10 @@ def _encode_image(msg, key):
         step = int(msg.step or width * 2)
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
         depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
+        _record_source_size(key, width, height)
+        depth = _depth_to_contract(depth.view(np.uint16).reshape(height, width))
         out.format = "16UC1; compressedDepth zlib"
-        out.data = list(zlib.compress(depth.view(np.uint16).reshape(height, width).tobytes(), 1))
+        out.data = list(zlib.compress(np.ascontiguousarray(depth).tobytes(), 1))
     else:
         import cv2
         import numpy as np
@@ -86,19 +345,23 @@ def _encode_image(msg, key):
         step = int(msg.step or width * 3)
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
         image = raw[:step * height].reshape(height, step)[:, :width * 3].reshape(height, width, 3)
+        _record_source_size(key, width, height)
         if str(msg.encoding) == "rgb8":
             image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-        # Full-resolution JPEG encoding for twelve cameras saturates the ADU
+        # Full-resolution JPEG encoding for all ten camera streams saturates the ADU
         # CPU and makes every callback arrive in bursts.  The dashboard only
         # needs a preview stream; bound the largest dimension before encoding.
-        max_dimension = 384
+        # Recording overrides preview defaults for the requested stream.
+        cfg = preview if preview is not None else _preview_config()
+        max_dimension = int(profile.get("max_dimension", cfg["max_dimension"]))
+        quality = int(profile.get("quality", cfg["jpeg_quality"]))
         largest = max(image.shape[:2])
-        if largest > max_dimension:
+        if max_dimension > 0 and largest > max_dimension:
             scale = max_dimension / float(largest)
             image = cv2.resize(image, (max(1, int(image.shape[1] * scale)),
                                        max(1, int(image.shape[0] * scale))),
                                interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 30])
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return None
         out.format = "jpeg"
@@ -241,6 +504,26 @@ def _media_all():
     group = ReentrantCallbackGroup()
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
+    projector = None
+    try:
+        from spatial_cloud import MapCloudProjector, SOURCES
+        cloud_pubs = {s: node.create_publisher(UInt8MultiArray, f"/agibot_a3/map_cloud/{s}", qos)
+                      for s in SOURCES}
+
+        def emit_cloud(source, packet):
+            from array import array
+            out = UInt8MultiArray()
+            out.data = array("B", packet)
+            cloud_pubs[source].publish(out)
+
+        def odometry():
+            path = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+        projector = MapCloudProjector(node, emit_cloud, qos, os.environ.get(
+            "A3_DEPTH_INFO_TOPIC"), odometry)
+    except ImportError as exc:
+        print(f"[relay] map cloud unavailable: {exc}", flush=True)
     last_emit = {key: 0.0 for key in CAMERAS}
     received = {key: 0 for key in CAMERAS}
     emitted = {key: 0 for key in CAMERAS}
@@ -248,16 +531,22 @@ def _media_all():
     failure_lock = threading.Lock()
     pending = {key: None for key in CAMERAS}
     subscriptions = {}
+    sync_request = [None]
     subscriptions_lock = threading.Lock()
     pending_lock = threading.Lock()
     wake = threading.Condition(pending_lock)
     # The callback only replaces a pointer. JPEG work never runs in the DDS
     # callback, so a slow encoder cannot block discovery or state delivery.
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
-    # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
+    # ADU CPU. Keep a fresh latest-frame preview at a bounded rate per stream;
     # the one-slot pending map means this never accumulates latency.
-    min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0}
+    preview = _preview_config()
+    profiles = {}
+    active_state = {"keys": _active_streams(), "checked": 0.0,
+                    "heartbeat": 0.0, "map_cloud": False}
+
+    def min_interval(key):
+        return 1.0 / float((profiles.get(key) or {}).get("fps", preview["max_fps"]))
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -269,58 +558,86 @@ def _media_all():
 
     worker_count = 3
 
+    def _make_subscription(key):
+        topic = CAMERAS[key]
+        def push(msg, stream_key=key):
+            try:
+                received[stream_key] += 1
+                if received[stream_key] == 1 or received[stream_key] % 300 == 0:
+                    print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
+                width = int(getattr(msg, "width", 0) or 0)
+                height = int(getattr(msg, "height", 0) or 0)
+                if width > 0 and height > 0 and _source_sizes.get(stream_key) != [width, height]:
+                    _record_source_size(stream_key, width, height)
+                with wake:
+                    if stream_key in active_state["keys"]:
+                        pending[stream_key] = msg
+                        wake.notify()
+            except Exception as exc:
+                log_frame_failure(stream_key, exc)
+        return node.create_subscription(Image, topic, push, qos, callback_group=group)
+
     def sync_subscriptions(active):
-        """Create the ten raw subscriptions once and keep them alive."""
+        """Hand the wanted set to the spin loop, the only thread that may apply it."""
         with subscriptions_lock:
-            wanted = set(active)
-            for key in wanted - set(subscriptions):
-                topic = CAMERAS[key]
-                pub = publishers[key]
-                def push(msg, stream_key=key):
-                    try:
-                        received[stream_key] += 1
-                        if received[stream_key] == 1 or received[stream_key] % 300 == 0:
-                            print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
-                        with wake:
-                            if stream_key in active_state["keys"]:
-                                pending[stream_key] = msg
-                            wake.notify()
-                    except Exception as exc:
-                        log_frame_failure(stream_key, exc)
-                subscriptions[key] = node.create_subscription(Image, topic, push, qos,
-                                                               callback_group=group)
-                print(f"[relay] raw subscription enabled key={key}", flush=True)
+            sync_request[0] = set(active)
 
     def worker(worker_index):
         keys = [key for index, key in enumerate(CAMERAS) if index % worker_count == worker_index]
         while rclpy.ok():
+            sync_target = None
+            emit_heartbeat = False
+            heartbeat_keys = None
+            msg = None
+            stream_key = None
             with wake:
-                msg = None
-                stream_key = None
-                while msg is None and rclpy.ok():
+                while msg is None and sync_target is None and not emit_heartbeat and rclpy.ok():
                     now = time.monotonic()
                     if now - active_state["checked"] >= 0.25:
                         # The control file is intentionally polled at low rate;
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
-                        active_state["keys"] = _active_streams()
+                        current = _active_streams()
+                        active_state["map_cloud"] = _map_cloud_active()
+                        profiles.clear()
+                        profiles.update(_read_profiles(now=time.time()))
+                        if current != active_state["keys"]:
+                            print(f"[relay] camera streams active={sorted(current)}", flush=True)
+                        active_state["keys"] = current
                         active_state["checked"] = now
-                        sync_subscriptions(active_state["keys"])
-                    for key in keys:
-                        if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
-                            stream_key, msg = key, pending[key]
-                            pending[key] = None
-                            break
+                        for inactive in set(CAMERAS) - current:
+                            pending[inactive] = None
+                        sync_target = current
+                        break
+                    if now - active_state["heartbeat"] >= HEARTBEAT_INTERVAL:
+                        active_state["heartbeat"] = now
+                        emit_heartbeat = True
+                        heartbeat_keys = set(active_state["keys"])
+                        break
+                    stream_key = _next_due(keys, active_state["keys"], pending, last_emit, now, min_interval)
+                    if stream_key is not None:
+                        msg, pending[stream_key] = pending[stream_key], None
                     if msg is None:
                         wake.wait(timeout=0.02)
+            if sync_target is not None:
+                sync_subscriptions(sync_target)
+                continue
+            if emit_heartbeat:
+                with failure_lock:
+                    failures_snapshot = dict(failures)
+                _write_status(heartbeat_keys, emitted, failures_snapshot, preview=preview)
+                continue
             if msg is None or stream_key is None:
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                output = _encode_image(msg, stream_key)
+                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
+                    projector.observe("depth", msg)
+                output = _encode_image(msg, stream_key,
+                                       _profile_or_default(profiles, stream_key))
                 if output is not None:
                     emitted[stream_key] += 1
-                    if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
+                    if emitted[stream_key] == 1 or emitted[stream_key] % 300 == 0:
                         print(f"[relay] frame encoded key={stream_key} count={emitted[stream_key]} "
                               f"bytes={len(output.data)}", flush=True)
                     # rclpy publishers are safe to call from worker threads;
@@ -328,7 +645,7 @@ def _media_all():
                     # the host Jazzy executor, which previously produced a
                     # first frame followed by a stalled output stream.
                     publishers[stream_key].publish(output)
-                    if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
+                    if emitted[stream_key] == 1 or emitted[stream_key] % 300 == 0:
                         print(f"[relay] output published key={stream_key} count={emitted[stream_key]} "
                               f"bytes={len(output.data)}", flush=True)
             except Exception as exc:
@@ -341,6 +658,7 @@ def _media_all():
         publishers[key] = pub
         print(f"[relay] Jazzy input available key={key} topic={output_topic} domain=232", flush=True)
     sync_subscriptions(active_state["keys"])
+    _write_status(active_state["keys"], emitted, failures, preview=preview)
     for worker_index in range(worker_count):
         threading.Thread(target=worker, args=(worker_index,), daemon=True,
                          name=f"a3-camera-encoder-{worker_index}").start()
@@ -348,6 +666,8 @@ def _media_all():
     lidar_pub = node.create_publisher(UInt8MultiArray, "/agibot_a3/lidar_cloud", qos)
     def push_lidar(msg):
         try:
+            if projector and active_state["map_cloud"]:
+                projector.observe("lidar", msg)
             output = _encode_cloud(msg)
             if output is not None:
                 lidar_pub.publish(output)
@@ -358,7 +678,14 @@ def _media_all():
     print("[relay] Jazzy input ready key=lidar_cloud topic=/agibot_a3/lidar_cloud domain=232", flush=True)
     executor = MultiThreadedExecutor(num_threads=8)
     executor.add_node(node)
-    executor.spin()
+    # Not executor.spin(): subscriptions are created/destroyed here, between
+    # steps, so no other thread touches them while the wait set is built.
+    while rclpy.ok():
+        _spin_once_tolerant(executor)
+        with subscriptions_lock:
+            target, sync_request[0] = sync_request[0], None
+        if target is not None:
+            _sync_camera_subscriptions(node, subscriptions, target, _make_subscription)
 
 
 def _output_one(key, messages):
@@ -399,9 +726,73 @@ def _output_one(key, messages):
         rclpy.spin_once(node, timeout_sec=0.0)
 
 
+def _relay_localization(profile, servers, output_path):
+    # The SLAM discovery network is separate from the media relay's DDS setup.
+    os.environ["ROS_DOMAIN_ID"] = "232"
+    os.environ["ROS_DISCOVERY_SERVER"] = servers
+    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["FASTDDS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+
+    path = Path(output_path)
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    last_write = 0.0
+
+    def publish_sample(msg):
+        nonlocal last_write
+        received_at = time.monotonic()
+        if received_at - last_write < 0.1:
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        sample = [received_at, msg.header.frame_id, msg.header.stamp.sec,
+                  msg.header.stamp.nanosec, p.x, p.y, q.x, q.y, q.z, q.w, msg.child_frame_id, p.z]
+        temporary.write_text(json.dumps(sample), encoding="utf-8")
+        temporary.replace(path)
+        last_write = received_at
+
+    rclpy.init()
+    node = rclpy.create_node("a3_jazzy_localization_relay")
+    node.create_subscription(Odometry, "/slam/localization/odometry",
+                             publish_sample, qos_profile_sensor_data)
+    print("[relay] Jazzy localization subscriber ready", flush=True)
+    try:
+        rclpy.spin(node)
+    finally:
+        temporary.unlink(missing_ok=True)
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
 def main():
     _check_image_dependencies()
-    _media_all()
+    profile = os.environ.get("A3_SLAM_DDS_PROFILE")
+    servers = os.environ.get("A3_SLAM_DISCOVERY_SERVERS")
+    localization = None
+    if profile and servers and os.path.isfile(profile):
+        output = "/opt/phanthy-motus/data/a3-relay/localization.json"
+        Path(output).unlink(missing_ok=True)
+        localization = mp.get_context("spawn").Process(
+            target=_relay_localization, args=(profile, servers, output),
+            name="a3-jazzy-localization-relay", daemon=True)
+        localization.start()
+    elif profile:
+        print(f"[relay] localization DDS profile or discovery servers unavailable: {profile}", flush=True)
+    if localization is None:
+        _media_all()
+        return
+
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        _media_all()
+    finally:
+        localization.terminate()
+        localization.join(timeout=2)
 
 
 if __name__ == "__main__":

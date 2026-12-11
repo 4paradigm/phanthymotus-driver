@@ -8,13 +8,17 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "unixai" / "panther"
@@ -37,6 +41,25 @@ plugins = _load("plugins")
 camera = _load("camera")
 device_module = _load("device")
 audio = _load("audio")
+
+
+class PantherJointCadenceTest(unittest.TestCase):
+    def test_joint_callback_publishes_at_30_hz_limit(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._last_card_publish = {}
+        published = []
+        device._bridge = SimpleNamespace(publish=lambda *args: published.append(args))
+        device._put = lambda *args: 1
+        device._joints_payload = lambda *args: {'sample': 'joints'}
+        with patch.object(device_module.time, 'monotonic') as clock:
+            for index in range(100):
+                clock.return_value = 100 + index * .01
+                device._on_joints(None)
+        # A 100 Hz source emits every fourth sample: 25 Hz, bounded by 30.
+        # The previous 10 Hz setting cannot satisfy this assertion.
+        self.assertEqual(25, len(published))
+        self.assertTrue(all(card == 'joints' for card, payload in published))
 
 
 class PantherAudioContractTest(unittest.TestCase):
@@ -77,7 +100,7 @@ class PantherDriverTest(unittest.TestCase):
                        "format": "image/jpeg" if name == "camera_color" else
                                  "image/depth-zlib" if name == "camera_depth" else
                                  "data/json"}
-                for name in (*card_names, "laser_view")
+                for name in card_names
             }
 
             def __getattr__(self, _name):
@@ -125,8 +148,7 @@ class PantherDriverTest(unittest.TestCase):
         config = {"plugins": {
             "base_drive": {"enabled": True, "max_linear_mps": 0.5,
                            "max_angular_deg_s": 45.0, "max_duration_s": 10.0},
-            "arm_control": {"enabled": True, "max_duration_s": 20.0,
-                            "max_target_delta_deg": 20.0},
+            "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
             "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0,
@@ -157,12 +179,10 @@ class PantherDriverTest(unittest.TestCase):
         )
         self.assertTrue(arm["properties"]["j0_deg"]["x-ui-hidden"])
         self.assertNotIn("confirm_motion", arm["properties"])
-        self.assertTrue(arm["properties"]["shoulder_raise"]["description"].startswith(
-            "L/B [0.0, 90.0] deg; R [-90.0, 0.0] deg;"
-        ))
-        self.assertTrue(arm["properties"]["l_elbow_flex"]["description"].startswith(
-            "Range [-127.8, 0.0] deg;"
-        ))
+        self.assertEqual(arm["properties"]["shoulder_raise"]["description"],
+                         "L/B [0.0, 90.0] deg; R [-90.0, 0.0] deg")
+        self.assertEqual(arm["properties"]["l_elbow_flex"]["description"],
+                         "Range [-127.8, 0.0] deg")
         self.assertEqual(arm["properties"]["elbow_flex"]["title"],
                          "Elbow Flexion/Extension (deg)")
         self.assertEqual(arm["properties"]["l_shoulder_rot"]["title"],
@@ -280,11 +300,11 @@ class PantherDriverTest(unittest.TestCase):
         )
 
     def test_arm_runtime_builds_mirrored_and_independent_targets(self):
-        def run(arguments, positions=None, model_limits=None):
+        def run(arguments, positions=None, model_limits=None, expected_duration=1.0):
             device = object.__new__(device_module.PantherDevice)
             device._cfg = {"plugins": {"arm_control": {
                 "max_duration_s": 20.0, "min_duration_s": 1.0,
-                "speed_deg_s": 20.0, "max_target_delta_deg": 20.0,
+                "speed_deg_s": 20.0, "home_pose_deg": {"joint_la1": 0.0},
             }}}
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
@@ -309,8 +329,9 @@ class PantherDriverTest(unittest.TestCase):
                 completed.set()
 
             device._run_arm = capture
-            result = device.arm({**arguments, "duration_s": 1.0})
+            result = device.arm(arguments)
             self.assertEqual(result["state"], "queued")
+            self.assertAlmostEqual(result["duration_s"], expected_duration)
             self.assertTrue(completed.wait(1.0))
             return captured
 
@@ -338,6 +359,59 @@ class PantherDriverTest(unittest.TestCase):
         )
         self.assertAlmostEqual(math.degrees(partial["left"][0]), 3.0)
         self.assertEqual(partial["left"][2], 0.0)
+
+        # The original rejection was a 40° displacement of joint_la1.
+        large_move = run({"action": "move", "side": "left", "shoulder_abd": 40.0},
+                         model_limits=vendor_limits, expected_duration=2.0)
+        self.assertAlmostEqual(math.degrees(large_move["left"][1]), 40.0)
+        independent = run({"action": "move_separate", "l_shoulder_abd": 40.0, "r_shoulder_abd": -30.0},
+                          model_limits=vendor_limits, expected_duration=2.0)
+        self.assertAlmostEqual(math.degrees(independent["left"][1]), 40.0)
+        self.assertAlmostEqual(math.degrees(independent["right"][1]), -30.0)
+        home = run({"action": "home", "side": "left"}, {"joint_la1": math.radians(40.0)},
+                   model_limits=vendor_limits, expected_duration=2.0)
+        self.assertEqual(home["left"][1], 0.0)
+
+    def test_arm_speed_is_bounded_without_a_per_command_angle_cap(self):
+        names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+        vendor_limits = contracts.parse_joint_limits(
+            (DRIVER / "resource" / "panther.urdf").read_text()
+        )
+
+        ceiling = contracts.ARM_MAX_SPEED_DEG_S
+        self.assertEqual(ceiling, 30.0)
+        self.assertEqual(yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+                         ["plugins"]["arm_control"]["max_speed_deg_s"], ceiling)
+
+        def arm(arguments, max_speed=ceiling):
+            device = object.__new__(device_module.PantherDevice)
+            device._cfg = {"plugins": {"arm_control": {
+                "max_duration_s": 20.0, "min_duration_s": 1.0,
+                "speed_deg_s": 20.0, "max_speed_deg_s": max_speed,
+            }}}
+            device._lock = threading.RLock()
+            device._arm_lock = threading.RLock()
+            device._arm_active = None
+            device._model_joint_limits = vendor_limits
+            device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
+            joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
+            device._cache = {"joints": (joint_msg, time.monotonic())}
+            device._ensure_motion_ready = lambda: None
+            device._run_arm = lambda active, targets: None
+            return device.arm(arguments)
+
+        lower, upper = (math.degrees(v) for v in vendor_limits["joint_la3"])
+        # A full-range elbow move in 1 s would be ~320 deg/s; it is stretched.
+        fast = arm({"action": "move", "side": "left", "elbow_rot": upper, "duration_s": 1.0})
+        self.assertAlmostEqual(fast["duration_s"], upper / ceiling)
+        self.assertEqual(fast["requested_duration_s"], 1.0)
+        # A slow enough request is kept as given.
+        slow = arm({"action": "move", "side": "left", "elbow_rot": 20.0, "duration_s": 2.0})
+        self.assertEqual(slow["duration_s"], 2.0)
+        self.assertNotIn("requested_duration_s", slow)
+        # A move that cannot fit max_duration_s at the ceiling is refused.
+        with self.assertRaisesRegex(ValueError, "split the move"):
+            arm({"action": "move", "side": "left", "elbow_rot": upper}, max_speed=5.0)
 
     def test_imu_keeps_finite_vectors_when_zero_covariance_has_no_truth_value(self):
         class Covariance:
@@ -394,12 +468,12 @@ class PantherDriverTest(unittest.TestCase):
     def test_bundled_model_and_standardized_streams_are_packaged(self):
         model = DRIVER / "resource" / "panther.urdf"
         self.assertTrue(model.exists())
-        model_text = model.read_text()
+        model_text = model.read_text(encoding="utf-8")
         self.assertIn('<robot\n  name="pmm_urdf">', model_text)
         self.assertIn("joint_la0", model_text)
         self.assertIn("package://pmm_urdf/meshes/", model_text)
         self.assertEqual(
-            hashlib.sha256(model.read_bytes()).hexdigest(),
+            hashlib.sha256(model_text.encode("utf-8")).hexdigest(),
             "abcd54d188f93c62247816b93c9998e112b1be36cd2bae582910d393c4f4902d",
         )
         dockerfile = (DRIVER / "Dockerfile").read_text()
@@ -443,7 +517,7 @@ class PantherDriverTest(unittest.TestCase):
         device = object.__new__(device_module.PantherDevice)
         device._cfg = {"plugins": {"arm_control": {
             "max_duration_s": 20.0, "min_duration_s": 1.0,
-            "speed_deg_s": 20.0, "max_target_delta_deg": 180.0,
+            "speed_deg_s": 20.0,
         }}}
         device._lock = threading.RLock()
         device._arm_lock = threading.RLock()
@@ -469,12 +543,78 @@ class PantherDriverTest(unittest.TestCase):
                 })
 
     def test_render_model_and_joint_indices_share_one_snapshot(self):
-        device = (DRIVER / "device.py").read_text()
-        self.assertIn("self._render_urdf = self._urdf", device)
-        self.assertIn("self._render_joint_indices = dict(self._joint_indices)", device)
-        self.assertIn("joint_indices = dict(self._render_joint_indices)", device)
-        self.assertIn('"model_sha256": model_sha256', device)
-        self.assertIn('"source": render_source', device)
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._cache = {}
+        device._callback_errors = {}
+        device._model_urdf = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        device._model_joint_limits = contracts.parse_joint_limits(device._model_urdf)
+        device._render_urdf, device._render_mimics = device_module.render_model(device._model_urdf)
+        device._render_joint_indices = contracts.parse_joint_indices(device._render_urdf)
+        device._render_model_sha256 = hashlib.sha256(device._render_urdf.encode()).hexdigest()
+        device._render_source = "bundled articulated display model"
+        live = '<robot><joint name="body_joint" type="fixed"><parent link="a"/><child link="b"/></joint></robot>'
+        device._on_robot_description(SimpleNamespace(data=live))
+        model = device.sensor_info("model")
+        self.assertNotEqual(model["urdf"], live)
+        self.assertEqual(device._urdf, live)
+
+        def feedback(names, positions):
+            return SimpleNamespace(name=names, position=positions, velocity=[], effort=[])
+
+        device._put("lifting", feedback(["height"], [0.6]))
+        device._put("gripper_left", feedback(["joint_lf"], [0.0]))
+        device._cache["gripper_right"] = (feedback(["joint_rf"], [0.8]), time.monotonic() - 10)
+        payload = device._joints_payload(feedback(["joint_head0", "joint_la0"], [0.2, 0.1]), time.monotonic())
+        self.assertEqual(model["model_sha256"], payload["model_sha256"])
+        rows = {joint["name"]: joint for joint in payload["joints"]}
+        self.assertEqual(rows["body_joint"]["q"], 0.6)
+        self.assertEqual(rows["joint_head0"]["q"], 0.2)
+        self.assertEqual(rows["joint_la0"]["q"], 0.1)
+        self.assertEqual(rows["joint_lf"]["q"], 1.0)
+        self.assertEqual(rows["joint_lf02"]["q"], 1.0)
+        self.assertNotIn("joint_rf", rows)
+        self.assertEqual(rows["joint_lf"]["idx"], contracts.parse_joint_indices(model["urdf"])["joint_lf"])
+
+        device._put("gripper_left", feedback(["joint_lf"], [1.0]))
+        device._put("gripper_right", feedback(["joint_rf"], [0.2]))
+        payload = device._joints_payload(feedback([], []), time.monotonic())
+        rows = {joint["name"]: joint["q"] for joint in payload["joints"]}
+        self.assertEqual(rows["joint_lf02"], 0.0)
+        self.assertAlmostEqual(rows["joint_rf02"], -0.8)
+
+        joints = {j.get("name"): j for j in ET.fromstring(model["urdf"]).findall("joint")}
+        for arm in ("la", "ra"):
+            self.assertEqual(joints[f"joint_{arm}3"].find("axis").get("xyz"), "0 0 1")
+            self.assertEqual(joints[f"joint_{arm}4"].find("axis").get("xyz"), "0 1 0")
+        self.assertEqual(joints["body_joint"].get("type"), "prismatic")
+        self.assertEqual(joints["body_joint"].find("parent").get("link"), "base_link")
+        self.assertEqual(joints["body_joint"].find("child").get("link"), "body_link")
+        self.assertEqual([name for name, j in joints.items() if j.find("parent").get("link") == "base_link"],
+                         ["body_joint"])
+        self.assertFalse({"joint_fl_rev", "joint_fl_con", "joint_front_lidar", "joint_behind_lidar"} & joints.keys())
+        self.assertEqual(model["skeleton_visual_links"], ["base_link"])
+        base = ET.fromstring(model["urdf"]).find("link[@name='base_link']")
+        self.assertEqual(len(base.findall("visual")), 2)
+        box = base.find("visual[@name='display_base']")
+        center_x, center_y, center_z = map(float, box.find("origin").get("xyz").split())
+        length, width, height = map(float, box.find("geometry/box").get("size").split())
+        self.assertEqual((center_y, center_z, width, height), (0.0, 0.1, 0.51, 0.2))
+        self.assertAlmostEqual(center_x + length / 2, 0.325)
+        rear_x = center_x - length / 2
+        rail = base.find("visual[@name='display_column']")
+        rail_x, _, center = map(float, rail.find("origin").get("xyz").split())
+        self.assertAlmostEqual(rail_x - rear_x, (rail_x + 0.325) / 2)
+        half_length = float(rail.find("geometry/cylinder").get("length")) / 2
+        self.assertAlmostEqual(center - half_length, 0.2)
+        self.assertAlmostEqual(center + half_length, 0.62 + 0.785998)
+        for name in ("joint_head0", "joint_head1", "joint_rgbd"):
+            self.assertEqual(float(joints[name].find("origin").get("xyz").split()[1]), 0.0)
+        for name, axis in (("joint_head0", "0 0 1"), ("joint_head1", "0 1 0")):
+            self.assertEqual(joints[name].find("axis").get("xyz"), axis)
+        left_eye, right_eye = (tuple(map(float, joints[f"joint_{side}_eye"].find("origin").get("xyz").split()))
+                               for side in ("left", "right"))
+        self.assertEqual(left_eye, (right_eye[0], -right_eye[1], right_eye[2]))
 
     def test_skeleton_indices_follow_kinematic_urdf_order(self):
         urdf = """<robot name='p'>
@@ -491,12 +631,12 @@ class PantherDriverTest(unittest.TestCase):
 
     def test_joint_target_rejects_missing_limits_instead_of_guessing(self):
         with self.assertRaisesRegex(ValueError, "no limits"):
-            contracts.validate_joint_target(("joint_la0",), [0.0], {}, {"joint_la0": 0.0}, 0.5)
+            contracts.validate_joint_target(("joint_la0",), [0.0], {}, {"joint_la0": 0.0})
 
-    def test_joint_target_rejects_large_per_command_step(self):
-        with self.assertRaisesRegex(ValueError, "per-command limit"):
+    def test_joint_target_rejects_nonfinite_feedback(self):
+        with self.assertRaisesRegex(ValueError, r"current\.joint_la0 must be finite"):
             contracts.validate_joint_target(
-                ("joint_la0",), [0.8], {"joint_la0": (-1.0, 1.0)}, {"joint_la0": 0.0}, 0.35
+                ("joint_la0",), [0.8], {"joint_la0": (-1.0, 1.0)}, {"joint_la0": float("nan")}
             )
 
     def test_partial_arm_target_clamps_small_implicit_hold_limit_error(self):
@@ -508,7 +648,6 @@ class PantherDriverTest(unittest.TestCase):
             [math.radians(3.0), current["joint_la2"]],
             limits,
             current,
-            math.radians(20.0),
             commanded_joint_names={"joint_la0"},
             hold_limit_tolerance_rad=math.radians(0.5),
         )
@@ -521,14 +660,14 @@ class PantherDriverTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "target -0.08 deg"):
             contracts.validate_joint_target(
                 ("joint_la2",), [current["joint_la2"]], limits, current,
-                math.radians(20.0), commanded_joint_names={"joint_la2"},
+                commanded_joint_names={"joint_la2"},
                 hold_limit_tolerance_rad=math.radians(0.5),
             )
         far_current = {"joint_la2": math.radians(-2.0)}
         with self.assertRaisesRegex(ValueError, "calibration or recovery"):
             contracts.validate_joint_target(
                 ("joint_la2",), [far_current["joint_la2"]], limits, far_current,
-                math.radians(20.0), commanded_joint_names=set(),
+                commanded_joint_names=set(),
                 hold_limit_tolerance_rad=math.radians(0.5),
             )
 
@@ -594,14 +733,6 @@ class PantherDriverTest(unittest.TestCase):
         self.assertTrue(confirmed["stop_confirmed"])
         self.assertGreaterEqual(len(publisher.messages), 2)
 
-    def test_arm_home_keeps_the_per_command_delta_gate(self):
-        source = (DRIVER / "device.py").read_text()
-        arm = source.split("    def arm(self, args: dict)", 1)[1].split(
-            "    def _run_arm", 1
-        )[0]
-        self.assertNotIn('step_limit = None if action == "home"', arm)
-        self.assertIn("current, max_delta,", arm)
-
     def test_manifest_lists_expected_cards(self):
         driver_text = (DRIVER / "driver.yaml").read_text()
         cards = set(re.findall(r"name:\s*([a-z_]+)", driver_text))
@@ -616,8 +747,9 @@ class PantherDriverTest(unittest.TestCase):
         topics = core_bridge.output_topics("test")
         self.assertEqual(topics["robot_state"]["format"], "data/json")
         self.assertEqual(topics["battery"]["topic"], "/test/panther/battery")
-        self.assertEqual(topics["laser_scan"]["topic"], "/test/panther/laser_scan")
-        self.assertEqual(topics["laser_view"]["format"], "image/jpeg")
+        self.assertEqual(topics["laser_scan"]["topic"], "/test/panther/laser_scan/pointcloud")
+        self.assertEqual(topics["laser_scan"]["format"], "sensor/pointcloud")
+        self.assertNotIn("laser_view", topics)
         self.assertEqual(topics["camera_color"]["format"], "image/jpeg")
         self.assertEqual(topics["camera_depth"]["format"], "image/depth-zlib")
         self.assertFalse({"laser_front", "laser_rear", "laser_fused"} & set(topics))
@@ -627,7 +759,7 @@ class PantherDriverTest(unittest.TestCase):
 
         class Messages:
             def __init__(self):
-                self.items = [{"source_topic": "/scan", "ranges": [1.0]}, None]
+                self.items = [bytes(12), None]
 
             def get(self):
                 return self.items.pop(0)
@@ -660,6 +792,9 @@ class PantherDriverTest(unittest.TestCase):
             def __init__(self):
                 self.data = ""
 
+        class UInt8MultiArray:
+            pass
+
         class CompressedImage:
             pass
 
@@ -680,6 +815,7 @@ class PantherDriverTest(unittest.TestCase):
         std_msgs = ModuleType("std_msgs")
         std_msgs_msg = ModuleType("std_msgs.msg")
         std_msgs_msg.String = String
+        std_msgs_msg.UInt8MultiArray = UInt8MultiArray
         std_msgs.msg = std_msgs_msg
         modules = {
             "rclpy": rclpy, "rclpy.node": rclpy_node, "rclpy.qos": rclpy_qos,
@@ -688,65 +824,193 @@ class PantherDriverTest(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=False):
             core_bridge._run_lane(Messages(), "/profile.xml", 42, "test", "laser_scan")
-        self.assertEqual(len(created["publishers"]), 1)
-        self.assertEqual(created["publishers"][0][1], "/test/panther/laser_scan")
+        self.assertEqual(created["publishers"], [(UInt8MultiArray, "/test/panther/laser_scan/pointcloud")])
         self.assertEqual(created["subscriptions"], [])
-        self.assertEqual(json.loads(created["messages"][0].data)["source_topic"], "/scan")
-
-    def test_lidar_callback_matches_bridge_json_and_jpeg_contracts(self):
-        class FakeImage:
-            def __setitem__(self, _key, _value):
-                pass
-
-        class FakeEncoded:
-            @staticmethod
-            def tobytes():
-                return b"\xff\xd8test-jpeg\xff\xd9"
-
-        numpy = ModuleType("numpy")
-        numpy.uint8 = object()
-        numpy.zeros = lambda *_args, **_kwargs: FakeImage()
-        cv2 = ModuleType("cv2")
-        cv2.IMWRITE_JPEG_QUALITY = 1
-        cv2.circle = lambda *_args, **_kwargs: None
-        cv2.imencode = lambda *_args, **_kwargs: (True, FakeEncoded())
-
-        device = object.__new__(device_module.PantherDevice)
-        device._lock = threading.RLock()
-        device._cache = {}
-        device._last_card_publish = {}
-        device._laser_render_failures = 0
-        device._log_laser_render_failure = (
-            lambda exc: (_ for _ in ()).throw(exc)
-        )
-        captured = {}
-        device._publish_limited = (
-            lambda card, payload, _rate, force=False: captured.setdefault(card, payload)
-        )
-        scan = SimpleNamespace(
-            header=SimpleNamespace(frame_id="laser"),
-            ranges=[1.0, float("inf"), 2.0],
-            angle_min=-1.0, angle_max=1.0, angle_increment=1.0,
-            range_min=0.1, range_max=10.0,
-        )
-        with patch.dict(sys.modules, {"cv2": cv2, "numpy": numpy}), patch.object(
-            device_module.time, "monotonic", return_value=10.0
-        ):
-            device._on_laser(scan)
-
-        scan_wire = core_bridge.encode_bridge_payload("laser_scan", captured["laser_scan"])
-        scan_json = json.loads(scan_wire["data"])
-        self.assertEqual(scan_wire["kind"], "string")
-        self.assertEqual(scan_json["source_topic"], "/scan")
-        self.assertEqual(scan_json["ranges"], [1.0, None, 2.0])
-        view_wire = core_bridge.encode_bridge_payload("laser_view", captured["laser_view"])
-        self.assertEqual(view_wire["kind"], "compressed_image")
-        self.assertEqual(view_wire["message_format"], "jpeg")
-        self.assertTrue(view_wire["data"].startswith(b"\xff\xd8"))
+        self.assertEqual(bytes(created["messages"][0].data),
+                         b"\x0c\x00\x00\x00\x01\x00\x00\x00" + bytes(12))
         with self.assertRaisesRegex(ValueError, "not JPEG"):
             core_bridge.encode_bridge_payload(
-                "laser_view", {"message_format": "jpeg", "data": b"not-jpeg"}
+                "camera_color", {"message_format": "jpeg", "data": b"not-jpeg"}
             )
+
+    def test_lidar_prefers_merged_scan_and_falls_back_to_front(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._laser_lock = threading.Lock()
+        device._laser_topics = ("/scan", "/lidar_front/scan")
+        device._laser_source = None
+        device._laser_seen = {}
+        seen = []
+        device._on_laser = lambda msg: seen.append((msg, device._laser_source))
+        front = "/lidar_front/scan"
+        with patch.object(device_module.time, "monotonic", return_value=10.0) as clock:
+            device._on_laser_topic("front-1", front)
+            self.assertEqual(seen[-1], ("front-1", front))
+            clock.return_value = 10.1
+            device._on_laser_topic("merged-1", "/scan")
+            self.assertEqual(seen[-1], ("merged-1", "/scan"))
+            clock.return_value = 10.2
+            device._on_laser_topic("front-2", front)
+            self.assertEqual(seen[-1], ("merged-1", "/scan"))
+            clock.return_value = 11.3
+            device._on_laser_topic("front-3", front)
+            self.assertEqual(seen[-1], ("front-3", front))
+
+    # Joints as published by a real unit's /robot_description (base_link -> scan frame).
+    LIVE_RADAR_URDF = (
+        '<robot name="panther"><link name="base_link"/><link name="link_front_radar"/>'
+        '<link name="link_back_radar"/>'
+        '<joint name="joint_front_radar" type="fixed"><origin rpy="0 0 0" xyz="0.22584 0 0.26558"/>'
+        '<parent link="base_link"/><child link="link_front_radar"/></joint>'
+        '<joint name="joint_back_radar" type="fixed"><origin rpy="0 0 3.14159" xyz="-0.20416 0 0.26558"/>'
+        '<parent link="base_link"/><child link="link_back_radar"/></joint></robot>'
+    )
+
+    def _laser_device(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        laser = config["plugins"]["laser_scan"]
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._laser_lock = threading.Lock()
+        device._cache = {}
+        device._last_card_publish = {}
+        device._callback_errors = {}
+        device._laser_topics = tuple(laser["topics"])
+        device._laser_source = None
+        device._laser_seen = {}
+        device._laser_mount_joints = dict(laser["mounts"])
+        device._laser_mounts = {}
+        device._laser_mount_errors = {frame: "waiting for the live robot model" for frame in laser["mounts"]}
+        device._model_joint_limits = {}
+        device._joint_limits = {}
+        device._urdf = ""
+        device._laser_cloud_type = SimpleNamespace
+        device._laser_cloud_fields = object()
+        device.published, device.bridged = [], []
+        device._laser_cloud_pub = SimpleNamespace(publish=device.published.append)
+        device._bridge = SimpleNamespace(publish=lambda card, payload: device.bridged.append(payload))
+        return device
+
+    @staticmethod
+    def _scan(frame, stamp=None):
+        return SimpleNamespace(
+            header=SimpleNamespace(frame_id=frame, stamp=stamp), angle_min=0.0, angle_max=math.pi,
+            angle_increment=math.pi / 2, range_min=0.1, range_max=10.0, ranges=[2.0, float("inf"), 3.0])
+
+    @staticmethod
+    def _points(raw):
+        return [tuple(round(v, 4) for v in p) for p in struct.iter_unpack("<fff", raw)]
+
+    def test_scan_frame_is_moved_into_base_link_using_the_live_model(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        laser = config["plugins"]["laser_scan"]
+        self.assertEqual(laser["mounts"], {"link_front_radar": "joint_front_radar"})
+        mounts, errors = contracts.parse_laser_mounts(self.LIVE_RADAR_URDF, laser["mounts"])
+        self.assertEqual(errors, {})
+        # This is the pose the robot's own TF reports for base_link -> link_front_radar.
+        (x, y, z), rpy = mounts["link_front_radar"]
+        self.assertAlmostEqual(x, 0.22584)
+        self.assertAlmostEqual(z, 0.26558)
+        self.assertEqual(rpy, (0.0, 0.0, 0.0))
+        # The vendor URDF bundled with the driver places a differently named link
+        # about 2-3 cm away, so it must not silently stand in for the live model.
+        bundled = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        self.assertEqual(contracts.parse_laser_mounts(bundled, laser["mounts"]),
+                         ({}, {"link_front_radar": "mount joint joint_front_radar is not in the model"}))
+
+        self.assertEqual(self._points(device_module.project_laser_scan(self._scan("x"))),
+                         [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+        self.assertEqual(self._points(device_module.project_laser_scan(self._scan("x"), mounts["link_front_radar"])),
+                         [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+        # Rotation against hand-computed poses: yaw +90 deg at (1, 2, 3) sends (1, 0, 0) to (1, 3, 3) ...
+        one = SimpleNamespace(angle_min=0.0, angle_increment=1.0, range_min=0.1, range_max=10.0, ranges=[1.0])
+        self.assertEqual(self._points(device_module.project_laser_scan(
+            one, ((1.0, 2.0, 3.0), (0.0, 0.0, math.pi / 2)))), [(1.0, 3.0, 3.0)])
+        # ... and the rear scanner (yaw 180 deg at x = -0.20416) sends it to (-1.20416, 0, 0.26558).
+        rear, _ = contracts.parse_laser_mounts(self.LIVE_RADAR_URDF, {"link_back_radar": "joint_back_radar"})
+        self.assertEqual(self._points(device_module.project_laser_scan(one, rear["link_back_radar"])),
+                         [(-1.2042, 0.0, 0.2656)])
+
+        # Through the device: before the live model arrives a scan keeps its true frame ...
+        device, stamp = self._laser_device(), object()
+        with patch.object(device_module.time, "monotonic") as clock:
+            clock.return_value = 100.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "link_front_radar")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            info = device.sensor_info("laser_scan")
+            self.assertEqual(info["cloud_frame"], "link_front_radar")
+            self.assertEqual(info["mount_error"], "waiting for the live robot model")
+            # ... after it, the same frame is re-labelled base_link with the original capture time.
+            device._on_robot_description(SimpleNamespace(data=self.LIVE_RADAR_URDF))
+            clock.return_value = 101.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "base_link")
+            self.assertIs(device.published[-1].header.stamp, stamp)
+            self.assertEqual(self._points(device.bridged[-1]), [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+            info = device.sensor_info("laser_scan")
+            self.assertEqual(info["cloud_frame"], "base_link")
+            self.assertNotIn("mount_error", info)
+            # A scan in any other frame is never given this mount.
+            clock.return_value = 102.0
+            other = self._scan("some_other_laser", stamp)
+            device._on_laser(other)
+            self.assertIs(device.published[-1].header, other.header)
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            # A live model that loses the joint drops the mount rather than keeping a stale one.
+            device._on_robot_description(SimpleNamespace(data="<robot><link name=\"base_link\"/></robot>"))
+            clock.return_value = 103.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "link_front_radar")
+            self.assertIn("is not in the model", device.sensor_info("laser_scan")["mount_error"])
+
+    def test_interleaved_scan_callbacks_keep_each_scans_own_frame(self):
+        front = "/lidar_front/scan"
+        device = self._laser_device()
+        device._on_robot_description(SimpleNamespace(data=self.LIVE_RADAR_URDF))
+        real_on_laser = device._on_laser
+
+        def interleaved(msg):
+            # Another executor thread selects /scan between this callback choosing its
+            # topic and projecting its points, overwriting the shared source field.
+            device._laser_source = "/scan"
+            real_on_laser(msg)
+
+        device._on_laser = interleaved
+        with patch.object(device_module.time, "monotonic") as clock:
+            clock.return_value = 10.0
+            device._on_laser_topic(self._scan("link_front_radar"), front)
+            self.assertEqual(device.published[-1].header.frame_id, "base_link")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+            # The mirror case: a scan from an unmounted frame must not inherit the
+            # front mount just because the front topic was the source a moment ago.
+            device._laser_source = front
+            clock.return_value = 10.5
+            device._on_laser_topic(self._scan("unmounted_laser"), front)
+            self.assertEqual(device.published[-1].header.frame_id, "unmounted_laser")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+
+    def test_laser_mounts_reject_anything_but_a_fixed_body_mount(self):
+        live, mounts = self.LIVE_RADAR_URDF, {"link_front_radar": "joint_front_radar"}
+        self.assertEqual(contracts.parse_laser_mounts(live, None), ({}, {}))
+        resolved, errors = contracts.parse_laser_mounts(live, {"link_front_radar": "joint_missing"})
+        self.assertEqual((resolved, errors), ({}, {"link_front_radar": "mount joint joint_missing is not in the model"}))
+        # A real joint that ends at a different frame is not this scanner's mount.
+        _, errors = contracts.parse_laser_mounts(live, {"link_front_radar": "joint_back_radar"})
+        self.assertIn("must end at the scan frame link_front_radar", errors["link_front_radar"])
+        # An unparseable model is reported per frame, not raised into the ROS callback.
+        _, errors = contracts.parse_laser_mounts("<robot", mounts)
+        self.assertEqual(list(errors), ["link_front_radar"])
+        bundled = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be fixed"):
+            contracts.parse_fixed_mount(bundled, "joint_la0", "base_link", "link_la0")
+        with self.assertRaisesRegex(ValueError, "attached to base_link"):
+            contracts.parse_fixed_mount(
+                '<robot><joint name="m" type="fixed"><parent link="arm"/><child link="s"/></joint></robot>',
+                "m", "base_link", "s")
+        with self.assertRaisesRegex(ValueError, "invalid xyz"):
+            contracts.parse_fixed_mount(
+                '<robot><joint name="m" type="fixed"><origin xyz="0 nan 0"/><parent link="base_link"/>'
+                '<child link="s"/></joint></robot>', "m", "base_link", "s")
 
     def test_removed_nav_and_ultrasonic_have_no_runtime_code(self):
         plugins = (DRIVER / "plugins.py").read_text()
@@ -865,23 +1129,6 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn("#100:", lines[1])
         self.assertIn("#200:", lines[2])
         self.assertTrue(all(len(line) < 300 for line in lines))
-
-    def test_laser_render_failures_are_bounded_and_sampled(self):
-        device = object.__new__(device_module.PantherDevice)
-        device._lock = threading.RLock()
-        device._laser_render_failures = 0
-        output = io.StringIO()
-        noisy = ValueError("bad\nlayout " + "x" * 400)
-        with contextlib.redirect_stdout(output):
-            for _ in range(200):
-                device._log_laser_render_failure(noisy)
-        lines = output.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertIn("#1:", lines[0])
-        self.assertIn("#100:", lines[1])
-        self.assertIn("#200:", lines[2])
-        self.assertTrue(all(len(line) < 320 for line in lines))
-        self.assertIn("laser_view_attempt", (DRIVER / "device.py").read_text())
 
     def test_container_dependency_contract_is_apt_only_and_explained(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
