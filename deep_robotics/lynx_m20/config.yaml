@@ -3,6 +3,9 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+plugins:
+  led:
+    enabled: true
 ros:
   robot_domain_id: 0
   core_domain_id: 42
