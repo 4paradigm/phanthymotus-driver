@@ -62,6 +62,49 @@ card stop/start and worker restarts, but resets when the driver restarts
 (optional `audio.speaker_volume` config sets its initial value). It does not
 change microphone samples, the input topic, or the host's shared sink volume.
 
+## Gripper width and grasp check
+
+The vendor command is a normalized position (0 open, 1 closed) with a fixed
+internal force limit and no speed or force setting; `close` squeezes at that
+limit until something gives. With a calibrated side, `gripper` also works in
+millimetres:
+
+```json
+{"action": "set", "side": "right", "width_mm": 50}
+{"action": "grasp", "side": "right", "width_mm": 27, "squeeze_mm": 5}
+```
+
+- `set` takes `position` or `width_mm` (opening between the fingers).
+- `grasp` closes to `width_mm - squeeze_mm`, waits up to
+  `grasp_settle_timeout_s` for the fingers to stop, and returns `holding`,
+  the commanded and stopped position and width, and effort. Fingers that stop
+  at least `holding_threshold` short of the command are holding something.
+  `holding` is `null` when the fingers did not settle. A soft object squeezed
+  all the way to the command reads as not holding. The card does not reopen on
+  a miss; the caller decides. While a grasp waits, other `set`, `open`,
+  `close` or `grasp` commands to that side are refused as busy rather than
+  changing the target it is judging.
+- `info` feedback adds `position`, `effort`, `width_mm`, the last commanded
+  position and `holding` for each side. `holding` is judged only from feedback
+  received after the last command, once it has settled and at least
+  `holding_settle_s` has passed; otherwise it is `null`.
+
+`plugins.gripper.width_calibration` holds `width = offset + amplitude *
+cos(phase + rate * position)` per side, and the position where the empty
+gripper stops when closed. Only the right gripper of the development robot is
+measured (2026-12-04: open 97 mm, 7.3 cm and 2.7 cm rigid objects, empty close;
+see `gripper_model.py`). `width_mm` and `grasp` are refused on a side without
+calibration; `position` commands still work there. Recalibrate after replacing
+a gripper.
+
+Gripper feedback sometimes reads negative values, often `-32.7xx`, near the
+open end. The vendor explained this is overshoot past zero when the gripper
+opens quickly to its fully open stop, and that negatives should be read as
+zero. With `clamp_negative_feedback: true` the driver sets negative position
+and effort to `0.0` where the feedback arrives, before it is cached, so `info`
+and `grasp` read the clamped value; `info` reports how many values were
+clamped.
+
 ## Computation inputs compatible with PR519
 
 The existing camera, IMU and odometry cards also supply the numeric contracts
