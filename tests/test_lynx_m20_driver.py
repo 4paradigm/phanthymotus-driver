@@ -266,6 +266,46 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual("/IMU", frames["ros_graph"]["topics"][0][0])
         self.assertEqual(1, frames["ros_graph"]["publishers"]["/IMU"])
 
+    def test_background_fault_query_reports_timeout_recovers_and_expires(self):
+        native = protocol.BasicServerClient({})
+        plugin = m20.M20StatePlugin(SimpleNamespace(native=native))
+        tcp = native._tcp = Mock()
+        requests = []
+        states = []
+        now = 0.0
+
+        def wait(_delay):
+            nonlocal now
+            states.append(plugin._fault_status(*native.latest_fault_report()))
+            now += 1
+            return now > 5
+
+        def respond(frame):
+            message_id, payload = protocol.decode_frame(frame)
+            body = payload["PatrolDevice"]
+            command = (body["Type"], body["Command"])
+            requests.append((now, command))
+            is_fault_query = command == (1002, 3)
+            tcp.recv.side_effect = TimeoutError("fault query timed out") if is_fault_query and now != 3 else None
+            items = {"ErrorList": []} if is_fault_query else {}
+            tcp.recv.return_value = protocol.encode_frame(message_id, *command, items)
+
+        tcp.sendall.side_effect = respond
+        with patch.object(native._stop, "wait", side_effect=wait), \
+             patch.object(protocol.threading, "Thread") as thread, \
+             patch.object(protocol.time, "monotonic", side_effect=lambda: now):
+            native.start()
+            thread.call_args.kwargs["target"]()
+            now += 1
+            stale = plugin._fault_status(*native.latest_fault_report())
+
+        self.assertEqual([1, 3, 5], [tick for tick, command in requests if command == (1002, 3)])
+        self.assertEqual([1, 2, 3, 4, 5], [tick for tick, command in requests if command == (100, 100)])
+        self.assertEqual(["waiting", "unavailable", "unavailable", "received", "received", "received"],
+                         [state["state"] for state in states])
+        self.assertEqual([], states[3]["PatrolDevice"]["Items"]["ErrorList"])
+        self.assertEqual({"state": "stale", "error": "fault query timed out"}, stale)
+
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)

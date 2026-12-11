@@ -12,6 +12,7 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+FAULT_POLL_INTERVAL_SEC = 2.0
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -93,6 +94,7 @@ class BasicServerClient:
         self._thread = None
         self.latest = {}
         self._fault_report_at = None
+        self._fault_query_error = None
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -112,10 +114,11 @@ class BasicServerClient:
             self.latest[key] = payload
             if key == "1002:3":
                 self._fault_report_at = time.monotonic()
+                self._fault_query_error = None
 
     def latest_fault_report(self):
         with self._state_lock:
-            return self.latest.get("1002:3"), self._fault_report_at
+            return self.latest.get("1002:3"), self._fault_report_at, self._fault_query_error or self.last_error
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -146,14 +149,28 @@ class BasicServerClient:
     def start(self) -> None:
         if not self.enabled or self._thread:
             return
+
         def heartbeat():
-            while not self._stop.wait(1.0):
+            next_fault_query = time.monotonic()
+            delay = 1.0
+            while not self._stop.wait(delay):
+                started = time.monotonic()
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
                     self._close_tcp()
+                now = time.monotonic()
+                if now >= next_fault_query and not self._stop.is_set():
+                    next_fault_query = now + FAULT_POLL_INTERVAL_SEC
+                    try:
+                        self.request(1002, 3)
+                    except Exception as exc:
+                        with self._state_lock:
+                            self._fault_query_error = str(exc)
+                # Count TCP work toward the next heartbeat interval.
+                delay = max(0.0, 1.0 - (time.monotonic() - started))
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 

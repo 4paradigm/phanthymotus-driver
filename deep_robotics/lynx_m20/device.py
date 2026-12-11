@@ -425,21 +425,19 @@ class M20StatePlugin:
 
         for name, publisher in self.nodes.diagnostic_pubs.items():
             if name == "errors":
-                reply, stamp = self.nodes.native.latest_fault_report()
-                result = self._fault_status(reply, stamp)
+                result = self._fault_status(*self.nodes.native.latest_fault_report())
             else:
                 result = self.dispatch(name, {"_tool_name": name})
             message = String()
             message.data = json.dumps(result, ensure_ascii=False)
             publisher.publish(message)
 
-    def _fault_status(self, reply, stamp=None):
+    def _fault_status(self, reply, stamp=None, error=None):
         if not self.nodes.native.enabled:
             return {"state": "disabled"}
         if stamp is not None and time.monotonic() - stamp > STALE_AFTER_SEC:
-            return {"state": "stale"}
+            return {"state": "stale", "error": error} if error else {"state": "stale"}
         if reply is None:
-            error = self.nodes.native.last_error
             return {"state": "unavailable", "error": error} if error else {"state": "waiting"}
         items = reply.get("PatrolDevice", {}).get("Items", {})
         if isinstance(items, dict) and items.get("ErrorCode"):
