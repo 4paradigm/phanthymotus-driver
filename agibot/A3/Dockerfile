@@ -16,6 +16,8 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # service. The driver uses Pillow only for the map PNGs from the A3 RPCs.
 # A manually selected non-relay development run must provide numpy/OpenCV in
 # that interpreter before using the local re-encoding fallback.
+# 双臂逆运动学使用 NumPy。当前基础镜像已提供满足版本约束的 NumPy 1.21.5，
+# pip 会复用已安装的版本，无需额外安装 NumPy wheel。
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
@@ -42,6 +44,8 @@ RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
     python3 -c "import imageio_ffmpeg, subprocess; out = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
 COPY common/ /work/common/
 COPY main.py device.py cameras.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
+COPY teleop_control.py teleop_kinematics.py teleop_motion.py teleop_trajectory.py teaching.py /work/agibot/A3/
+COPY skill_workbench/ /work/unitree/g1/skill_workbench/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/

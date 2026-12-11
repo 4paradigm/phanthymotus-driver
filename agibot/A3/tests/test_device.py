@@ -29,7 +29,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -90,7 +90,7 @@ class FakePublisher:
 
 
 class FakeNode:
-    def __init__(self, name, context=None):
+    def __init__(self, name, context=None, **kwargs):
         self.name = name
         self.context = context
         self.publishers = {}
@@ -132,10 +132,11 @@ class FakeNode:
 
 
 class FakeQoSProfile:
-    def __init__(self, depth=10, reliability=None, durability=None):
+    def __init__(self, depth=10, reliability=None, durability=None, lifespan=None):
         self.depth = depth
         self.reliability = reliability
         self.durability = durability
+        self.lifespan = lifespan
 
 
 class FakeQoSReliabilityPolicy:
@@ -181,6 +182,7 @@ def _install_ros_stubs():
     rclpy = module("rclpy")
     module("rclpy.node", Node=FakeNode)
     module("rclpy.qos", QoSProfile=FakeQoSProfile, QoSReliabilityPolicy=FakeQoSReliabilityPolicy)
+    module("rclpy.duration", Duration=types.SimpleNamespace)
     rclpy.node = sys.modules["rclpy.node"]
     rclpy.qos = sys.modules["rclpy.qos"]
 
@@ -254,6 +256,7 @@ FULL_PLUGINS = {
     "skill_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
+    "teleop_control": {"enabled": True},
 }
 
 
@@ -369,6 +372,19 @@ def run_concurrently(fn_a, fn_b):
 # ---------------------------------------------------------------------------
 
 class ToolInventoryTests(unittest.TestCase):
+    def test_teleop_control_registers_with_real_bundle_factory(self):
+        config = {
+            "plugins": {"teleop_control": {"enabled": True}},
+        }
+        plugins, _ = build_bundle_plugins(config)
+        card = find_plugin(plugins, "teleop_control")
+        card.start()
+        self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertEqual(
+            card.get_tool()["topic_out"][0]["topic"],
+            "/test_ns/teleop_control/state",
+        )
+
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]
@@ -493,9 +509,8 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
 
         bundle = DriverBundle(plugins)
-        self.assertEqual(len(bundle.plugins), 1)
-        self.assertIs(bundle.plugins[0], plugins["joints"])
-        self.assertTrue(bundle.get_all_tools())
+        self.assertEqual(bundle.plugins, list(plugins.values()))
+        self.assertEqual([card["name"] for card in bundle.get_all_tools()], ["joints"])
 
     def test_tool_names_and_types_match_driver_yaml(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -566,12 +581,57 @@ class ToolInventoryTests(unittest.TestCase):
         skill_play = find_plugin(plugins, "skill_play")
         self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
 
-    def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
-        # Degraded startup path: the canvas still gets the complete card inventory;
-        # dispatch fails clearly later when a wrapper command is actually requested.
-        saved = {name: sys.modules.pop(name)
-                 for name in ("ros2_plugin_proto", "ros2_plugin_proto.msg") if name in sys.modules}
+    def test_estop_and_battery_use_the_isolated_robot_node(self):
         try:
+            from aimdk.protocol.hal.state import hal_state_channel_pb2  # noqa: F401
+        except ImportError:
+            self.skipTest("需要 A3 镜像中的 AimDK SDK")
+        ros2 = FakeROS2()
+        config = json.loads(json.dumps({**BASE_CONFIG, "plugins": FULL_PLUGINS}))
+        plugins, _ = build_bundle_plugins(config, ros2=ros2)
+        nodes = find_plugin(plugins, "estop").nodes
+        feedback = nodes._system_feedback
+        state_node = feedback.node
+        state_topics = {nodes.streams[key]["robot_topic"] for key in ("estop", "battery")}
+        self.assertIs(next(iter(plugins.values())), feedback)
+        self.assertEqual(feedback.get_tools(), [])
+        self.assertIs(state_node.context, ros2.ctx_robot)
+        self.assertEqual({topic for topic, _ in state_node.subscriptions}, state_topics)
+        self.assertTrue(state_topics.isdisjoint(dict(nodes.robot.subscriptions)))
+
+    def test_feedback_executor_shutdown_clears_cached_estop_and_destroys_node_once(self):
+        state = types.SimpleNamespace(lock=threading.RLock(), _teleop_emergency=(1, False))
+        node = Mock(context=object())
+        entered, released = threading.Event(), threading.Event()
+
+        def spin():
+            entered.set()
+            released.wait(2)
+
+        executor = Mock()
+        executor.spin.side_effect = spin
+        executor.shutdown.side_effect = released.set
+        factory = Mock(return_value=executor)
+        fake = types.ModuleType("rclpy.executors")
+        fake.SingleThreadedExecutor = factory
+        feedback = device._SystemFeedbackExecutor(state, node)
+        with patch.dict(sys.modules, {"rclpy.executors": fake}):
+            try:
+                feedback.start()
+                self.assertTrue(entered.wait(1))
+                feedback.start()
+            finally:
+                feedback.stop()
+        feedback.stop()
+        factory.assert_called_once_with(context=node.context)
+        executor.add_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+        self.assertIsNone(state._teleop_emergency)
+
+    def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
+        # 显式模拟模块缺失，避免构建镜像里的 ROS 包被重新导入。
+        with patch.dict(sys.modules, {"ros2_plugin_proto.msg": None}):
             config = json.loads(json.dumps(BASE_CONFIG))
             config["plugins"] = FULL_PLUGINS
             plugins, _ = build_bundle_plugins(config)
@@ -588,8 +648,6 @@ class ToolInventoryTests(unittest.TestCase):
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
                          "motion_play", "tts", "skill_play"):
                 self.assertIn(name, names)
-        finally:
-            sys.modules.update(saved)
 
     def test_camera_streams_follow_config(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -896,8 +954,10 @@ class StartStopLifecycleTests(unittest.TestCase):
         # fresh transport per run so nothing was recorded outside the lifecycle calls
         plugins, transport = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        exposed = {definition["name"] for definition in tool_definitions(plugins)}
         for name, plugin in plugins.items():
-            self._assert_inert(plugin, name, nodes)
+            if name in exposed:
+                self._assert_inert(plugin, name, nodes)
         self.assertEqual(transport.calls, [], "start/stop must not issue any RPC")
 
         spatial_map = find_plugin(plugins, "spatial_map")
@@ -4386,6 +4446,52 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
 
+    def test_teleop_reads_fresh_arm_feedback_while_joint_visualization_is_blocked(self):
+        msg = FakeMsg()
+        msg.name = device.ARM_JOINTS["left"] + device.ARM_JOINTS["right"]
+        msg.position = [index / 100 for index in range(len(msg.name))]
+        msg.velocity = msg.effort = [0.0] * len(msg.name)
+        expected = {"left": tuple(msg.position[:7]), "right": tuple(msg.position[7:])}
+        publishing, release = threading.Event(), threading.Event()
+        feedback_read = threading.Event()
+        feedback = Future()
+        publisher = self.nodes._joint_state_pub
+        publish = publisher.publish
+
+        def delayed_publish(frame):
+            publishing.set()
+            release.wait()
+            publish(frame)
+
+        def read_feedback():
+            try:
+                feedback.set_result(self.nodes.teleop_joint_feedback())
+            except Exception as error:
+                feedback.set_exception(error)
+            finally:
+                feedback_read.set()
+
+        callback = threading.Thread(target=self._callback("/motion/control/arm_joint_state"),
+                                    args=(msg,), daemon=True)
+        reader = threading.Thread(target=read_feedback, daemon=True)
+        # 固定样本年龄，只验证可视化发布阻塞时的锁隔离。
+        with patch.object(device.time, "monotonic_ns", return_value=1_000_000_000), \
+                patch.object(publisher, "publish", side_effect=delayed_publish):
+            callback.start()
+            try:
+                self.assertTrue(publishing.wait(2))
+                reader.start()
+                self.assertTrue(feedback_read.wait(2), "可视化发布阻塞了控臂反馈读取")
+                self.assertEqual(feedback.result(), expected)
+                self.assertTrue(callback.is_alive())
+            finally:
+                release.set()
+                callback.join(2)
+                if reader.ident is not None:
+                    reader.join(2)
+        self.assertFalse(callback.is_alive())
+        self.assertFalse(reader.is_alive())
+
     def test_battery_and_estop_cached_state_republish_is_limited_to_1hz(self):
         timers = self.nodes.robot.timers
         slow_state_timer = next(timer for timer in timers
@@ -4643,7 +4749,8 @@ class MirrorStreamTests(unittest.TestCase):
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        with patch.dict(sys.modules, {"audio_msgs.msg": None}):
+            plugins, _ = build_bundle_plugins(config)
         for name in ("mic", "ext_mic"):
             plugin = find_plugin(plugins, name)
             definition = plugin.get_tool()
@@ -5817,15 +5924,24 @@ class RelayDepthContractTests(unittest.TestCase):
 
     def test_padded_rows_are_handled(self):
         import numpy as np
-        width, height, step = 6, 4, 16          # 4 bytes of row padding
-        rows = np.zeros((height, step), dtype=np.uint8)
-        rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
+        width, height, step = 6, 4, 16
+        depth = np.arange(width * height, dtype=np.uint16).reshape(height, width)
+        rows = np.full((height, step), 0xff, dtype=np.uint8)
+        rows[:, :width * 2] = depth.view(np.uint8)
         msg = FakeMsg()
         msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
-        out = self.relay._encode_image(msg, "waist_front_d415_depth")
-        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
-        self.assertEqual(payload.size, 640 * 480)
-        self.assertLess(int(payload.max()), width * height)
+        msg.encoding = "16UC1"
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        expected = device.a3_cameras.depth_to_contract(depth).ravel()
+        frames = {
+            "relay": self.relay._encode_image(msg, "waist_front_d415_depth"),
+            "driver": nodes._encode_depth(msg),
+        }
+        for name, out in frames.items():
+            with self.subTest(encoder=name):
+                self.assertIsNotNone(out)
+                payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+                np.testing.assert_array_equal(payload, expected)
 
 
 if __name__ == "__main__":

@@ -77,3 +77,62 @@ Notes on health, counters, and preview settings:
 
 Open items to check on the robot: native resolutions (see `source_sizes.json`)
 and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
+
+## PICO 双臂遥操
+
+`teleop_control` 是 A3 Ultra Driver 的遥操卡。在同一台 Motus 上位机上
+运行 PICO 和 A3 Driver，在测试画布连接
+`teleop_device → teleop_control`。启动后可在控制卡的「查看数据流」查看
+`/agibot_a3/teleop_control/state`。`waiting_input` 表示还没收到有效帧，
+`input_clock_mismatch` 表示输入与 Driver 的主机时钟不匹配。
+PICO 头显通过 `/teleop/state` 接收当前会话的提示，依次显示 X+A 确认、松开组合键和双握把接通。
+画布和 `info` 的 `estop_feedback` 显示急停反馈状态与接收年龄。反馈缺失或达到 500 毫秒时，
+卡片拒绝下发双臂指令。
+
+`a3_teaching` 是独立示教卡，复用同一个 `teleop_control` 实例，可在示教工作台管理录制和复现。
+
+如果 Motus 和 PICO 服务在 ADU，而头显网络只能访问 HDU，需要通过现场已配置的 HDU `15743`
+转发访问 ADU 的 PICO 配对服务。将 `PICO_PUBLIC_HOST` 设为头显实际可访问的入口，使用其
+`https://<入口地址>:15743/onboarding` 打开配对页。Motus 画布使用 `15678`，PICO Driver 的
+`15742` 是上位机内部接口。
+
+AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前由现场人员按智元手册处理
+`motion_player` 并确认已释放该通道，因为停用它会影响原厂动作播放。
+卡片会核对 DDS 发布者、运控状态和反馈，现场配置仍由操作人员管理。
+[AimDK v3.2 关节示例](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/06-second_develop_quick_start)
+· [AimDK v3.2 运动控制](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control)
+
+启动画布后先松开两只 Grip，长按左 X 与右 A 一秒确认。松开按键后再同时
+握紧 Grip。首次下发采用当时实测的 14 个关节角度，后续用 A3 URDF 求解左右腕目标。
+按键交互参照 [G1 双臂遥操流程](../../unitree/g1/motion/README.md#使用)。模型在躯干坐标系解腕部位姿，
+头显朝向用于建立手柄前向基准。试跑时腕部平移按 0.5 倍映射，每次接通
+最多平移 12 cm、旋转 0.35 rad，关节指令限速 0.45 rad/s。
+
+松开任意一侧 Grip、输入或反馈失效、急停、IK 不收敛或命令错过时限时，
+停止发送控制帧。普通松手后双手松开再握紧即可，以当时实测姿态重新起步。
+失效或重连后需要重新用 X+A 确认。左 Y 与右 B 可结束本轮并取消确认。
+画布状态里的 `motion.active` 显示是否正在发帧，`motion.reason` 与
+`motion.robot_interlock` 可用于定位等待、失效和命令通道冲突。
+
+离线检查覆盖双臂求解、运动限幅、输入断流和停止下发。现场还需实测
+左右方向、机械间隙、持续发帧间隔和松手后的本体反应。
+
+### 录制与复现双臂轨迹
+
+1. 启动 `teleop_control` 后执行 `record_start`。按实时遥操流程确认并双握 Grip，
+   卡片按成功下发的顺序记录两侧 14 个关节目标，每段最多 30 秒。
+2. 执行 `record_stop` 保存轨迹。松开 Grip、跟踪丢失或运控异常时，当前段会结束。
+   执行 `stop` 会先停止下发并释放双臂，再保存尚未落盘的轨迹。`record_stop`
+   可以重试失败的保存。`recordings` 返回可选文件名，`inspect` 查看文件的时长和起始关节角。
+3. 复现前执行 `stop` 结束实时遥操，清空手臂活动范围。将机器人置于录制起点附近，
+   在卡片执行 `play` 并填写 `filename`。每关节偏离起点超过 0.05 rad 时会拒绝复现。
+   卡片以不超过 0.1 rad/s 的速度接入首帧，然后按录制顺序下发关节目标，调度延迟时不快进补发。
+   录制和复现的单关节偏移上限都是 0.4 rad，复现也会核对相对于当前实测起点的偏移。
+   复现可在头显断开时运行，点击卡片的 `stop` 可中断本轮。
+
+轨迹默认保存在 `/opt/phanthy-motus/data/agibot-a3/recordings`。文件包含 URDF
+摘要和关节顺序，只能由匹配的 A3 模型复现。轨迹范围仅包含双臂关节，夹爪、头部、腰部
+和底盘没有录制数据。实时遥操与复现共用急停、反馈时效、关节限位和控制权检查。
+状态流中的 `motion.recording` 和 `motion.replay` 用于查看采样与复现进度。
+`play` 返回 `action_id`，Agent Core 会等待复现结束、主动取消或故障中止的完成通知。
+`info.last_action` 可查询最近一次复现的状态和结果。

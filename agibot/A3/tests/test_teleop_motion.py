@@ -1,0 +1,402 @@
+"""离线覆盖 A3 控制时序与实际 URDF 求解。"""
+
+import importlib.util
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+
+DRIVER_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DRIVER_DIR))
+sys.path.insert(0, str(DRIVER_DIR.parents[1]))
+
+from teleop_motion import ArmFollower, MAX_JOINT_RATE  # noqa: E402
+
+
+NAMES = {side: tuple(f"{side}_{index}" for index in range(7)) for side in ("left", "right")}
+IDENTITY = [0., 0., 0., 1.]
+
+
+class Robot:
+    def __init__(self):
+        self.messages = []
+        self.failure = None
+        self.guard = None
+        self.feedback = {side: (0.,) * 7 for side in NAMES}
+        self.claimed = False
+
+    def claim_teleop_arms(self):
+        if self.claimed:
+            raise RuntimeError("already_owned")
+        self.claimed = True
+
+    def release_teleop_arms(self):
+        self.claimed = False
+
+    def teleop_guard(self):
+        return self.guard
+
+    def teleop_joint_feedback(self):
+        return self.feedback
+
+    def publish_teleop_arms(self, positions):
+        if self.failure:
+            raise ValueError(self.failure)
+        self.messages.append(positions)
+
+
+class Chain:
+    def __init__(self):
+        self.on_inverse = None
+
+    def forward(self, joints):
+        return joints
+
+    def inverse(self, target, seed):
+        if self.on_inverse is not None:
+            self.on_inverse()
+        return target
+
+
+class ArmFollowerTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 1_000_000_000
+        self.sequence = 0
+        self.robot = Robot()
+        self.chains = {side: Chain() for side in NAMES}
+        model = SimpleNamespace(
+            chains=self.chains, alignment=lambda orientation: None,
+            target=lambda origin, delta, alignment: (origin[0] + delta.position[0], *origin[1:]),
+        )
+        self.follower = ArmFollower(model, NAMES, self.robot, clock=lambda: self.now)
+        self.follower.update_guard()
+
+    def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
+              finish=False, period_ns=10_000_000, solve=True):
+        self.now += period_ns
+        self.sequence += 1
+        frame = {
+            "connection_epoch": epoch, "space_epoch": 1, "sequence": self.sequence,
+            "received_monotonic_ns": self.now,
+            "head_reference": {"tracked": True, "orientation_xyzw": IDENTITY},
+            "left": {"tracked": tracked, "grip": left, "position": [offset, 0., 0.],
+                     "orientation_xyzw": IDENTITY},
+            "right": {"tracked": True, "grip": right, "position": [0., 0., 0.],
+                      "orientation_xyzw": IDENTITY},
+        }
+        for side, ok, end in (("left", "x", "y"), ("right", "a", "b")):
+            frame[side]["controls"] = {"buttons": {
+                ok: {"available": True, "pressed": confirm},
+                end: {"available": True, "pressed": finish},
+            }}
+        self.follower.observe(frame)
+        if solve:
+            self.follower._solve_latest()
+        self.follower.tick()
+
+    def engage(self, *, epoch=1):
+        for _ in range(11):
+            self.frame(0., 0., epoch=epoch, confirm=True, period_ns=100_000_000)
+        self.follower.update_guard()
+        self.frame(0., 0., epoch=epoch)
+        self.frame(1., 1., epoch=epoch)
+
+    def test_follow_starts_at_measured_joints_and_limits_each_step(self):
+        self.frame(1., 1.)
+        self.assertEqual(self.robot.messages, [])
+        self.assertFalse(self.robot.claimed)
+        self.engage()
+        self.assertTrue(self.robot.claimed)
+        first, = self.robot.messages
+        self.assertEqual(list(first), [*NAMES["left"], *NAMES["right"]])
+        self.assertTrue(all(value == 0. for value in first.values()))
+        self.frame(1., 1., offset=0.1)
+        moved = self.robot.messages[-1]
+        self.assertLessEqual(moved["left_0"], MAX_JOINT_RATE * 0.01)
+        self.assertGreater(moved["left_0"], 0.)
+        self.assertEqual(moved["right_0"], 0.)
+
+    def test_release_or_reconnect_requires_both_grips_to_be_released(self):
+        self.engage()
+        self.frame(0., 1.)
+        self.assertFalse(self.robot.claimed)
+        self.frame(1., 1.)
+        self.frame(1., 1., epoch=2)
+        self.assertEqual(len(self.robot.messages), 1)
+        self.frame(0., 0., epoch=2)
+        self.frame(1., 1., epoch=2)
+        self.assertEqual(len(self.robot.messages), 1)
+        self.engage(epoch=2)
+        self.assertEqual(len(self.robot.messages), 2)
+        self.frame(1., 1., epoch=2, tracked=False)
+        self.assertEqual(len(self.robot.messages), 2)
+
+    def test_frame_timeout_and_missed_command_deadline_stop_output(self):
+        self.engage()
+        self.now += 31_000_000
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
+        self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], 31.)
+        self.engage()
+        self.now += 160_000_000
+        self.follower.update_guard()
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "input_timeout")
+        self.assertEqual(len(self.robot.messages), 2)
+
+    def test_pending_ik_does_not_block_timed_output_or_move_from_the_last_pose(self):
+        self.engage()
+        first = self.robot.messages[-1]
+        self.frame(1., 1., offset=.1, solve=False)
+        entered, release = threading.Event(), threading.Event()
+
+        def wait_for_release():
+            entered.set()
+            release.wait(2)
+
+        self.chains["left"].on_inverse = wait_for_release
+        worker = threading.Thread(target=self.follower._solve_latest)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            for _ in range(4):
+                self.frame(1., 1., offset=.2, solve=False)
+            self.assertEqual(self.robot.messages, [first] * 6)
+            self.assertTrue(self.follower.status()["active"])
+        finally:
+            release.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.frame(1., 1., offset=.2, solve=False)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+        self.assertLessEqual(self.robot.messages[-1]["left_0"], MAX_JOINT_RATE * .01)
+        self.frame(0., 1., solve=False)
+        self.assertFalse(self.robot.claimed)
+        self.assertFalse(self.follower.status()["active"])
+
+    def test_fresh_controller_frames_cannot_keep_an_expired_solution_active(self):
+        self.engage()
+        for _ in range(15):
+            self.frame(1., 1., offset=.1, solve=False)
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertFalse(self.follower.status()["active"])
+        self.assertFalse(self.robot.claimed)
+
+    def test_motion_rejects_foreign_writer_and_active_estop(self):
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        self.follower.update_guard()
+        self.engage()
+        self.assertEqual(self.robot.messages, [])
+        self.robot.guard = None
+        self.robot.failure = "emergency_stop_active"
+        self.follower.update_guard()
+        self.engage()
+        self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
+        self.assertEqual(self.robot.messages, [])
+
+    def test_lost_input_during_ik_cancels_the_in_flight_target(self):
+        self.chains["left"].on_inverse = self.follower.invalidate_input
+        self.engage()
+        self.assertEqual(self.follower.status()["reason"], "invalid_input")
+        self.assertEqual(self.robot.messages, [])
+
+    def test_confirmation_requires_fresh_inputs_and_y_b_ends_session(self):
+        self.frame(0., 0., confirm=True)
+        self.frame(0., 0., confirm=True, period_ns=1_010_000_000)
+        self.follower.update_guard()
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertEqual(self.robot.messages, [])
+        self.engage()
+        self.frame(1., 1., finish=True)
+        self.assertEqual(self.follower.status()["reason"], "operator_finished")
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertEqual(len(self.robot.messages), 1)
+
+    def test_recording_keeps_only_successful_commands_in_the_same_grip_segment(self):
+        self.follower.record_start()
+        self.frame(1., 1.)
+        self.assertEqual(self.follower.status()["recording"]["frames"], 0)
+        self.engage()
+        self.frame(1., 1., offset=0.1)
+        expected = [tuple(command.values()) for command in self.robot.messages]
+        self.frame(1., 0.)
+        self.assertFalse(self.follower.status()["recording"]["active"])
+        self.engage()
+        capture = self.follower.take_recording()
+        self.assertEqual(capture.reason, "grip_released")
+        self.assertEqual(capture.frames, list(zip((0, 10_000_000), expected)))
+        self.assertGreater(len(self.robot.messages), len(capture.frames))
+
+    def test_replay_ramps_to_first_pose_and_preserves_the_saved_frame_order(self):
+        self.robot.feedback["left"] = (0.002, 0., 0., 0., 0., 0., 0.)
+        first = (0.,) * 14
+        last = (0.004, *first[1:])
+        self.follower.prepare_replay("a3-test.json", [(0, first), (20_000_000, first), (30_000_000, last)])
+        for expected, index in ((0.001, 0), (0., 1), (0., 1), (0., 2), (0.004, 3)):
+            self.now += 10_000_000
+            self.follower.tick()
+            self.assertAlmostEqual(self.robot.messages[-1]["left_0"], expected)
+            self.assertEqual(self.follower.status()["replay"]["frame"], index)
+        self.assertEqual(self.follower.status()["reason"], "settling")
+        self.now += 10_000_000
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "replay_completed")
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 5)
+
+    def test_replay_rejects_a_distant_start_and_aborts_on_estop(self):
+        first = (0.,) * 14
+        frames = [(0, first), (10_000_000, first)]
+        self.robot.feedback["left"] = (0.1, *first[1:7])
+        with self.assertRaisesRegex(ValueError, "replay_start_pose_mismatch"):
+            self.follower.prepare_replay("a3-test.json", frames)
+        self.assertFalse(self.robot.messages)
+        self.robot.feedback["left"] = first[:7]
+        self.follower.prepare_replay("a3-test.json", frames)
+        self.follower.tick()
+        self.robot.failure = "emergency_stop_active"
+        self.now += 10_000_000
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 1)
+
+    def test_replay_checks_excursion_against_current_start_position(self):
+        self.robot.feedback["left"] = (-0.02, 0., 0., 0., 0., 0., 0.)
+        frames = [(index * 10_000_000, (index * 0.004,) + (0.,) * 13) for index in range(101)]
+        with self.assertRaisesRegex(ValueError, "replay_joint_excursion"):
+            self.follower.prepare_replay("a3-test.json", frames)
+        self.assertFalse(self.robot.messages)
+
+
+class RobotArmSafetyTest(unittest.TestCase):
+    def setUp(self):
+        from device import A3Nodes, ARM_JOINTS
+
+        self.nodes = A3Nodes.__new__(A3Nodes)
+        self.nodes.rpc = Mock()
+        self.nodes.rpc.get_action.return_value = {
+            "info": {"current_action": "MotionControlAction_MOTION",
+                     "status": "MotionControlActionStatus_RUNNING"},
+        }
+        self.nodes.robot = Mock()
+        self.nodes.robot.get_name.return_value = "a3_driver"
+        self.nodes.robot.get_namespace.return_value = "/"
+        self.nodes.arm_command_pub = Mock()
+        self.nodes.arm_command_pub.get_subscription_count.return_value = 2
+        owner = SimpleNamespace(node_name="a3_driver", node_namespace="/")
+        motion = SimpleNamespace(node_name="motion_control", node_namespace="/")
+        self.nodes.robot.get_publishers_info_by_topic.return_value = [owner]
+        self.nodes.robot.get_subscriptions_info_by_topic.return_value = [owner, motion]
+        self.nodes.lock = threading.RLock()
+        self.nodes._publish_joint_command = Mock()
+        self.command = {name: 0. for names in ARM_JOINTS.values() for name in names}
+
+    def test_own_observer_cannot_satisfy_robot_subscription(self):
+        self.assertIsNone(self.nodes.teleop_guard())
+        self.nodes.arm_command_pub.get_subscription_count.return_value = 1
+        self.assertEqual(self.nodes.teleop_guard(), "arm_command_subscriber_missing")
+        self.nodes.robot.get_publishers_info_by_topic.return_value += [
+            SimpleNamespace(node_name="motion_player", node_namespace="/"),
+        ]
+        self.assertEqual(self.nodes.teleop_guard(), "arm_command_channel_not_exclusive")
+
+    def test_publisher_requires_fresh_clear_estop_and_all_arm_joints(self):
+        self.nodes._teleop_emergency = None
+        with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
+            self.nodes.publish_teleop_arms(self.command)
+        self.nodes._teleop_emergency = (time.monotonic_ns(), True)
+        with self.assertRaisesRegex(ValueError, "emergency_stop_active"):
+            self.nodes.publish_teleop_arms(self.command)
+        self.nodes._teleop_emergency = (time.monotonic_ns() - 500_000_000, False)
+        self.assertEqual(self.nodes.teleop_estop_status()["state"], "stale")
+        with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
+            self.nodes.publish_teleop_arms(self.command)
+        self.nodes._teleop_emergency = (time.monotonic_ns(), False)
+        with self.assertRaisesRegex(ValueError, "incomplete_arm_command"):
+            self.nodes.publish_teleop_arms({})
+        self.nodes._publish_joint_command.assert_not_called()
+        self.nodes.publish_teleop_arms(self.command)
+        self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
+
+    def test_decoded_aimdk_estop_gates_arm_commands(self):
+        """用真实急停报文验证从解码到双臂下发的联锁。"""
+        try:
+            from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel
+        except ModuleNotFoundError as exc:
+            if exc.name != "aimdk":
+                raise
+            self.skipTest("需要 A3 镜像中的 AimDK SDK 来验证急停报文")
+
+        self.nodes._pb = {"estop": EmergencyStateChannel}
+        self.nodes._stream_errors = {}
+        clear = EmergencyStateChannel()
+        clear.data.SetInParent()
+        active = EmergencyStateChannel()
+        active.data.active = True
+
+        self.nodes._decode_emergency(SimpleNamespace(data=active.SerializeToString()))
+        with self.assertRaisesRegex(ValueError, "emergency_stop_active"):
+            self.nodes.publish_teleop_arms(self.command)
+        self.nodes._publish_joint_command.assert_not_called()
+
+        self.nodes._decode_emergency(SimpleNamespace(data=clear.SerializeToString()))
+        self.nodes.publish_teleop_arms(self.command)
+        self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
+
+        for payload in (EmergencyStateChannel().SerializeToString(), b"\xff"):
+            with self.subTest(payload=payload):
+                self.nodes._decode_emergency(SimpleNamespace(data=clear.SerializeToString()))
+                self.nodes._decode_emergency(SimpleNamespace(data=payload))
+                with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
+                    self.nodes.publish_teleop_arms(self.command)
+                self.nodes._publish_joint_command.assert_called_once()
+
+
+@unittest.skipUnless(importlib.util.find_spec("numpy"), "需要 A3 镜像中的 NumPy")
+class A3KinematicsTest(unittest.TestCase):
+    def test_urdf_solves_position_and_orientation_for_both_arms(self):
+        import numpy as np
+
+        from device import ARM_JOINTS, ARM_JOINT_LIMITS, _joint_limit
+        from teleop_kinematics import DualArmKinematics, _rotation_error
+
+        limits = {name: _joint_limit(name, ARM_JOINT_LIMITS)
+                  for names in ARM_JOINTS.values() for name in names}
+        model = DualArmKinematics(DRIVER_DIR / "resource" / "a3_ultra.urdf", ARM_JOINTS, limits)
+        for side, chain in model.chains.items():
+            with self.subTest(side=side):
+                roll = 0.3 if side == "left" else -0.3
+                seed = (0.1, roll, 0.05, 0.5, 0., -0.1, 0.1)
+                target = chain.forward((0.155, roll + 0.02, 0.04, 0.53, 0., -0.1, 0.13))
+                solution = chain.inverse(target, seed)
+                position, rotation = chain.forward(solution)
+                self.assertLessEqual(np.linalg.norm(target[0] - position), 0.004)
+                self.assertLessEqual(np.linalg.norm(_rotation_error(target[1], rotation)), 0.025)
+                self.assertTrue(all(lo <= angle <= hi for angle, lo, hi in
+                                    zip(solution, chain.lower, chain.upper)))
+
+    def test_forward_alignment_uses_pico_heading(self):
+        import numpy as np
+
+        from teleop_kinematics import DualArmKinematics
+        from teleop_motion import Pose
+
+        quarter_turn = (0., 0., 2 ** -0.5, 2 ** -0.5)
+        aligned = DualArmKinematics.alignment(quarter_turn)
+        origin = (np.zeros(3), np.eye(3))
+        position, orientation = DualArmKinematics.target(
+            origin, Pose((0., 0.1, 0.), tuple(IDENTITY)), aligned,
+        )
+        np.testing.assert_allclose(position, (0.05, 0., 0.), atol=1e-9)
+        np.testing.assert_allclose(orientation, np.eye(3), atol=1e-9)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,8 @@ import os
 import queue
 import threading
 
+from common.teleop_contract import STATE_TOPIC
+
 
 def _type_name(msg_type):
     package = msg_type.__module__.split(".")[0]
@@ -322,6 +324,8 @@ def _run(messages, profile, domain, lane):
     # Sensor consumers request BEST_EFFORT. Publishing BEST_EFFORT avoids a
     # reliable writer retaining large camera/point-cloud samples indefinitely.
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    # 头显对 /teleop/state 使用 RELIABLE；只对这个小消息话题调整可靠性。
+    pico_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
     try:
         while rclpy.ok():
             try:
@@ -347,7 +351,7 @@ def _run(messages, profile, domain, lane):
                 continue
             pub = pubs.get(topic)
             if pub is None:
-                pub = node.create_publisher(msg_type, topic, qos)
+                pub = node.create_publisher(msg_type, topic, pico_qos if topic == STATE_TOPIC else qos)
                 pubs[topic] = pub
                 print(f"[dds-bridge] publisher created topic={topic} type={type_name}", flush=True)
             pub.publish(msg)

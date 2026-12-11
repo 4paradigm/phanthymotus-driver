@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agibot.A3 import jazzy_relay
 
@@ -48,17 +48,22 @@ class JazzyRelayPreflightTests(unittest.TestCase):
                 orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))))
         qos = object()
         calls = {}
+        logsafe = Mock()
+
+        def init_ros():
+            logsafe.install.assert_called_once_with()
 
         def subscribe(msg_type, topic, callback, profile):
             calls.update(topic=topic, profile=profile)
             callback(msg)
 
         node = SimpleNamespace(create_subscription=subscribe, destroy_node=lambda: None)
-        rclpy = SimpleNamespace(init=lambda: None, create_node=lambda _: node,
+        rclpy = SimpleNamespace(init=init_ros, create_node=lambda _: node,
                                 spin=lambda _: None, try_shutdown=lambda: None)
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), patch.dict(sys.modules, {
-                "rclpy": rclpy, "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=qos),
-                "nav_msgs.msg": SimpleNamespace(Odometry=object)}):
+        ros_modules = {"rclpy": rclpy, "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=qos),
+                       "nav_msgs.msg": SimpleNamespace(Odometry=object)}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
+                patch.object(jazzy_relay, "logsafe", logsafe), patch.dict(sys.modules, ros_modules):
             path = Path(folder) / "localization.json"
             jazzy_relay._relay_localization("/vendor/dds.xml", "host:11811", path)
             self.assertEqual(calls, {"topic": "/slam/localization/odometry", "profile": qos})

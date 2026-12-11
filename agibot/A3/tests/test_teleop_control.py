@@ -1,0 +1,455 @@
+"""用 PICO 的实际消息格式验证入站校验和遥操会话释放。"""
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+DRIVER_DIR = Path(__file__).resolve().parents[1]
+for path in (DRIVER_DIR.parents[1], DRIVER_DIR):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from common.teleop_contract import (
+    COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC, STATE_TOPIC, TRACKING_FRAME, validate_feedback,
+)
+from common.vendor_runtime import DriverBundle
+from teleop_control import TeleopControlPlugin
+from teleop_motion import INPUT_AGE_NS
+from teleop_trajectory import Capture, TrajectoryStore
+
+
+class TeleopControlTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 200_000_000
+        self.sequence = 0
+        self.core = Mock()
+        self.pico_publisher = Mock()
+        self.feedback_sent = Event()
+        self.pico_publisher.publish.side_effect = lambda _message: self.feedback_sent.set()
+        self.core.create_publisher.side_effect = lambda _type, topic, _qos: (
+            self.pico_publisher if topic == STATE_TOPIC else self.core.create_publisher.return_value
+        )
+        self.motion = Mock()
+        self.motion.status.return_value = {"active": False, "reason": "waiting_baseline_confirmation"}
+        self.motion.take_recording.return_value = None
+        self.factory = Mock(return_value=self.motion)
+        self.notified = Event()
+        self.notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = TrajectoryStore(
+            directory.name, DRIVER_DIR / "resource" / "a3_ultra.urdf",
+            {"left": (-1., 1.), "right": (-1., 1.)},
+            max_gap_ns=30_000_000, max_step=0.004500001,
+        )
+        self.plugin = TeleopControlPlugin(
+            self.core, SimpleNamespace, "a3_test", motion_factory=self.factory,
+            trajectory_store=self.store, clock_ns=lambda: self.now, clock_id="local-boot", notify=self.notify,
+        )
+        self.addCleanup(self.plugin.stop)
+        self.bundle = DriverBundle({"teleop_control": self.plugin})
+
+    def dispatch(self, action, **kwargs):
+        return self.bundle.dispatch("teleop_control", {"action": action, **kwargs})
+
+    def connect(self):
+        return self.dispatch("start", input_topic=COMMAND_TOPIC)
+
+    def send(self, *, callback=None, **changes):
+        self.sequence += 1
+        self.now += 1
+        pose = {"tracked": True, "position": [0.0] * 3, "orientation_xyzw": [0., 0., 0., 1.]}
+        frame = {
+            "schema": COMMAND_SCHEMA, "kind": "input", "instance_id": "pico",
+            "device_id": "测试头显", "connection_epoch": 1, "space_epoch": 1,
+            "sequence": self.sequence, "received_monotonic_ns": self.now,
+            "source_monotonic_ns": self.sequence, "clock_id": "local-boot",
+            "tracking_frame": TRACKING_FRAME, "head_reference": pose,
+            "left": {**pose, "grip": 0.0, "trigger": 0.0},
+            "right": {**pose, "grip": 0.0, "trigger": 0.0},
+        }
+        frame.update(changes)
+        if callback is None:
+            callback = self.core.create_subscription.call_args.args[2]
+        callback(SimpleNamespace(data=json.dumps(frame)))
+        return self.dispatch("info")
+
+    def test_canvas_start_requires_connection_and_creates_motion(self):
+        self.bundle.start_all()
+        self.factory.assert_not_called()
+        card, = self.bundle.get_all_tools()
+        self.assertEqual(card["type"], "actuator")
+        self.assertEqual(card["name"], self.plugin.PREFIX)
+        self.assertEqual(card["topic_in"][0]["format"], COMMAND_FORMAT)
+        self.assertEqual(card["topic_out"][0]["topic"], "/a3_test/teleop_control/state")
+        self.assertIsNone(self.dispatch("unknown_action"))
+        self.assertEqual(self.dispatch("start")["state"], "error")
+        started = self.connect()
+        self.assertEqual(started["state"], "ready")
+        self.assertEqual(started["reason"], "waiting_input")
+        self.assertFalse(started["motion"]["active"])
+        self.assertEqual(started["topic_out"], card["topic_out"])
+        self.assertEqual(self.dispatch("info")["state"], "running")
+        self.motion.start.assert_called_once()
+        self.send()
+        self.motion.observe.assert_called_once()
+        self.assertEqual(self.dispatch("stop")["state"], "idle")
+        self.motion.stop.assert_called_once()
+        self.core.destroy_subscription.assert_called_once()
+
+    def feedback(self):
+        self.assertTrue(self.feedback_sent.wait(1))
+        envelope = json.loads(self.pico_publisher.publish.call_args.args[0].data)
+        return validate_feedback(envelope, instance_id="pico", clock_id="local-boot", now_ns=self.now)
+
+    def test_pico_feedback_maps_a3_stages_and_preserves_session_identity(self):
+        self.connect()
+        self.send()
+        first = self.feedback()
+        self.assertEqual((first["state"], first["reason"]), ("ready", "waiting_baseline_confirmation"))
+        self.assertEqual((first["connection_epoch"], first["space_epoch"], first["source_sequence"]), (1, 1, 1))
+        self.assertTrue(first["available"])
+        for reason, label in (("release_confirmation_buttons", "release_buttons_then_regrip"),
+                              ("grip_to_start", "regrip_required")):
+            self.motion.status.return_value = {"active": False, "reason": reason}
+            self.feedback_sent.clear()
+            self.assertEqual(self.feedback()["reason"], label)
+
+        self.dispatch("stop")
+        stopped = self.feedback()
+        self.assertFalse(stopped["available"])
+        self.connect()
+        self.feedback_sent.clear()
+        self.send()
+        resumed = self.feedback()
+        self.assertEqual(resumed["server_epoch"], first["server_epoch"])
+        self.assertGreater(resumed["sequence"], stopped["sequence"])
+
+    def test_pico_reports_estop_fault_and_expires_old_input(self):
+        self.plugin._estop_status = lambda: {"state": "stale", "age_ms": 501}
+        self.connect()
+        self.send()
+        blocked = self.feedback()
+        self.assertEqual((blocked["state"], blocked["reason"]), ("fault", "estop_feedback_stale"))
+        self.assertEqual(self.dispatch("info")["estop_feedback"]["age_ms"], 501)
+        self.now += INPUT_AGE_NS
+        self.feedback_sent.clear()
+        self.assertFalse(self.feedback()["available"])
+
+    def test_invalid_clock_source_or_sequence_stops_motion_admission(self):
+        self.connect()
+        self.assertEqual(self.send()["reason"], "waiting_baseline_confirmation")
+        for changes, reason in (
+            ({"clock_id": "other-host"}, "input_clock_mismatch"),
+            ({"device_id": "其他头显"}, "input_source_changed"),
+            ({"sequence": 1}, "input_out_of_order"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.send(**changes)["reason"], reason)
+        self.motion.observe.assert_called_once()
+        self.assertEqual(self.motion.invalidate_input.call_count, 3)
+
+    def test_expired_input_and_previous_session_callback_are_discarded(self):
+        self.connect()
+        old_callback = self.core.create_subscription.call_args.args[2]
+        self.send()
+        self.now += INPUT_AGE_NS + 2
+        self.assertEqual(self.dispatch("info")["reason"], "input_timeout")
+        self.assertEqual(self.send(received_monotonic_ns=1)["reason"], "input_stale")
+        self.dispatch("stop")
+        self.connect()
+        self.assertEqual(self.send(callback=old_callback)["reason"], "waiting_input")
+        self.motion.observe.assert_called_once()
+
+    def test_pico_reconnect_accepts_reset_space_and_sequence_but_rejects_old_frames(self):
+        self.connect()
+        self.assertEqual(self.send(connection_epoch=1, space_epoch=5, sequence=100)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=0, sequence=0)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=1, space_epoch=6, sequence=101)["reason"],
+                         "input_epoch_outdated")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=1, sequence=1)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=0, sequence=2)["reason"],
+                         "input_epoch_outdated")
+        self.assertEqual(self.motion.observe.call_count, 3)
+
+    def test_losing_status_publisher_stops_motion(self):
+        stopped = Event()
+        self.motion.stop.side_effect = lambda **_: stopped.set()
+        self.core.create_publisher.return_value.publish.side_effect = RuntimeError("DDS 写入失败")
+        self.connect()
+        self.assertTrue(stopped.wait(1))
+        self.motion.stop.assert_called_once_with(reason="status_publish_failed")
+        self.assertEqual(self.dispatch("info")["reason"], "status_publish_failed")
+
+    def test_record_and_replay_use_persistent_files_and_exclude_live_motion(self):
+        self.assertEqual(self.dispatch("record_start")["error"], "start_teleop_before_recording")
+        self.connect()
+        capture = Capture()
+        self.motion.record_start.return_value = capture.status()
+        self.assertTrue(self.dispatch("record_start")["recording"]["active"])
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, -0.003))
+        capture.finish("grip_released")
+        self.motion.take_recording.side_effect = [capture, None, None]
+        saved = self.dispatch("record_stop")
+        self.assertTrue(saved["complete"])
+        self.assertEqual(self.dispatch("recordings")["recordings"], [capture.filename])
+        self.assertEqual(self.dispatch("inspect", filename=capture.filename)["start_joints_rad"],
+                         {"left": 0., "right": 0.})
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "stop_teleop_before_replay")
+        self.dispatch("stop")
+
+        replay = Mock()
+        replay.status.return_value = {"active": False, "reason": "moving_to_start", "replay": {"active": True}}
+        replay.take_recording.return_value = None
+        cancelled = Event()
+        replay.wait_replay.side_effect = cancelled.wait
+
+        def stop_replay():
+            replay.status.return_value = {"active": False, "reason": "stopped",
+                                          "replay": {"active": False, "frame": 0}}
+            cancelled.set()
+
+        replay.stop.side_effect = stop_replay
+        self.factory.return_value = replay
+        accepted = self.dispatch("play", filename=capture.filename)
+        self.assertEqual(accepted["state"], "running")
+        self.bundle.action_response_sent(accepted["action_id"])
+        self.core.create_subscription.assert_called_once()
+        replay.prepare_replay.assert_called_once_with(capture.filename, [(0, (0., 0.)), (10_000_000, (0.003, -0.003))])
+        self.assertEqual(self.connect()["error"], "replay_active")
+        self.assertEqual(self.dispatch("stop")["state"], "idle")
+        replay.stop.assert_called_once()
+        self.assertTrue(self.notified.wait(1))
+        self.notify.assert_called_once_with(accepted["action_id"], "cancelled",
+            {"filename": capture.filename, "frames": 0, "reason": "stopped"}, "teleop_control", retries=2)
+
+    def test_replay_reports_completed_or_error_after_mcp_admission(self):
+        card, = self.bundle.get_all_tools()
+        self.assertEqual(card["inputSchema"]["x-completion"]["actions"], ["play"])
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        action_ids = set()
+        for reason, expected in (("replay_completed", "completed"), ("emergency_stop_active", "error")):
+            with self.subTest(reason=reason):
+                self.notified.clear()
+                self.notify.reset_mock()
+                replay = Mock()
+                replay.take_recording.return_value = None
+                replay.status.return_value = {"active": False, "reason": reason,
+                                              "replay": {"active": False, "frame": 2}}
+                self.factory.return_value = replay
+                motion_finished = Event()
+
+                def finish(_):
+                    motion_finished.set()
+                    return True
+
+                replay.wait_replay.side_effect = finish
+                result = self.dispatch("play", filename=capture.filename)
+                self.assertEqual(result["status"], "running")
+                action_id = result["action_id"]
+                self.assertNotIn(action_id, action_ids)
+                action_ids.add(action_id)
+                self.assertTrue(motion_finished.wait(1))
+                self.notify.assert_not_called()
+                self.bundle.action_response_sent(action_id)
+                self.assertTrue(self.notified.wait(1))
+                self.notify.assert_called_once_with(action_id, expected,
+                    {"filename": capture.filename, "frames": 2, "reason": reason}, "teleop_control", retries=2)
+                self.assertEqual(self.dispatch("info")["last_action"]["status"], expected)
+
+    def test_failed_save_can_be_retried_and_modified_files_cannot_play(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.motion.take_recording.side_effect = [capture, None, None]
+        with patch.object(self.store, "save", side_effect=OSError("disk unavailable")):
+            self.assertEqual(self.dispatch("record_stop")["state"], "error")
+        saved = self.dispatch("record_stop")
+        self.assertTrue(saved["complete"])
+        self.dispatch("stop")
+        path = self.store.directory / capture.filename
+        payload = json.loads(path.read_text())
+        payload["frames"][1][1][0] = 0.004
+        path.write_text(json.dumps(payload))
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_checksum_mismatch")
+        self.assertEqual(self.dispatch("play", filename="../other.json")["error"], "invalid_trajectory_filename")
+        self.factory.assert_called_once()
+
+    def test_stop_releases_lifecycle_lock_before_saving_with_concurrent_record_start(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        self.motion.take_recording.side_effect = [capture, None]
+        saving, release_save, record_requested = Event(), Event(), Event()
+        save = self.store.save
+        results = {}
+
+        def stalled_save(recording):
+            saving.set()
+            if not release_save.wait(2):
+                raise RuntimeError("save_test_timeout")
+            return save(recording)
+
+        def request_recording():
+            record_requested.set()
+            results["record_start"] = self.dispatch("record_start")
+
+        stop = Thread(target=lambda: results.update(stop=self.dispatch("stop")), daemon=True)
+        record = Thread(target=request_recording, daemon=True)
+        with patch.object(self.store, "save", side_effect=stalled_save):
+            stop.start()
+            try:
+                self.assertTrue(saving.wait(1))
+                self.motion.stop.assert_called_once()
+                lifecycle_lock = self.plugin._lifecycle_lock
+                self.assertTrue(lifecycle_lock.acquire(blocking=False), "保存期间仍持有生命周期锁")
+                lifecycle_lock.release()
+                record.start()
+                self.assertTrue(record_requested.wait(1))
+            finally:
+                release_save.set()
+                stop.join(2)
+                if record.ident is not None:
+                    record.join(2)
+        self.assertFalse(stop.is_alive())
+        self.assertFalse(record.is_alive())
+        self.assertEqual(results["stop"]["state"], "idle")
+        self.assertTrue(results["stop"]["last_recording"]["complete"])
+        self.assertEqual(results["record_start"]["error"], "start_teleop_before_recording")
+
+    def test_stop_during_file_load_prevents_replay_from_starting(self):
+        loading, proceed = Event(), Event()
+
+        def load(_):
+            loading.set()
+            if not proceed.wait(2):
+                raise RuntimeError("file_load_test_timeout")
+            return [(0, (0., 0.)), (10_000_000, (0.001, 0.))]
+
+        result = []
+        with patch.object(self.store, "load", side_effect=load):
+            runner = Thread(target=lambda: result.append(self.dispatch("play", filename="sample")))
+            runner.start()
+            try:
+                self.assertTrue(loading.wait(1))
+                self.assertEqual(self.dispatch("stop")["state"], "idle")
+            finally:
+                proceed.set()
+                runner.join(2)
+        self.assertEqual(result[0]["error"], "motion_changed_during_load")
+        self.motion.start.assert_not_called()
+
+    def test_invalid_recording_is_not_listed_and_does_not_block_next_recording(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.3, 0.))
+        self.motion.take_recording.side_effect = [capture, None]
+        self.assertEqual(self.dispatch("record_stop")["error"], "trajectory_joint_step")
+        self.assertEqual(self.dispatch("recordings")["recordings"], [])
+        self.motion.record_start.return_value = Capture().status()
+        self.assertTrue(self.dispatch("record_start")["recording"]["active"])
+
+    def test_checksummed_file_over_live_excursion_is_rejected_before_motion(self):
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        path = self.store.directory / capture.filename
+        file = json.loads(path.read_text())
+        file.pop("sha256")
+        # 文件摘要、时间戳和单帧步长都合法，但总偏移达到 0.5 rad。
+        file["frames"] = [[index * 10_000_000, [index * 0.004, 0.]] for index in range(126)]
+        file["sha256"] = hashlib.sha256(json.dumps(file, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(file))
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_joint_excursion")
+        self.factory.assert_not_called()
+
+    def test_teaching_card_reuses_control_for_recording_and_confirmed_trial(self):
+        from teaching import teaching_plugin
+
+        self.store.directory /= "recordings"
+        teaching = teaching_plugin(self.plugin, self.store, lambda: None, lambda: (0., 0.))
+        bundle = DriverBundle([self.plugin, teaching])
+
+        def call(action, **args):
+            return bundle.dispatch("a3_teaching", {"action": action, **args})
+
+        self.assertEqual([card["name"] for card in bundle.get_all_tools()],
+                         ["teleop_control", "a3_teaching"])
+        self.assertIn("html", call("ui"))
+        self.assertTrue(call("check")["ready"])
+        self.factory.assert_not_called()
+        draft = call("new")["id"]
+        self.connect()
+        self.send()
+        self.motion.status.return_value = {"active": False, "reason": "grip_to_start"}
+        capture = Capture()
+        self.motion.record_start.return_value = capture.status()
+        self.motion.take_recording.side_effect = [capture, None]
+        self.assertEqual(call("record", draft_id=draft)["recording"]["filename"], capture.filename)
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        save = self.store.save
+        with patch.object(self.store, "save", side_effect=OSError("write failed")) as write:
+            with self.assertRaisesRegex(OSError, "write failed"):
+                call("finish", draft_id=draft)
+            write.side_effect = save
+            self.assertTrue(call("finish", draft_id=draft)["complete"])
+        self.assertEqual(self.dispatch("info")["state"], "idle")
+
+        self.motion.prepare_replay.return_value = (0., 0.)
+        self.motion.wait_replay.return_value = True
+        self.motion.status.return_value = {"active": False, "reason": "replay_completed",
+                                           "replay": {"active": False, "frame": 2}}
+        preview = call("trial", draft_id=draft)
+        self.assertFalse(preview["executed"])
+        self.assertEqual(self.motion.start.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "user_confirmation_required"):
+            call("trial", draft_id=draft, execute=True, preview_id=preview["preview_id"])
+        result = call("trial", draft_id=draft, execute=True, preview_id=preview["preview_id"],
+                      workspace_clear=True, take_control=True)
+        bundle.action_response_sent(result["action_id"])
+        teaching.observer.join(2)
+        self.assertEqual(call("info")["draft"]["trial"]["status"], "completed")
+        saved = call("save", draft_id=draft, name="双臂示范", conditions="工位清空", effect_confirmed=True)
+        self.assertIn("asset_id", saved)
+
+    def test_trajectory_store_rejects_symlink_and_non_regular_files(self):
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        link = self.store.directory / Capture().filename
+        link.symlink_to(self.store.directory / capture.filename)
+        directory = self.store.directory / Capture().filename
+        directory.mkdir()
+        self.assertEqual(self.store.names(), [capture.filename])
+        with self.assertRaises(OSError):
+            self.store.load(link.name)
+        with self.assertRaisesRegex(ValueError, "invalid_trajectory_file"):
+            self.store.load(directory.name)
+
+
+if __name__ == "__main__":
+    unittest.main()
