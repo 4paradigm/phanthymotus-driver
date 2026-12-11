@@ -663,6 +663,7 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
     plugin = DEV.LaserScanPlugin({}, "nvidia_desktop", _Ros2(), slamtec)
 
     tool = plugin.get_tool()
+    assert tool["multiInstance"] is False
     assert [t["format"] for t in tool["topic_out"]] == ["sensor/pointcloud", "data/json"]
     assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan/points"
     assert tool["topic_out"][1]["topic"] == "/nvidia_desktop/state/laser_scan"

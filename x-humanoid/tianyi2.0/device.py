@@ -8004,6 +8004,7 @@ class LaserScanPlugin:
         return {
             "name": "laser_scan",
             "type": "sensor",
+            "multiInstance": False,
             "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 原生平面点云（sensor/pointcloud，base_link z=0）+ 原始测距 JSON（含 motus.scan/1 元数据）",
             "inputSchema": {
                 "type": "object",
