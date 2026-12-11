@@ -2,6 +2,7 @@ ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UBUNTU_PORTS_MIRROR
+ARG PYPI_MIRROR
 ARG PIP_INDEX_URL
 COPY requirements.txt /tmp/q1-navi-requirements.txt
 RUN set -eu; missing=""; \
@@ -17,7 +18,17 @@ RUN set -eu; missing=""; \
       rm -rf /var/lib/apt/lists/*; \
     fi; \
     if ! /usr/bin/python3 -c "import cv2" 2>/dev/null; then \
-      /usr/bin/python3 -m pip install --progress-bar off --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /tmp/q1-navi-requirements.txt; \
+      install_opencv() { \
+        timeout -k 5s 180s /usr/bin/python3 -m pip install \
+          --index-url "$1" --timeout 20 --retries 2 --progress-bar on --no-cache-dir \
+          --only-binary=:all: --no-deps --require-hashes -r /tmp/q1-navi-requirements.txt; \
+      }; \
+      if [ -n "${PIP_INDEX_URL:-}" ]; then \
+        install_opencv "$PIP_INDEX_URL"; \
+      elif ! install_opencv "${PYPI_MIRROR:-https://pypi.org/simple/}"; then \
+        echo "OpenCV install failed on the primary index. Trying the Tsinghua mirror."; \
+        install_opencv https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple; \
+      fi; \
     fi; \
     rm -f /tmp/q1-navi-requirements.txt
 WORKDIR /work

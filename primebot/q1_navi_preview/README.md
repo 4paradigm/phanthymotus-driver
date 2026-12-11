@@ -15,7 +15,7 @@
 
 `vendor/plugins/navi` 和 `vendor/plugins/control_stream` 来自 `4paradigm/phanthymotus` 提交 `fff8bdbb9a3d3cf832d2cf37f35d50f21385c806` 下的 `actucore/plugins`，附带上游 Apache-2.0 许可证。`preview.py` 固定预览话题和消息格式，并通过共享 MCP 运行时提供卡片接口。构建时直接使用这份源码快照。
 
-镜像复用仓库的 `ros-base`。构建补装基础镜像中缺少的 ROS 消息、Fast DDS、NumPy 和 pip。叠加图通过 Headless OpenCV 编码，所用 wheel 固定版本及 ARM64、AMD64 校验值。推理继续由感知卡执行，因此预览镜像无需 GPU 运行环境或模型文件。ARM64 本地构建时可用 `UBUNTU_PORTS_MIRROR` 指定可访问的签名 Ubuntu Ports 镜像，也可用 `PIP_INDEX_URL` 指定 Python 包镜像。Orin 上实测 ARM64 镜像大小约 813 MB，所用 `ros-base` 约 736 MB。MCP 使用本机 `15787`，DDS 使用域 `42` 和 Motus 的回环配置。
+镜像复用仓库的 `ros-base`。构建补装基础镜像中缺少的 ROS 消息、Fast DDS、NumPy 和 pip。叠加图通过 Headless OpenCV 编码，所用 wheel 固定版本及 ARM64、AMD64 校验值。推理继续由感知卡执行，因此预览镜像无需 GPU 运行环境或模型文件。ARM64 本地构建时可用 `UBUNTU_PORTS_MIRROR` 指定可访问的签名 Ubuntu Ports 镜像。`build.sh` 通过 `PYPI_MIRROR` 传入 Python 包镜像，默认使用 PyPI。主镜像安装失败时，自动尝试清华镜像。本地构建可用 `PIP_INDEX_URL` 指定唯一的包索引。每个索引的 OpenCV 安装限时 180 秒，并开启 pip 进度输出。Orin 上实测 ARM64 镜像大小约 813 MB，所用 `ros-base` 约 736 MB。MCP 使用本机 `15787`，DDS 使用域 `42` 和 Motus 的回环配置。
 
 ```sh
 python -m unittest discover -s primebot/q1_navi_preview/tests -v
