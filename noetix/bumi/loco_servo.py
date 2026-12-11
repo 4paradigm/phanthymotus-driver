@@ -427,6 +427,7 @@ class LocoServoPlugin:
                 "Bumi 底盘的连续速度控制：订阅一路 motus.control/1 twist 指令流"
                 f"（6 维，≤{self._expected_hz:g} Hz）驱动底盘。"
                 "普通走动用 loco 的 move，这张卡片是给导航/执行模型用的。"
+                "此卡片仅在 lower_body 模式下可用。"
             ),
             "inputSchema": {
                 "type": "object",

@@ -17,16 +17,8 @@ cards:
   - { name: joints,        type: sensor }
   - { name: joint_state,   type: sensor }
   - { name: imu,           type: sensor }
-  - { name: camera_head_left,  type: sensor }
-  - { name: camera_head_right, type: sensor }
-  - { name: camera_head_rear,  type: sensor }
-  - { name: camera_head_stereo_left, type: sensor }
-  - { name: camera_head_stereo_right, type: sensor }
-  - { name: camera_armpit_right, type: sensor }
-  - { name: camera_chest_rgb,  type: sensor }
-  - { name: camera_chest_depth, type: sensor }
-  - { name: camera_waist_rgb, type: sensor }
-  - { name: camera_waist_depth, type: sensor }
+  # Multi-instance: one card per selected camera stream, with camera_info.
+  - { name: ext_camera,    type: sensor }
   - { name: lidar_cloud,   type: sensor }
   - { name: battery,       type: sensor }
   - { name: estop,         type: sensor }

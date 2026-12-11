@@ -1,0 +1,31 @@
+id: ubtrobot-cruzr-y1-driver
+name: UBTECH Cruzr Y1 Driver
+category: driver
+hardware_provider: ubtrobot
+hardware_model: cruzr_y1
+image_name: ubtrobot-cruzr-y1
+port: 15751
+mcp_url: http://localhost:15751/mcp
+description: 优必选 Cruzr Y1：底盘、双臂、RGB-D 相机、关节、IMU、2D 激光雷达与急停状态
+build_context_extras:
+  - ../../common
+cards:
+  - { name: base_drive, type: actuator }
+  - { name: base_servo, type: actuator }
+  - { name: arm_gesture, type: actuator }
+  - { name: camera, type: sensor }
+  - { name: camera_left, type: sensor }
+  - { name: camera_right, type: sensor }
+  - { name: joints, type: sensor }
+  - { name: imu, type: sensor }
+  - { name: estop, type: sensor }
+  - { name: laser_scan, type: sensor }
+  - { name: loco_state, type: sensor }
+  - { name: battery, type: sensor }
+  - { name: controlled_spatial, type: actuator }
+  - { name: spatial_map, type: actuator }
+  - { name: lifting, type: actuator }
+  - { name: chest_panel, type: actuator }
+  - { name: model, type: resource }
+  - { name: speaker, type: actuator }
+  - { name: ext_mic, type: sensor }
