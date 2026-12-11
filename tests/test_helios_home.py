@@ -101,7 +101,11 @@ class FakeClient:
 
     def undock(self, distance_m=0.4, angle_deg=180):
         self.undocked = (distance_m, angle_deg)
-        return {"undock": {"distance_m": distance_m, "angle_deg": angle_deg}}
+        job = FakeJob(result={"undock": {"distance_m": distance_m, "angle_deg": angle_deg}})
+        job.job_id = "undock-job"
+        job.event = threading.Event()
+        job.event.set()
+        return job
 
 
 @pytest.fixture
@@ -384,10 +388,13 @@ def test_undock_aborts_when_relay_rejected():
     worker = object.__new__(Worker)
     worker.robot_task = RobotTask()
     worker.nav = Nav()
+    worker.jobs = {"job-1": {"handle": None, "loop": None,
+                             "cancel": threading.Event(), "done": threading.Event()}}
+    worker.jobs_lock = threading.Lock()
     with pytest.raises(RuntimeError, match="relay"):
-        asyncio.run(worker._undock_async(0.4, 180))
+        asyncio.run(worker._undock_async("job-1", 0.4, 180))
     with pytest.raises(ValueError, match="angle"):
-        asyncio.run(worker._undock_async(0.4, 181))
+        worker.undock({"distance_m": 0.4, "angle_deg": 181})
 
 
 def test_registration_requires_ca():
@@ -806,6 +813,58 @@ def test_reverse_align_hard_distance_bound(monkeypatch):
     # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
     assert result["duration_s"] < 3.0
     assert worker.nav.commands and all(v < 0 for v in worker.nav.commands)
+
+
+def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
+    """A cancel while waiting for charge confirmation must not report completed."""
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    charge_done = threading.Event()
+    release = threading.Event()
+
+    class SlowJob(FakeJob):
+        def wait(self, timeout):
+            charge_done.set()
+            release.wait(5)
+            return {"state": "completed"}
+
+    fake.job = SlowJob()
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert charge_done.wait(5)
+    # Cancel lands while _run_job is in wait_charging.
+    plugin.dispatch("cancel", {})
+    release.set()
+    assert done.wait(5)
+    status = received[-1][1]
+    assert status == "cancelled"
+
+
+def test_undock_is_cancellable(home):
+    """Cancel during undock must cancel the underlying VMR job."""
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    cancelled = []
+
+    def track_cancel(job_id):
+        cancelled.append(job_id)
+        return {"stopped": True}
+
+    fake.cancel = track_cancel
+    blocking = BlockingJob()
+
+    def slow_undock(*args, **kwargs):
+        blocking.job_id = "undock-job"
+        return blocking
+
+    fake.undock = slow_undock
+    plugin.dispatch("undock", {"distance_m": 0.4, "angle_deg": 180, "confirm_move": True})
+    assert blocking.entered.wait(5)
+    # undock job id is tracked in the same slot as go_home.
+    assert plugin._job is not None
+    reply = plugin.dispatch("cancel", {})
+    blocking.release.set()
+    assert reply["state"] in ("cancelling", "idle")
+    assert cancelled
 
 
 def test_point_cloud_callback_is_bounded(home):

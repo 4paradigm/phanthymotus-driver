@@ -479,8 +479,13 @@ class HomeCard:
                 # result, so a rejected motion task is never left untracked.
                 self._confirm_cancel(job["job_id"])
             result = charge_job.wait(timeout + 15)
+            # A cancel arriving in any blocking phase must win over completion.
+            if job["cancel"].is_set():
+                raise RuntimeError("charge task cancelled")
             if self.require_charge_confirmation and self.charger is not None:
                 charger_state = self.charger.wait_charging(self.charge_confirm_timeout)
+                if job["cancel"].is_set():
+                    raise RuntimeError("charge task cancelled during charging confirmation")
                 result = dict(result or {})
                 result["charger"] = charger_state
                 if not charger_state.get("charge_confirmed"):
@@ -524,32 +529,57 @@ class HomeCard:
         self._require_motor_enabled()
         _, snapshot = self._map_and_snapshot()
         self._require_localization(snapshot)
-        # undock can block up to 45 s in the worker; run it off the request
-        # thread and report completion through ACP like go_home, so Core keeps
-        # the base resource pending and can track a real action id.
-        action_id = f"rokae_undock_{uuid4().hex}"
-        entry = {"action_id": action_id, "cancel": threading.Event(),
-                 "response_sent": threading.Event()}
+        # undock is a cancellable motion action: use the same job slot as
+        # go_home so cancel/stop/interrupt reach the VMR handle.
         with self._lock:
-            if self._pool is None:
+            if not self._accepting or self._pool is None:
                 raise RuntimeError("home card is not started")
-            self._simple_actions[action_id] = entry
-
-        def run():
-            status, result = "completed", {}
-            try:
-                result = {"result": self.client.undock(distance, angle)}
-            except Exception as exc:
-                status = "error"
-                result = {"error": str(exc) or type(exc).__name__}
-            if self.notify is None:
-                entry["response_sent"].wait(10)
+            self._clear_stale_job_locked()
+            if self._job is not None:
+                raise RuntimeError("another motion task is active")
+            job = {
+                "action_id": f"rokae_undock_{uuid4().hex}",
+                "kind": "undock",
+                "cancel": threading.Event(),
+                "job_id": None,
+                "charge_job": None,
+                "response_sent": threading.Event(),
+            }
+            self._job = job
+        try:
+            undock_job = self.client.undock(distance, angle)
             with self._lock:
-                self._simple_actions.pop(action_id, None)
-            self._deliver(action_id, status, result)
+                job["job_id"] = undock_job.job_id
+                job["charge_job"] = undock_job
+                cancelled = job["cancel"].is_set()
+            if cancelled:
+                self.client.cancel(undock_job.job_id)
+                with self._lock:
+                    if self._job is job:
+                        self._job = None
+                return {"state": "cancelled", "action_id": job["action_id"]}
+            self._pool.submit(self._run_undock, job, undock_job)
+        except Exception:
+            with self._lock:
+                if self._job is job:
+                    self._job = None
+            raise
+        return {"state": "running", "action_id": _MarkedActionId(job["action_id"])}
 
-        self._pool.submit(run)
-        return {"state": "running", "action_id": _MarkedActionId(action_id)}
+    def _run_undock(self, job, undock_job):
+        status, result = "error", {}
+        try:
+            result = {"result": undock_job.wait(50)}
+            status = "cancelled" if job["cancel"].is_set() else "completed"
+        except Exception as exc:
+            status = "cancelled" if job["cancel"].is_set() else "error"
+            result = {"error": str(exc) or type(exc).__name__}
+        if self.notify is None:
+            job["response_sent"].wait(10)
+        with self._lock:
+            if self._job is job:
+                self._job = None
+        self._deliver(job["action_id"], status, result)
 
     def _cancel(self):
         with self._lock:

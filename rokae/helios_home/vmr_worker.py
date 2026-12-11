@@ -583,21 +583,29 @@ class Worker:
             raise RuntimeError("VMR rejected charge relay change")
         return {"accepted": True, "relay": state}
 
-    async def _undock_async(self, distance, angle):
-        if (not _finite(distance, angle) or not 0.1 <= distance <= 1.5
-                or not -180.0 <= angle <= 180.0):
-            raise ValueError("undock requires distance 0.1..1.5 m and angle -180..180 deg")
+    async def _undock_async(self, job_id, distance, angle):
+        with self.jobs_lock:
+            job = self.jobs.get(job_id)
+        if job is None:
+            return None
         if self.robot_task.charge_relay(False) is not True:
             raise RuntimeError("VMR rejected charge relay open; undock aborted")
         move = self.nav.MoveRelativeInfo()
         move.move_dist = float(distance)
         move.move_angle = float(angle)
         handle = self.nav.async_moveRelative(move)
+        with self.jobs_lock:
+            job["handle"] = handle
+            job["loop"] = asyncio.get_running_loop()
+        if job["cancel"].is_set():
+            handle.cancel()
         try:
             result = await asyncio.wait_for(handle.future, 45)
         except asyncio.TimeoutError:
             handle.cancel()
             raise TimeoutError("undock did not finish within 45s")
+        if job["cancel"].is_set():
+            raise RuntimeError("undock cancelled")
         error = _task_error(result, "VMR undock")
         if error:
             raise RuntimeError(error)
@@ -609,7 +617,28 @@ class Worker:
         if (not _finite(distance, angle) or not 0.1 <= distance <= 1.5
                 or not -180.0 <= angle <= 180.0):
             raise ValueError("undock requires distance 0.1..1.5 m and angle -180..180 deg")
-        return {"undock": _jsonable(asyncio.run(self._undock_async(distance, angle)))}
+        job_id = uuid.uuid4().hex
+        with self.jobs_lock:
+            self.jobs[job_id] = {"handle": None, "loop": None,
+                                 "cancel": threading.Event(),
+                                 "done": threading.Event()}
+
+        def run():
+            try:
+                result = asyncio.run(self._undock_async(job_id, distance, angle))
+                self._emit({"event": "undock_done", "job_id": job_id,
+                            "ok": True, "result": _jsonable(result)})
+            except Exception as exc:
+                self._emit({"event": "undock_done", "job_id": job_id,
+                            "ok": False, "error": str(exc) or type(exc).__name__})
+            finally:
+                with self.jobs_lock:
+                    job = self.jobs.pop(job_id, None)
+                if job is not None:
+                    job["done"].set()
+
+        threading.Thread(target=run, name="helios-home-undock", daemon=True).start()
+        return {"job_id": job_id, "accepted": True}
 
     def dispatch(self, action, args):
         if action == "snapshot":

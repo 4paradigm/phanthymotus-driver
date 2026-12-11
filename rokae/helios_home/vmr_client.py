@@ -179,7 +179,7 @@ class VmrClient:
                             waiter[1] = message
                             waiter[0].set()
                         continue
-                    if message.get("event") == "charge_done":
+                    if message.get("event") in ("charge_done", "undock_done"):
                         job_id = message.get("job_id")
                         with self._lock:
                             job = self._jobs.get(job_id)
@@ -237,8 +237,16 @@ class VmrClient:
         return self._request("dock_type", {"dock_type": int(dock_type)})
 
     def undock(self, distance_m=0.4, angle_deg=180):
-        return self._request("undock", {"distance_m": float(distance_m),
-                                        "angle_deg": float(angle_deg)}, timeout=60)
+        response = self._request("undock", {"distance_m": float(distance_m),
+                                            "angle_deg": float(angle_deg)}, timeout=10)
+        job = ChargeJob(self, response["job_id"])
+        with self._lock:
+            pending = self._pending_events.pop(job.job_id, None)
+            if pending is not None:
+                self._finish_job(job, pending)
+            else:
+                self._jobs[job.job_id] = job
+        return job
 
     def relay(self, state):
         return self._request("relay", {"state": bool(state)})
