@@ -275,15 +275,17 @@ def demo_server(port=0):
     import yaml
 
     config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text(encoding="utf-8"))
-    config["plugins"] = {key: {"enabled": False} for key in config["plugins"]}
-    config["plugins"]["arm_jog"] = {"enabled": True, "mode": "dry_run"}
+    config["plugins"] = {
+        key: settings if key == "arm_jog" else {"enabled": False}
+        for key, settings in config["plugins"].items()
+    }
     bundle = AdamDeviceBundle(config, "adam_jog_demo", None, None, ros2_enabled=False)
     server = ThreadingHTTPServer(("127.0.0.1", port), main.make_handler())
     return server, bundle, main
 
 
 class ArmJogMCPTests(unittest.TestCase):
-    def test_loopback_mcp_registers_only_mock_card_and_dispatches_workbench(self):
+    def test_default_config_registers_dry_run_workbench_over_mcp(self):
         server, bundle, main = demo_server()
         with server, patch.object(main, "_bundle", bundle):
             bundle.start_all()
@@ -299,8 +301,20 @@ class ArmJogMCPTests(unittest.TestCase):
 
                 tools = rpc("tools/list", {})["tools"]
                 self.assertEqual([tool["name"] for tool in tools], [CARD])
-                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "open"}})
-                self.assertEqual(json.loads(reply["content"][0]["text"])["protocol"], PROTOCOL)
+                workbench = tools[0]["inputSchema"]["x-workbench"]
+                self.assertEqual(workbench["protocol"], PROTOCOL)
+                self.assertEqual(workbench["entry"], "open")
+                self.assertIn(workbench["entry"], workbench["actions"])
+
+                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": workbench["entry"]}})
+                page = json.loads(reply["content"][0]["text"])
+                self.assertEqual(page["protocol"], PROTOCOL)
+                self.assertIn("离线模拟 / DRY-RUN", page["html"])
+
+                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "info"}})
+                info = json.loads(reply["content"][0]["text"])
+                self.assertEqual(info["mode"], "dry_run")
+                self.assertEqual(info["control_state"], "IDLE")
             finally:
                 server.shutdown()
                 thread.join()
