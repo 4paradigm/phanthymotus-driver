@@ -579,36 +579,6 @@ class TestG1LocoServo(unittest.TestCase):
         servo._on_message(self._make_cmd(201, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
 
-
-class TestErrorLogThrottling(unittest.TestCase):
-    def test_camera_worker_error_throttle_logs_transition_and_samples(self):
-        throttle_cls, _ = _load_device_helpers()
-        throttle = throttle_cls(every=100)
-
-        emitted = []
-        for _ in range(250):
-            should_log, count = throttle.record_error()
-            if should_log:
-                emitted.append(count)
-        # Transition (1st error) + periodic 100th samples only — never per-frame spam.
-        self.assertEqual(emitted, [1, 100, 200])
-
-        # Recovery resets the streak so a later error transition logs unthrottled again.
-        self.assertEqual(throttle.record_success(), 250)
-        self.assertEqual(throttle.record_error(), (True, 1))
-        self.assertEqual(throttle.record_error(), (False, 2))
-
-    def test_realsense_workers_use_throttled_error_logging(self):
-        dev_path = _G1_DIR / "device.py"
-        if not dev_path.is_file():
-            dev_path = Path("/work/device.py")
-        src = dev_path.read_text(encoding="utf-8")
-        rs_section = src[src.index("def run_realsense_process("):]
-        for attr in ("_depth_err_log", "_color_err_log", "_frame_err_log",
-                     "_capture_err_log", "_reconnect_err_log"):
-            self.assertIn(f"self.{attr}.record_error()", rs_section)
-            self.assertIn(f"self.{attr}.record_success()", rs_section)
-
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()
         base_state = {"available": False, "reason": "底盘正在执行显式移动（move）"}
@@ -640,6 +610,36 @@ class TestErrorLogThrottling(unittest.TestCase):
         base_state["available"] = True
         res4 = servo.dispatch("resume", {})
         self.assertEqual(res4["state"], "running")
+
+
+class TestErrorLogThrottling(unittest.TestCase):
+    def test_camera_worker_error_throttle_logs_transition_and_samples(self):
+        throttle_cls, _ = _load_device_helpers()
+        throttle = throttle_cls(every=100)
+
+        emitted = []
+        for _ in range(250):
+            should_log, count = throttle.record_error()
+            if should_log:
+                emitted.append(count)
+        # Transition (1st error) + periodic 100th samples only — never per-frame spam.
+        self.assertEqual(emitted, [1, 100, 200])
+
+        # Recovery resets the streak so a later error transition logs unthrottled again.
+        self.assertEqual(throttle.record_success(), 250)
+        self.assertEqual(throttle.record_error(), (True, 1))
+        self.assertEqual(throttle.record_error(), (False, 2))
+
+    def test_realsense_workers_use_throttled_error_logging(self):
+        dev_path = _G1_DIR / "device.py"
+        if not dev_path.is_file():
+            dev_path = Path("/work/device.py")
+        src = dev_path.read_text(encoding="utf-8")
+        rs_section = src[src.index("def run_realsense_process("):]
+        for attr in ("_depth_err_log", "_color_err_log", "_frame_err_log",
+                     "_capture_err_log", "_reconnect_err_log"):
+            self.assertIn(f"self.{attr}.record_error()", rs_section)
+            self.assertIn(f"self.{attr}.record_success()", rs_section)
 
 
 if __name__ == "__main__":
