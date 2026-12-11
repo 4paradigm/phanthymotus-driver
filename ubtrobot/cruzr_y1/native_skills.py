@@ -129,16 +129,7 @@ class NativeSkills:
                 job['progress'] = progress
                 if diagnostics is not None:
                     job['diagnostics'] = diagnostics
-                should_cleanup = state in TERMINAL and bool(job.get('workflow_id')) and not job.get('cleaned')
-                if should_cleanup:
-                    job['cleaned'] = True
-                snapshot = dict(job)
-            if should_cleanup:
-                try:
-                    self.rpc.call('discovered', STORE, 'DeleteWorkflows', {'workflow_ids': [job_snap['workflow_id']]})
-                except Exception:
-                    pass
-            return snapshot
+                return dict(job)
         operations = {'skills.stop': 'StopWorkflow', 'skills.pause': 'PauseWorkflow', 'skills.resume': 'ResumeWorkflow'}
         if method == 'skills.stop' and job_snap['state'] in TERMINAL:
             return {**job_snap, 'accepted': True}

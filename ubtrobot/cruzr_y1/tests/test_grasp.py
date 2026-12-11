@@ -1108,36 +1108,6 @@ class DualArmGraspCardTests(unittest.TestCase):
                 self.assertEqual('no_motion', ev_bad[-1][2]['physical_outcome'])
                 self.assertIsNone(gate.owner)
 
-    def test_native_skills_cleans_up_terminal_workflow_once(self):
-        from native_skills import NativeSkills
-        deleted = []
-        rpc = Mock()
-
-        def fake_call(board, service, method, args=None):
-            if method == 'ListSkills':
-                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Motion', 'version': 1}}]}}
-            if method == 'InFlightWorkflowStatus':
-                return {'current_none': {}}
-            if method == 'CreateWorkflow':
-                return {'ok': {'id': 'wf-42'}}
-            if method == 'StartWorkflow':
-                return {'ok': {}}
-            if method == 'ObserveWorkflowStatus':
-                return {'current': {'state': 'WORKFLOW_STATE_SUCCEEDED', 'active_skill_status': {'success_result': {}}}}
-            if method == 'DeleteWorkflows':
-                deleted.append(args['workflow_ids'])
-                return {}
-            raise AssertionError(f'unexpected rpc {method}')
-
-        rpc.call.side_effect = fake_call
-        skills = NativeSkills(rpc)
-        skills.call('skills.start', {'action_id': 'a1', 'skill': 'Motion', 'instruction': {'actionId': 'avatar/clamp_avatar_ready'}})
-        st1 = skills.call('skills.status', {'action_id': 'a1'})
-        st2 = skills.call('skills.status', {'action_id': 'a1'})
-        self.assertEqual('succeeded', st1['state'])
-        self.assertEqual('succeeded', st2['state'])
-        self.assertEqual([['wf-42']], deleted)
-
 
 if __name__ == '__main__':
     unittest.main()
