@@ -357,7 +357,7 @@ class ArmClient:
     # -- arm_control operations -------------------------------------------------
 
     def set_speed_scaling(self, scaling_pct: float) -> dict[str, Any]:
-        if not (1.0 <= float(scaling_pct) <= 100.0):
+        if scaling_pct is None or not (1.0 <= float(scaling_pct) <= 100.0):
             raise ValueError("speed_scaling must be within [1, 100]")
         dash = self._ensure_dashboard()
         ok = bool(dash.setSpeedScaling(int(round(float(scaling_pct)))))

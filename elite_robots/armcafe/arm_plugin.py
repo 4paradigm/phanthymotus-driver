@@ -221,7 +221,7 @@ class ArmPlugin:
                     "笛卡尔直线运动（米 / 弧度），要求先通过 motor_power 上电并释放抱闸；异步执行并通过 ACP 回调完成",
                 ),
                 "stop_motion": ([], "立即中止当前机械臂轨迹与运行中的任务程序"),
-                "set_speed_scaling": (["speed_scaling"], "设置控制器全局速度缩放比例（1-100%）"),
+                "set_speed_scaling": (["speed_scaling", "confirm_move"], "设置控制器全局速度缩放比例（1-100%，要求已通过 motor_power 使能且机械臂空闲）"),
                 "unlock_protective_stop": (["confirm_move"], "解除保护性停止并关闭安全弹窗"),
                 "task_load": (["task_path"], "加载控制柜内预设任务程序路径"),
                 "task_play": (["confirm_move"], "运行已加载的控制柜任务程序（要求已通过 motor_power 使能）"),
@@ -240,7 +240,7 @@ class ArmPlugin:
                 "move_time_s": {"type": "number", "minimum": 0.1, "maximum": 120.0, "description": "单段运动期望耗时（秒），限位范围 [0.1, 120.0]（默认 3.0）"},
                 "speed_scaling": {"type": "number", "minimum": 1.0, "maximum": 100.0, "description": "全局速度缩放百分比，限位范围 [1, 100]"},
                 "task_path": {"type": "string", "description": "控制柜任务程序文件路径（非空字符串，如 /task/demo.task）"},
-                "confirm_move": {"type": "boolean", "description": "运动安全确认开关，执行运动/解保护停/运行任务时必须为 true"},
+                "confirm_move": {"type": "boolean", "description": "运动安全确认开关，执行运动/调速/解保护停/运行任务时必须为 true"},
             },
         )
         arm_schema["x-resource"] = "arm"
@@ -850,7 +850,22 @@ class ArmPlugin:
                     self._release_task_lease()
                 return {"state": "idle", "stopped": True}
             if action == "set_speed_scaling":
-                return {"state": "ok", **self.client.set_speed_scaling(args.get("speed_scaling"))}  # type: ignore[arg-type]
+                if args.get("confirm_move") is not True:
+                    raise ValueError("confirm_move=true is required for set_speed_scaling")
+                self._check_coffee_not_busy()
+                with self._lock:
+                    if self._active_motion_cancel is not None:
+                        raise ArmBusyError("arm_control already has an active motion")
+                    if self._task_lease is not None:
+                        raise ArmBusyError("arm_control already has an active controller task")
+                    lease = self.ownership.acquire("arm_control", reason="set_speed_scaling")
+                try:
+                    # Re-check coffee busy after acquiring lease to close race window.
+                    self._check_coffee_not_busy()
+                    self.client.require_powered_and_released()
+                    return {"state": "ok", **self.client.set_speed_scaling(args.get("speed_scaling"))}  # type: ignore[arg-type]
+                finally:
+                    self.ownership.release(lease)
             if action == "unlock_protective_stop":
                 if args.get("confirm_move") is not True:
                     raise ValueError("confirm_move=true is required to unlock protective stop")

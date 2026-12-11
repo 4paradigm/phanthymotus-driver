@@ -698,3 +698,75 @@ def test_https_acp_completion_requires_valid_ca_cert(monkeypatch):
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/nonexistent/path/ca.pem")
     with pytest.raises(RuntimeError, match="not found"):
         armcafe_completion.build_acp_ssl_context()
+
+
+def test_set_speed_scaling_requires_confirmation_safety_and_ownership():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    coffee_busy = [False]
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(
+        cfg,
+        client=arm_client,
+        ownership=ownership,
+        coffee_busy_check=lambda: (coffee_busy[0], "making latte" if coffee_busy[0] else ""),
+    )
+    bundle = DriverBundle([arm])
+
+    # Schema must declare confirm_move alongside speed_scaling for set_speed_scaling.
+    arm_tools = {t["name"]: t for t in arm.get_tools()}
+    arm_schema = arm_tools["arm_control"]["inputSchema"]
+    speed_params = arm_schema["x-action-params"]["set_speed_scaling"]["params"]
+    assert "confirm_move" in speed_params
+    assert "speed_scaling" in speed_params
+    assert "confirm_move" in arm_schema["properties"]
+    assert "speed_scaling" in arm_schema["properties"]
+
+    # 1. Missing confirm_move must be rejected without changing controller speed.
+    with pytest.raises(ValueError, match="confirm_move"):
+        bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 100})
+    assert sdk.state["speed_scaling"] == 50.0
+    assert ownership.owner is None
+
+    # 2. Blocked when coffee_maker holds ownership lease.
+    coffee_lease = ownership.acquire("coffee_maker", reason="order:ORD_1")
+    try:
+        with pytest.raises(ArmBusyError):
+            bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 100, "confirm_move": True})
+        assert sdk.state["speed_scaling"] == 50.0
+    finally:
+        ownership.release(coffee_lease)
+
+    # 3. Blocked when coffee_busy_check reports busy.
+    coffee_busy[0] = True
+    try:
+        with pytest.raises(ArmBusyError):
+            bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 100, "confirm_move": True})
+        assert sdk.state["speed_scaling"] == 50.0
+    finally:
+        coffee_busy[0] = False
+
+    # 4. Blocked while a controller task is running.
+    bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    try:
+        with pytest.raises(ArmBusyError):
+            bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 100, "confirm_move": True})
+        assert sdk.state["speed_scaling"] == 50.0
+    finally:
+        bundle.dispatch("arm_control", {"action": "task_stop"})
+
+    # 5. Blocked when arm is not powered on / brakes not released.
+    sdk.state["robot_mode"] = FakeRobotMode.POWER_OFF
+    with pytest.raises(ArmPowerRequiredError):
+        bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 80, "confirm_move": True})
+    assert sdk.state["speed_scaling"] == 50.0
+    assert ownership.owner is None
+
+    # 6. Succeeds when confirmed, safe/powered, and idle, then releases ownership lease.
+    sdk.state["robot_mode"] = FakeRobotMode.RUNNING
+    res = bundle.dispatch("arm_control", {"action": "set_speed_scaling", "speed_scaling": 75, "confirm_move": True})
+    assert res["state"] == "ok"
+    assert res["speed_scaling"] == 75.0
+    assert sdk.state["speed_scaling"] == 75.0
+    assert ownership.owner is None
