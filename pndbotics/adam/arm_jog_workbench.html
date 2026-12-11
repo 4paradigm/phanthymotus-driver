@@ -57,9 +57,32 @@
       <dt>通信</dt><dd id="connection">等待工作台连接</dd>
       <dt>故障或停止原因</dt><dd id="fault" role="status">—</dd>
       <dt data-real-feedback hidden>DDS 原始状态</dt><dd id="raw-state" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>实测速度</dt><dd id="velocity" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>实测加速度</dt><dd id="acceleration" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>估计力矩</dt><dd id="torque" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>反馈年龄</dt><dd id="feedback-age" data-real-feedback hidden>—</dd>
     </dl>
     <p class="hint" data-real-feedback hidden>设备故障状态未知，控制权未验证。</p>
     <p class="hint">真实运动控制暂不可用，等待安全评审。</p>
+  </section>
+  <section aria-label="离线运动后端诊断">
+    <details>
+      <summary>离线运动后端诊断</summary>
+      <p class="hint">读取本地测试报告。以下数据来自离线替身。</p>
+      <div class="row controls">
+        <label>测试报告<input id="diagnostic-file" type="file" accept=".json,application/json"></label>
+        <label id="diagnostic-selection" hidden>执行阶段<select id="diagnostic-step"></select></label>
+      </div>
+      <p id="diagnostic-status" class="hint" role="status">未载入报告</p>
+      <dl id="diagnostic-result" hidden>
+        <dt>阶段与控制授权</dt><dd id="diagnostic-state"></dd>
+        <dt>指令、到位、保持、释放</dt><dd id="diagnostic-milestones"></dd>
+        <dt>关节与角度</dt><dd id="diagnostic-position"></dd>
+        <dt>速度、力矩、反馈年龄</dt><dd id="diagnostic-feedback"></dd>
+        <dt>非目标关节异常</dt><dd id="diagnostic-anomalies"></dd>
+        <dt>故障及反报码</dt><dd id="diagnostic-fault"></dd>
+      </dl>
+    </details>
   </section>
 </main>
 <script>
@@ -67,6 +90,8 @@
   'use strict';
   const PROTOCOL = 'motus.workbench/1';
   const $ = id => document.getElementById(id);
+  const number = (value, unit, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+  const angle = value => number(value, '°', 2);
   const side = $('side'), joint = $('joint'), step = $('step');
   const prepare = $('prepare'), stop = $('stop'), clearFault = $('clear_fault');
   const minus = $('minus'), plus = $('plus');
@@ -115,7 +140,6 @@
     $('mode').textContent = dryRun ? '离线模拟 / DRY-RUN'
       : readOnly ? '真机只读 / REAL READ-ONLY' : '正在确认反馈模式';
     const entry = status?.joints[joint.value];
-    const angle = value => Number.isFinite(value) ? value.toFixed(2) + '°' : '—';
     $('state').textContent = status?.control_state || 'IDLE';
     $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
     $('actual').textContent = readOnly && !realAvailable ? '不可用' : angle(entry?.measured_deg);
@@ -131,6 +155,10 @@
     $('raw-state').textContent = realAvailable && entry
       ? `rt/lowstate · tick ${status.lowstate_tick} · mode_pr ${status.lowstate_mode_pr} · 电机 mode ${entry.motor_mode} · state ${entry.motor_state}`
       : '不可用';
+    $('velocity').textContent = realAvailable ? number(entry?.dq_rad_s, ' rad/s') : '不可用';
+    $('acceleration').textContent = realAvailable ? number(entry?.ddq_rad_s2, ' rad/s²') : '不可用';
+    $('torque').textContent = realAvailable ? number(entry?.tau_est_nm, ' N·m') : '不可用';
+    $('feedback-age').textContent = connected ? number(status?.feedback_age_ms, ' ms', 1) : '不可用';
     $('connection').textContent = connected ? '已连接' : port ? '通信异常或等待反馈' : '等待工作台连接';
     const detail = status?.fault_code || status?.feedback_error || status?.reason;
     $('fault').textContent = error || (readOnly ? readOnlyReasons[detail] : reasons[detail]) || detail || '—';
@@ -142,6 +170,60 @@
     minus.disabled = plus.disabled = !dryRun || !connected || Boolean(writeId || stopping) || !token
       || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
   }
+
+  const diagnosticFile = $('diagnostic-file'), diagnosticStep = $('diagnostic-step');
+  let diagnosticSteps = [], fileRevision = 0;
+  const diagnosticStates = ['IDLE', 'READY', 'MOVING', 'HOLDING', 'STOPPING', 'FAULT'];
+
+  function renderDiagnostic() {
+    const entry = diagnosticSteps[diagnosticStep.value];
+    $('diagnostic-result').hidden = !entry;
+    $('diagnostic-selection').hidden = !entry;
+    if (!entry) return;
+    const {state, authority, joint, command_generated, measured_arrival, holding, released} = entry;
+    $('diagnostic-state').textContent = `${state} · ${authority}`;
+    $('diagnostic-milestones').textContent = [command_generated, measured_arrival, holding, released]
+      .map(flag => flag === true ? '是' : '否').join(' / ');
+    const radians = value => Number.isFinite(value) ? angle(value * 180 / Math.PI) : '—';
+    $('diagnostic-position').textContent =
+      `${joint} · 实测 ${radians(entry.q_rad)} · 目标 ${radians(entry.target_rad)} · 误差 ${radians(entry.error_rad)}`;
+    $('diagnostic-feedback').textContent = [
+      number(entry.dq_rad_s, ' rad/s'), number(entry.tau_est_nm, ' N·m'), number(entry.feedback_age_ms, ' ms', 1),
+    ].join(' / ');
+    $('diagnostic-anomalies').textContent = entry.non_target_joints.join(', ') || '—';
+    $('diagnostic-fault').textContent = [
+      entry.fault, entry.release_error,
+      `tick ${entry.feedback_sequence ?? '—'} · mode_pr ${entry.lowstate_mode_pr ?? '—'} · 电机 mode ${entry.motor_mode ?? '—'} · state ${entry.motor_state ?? '—'}`,
+    ].filter(Boolean).join(' / ');
+  }
+
+  diagnosticStep.addEventListener('change', renderDiagnostic);
+  diagnosticFile.addEventListener('change', async () => {
+    const revision = ++fileRevision;
+    const file = diagnosticFile.files[0];
+    diagnosticSteps = [];
+    diagnosticStep.replaceChildren();
+    renderDiagnostic();
+    $('diagnostic-status').textContent = file ? '正在读取报告' : '未载入报告';
+    if (!file) return;
+    try {
+      if (file.size > 256 * 1024) throw new Error('报告超过大小限制');
+      const report = JSON.parse(await file.text());
+      if (revision !== fileRevision) return;
+      if (report?.schema !== 'adam-jog-offline/1' || !Array.isArray(report.steps)
+          || !report.steps.length || !report.steps.every(entry => entry && diagnosticStates.includes(entry.state)
+            && typeof entry.authority === 'string' && typeof entry.joint === 'string'
+            && Array.isArray(entry.non_target_joints) && entry.non_target_joints.every(name => typeof name === 'string'))) {
+        throw new Error('报告格式无效');
+      }
+      diagnosticSteps = report.steps;
+      diagnosticStep.replaceChildren(...diagnosticSteps.map((entry, index) => new Option(entry.state, index)));
+      $('diagnostic-status').textContent = `已载入 ${diagnosticSteps.length} 项离线状态`;
+      renderDiagnostic();
+    } catch {
+      if (revision === fileRevision) $('diagnostic-status').textContent = '无法读取离线测试报告';
+    }
+  });
 
   function rpc(action, args = {}, write = false) {
     return new Promise((resolve, reject) => {

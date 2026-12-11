@@ -274,7 +274,8 @@ class ArmJogTests(unittest.TestCase):
 
 def lowstate(tick, motor_count=31):
     return SimpleNamespace(tick=tick, mode_pr=1, motor_state=[
-        SimpleNamespace(q=math.radians(index), mode=2, state=index + 100)
+        SimpleNamespace(q=math.radians(index), dq=index / 100, ddq=-index / 10,
+                        tau_est=index / 2, mode=2, state=index + 100)
         for index in range(motor_count)
     ])
 
@@ -321,6 +322,10 @@ class ArmJogReadOnlyTests(unittest.TestCase):
         elbow = info["joints"]["right_elbow"]
         self.assertAlmostEqual(elbow["measured_deg"], 27.0)
         self.assertEqual((elbow["motor_mode"], elbow["motor_state"]), (2, 127))
+        self.assertAlmostEqual(elbow["q_rad"], math.radians(27))
+        self.assertEqual((elbow["dq_rad_s"], elbow["ddq_rad_s2"], elbow["tau_est_nm"]),
+                         (0.27, -2.7, 13.5))
+        self.assertEqual(info["feedback_age_ms"], 0)
         self.assertIsNone(elbow["target_deg"])
         self.assertIsNone(info["fault_code"])
         self.assertGreater(info["feedback_timestamp_ms"], 0)
@@ -339,6 +344,7 @@ class ArmJogReadOnlyTests(unittest.TestCase):
         self.plugin.tick()
         self.assertEqual(self.info()["feedback_error"], "feedback_stale")
         self.assertIsNone(self.info()["joints"]["right_elbow"]["measured_deg"])
+        self.assertEqual(self.info()["feedback_age_ms"], 300)
         for sample in (lowstate(2, 30), lowstate(2, 32)):
             self.subscriber.sample = sample
             self.plugin.tick()
@@ -352,10 +358,23 @@ class ArmJogReadOnlyTests(unittest.TestCase):
         status = self.info()
         self.assertEqual(status["feedback_error"], "feedback_read_failed")
         self.assertTrue(all(joint["measured_deg"] is None for joint in status["joints"].values()))
+        self.assertTrue(all(joint["dq_rad_s"] is None and joint["ddq_rad_s2"] is None
+                            and joint["tau_est_nm"] is None and joint["motor_state"] is None
+                            for joint in status["joints"].values()))
         self.subscriber.failure = None
         self.subscriber.sample = lowstate(3)
         self.plugin.tick()
         self.assertTrue(self.info()["feedback_fresh"])
+
+    def test_invalid_dynamics_fields_make_the_whole_frame_unavailable(self):
+        for field, value in (("dq", float("inf")), ("ddq", True), ("tau_est", None)):
+            with self.subTest(field=field):
+                self.subscriber.sample = lowstate(1)
+                setattr(self.subscriber.sample.motor_state[-1], field, value)
+                self.plugin.tick()
+                status = self.info()
+                self.assertEqual(status["feedback_error"], "feedback_invalid")
+                self.assertIsNone(status["joints"]["left_elbow"]["q_rad"])
 
     def test_duplicate_and_old_tick_cannot_extend_freshness_and_wrap_can_recover(self):
         for tick in (0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFD):

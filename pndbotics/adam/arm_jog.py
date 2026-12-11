@@ -12,7 +12,7 @@ from typing import Protocol
 
 from arm_jog_feedback import (
     DOF, FeedbackReadError, FeedbackSource, JointFeedback, LowStateFeedback,
-    complete_positions, finite_number as _finite,
+    complete_positions, finite_number as _finite, uint32_advanced,
 )
 
 
@@ -301,10 +301,9 @@ class ArmJogPlugin:
             if sample is None:
                 return
             if self._feedback is not None:
-                delta = (sample.sequence - self._feedback.sequence) & 0xFFFFFFFF
                 # A repeated or older tick cannot extend freshness. A uint32
                 # wrap is valid, but an ambiguous device reset needs a restart.
-                if not 0 < delta < 0x80000000:
+                if not uint32_advanced(sample.sequence, self._feedback.sequence):
                     return
             self._feedback = sample
             self._real_feedback_error = None
@@ -397,6 +396,8 @@ class ArmJogPlugin:
             status.update(
                 feedback_source="rt/lowstate", control_authority="unverified",
                 device_fault_status="unknown",
+                feedback_age_ms=round((now - sample.received_at) * 1000, 1)
+                if sample is not None and now >= sample.received_at else None,
                 lowstate_tick=sample.sequence if is_complete else None,
                 lowstate_mode_pr=sample.mode_pr if not problem else None,
             )
@@ -404,6 +405,10 @@ class ArmJogPlugin:
                 index = joint["index"]
                 joint["motor_mode"] = sample.motor_modes[index] if not problem else None
                 joint["motor_state"] = sample.motor_states[index] if not problem else None
+                joint["q_rad"] = sample.q[index] if not problem else None
+                joint["dq_rad_s"] = sample.dq[index] if not problem else None
+                joint["ddq_rad_s2"] = sample.ddq[index] if not problem else None
+                joint["tau_est_nm"] = sample.tau_est[index] if not problem else None
         return status
 
     @staticmethod
