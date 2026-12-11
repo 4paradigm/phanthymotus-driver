@@ -365,8 +365,20 @@ class ArmPlugin:
             self._poll_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        self._release_task_lease()
+        with self._lock:
+            has_task_lease = self._task_lease is not None
+        stop_task_error: Exception | None = None
+        if has_task_lease:
+            try:
+                self.client.stop_task()
+            except Exception as exc:
+                stop_task_error = exc
+                print(f"[elite_arm] failed to stop active controller task during shutdown: {exc}", flush=True)
+            else:
+                self._release_task_lease()
         self.client.disconnect()
+        if stop_task_error is not None:
+            raise stop_task_error
 
     def response_sent(self, action_id: Any) -> None:
         self.arm_notifier.response_sent(action_id)
@@ -844,9 +856,9 @@ class ArmPlugin:
                 with self._lock:
                     if self._active_motion_cancel is not None:
                         self._active_motion_cancel.set()
-                try:
-                    self.client.stop_motion()
-                finally:
+                    has_task_lease = self._task_lease is not None
+                self.client.stop_motion(require_task_stop=has_task_lease)
+                if has_task_lease:
                     self._release_task_lease()
                 return {"state": "idle", "stopped": True}
             if action == "set_speed_scaling":

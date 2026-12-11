@@ -401,7 +401,7 @@ class ArmClient:
             raise RuntimeError("Dashboard stopProgram() returned False")
         return {"ok": True, "task_status": _enum_name(dash.getTaskStatus())}
 
-    def stop_motion(self) -> dict[str, Any]:
+    def stop_motion(self, *, require_task_stop: bool = False) -> dict[str, Any]:
         sdk = self._get_sdk()
         if self._driver is not None:
             try:
@@ -409,11 +409,10 @@ class ArmClient:
                 self._driver.writeIdle(0)
             except Exception:
                 pass
-        if self._dashboard is not None:
-            try:
-                self._dashboard.stopProgram()
-            except Exception:
-                pass
+        dash = self._ensure_dashboard() if require_task_stop else self._dashboard
+        if dash is not None:
+            if not dash.stopProgram():
+                raise RuntimeError("Dashboard stopProgram() returned False")
         return {"ok": True}
 
     def execute_trajectory(

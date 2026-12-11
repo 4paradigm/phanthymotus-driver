@@ -677,6 +677,7 @@ def test_sensitive_schema_fields_and_no_ineffective_rtsi_port():
     assert coffee_props["base_url"].get("x-sensitive") is True
     assert coffee_props["account"].get("x-sensitive") is True
     assert coffee_props["password"].get("x-sensitive") is True
+    assert coffee_props["corp_uuid"].get("x-sensitive") is True
 
 
 def test_https_acp_completion_requires_valid_ca_cert(monkeypatch):
@@ -770,3 +771,85 @@ def test_set_speed_scaling_requires_confirmation_safety_and_ownership():
     assert res["speed_scaling"] == 75.0
     assert sdk.state["speed_scaling"] == 75.0
     assert ownership.owner is None
+
+def test_stop_motion_retains_task_lease_when_stop_program_fails():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    res_play = bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert res_play["state"] == "running"
+    assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership.owner == "arm_control"
+
+    orig_stop = arm_client._dashboard.stopProgram
+
+    # 1. stopProgram() returning False must propagate error and keep ownership lease.
+    arm_client._dashboard.stopProgram = lambda: False
+    try:
+        with pytest.raises(RuntimeError, match="stopProgram"):
+            bundle.dispatch("arm_control", {"action": "stop_motion"})
+        assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+        assert ownership.owner == "arm_control"
+    finally:
+        arm_client._dashboard.stopProgram = orig_stop
+
+    # 2. stopProgram() raising an exception must also propagate and keep ownership lease.
+    def _boom():
+        raise RuntimeError("dashboard transport lost")
+
+    arm_client._dashboard.stopProgram = _boom
+    try:
+        with pytest.raises(RuntimeError, match="dashboard transport lost"):
+            bundle.dispatch("arm_control", {"action": "stop_motion"})
+        assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+        assert ownership.owner == "arm_control"
+    finally:
+        arm_client._dashboard.stopProgram = orig_stop
+
+    # 3. Once stopProgram() succeeds, stop_motion stops the task and releases the lease.
+    res_stop = bundle.dispatch("arm_control", {"action": "stop_motion"})
+    assert res_stop["state"] == "idle"
+    assert res_stop["stopped"] is True
+    assert sdk.state["task_status"] == FakeTaskStatus.STOPPED
+    assert ownership.owner is None
+
+
+def test_arm_plugin_shutdown_stops_running_task_and_handles_failure():
+    # 1. Normal shutdown stops the controller task before releasing lease and disconnecting.
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership.owner == "arm_control"
+
+    arm.stop()
+    assert sdk.state["task_status"] == FakeTaskStatus.STOPPED
+    assert ownership.owner is None
+    assert arm_client._dashboard is None
+
+    # 2. If stopProgram() fails during shutdown, lease is retained, error is raised, and client still disconnects.
+    sdk2 = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    ownership2 = ArmOwnership()
+    arm_client2 = ArmClient(cfg, sdk=sdk2)
+    arm2 = ArmPlugin(cfg, client=arm_client2, ownership=ownership2)
+    bundle2 = DriverBundle([arm2])
+
+    bundle2.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert sdk2.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership2.owner == "arm_control"
+
+    arm_client2._dashboard.stopProgram = lambda: False
+    with pytest.raises(RuntimeError, match="stopProgram"):
+        arm2.stop()
+    assert sdk2.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership2.owner == "arm_control"
+    assert arm_client2._dashboard is None

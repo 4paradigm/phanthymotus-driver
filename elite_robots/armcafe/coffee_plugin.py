@@ -115,6 +115,7 @@ class CoffeePlugin:
                     "type": "string",
                     "description": "企业 corpUUID（留空时从登录结果自动获取）",
                     "scope": "shared",
+                    "x-sensitive": True,
                 },
                 "equipment_id": {
                     "type": "integer",
