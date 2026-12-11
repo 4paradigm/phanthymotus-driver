@@ -227,7 +227,7 @@ class Plugin:
         sink = ControlSink(
             self._descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
-            require_observation=True, require_live_lease=True,
+            require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
         )
         sink.rebase([0.0] * 6)
         if not self._dry_run:
