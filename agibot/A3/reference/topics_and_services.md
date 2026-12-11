@@ -114,7 +114,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires an idle or finished SkillPilot state. ACP holds `base` during docking and stopping. |
 | SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
@@ -143,7 +143,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 |---|---|---|
 | `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
 | `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
-| `/skill/pilot/skill_status` | SkillStatus | `skill_play` (`state`) |
+
+### MQTT skill state
+
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `skill_play.state` reads the decoded snapshot. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
 
 ## Documented but not wired
 

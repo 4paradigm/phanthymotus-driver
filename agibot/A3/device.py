@@ -35,6 +35,7 @@ import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 import zlib
 import atexit
 import xml.etree.ElementTree as ET
@@ -48,9 +49,11 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     from . import cameras as a3_cameras
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     import cameras as a3_cameras
 
 
@@ -679,6 +682,8 @@ class A3Nodes:
 
         self.lock = threading.RLock()
         self.values = {}
+        self._skill_status_received_at = 0.0
+        self._skill_state_subscriber = None
         self._json_stream_pubs = {}
 
         self._String = String
@@ -997,7 +1002,7 @@ class A3Nodes:
         if self._pb is not None:
             try:
                 from aimdk.protocol.skill_pilot import skill_pilot_channel_pb2
-                self._pb["skill"] = getattr(skill_pilot_channel_pb2, "SkillPilotStatus", None)
+                self._pb["skill"] = getattr(skill_pilot_channel_pb2, "SkillPilotState", None)
             except (ImportError, AttributeError):
                 self._pb["skill"] = None
             try:
@@ -1034,12 +1039,14 @@ class A3Nodes:
                    json_filter=self._decode_bms)
             mirror("estop", wrapper_type, estop_topic, "data/json",
                    json_filter=self._decode_emergency)
-            mirror("skill_status", wrapper_type, "/skill/pilot/skill_status",
-                   "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
             print(f"[state] battery/estop subscriptions unavailable: missing {missing}", flush=True)
+
+        plugins_cfg = config.get("plugins", {})
+        if any(plugins_cfg.get(name, {}).get("enabled") for name in ("auto_charging", "skill_play")):
+            self._start_skill_state(namespace)
 
         # BMS and emergency channels are event/state reports, not high-rate
         # sensors.  Republish the latest decoded value once per second so the
@@ -1813,24 +1820,57 @@ class A3Nodes:
             "data_size": len(cls._wrapper_bytes(msg)),
         }
 
-    def _decode_skill_status(self, msg):
-        if self._pb is None:
-            return jsonable(msg)
-        status_type = self._pb.get("skill")
+    def _start_skill_state(self, namespace):
+        status_type = (self._pb or {}).get("skill")
         if status_type is None:
-            return jsonable(msg)
-        status = status_type()
+            print("[skill_state] unavailable: missing AimDK SkillPilotState", flush=True)
+            return
+        from google.protobuf.message import DecodeError
+
+        core_topic = _core_topic(namespace, "skill_status")
+        pub = self.core.create_publisher(self._String, core_topic, 5)
+
+        def store(payload):
+            try:
+                status = status_type.FromString(payload)
+            except DecodeError as exc:
+                raise ValueError("could not decode SkillPilotState") from exc
+            value = self._protobuf_json(status)
+            with self.lock:
+                self.values["skill_status"] = value
+                self._skill_status_received_at = time.monotonic()
+            output = self._String()
+            output.data = json.dumps(value, ensure_ascii=False)
+            pub.publish(output)
+
         try:
-            status.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            return jsonable(msg)
-        return jsonable(status)
+            subscription = SkillStateSubscriber(self.rpc.mdu_port, store, self._clear_skill_state)
+        except ImportError:
+            print("[skill_state] unavailable: missing paho-mqtt", flush=True)
+            return
+        self._skill_state_subscriber = subscription
+        self.streams["skill_status"] = {"robot_topic": SKILL_STATE_TOPIC, "topic": core_topic, "format": "data/json"}
+        subscription.start()
+        atexit.register(subscription.close)
+
+    def _clear_skill_state(self):
+        with self.lock:
+            self.values.pop("skill_status", None)
+            self._skill_status_received_at = 0.0
 
     # -- generic mirror callback ------------------------------------------------
 
     def snapshot(self, key):
         with self.lock:
             return self.values.get(key, {})
+
+    def auto_charging_sample(self):
+        with self.lock:
+            # SkillPilot normally publishes every second. An old Idle cannot arm START.
+            if time.monotonic() - self._skill_status_received_at > 5.0:
+                return self._skill_status_received_at, None
+            value = self.values.get("skill_status", {}).get("auto_charging")
+            return self._skill_status_received_at, value
 
     def _publish_joint_streams(self):
         with self._joint_cache_lock:
@@ -2072,6 +2112,9 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
+        if self._skill_state_subscriber is not None:
+            atexit.unregister(self._skill_state_subscriber.close)
+            self._skill_state_subscriber.close()
         self.set_active_camera_streams(set())
         self.robot.destroy_node()
         self.core.destroy_node()
@@ -2300,11 +2343,13 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SkillPilotService --------------------------------------------------
+    # -- MDU :52893 SkillPilotService --------------------------------------------------
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "AutoCharging", payload)
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "AutoCharging", payload)
+
+    # -- ADU :50583 SkillPilotService --------------------------------------------------
 
     def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
         payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
@@ -5153,7 +5198,7 @@ class SkillPlayPlugin:
         skill 资源目录（list → skill）；Start 返回 session_id，Pause/Stop
         需回传。舞蹈播放需要约 2 米安全净空（开发文档要求）。
       - list / list_offring_work：GetResourceList skill / offring_work 类。
-      - state：查询 /skill/pilot/skill_status 技能状态流最新快照
+      - state：查询 /skill/pilot/state 技能状态流最新快照
         （核数/电池/自主充电状态；流需要 a3_aimdk protobuf wheel + skillpilot
         开启 ros2 后端，wheel 缺失时返回 unknown）。
     """
@@ -5171,8 +5216,7 @@ class SkillPlayPlugin:
     PLAY_TIMEOUT_S = 600
     _POLL_INTERVAL_S = 1.0
 
-    # /skill/pilot/skill_status 流快照里可视为“技能已结束”的字段（防御式：流是
-    # SkillPilotStatus protobuf，在线文档无法核对字段名，命中任一即终态）。
+    # /skill/pilot/state 流快照里可视为“技能已结束”的字段。
     _TERMINAL_STATES = {"idle", "finished", "complete", "completed", "stop",
                         "stopped", "stop_play", "error", "failed", "failure"}
 
@@ -5181,6 +5225,7 @@ class SkillPlayPlugin:
         self.has_stream = "skill_status" in nodes.streams
         self._play_action_id = None
         self._last_session_id = None
+        self._unrecognized_snapshot_logged = False
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _play_action_id / _last_session_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
@@ -5235,19 +5280,38 @@ class SkillPlayPlugin:
             except Exception:
                 pass
 
-    def _snapshot_terminal(self):
+    # Keys that could carry the skill session's own state. `skill_status` now
+    # carries the MDU's SkillPilotState over MQTT, not the ROS SkillStatus mirror
+    # it used to hold; neither message's field names have been verified against a
+    # vendor proto, so this stays a scan rather than a field read.
+    _STATE_KEYS = ("state", "status", "skill_state", "session_state")
+
+    def _snapshot_has_state_key(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return False
+        for key in self._STATE_KEYS:
+            if key in snapshot:
+                return True
+            nested = snapshot.get("data")
+            if isinstance(nested, dict) and key in nested:
+                return True
+        return False
+
+    def _snapshot_terminal(self, snapshot=None):
         """Probe the skill_status stream snapshot for a terminal state, defensively.
 
-        The SkillPilotStatus protobuf's field names could not be verified against
-        the online dev guide, so this accepts several shapes: a top-level or
-        nested `state`/`status`/`skill_state`/`session_state` string whose value
-        (name or enum-ish int ≥ 3) marks the skill no longer playing. Anything
-        unrecognized counts as still-playing — the timeout is the backstop.
+        Accept a top-level or nested `state`/`status`/`skill_state`/`session_state`
+        string whose value (name or enum-ish int ≥ 3) marks the skill no longer
+        playing. Anything unrecognized counts as still-playing — the timeout is
+        the backstop, and `_play_worker` warns once when the snapshot carries none
+        of these keys at all, which is the case that would otherwise wait out the
+        whole timeout with nothing in the log.
         """
-        snapshot = self.nodes.snapshot("skill_status")
+        if snapshot is None:
+            snapshot = self.nodes.snapshot("skill_status")
         if not snapshot:
             return None
-        for key in ("state", "status", "skill_state", "session_state"):
+        for key in self._STATE_KEYS:
             value = snapshot.get(key) if isinstance(snapshot, dict) else None
             if isinstance(value, str) and value.strip().lower() in self._TERMINAL_STATES:
                 return value
@@ -5276,7 +5340,16 @@ class SkillPlayPlugin:
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
-            terminal = self._snapshot_terminal()
+            snapshot = self.nodes.snapshot("skill_status")
+            if snapshot and not self._unrecognized_snapshot_logged \
+                    and not self._snapshot_has_state_key(snapshot):
+                # Without this the first real run of a play just sits here until
+                # PLAY_TIMEOUT_S with no explanation.
+                print(f"[skill_play] SkillPilotState has none of "
+                      f"{'/'.join(self._STATE_KEYS)}; completion falls back to the "
+                      f"{self.PLAY_TIMEOUT_S}s timeout", flush=True)
+                self._unrecognized_snapshot_logged = True
+            terminal = self._snapshot_terminal(snapshot)
             if terminal is not None:
                 result["final_state"] = terminal
                 self._finish(action_id, "completed", result)
@@ -6055,58 +6128,238 @@ class ControlledSpatialPlugin:
         return self._nav_dispatch(action, "PlanningNaviToGoal", payload)
 
 
-class AutoChargingPlugin:
-    """auto_charging 卡片：自主充电控制（config 门控，默认关闭）。
+@dataclass
+class _ChargingAction:
+    action_id: str
+    action: str
+    after: float
+    deadline: float
+    stopping: bool = False
+    stop_in_flight: bool = False
+    error: str | None = None
 
-    对应 ADU SkillPilotService/AutoCharging。command 取
+
+class AutoChargingPlugin:
+    """auto_charging 卡片：通过 MDU 原厂 SkillPilot HTTP RPC 控制自主充电。
+
+    对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位（不调用则 10s 自动恢复 Idle）。
+    失败后先 STOP 再 RESET 复位。
+
+    两把锁，职责分开，都不跨越对方持有：
+
+    - `_lock` 只保护 `_pending` 和 `_starting`，每段都是几条赋值，绝不包住 RPC。
+    - `_submit` 保证同一时刻只有一条厂家指令在飞，必须包住 HTTP 调用本身 ——
+      两条指令并发就没有顺序可言，STOP 可能先于 START 到达。
+
+    这样 `charge_stop` / `interrupt_charge` 最多等一条 RPC（`rpc.timeout`，默认
+    5 秒），不会排在启动前的状态查询后面；启动提交期间到达的停止请求直接返回
+    busy，而不是抢在 START 之前把 STOP 发出去。
     """
 
     ACTIONS = {
         "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
         "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
         "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
-        "state": ([], "查询技能状态（skill_status 话题缓存）"),
+        "state": ([], "读取原厂 MQTT 回充状态，未收到有效状态时返回 unknown"),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
                 "charge_stop": "AutoChargingCommand_STOP",
                 "reset": "AutoChargingCommand_RESET"}
+    START_TIMEOUT_S = 180
+    STOP_TIMEOUT_S = 45
+    COMPLETION_TIMEOUT_S = START_TIMEOUT_S + STOP_TIMEOUT_S + 15
+    _POLL_INTERVAL_S = 0.2
+    _IDLE_STATES = {"AutoChargingState_Idle", "AutoChargingState_Finished"}
+    _CHARGING_STATE = "AutoChargingState_Charging"
+    _FAILED_STATE = "AutoChargingState_Failed"
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self._lock = threading.Lock()
+        self._submit = threading.Lock()
+        self._pending: _ChargingAction | None = None
+        self._starting = False
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {})
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
-        return tool("auto_charging", "actuator", "自主充电控制（SkillPilotService AutoCharging RPC；config 门控模块，"
-                                                "默认关闭；失败后先 stop 再 reset 复位）",
+        schema["x-completion"] = {"actions": ["charge_start", "charge_stop"],
+                                  "timeout": self.COMPLETION_TIMEOUT_S}
+        # Keep the hook separate from the public action: Agent Core clears pending
+        # actions immediately after an LLM call to an interrupt-bound action.
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "interrupt_charge"}}
+        return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
+                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）。"
+                                                "调用 stop 停止本卡片会下发 charge_stop，中断进行中的回充",
                     schema)
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._stop_charge(active_only=True)
+
+    def _command(self, action):
+        return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
+
+    def _submit_command(self, action):
+        """One vendor command at a time: ordering matters more than latency."""
+        with self._submit:
+            return self._command(action)
+
+    def _track(self, action, after, timeout):
+        """Create the tracked action and its watcher. Caller holds `_lock`."""
+        pending = _ChargingAction(f"auto_charging_{uuid4().hex}", action, after,
+                                  time.monotonic() + timeout)
+        self._pending = pending
+        threading.Thread(target=self._watch, args=(pending,), daemon=True).start()
+        return pending.action_id
+
+    def _start_charge(self):
+        with self._lock:
+            if self._pending is not None or self._starting:
+                return {"state": "rejected", "reason": "auto_charging already in progress"}
+            self._starting = True
+        try:
+            # Both of these are reads and stay outside every lock: a stop that
+            # arrives while they run must not wait behind them.
+            rejected = _motion_gate(self.nodes.rpc, "auto_charging")
+            if rejected:
+                return rejected
+            _, state = self.nodes.auto_charging_sample()
+            if state not in self._IDLE_STATES:
+                return {"state": "rejected", "reason": "SkillPilotState must report idle or finished",
+                        "auto_charging": state or "unavailable"}
+            after = time.monotonic()
+            try:
+                response = self._submit_command("charge_start")
+            except (OSError, ValueError) as exc:
+                # A lost HTTP response does not show whether the MDU started moving.
+                response = {"state": "start_unconfirmed", "reason": str(exc)}
+            with self._lock:
+                if self._pending is not None:
+                    # A stop raced in between; it owns the tracked action now.
+                    return {**response, "action_id": None}
+                return {**response, "action_id": self._track("charge_start", after, self.START_TIMEOUT_S)}
+        finally:
+            with self._lock:
+                self._starting = False
+
+    def _request_stop(self, pending):
+        """Ask the vendor to stop a tracked action; never holds `_lock` for the RPC."""
+        with self._lock:
+            if self._pending is not pending:
+                return {"state": "idle"}
+            if pending.stopping or pending.stop_in_flight:
+                return {"state": "stopping"}
+            # Suppress the watcher until the command has actually gone out: a
+            # sample that lands mid-request must not count as a new observation.
+            pending.stop_in_flight = True
+            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+        try:
+            return self._submit_command("charge_stop")
+        finally:
+            with self._lock:
+                pending.after = time.monotonic()
+                pending.stopping = True
+                pending.stop_in_flight = False
+
+    def _stop_charge(self, *, active_only=False):
+        with self._lock:
+            pending = self._pending
+            starting = self._starting
+        if pending is not None:
+            return self._request_stop(pending)
+        if starting:
+            # A START is still being submitted. Sending STOP now could reach the
+            # MDU first, leaving the robot docking after a stop was requested.
+            return {"state": "busy", "reason": "charge start is still being submitted; retry"}
+        if active_only:
+            return {"state": "idle"}
+        after = time.monotonic()
+        response = self._submit_command("charge_stop")
+        with self._lock:
+            return {**response, "action_id": self._track("charge_stop", after, self.STOP_TIMEOUT_S)}
+
+    def _watch(self, pending):
+        while True:
+            time.sleep(self._POLL_INTERVAL_S)
+            termination = None
+            stop_now = False
+            with self._lock:
+                if self._pending is not pending:
+                    return
+                if not pending.stop_in_flight:
+                    received_at, state = self.nodes.auto_charging_sample()
+                    fresh = received_at > pending.after
+                    stopping = pending.stopping or pending.action == "charge_stop"
+                    if fresh and state == self._FAILED_STATE:
+                        termination = ("error", pending.error or "SkillPilot reported auto charging failure")
+                    elif fresh and stopping and state in self._IDLE_STATES:
+                        if pending.error:
+                            termination = ("error", pending.error)
+                        else:
+                            termination = ("cancelled" if pending.stopping else "completed", None)
+                    elif fresh and not stopping and state == self._CHARGING_STATE:
+                        termination = ("completed", None)
+                    elif time.monotonic() >= pending.deadline:
+                        if stopping:
+                            error = "SkillPilot did not confirm that charging stopped"
+                            termination = ("error", f"{pending.error}. {error}" if pending.error else error)
+                        else:
+                            # Docking overran: ask the vendor to stop, then keep watching.
+                            pending.error = "charging did not reach Charging before the deadline"
+                            pending.stopping = True
+                            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+                            pending.after = time.monotonic()
+                            stop_now = True
+                if termination is not None:
+                    self._pending = None
+            if stop_now:
+                try:
+                    self._submit_command("charge_stop")
+                except Exception as exc:
+                    # A transport failure can still leave STOP in flight.
+                    with self._lock:
+                        pending.error += f". charge_stop failed: {exc}"
+                continue
+            if termination is None:
+                continue
+            break
+        status, error = termination
+        result = {"action": pending.action, "auto_charging": state or "unavailable"}
+        if error:
+            result["error"] = error
+        _acp_notify(pending.action_id, status, result, "auto_charging")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
+        if action == "interrupt_charge":
+            return self._stop_charge(active_only=True)
         if action == "info":
             return {"state": "ready"}
-        if action in self.TRIGGERS:
-            if action == "charge_start":
-                rejected = _motion_gate(self.nodes.rpc, "auto_charging")
-                if rejected:
-                    return rejected
-            return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
         if action == "state":
-            return self.nodes.snapshot("skill_status") or {"state": "unknown"}
+            _, state = self.nodes.auto_charging_sample()
+            return {"auto_charging": state} if state else {"state": "unknown"}
+        if action == "charge_start":
+            return self._start_charge()
+        if action == "charge_stop":
+            return self._stop_charge()
+        if action == "reset":
+            with self._lock:
+                if self._pending is not None or self._starting:
+                    return {"state": "rejected", "reason": "wait for charge_stop to finish before reset"}
+            # Same ordering lock as every other command, but no tracked action:
+            # reset only clears a failed run, it does not move anything.
+            return self._submit_command("reset")
         raise ValueError(f"auto_charging: unknown action {action!r}")
 
 
