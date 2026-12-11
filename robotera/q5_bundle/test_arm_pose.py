@@ -100,8 +100,8 @@ class ArmPoseTests(unittest.TestCase):
         self.mpc = FakeMotion()
         self.client = FakeClient(self.mpc)
 
-    def start_card(self, *, hardware_enable=False):
-        card = arm_pose.make_plugin({"hardware_enable": hardware_enable}, "", object(), self.client)
+    def start_card(self, *, hardware_enable=False, **config):
+        card = arm_pose.make_plugin({"hardware_enable": hardware_enable, **config}, "", object(), self.client)
         with patch.object(arm_pose, "_RosTransport", return_value=self.mpc) as transport:
             self.assertEqual(card.dispatch("start", {}), {"state": "ready"})
             self.assertEqual(card.dispatch("start", {}), {"state": "ready"})
@@ -114,7 +114,7 @@ class ArmPoseTests(unittest.TestCase):
         card._router.publish = Mock(side_effect=self.mpc.publish)
         return card
 
-    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, direction=None, distance_m=None):
+    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, image_xy=None, offset_m=None):
         now = 1.0
         frame = 1
 
@@ -136,13 +136,15 @@ class ArmPoseTests(unittest.TestCase):
             card._on_feedback(self.mpc.feedback(frame))
             now += feedback_age
             args = {"side": "right"}
-            if direction is None:
+            if image_xy is None:
                 args.update(zip("xyz", target))
                 started = card.dispatch("move", args)
             else:
                 # Canvas may submit hidden fields from the other actions.
-                started = card.dispatch("jog", dict(args, direction=direction, distance_m=distance_m,
-                                                    x=0, y=0, z=0))
+                args.update(image_x=image_xy[0], image_y=image_xy[1], x=0, y=0, z=0)
+                if offset_m is not None:
+                    args["offset_m"] = offset_m
+                started = card.dispatch("move_to_image", args)
             self.assertEqual(started["state"], "moving")
             worker = threads.Thread.call_args.kwargs
             threads.Thread.return_value.start.assert_called_once()
@@ -156,20 +158,23 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move", "jog", "pose", "stop", "info"}
+        actions = {"start", "move", "move_to_image", "pose", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertNotIn("confirm", schema["properties"])
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["side", "x", "y", "z"])
-        self.assertEqual(schema["x-action-params"]["jog"]["params"], ["side", "direction", "distance_m"])
+        self.assertEqual(schema["x-action-params"]["move_to_image"]["params"],
+                         ["side", "image_x", "image_y", "offset_m"])
+        self.assertEqual(schema["allOf"][0]["then"]["required"], ["side", "image_x", "image_y"])
+        self.assertEqual(schema["properties"]["offset_m"]["default"], 0.04)
         self.assertEqual(schema["x-action-params"]["pose"]["params"], [])
         self.assertIn("mounting face", card.get_tool()["description"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
-        self.assertEqual(schema["properties"]["distance_m"]["maximum"], 0.10)
+        self.assertEqual(schema["properties"]["image_x"]["maximum"], 1)
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "waist", "leg"})
-        self.assertEqual(schema["x-completion"]["actions"], ["move", "jog"])
+        self.assertEqual(schema["x-completion"]["actions"], ["move", "move_to_image"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         reply = card.dispatch("move", {"side": "right", **dict(zip("xyz", GOAL))})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
@@ -183,13 +188,14 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual(card.dispatch("move", args)["error_code"], "BAD_ARGUMENT")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
-    def test_move_and_jog_require_active_motion_manager(self):
+    def test_move_and_image_require_active_motion_manager(self):
         for lifecycle_state in ("unconfigured", "inactive", "unknown"):
             self.client.lifecycle_state = lifecycle_state
-            for direction in (None, "up"):
-                with self.subTest(lifecycle_state=lifecycle_state, direction=direction):
+            for image_xy in (None, (0.1, 0.2)):
+                with self.subTest(lifecycle_state=lifecycle_state, image_xy=image_xy):
                     status, result = self.run_move(
-                        self.start_card(hardware_enable=True), direction=direction, distance_m=0.03,
+                        self.start_card(hardware_enable=True),
+                        image_xy=image_xy,
                     )
                     self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
                     self.assertFalse(self.mpc.requests or self.mpc.waypoints)
@@ -240,12 +246,39 @@ class ArmPoseTests(unittest.TestCase):
         with self.assertRaises(arm_pose.InvalidPath):
             chain.solve(GOAL, chain.initial, time.monotonic() + 2.0, max_delta=0.0001)
 
-    def test_jog_moves_even_when_distance_is_below_absolute_move_tolerance(self):
-        card = self.start_card(hardware_enable=True)
-        status, result = self.run_move(card, direction="up", distance_m=0.005)
-        expected = (*START_POSITION[:2], START_POSITION[2] + 0.005)
-        self.assertEqual((status, result["state"], result["target"]), ("completed", "done", expected))
-        self.assertLess(math.dist(self.mpc.waypoints[-1][1].position, expected), 0.00002)
+    def test_image_moves_to_the_selected_surface_standoff(self):
+        for image_x, goal_x, offset_m in ((-0.3, GOAL[0], None), (0.3, GOAL[0] + 0.01, 0.20)):
+            with self.subTest(image_x=image_x, offset_m=offset_m):
+                self.setUp()
+                card = self.start_card(hardware_enable=True)
+                expected = (goal_x, *GOAL[1:])
+                rotation = arm_pose._quaternion_matrix(START_ORIENTATION)
+                palm = tuple(p + 0.06 * axis for p, axis in zip(expected, rotation[:, 2]))
+                origin = (-0.5, 0.0, 0.8)
+                ray = tuple(p - c for p, c in zip(palm, origin))
+                expected_offset = 0.04 if offset_m is None else offset_m
+                scale = 1 + expected_offset / math.hypot(*ray)
+                surface = dict(zip("xyz", (c + scale * delta for c, delta in zip(origin, ray))))
+                camera_origin = dict(zip("xyz", origin))
+                card._camera = Mock()
+                card._camera.locate.return_value = {
+                    "point": surface, "camera_origin": camera_origin, "pixel": {"u": 100, "v": 200},
+                    "depth_m": 0.8, "depth_stamp_ns": 123,
+                    "transform_source": "vendor_confirmed_coincident_mount",
+                }
+                status, result = self.run_move(card, image_xy=(image_x, 0.2), offset_m=offset_m)
+                self.assertEqual((status, result["state"]), ("completed", "done"), result)
+                card._camera.locate.assert_called_once_with(image_x, 0.2)
+                self.assertEqual(result["surface_point"], surface)
+                self.assertEqual(result["camera_origin"], camera_origin)
+                self.assertEqual(result["offset_m"], expected_offset)
+                self.assertLess(math.dist(result["palm_target"], palm), 1e-9)
+                self.assertAlmostEqual(math.dist(result["palm_target"], tuple(surface.values())), expected_offset)
+                self.assertGreater(result["palm_target"][2], surface["z"])
+                self.assertLess(math.dist(result["wrist_target"], expected), 1e-9)
+                self.assertLess(math.dist(result["wrist_reached"], expected), 0.00002)
+                self.assertGreaterEqual(result["palm_clearance_estimate_m"], expected_offset - 0.01)
+                self.assertEqual(result["depth_stamp_ns"], 123)
 
     def test_reachable_trajectory_adds_frames_to_respect_joint_speed(self):
         card = self.start_card(hardware_enable=True)
@@ -280,7 +313,8 @@ class ArmPoseTests(unittest.TestCase):
 
     def test_tracking_loss_reports_sent_points_and_actual_displacement(self):
         self.mpc = FakeMotion(follow=False)
-        status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
+        target = (*START_POSITION[:2], START_POSITION[2] + 0.03)
+        status, result = self.run_move(self.start_card(hardware_enable=True), target)
         self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
         details = result["details"]
         self.assertGreater(details["published_frames"], 0)
@@ -295,21 +329,61 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(self.mpc.requests[-1], "query")
         self.assertFalse(self.mpc.running)
 
-    def test_jog_validation_and_hardware_gate(self):
+    def test_image_validation_and_hardware_gate(self):
         card = self.start_card()
-        args = {"side": "right", "direction": "left", "distance_m": 0.01}
+        args = {"side": "right", "image_x": -0.2, "image_y": 0}
         for field, value, error in (
-            ("distance_m", 0.0, "BAD_ARGUMENT"),
-            ("distance_m", 0.101, "BAD_ARGUMENT"),
-            ("distance_m", float("nan"), "BAD_ARGUMENT"),
-            ("direction", "diagonal", "BAD_ARGUMENT"),
+            ("image_x", -1.01, "BAD_ARGUMENT"),
+            ("image_y", 1.01, "BAD_ARGUMENT"),
+            ("image_y", float("nan"), "BAD_ARGUMENT"),
+            ("image_x", True, "BAD_ARGUMENT"),
+            ("offset_m", -0.20, "BAD_ARGUMENT"),
+            ("offset_m", 0.0, "BAD_ARGUMENT"),
+            ("offset_m", float("inf"), "BAD_ARGUMENT"),
+            ("offset_m", "0.20", "BAD_ARGUMENT"),
             ("confirm", False, "BAD_ARGUMENT"),
         ):
             with self.subTest(field=field, value=value):
-                self.assertEqual(card.dispatch("jog", {**args, field: value})["error_code"], error)
-        self.assertEqual(card.dispatch("jog", args)["error_code"], "ARM_POSE_DISABLED")
-        self.assertEqual(card.dispatch("jog", {**args, "distance_m": 0.10})["error_code"], "ARM_POSE_DISABLED")
+                self.assertEqual(card.dispatch("move_to_image", {**args, field: value})["error_code"], error)
+        self.assertEqual(card.dispatch("move_to_image", args)["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_image_localization_failure_publishes_no_frames(self):
+        card = self.start_card(hardware_enable=True)
+        card._camera = Mock()
+        for code in ("DEPTH_INVALID", "CAMERA_TF_UNAVAILABLE"):
+            with self.subTest(code=code):
+                card._camera.locate.side_effect = arm_pose.CameraError(code, "Camera error")
+                status, result = self.run_move(card, image_xy=(0.2, -0.1))
+                self.assertEqual((status, result["error_code"]), ("error", code))
+                card._router.publish.assert_not_called()
+
+    def test_image_unreachable_or_cancelled_before_planning_publishes_no_frames(self):
+        card = self.start_card(hardware_enable=True)
+        card._camera = Mock()
+        location = {"point": {"x": 5.0, "y": 0.0, "z": 0.0},
+                    "camera_origin": {"x": 0.0, "y": 0.0, "z": 1.0}, "pixel": {"u": 1, "v": 2},
+                    "depth_m": 5.0, "depth_stamp_ns": 123,
+                    "transform_source": "vendor_confirmed_coincident_mount"}
+        card._camera.locate.return_value = location
+        status, result = self.run_move(card, image_xy=(0.2, -0.1))
+        self.assertEqual((status, result["error_code"]), ("error", "UNREACHABLE"))
+        self.assertEqual(result["surface_point"], location["point"])
+        card._router.publish.assert_not_called()
+
+        card._camera.locate.return_value = {**location, "point": {"x": 0.02, "y": 0.0, "z": 1.0}}
+        status, result = self.run_move(card, image_xy=(0.2, -0.1), offset_m=0.20)
+        self.assertEqual((status, result["error_code"]), ("error", "IMAGE_STANDOFF_UNAVAILABLE"))
+        card._router.publish.assert_not_called()
+
+        def cancel_locate(*coordinates):
+            card._cancel.set()
+            return location
+
+        card._camera.locate.side_effect = cancel_locate
+        status, result = self.run_move(card, image_xy=(0.2, -0.1))
+        self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
+        card._router.publish.assert_not_called()
 
     def test_pose_reports_both_wrist_mounting_faces_without_motion(self):
         card = self.start_card()
@@ -520,13 +594,13 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual((status, result["error_code"]), ("error", "MPC_ACTIVE"))
         self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
-    def test_direct_arm_owner_blocks_pose_move_and_jog(self):
+    def test_direct_arm_owner_blocks_move_and_image(self):
         card = self.start_card(hardware_enable=True)
         router = self.client._q5_body_command_router
         self.assertTrue(router.acquire("arm_control"))
-        for direction in (None, "up"):
-            with self.subTest(direction=direction):
-                status, result = self.run_move(card, direction=direction, distance_m=0.01)
+        for image_xy in (None, (0.1, 0.2)):
+            with self.subTest(image_xy=image_xy):
+                status, result = self.run_move(card, image_xy=image_xy)
                 self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
                 self.assertFalse(self.mpc.requests or self.mpc.waypoints)
                 self.assertFalse(router.acquire("arm_gesture"))
@@ -556,7 +630,8 @@ class ArmPoseTests(unittest.TestCase):
 
     def test_failed_move_also_commands_the_measured_joint_positions(self):
         self.mpc = FakeMotion(follow=False)
-        status, result = self.run_move(self.start_card(hardware_enable=True), direction="up", distance_m=0.03)
+        target = (*START_POSITION[:2], START_POSITION[2] + 0.03)
+        status, result = self.run_move(self.start_card(hardware_enable=True), target)
         self.assertEqual((status, result["error_code"]), ("error", "TRACKING_LOST"))
         names = arm_pose._arm_joint_names("right")
         holds = self.mpc.commands[-arm_pose.HOLD_REPETITIONS:]
