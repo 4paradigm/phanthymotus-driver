@@ -317,3 +317,10 @@ def test_deferred_energize_failure_releases_and_stops_instead_of_raising(field):
 def test_immediate_energize_without_any_frame_releases_torque():
     plugin = make_plugin(); start(plugin, seed=False); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False)) and stream["input_stamp_ms"]; assert plugin.dispatch("execute", {"confirm_motion": True})["energized"] is True and client.torques[-1] == [100] * 10
     stream["last_data_monotonic"] -= 5; plugin._on_watchdog(); assert client.torques[-1] == [0] * 10 and stream["starved"] and not stream["energized"]
+def test_occluded_locked_person_yields_to_a_visible_hand_after_grace():
+    plugin = make_plugin(); locked = payload(person_id=1, score=0.9)["persons"][0]; assert plugin._select_person("card", [locked], "right")["id"] == 1; hidden = payload(person_id=1, score=0.9, visible=False)["persons"][0]
+    other = payload(person_id=2, score=0.8)["persons"][0]
+    assert plugin._select_person("card", [hidden, other], "right")["id"] == 1   # brief occlusion: keep lock
+    plugin._person_seen["card"] -= 0.6
+    assert plugin._select_person("card", [hidden, other], "right")["id"] == 2   # grace expired: follow visible hand
+    assert plugin._select_person("card", [hidden, other], "right")["id"] == 2

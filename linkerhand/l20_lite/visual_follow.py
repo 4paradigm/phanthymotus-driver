@@ -77,7 +77,7 @@ class VisualFollowPlugin:
     PREFIX = PREFIX
     def __init__(self, hand, config: dict, ros2=None, gesture=None):
         self.hand, self.config, self._ros2 = hand, config, ros2; self._command_lock = getattr(hand, "_command_lock", threading.RLock()); hand._command_lock = self._command_lock; hand._servo = self
-        self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}; self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}; self._last_error, self._rejects = "", []
+        self._lock = threading.RLock(); self._bindings, self._person_lock, self._person_seen = {}, {}, {}; self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}; self._last_error, self._rejects = "", []
         self.speed = self._setting(config.get("speed", MAX_BASE_SPEED), "speed")
         if self.speed > MAX_BASE_SPEED: raise ValueError(f"servo.speed base must not exceed {MAX_BASE_SPEED}; speed_ratio is applied separately")
         self.speed_ratio = _number(config.get("speed_ratio", 1.5), 1.0, 3.0, "speed_ratio")
@@ -122,11 +122,11 @@ class VisualFollowPlugin:
             {"stop": ([], "停止跟随并立即释放力矩"), "pause": ([], "暂停跟随并释放力矩；保留绑定"),
              "execute": (["confirm_motion"], "开始跟随；确认 true 后上电，需先启动画布"), "resume": (["confirm_motion"], "仅恢复已暂停的跟随"),
              "info": ([], "只读查看绑定、检测到的手、最近目标与拒绝原因"), "config": (["bound_side"], "绑定到左手或右手；保存配置不会运动")},
-            {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"},
+            {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；点 start(execute) 或 resume 时需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
         schema["properties"]["action"].update({"title": "hand-imitate", "enum": ["execute", "pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "start"), ("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
-        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"})
+        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；点 start(execute) 或 resume 时需要"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：订阅带时间戳的 pose2d 骨架（pose 需开 hands），计算五指弯曲量，按已标定姿态映射到 L20 Lite 关节；确认后运动，丢失数据自动松手。",
                           schema, topic_in=[{"format": "sensor/pose2d", "desc": "Timestamped pose2d only: Unix capture timestamp required, hands:true", "contract": dict(POSE_INPUT_CONTRACT)}])
@@ -170,7 +170,7 @@ class VisualFollowPlugin:
                 connection._client.set_speeds(joint_speeds(min(255, round(self.speed * self.speed_ratio)))); connection._client.set_torques([self.torque] * JOINT_COUNT)
     def _stop_streams(self):
         with self._lock:
-            streams = list(self._streams); self._streams.clear(); self._person_lock.clear()
+            streams = list(self._streams); self._streams.clear(); self._person_lock.clear(); self._person_seen.clear()
         for instance_id in streams: self._release(instance_id)
         self._ownership(False)
         with self._lock:
@@ -354,16 +354,23 @@ class VisualFollowPlugin:
         if isinstance(raw, bool) or not isinstance(raw, (int, float)): return [], 0
         if not math.isfinite(raw) or raw <= 0: return [], 0
         stamp = int(float(raw) * 1000); return (persons, stamp) if stamp > 0 else ([], 0)
-    def _select_person(self, instance_id, persons):
+    def _hand_visible(self, kps, side):
+        if not isinstance(kps, list) or len(kps) < HAND_SLICES[side][1]: return False
+        hand = kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]]; pts = [p for p in hand if len(p) >= 2 and math.isfinite(p[0]) and math.isfinite(p[1])]; vis = [float(p[2]) for p in hand if len(p) >= 3 and math.isfinite(p[2])]
+        return len(pts) == 21 and (not vis or sum(vis) / len(vis) >= self.min_hand_visibility)
+    def _select_person(self, instance_id, persons, side="right"):
         valid = [p for p in persons if isinstance(p, dict) and isinstance(p.get("keypoints"), list)]
         if not valid: return None
         def score(p):
             s = p.get("score", 0.0); return float(s) if isinstance(s, (int, float)) and not isinstance(s, bool) else 0.0
-        locked_id = self._person_lock.get(instance_id)
-        if locked_id is not None:
-            for p in valid:
-                if p.get("id") == locked_id: return p
-        chosen = max(valid, key=score); self._person_lock[instance_id] = chosen.get("id"); return chosen
+        now = time.monotonic(); locked_id = self._person_lock.get(instance_id); locked = next((p for p in valid if p.get("id") == locked_id), None)
+        if locked is not None and self._hand_visible(locked.get("keypoints"), side):
+            self._person_seen[instance_id] = now; return locked
+        # Keep a briefly occluded tracked person instead of jumping to a bystander.
+        if locked is not None and now - self._person_seen.get(instance_id, 0.0) < 0.5: return locked
+        visible = [p for p in valid if self._hand_visible(p.get("keypoints"), side)]
+        if not visible: return locked or max(valid, key=score)
+        chosen = max(visible, key=score); self._person_lock[instance_id] = chosen.get("id"); self._person_seen[instance_id] = now; return chosen
     def accept(self, payload: dict, instance_id=None) -> bool:
         with self._command_lock: return self._accept(payload, instance_id)
     def _accept(self, payload: dict, instance_id=None) -> bool:
@@ -382,7 +389,7 @@ class VisualFollowPlugin:
         for instance_id, stream in streams.items():
             now = time.monotonic()
             if now - stream["last_command_monotonic"] < 1.0 / self.max_hz: self._reject("throttled"); continue
-            side = stream["side"]; person = self._select_person(instance_id, persons); kps = person.get("keypoints") if person else None
+            side = stream["side"]; person = self._select_person(instance_id, persons, side); kps = person.get("keypoints") if person else None
             if not kps or len(kps) < HAND_SLICES[side][1]:
                 stream.update(input_error=f"pose hands not enabled: need {HAND_SLICES[side][1]} keypoints, got {len(kps or [])}", hand_error=None); self._reject(stream["input_error"]); continue
             age_ms = int(time.time() * 1000) - pose_stamp

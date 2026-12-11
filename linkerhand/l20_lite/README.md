@@ -1,18 +1,18 @@
 # LinkerHand L20 Lite USB-RS485 driver
 
-## Continuous `servo` card
+## Continuous `hand-imitate` card
 
-Wire camera → pose (`hands:true`) → servo using **sensor/pose2d**, not data/json.
+Wire camera → pose (`hands:true`) → hand-imitate using **sensor/pose2d**, not data/json.
 The 59 points contain 17 body, 21 left-hand and 21 right-hand points. Configure
-each servo instance's `bound_side` when multiple hands are connected. Servo does
+each hand-imitate instance's `bound_side` when multiple hands are connected. hand-imitate does
 not start or reconfigure pose/Core. Canvas start subscribes but stays disarmed and returns the platform lifecycle state `ready` (with `armed: true`), not a custom state.
 Choose **Start** (`execute`) and `confirm_motion=true` to energize; **Pause**
 releases torque; **Resume** requires confirmation and a previously activated
-session. `stop` stops all servo instances. Keep the hardware-specific open/fist
+session. `stop` stops all hand-imitate instances. Keep the hardware-specific open/fist
 calibration, gains, gamma, thumb travel and speed settings for this installation.
 
 **Required extension:** `topic_in[].contract` and `info().input_contract` declare `motus.pose2d.timestamped/1`:
-persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate servo.
+persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate hand-imitate.
 Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
 Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`.
 Start/Resume refuses with visible `Input contract not ready` when the **contract** is wrong (no timestamp, or pose `hands` off so fewer than 59 points). A confirmed Start energizes **immediately**, whether or not the bound hand is visible at that instant; no position is commanded until a visible, valid bound-hand frame arrives. Momentary invisibility is reported in `hand_error` (including whether the other hand is visible, to catch a wrong `bound_side` or camera mirroring), and `info().energized` shows actual torque state. Accepted residual risk: with no visible hand there is no first command, so the shared sink's watchdog is not armed. The card's own timer releases torque after `watchdog_ms` (nominal 1000 ms; worst case ~1–1.5 s at the 0.5 s tick). During that window torque 100 holds the last posture without issuing joint commands, so fingers inside the hand can be pinched. Physical stop/pause is the primary mitigation. The input contract therefore does **not** guarantee a visible hand at the instant of energizing. `min_hand_visibility` (default 0.5) can be lowered for a weak/backlit camera.
@@ -25,7 +25,7 @@ joints** are clamped to `max_step` relative to that read. This read is necessary
 a normalized curl limit cannot guarantee raw-step limits. Fresh identical frames
 continue step-limited targets until reached; deadband does not strand them.
 Read/write failures release torque and stop streams. Values are protocol units,
-not angles or force. Explicit hand/gesture motion pauses **all** servo instances,
+not angles or force. Explicit hand/gesture motion pauses **all** hand-imitate instances,
 including another side; the admission lock drains in-flight frames before release
 and blocks restart until explicit motion ends. Confirmed Resume is required.
 Watchdog hold auto-recovers on fresh admitted data. Five consecutive periods
@@ -43,7 +43,7 @@ no camera/pose engine. Rejected samples are not included in this statistic.
 
 Old observations over 500 ms are dropped; TTL=`max(200,max_obs_age_ms)` is separate
 from the torque-hold window. This base sink has no future-tolerance option, so
-servo rejects timestamps more than 50 ms ahead before submission and reports
+hand-imitate rejects timestamps more than 50 ms ahead before submission and reports
 their signed age rather than clamping to zero. Rejected future frames cannot
 advance sink sequence or write positions. Pause validates input without commands or watchdog ticks;
 stop tears down streams; neither auto-resumes. The 0.5 s timer releases torque
