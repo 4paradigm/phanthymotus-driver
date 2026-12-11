@@ -265,6 +265,7 @@ class PreviewSession:
             self._processed = key
             origin, alignment = self.anchor["frame"], self.anchor["alignment"]
             results, targets = {}, {}
+            fell_back = False
             for side in SIDES:
                 delta = rotate(alignment, [a-b for a, b in zip(frame[side]["position"], origin[side]["position"])])
                 initial = self.anchor["poses"][side]
@@ -277,6 +278,19 @@ class PreviewSession:
                 targets[side] = target
                 results[side] = self.model.solve(side, target, self._seed[side])
             if not all(r["converged"] for r in results.values()):
+                # Wrist limits rarely reproduce a human palm rotation. Keep the
+                # operator's position and hold the measured end-effector
+                # orientation instead of dropping the whole mapping.
+                for side in SIDES:
+                    if results[side]["converged"]:
+                        continue
+                    held = self.model.forward(side, self._seed[side])[0][3:]
+                    relaxed = list(targets[side][:3]) + list(held)
+                    targets[side] = relaxed
+                    results[side] = self.model.solve(side, relaxed, self._seed[side])
+                if all(r["converged"] for r in results.values()):
+                    fell_back = True
+            if not all(r["converged"] for r in results.values()):
                 self._hold("ik_unreachable")
                 return
             relative_head = multiply(quaternion_matrix(frame["head_reference"]["orientation_xyzw"]),
@@ -288,6 +302,7 @@ class PreviewSession:
                             "source_sequence": self.last_sequence,
                             "received_monotonic_ns": frame["received_monotonic_ns"]}
             self.state, self.reason = "ready", "preview_only_no_motion"
+            self.preview["orientation_fallback"] = fell_back
 
     def output(self):
         """Latest preview for an output stage; caller must not mutate it."""

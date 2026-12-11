@@ -319,6 +319,57 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(self.send(mutate=lambda f: f.update(extensions={"future": [1, 2]})))
 
 
+class OrientationFallbackTest(unittest.TestCase):
+    class Model:
+        def neutral(self):
+            return {s: [0.] * 7 for s in SIDES}
+
+        def forward(self, side, q):
+            return [0., 0., 1., 0., 0., 0., 1.], [[0., 0., 1.]] * 3
+
+        def head(self, rotation, seed=None):
+            return {"radians": [0., 0.]}
+
+        def solve(self, side, target, seed):
+            ok = list(target[3:]) == [0., 0., 0., 1.]
+            return {"converged": ok, "joints": list(seed), "points": [[0., 0., 1.]] * 3,
+                    "position_error_m": 0., "orientation_error_rad": 0. if ok else 1.}
+
+        def description(self):
+            return {}
+
+    def test_unreachable_orientation_falls_back_to_position_only(self):
+        from kuavo_teleop.offline import sample, VirtualClock
+        from kuavo_teleop.session import PreviewSession
+        clock = VirtualClock()
+        session = PreviewSession(clock=clock, clock_id="offline-demo", model=self.Model())
+        session.start("/teleop/command")
+        seq = 0
+
+        def send(grip=0., confirm=False, twist=False):
+            nonlocal seq
+            seq += 1
+            clock.now += 33_000_000
+            frame = sample(seq, clock.now, grip=grip, confirm=confirm)
+            frame["received_monotonic_ns"] = clock.now
+            frame["head_reference"]["orientation_xyzw"] = [0., 0., .3826834, .9238795]
+            if twist:
+                # 90 degrees about x: the wrist cannot reproduce it.
+                for side in SIDES:
+                    frame[side]["orientation_xyzw"] = [.7071068, 0., 0., .7071068]
+            return session.receive(frame)
+
+        send()
+        session.calibrate()
+        send(twist=True)
+        send(twist=True)
+        send(grip=1., twist=True)
+        session.step()
+        self.assertTrue(session.engaged)
+        self.assertIsNotNone(session.preview)
+        self.assertTrue(session.preview["orientation_fallback"])
+
+
 class ModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
