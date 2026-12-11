@@ -16,7 +16,7 @@ from control import sensor_tool
 
 class CameraPointCloudPlugin:
     _NAME = "camera_pointcloud"
-    _FORMAT = "sensor/pointcloud-rgb"
+    _FORMAT = "sensor/pointcloud"
     _PREVIEW_POINTS = 40_000
 
     def __init__(self, config: dict, namespace: str, ros2):
@@ -122,10 +122,11 @@ class CameraPointCloudPlugin:
             return
 
         endian = ">" if msg.is_bigendian else "<"
+        xyz_names = ("x", "y", "z")
         dtype = np.dtype({
-            "names": ("x", "y", "z", "rgb"),
-            "formats": (endian + "f4",) * 3 + (endian + "u4",),
-            "offsets": offsets,
+            "names": xyz_names,
+            "formats": (endian + "f4",) * 3,
+            "offsets": offsets[:3],
             "itemsize": step,
         })
         cloud = np.ndarray(
@@ -138,12 +139,14 @@ class CameraPointCloudPlugin:
             return
         stride = (rows.size + self._PREVIEW_POINTS - 1) // self._PREVIEW_POINTS
         sampled = cloud[rows[::stride], columns[::stride]]
-        preview = np.empty(sampled.size, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<u4")])
-        for name in preview.dtype.names:
-            preview[name] = sampled[name]
+        # The installed canvas renderer expects packed little-endian XYZ.
+        preview = np.empty((sampled.size, len(xyz_names)), dtype="<f4")
+        for column, name in enumerate(xyz_names):
+            preview[:, column] = sampled[name]
 
         out = UInt8MultiArray()
-        out.data = array("B", struct.pack("<II", 16, preview.size) + preview.tobytes())
+        header = struct.pack("<II", preview.strides[0], sampled.size)
+        out.data = array("B", header + preview.tobytes())
         with self._lock:
             if self._running:
                 self._native_color_cloud_pub.publish(msg)

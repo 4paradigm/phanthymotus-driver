@@ -3080,14 +3080,16 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
 
-    def test_camera_pointcloud_preserves_native_header_and_packs_rgb_preview(self):
+    def test_camera_pointcloud_preserves_native_color_and_packs_xyz_preview(self):
         from camera_pointcloud import CameraPointCloudPlugin
 
         plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
         args = {"_tool_name": "camera_pointcloud"}
         self.assertEqual("waiting", plugin.dispatch("start", args)["state"])
         self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
-        self.assertEqual(plugin.get_tool()["topic_out"], plugin.dispatch("info", args)["topic_out"])
+        topic_out = [{"topic": "/robot/vision/camera_pointcloud", "format": "sensor/pointcloud"}]
+        self.assertEqual(topic_out, plugin.get_tool()["topic_out"])
+        self.assertEqual(topic_out, plugin.dispatch("info", args)["topic_out"])
 
         # Two padded, big-endian rows with nonstandard field offsets.
         def point(x, rgb):
@@ -3109,7 +3111,7 @@ class DevicePluginContractTests(unittest.TestCase):
         plugin._on_cloud(msg)
         self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
         self.assertEqual(
-            struct.pack("<IIfffI", 16, 1, 1.0, 2.0, 3.0, 0x00AE27F1),
+            struct.pack("<IIfff", 12, 1, 1.0, 2.0, 3.0),
             bytes(plugin._color_cloud_pub.messages[-1].data),
         )
         self.assertEqual("running", plugin.dispatch("status", args)["state"])

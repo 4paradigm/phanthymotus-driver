@@ -192,7 +192,7 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 点云默认转发 `cloud/slam`。Odin2 的 `cloud/raw` 虽然数据稳定，但处于
 传感器坐标系，设备安装俯角会直接体现在画面中；仅做 z 取反不能消除该倾斜。
 `cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
-`camera_pointcloud` 订阅 `topics.vision_depth_cloud`。`status` 会返回数据状态（`waiting`、`running`、`stale` 或 `idle`）和 `native_topic`。下游 ROS 2 节点可在 Core 域订阅 `/<namespace>/vision/camera_pointcloud/points`（`sensor_msgs/msg/PointCloud2`，Best Effort），直接读取原生 XYZRGB、时间戳和 `frame_id`。画布预览使用 `sensor/pointcloud-rgb`，每帧最多 40,000 点，需要支持此格式的 Core 版本。
+`camera_pointcloud` 订阅 `topics.vision_depth_cloud`。`status` 会返回数据状态（`waiting`、`running`、`stale` 或 `idle`）和 `native_topic`。下游 ROS 2 节点可在 Core 域订阅 `/<namespace>/vision/camera_pointcloud/points`（`sensor_msgs/msg/PointCloud2`，Best Effort），直接读取原生 XYZRGB、时间戳和 `frame_id`。画布预览使用现有 `sensor/pointcloud` 格式，每帧最多 40,000 个 XYZ 点，颜色由画布按高度映射。
 
 `pointcloud` 工具的 `select_source` action 在 `raw`/`slam` 之间切换。Odin2 topic 带逐设备前缀 `/{topic_prefix}/{model}/device{N}/`，
 默认按 `config.yaml:topics.vision_*` 的 `/manifold/ODIN2/device0` 订阅，
