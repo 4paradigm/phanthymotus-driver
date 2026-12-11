@@ -848,6 +848,66 @@ def test_charge_rejects_bad_coarse_distance():
         worker.charge({"x": 0, "y": 0, "theta": 0, "coarse_max_distance": 5.0})
 
 
+def test_confirm_cancel_retries_until_stop_confirmed(home):
+    """A failing first VMR stop must be retried before the job is released."""
+    plugin, fake, _, _ = home
+    calls = []
+
+    def flaky_cancel(job_id):
+        calls.append(job_id)
+        if len(calls) == 1:
+            raise RuntimeError("VMR stop rejected")
+        return {"stopped": True}
+
+    fake.cancel = flaky_cancel
+    assert plugin._confirm_cancel("job-x", attempts=5, delay=0.01) is True
+    assert len(calls) == 2
+
+    def always_reject(job_id):
+        raise RuntimeError("still rejected")
+
+    fake.cancel = always_reject
+    assert plugin._confirm_cancel("job-y", attempts=3, delay=0.01) is False
+
+
+def test_cancel_race_returns_trackable_action_id(home):
+    """Cancel inside the job-id race must still return a usable action id."""
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    entered = threading.Event()
+    release = threading.Event()
+    original_charge = fake.charge
+
+    def slow_charge(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original_charge(*args, **kwargs)
+
+    fake.charge = slow_charge
+
+    def reject(job_id):
+        raise RuntimeError("stop rejected")
+
+    fake.cancel = reject
+    result = {}
+
+    def run():
+        result["v"] = plugin.dispatch(
+            "go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+
+    t = threading.Thread(target=run)
+    t.start()
+    assert entered.wait(5)
+    plugin.dispatch("cancel", {})  # cancel before job id is assigned
+    release.set()
+    t.join(5)
+    assert not t.is_alive()
+    value = result["v"]
+    aid = value["action_id"]
+    assert isinstance(aid, str) and aid.startswith("rokae_home_")
+    assert value["state"] in ("cancelling", "cancelled", "running")
+
+
 def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
     from rokae.helios_home import vmr_client
 

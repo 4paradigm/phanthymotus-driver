@@ -417,16 +417,25 @@ class HomeCard:
                 job["charge_job"] = charge_job
                 cancelled = job["cancel"].is_set()
             if cancelled:
+                # A cancel that arrived before the job id was assigned must be
+                # confirmed against VMR.  If the immediate cancel fails, hand
+                # the job to _run_job which retries cancellation with backoff
+                # and only clears the action once VMR confirms stop.  Never
+                # leave the task running untracked or drop the action_id.
                 try:
                     self.client.cancel(job["job_id"])
-                except Exception as exc:
-                    self._pool.submit(self._run_job, job, charge_job, int(timeout))
-                    raise RuntimeError(
-                        f"cancelled before job id was assigned but VMR stop failed: {exc}") from exc
-                with self._lock:
-                    if self._job is job:
-                        self._job = None
-                return {"state": "cancelled", "action_id": job["action_id"], "dock": dock}
+                    confirmed = True
+                except Exception:
+                    confirmed = False
+                    job["cancel_retry"] = True
+                self._pool.submit(self._run_job, job, charge_job, int(timeout))
+                if confirmed:
+                    with self._lock:
+                        if self._job is job:
+                            self._job = None
+                    return {"state": "cancelled", "action_id": job["action_id"], "dock": dock}
+                return {"state": "cancelling", "action_id": _MarkedActionId(job["action_id"]),
+                        "dock": dock}
             self._pool.submit(self._run_job, job, charge_job, int(timeout))
         except Exception:
             with self._lock:
@@ -440,9 +449,28 @@ class HomeCard:
         if job is not None and job["action_id"] == action_id:
             job["response_sent"].set()
 
+    def _confirm_cancel(self, job_id, *, attempts=5, delay=0.2):
+        """Retry VMR cancel until the stop is confirmed (bounded)."""
+        last = None
+        for attempt in range(attempts):
+            try:
+                self.client.cancel(job_id)
+                return True
+            except Exception as exc:
+                last = exc
+                if attempt < attempts - 1:
+                    time.sleep(delay)
+        print(f"[home] failed to confirm VMR cancel for {job_id}: {last}", flush=True)
+        return False
+
     def _run_job(self, job, charge_job, timeout):
         status, result = "error", {}
         try:
+            if job.get("cancel_retry") and job.get("job_id"):
+                # Cancel raced ahead of job-id assignment and the immediate
+                # stop failed.  Retry until confirmed before touching the
+                # result, so a rejected motion task is never left untracked.
+                self._confirm_cancel(job["job_id"])
             result = charge_job.wait(timeout + 15)
             if self.require_charge_confirmation and self.charger is not None:
                 charger_state = self.charger.wait_charging(self.charge_confirm_timeout)
