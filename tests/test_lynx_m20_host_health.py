@@ -193,6 +193,38 @@ class RegistrationTest(unittest.TestCase):
 
 
 class HostTest(unittest.TestCase):
+    def test_default_pwm_path_uses_container_read_only_sysfs(self):
+        from host_health import DEFAULT_PWM_ROOT
+        self.assertEqual(Path("/sys/class/hwmon"), DEFAULT_PWM_ROOT)
+
+    def test_fan_pwm_in_host_metrics(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            metrics = HostMetrics(root, root, root, hwmon=root)
+            self.assertIsNone(metrics.snapshot()["pwm_raw"])
+            other = root / "hwmon0"
+            other.mkdir()
+            (other / "name").write_text("unrelated")
+            (other / "pwm1").write_text("99")
+            self.assertIsNone(metrics.snapshot()["pwm_raw"])
+            fan = root / "hwmon7"
+            fan.mkdir()
+            (fan / "name").write_text("pwmfan")
+            for value, expected in (("255", 255), ("0", 0), ("128", 128),
+                                    ("-1", None), ("256", None), ("bad", None)):
+                (fan / "pwm1").write_text(value)
+                sample = metrics.snapshot()
+                self.assertEqual(expected, sample["pwm_raw"])
+                if expected is not None:
+                    self.assertTrue(sample["available"])
+            (fan / "pwm1").write_text("255")
+            second = root / "hwmon8"
+            second.mkdir()
+            (second / "name").write_text("pwmfan")
+            (second / "pwm1").write_text("100")
+            self.assertIsNone(metrics.snapshot()["pwm_raw"])
+
+
     def test_cpu_memory_and_thermal(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);z=p/"thermal_zone0";z.mkdir()
@@ -233,3 +265,4 @@ class HostTest(unittest.TestCase):
             m.snapshot()
             (p/"stat").write_text("cpu 50 1 10 100 0 0 0 0\n")
             self.assertIsNone(m.snapshot()["cpu_usage_pct"])
+

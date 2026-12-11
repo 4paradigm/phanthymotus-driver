@@ -45,9 +45,29 @@ def cpu_ticks(path):
         return tuple(ticks)
     except (OSError,ValueError,IndexError):return None
 
+def fan_pwm(root):
+    """Read only the verified platform cooling driver, not arbitrary hwmon chips."""
+    matches = []
+    for dev in sorted(root.glob("hwmon*")):
+        try:
+            if (dev / "name").read_text().strip() == "pwmfan":
+                matches.append(dev)
+        except OSError:
+            continue
+    if len(matches) != 1:
+        return None
+    value = read_int(matches[0] / "pwm1")
+    return value if value is not None and 0 <= value <= 255 else None
+
+
+DEFAULT_PWM_ROOT = Path("/sys/class/hwmon")
+
+
 class HostMetrics:
-    def __init__(self,proc=Path("/proc"),thermal=Path("/sys/class/thermal"),storage=Path("/")):
+    def __init__(self,proc=Path("/proc"),thermal=Path("/sys/class/thermal"),storage=Path("/"),
+                 *,hwmon=DEFAULT_PWM_ROOT):
         self.proc,self.thermal,self.storage=proc,thermal,storage
+        self.hwmon=hwmon
         self.previous=None
     def snapshot(self):
         current=cpu_ticks(self.proc/"stat")
@@ -66,12 +86,13 @@ class HostMetrics:
         except OSError:disk=None
         temps=temperatures(self.thermal)
         mem=memory(self.proc/"meminfo")
+        pwm=fan_pwm(self.hwmon)
         return {"scope":"driver_visible_linux_proc_sysfs_and_root_filesystem",
                 "host_identity_verified":False,"cpu_usage_pct":cpu,
-                "memory":mem,"storage":disk,"temperatures":temps,
+                "memory":mem,"storage":disk,"temperatures":temps,"pwm_raw":pwm,
                 "remote_hosts":{"AOS":None,"NOS":None},
                 "remote_reason":"CpuData interface absent from pinned vendor package",
-                "available":bool(temps or mem or current)}
+                "available":bool(temps or mem or current or pwm is not None)}
 
 class HostHealthCard(QueryCard):
     PREFIX = "host_health"
@@ -80,7 +101,8 @@ class HostHealthCard(QueryCard):
 def build(nodes,namespace,cfg):
     metrics = HostMetrics()
     stream_metrics = HostMetrics()
-    return HostHealthCard("host_health", "Driver-visible CPU, memory, disk, thermal metrics; remote hosts unknown",
+    return HostHealthCard("host_health", "Driver-visible CPU, memory, disk, thermal and fan PWM metrics; remote hosts unknown",
                           cfg, metrics.snapshot, namespace=namespace, nodes=nodes,
                           stream_query=stream_metrics.snapshot,
                           reset_stream=lambda: setattr(stream_metrics, "previous", None))
+

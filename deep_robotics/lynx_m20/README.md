@@ -40,10 +40,11 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+机器人已到位。2026-12-11 在 M20 Pro GOS 对 `host_health` 候选代码完成隔离式只读真机验证：真实 procfs/sysfs/rootfs 指标、临时 MCP query/start/stop/restart，以及 Core 跨容器 DDS 数据流通过；共收到 7 帧，停止期间 0 帧。该测试未切换正式镜像，生产 MCP 当前仍未注册本轮候选 `host_health`；官方镜像、生产 MCP 与 Dashboard/Canvas 验收仍待完成。其他 Fast DDS 状态机、速度方向、选配件、充电及 Pro 导航仍需各自独立真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## host_health
 
 Registered by default, including when an older configuration omits the `host_health` section. Set `host_health.enabled: false` to disable the card explicitly. Use the `query` action to read current metrics.
 
-Read Linux procfs CPU delta, memory, thermal zones and root filesystem capacity on demand. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.
+Read Linux procfs CPU delta, memory, thermal zones, root filesystem capacity and raw fan PWM on demand and in the periodic data stream. `pwm_raw` is read only from the container-visible `/sys/class/hwmon`; only the single `pwmfan` device's `pwm1` (0–255) is accepted. The GOS Driver container exposes `/sys` as a read-only sysfs mount; the Card never writes PWM or fan-control attributes. Missing, invalid or ambiguous values are null. It is not RPM, and no fan control is exposed. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.
+
