@@ -252,7 +252,7 @@ class SessionTest(unittest.TestCase):
     def test_unreachable_input_discards_the_previous_ik_result(self):
         self.engage()
         self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
-        self.assertEqual(self.session.info()["reason"], "ik_unreachable")
+        self.assertTrue(self.session.info()["reason"].startswith("ik_unreachable"))
         self.assertIsNone(self.session.preview)
 
     def test_info_and_feedback_are_detached_and_pass_the_real_pico_validator(self):

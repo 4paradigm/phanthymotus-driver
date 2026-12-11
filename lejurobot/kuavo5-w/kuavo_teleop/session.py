@@ -291,7 +291,11 @@ class PreviewSession:
                 if all(r["converged"] for r in results.values()):
                     fell_back = True
             if not all(r["converged"] for r in results.values()):
-                self._hold("ik_unreachable")
+                worst = max(results.values(), key=lambda r: r["position_error_m"])
+                side = max(SIDES, key=lambda s: results[s]["position_error_m"])
+                self._hold(f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
+                           f"o={worst['orientation_error_rad']:.2f}rad,"
+                           f"fallback={fell_back}")
                 return
             relative_head = multiply(quaternion_matrix(frame["head_reference"]["orientation_xyzw"]),
                                      transpose(quaternion_matrix(origin["head_reference"]["orientation_xyzw"])))
