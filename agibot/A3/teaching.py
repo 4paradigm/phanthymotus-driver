@@ -1,0 +1,148 @@
+"""Connect the shared teaching workbench to A3's existing motion owner."""
+
+import math
+import secrets
+import time
+
+from teleop_control import REPLAY_COMPLETION_TIMEOUT_S
+from unitree.g1.skill_workbench import TeachingPlugin
+
+
+class A3TeachingAdapter:
+    title = "智元 A3 Ultra · 双臂"
+    resources = ["arm_l", "arm_r"]
+    completion_timeout = REPLAY_COMPLETION_TIMEOUT_S
+    presentation = {
+        "session_start": "controller",
+        "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
+        "grippers": False,
+        "recording_label": "双臂 · 14 关节",
+        "prepare_hint": "检查本体反馈与运控状态。",
+        "next_hint": "在画布启动 A3 遥操，松开双握把并长按 X+A 建立基准。",
+        "trial_hint": "手动恢复到录制起点附近并确认活动空间畅通，再按原速度试运行。",
+    }
+    replay_instruction = (
+        "执行前须满足 A3 原控制器的起点姿态和活动范围限制。"
+        "确认本次移动路径、双臂活动空间与接管后执行。"
+    )
+
+    def __init__(self, control, store, guard, feedback):
+        self.control = control
+        self.store = store
+        self.guard = guard
+        self.feedback = feedback
+        self.preview = None
+        self.capture = None
+
+    def info(self):
+        status, generation, running, fresh, last_action = self.control.teaching_status()
+        motion = status["motion"]
+        capture = motion.get("recording", {})
+        replay = motion.get("replay", {}).get("active", False)
+        mapped = running and (status["reason"] in {"grip_to_start", "release_confirmation_buttons", "following"}
+                              or motion["active"])
+        return {
+            "state": "teleop" if running else status["state"], "reason": status["reason"],
+            "busy": running or replay, "can_prepare": not (capture or replay),
+            "session_id": str(generation) if running else None,
+            "input_fresh": fresh, "mapped": mapped,
+            "can_record": mapped and fresh and not capture and not motion.get("robot_interlock"),
+            "recording": {**capture, "recording": bool(capture.get("active")),
+                          "complete": bool(capture and not capture["active"])},
+            "teleop_hint": ("松开双握把并长按 X+A 建立基准。" if running and not mapped else
+                            "请在画布启动 A3 遥操。" if not running else "按住双握把示范，松开握把暂停。"),
+            "last_action": last_action, "recordings": self.store.names(),
+        }
+
+    def check(self):
+        try:
+            reason = self.guard()
+            self.feedback()
+        except (OSError, RuntimeError, ValueError) as error:
+            reason = str(error) or "robot_state_unavailable"
+        available = self.info()["can_prepare"]
+        return {"ready": not reason and available, "checks": [
+            {"id": "feedback", "label": "本体反馈与运控状态", "ok": not reason, "reason": reason},
+            {"id": "control", "label": "示教准备状态", "ok": available},
+        ]}
+
+    def begin(self, args):
+        raise ValueError("请在画布启动 A3 遥操")
+
+    def record(self):
+        status = self.info()
+        if not status["can_record"]:
+            raise ValueError("live_mapped_teleop_required")
+        generation = int(status["session_id"])
+        result = self.control._record_start(generation)
+        self.capture = generation, result["recording"]["filename"]
+        return result
+
+    def finish(self):
+        if self.capture is None:
+            raise ValueError("no_teaching_recording")
+        generation, filename = self.capture
+        result = self.control.stop(generation=generation, recording_name=filename)
+        self.capture = None
+        return result
+
+    def stop(self):
+        self.preview = None
+        result = self.control.dispatch("stop", {})
+        self.capture = None
+        return result
+
+    def inspect(self, filename):
+        frames, checksum, binding = self.store.read(filename)
+        return {
+            "filename": filename, "sha256": checksum, "binding": binding,
+            "duration_seconds": frames[-1][0] / 1e9,
+            "preview": [{"t": stamp / 1e9, "joints": [math.degrees(q) for q in joints]}
+                        for stamp, joints in frames],
+        }
+
+    def start_difference(self, filename):
+        try:
+            frames = self.store.load(filename)
+            measured = self.control.preview_replay(filename, frames)
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"ready": False, "can_trial": False, "error": str(error)}
+        target = frames[0][1]
+        return {"ready": True, "can_trial": True,
+                "target_joints_deg": [math.degrees(q) for q in target],
+                "joint_delta_deg": [math.degrees(q - actual) for q, actual in zip(target, measured)]}
+
+    def play(self, filename, args):
+        _, generation, _, _, _ = self.control.teaching_status()
+        frames, checksum, binding = self.store.read(filename)
+        signature = filename, generation, checksum
+        if args.get("execute") is not True:
+            self.control.preview_replay(filename, frames)
+            token = secrets.token_hex(16)
+            self.preview = token, time.monotonic() + 60, signature
+            return {"preview_id": token, "executed": False, "duration_seconds": frames[-1][0] / 1e9,
+                    "binding": binding, "binding_label": self.title, "description": self.presentation["trial_hint"]}
+        if args.get("workspace_clear") is not True or args.get("take_control") is not True:
+            raise ValueError("user_confirmation_required")
+        preview = self.preview
+        if not preview or preview[0] != args.get("preview_id") or time.monotonic() >= preview[1] or preview[2] != signature:
+            raise ValueError("teaching_preview_expired")
+        self.preview = None
+        return self.control._play(filename, generation=generation, checksum=checksum)
+
+    def wait(self, action_id):
+        deadline = time.monotonic() + self.completion_timeout
+        while time.monotonic() < deadline:
+            _, generation, _, _, action = self.control.teaching_status()
+            if not action or action["action_id"] != action_id:
+                return {"action_id": action_id, "status": "cancelled", "result": {"reason": "action_replaced"}}
+            if action["status"] != "running":
+                return action
+            time.sleep(0.05)
+        self.control.stop(generation=generation)
+        return {"action_id": action_id, "status": "error", "result": {"reason": "completion_timeout"}}
+
+
+def teaching_plugin(control, store, guard, feedback):
+    return TeachingPlugin(A3TeachingAdapter(control, store, guard, feedback),
+                          store.directory.parent / "skills", "a3_teaching")

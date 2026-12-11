@@ -90,7 +90,7 @@ class FakePublisher:
 
 
 class FakeNode:
-    def __init__(self, name, context=None):
+    def __init__(self, name, context=None, **kwargs):
         self.name = name
         self.context = context
         self.publishers = {}
@@ -166,6 +166,10 @@ class FakeROS2:
         self.ctx_core = object()
         self.executor_robot = FakeExecutor(context=self.ctx_robot)
         self.executor_core = FakeExecutor(context=self.ctx_core)
+        self.isolated_robot_nodes = []
+
+    def start_robot_node(self, node):
+        self.isolated_robot_nodes.append(node)
 
 
 def _install_ros_stubs():
@@ -581,6 +585,21 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertFalse(plugin.has_stream, f"{name} must not claim a stream without the wheel")
         skill_play = find_plugin(plugins, "skill_play")
         self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
+
+    def test_estop_and_battery_use_the_isolated_robot_node(self):
+        try:
+            from aimdk.protocol.hal.state import hal_state_channel_pb2  # noqa: F401
+        except ImportError:
+            self.skipTest("需要 A3 镜像中的 AimDK SDK")
+        ros2 = FakeROS2()
+        config = json.loads(json.dumps({**BASE_CONFIG, "plugins": FULL_PLUGINS}))
+        plugins, _ = build_bundle_plugins(config, ros2=ros2)
+        nodes = find_plugin(plugins, "estop").nodes
+        state_node, = ros2.isolated_robot_nodes
+        state_topics = {nodes.streams[key]["robot_topic"] for key in ("estop", "battery")}
+        self.assertIs(state_node.context, ros2.ctx_robot)
+        self.assertEqual({topic for topic, _ in state_node.subscriptions}, state_topics)
+        self.assertTrue(state_topics.isdisjoint(dict(nodes.robot.subscriptions)))
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
         # 显式模拟模块缺失，避免构建镜像里的 ROS 包被重新导入。

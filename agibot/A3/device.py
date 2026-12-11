@@ -812,7 +812,7 @@ class A3Nodes:
                     print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
 
         def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
-                   re_encode=None):
+                   re_encode=None, *, node=None):
             core_topic = _core_topic(namespace, key)
             as_json = fmt == "data/json"
             if key == "lidar_cloud":
@@ -923,7 +923,9 @@ class A3Nodes:
                     re_encode is not None or key == "lidar_cloud" or is_relay_camera
                 ) else None
             kwargs = {"callback_group": callback_group} if callback_group is not None else {}
-            subscription_node = self.media_robot if (callback_group is not None and self.media_robot is not None) else self.robot
+            subscription_node = node
+            if subscription_node is None:
+                subscription_node = self.media_robot if (callback_group is not None and self.media_robot is not None) else self.robot
             if self._jazzy_relay and key == "lidar_cloud":
                 msg_type = UInt8MultiArray
                 robot_topic = _core_topic(namespace, "lidar_cloud")
@@ -1036,13 +1038,15 @@ class A3Nodes:
         if self._pb is not None and wrapper_type is not None:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
             estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
-            # BMS/emergency writers on the robot use the sensor-data
-            # (BEST_EFFORT) profile.  Do not force RELIABLE here: DDS treats
-            # that as incompatible and the state stream then stays empty.
+            # 实机上 IMU 等回调仍在更新时，共用执行器的急停和电池订阅可能长期没有回调。
+            # 独立节点使用同一机器人 ROS 域和 BEST_EFFORT，隔离回调调度。
+            state_node = Node("agibot_a3_system_feedback", context=ros2.ctx_robot,
+                              enable_rosout=False, start_parameter_services=False)
             mirror("battery", wrapper_type, bms_topic, "data/json",
-                   json_filter=self._decode_bms)
+                   json_filter=self._decode_bms, node=state_node)
             mirror("estop", wrapper_type, estop_topic, "data/json",
-                   json_filter=self._decode_emergency)
+                   json_filter=self._decode_emergency, node=state_node)
+            ros2.start_robot_node(state_node)
             mirror("skill_status", wrapper_type, "/skill/pilot/skill_status",
                    "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
@@ -1523,6 +1527,8 @@ class A3Nodes:
             try:
                 executor.spin_once(timeout_sec=0.05)
             except Exception as exc:
+                if not ok():
+                    break
                 # A take on a subscription destroyed after dispatch; harmless.
                 if type(exc).__name__ != "InvalidHandle":
                     raise
@@ -1818,12 +1824,21 @@ class A3Nodes:
             raise ValueError("non_finite_arm_feedback")
         return feedback
 
-    def publish_teleop_arms(self, positions):
+    def teleop_estop_status(self):
         with self.lock:
             emergency = self._teleop_emergency
-        if emergency is None or time.monotonic_ns() - emergency[0] >= TELEOP_ESTOP_FEEDBACK_MAX_NS:
+        age_ns = None if emergency is None else time.monotonic_ns() - emergency[0]
+        if age_ns is None or not 0 <= age_ns < TELEOP_ESTOP_FEEDBACK_MAX_NS:
+            state = "stale"
+        else:
+            state = "active" if emergency[1] else "clear"
+        return {"state": state, "age_ms": age_ns / 1_000_000 if age_ns is not None else None}
+
+    def publish_teleop_arms(self, positions):
+        emergency = self.teleop_estop_status()["state"]
+        if emergency == "stale":
             raise ValueError("estop_feedback_stale")
-        if emergency[1]:
+        if emergency == "active":
             raise ValueError("emergency_stop_active")
         if tuple(positions) != tuple(ARM_JOINTS["left"] + ARM_JOINTS["right"]):
             raise ValueError("incomplete_arm_command")
@@ -6858,7 +6873,11 @@ def build_plugins(config, namespace, ros2):
 
         plugins["teleop_control"] = TeleopControlPlugin(
             nodes.core, nodes._String, namespace, motion_factory=motion_factory,
-            trajectory_store=trajectory_store,
+            trajectory_store=trajectory_store, estop_status=nodes.teleop_estop_status,
+        )
+        from teaching import teaching_plugin
+        plugins["a3_teaching"] = teaching_plugin(
+            plugins["teleop_control"], trajectory_store, nodes.teleop_guard, nodes.teleop_joint_feedback,
         )
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin

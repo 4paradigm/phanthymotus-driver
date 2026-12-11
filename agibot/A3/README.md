@@ -85,6 +85,16 @@ and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
 `teleop_device → teleop_control`。启动后可在控制卡的「查看数据流」查看
 `/agibot_a3/teleop_control/state`。`waiting_input` 表示还没收到有效帧，
 `input_clock_mismatch` 表示输入与 Driver 的主机时钟不匹配。
+PICO 头显通过 `/teleop/state` 接收当前会话的提示，依次显示 X+A 确认、松开组合键和双握把接通。
+画布和 `info` 的 `estop_feedback` 显示急停反馈状态与接收年龄。反馈缺失或达到 500 毫秒时，
+卡片拒绝下发双臂指令。
+
+`a3_teaching` 是独立示教卡，复用同一个 `teleop_control` 实例，可在示教工作台管理录制和复现。
+
+如果 Motus 和 PICO 服务在 ADU，而头显网络只能访问 HDU，需要通过现场已配置的 HDU `15743`
+转发访问 ADU 的 PICO 配对服务。将 `PICO_PUBLIC_HOST` 设为头显实际可访问的入口，使用其
+`https://<入口地址>:15743/onboarding` 打开配对页。Motus 画布使用 `15678`，PICO Driver 的
+`15742` 是上位机内部接口。
 
 AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前由现场人员按智元手册处理
 `motion_player` 并确认已释放该通道，因为停用它会影响原厂动作播放。

@@ -10,7 +10,9 @@ from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from common.snapshot_archive import CompletionGate, acp_notify
-from common.teleop_contract import COMMAND_FORMAT, COMMAND_TOPIC, MAX_WIRE_BYTES, validate_input
+from common.teleop_contract import (
+    COMMAND_FORMAT, COMMAND_TOPIC, FEEDBACK_SCHEMA, MAX_WIRE_BYTES, STATE_TOPIC, validate_input,
+)
 from common.vendor_runtime import action_schema, tool
 from teleop_motion import INPUT_AGE_NS
 
@@ -20,6 +22,12 @@ BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 STATUS_INTERVAL_S = 0.05
 REPLAY_TIMEOUT_S = 90.0
 REPLAY_COMPLETION_TIMEOUT_S = 105
+PICO_READY_REASONS = {
+    "waiting_baseline_confirmation": "waiting_baseline_confirmation",
+    "operator_finished": "waiting_baseline_confirmation",
+    "release_confirmation_buttons": "release_buttons_then_regrip",
+    "grip_to_start": "regrip_required",
+}
 
 
 class _AdmittedReplay(str):
@@ -36,6 +44,7 @@ class _InputSession:
         self.epoch = None
         self.sequence = -1
         self.received_at = None
+        self.tracked = False
 
     def admit(self, packet, now_ns):
         frame = validate_input(packet, clock_id=self.clock_id, now_ns=now_ns,
@@ -53,6 +62,7 @@ class _InputSession:
             if (epoch == self.epoch and sequence <= self.sequence) or received_at < self.received_at:
                 raise ValueError("input_out_of_order")
         self.source, self.epoch, self.sequence, self.received_at = source, epoch, sequence, received_at
+        self.tracked = all(frame[key]["tracked"] for key in ("head_reference", "left", "right"))
         return frame
 
 
@@ -60,14 +70,18 @@ class TeleopControlPlugin:
     PREFIX = "teleop_control"
 
     def __init__(self, core, msg_type, namespace, *, motion_factory, trajectory_store,
-                 clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify):
+                 clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify, estop_status=None):
         self._core = core
         self._msg_type = msg_type
         self._clock_ns = clock_ns
         self._clock_id = clock_id
         self._motion_factory = motion_factory
         self._trajectory_store = trajectory_store
+        self._estop_status = estop_status
         self._topic = f"/{namespace}/{self.PREFIX}/state"
+        self._control_instance_id = f"{namespace}_{self.PREFIX}"
+        self._feedback_epoch = uuid4().hex
+        self._feedback_sequence = 0
         self._lifecycle_lock = Lock()
         self._state_lock = Lock()
         self._record_lock = Lock()
@@ -75,6 +89,7 @@ class TeleopControlPlugin:
         self._session = None
         self._motion = None
         self._publisher = None
+        self._feedback_publisher = None
         self._subscription = None
         self._thread = None
         self._input_error = None
@@ -115,16 +130,22 @@ class TeleopControlPlugin:
     def start(self):
         """Driver 启动时仅注册卡片，等待画布启动控制会话。"""
 
-    def stop(self):
+    def stop(self, *, generation=None, recording_name=None):
         with self._lifecycle_lock:
-            self._generation += 1
-            motion = self._shutdown_locked()
+            if generation is not None and self._generation != generation:
+                if recording_name is None:
+                    raise ValueError("teaching_session_changed")
+                motion = None
+            else:
+                self._generation += 1
+                motion = self._shutdown_locked()
         # 已停止下发，释放生命周期锁后才获取录制锁并写盘。
-        return self._save_recording(motion)
+        return self._save_recording(motion, recording_name=recording_name)
 
     def _shutdown_locked(self):
         with self._state_lock:
             motion, self._motion = self._motion, None
+            session = self._session
             self._motion_fault = self._session = None
             self._closed.set()
         if motion is not None:
@@ -137,11 +158,14 @@ class TeleopControlPlugin:
                 self._core.destroy_subscription(subscription)
             try:
                 self._publish(self._status())
+                if session is not None and session.source is not None:
+                    self._publish_pico(self._pico_feedback(session, {"state": "idle", "reason": "stopped",
+                                                                  "motion": {"active": False}}))
             except (RuntimeError, ValueError):
                 LOGGER.exception("遥操已停止，但无法发布停止状态")
         return motion
 
-    def _save_recording(self, motion):
+    def _save_recording(self, motion, *, recording_name=None):
         with self._record_lock:
             capture = motion.take_recording() if motion is not None else None
             if capture is not None:
@@ -150,6 +174,11 @@ class TeleopControlPlugin:
                                             "reason": "recording_too_short"}
                 else:
                     self._pending_recordings.append(capture)
+            if recording_name is not None:
+                if (self._last_recording or {}).get("filename") == recording_name:
+                    return self._last_recording
+                if not any(item.filename == recording_name for item in self._pending_recordings):
+                    raise ValueError("teaching_recording_changed")
             while self._pending_recordings:
                 capture = self._pending_recordings[0]
                 try:
@@ -159,10 +188,14 @@ class TeleopControlPlugin:
                     self._last_recording = {**capture.status(), "complete": False, "reason": str(error)}
                     raise
                 self._pending_recordings.pop(0)
+                if capture.filename == recording_name:
+                    break
             return self._last_recording
 
-    def _record_start(self):
+    def _record_start(self, generation=None):
         with self._record_lock, self._lifecycle_lock, self._state_lock:
+            if generation is not None and self._generation != generation:
+                raise ValueError("teaching_session_changed")
             if self._pending_recordings:
                 raise ValueError("save_previous_recording_first")
             if self._session is None or self._motion is None or self._motion_fault:
@@ -210,11 +243,18 @@ class TeleopControlPlugin:
             if self._motion is not None and self._motion.status().get("replay", {}).get("active"):
                 raise ValueError("replay_active")
 
-    def _play(self, filename):
+    def _play(self, filename, *, generation=None, checksum=None):
         with self._lifecycle_lock:
             self._check_replay_idle()
+            if generation is not None and self._generation != generation:
+                raise ValueError("motion_changed_since_preview")
             generation = self._generation
-        frames = self._trajectory_store.load(filename)
+        if checksum is None:
+            frames = self._trajectory_store.load(filename)
+        else:
+            frames, actual_checksum, _ = self._trajectory_store.read(filename)
+            if actual_checksum != checksum:
+                raise ValueError("recording_changed_since_preview")
         motion = self._motion_factory()
         motion.prepare_replay(filename, frames)
         with self._lifecycle_lock:
@@ -269,6 +309,8 @@ class TeleopControlPlugin:
                 raise RuntimeError("无法读取上位机时钟标识")
             session = _InputSession(clock_id)
             self._ensure_publisher()
+            if self._feedback_publisher is None:
+                self._feedback_publisher = self._core.create_publisher(self._msg_type, STATE_TOPIC, 1)
             motion = self._motion_factory()
             subscription = self._core.create_subscription(
                 self._msg_type, input_topic, lambda msg: self._receive(session, msg.data), 16,
@@ -316,34 +358,90 @@ class TeleopControlPlugin:
 
     def _status(self):
         with self._state_lock:
-            if self._motion_fault:
-                return {"state": "error", "reason": self._motion_fault, "motion": {"active": False}}
-            if self._motion is None:
-                return {"state": "idle", "reason": "stopped", "motion": {"active": False}}
-            motion = self._motion.status()
-            if self._session is None:
-                state = "running" if motion["replay"]["active"] else "idle"
-                return {"state": state, "reason": motion["reason"], "motion": motion}
-            received_at = self._session.received_at
-            if self._input_error is not None:
-                reason = self._input_error
-            elif received_at is None:
-                reason = "waiting_input"
-            elif self._clock_ns() - received_at >= INPUT_AGE_NS:
-                reason = "input_timeout"
-            else:
-                reason = motion["reason"]
-            return {"state": "running", "reason": reason, "motion": motion}
+            return self._status_locked()
+
+    def _status_locked(self):
+        feedback = {"estop_feedback": self._estop_status()} if self._estop_status is not None else {}
+        if self._motion_fault:
+            return {"state": "error", "reason": self._motion_fault, "motion": {"active": False}, **feedback}
+        if self._motion is None:
+            return {"state": "idle", "reason": "stopped", "motion": {"active": False}, **feedback}
+        motion = self._motion.status()
+        if self._session is None:
+            state = "running" if motion["replay"]["active"] else "idle"
+            return {"state": state, "reason": motion["reason"], "motion": motion, **feedback}
+        received_at = self._session.received_at
+        if self._input_error is not None:
+            reason = self._input_error
+        elif received_at is None:
+            reason = "waiting_input"
+        elif self._clock_ns() - received_at >= INPUT_AGE_NS:
+            reason = "input_timeout"
+        else:
+            reason = motion["reason"]
+        return {"state": "running", "reason": reason, "motion": motion, **feedback}
+
+    def preview_replay(self, filename, frames):
+        with self._lifecycle_lock:
+            self._check_replay_idle()
+        return self._motion_factory().prepare_replay(filename, frames)
+
+    def teaching_status(self):
+        with self._lifecycle_lock:
+            status = self._status()
+            with self._state_lock:
+                received_at = self._session.received_at if self._session is not None else None
+                input_fresh = (received_at is not None and self._input_error is None
+                               and self._clock_ns() - received_at < INPUT_AGE_NS)
+                return status, self._generation, self._session is not None, input_fresh, self._last_action
 
     def _publish(self, state):
         message = self._msg_type()
         message.data = json.dumps(state, allow_nan=False)
         self._publisher.publish(message)
 
+    def _pico_feedback(self, session, status):
+        """由同一入站会话生成头显只读反馈，画布状态格式保持兼容。"""
+        now = self._clock_ns()
+        available = (status["state"] != "idle" and session.tracked and self._input_error is None
+                     and 0 <= now - session.received_at < INPUT_AGE_NS)
+        reason = status["reason"]
+        active = status["motion"]["active"]
+        estop = status.get("estop_feedback", {}).get("state")
+        if status["state"] == "error" or estop in ("stale", "active"):
+            state = "fault"
+            reason = {"stale": "estop_feedback_stale", "active": "emergency_stop_active"}.get(estop, reason)
+        elif active:
+            state = "active"
+        elif reason in PICO_READY_REASONS:
+            state, reason = "ready", PICO_READY_REASONS[reason]
+        else:
+            state = "hold"
+        self._feedback_sequence += 1
+        return {"schema": FEEDBACK_SCHEMA, "instance_id": session.source[0],
+                "control_instance_id": self._control_instance_id, "server_epoch": self._feedback_epoch,
+                "clock_id": session.clock_id, "sequence": self._feedback_sequence,
+                "emitted_monotonic_ns": now, "source_sequence": session.sequence,
+                "connection_epoch": session.epoch[0], "space_epoch": session.epoch[1],
+                "mapping_epoch": self._generation, "mode": "live", "available": available,
+                "state": state, "reason": reason, "capabilities": [],
+                "execution": {"state": "active" if active else "idle", "output_active": active},
+                "receipts": []}
+
+    def _publish_pico(self, feedback):
+        message = self._msg_type()
+        message.data = json.dumps(feedback, allow_nan=False)
+        self._feedback_publisher.publish(message)
+
     def _run(self):
         while not self._closed.wait(STATUS_INTERVAL_S):
             try:
-                self._publish(self._status())
+                with self._state_lock:
+                    status, session = self._status_locked(), self._session
+                    feedback = self._pico_feedback(session, status) if session is not None and session.source else None
+                self._publish(status)
+                if feedback is not None:
+                    self._publish_pico(feedback)
             except (RuntimeError, ValueError):
                 LOGGER.exception("遥操状态发布失败，停止控制")
                 with self._state_lock:

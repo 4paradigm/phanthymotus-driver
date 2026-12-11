@@ -273,6 +273,10 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes._teleop_emergency = (time.monotonic_ns(), True)
         with self.assertRaisesRegex(ValueError, "emergency_stop_active"):
             self.nodes.publish_teleop_arms(self.command)
+        self.nodes._teleop_emergency = (time.monotonic_ns() - 500_000_000, False)
+        self.assertEqual(self.nodes.teleop_estop_status()["state"], "stale")
+        with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
+            self.nodes.publish_teleop_arms(self.command)
         self.nodes._teleop_emergency = (time.monotonic_ns(), False)
         with self.assertRaisesRegex(ValueError, "incomplete_arm_command"):
             self.nodes.publish_teleop_arms({})

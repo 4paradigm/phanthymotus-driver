@@ -240,6 +240,7 @@ class ArmFollower:
                 raise ValueError("replay_joint_excursion")
             self._replay = _Replay(filename, frames, measured)
             self._reason = "moving_to_start"
+            return measured
 
     def update_guard(self):
         try:

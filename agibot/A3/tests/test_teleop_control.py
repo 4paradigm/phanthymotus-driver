@@ -16,7 +16,9 @@ for path in (DRIVER_DIR.parents[1], DRIVER_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from common.teleop_contract import COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC, TRACKING_FRAME
+from common.teleop_contract import (
+    COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC, STATE_TOPIC, TRACKING_FRAME, validate_feedback,
+)
 from common.vendor_runtime import DriverBundle
 from teleop_control import TeleopControlPlugin
 from teleop_motion import INPUT_AGE_NS
@@ -28,6 +30,12 @@ class TeleopControlTest(unittest.TestCase):
         self.now = 200_000_000
         self.sequence = 0
         self.core = Mock()
+        self.pico_publisher = Mock()
+        self.feedback_sent = Event()
+        self.pico_publisher.publish.side_effect = lambda _message: self.feedback_sent.set()
+        self.core.create_publisher.side_effect = lambda _type, topic, _qos: (
+            self.pico_publisher if topic == STATE_TOPIC else self.core.create_publisher.return_value
+        )
         self.motion = Mock()
         self.motion.status.return_value = {"active": False, "reason": "waiting_baseline_confirmation"}
         self.motion.take_recording.return_value = None
@@ -95,6 +103,45 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.dispatch("stop")["state"], "idle")
         self.motion.stop.assert_called_once()
         self.core.destroy_subscription.assert_called_once()
+
+    def feedback(self):
+        self.assertTrue(self.feedback_sent.wait(1))
+        envelope = json.loads(self.pico_publisher.publish.call_args.args[0].data)
+        return validate_feedback(envelope, instance_id="pico", clock_id="local-boot", now_ns=self.now)
+
+    def test_pico_feedback_maps_a3_stages_and_preserves_session_identity(self):
+        self.connect()
+        self.send()
+        first = self.feedback()
+        self.assertEqual((first["state"], first["reason"]), ("ready", "waiting_baseline_confirmation"))
+        self.assertEqual((first["connection_epoch"], first["space_epoch"], first["source_sequence"]), (1, 1, 1))
+        self.assertTrue(first["available"])
+        for reason, label in (("release_confirmation_buttons", "release_buttons_then_regrip"),
+                              ("grip_to_start", "regrip_required")):
+            self.motion.status.return_value = {"active": False, "reason": reason}
+            self.feedback_sent.clear()
+            self.assertEqual(self.feedback()["reason"], label)
+
+        self.dispatch("stop")
+        stopped = self.feedback()
+        self.assertFalse(stopped["available"])
+        self.connect()
+        self.feedback_sent.clear()
+        self.send()
+        resumed = self.feedback()
+        self.assertEqual(resumed["server_epoch"], first["server_epoch"])
+        self.assertGreater(resumed["sequence"], stopped["sequence"])
+
+    def test_pico_reports_estop_fault_and_expires_old_input(self):
+        self.plugin._estop_status = lambda: {"state": "stale", "age_ms": 501}
+        self.connect()
+        self.send()
+        blocked = self.feedback()
+        self.assertEqual((blocked["state"], blocked["reason"]), ("fault", "estop_feedback_stale"))
+        self.assertEqual(self.dispatch("info")["estop_feedback"]["age_ms"], 501)
+        self.now += INPUT_AGE_NS
+        self.feedback_sent.clear()
+        self.assertFalse(self.feedback()["available"])
 
     def test_invalid_clock_source_or_sequence_stops_motion_admission(self):
         self.connect()
@@ -336,6 +383,56 @@ class TeleopControlTest(unittest.TestCase):
         path.write_text(json.dumps(file))
         self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_joint_excursion")
         self.factory.assert_not_called()
+
+    def test_teaching_card_reuses_control_for_recording_and_confirmed_trial(self):
+        from teaching import teaching_plugin
+
+        self.store.directory /= "recordings"
+        teaching = teaching_plugin(self.plugin, self.store, lambda: None, lambda: (0., 0.))
+        bundle = DriverBundle([self.plugin, teaching])
+
+        def call(action, **args):
+            return bundle.dispatch("a3_teaching", {"action": action, **args})
+
+        self.assertEqual([card["name"] for card in bundle.get_all_tools()],
+                         ["teleop_control", "a3_teaching"])
+        self.assertIn("html", call("ui"))
+        self.assertTrue(call("check")["ready"])
+        self.factory.assert_not_called()
+        draft = call("new")["id"]
+        self.connect()
+        self.send()
+        self.motion.status.return_value = {"active": False, "reason": "grip_to_start"}
+        capture = Capture()
+        self.motion.record_start.return_value = capture.status()
+        self.motion.take_recording.side_effect = [capture, None]
+        self.assertEqual(call("record", draft_id=draft)["recording"]["filename"], capture.filename)
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        save = self.store.save
+        with patch.object(self.store, "save", side_effect=OSError("write failed")) as write:
+            with self.assertRaisesRegex(OSError, "write failed"):
+                call("finish", draft_id=draft)
+            write.side_effect = save
+            self.assertTrue(call("finish", draft_id=draft)["complete"])
+        self.assertEqual(self.dispatch("info")["state"], "idle")
+
+        self.motion.prepare_replay.return_value = (0., 0.)
+        self.motion.wait_replay.return_value = True
+        self.motion.status.return_value = {"active": False, "reason": "replay_completed",
+                                           "replay": {"active": False, "frame": 2}}
+        preview = call("trial", draft_id=draft)
+        self.assertFalse(preview["executed"])
+        self.assertEqual(self.motion.start.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "user_confirmation_required"):
+            call("trial", draft_id=draft, execute=True, preview_id=preview["preview_id"])
+        result = call("trial", draft_id=draft, execute=True, preview_id=preview["preview_id"],
+                      workspace_clear=True, take_control=True)
+        bundle.action_response_sent(result["action_id"])
+        teaching.observer.join(2)
+        self.assertEqual(call("info")["draft"]["trial"]["status"], "completed")
+        saved = call("save", draft_id=draft, name="双臂示范", conditions="工位清空", effect_confirmed=True)
+        self.assertIn("asset_id", saved)
 
     def test_trajectory_store_rejects_symlink_and_non_regular_files(self):
         capture = Capture()

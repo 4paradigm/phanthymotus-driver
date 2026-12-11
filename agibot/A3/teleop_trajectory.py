@@ -132,6 +132,10 @@ class TrajectoryStore:
         return {**capture.status(), "complete": True, "duration_s": frames[-1][0] / 1e9}
 
     def load(self, filename):
+        frames, _, _ = self.read(filename)
+        return frames
+
+    def read(self, filename):
         if not isinstance(filename, str) or not RECORDING_NAME.fullmatch(filename):
             raise ValueError("invalid_trajectory_filename")
         fd = os.open(self.directory / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -153,4 +157,4 @@ class TrajectoryStore:
         frames = value.pop("frames", None)
         if value != self._header():
             raise ValueError("trajectory_model_mismatch")
-        return self._validate_frames(frames)
+        return self._validate_frames(frames), checksum, value
