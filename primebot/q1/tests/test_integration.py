@@ -15,9 +15,11 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
+                 "NativeTtsCard", "VisionCaptureCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        scope['MicCard'].from_ros = Mock(return_value='MicCard')
+        scope['MicCard'].from_ros.return_value = SimpleNamespace(
+            pulse_server='pulse-server', source='pulse-source')
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
         scope['partial'] = partial
         scope['run_link'] = Mock()
@@ -26,11 +28,17 @@ class IntegratedEntryContract(unittest.TestCase):
         result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
         return result, scope
 
-    def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
-        result, _ = self.build(Q1 / "main.py", "build_plugins")
-        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
-                         ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
-                          "LocoCard", "JointsCard", "ExpressionCard"])
+    def test_dashboard_registers_vision_and_native_tts_with_upstream_cards(self):
+        result, constructors = self.build(Q1 / "main.py", "build_plugins")
+        self.assertEqual(result, [
+            constructors["LocoStateCard"].return_value, "BatteryCard", "PresetPosturesCard",
+            "NativeTtsCard", constructors["MicCard"].from_ros.return_value, "LocoCard",
+            "JointsCard", "ExpressionCard", "VisionCaptureCard",
+        ])
+        constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
+        constructors["MicCard"].from_ros.assert_called_once()
+        constructors["VisionCaptureCard"].assert_called_once_with(
+            {}, pulse_server="pulse-server", pulse_source="pulse-source")
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
