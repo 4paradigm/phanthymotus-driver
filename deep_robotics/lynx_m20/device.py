@@ -704,8 +704,6 @@ def build_plugins(config, namespace, ros2):
     if config["model_variant"].lower() == "pro":
         if config.get("name") == "云深处山猫 M20":
             config["name"] = "云深处山猫 M20 Pro"
-        if "FASTDDS_DEFAULT_PROFILES_FILE" not in os.environ:
-            os.environ.setdefault("FASTRTPS_DEFAULT_PROFILES_FILE", str(Path(__file__).with_name("fastdds-pro.xml")))
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
