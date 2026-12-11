@@ -99,7 +99,15 @@ class UnifiedTests(unittest.TestCase):
         import yaml
         from pathlib import Path
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
-        config = {**self.config, 'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
+        config = {
+            **self.config,
+            'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES},
+            'vision_pick': {'enabled': True, 'calibration': {
+                'id': 'test-fixed-camera', 'arm_can_interface': self.config.get('can_interface', 'can0'),
+                'optical_frame_id': 'color_optical', 'reference_frame': 'base_link',
+                'rotation': [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'translation_mm': [0, 0, 0],
+            }},
+        }
         bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
         self.addCleanup(bundle.stop_all)
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
