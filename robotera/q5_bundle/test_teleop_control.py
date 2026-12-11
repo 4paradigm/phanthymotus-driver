@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -343,6 +344,27 @@ def t_shadow_flow():
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r.get("published") is False
     assert set(r["arms"].keys()) == {"left", "right"}
+
+
+# ---- Plugin：submit 返回值必须是可 JSON 序列化的原生类型 ----
+def t_submit_response_serializable():
+    plugin = Plugin({"mode": "shadow", "position_scale": 0.5}, "", None,
+                    MockClient(False))
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = MockClient(True, joints)
+    _arm_test_clock(plugin, 1_033_000_000)
+    plugin.begin_session()
+    assert plugin.calibrate(make_frame(1, 1_000_000_000)).get("ok")
+    r = plugin.submit_frame(make_frame(2, 1_033_000_000))
+    assert r.get("ok") is True
+    # MCP HTTP 层直接 json.dumps 返回体；numpy float64/bool_/int 会 500。
+    json.dumps(r)
+    assert isinstance(r["ik_solved"], bool)
+    for arm in r["arms"].values():
+        assert isinstance(arm["position_residual"], float)
+        assert isinstance(arm["rotation_residual"], float)
+        assert isinstance(arm["ik_solved"], bool)
+        assert isinstance(arm["ik_iterations"], int)
 
 
 # ---- Plugin：未校准拦截 ----
@@ -1196,6 +1218,7 @@ CASES = [
     ("模式不一致拒绝", t_sync_reject),
     ("无新鲜反馈拒绝校准", t_no_feedback),
     ("shadow 只算不发", t_shadow_flow),
+    ("submit 返回可 JSON 序列化", t_submit_response_serializable),
     ("未校准拦截", t_not_calibrated),
     ("stop 返回 idle", t_stop_idle),
     ("rebase 后首帧钳制", t_step_clamp),

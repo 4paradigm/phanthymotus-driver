@@ -816,7 +816,11 @@ class Plugin:
                 tp, tq = targets[side]
                 q, pres, rres, iters = arm.solve_ik(
                     tp, quat_to_R(tq), self._prev[side])
-                solved = pres < POS_TOL and rres < ROT_TOL
+                # 统一转原生 Python 标量：numpy float64/bool_/int 不能被
+                # HTTP 层 json.dumps 序列化，会把成功响应变成 500。
+                pres, rres = float(pres), float(rres)
+                iters = int(iters)
+                solved = bool(pres < POS_TOL and rres < ROT_TOL)
                 all_solved = all_solved and solved
                 if solved:
                     # 仅接受收敛解作为下一帧种子，停滞解不污染基线。
@@ -825,9 +829,9 @@ class Plugin:
                 result["arms"][side] = {
                     "position_residual": pres, "rotation_residual": rres,
                     "ik_iterations": iters, "ik_solved": solved,
-                    "joints_deg": [round(math.degrees(v), 2) for v in q],
+                    "joints_deg": [round(math.degrees(float(v)), 2) for v in q],
                 }
-            result["ik_solved"] = all_solved
+            result["ik_solved"] = bool(all_solved)
             self._frames += 1
             if self._mode == "live":
                 if not all_solved:
