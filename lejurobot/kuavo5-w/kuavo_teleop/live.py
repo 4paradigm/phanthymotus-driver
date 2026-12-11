@@ -171,8 +171,12 @@ class LiveExecutor:
             if not all(self.bundle.tracker.current(c, aid) for c, aid in self._leases.items()):
                 raise RuntimeError('teleop_lease_cancelled_recalibrate')
             return
-        if max(abs(a-b) for a, b in zip(q[4:18]+q[18:20], target+head)) > self.max_jump:
-            raise RuntimeError('live_output_refused_joint_jump_recalibrate')
+        # Never demand more than max_jump away from the measured pose. Clamp
+        # instead of refusing: the slew limit then walks the arm from where it
+        # actually is towards the operator's target, and connecting cannot jump.
+        for values, measured, name in ((target, q[4:18], 'arm'), (head, q[18:20], 'head')):
+            for i, (want, now) in enumerate(zip(list(values), measured)):
+                values[i] = max(now - self.max_jump, min(now + self.max_jump, want))
         # Freeze lower-body/base resources while using a base-relative baseline.
         # Reserve all channels atomically under the same lock as global pause.
         try:

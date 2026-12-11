@@ -820,6 +820,15 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertFalse(executor.status()['faulted'])
         self.assertFalse(executor.status()['calibrated'])
 
+    def test_a_far_operator_target_is_clamped_instead_of_refused(self):
+        executor, bundle = self.make(max_engage_jump_rad=.25)
+        self.baseline(executor)
+        executor.tick(self.preview(1.5), True)
+        arms = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][-1]
+        first = math.radians(arms[2]["position"][0])
+        self.assertLessEqual(abs(first), .25 + 1e-6)
+        self.assertFalse(executor.status()["faulted"])
+
     def test_config_rejects_legacy_sign_mapping(self):
         from kuavo_teleop.live import LiveExecutor
         with self.assertRaisesRegex(ValueError, "raw_runtime_urdf_mapping_required"):
