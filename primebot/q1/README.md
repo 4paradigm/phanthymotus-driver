@@ -33,6 +33,37 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+## Continuous velocity with `loco_servo`
+
+Add **PrimeBot Q1 Explorer Bundle → loco_servo** and connect a `control/velocity`
+producer. The Core-side DDS input carries `motus.control/1` JSON in `std_msgs/String`
+with `mode: twist`, `dof: 6` and `[vx, vy, vz, wx, wy, wz]` in `base_link`.
+Use m/s and rad/s. A command must carry a source, increasing sequence per source,
+Unix millisecond command and observation timestamps, and a positive TTL.
+Navigation preview output in `motus.navi_preview/1` is a diagnostic stream and uses
+an incompatible format.
+
+- This card runs in dry-run mode only. The Core DDS subscriber processes the
+  stream locally, and `info` reports the accepted source, verdict, simulated
+  output and any fault. The card rejects `dry_run: false`. Actions from `loco`
+  and `loco_relative_move` stop the stream before requesting motion. After an
+  attempted move, restarting the stream requires the motion worker to confirm
+  that the base is idle.
+- For simulation, translation is capped at a combined 0.30 m/s and yaw at
+  0.30 rad/s. Each accepted frame can change `vx` or `vy` by at most 0.20 m/s,
+  and `wz` by at most 0.20 rad/s, before deadband and planar shaping. A valid
+  zero takes effect immediately. Nonzero `vz/wx/wy` is rejected, and shaped
+  speeds below the 0.20 m/s or rad/s deadband become zero.
+- The nominal input is 10 Hz. Arbitration uses `priority` and freshness. An
+  expired command or observation, or 500 ms without a valid frame, clears
+  the simulated output and requires a fresh start. These settings are for
+  input and policy validation. Enabling live motion requires hardware
+  validation of the envelope, deadbands and timing.
+
+For acceptance, connect a standard velocity producer and use `info` to verify
+source priority, a `clamped` transition, rejected commands, and zero simulated
+output after expiry.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
