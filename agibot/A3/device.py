@@ -1726,6 +1726,17 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
+        if pub_attr == "arm_command_pub":
+            from agibot.A3.teleop_output import JointRepeatChannel
+            # Serialise channel creation without taking the general node lock
+            # across publish/join. The path is shared with the future PICO sink.
+            with self.lock:
+                if not hasattr(self, "_arm_repeat_channel"):
+                    path = self.config.get("arm_output_lock", "/tmp/motus-a3-arm-output.lock")
+                    self._arm_repeat_channel = JointRepeatChannel(path)
+                channel = self._arm_repeat_channel
+            channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
+            return
         publisher.publish(frame())
         if duration_ms:
             total = max(int(duration_ms), 0)
@@ -4104,12 +4115,15 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        channel = getattr(self.nodes, "_arm_repeat_channel", None)
+        if channel is not None:
+            channel.stop()
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -6764,6 +6778,10 @@ def build_plugins(config, namespace, ros2):
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
+    if enabled("teleop_control"):
+        from agibot.A3.teleop_process import TeleopProcessCard
+        plugins["teleop_control"] = TeleopProcessCard(
+            plugins_cfg["teleop_control"], namespace, ros2.executor_core)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):

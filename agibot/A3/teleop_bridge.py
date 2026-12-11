@@ -1,0 +1,414 @@
+"""Isolated ROS bridge for A3 PICO teleop.
+
+In preview mode (default), robot domain only subscribes and never publishes.
+In live mode (explicit opt-in), robot_live child subscribes arm/waist/estop/command,
+polls MDU GetAction at <=0.25 Hz, and publishes validated 14-DOF JointState frames.
+Core input FIFO is bounded; overflow latches a fault rather than dropping a
+release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
+"""
+from collections import deque
+import copy
+import json
+import os
+from pathlib import Path
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+
+from .teleop_worker import python_command
+from .teleop_kinematics import finite_vector
+from .teleop_output import RosJointReferenceWriter, decode_emergency
+
+
+class JointSamples:
+    """Receive-time snapshots; source stamps must progress but are not clock-synced."""
+    def __init__(self):
+        self.groups, self.stamps = {}, {}
+        self.epoch, self.dirty = 1, False
+
+    def update(self, group, names, positions, stamp_ns, received_ns):
+        count = {"arm": 14, "waist": 3}.get(group)
+        if count is None or not isinstance(names, (list, tuple)) or len(names) != count:
+            raise ValueError("invalid_joint_feedback")
+        if any(not isinstance(n, str) or not n for n in names) or len(set(names)) != count:
+            raise ValueError("invalid_joint_feedback")
+        values = finite_vector(positions, count, "joint_feedback")
+        if type(stamp_ns) is not int or stamp_ns <= 0:
+            raise ValueError("joint_source_timestamp_missing")
+        if type(received_ns) is not int or received_ns < 0:
+            raise ValueError("invalid_joint_receive_time")
+        old = self.stamps.get(group)
+        if old == stamp_ns:
+            return False
+        if old is not None and stamp_ns < old:
+            self.groups.clear()
+            self.stamps.clear()
+            self.epoch += 1
+        self.stamps[group] = stamp_ns
+        self.groups[group] = {"name": list(names), "position": list(values),
+                              "received_ns": received_ns, "source_stamp_ns": stamp_ns}
+        self.dirty = True
+        return True
+
+    def snapshot(self):
+        if set(self.groups) != {"arm", "waist"} or not self.dirty:
+            return None
+        self.dirty = False
+        return {"kind": "feedback", "groups": copy.deepcopy(self.groups), "epoch": self.epoch}
+
+
+def core_environment(profile):
+    root = ET.parse(profile).getroot()
+    for element in root.iter():
+        element.tag = element.tag.split("}")[-1]
+    participants = root.findall(".//participant")
+    defaults = [p for p in participants if p.get("is_default_profile") == "true"]
+    if len(defaults) != 1 or defaults[0].findtext("rtps/useBuiltinTransports") != "false":
+        raise ValueError("loopback_dds_profile_required")
+    descriptors = {d.findtext("transport_id"): d for d in root.findall(".//transport_descriptor")}
+    refs = defaults[0].findall("rtps/userTransports/transport_id")
+    if not refs:
+        raise ValueError("loopback_dds_profile_required")
+    for ref in refs:
+        descriptor = descriptors.get(ref.text)
+        if descriptor is None or descriptor.findtext("type") != "UDPv4" or [
+                node.text for node in descriptor.findall("interfaceWhiteList/address")] != ["127.0.0.1"]:
+            raise ValueError("loopback_dds_profile_required")
+    env = dict(os.environ)
+    for name in ("ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT", "FASTDDS_DEFAULT_PROFILES_FILE",
+                 "CYCLONEDDS_URI"):
+        env.pop(name, None)
+    env.update(ROS_DOMAIN_ID="42", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+               FASTRTPS_DEFAULT_PROFILES_FILE=str(profile), ROS_LOCALHOST_ONLY="0")
+    return env
+
+
+class PreviewBridge:
+    def __init__(self, profile="/opt/phanthy-motus/dds-local.xml", *, live=False, robot_profile=None):
+        self.live = bool(live)
+        self.lock = threading.Lock()
+        self.arm_write_lock = threading.Lock()
+        self.events = deque(maxlen=128)
+        self.latest_feedback = None
+        self.latest_mode = None
+        self.latest_estop = None
+        self.pending_state = queue.Queue(maxsize=1)
+        self.fault = None
+        self.closed = threading.Event()
+        self.children = []
+        self.readers = []
+        self.protocol_streams = []
+        self.ready = set()
+        self.sequence = 0
+        robot_role = "robot_live" if self.live else "robot"
+        try:
+            for role in ("core", robot_role):
+                env = core_environment(profile) if role == "core" else dict(os.environ)
+                if role != "core":
+                    env.update(ROS_DOMAIN_ID="232", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
+                               ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811",
+                               ROS_SUPER_CLIENT="TRUE", ROS_LOCALHOST_ONLY="0")
+                    if self.live:
+                        candidate = robot_profile or env.get("FASTRTPS_DEFAULT_PROFILES_FILE") or "/opt/phanthy-motus/data/a3-relay/dds-profile.xml"
+                        if candidate and Path(candidate).is_file():
+                            env["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(candidate)
+                parent_channel, child_channel = socket.socketpair()
+                try:
+                    child = subprocess.Popen(python_command()+["-m", "agibot.A3.teleop_bridge", role,
+                        str(child_channel.fileno())], pass_fds=(child_channel.fileno(),),
+                        cwd=str(Path(__file__).resolve().parents[2]), env=env,
+                        stdin=subprocess.PIPE, stdout=None, stderr=None, text=True, bufsize=1)
+                except BaseException:
+                    parent_channel.close()
+                    raise
+                finally:
+                    child_channel.close()
+                protocol = parent_channel.makefile("r", encoding="utf-8")
+                parent_channel.close()
+                self.protocol_streams.append(protocol)
+                self.children.append(child)
+                reader = threading.Thread(target=self._read, args=(child, role, protocol), daemon=True)
+                reader.start()
+                self.readers.append(reader)
+            self.writer = threading.Thread(target=self._write, daemon=True)
+            self.writer.start()
+            deadline = time.monotonic()+8
+            while len(self.ready) != 2 and time.monotonic() < deadline:
+                self.check()
+                time.sleep(.01)
+            if len(self.ready) != 2:
+                raise ValueError("preview_bridge_startup_timeout")
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self, child, role, protocol=None):
+        try:
+            stream = protocol if protocol is not None else child.stdout
+            while not self.closed.is_set():
+                line = stream.readline(131073)
+                if not line:
+                    break
+                if len(line) > 131072 or not line.endswith("\n"):
+                    raise ValueError("bridge_event_too_large")
+                value = json.loads(line)
+                value["bridge_parent_received_ns"] = time.monotonic_ns()
+                with self.lock:
+                    if value.get("kind") == "ready":
+                        self.ready.add(role)
+                    elif value.get("kind") == "feedback" and role in ("robot", "robot_live"):
+                        self.sequence += 1
+                        value.update(sequence=self.sequence)
+                        self.latest_feedback = value
+                    elif value.get("kind") == "mode" and role == "robot_live":
+                        self.latest_mode = value
+                    elif value.get("kind") == "estop" and role == "robot_live":
+                        self.latest_estop = value
+                    else:
+                        if len(self.events) == self.events.maxlen:
+                            raise ValueError("preview_input_overflow")
+                        self.events.append(value)
+        except Exception as exc:
+            self.fault = str(exc)
+        finally:
+            if not self.closed.is_set():
+                self.fault = self.fault or "preview_bridge_process_exited"
+
+    def drain(self):
+        self.check()
+        with self.lock:
+            events = list(self.events)
+            self.events.clear()
+            if self.latest_feedback:
+                events.insert(0, self.latest_feedback)
+                self.latest_feedback = None
+            if self.latest_estop:
+                events.insert(0, self.latest_estop)
+                self.latest_estop = None
+            if self.latest_mode:
+                events.insert(0, self.latest_mode)
+                self.latest_mode = None
+            return events
+
+    def send_arm_reference(self, names, positions, velocities, efforts):
+        if not self.live:
+            raise ValueError("live_mode_required_for_arm_output")
+        self.check()
+        payload = json.dumps({
+            "kind": "arm_command",
+            "names": list(names),
+            "positions": list(positions),
+            "velocities": list(velocities),
+            "efforts": list(efforts),
+        }, allow_nan=False, separators=(",", ":")) + "\n"
+        with self.arm_write_lock:
+            if self.closed.is_set() or len(self.children) < 2 or self.children[1].poll() is not None:
+                raise ValueError("robot_live_bridge_unavailable")
+            self.children[1].stdin.write(payload)
+            self.children[1].stdin.flush()
+
+    def publish(self, feedback):
+        self.check()
+        try:
+            self.pending_state.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.pending_state.put_nowait(feedback)
+        except queue.Full:
+            pass
+
+    def _write(self):
+        while not self.closed.is_set():
+            try:
+                value = self.pending_state.get(timeout=.1)
+            except queue.Empty:
+                continue
+            try:
+                self.children[0].stdin.write(json.dumps(value, allow_nan=False)+"\n")
+                self.children[0].stdin.flush()
+            except Exception as exc:
+                if not self.closed.is_set():
+                    self.fault = str(exc)
+                return
+
+    def check(self):
+        if self.fault:
+            raise ValueError(self.fault)
+        if any(child.poll() is not None for child in self.children):
+            raise ValueError("preview_bridge_process_exited")
+
+    def close(self):
+        self.closed.set()
+        for child in self.children:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=.3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=.5)
+        for child in self.children:
+            for stream in (child.stdin, child.stdout):
+                if stream:
+                    stream.close()
+        for stream in self.protocol_streams:
+            stream.close()
+        for thread in self.readers+[getattr(self, "writer", None)]:
+            if thread and thread is not threading.current_thread():
+                thread.join(.5)
+
+
+def serve(role, protocol):
+    # Both normal streams are logs, never JSON IPC. The dedicated inherited
+    # socket preserves large packets without logsafe truncation/scrubbing.
+    from common import logsafe
+    logsafe.install(check_fd=False)
+    os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+    from sensor_msgs.msg import JointState
+    rclpy.init()
+    node = Node("a3_teleop_"+("live" if role == "robot_live" else "preview_"+role))
+    output_lock = threading.Lock()
+    def emit(value):
+        with output_lock:
+            encoded = json.dumps({**value, "bridge_child_emit_ns": time.monotonic_ns()},
+                                 allow_nan=False, separators=(",", ":")) + "\n"
+            if len(encoded.encode("utf-8")) > 131072:
+                raise ValueError("bridge_event_too_large")
+            protocol.sendall(encoded.encode("utf-8"))
+    subscriptions = []
+    stop = threading.Event()
+    live_writer = None
+    if role == "core":
+        qos = QoSProfile(depth=16, reliability=ReliabilityPolicy.RELIABLE)
+        def command(msg):
+            if len(msg.data.encode()) > 65536:
+                emit({"kind": "fault", "reason": "input_too_large"})
+            else:
+                emit({"kind": "input", "data": msg.data})
+        subscriptions.append(node.create_subscription(String, "/teleop/command", command, qos))
+        publisher = node.create_publisher(String, "/teleop/state", qos)
+        states = queue.Queue(maxsize=1)
+        def reader():
+            while not stop.is_set():
+                line = sys.stdin.readline(131073)
+                if not line:
+                    return
+                try:
+                    value = json.loads(line)
+                    if len(line) > 131072:
+                        return
+                    try:
+                        states.get_nowait()
+                    except queue.Empty:
+                        pass
+                    states.put_nowait(value)
+                except Exception:
+                    return
+        threading.Thread(target=reader, daemon=True).start()
+    else:
+        samples = JointSamples()
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        def joint(msg, name):
+            stamp = msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
+            try:
+                samples.update(name, list(msg.name), list(msg.position), stamp, time.monotonic_ns())
+            except ValueError as exc:
+                emit({"kind": "fault", "reason": str(exc)})
+        for name in ("arm", "waist"):
+            subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
+                lambda msg, name=name: joint(msg, name), qos))
+        if role == "robot_live":
+            from ros2_plugin_proto.msg import RosMsgWrapper
+            own_frame_id = f"motus_teleop_live_{os.getpid()}"
+            live_writer = RosJointReferenceWriter(node, JointState)
+            raw_publish = live_writer.publisher.publish
+            def stamped_publish(msg):
+                msg.header.frame_id = own_frame_id
+                raw_publish(msg)
+            live_writer.publisher.publish = stamped_publish
+            def on_estop(msg):
+                now = time.monotonic_ns()
+                try:
+                    emit({"kind": "estop", "value": decode_emergency(msg), "received_ns": now})
+                except Exception as exc:
+                    emit({"kind": "fault", "reason": "estop_decode: "+str(exc)})
+            subscriptions.append(node.create_subscription(RosMsgWrapper,
+                "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", on_estop, qos))
+            def on_arm_command(msg):
+                if getattr(getattr(msg, "header", None), "frame_id", None) != own_frame_id:
+                    emit({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
+                          "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
+            subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
+                on_arm_command, qos))
+            def mode_poll():
+                while not stop.is_set():
+                    started = time.monotonic_ns()
+                    request = urllib.request.Request(
+                        "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
+                        data=b"{}", headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=1.) as response:
+                            payload = json.load(response)
+                        emit({"kind": "mode", "value": payload, "received_ns": started})
+                    except Exception as exc:
+                        emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
+                    stop.wait(4.)  # Stay below the 5s bus observation age cap.
+            threading.Thread(target=mode_poll, daemon=True).start()
+            def arm_reader():
+                while not stop.is_set():
+                    line = sys.stdin.readline(131073)
+                    if not line:
+                        return
+                    try:
+                        cmd = json.loads(line)
+                        if cmd.get("kind") == "arm_command":
+                            live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
+                    except Exception as exc:
+                        emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
+                        return
+            threading.Thread(target=arm_reader, daemon=True).start()
+    emit({"kind": "ready"})
+    next_publish = 0.
+    period = .01 if role == "robot_live" else 1/30
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=.005)
+            if time.monotonic() < next_publish:
+                continue
+            next_publish = time.monotonic()+period
+            if role == "core":
+                try:
+                    value = states.get_nowait()
+                except queue.Empty:
+                    continue
+                msg = String()
+                msg.data = json.dumps(value, allow_nan=False)
+                publisher.publish(msg)
+            else:
+                snapshot = samples.snapshot()
+                if snapshot:
+                    emit(snapshot)
+    finally:
+        stop.set()
+        if live_writer is not None:
+            try:
+                live_writer.close()
+            except Exception:
+                pass
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=int(sys.argv[2])) as protocol:
+        serve(sys.argv[1], protocol)

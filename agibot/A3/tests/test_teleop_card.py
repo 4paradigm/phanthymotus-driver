@@ -1,0 +1,691 @@
+"""Preview-card lifecycle and bridge contracts; ROS is simulated on the Mac."""
+from collections import deque
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from agibot.A3.teleop_card import TeleopPreviewCard
+from agibot.A3.teleop_pipeline import OfflinePipeline
+from agibot.A3.teleop_kinematics import A3Kinematics, JOINT_NAMES, WAIST_NAMES
+from agibot.A3.teleop_bridge import PreviewBridge, JointSamples, core_environment, serve
+from common.teleop_contract import validate_feedback
+import test_teleop_session as fixtures
+
+
+class FakeBridge:
+    def __init__(self):
+        self.events = deque()
+        self.published = []
+        self.closed = False
+        self.fault = None
+
+    def drain(self):
+        self.check()
+        result = list(self.events)
+        self.events.clear()
+        return result
+
+    def check(self):
+        if self.fault:
+            raise ValueError(self.fault)
+
+    def publish(self, value):
+        self.published.append(value)
+
+    def close(self):
+        self.closed = True
+
+
+class CardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.kin = A3Kinematics()
+
+    def setUp(self):
+        self.input = fixtures.SessionTests()
+        self.input.setUp()
+        self.bridges = []
+        self.sequence = 0
+        self.positions = [-.25, .3, .15, .5, .1, -.2, .1,
+                          -.25, -.3, -.15, .5, -.1, -.2, -.1]
+        self.card = TeleopPreviewCard(clock=lambda: self.input.now, background=False,
+            pipeline_factory=lambda **kwargs: OfflinePipeline(**kwargs, solver=self.kin.solve),
+            bridge_factory=self.bridge)
+        self.card.clock_id = "boot"
+        self.addCleanup(self.card.stop)
+
+    def bridge(self):
+        value = FakeBridge()
+        self.bridges.append(value)
+        return value
+
+    def start(self):
+        result = self.card.dispatch("start", {"input_topic": "/teleop/command"})
+        self.assertEqual(result["state"], "ready", result)
+
+    def frame(self, **kwargs):
+        self.card.bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(**kwargs))})
+
+    def feedback(self):
+        self.sequence += 1
+        self.card.bridge.events.append({"kind": "feedback", "sequence": self.sequence, "epoch": 1,
+            "groups": {"arm": {"name": list(JOINT_NAMES), "position": list(self.positions),
+                               "received_ns": self.input.now},
+                       "waist": {"name": list(WAIST_NAMES), "position": [0., 0., 0.],
+                                 "received_ns": self.input.now}}})
+
+    def engage(self):
+        self.start()
+        buttons = {"left": ["x"], "right": ["a"]}
+        for _ in range(11):
+            self.feedback()
+            self.frame(buttons=buttons)
+            self.card.step()
+            self.input.now += 100_000_000
+        self.feedback()
+        self.frame()
+        self.card.step()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+
+    def finish_solve(self):
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.assertTrue(self.card.pipeline.future.done())
+        self.input.now += 10_000_000
+        self.card.step()
+        self.input.now += 10_000_000
+        self.card.step()
+
+    def test_registration_and_bundle_start_are_inert(self):
+        self.assertEqual(self.card.get_tool()["name"], "teleop_control")
+        self.assertEqual(self.card.start()["state"], "idle")
+        self.assertIsNone(self.card.pipeline)
+        self.assertEqual(self.bridges, [])
+
+    def test_solver_acceptance_and_actual_reference_install_are_separate_receipts(self):
+        self.engage()
+        self.finish_solve()
+        value = self.card.info()
+        self.assertTrue(value["last_installed_result"]["installed_in_reference_executor"])
+        self.assertEqual(value["last_installed_result"]["source_sequence"],
+                         self.card.executor.last_target_install["sequence"])
+        metrics = value["timing_trace"]["metrics"]
+        self.assertIn("poll_to_install", metrics)
+        self.assertIn("input_feedback_batch", metrics)
+        self.assertIn("feedback_fk", metrics)
+        self.assertIn("card_step_wall", metrics)
+
+    def test_scheduler_expiry_during_poll_cannot_rearm_old_session(self):
+        self.engage()
+        self.finish_solve()
+        # Submit a new candidate and make it ready while an older reference
+        # remains installed, matching the field sequence 1494 -> candidate 1500.
+        self.input.now += 10_000_000
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        real_poll = self.card.pipeline.poll
+        installed_sequence = self.card.executor.target.token.sequence
+        def raced_poll():
+            result = real_poll()
+            self.assertTrue(result["accepted"])
+            self.input.now = self.card.executor.target.deadline_ns+1
+            self.card.executor.tick()
+            self.assertEqual(self.card.executor.state, "fault")
+            return result
+        with patch.object(self.card.pipeline, "poll", side_effect=raced_poll):
+            self.card.step()
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertFalse(self.card.info()["last_accepted_result"]["installed_in_reference_executor"])
+        self.assertEqual(self.card.executor.first_fault["target_sequence"], installed_sequence)
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_first_rejection_survives_later_obsolete_result(self):
+        self.engage()
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.card.pipeline.poll()
+        failed = {"offline": True, "output_active": False, "accepted": False,
+                  "joints": None, "reason": "target_unreachable_or_not_converged"}
+        with patch.object(self.card.pipeline, "poll", return_value=failed):
+            self.card.step()
+        self.frame()
+        with patch.object(self.card.pipeline, "poll", return_value={
+                **failed, "reason": "obsolete_or_expired_result"}):
+            self.card.step()
+        self.assertEqual(self.card.info()["first_rejection"]["reason"], failed["reason"])
+        self.assertEqual(self.card.info()["last_result"]["reason"], "obsolete_or_expired_result")
+        self.assertFalse(self.card.info()["session"]["offline_engaged"])
+
+    def test_all_actions_declare_exact_parameter_sets(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
+        self.assertEqual(schema["x-action-params"], {
+            "info": {"params": []},
+            "start": {"params": ["input_topic", "instance_id", "mode", "motion_player_stopped"]},
+            "stop": {"params": []}, "prepare": {"params": []}})
+
+    def test_actuator_start_and_repeated_start_return_ready_then_stop_idle(self):
+        self.start()
+        self.assertEqual(self.card.dispatch("info", {})["state"], "ready")
+        self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command"})["state"], "ready")
+        self.assertEqual(len(self.bridges), 1)
+        self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+
+    def test_missing_input_and_live_request_are_rejected(self):
+        self.assertEqual(self.card.dispatch("start", {})["state"], "error")
+        self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})["state"], "error")
+        self.assertIsNone(self.card.pipeline)
+
+    def test_preview_card_records_late_frames_instead_of_pausing(self):
+        self.engage()
+        self.finish_solve()
+        self.assertEqual(self.card.executor.gap_policy, "record")
+        self.input.now += 38_000_000
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+        status = self.card.info()["reference_executor"]
+        self.assertEqual(status["gap_counts"]["over_30ms"], 1)
+        self.assertFalse(status["output_active"])
+
+    def test_preview_result_never_claims_live_execution(self):
+        self.engage()
+        self.finish_solve()
+        self.assertGreater(self.card.executor.sent_count, 0)
+        feedback = self.card.feedback()
+        validate_feedback(feedback, instance_id="pico", clock_id="boot", now_ns=self.input.now)
+        self.assertEqual(feedback["state"], "hold")
+        self.assertEqual(feedback["reason"], "preview_only_no_motion")
+        self.assertFalse(feedback["execution"]["output_active"])
+        self.assertFalse(feedback["execution"]["ownership_held"])
+        json.dumps(self.card.info(), allow_nan=False)
+
+    def test_release_edge_stops_simulation_before_next_tick(self):
+        self.engage()
+        self.finish_solve()
+        count = self.card.executor.sent_count
+        self.frame(grips=(0., 1.))
+        self.frame(grips=(1., 1.))
+        self.input.now += 10_000_000
+        self.card.step()
+        self.assertEqual(self.card.executor.sent_count, count)
+        self.assertFalse(self.card.pipeline.session.engaged)
+
+    def test_stop_closes_all_resources_and_ignores_old_input(self):
+        self.engage()
+        executor, pipeline, bridge = self.card.executor, self.card.pipeline, self.card.bridge
+        self.card.stop()
+        self.assertTrue(executor.closed)
+        self.assertTrue(pipeline.closed)
+        self.assertTrue(bridge.closed)
+        count = executor.sent_count
+        self.card.receive_json(json.dumps(self.input.frame(grips=(1., 1.))))
+        self.card.step()
+        self.assertEqual(executor.sent_count, count)
+
+    def test_restart_requires_new_baseline_and_does_not_use_old_result(self):
+        self.engage()
+        self.card.stop()
+        self.start()
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertFalse(self.card.pipeline.session.mapped)
+        self.assertEqual(self.card.executor.sent_count, 0)
+        self.assertIsNone(self.card.info()["last_result"])
+
+    def test_bad_json_pauses_without_output(self):
+        self.engage()
+        with self.assertRaises(ValueError):
+            self.card.receive_json('{"sequence":1,"sequence":2}')
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_unknown_joint_names_are_not_guessed(self):
+        self.start()
+        self.feedback()
+        event = self.card.bridge.events[0]
+        event["groups"]["arm"]["name"][0] = "arm_joint_0"
+        with self.assertRaises(KeyError):
+            self.card.step()
+        self.assertEqual(self.card.executor.sent_count, 0)
+
+    def test_bridge_fault_stops_background_runtime_and_cleans_up(self):
+        self.start()
+        bridge, executor = self.card.bridge, self.card.executor
+        bridge.fault = "preview_input_overflow"
+        self.card._run()
+        self.assertEqual(self.card.info()["state"], "error")
+        self.assertTrue(bridge.closed)
+        self.assertTrue(executor.closed)
+        self.assertIsNone(self.card.pipeline)
+
+    def test_stop_during_start_cancels_before_runtime_is_installed(self):
+        entered, release = threading.Event(), threading.Event()
+        old_factory = self.card.pipeline_factory
+        def blocked(**kwargs):
+            entered.set()
+            release.wait(2)
+            return old_factory(**kwargs)
+        self.card.pipeline_factory = blocked
+        results = []
+        start = threading.Thread(target=lambda: results.append(
+            self.card.dispatch("start", {"input_topic": "/teleop/command"})))
+        start.start()
+        self.assertTrue(entered.wait(1))
+        stop = threading.Thread(target=self.card.stop)
+        stop.start()
+        self.assertTrue(self.card.cancel.wait(1))
+        release.set()
+        start.join(3)
+        stop.join(3)
+        self.assertFalse(start.is_alive())
+        self.assertFalse(stop.is_alive())
+        self.assertEqual(results[0]["state"], "error")
+        self.assertIsNone(self.card.pipeline)
+        self.assertFalse(self.card.running)
+
+    def test_background_thread_stops_without_late_runtime(self):
+        self.card.background = True
+        self.start()
+        thread = self.card.thread
+        scheduler = self.card.executor._thread
+        self.assertTrue(thread.is_alive())
+        self.assertTrue(scheduler.is_alive())
+        self.card.stop()
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(scheduler.is_alive())
+        self.assertIsNone(self.card.pipeline)
+
+    def test_first_ik_with_80ms_delay_does_not_pause_grip(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def slow(*args, **kwargs):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("test_wait_failed")
+            return self.kin.solve(*args, **kwargs)
+        self.card.pipeline_factory = lambda **kwargs: OfflinePipeline(**kwargs, solver=slow)
+        self.engage()
+        self.assertTrue(entered.wait(1))
+        for _ in range(8):
+            self.input.now += 10_000_000
+            self.feedback()
+            self.frame(grips=(1., 1.))
+            self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.executor.sent_count, 0)
+        release.set()
+        self.finish_solve()
+        self.assertTrue(self.card.info()["last_result"]["accepted"])
+        self.assertTrue(self.card.pipeline.session.engaged)
+        self.assertGreater(self.card.executor.sent_count, 0)
+
+    def test_cleanup_failure_does_not_skip_other_resources(self):
+        closed = []
+        class Resource:
+            def __init__(self, name, fail=False):
+                self.name, self.fail = name, fail
+            def close(self):
+                closed.append(self.name)
+                if self.fail:
+                    raise RuntimeError("test_close_failed")
+        with self.assertRaisesRegex(RuntimeError, "preview_cleanup_unconfirmed"):
+            self.card._close_resources(Resource("executor"), Resource("bridge", True), Resource("pipeline"))
+        self.assertEqual(closed, ["executor", "bridge", "pipeline"])
+
+
+class BridgeTests(unittest.TestCase):
+    def test_input_overflow_latches_fault_instead_of_losing_release_edge(self):
+        bridge = object.__new__(PreviewBridge)
+        bridge.lock = threading.Lock()
+        bridge.events = deque(maxlen=128)
+        bridge.fault = None
+        bridge.closed = threading.Event()
+        bridge.ready = set()
+        child = types.SimpleNamespace(stdout=io.StringIO("".join(
+            json.dumps({"kind": "input", "data": str(n)})+"\n" for n in range(129))))
+        bridge._read(child, "core")
+        self.assertEqual(bridge.fault, "preview_input_overflow")
+        self.assertEqual(len(bridge.events), 128)
+        self.assertEqual(bridge.events[0]["data"], "0")
+
+    def test_core_environment_is_loopback_and_clears_robot_discovery(self):
+        profile = Path(__file__).resolve().parents[3]/"pico/4ultra/dds-local.xml"
+        with patch.dict("os.environ", {"ROS_DISCOVERY_SERVER": "robot", "ROS_SUPER_CLIENT": "TRUE"}):
+            env = core_environment(profile)
+        self.assertEqual(env["ROS_DOMAIN_ID"], "42")
+        self.assertNotIn("ROS_DISCOVERY_SERVER", env)
+        self.assertNotIn("ROS_SUPER_CLIENT", env)
+
+    def test_non_loopback_profile_is_rejected(self):
+        profile = Path(__file__).resolve().parents[1]/"cyclonedds.xml"
+        with self.assertRaises(ValueError):
+            core_environment(profile)
+
+    def test_bridge_fault_is_not_hidden_as_empty_input(self):
+        bridge = object.__new__(PreviewBridge)
+        bridge.fault = "preview_input_overflow"
+        bridge.children = []
+        with self.assertRaisesRegex(ValueError, "preview_input_overflow"):
+            bridge.drain()
+
+    def test_ros_roles_do_not_create_robot_command_publishers(self):
+        for role in ("core", "robot"):
+            pubs, subs = [], []
+            class Node:
+                def __init__(self, name):
+                    pass
+                def create_subscription(self, kind, topic, callback, qos):
+                    subs.append(topic)
+                    return object()
+                def create_publisher(self, kind, topic, qos):
+                    pubs.append(topic)
+                    return types.SimpleNamespace(publish=lambda msg: None)
+                def destroy_node(self):
+                    pass
+            ros = types.ModuleType("rclpy")
+            setup = []
+            ros.init = lambda: setup.append("ros_init")
+            ros.shutdown = lambda: None
+            ros.ok = lambda: False
+            node = types.ModuleType("rclpy.node")
+            node.Node = Node
+            qos = types.ModuleType("rclpy.qos")
+            qos.QoSProfile = lambda **kwargs: kwargs
+            qos.ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1, BEST_EFFORT=2)
+            std = types.ModuleType("std_msgs.msg")
+            std.String = type("String", (), {})
+            sensors = types.ModuleType("sensor_msgs.msg")
+            sensors.JointState = type("JointState", (), {})
+            with patch.dict(sys.modules, {"rclpy": ros, "rclpy.node": node, "rclpy.qos": qos,
+                                         "std_msgs.msg": std, "sensor_msgs.msg": sensors}), \
+                    patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()), \
+                    patch("common.logsafe.install", side_effect=lambda **kw: setup.append(("logsafe", kw))):
+                protocol = types.SimpleNamespace(sendall=lambda data: json.loads(data))
+                serve(role, protocol)
+            self.assertEqual(setup, [("logsafe", {"check_fd": False}), "ros_init"])
+            self.assertEqual(pubs, ["/teleop/state"] if role == "core" else [])
+            self.assertEqual(subs, ["/teleop/command"] if role == "core" else [
+                "/motion/control/arm_joint_state", "/motion/control/waist_joint_state"])
+
+
+class JointSamplesTests(unittest.TestCase):
+    def setUp(self):
+        self.samples = JointSamples()
+
+    def update(self, group="arm", stamp=100, received=1000):
+        names = JOINT_NAMES if group == "arm" else WAIST_NAMES
+        return self.samples.update(group, names, [0.]*len(names), stamp, received)
+
+    def test_both_groups_required_and_original_receive_times_preserved(self):
+        self.update()
+        self.assertIsNone(self.samples.snapshot())
+        self.update("waist", received=1100)
+        value = self.samples.snapshot()
+        self.assertEqual(value["groups"]["arm"]["received_ns"], 1000)
+        self.assertIsNone(self.samples.snapshot())
+
+    def test_repeated_source_stamp_does_not_refresh_age(self):
+        self.update()
+        self.update("waist")
+        self.samples.snapshot()
+        self.assertFalse(self.update(received=2000))
+        self.assertIsNone(self.samples.snapshot())
+        self.assertEqual(self.samples.groups["arm"]["received_ns"], 1000)
+
+    def test_source_restart_changes_epoch_and_requires_both_groups_again(self):
+        self.update()
+        self.update("waist")
+        self.samples.snapshot()
+        self.update(stamp=1)
+        self.assertIsNone(self.samples.snapshot())
+        self.update("waist", stamp=2)
+        self.assertEqual(self.samples.snapshot()["epoch"], 2)
+
+    def test_missing_source_stamp_and_nonfinite_values_rejected(self):
+        with self.assertRaisesRegex(ValueError, "joint_source_timestamp_missing"):
+            self.update(stamp=0)
+        with self.assertRaises(ValueError):
+            self.samples.update("arm", JOINT_NAMES, [float("nan")]*14, 1, 1)
+
+    def test_snapshot_is_not_mutable_by_consumer(self):
+        self.update()
+        self.update("waist")
+        value = self.samples.snapshot()
+        value["groups"]["arm"]["position"][0] = 100.
+        self.assertEqual(self.samples.groups["arm"]["position"][0], 0.)
+
+
+class LiveTeleopCardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.kin = A3Kinematics()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.input = fixtures.SessionTests()
+        self.input.setUp()
+        self.bridges = []
+        self.published = []
+        self.positions = [-.25, .3, .15, .5, .1, -.2, .1,
+                          -.25, -.3, -.15, .5, -.1, -.2, -.1]
+        self.feedback_seq = 0
+        def make_bridge(*, live=False):
+            bridge = FakeBridge()
+            bridge.live = live
+            bridge.send_arm_reference = lambda names, pos, vel, eff: self.published.append(
+                (tuple(names), tuple(pos), tuple(vel), tuple(eff)))
+            self.bridges.append(bridge)
+            return bridge
+        self.card = TeleopPreviewCard(
+            pipeline_factory=lambda **kw: OfflinePipeline(**kw, solver=self.kin.solve),
+            bridge_factory=make_bridge,
+            motion_player_probe=lambda: True,
+            clock=lambda: self.input.now,
+            background=False,
+            lock_path=str(Path(self.tmp.name) / "arm.lock"))
+        self.card.clock_id = "boot"
+
+    def tearDown(self):
+        self.card.stop()
+        self.tmp.cleanup()
+
+    def _mode_event(self, motion=True):
+        return {"kind": "mode", "received_ns": self.input.now,
+                "value": {"header": {"code": "0"}, "info": {
+                    "current_action": "MotionControlAction_MOTION" if motion else "MotionControlAction_IDLE",
+                    "status": "MotionControlActionStatus_RUNNING"}}}
+
+    def _estop_event(self, active=False):
+        return {"kind": "estop", "received_ns": self.input.now,
+                "value": {"data": {"wired_emergency_stop": active, "wireless_emergency_stop": False,
+                                   "software_emergency_stop": False, "reason": "Reason_UNDEFINED"}}}
+
+    def _feedback_event(self):
+        self.feedback_seq += 1
+        return {"kind": "feedback", "sequence": self.feedback_seq, "epoch": 1, "groups": {
+            "arm": {"name": list(JOINT_NAMES), "position": list(self.positions),
+                    "received_ns": self.input.now, "source_stamp_ns": self.input.now},
+            "waist": {"name": list(WAIST_NAMES), "position": [0., 0., 0.],
+                      "received_ns": self.input.now, "source_stamp_ns": self.input.now}}}
+
+    def _start_live(self):
+        res = self.card.dispatch("start", {
+            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": True})
+        self.assertEqual(res["state"], "ready")
+        self.assertEqual(res["mode"], "live")
+        self.assertFalse(res["preview_only"])
+        self.assertTrue(self.bridges[0].live)
+
+    def _calibrate_and_grip(self, with_conditions=True):
+        bridge = self.bridges[0]
+        buttons = {"left": ["x"], "right": ["a"]}
+        for _ in range(11):
+            if with_conditions:
+                bridge.events.append(self._mode_event(True))
+                bridge.events.append(self._estop_event(False))
+            bridge.events.append(self._feedback_event())
+            bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(buttons=buttons))})
+            self.card.step()
+            self.input.now += 100_000_000
+        if with_conditions:
+            bridge.events.append(self._estop_event(False))
+        bridge.events.append(self._feedback_event())
+        bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame())})
+        self.card.step()
+        self.input.now += 10_000_000
+        if with_conditions:
+            bridge.events.append(self._estop_event(False))
+        bridge.events.append(self._feedback_event())
+        bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
+        self.card.step()
+
+    def test_live_mode_requires_explicit_motion_player_stopped(self):
+        res = self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("motion_player_stopped", res["error"])
+        self.assertIsNone(self.card.pipeline)
+
+    def test_live_mode_blocks_output_without_verified_motion_and_estop(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=False)
+        self.assertEqual(self.published, [])
+        self.assertFalse(self.card.info()["output_active"])
+        self.assertFalse(self.card.pipeline.session.engaged)
+
+    def test_live_mode_publishes_14_dof_frames_and_supports_release_and_regrip(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertGreaterEqual(len(self.published), 1)
+        self.assertEqual(self.published[-1][0], JOINT_NAMES)
+        self.assertEqual(self.published[-1][2], (0.,)*14)
+        self.assertEqual(self.published[-1][3], (0.,)*14)
+        info = self.card.info()
+        self.assertTrue(info["output_active"])
+        self.assertEqual(self.bridges[0].published[-1]["state"], "active")
+        self.assertFalse(self.bridges[0].published[-1]["execution"]["synthetic_conditions"])
+
+        # Release grip -> cleanly releases lease via verified CUT stop
+        count_before = len(self.published)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(0., 0.)))})
+        self.card.step()
+        self.assertIsNone(self.card.executor.lease)
+        self.assertEqual(self.card.executor.state, "hold")
+        self.assertEqual(len(self.published), count_before)
+
+        # Re-grip -> smoothly re-arms and publishes again
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
+        self.card.step()
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertGreater(len(self.published), count_before)
+
+    def test_live_mode_halts_immediately_on_external_arm_command(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append({"kind": "external_command", "topic": "/motion/control/arm_joint_command", "frame_id": "other"})
+        self.card.step()
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_live_mode_rejects_when_motion_player_port_is_still_listening(self):
+        def still_open():
+            raise ValueError("motion_player_port_56444_still_listening")
+        self.card.motion_player_probe = still_open
+        res = self.card.dispatch("start", {
+            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": True})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("motion_player_port_56444_still_listening", res["error"])
+        self.assertIsNone(self.card.pipeline)
+
+    def test_live_following_uses_continuous_seed_and_wider_step_limit(self):
+        self._start_live()
+        self.assertTrue(self.card.pipeline.live_following)
+        palms = self.kin.forward(self.positions, waist={"waist_yaw_joint": 0., "waist_roll_joint": 0., "waist_pitch_joint": 0.})
+        lifted = [list(palms[0]), list(palms[1])]
+        lifted[0][0] += 0.03  # +3 cm forward
+        lifted[0][2] += 0.03  # +3 cm up
+        res = self.kin.solve_reference(
+            lifted, self.positions,
+            waist={"waist_yaw_joint": 0., "waist_roll_joint": 0., "waist_pitch_joint": 0.},
+            translation_step_limit_m=0.04, rotation_step_limit_rad=0.25)
+        self.assertTrue(res.accepted)
+        self.assertGreater(res.diagnostics["reference"]["fraction"], 0.8)
+        # Verify continuous seed does not chase small gravity droop in feedback
+        self._calibrate_and_grip(with_conditions=True)
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertIsNotNone(self.card.pipeline.commanded_seed)
+        saved_seed = self.card.pipeline.commanded_seed
+        # Simulate slight gravity droop (-0.015 rad on shoulder_pitch) in feedback
+        self.positions[0] -= 0.015
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
+        self.card.step()
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        # Commanded seed remains locked near upright baseline rather than chasing droop
+        self.assertAlmostEqual(self.card.pipeline.commanded_seed[0], saved_seed[0], places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
