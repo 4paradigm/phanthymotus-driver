@@ -27,3 +27,14 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+obstacle_avoidance:
+  enabled: false
+  allow_control: false
+  service_semantics_verified: false
+  exclusive_control_verified: false
+  enable_command: null
+  success_result: null
+  enabled_state: null
+  disabled_state: null
+  clear_error_code: null
