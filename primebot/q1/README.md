@@ -20,6 +20,30 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Chest light
+
+In Core, add **Actuator → light** to control the Q1's chest strip. The card
+uses the same wired SDK link as the other Q1 controls to call
+`/aimdk_5Fmsgs/srv/LedStripCommand`.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `steady` | `r`, `g`, `b` (integers 0–255) | Hold a single colour. |
+| `breathe` | RGB and `period_ms` (1–65535) | Fade from brightest to off over the chosen interval. |
+| `blink` | RGB and `period_ms` (1–65535) | Hold each of the on and off phases for the chosen interval. |
+| `effect` | `effect` | Choose one of nine built-in effects, including `rainbow` and `twinkle`. |
+| `off` | None | Turn off the strip. |
+
+`start` and `stop` manage the card without writing to the strip. `info` shows
+service availability and the last request. A successful SDK reply gives
+`accepted=true`. The physical colour and effect remain unknown because the
+service provides no readback. A write whose reply is lost has an unknown outcome
+and the Driver does not repeat it.
+
+The strip also displays system warnings. A later application write can override
+that indication. Avoid light commands, including `off`, during an emergency
+stop, fault or power warning. [Q1 SDK interface reference, §2.3.4.1](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -97,7 +121,7 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the preset and locomotion cards. The
+profile for battery, walking state, and commands from the light, preset and locomotion cards. The
 driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.

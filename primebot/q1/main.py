@@ -3,6 +3,7 @@ from functools import partial
 
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
+from led import LedCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
@@ -11,7 +12,7 @@ from vendor_link import VendorLink, run_link
 
 
 def build_plugins(config, namespace, ros):
-    # One process on the Q1's vendor DDS network serves battery and postures.
+    # The vendor DDS cards share a single connection to the Q1.
     # The microphone publishes straight to the core domain.
     state = LocoStateCard(namespace, ros)
     link = VendorLink(config["ros"]["robot_domain_id"],
@@ -19,6 +20,7 @@ def build_plugins(config, namespace, ros):
     return [
         state,
         BatteryCard(namespace, ros, link),
+        LedCard(link),
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
         LocoCard(link),

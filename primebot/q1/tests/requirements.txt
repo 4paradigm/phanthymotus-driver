@@ -1,0 +1,3 @@
+# Local schema validation only; not part of the robot runtime image.
+jsonschema>=4,<5
+PyYAML>=6,<7
