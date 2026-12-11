@@ -1638,8 +1638,8 @@ class A3Nodes:
             step = int(step_value) if isinstance(step_value, (int, float)) else width * 2
             if step < width * 2 or raw.size < step * height:
                 raise ValueError(f"invalid depth layout step={step} width={width} height={height} bytes={raw.size}")
-            depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
-            depth = depth.view(np.uint16).reshape(height, width)
+            rows = raw[:step * height].reshape(height, step)[:, :width * 2]
+            depth = np.ascontiguousarray(rows).view(np.uint16).reshape(height, width)
             # image/depth-zlib carries no shape: the consumer assumes 640x480.
             depth = np.ascontiguousarray(a3_cameras.depth_to_contract(depth))
             out = self._CompressedImage()

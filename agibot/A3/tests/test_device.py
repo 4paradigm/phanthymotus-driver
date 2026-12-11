@@ -583,11 +583,8 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
-        # Degraded startup path: the canvas still gets the complete card inventory;
-        # dispatch fails clearly later when a wrapper command is actually requested.
-        saved = {name: sys.modules.pop(name)
-                 for name in ("ros2_plugin_proto", "ros2_plugin_proto.msg") if name in sys.modules}
-        try:
+        # 显式模拟模块缺失，避免构建镜像里的 ROS 包被重新导入。
+        with patch.dict(sys.modules, {"ros2_plugin_proto.msg": None}):
             config = json.loads(json.dumps(BASE_CONFIG))
             config["plugins"] = FULL_PLUGINS
             plugins, _ = build_bundle_plugins(config)
@@ -604,8 +601,6 @@ class ToolInventoryTests(unittest.TestCase):
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
                          "motion_play", "tts", "skill_play"):
                 self.assertIn(name, names)
-        finally:
-            sys.modules.update(saved)
 
     def test_camera_streams_follow_config(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -4659,7 +4654,8 @@ class MirrorStreamTests(unittest.TestCase):
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        with patch.dict(sys.modules, {"audio_msgs.msg": None}):
+            plugins, _ = build_bundle_plugins(config)
         for name in ("mic", "ext_mic"):
             plugin = find_plugin(plugins, name)
             definition = plugin.get_tool()
@@ -5833,15 +5829,24 @@ class RelayDepthContractTests(unittest.TestCase):
 
     def test_padded_rows_are_handled(self):
         import numpy as np
-        width, height, step = 6, 4, 16          # 4 bytes of row padding
-        rows = np.zeros((height, step), dtype=np.uint8)
-        rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
+        width, height, step = 6, 4, 16
+        depth = np.arange(width * height, dtype=np.uint16).reshape(height, width)
+        rows = np.full((height, step), 0xff, dtype=np.uint8)
+        rows[:, :width * 2] = depth.view(np.uint8)
         msg = FakeMsg()
         msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
-        out = self.relay._encode_image(msg, "waist_front_d415_depth")
-        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
-        self.assertEqual(payload.size, 640 * 480)
-        self.assertLess(int(payload.max()), width * height)
+        msg.encoding = "16UC1"
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        expected = device.a3_cameras.depth_to_contract(depth).ravel()
+        frames = {
+            "relay": self.relay._encode_image(msg, "waist_front_d415_depth"),
+            "driver": nodes._encode_depth(msg),
+        }
+        for name, out in frames.items():
+            with self.subTest(encoder=name):
+                self.assertIsNotNone(out)
+                payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+                np.testing.assert_array_equal(payload, expected)
 
 
 if __name__ == "__main__":

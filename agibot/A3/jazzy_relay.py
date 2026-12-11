@@ -333,9 +333,11 @@ def _encode_image(msg, key, profile=None, *, preview=None):
         width, height = int(msg.width), int(msg.height)
         step = int(msg.step or width * 2)
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
-        depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
+        rows = raw[:step * height].reshape(height, step)[:, :width * 2]
+        # NumPy 1.21 要求字节数组连续，才能重解释为 16 位像素。
+        depth = np.ascontiguousarray(rows).view(np.uint16).reshape(height, width)
         _record_source_size(key, width, height)
-        depth = _depth_to_contract(depth.view(np.uint16).reshape(height, width))
+        depth = _depth_to_contract(depth)
         out.format = "16UC1; compressedDepth zlib"
         out.data = list(zlib.compress(np.ascontiguousarray(depth).tobytes(), 1))
     else:

@@ -224,6 +224,39 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes.publish_teleop_arms(self.command)
         self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
 
+    def test_decoded_aimdk_estop_gates_arm_commands(self):
+        """用真实急停报文验证从解码到双臂下发的联锁。"""
+        try:
+            from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel
+        except ModuleNotFoundError as exc:
+            if exc.name != "aimdk":
+                raise
+            self.skipTest("需要 A3 镜像中的 AimDK SDK 来验证急停报文")
+
+        self.nodes._pb = {"estop": EmergencyStateChannel}
+        self.nodes._stream_errors = {}
+        clear = EmergencyStateChannel()
+        clear.data.SetInParent()
+        active = EmergencyStateChannel()
+        active.data.active = True
+
+        self.nodes._decode_emergency(SimpleNamespace(data=active.SerializeToString()))
+        with self.assertRaisesRegex(ValueError, "emergency_stop_active"):
+            self.nodes.publish_teleop_arms(self.command)
+        self.nodes._publish_joint_command.assert_not_called()
+
+        self.nodes._decode_emergency(SimpleNamespace(data=clear.SerializeToString()))
+        self.nodes.publish_teleop_arms(self.command)
+        self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
+
+        for payload in (EmergencyStateChannel().SerializeToString(), b"\xff"):
+            with self.subTest(payload=payload):
+                self.nodes._decode_emergency(SimpleNamespace(data=clear.SerializeToString()))
+                self.nodes._decode_emergency(SimpleNamespace(data=payload))
+                with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
+                    self.nodes.publish_teleop_arms(self.command)
+                self.nodes._publish_joint_command.assert_called_once()
+
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "需要 A3 镜像中的 NumPy")
 class A3KinematicsTest(unittest.TestCase):
