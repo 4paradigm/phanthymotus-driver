@@ -4,15 +4,30 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import threading
 import time
 
 from basic_server import BasicServerClient
+from camera import M20CameraPlugin
+from domain_bridge import CoreBridge
+from common.odom import build_interface, build_sample
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+NATIVE_REPORTS = {
+    "native_motion_status": (4, "机器人上报的运控与 16 关节状态"),
+    "native_device_status": (5, "机器人上报的双电池、温度、灯光和相机状态"),
+    "native_basic_status": (6, "机器人上报的运动、步态、模式、充电和休眠状态"),
+}
+
+
+def _native_report_items(report):
+    items = report.get("PatrolDevice", {}).get("Items")
+    return items if isinstance(items, dict) and items else None
 
 
 class M20Nodes:
@@ -26,11 +41,19 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        self.core_bridge = None
+        if core_profile:
+            core_domain = int(config.get("ros", {}).get("core_domain_id", 42))
+            self.core_bridge = CoreBridge(core_profile, core_domain, self.robot.get_clock())
+            self.core = self.core_bridge
+        else:
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -52,10 +75,15 @@ class M20Nodes:
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
-        self.rtsp_streams = {
-            "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
-            "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
-        }
+        self.odom_publisher = None
+        self.last_odom_sample_at = None
+        if self.is_pro:
+            odom_topic = f"/{namespace}/lynx_m20/state/odom"
+            self.odom_output = {"topic": odom_topic, "format": "state/odom"}
+            self.odom_interface = build_interface(
+                provides=["vx", "vy", "wz"], rate_hz=20, timing={"stamp_source": "received"},
+            )
+            self.odom_publisher = self.core.create_publisher(String, odom_topic, 10)
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
@@ -89,6 +117,27 @@ class M20Nodes:
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
+        self._native_publishers = {}
+        self._published_reports = {}
+        for name, (_, description) in NATIVE_REPORTS.items():
+            topic = f"/{namespace}/lynx_m20/{name}"
+            self.streams[name] = {"topic": topic, "format": "data/json", "description": description}
+            self._native_publishers[name] = self.core.create_publisher(String, topic, 10)
+        self.robot.create_timer(0.2, self._publish_native_reports)
+
+    def _publish_native_reports(self):
+        from std_msgs.msg import String
+
+        for name, publisher in self._native_publishers.items():
+            report = self.native.report(NATIVE_REPORTS[name][0])
+            items = _native_report_items(report)
+            if items is None or report is self._published_reports.get(name):
+                continue
+            message = String()
+            message.data = json.dumps(items, ensure_ascii=False)
+            publisher.publish(message)
+            self._published_reports[name] = report
+
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             if key.startswith("lidar"):
@@ -108,6 +157,8 @@ class M20Nodes:
                 self.values[key] = value
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
+                if self.odom_publisher is not None:
+                    self._publish_odometry(data, string_type)
                 motion_state = data.get("motion_state", {}).get("state")
                 gait = data.get("gait_state", {}).get("gait")
                 if motion_state is not None and motion_state != self._last_motion_state:
@@ -119,6 +170,38 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
+
+    def _publish_odometry(self, motion, string_type):
+        vx, vy, wz = (motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw"))
+        twist = [
+            value if type(value) in (float, int) and math.isfinite(value) else None
+            for value in (vx, vy, None, None, None, wz)
+        ]
+        if all(value is None for value in twist):
+            return
+
+        report = self.native.report(7)
+        location = report.get("PatrolDevice", {}).get("Items", {}).get("LocationStatus", {})
+        confidence = location.get("Confidence")
+        if not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+            confidence = None
+        localization = {
+            "code": location.get("Location"),
+            "confidence": confidence,
+            "report_state": report.get("state", "received"),
+        }
+        sample = build_sample(
+            stamp_ms=time.time_ns() // 1_000_000,
+            twist=twist,
+            vendor={"motion_state": motion.get("motion_state"), "gait_state": motion.get("gait_state"),
+                    "localization": localization},
+        )
+        message = string_type()
+        # Put velocity first so the monitor's short log preview shows it.
+        message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":"))
+        self.odom_publisher.publish(message)
+        self.last_odom_sample_at = time.monotonic()
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -318,25 +401,56 @@ class M20Nodes:
         return values
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         self.stop_velocity(reason="driver_shutdown")
         with self._motion_condition:
             self._motion_shutdown = True
             self._motion_condition.notify_all()
         if self._motion_thread.is_alive():
             self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+        self.native.close()
+        self.robot.destroy_node()
+        self.core.destroy_node()
 
 
 class M20StatePlugin:
+    ODOM_STALE_SECONDS = 3.0
+    LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
+
     def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self, name):
+        if name == "odometry":
+            return [self.nodes.odom_output]
+        stream = self.nodes.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
+
+    def _stream_response(self, name, state):
+        result = {"state": state, "topic_out": self._topic_out(name)}
+        if name == "odometry":
+            result["odom_interface"] = self.nodes.odom_interface
+            last_sample = self.nodes.last_odom_sample_at
+            if last_sample is None:
+                result["stream_state"] = "waiting"
+            else:
+                result["stream_state"] = (
+                    "running" if time.monotonic() - last_sample <= self.ODOM_STALE_SECONDS else "stale"
+                )
+        elif name in NATIVE_REPORTS:
+            report = self.nodes.native.report(NATIVE_REPORTS[name][0])
+            result["stream_state"] = "running" if _native_report_items(report) else report.get("state", "waiting")
+        return result
+
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
+        result.extend(
+            tool(key, "sensor", item.get("description", f"山猫 M20 {key} 数据流"),
+                 topic_out=self._topic_out(key))
+            for key, item in self.nodes.streams.items()
+        )
         result.extend([
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
-            tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
@@ -345,26 +459,17 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if action == "info":
-            if name in self.nodes.streams:
-                stream = self.nodes.streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
-                }
-            if name in self.nodes.rtsp_streams:
-                stream = self.nodes.rtsp_streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
-                }
-            return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        state = self.LIFECYCLE_STATES.get(action)
+        if state:
+            if name in self.nodes.streams and (action == "info" or name == "odometry" or name in NATIVE_REPORTS):
+                return self._stream_response(name, state)
+            return {"state": state}
         if name == "state": return self.nodes.snapshot()
+        if name in NATIVE_REPORTS:
+            report = self.nodes.native.report(NATIVE_REPORTS[name][0])
+            return report.get("PatrolDevice", {}).get("Items", report)
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
-        if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
-        if name in native_queries: return self.nodes.native.request(*native_queries[name])
+        if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {
             "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
@@ -547,7 +652,26 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    variant = os.environ.get("M20_MODEL_VARIANT")
+    if variant is not None:
+        if variant not in ("standard", "pro"):
+            raise ValueError("M20_MODEL_VARIANT must be standard or pro")
+        config["model_variant"] = variant
+        if variant == "pro" and config.get("name") == "云深处山猫 M20":
+            config["name"] = "云深处山猫 M20 Pro"
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
-    if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    plugins = [
+        M20StatePlugin(nodes),
+        M20MotionPlugin(nodes),
+        M20MotionEventsPlugin(nodes),
+        M20ChargePlugin(nodes),
+        M20DevicePlugin(nodes),
+    ]
+    if nodes.is_pro:
+        plugins.append(M20ProNavigationPlugin(nodes))
+    for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
+        url = f"rtsp://{nodes.native.host}:8554/{stream}"
+        plugins.append(M20CameraPlugin(nodes.core, namespace, name, url, native=nodes.native))
+    if nodes.core_bridge:
+        nodes.core_bridge.start()
     return plugins

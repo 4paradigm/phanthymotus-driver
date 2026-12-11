@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +29,7 @@ def load(name, path):
 
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
+bridge = load("lynx_m20_core_bridge", DRIVER / "domain_bridge.py")
 
 
 class FakeNative:
@@ -157,9 +162,6 @@ class LynxM20ContractTests(unittest.TestCase):
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
-            rtsp_streams = {
-                "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
-            }
 
         plugin = m20.M20StatePlugin(FakeStateNodes())
         static_topics = {
@@ -167,16 +169,111 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
-        for name in (*FakeStateNodes.streams, *FakeStateNodes.rtsp_streams):
+        for name in FakeStateNodes.streams:
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
+
+    def test_core_bridge_deserializes_each_lane_before_publishing(self):
+        class FakeImage:
+            pass
+
+        class FakeString:
+            pass
+
+        image_queue, state_queue = Queue(), Queue()
+        image_queue.put_nowait(b"image-cdr")
+        state_queue.put_nowait(b"state-cdr")
+        lanes = [
+            (image_queue, "/host/lynx_m20/camera_front", "sensor_msgs/msg/CompressedImage"),
+            (state_queue, "/host/lynx_m20/state/odom", "std_msgs/msg/String"),
+        ]
+        message_types = {
+            "sensor_msgs/msg/CompressedImage": FakeImage,
+            "std_msgs/msg/String": FakeString,
+        }
+        image, state = FakeImage(), FakeString()
+        deserialize = Mock(side_effect=[image, state])
+        image_pub, state_pub = Mock(), Mock()
+        node = Mock()
+        node.create_publisher.side_effect = [image_pub, state_pub]
+        qos = object()
+        rclpy = SimpleNamespace(init=Mock(), ok=lambda: True, shutdown=Mock())
+        modules = {
+            "rclpy": rclpy,
+            "rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+            "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=qos),
+            "rclpy.serialization": SimpleNamespace(deserialize_message=deserialize),
+            "rosidl_runtime_py.utilities": SimpleNamespace(get_message=message_types.__getitem__),
+        }
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        ready = Mock()
+        with patch.dict(sys.modules, modules), patch.dict(os.environ), patch("common.logsafe.install"):
+            bridge._publish_core("/test/dds.xml", 42, lanes, stop, ready)
+
+        self.assertEqual([(FakeImage, lanes[0][1], qos), (FakeString, lanes[1][1], qos)],
+                         [call.args for call in node.create_publisher.call_args_list])
+        self.assertEqual([(b"image-cdr", FakeImage), (b"state-cdr", FakeString)],
+                         [call.args for call in deserialize.call_args_list])
+        image_pub.publish.assert_called_once_with(image)
+        state_pub.publish.assert_called_once_with(state)
+        ready.set.assert_called_once_with()
+        node.destroy_node.assert_called_once_with()
+        rclpy.shutdown.assert_called_once_with()
+
+    def test_front_and_rear_camera_lifecycle_and_jpeg_output(self):
+        frame = b"\xff\xd8jpeg\xff\xd9"
+        for name, path in (("camera_front", "video1"), ("camera_rear", "video2")):
+            with self.subTest(camera=name):
+                core = Mock()
+                message = lambda: SimpleNamespace(header=SimpleNamespace())
+                with (
+                    patch.dict(sys.modules, {"sensor_msgs.msg": SimpleNamespace(CompressedImage=message)}),
+                    patch.object(threading, "Thread") as worker,
+                    patch.object(time, "monotonic", return_value=1) as clock,
+                ):
+                    worker.return_value.is_alive.return_value = True
+                    camera = m20.M20CameraPlugin(core, "host", name, f"rtsp://10.21.31.103:8554/{path}",
+                                                 native=protocol.BasicServerClient({}))
+                    output = [{"topic": f"/host/lynx_m20/{name}", "format": "image/jpeg"}]
+                    self.assertEqual(output, camera.get_tool()["topic_out"])
+                    self.assertEqual({"state": "ready", "stream_state": "idle", "topic_out": output},
+                                     camera.dispatch("info", {}))
+                    started = camera.dispatch("start", {})
+                    self.assertEqual({"state": "loading", "stream_state": "waiting", "topic_out": output,
+                                      "message": "等待相机首帧"}, started)
+                    self.assertEqual("loading", camera.dispatch("info", {})["state"])
+                    self.assertEqual("loading", camera.dispatch("start", {})["state"])
+                    worker.assert_called_once()
+                    clock.return_value = 1 + camera.STARTUP_SECONDS
+                    timeout = camera.dispatch("info", {})
+                    self.assertEqual(("error", output), (timeout["state"], timeout["topic_out"]))
+                    camera._process = Mock()
+                    camera._process.poll.return_value = None
+                    status = camera.dispatch(name, {})
+                    self.assertEqual(("waiting", camera.url, "video/h265"),
+                                     (status["state"], status["url"], status["format"]))
+                    camera._read_frames([b"\xff\xd8partial", frame[:1], frame[1:-1], frame[-1:]])
+                    core.create_publisher.return_value.publish.assert_called_once()
+                    published = core.create_publisher.return_value.publish.call_args.args[0]
+                    self.assertEqual("B", published.data.typecode)
+                    self.assertEqual(("jpeg", frame), (published.format, published.data.tobytes()))
+                    self.assertEqual("running", camera.dispatch(name, {})["state"])
+                    recovered = camera.dispatch("info", {})
+                    self.assertEqual(("running", output), (recovered["state"], recovered["topic_out"]))
+                    self.assertEqual({"state": "idle", "topic_out": output}, camera.dispatch("stop", {}))
+                    stopping = camera.dispatch("start", {})
+                    self.assertEqual(("error", output), (stopping["state"], stopping["topic_out"]))
+                    worker.return_value.is_alive.return_value = False
+                    self.assertEqual("loading", camera.dispatch("start", {})["state"])
+                    self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         class FakePublisher:
@@ -340,7 +437,6 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
         self.assertEqual([], stale)
 

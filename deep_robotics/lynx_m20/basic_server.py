@@ -91,7 +91,7 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self.latest = {}
+        self._reports: dict[str, tuple[float, dict]] = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -108,7 +108,21 @@ class BasicServerClient:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
-            self.latest[key] = payload
+            self._reports[key] = time.monotonic(), payload
+
+    def report(self, command: int) -> dict:
+        """Read a recent 1002 status report pushed after a heartbeat."""
+        if not self.enabled:
+            return {"state": "disabled"}
+        key = f"1002:{command}"
+        with self._state_lock:
+            report = self._reports.get(key)
+        if report is None:
+            return {"state": "waiting", "report": key}
+        received_at, payload = report
+        if time.monotonic() - received_at > 3:
+            return {"state": "stale", "report": key}
+        return payload
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,11 +133,17 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                data = self._tcp.recv(65536)
+                if not data:
+                    raise ConnectionError("basic_server TCP 连接已关闭")
+                response = None
+                for received_id, payload in self._decoder.feed(data):
                     self._remember(payload)
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                        response = payload
+                if response is not None:
+                    return response
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -152,7 +172,7 @@ class BasicServerClient:
 
     def snapshot(self) -> dict:
         with self._state_lock:
-            latest = dict(self.latest)
+            latest = {key: payload for key, (_, payload) in self._reports.items()}
         return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
 
     def _close_tcp(self):
