@@ -153,7 +153,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:
             streams = {
-                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/loco_state", "format": "data/json"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
@@ -161,7 +161,13 @@ class LynxM20ContractTests(unittest.TestCase):
                 "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
             }
 
-        plugin = m20.M20StatePlugin(FakeStateNodes())
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.streams = FakeStateNodes.streams
+        nodes.rtsp_streams = FakeStateNodes.rtsp_streams
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._motion_received_mono = None
+        plugin = m20.M20StatePlugin(nodes)
         static_topics = {
             definition["name"]: definition["topic_out"]
             for definition in plugin.get_tools()
@@ -174,6 +180,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 self.assertIn(output["format"], canvas_formats)
 
         for name in (*FakeStateNodes.streams, *FakeStateNodes.rtsp_streams):
+            name = "loco_state" if name == "motion_info" else name
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
