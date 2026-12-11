@@ -254,7 +254,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             f"[BridgeWorker] logsafe unavailable ({exc}); stdout unprotected\n")
 
     # ── Environment: Force Domain 42 + FastDDS in subprocess ────────────────────
-    os.environ["ROS_DOMAIN_ID"] = os.environ.get("AGENT_CORE_ROS_DOMAIN_ID") or "42"
+    os.environ["ROS_DOMAIN_ID"] = "42"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     # The bridge is in a separate Docker process from Agent Core. Force the
@@ -275,8 +275,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     from sensor_msgs.msg import CompressedImage, Image
     from audio_msgs.msg import AudioChunk
 
-    print(f"[BridgeWorker:pid={os.getpid()}] subprocess ready "
-          f"(Domain {os.environ['ROS_DOMAIN_ID']}/FastDDS)", flush=True)
+    print(f"[BridgeWorker:pid={os.getpid()}] subprocess ready (Domain 42/FastDDS)", flush=True)
 
     # ── DDS/ROS2 init ──────────────────────────────────────────────────────────
     rclpy.init()

@@ -23,7 +23,7 @@ HEAD_ACTIONS = {
     "neck_pitch": {
         "joint_name": "neck_pitch_joint", "title": "俯仰：抬头/低头",
         "field": "neck_pitch_rad",
-        "description": "范围[-0.26,0.70]rad；正值低头，负值抬头。",
+        "description": "范围[-0.26,0.70]rad；正抬头负低头。",
     },
 }
 DESC = "Q5 头部控制：偏航（左右转头）和俯仰（抬头/低头）"

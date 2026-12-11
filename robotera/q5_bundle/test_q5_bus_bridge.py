@@ -59,7 +59,7 @@ class Q5BusBridgeTests(unittest.TestCase):
         source = Path(q5_media_bridge.__file__).read_text()
         worker_start = source.index("def _run_bridge_subprocess")
         worker_source = source[worker_start:]
-        self.assertLess(worker_source.index('os.environ["ROS_DOMAIN_ID"] = os.environ.get("AGENT_CORE_ROS_DOMAIN_ID") or "42"'),
+        self.assertLess(worker_source.index('os.environ["ROS_DOMAIN_ID"] = "42"'),
                         worker_source.index("import rclpy"))
         self.assertLess(worker_source.index('os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"'),
                         worker_source.index("import rclpy"))
