@@ -32,6 +32,22 @@ stays closed until device/firmware/source/configuration-bound acceptance passes.
 See [UNIFIED_CONTROL.md](UNIFIED_CONTROL.md) and
 [PATH_VALIDATION.md](PATH_VALIDATION.md) for the complete contract.
 
+## Trajectory planner (opt-in)
+
+Set `trajectory_planner.enabled: true` in `config.yaml` to expose
+**Trajectory planner** (`trajectory_planner`). It is a thin, MoveIt-style
+adapter over Arm control: one `execute` action takes `mode` (`run` / `reset` /
+`stop`), a base-frame gripper-tip goal `x_mm, y_mm, z_mm, roll_deg, pitch_deg,
+yaw_deg` and `speed_percent` (integer 0–100, linearly mapped to the SDK's
+1–10%). `run` plans a linear Cartesian path to the goal; `reset` ignores all
+pose fields and follows a joint trajectory to the fixed official six-zero
+position; `stop` cancels the active trajectory and keeps motor torque. All
+permission, teaching-exit, limit, feedback and cancellation checks are those of
+Arm control, and the task appears in its Get status and completion records.
+The gripper-tip TCP must be calibrated and verified before `run` is accepted.
+There is no collision scene, obstacle avoidance or strict straight-line
+guarantee beyond the SDK path mode. See [TRAJECTORY_PLANNER.md](TRAJECTORY_PLANNER.md).
+
 Every nonzero control request uses guarded stationary-teaching exit and measured
 hold before target resolution. Freshness, faults, limits, mode, enabling,
 cancellation and one-task-at-a-time checks apply throughout preparation and

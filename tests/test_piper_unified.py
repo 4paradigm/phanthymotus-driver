@@ -99,7 +99,8 @@ class UnifiedTests(unittest.TestCase):
         import yaml
         from pathlib import Path
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
-        config = {**self.config, 'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
+        config = {**self.config, 'trajectory_planner': {'enabled': True},
+                  'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
         bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
         self.addCleanup(bundle.stop_all)
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
