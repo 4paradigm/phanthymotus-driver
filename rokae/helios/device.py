@@ -15,16 +15,20 @@ from .model import fetch_model
 class HeliosJoints:
     PREFIX = "joints"
 
-    def __init__(self, config, namespace="rokae_helios", ros2=None, client=None, scope_client=None):
+    def __init__(self, config, namespace="rokae_helios", ros2=None, client=None, scope_client=None,
+                 *, on_state_url_change=None):
         self._config = config
         self._ros2 = ros2
         self._node = None
+        self._running = False
         self._publishers = []
         self._lock = threading.RLock()
         self._hz = positive_number(config.get("publish_hz", 10), "publish_hz")
         if self._hz > 30:
             raise ValueError("publish_hz must not exceed 30; iNex feedback is approximately 10 Hz")
-        self.client = client or self._new_client(os.getenv("HELIOS_STATE_URL", config["state_url"]))
+        self._default_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
+        self._on_state_url_change = on_state_url_change
+        self.client = client or self._new_client(self._default_url)
         self.scope_client = scope_client or self._new_client(self.client.url, scope=True)
         # One output only: the skeleton message already carries per-joint q, dq
         # and torques, so a separate status topic would duplicate it.
@@ -44,7 +48,7 @@ class HeliosJoints:
                       topic_out=self._topics)
         sensor["configSchema"] = {"type": "object", "properties": {
             "state_url": {"type": "string", "scope": "shared", "x-sensitive": True,
-                          "description": "原厂 iNex 状态 WebSocket 地址（留空使用部署配置）"},
+                          "description": "关节、模型和急停共用的 iNex WebSocket 地址（输入 default 恢复部署配置）"},
         }}
         return [sensor, tool("model", "resource", "珞石 Helios-2.1 原厂 20 轴 URDF 骨架模型")]
 
@@ -71,9 +75,11 @@ class HeliosJoints:
                     raise
             self.client.start()
             self.scope_client.start()
+            self._running = True
 
     def stop(self):
         with self._lock:
+            self._running = False
             self.client.stop()
             self.scope_client.stop()
             if self._node is not None:
@@ -105,6 +111,24 @@ class HeliosJoints:
                 msg.data = json.dumps(self.payload(), ensure_ascii=False, allow_nan=False)
                 publisher.publish(msg)
 
+    def _configure_state_url(self, value):
+        if not isinstance(value, str):
+            raise ValueError("state_url must be a string")
+        value = value.strip()
+        url = validate_url(self._default_url if value in ("", "default") else value)
+        if self._on_state_url_change is not None:
+            self._on_state_url_change(url)
+        if url == self.client.url:
+            return
+        replacement = self._new_client(url)
+        scope_replacement = self._new_client(url, scope=True)
+        self.client.stop()
+        self.scope_client.stop()
+        self.client, self.scope_client = replacement, scope_replacement
+        if self._running:
+            self.client.start()
+            self.scope_client.start()
+
     def dispatch(self, action, args):
         name = args.get("_tool_name", action)
         if name == "model":
@@ -124,21 +148,15 @@ class HeliosJoints:
             if action in ("info", "joints"):
                 return self.get_tools()[0]
             if action in ("start", "config"):
-                url = args.get("state_url")
-                if url and validate_url(url) != self.client.url:
-                    replacement = self._new_client(url)
-                    scope_replacement = self._new_client(url, scope=True)
-                    self.client.stop()
-                    self.scope_client.stop()
-                    self.client = replacement
-                    self.scope_client = scope_replacement
-                    self.client.start()
-                    self.scope_client.start()
+                if "state_url" in args:
+                    self._configure_state_url(args["state_url"])
                 if action == "start":
+                    self._running = True
                     self.client.start()
                     self.scope_client.start()
                 return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
             if action == "stop":
+                self._running = False
                 self.client.stop()
                 self.scope_client.stop()
                 self._publish()  # Explicit idle + empty joints, never an invented zero pose.

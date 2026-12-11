@@ -6,12 +6,13 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Helios telemetry, RGB and depth cameras, closed-loop relative base motion, iNex arm control, single-arm waypoint and trajectory teaching, microphone array and speaker
+description: Helios telemetry including emergency-stop status, RGB and depth cameras, closed-loop relative base motion, iNex arm control, single-arm waypoint and trajectory teaching, microphone array and speaker
 build_context_extras:
   - ../../common
 cards:
   - {name: joints, type: sensor}
   - {name: battery, type: sensor}
+  - {name: estop, type: sensor}
   - {name: camera_rgb, type: sensor}
   - {name: camera_depth, type: sensor}
   - {name: imu, type: sensor}

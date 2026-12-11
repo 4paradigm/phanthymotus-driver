@@ -17,6 +17,7 @@ from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .depth import create_depth_card
+from .estop import HeliosEstop
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
 from .joint_move import HeliosJointMove, TOOL_NAME
@@ -41,9 +42,11 @@ def main():
     chassis = chassis_feedback(config)
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
-        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
-    plugins = [HeliosJoints(config, namespace, ros2),
+        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL") or config["state_url"])
+    estop = HeliosEstop(config, namespace, ros2)
+    plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
+               estop,
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),

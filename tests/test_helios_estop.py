@@ -1,0 +1,325 @@
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from aiohttp import web
+
+from common.vendor_runtime import DriverBundle
+from rokae.helios import estop
+from rokae.helios.device import HeliosJoints
+from rokae.helios.estop import HeliosEstop, parse_estop, parse_power
+
+
+def test_estop_source_and_power_flags():
+    for mask, physical, remote in [(0, False, False), (1, False, True),
+                                   (2, True, False), (4, True, False),
+                                   (7, True, True), (8, False, False),
+                                   ("1", None, None)]:
+        result = parse_estop({"method": "safety/estop_status", "params": {
+            "estop_active": bool(mask), "source_mask": mask,
+        }})
+        assert (result["is_estop"], result["is_remote_estop"]) == (physical, remote)
+    for mask, powered in [(0, False), (1, True), (8, True), (16, False)]:
+        assert parse_power({"method": "robot/system_status",
+                            "params": {"powered_mask": mask}}) is powered
+
+
+def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
+    now = 10.0
+    monkeypatch.setattr(estop, "time", SimpleNamespace(monotonic=lambda: now))
+    samples = []
+    data = {"estop_active": False, "is_estop": False, "is_remote_estop": False}
+    snapshot = {"estop": data, "available": True, "state": "online",
+                "connected": True, "received_at_ms": 1000}
+    power = {"power": False, "available": True}
+    uptime = {"available": True, "uptime": 60, "age_ms": 1300}
+    card = HeliosEstop({}, client=SimpleNamespace(snapshot=lambda: snapshot),
+                      power_client=SimpleNamespace(snapshot=lambda: power),
+                      uptime_client=SimpleNamespace(snapshot=lambda: uptime))
+    card._publisher = SimpleNamespace(publish=lambda msg: samples.append(json.loads(msg.data)))
+    card._message_type = SimpleNamespace
+
+    card._publish()
+    assert samples[-1] == {
+        "is_estop": False, "is_remote_estop": False, "is_power_on": False,
+        "work_time": 61, "state": "online",
+    }
+    snapshot["received_at_ms"] = 1100
+    uptime["age_ms"] = 2000
+    now = 10.1
+    card._publish()
+    assert len(samples) == 1
+
+    data["estop_active"] = True
+    now = 10.2
+    card._publish()
+    assert len(samples) == 2
+    assert samples[-1]["state"] == "estop_active"
+    assert samples[-1]["is_estop"] is False
+    assert samples[-1]["is_remote_estop"] is False
+
+    snapshot.update(available=False, state="reconnecting", connected=False)
+    power["available"] = False
+    uptime["available"] = False
+    now = 10.3
+    card._publish()
+    assert len(samples) == 3
+    assert samples[-1]["is_estop"] is None
+    assert samples[-1]["is_power_on"] is None
+    assert samples[-1]["work_time"] is None
+
+    now = 11.4
+    card._publish()
+    assert len(samples) == 4
+    assert samples[-1]["state"] == "reconnecting"
+
+
+def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
+    first_node, second_node = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(
+        Node=Mock(side_effect=[first_node, second_node]),
+    ))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    ros2 = SimpleNamespace(ctx_core=object(), executor_core=Mock())
+    client = Mock()
+    client.snapshot.return_value = {"available": False, "state": "idle"}
+    power_client, uptime_client = Mock(), Mock()
+    power_client.snapshot.return_value = uptime_client.snapshot.return_value = {"available": False}
+    card = HeliosEstop({}, ros2=ros2, client=client, power_client=power_client,
+                      uptime_client=uptime_client)
+    bundle = DriverBundle([card])
+
+    assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    ros2.executor_core.add_node.assert_called_once_with(first_node)
+    timer_callback = first_node.create_timer.call_args.args[1]
+    assert bundle.dispatch("estop", {"action": "stop"})["state"] == "idle"
+    ros2.executor_core.remove_node.assert_called_once_with(first_node)
+    first_node.destroy_node.assert_called_once_with()
+    for source in (client, power_client, uptime_client):
+        source.stop.assert_called_once_with()
+
+    timer_callback()
+    first_node.create_publisher.return_value.publish.assert_called_once()
+
+    assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    ros2.executor_core.add_node.assert_called_with(second_node)
+    second_node.create_timer.assert_called_once()
+    bundle.dispatch("estop", {"action": "stop"})
+    second_node.destroy_node.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_env_override", [False, True])
+def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_override):
+    async def scenario():
+        connections = {"primary": set(), "alternate": set()}
+
+        async def handler(request):
+            endpoint = request.match_info["endpoint"]
+            alternate = endpoint == "alternate"
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            try:
+                message = await ws.receive_json()
+                if message["method"] == "system/uptime":
+                    reply = {"id": message["id"], "result": {
+                        "system_uptime_s": 220 if alternate else 120,
+                    }}
+                else:
+                    topic, = message["params"]
+                    if topic in ("joint/state", "joint/scope"):
+                        async for _ in ws:
+                            pass
+                        return ws
+                    params = {
+                        "safety/estop_status": {"estop_active": alternate, "source_mask": 2 if alternate else 0},
+                        "robot/system_status": {"powered_mask": 1 if alternate else 0},
+                    }
+                    reply = {"method": topic, "params": params[topic]}
+                connections[endpoint].add(ws)
+                await ws.send_json(reply)
+                async for _ in ws:
+                    pass
+            finally:
+                connections[endpoint].discard(ws)
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/{endpoint}", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"ws://127.0.0.1:{runner.addresses[0][1]}"
+        primary, alternate = f"{base}/primary", f"{base}/alternate"
+        if use_env_override:
+            monkeypatch.setenv("HELIOS_STATE_URL", primary)
+        else:
+            monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
+        config = {"state_url": f"{base}/unused" if use_env_override else primary}
+        card = HeliosEstop(config)
+        joints = HeliosJoints(config, on_state_url_change=card.configure_state_url)
+        bundle = DriverBundle([joints, card])
+
+        async def dispatch(action, *, tool_name="estop", **args):
+            return await asyncio.to_thread(bundle.dispatch, tool_name, {"action": action, **args})
+
+        async def expect_source(endpoint, other, enabled, uptime):
+            async def check():
+                while True:
+                    data = card.payload()
+                    if (not connections[other] and len(connections[endpoint]) == 3
+                            and data["is_estop"] is enabled and data["is_remote_estop"] is False
+                            and data["is_power_on"] is enabled
+                            and data["work_time"] is not None and uptime <= data["work_time"] < uptime + 10):
+                        return
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(check(), 3)
+
+        try:
+            tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
+            assert "configSchema" not in tools["estop"]
+            field = tools["joints"]["configSchema"]["properties"]["state_url"]
+            assert field["scope"] == "shared" and field["x-sensitive"] is True
+            await dispatch("start")
+            await expect_source("primary", "alternate", False, 120)
+
+            for action in ("start", "config"):
+                with pytest.raises(ValueError, match="shared state_url on the joints card"):
+                    await dispatch(action, state_url=alternate)
+            await expect_source("primary", "alternate", False, 120)
+
+            for invalid in ("https://localhost/invalid", 1):
+                with pytest.raises(ValueError, match="state_url"):
+                    await dispatch("config", tool_name="joints", state_url=invalid)
+            assert joints.client.url == joints.scope_client.url == primary
+            await expect_source("primary", "alternate", False, 120)
+
+            assert (await dispatch("config", tool_name="joints", state_url=alternate))["state"] == "configured"
+            assert joints.client.url == joints.scope_client.url == alternate
+            await expect_source("alternate", "primary", True, 220)
+            active = connections["alternate"].copy()
+            await dispatch("config", tool_name="joints", state_url=alternate)
+            await dispatch("config")
+            assert connections["alternate"] == active
+
+            await dispatch("stop")
+            await dispatch("config", tool_name="joints", state_url="default")
+            assert joints.client.url == joints.scope_client.url == primary
+            assert joints.client.snapshot()["state"] == "idle"
+            assert joints.scope_client.snapshot()["state"] == "idle"
+            assert card.payload()["state"] == "idle"
+            await dispatch("start")
+            await expect_source("primary", "alternate", False, 120)
+
+            await dispatch("stop")
+            await dispatch("start", tool_name="joints", state_url=alternate)
+            assert joints.client.snapshot()["state"] != "idle"
+            assert card.payload()["state"] == "idle"
+            await dispatch("start")
+            await expect_source("alternate", "primary", True, 220)
+        finally:
+            await asyncio.to_thread(bundle.stop_all)
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_estop_stream_clears_state_until_new_valid_sample_after_reconnect(monkeypatch):
+    monkeypatch.setattr(estop, "UPTIME_POLL_S", 0.3)
+
+    async def scenario():
+        sockets = {topic: asyncio.Queue() for topic in (
+            "safety/estop_status", "robot/system_status", "system/uptime",
+        )}
+
+        async def handler(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            request = await ws.receive_json()
+            if request["method"] == "system/uptime":
+                await sockets["system/uptime"].put((ws, request))
+                async for frame in ws:
+                    await sockets["system/uptime"].put((ws, json.loads(frame.data)))
+            else:
+                await sockets[request["params"][0]].put((ws, request))
+                async for _ in ws:
+                    pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/ws", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"ws://127.0.0.1:{runner.addresses[0][1]}/ws"
+        card = HeliosEstop({"state_url": url, "reconnect_delay_s": 0.05,
+                            "estop_stale_timeout_s": 0.7})
+        bundle = DriverBundle([card])
+
+        def read():
+            return bundle.dispatch("estop", {})["data"]
+
+        async def wait_for(predicate):
+            async def poll():
+                while not predicate():
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(poll(), 3)
+
+        async def send(ws, active):
+            await ws.send_json({"method": "safety/estop_status", "params": {
+                "estop_active": active, "source_mask": 1 if active == 1 else 0,
+            }})
+
+        try:
+            assert bundle.get_all_tools()[0]["topic_out"] == [
+                {"topic": "/rokae_helios/state/estop", "format": "data/json"}
+            ]
+            assert read()["is_estop"] is None
+            assert read()["is_power_on"] is None
+            assert read()["work_time"] is None
+            bundle.dispatch("estop", {"action": "start"})
+            estop_sockets = sockets["safety/estop_status"]
+            ws, request = await asyncio.wait_for(estop_sockets.get(), 3)
+            assert request == {"jsonrpc": "2.0", "method": "subscribe",
+                               "params": ["safety/estop_status"]}
+            await send(ws, 1)
+            await wait_for(lambda: read()["is_remote_estop"] is True)
+            assert read()["state"] == "estop_active"
+            power_socket, _ = await asyncio.wait_for(sockets["robot/system_status"].get(), 3)
+            await power_socket.send_json({"method": "robot/system_status",
+                                          "params": {"powered_mask": 0}})
+            await wait_for(lambda: read()["is_power_on"] is False)
+            uptime_sockets = sockets["system/uptime"]
+            uptime_socket, request = await asyncio.wait_for(uptime_sockets.get(), 3)
+            assert request == {"jsonrpc": "2.0", "id": 1, "method": "system/uptime", "params": {}}
+            await uptime_socket.send_json({"jsonrpc": "2.0", "id": 1,
+                                           "result": {"system_uptime_s": 120}})
+            await wait_for(lambda: read()["work_time"] == 120)
+            again, _ = await asyncio.wait_for(uptime_sockets.get(), 3)
+            assert again is uptime_socket
+            await uptime_socket.close()
+            await wait_for(lambda: read()["work_time"] is None)
+            await ws.close()
+
+            ws, _ = await asyncio.wait_for(estop_sockets.get(), 3)
+            assert read()["state"] == "waiting"
+            assert read()["is_estop"] is None
+            await send(ws, 0)
+            await wait_for(lambda: read()["is_remote_estop"] is False)
+            await send(ws, "0")
+            await wait_for(lambda: read()["state"] == "invalid")
+            assert read()["is_remote_estop"] is None
+            await send(ws, 0)
+            await wait_for(lambda: read()["is_remote_estop"] is False)
+            await asyncio.wait_for(estop_sockets.get(), 3)
+            assert read()["is_remote_estop"] is None
+        finally:
+            await asyncio.to_thread(card.stop)
+            await runner.cleanup()
+
+    asyncio.run(scenario())
