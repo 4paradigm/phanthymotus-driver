@@ -12,6 +12,7 @@ import time
 from body_command import get_router
 from common.control import ControlSink
 from joint_limits import JOINT_LIMITS, limits_for
+from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH
 
 
 CARD = "head_servo"
@@ -371,23 +372,35 @@ class Plugin:
         if not self._dry_run:
             self._check_hardware(now)
         self._sink.tick()
-        data = self._bridge.pop_head_command(self._session)
-        if data is None:
-            return
+        for _ in range(HEAD_ZERO_QUEUE_DEPTH + 1):
+            command = self._bridge.pop_head_command(self._session)
+            if command is None:
+                return
+            data, stop_order = command
+            applied = self._submit_command(data)
+            if stop_order is None:
+                return
+            if applied:
+                if not self._bridge.confirm_head_stop(self._session, stop_order):
+                    raise RuntimeError("could not discard motion queued before the head_servo stop")
+                return
+
+    def _submit_command(self, data):
         self._counts["received"] += 1
         try:
             payload = json.loads(data)
         except (ValueError, TypeError, RecursionError):
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "invalid command JSON"
-            return
+            return False
         if isinstance(payload, dict) and payload.get("gripper") is not None:
             self._counts["malformed"] += 1
             self._last_verdict, self._reason = "rejected", "head_servo has no gripper input"
-            return
+            return False
         outcome = self._sink.submit(payload)
         self._last_verdict = outcome.verdict.value
         self._reason = outcome.reason or ""
+        return outcome.applied
 
     def _run(self):
         while not self._shutdown.wait(TICK_S):

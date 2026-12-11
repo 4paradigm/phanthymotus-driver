@@ -1,5 +1,5 @@
 import json
-import queue
+import multiprocessing as mp
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +8,7 @@ import head_control
 import head_servo
 from body_command import BodyCommandRouter
 from common.control import parse_descriptor
-from q5_media_bridge import BridgeWorker
+from q5_media_bridge import HEAD_ZERO_QUEUE_DEPTH, _HeadServoInbox
 from q5_sdk_client import Q5SdkClient
 
 
@@ -25,7 +25,7 @@ def rig(monkeypatch):
 
     bridge.configure_head_servo = configure
     bridge.head_servo_subscription = lambda session: bridge.subscription
-    bridge.pop_head_command = lambda session: bridge.inbox.pop(0) if bridge.inbox else None
+    bridge.pop_head_command = lambda session: (bridge.inbox.pop(0), None) if bridge.inbox else None
 
     class Router:
         owner = None
@@ -235,15 +235,73 @@ def test_failed_stop_hold_is_reported_without_retaining_ownership(rig):
     assert rig.router.owner is None
 
 
-def test_bridge_discards_old_sessions_and_coalesces_frames():
-    worker = BridgeWorker.__new__(BridgeWorker)
-    worker._head_q = queue.Queue(maxsize=2)
-    worker._head_q.put_nowait(("old", "stale"))
-    worker._head_q.put_nowait(("new", "first"))
-    assert worker.pop_head_command("new") == "first"
-    worker._head_q.put_nowait(("new", "second"))
-    worker._head_q.put_nowait(("new", "third"))
-    assert worker.pop_head_command("new") == "third"
+def test_inbox_keeps_zero_separate_from_motion_and_clears_on_session_change():
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    zero = '{"values":[0,0,0,0,0,0]}'
+    inbox.activate(1)
+    inbox.put(1, "pre-stop motion")
+    inbox.put(1, zero)
+    for i in range(16):
+        inbox.put(1, str(i))
+    assert inbox.pop(1) == (zero.encode(), 2)
+    assert inbox.confirm_stop(1, 2)
+    assert inbox.pop(1) == (b"15", None)
+    inbox.put(1, "pre-stop")
+    inbox.put(1, zero)
+    packet, order = inbox.pop(1)
+    assert packet == zero.encode()
+    assert inbox.confirm_stop(1, order)
+    assert inbox.pop(1) is None
+    inbox.put(1, zero)
+    inbox.activate(2)
+    inbox.put(1, zero)
+    inbox.put(2, "new session")
+    assert inbox.pop(1) is None
+    assert inbox.pop(2) == (b"new session", None)
+
+
+@pytest.mark.parametrize("zeros", ["valid", "stale_only", "valid_then_stale", "stale_then_valid"])
+def test_zero_has_priority_but_must_pass_the_sink(rig, zeros):
+    inbox = _HeadServoInbox(mp.get_context("spawn"))
+    configure = rig.bridge.configure_head_servo
+
+    def activate(topic, session):
+        inbox.activate(session or 0)
+        return configure(topic, session)
+
+    rig.bridge.configure_head_servo = activate
+    rig.bridge.pop_head_command = inbox.pop
+    rig.bridge.confirm_head_stop = inbox.confirm_stop
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", {})["ok"]
+    session = rig.bridge.configured[-1][1]
+
+    def put(seq, values, age_ms=0):
+        inbox.put(session, json.dumps({
+            "schema": "motus.control/1", "mode": "twist", "dof": 6,
+            "source": "test", "seq": seq, "ttl_ms": 200,
+            "stamp_ms": int(rig.clock.wall * 1000) - age_ms, "values": values,
+        }))
+
+    move = [0, 0, 0, 0, 0, 0.1]
+    put(1, move)
+    rig.tick(plugin)
+    if zeros in ("stale_only", "stale_then_valid"):
+        put(0, [0] * 6, age_ms=500)
+    if zeros != "stale_only":
+        put(2, [0] * 6)
+    if zeros == "valid_then_stale":
+        for _ in range(HEAD_ZERO_QUEUE_DEPTH):
+            put(0, [0] * 6, age_ms=500)
+    put(3, move)
+    rig.tick(plugin)
+    if zeros == "stale_only":
+        assert len(rig.router.messages) == 2
+        assert plugin.dispatch("info", {})["counts"]["holds"] == 0
+    else:
+        assert rig.router.messages[-1] == rig.joints
+        rig.tick(plugin)
+    assert rig.router.messages[-1]["neck_yaw_joint"] > rig.joints["neck_yaw_joint"]
 
 
 def test_duplicate_head_control_keeps_its_lease(monkeypatch):

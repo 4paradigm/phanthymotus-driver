@@ -23,6 +23,7 @@ q5_bridge_worker.py — 独立子进程 DDS bridge，将 Q5 sensor snapshot 发�
     Queue 对象由 spawn target 函数接收。
 """
 
+import json
 import multiprocessing as mp
 import os
 import queue
@@ -31,6 +32,94 @@ import threading
 import time
 
 from fastdds_transport import configure_bundled_fastdds_transport
+
+
+HEAD_ZERO_QUEUE_DEPTH = 8
+
+
+class _HeadServoInbox:
+    """Bounded FIFO for stop candidates and a latest-motion slot across processes."""
+
+    _MAX_BYTES = 8192
+
+    def __init__(self, ctx):
+        self._lock = ctx.Lock()
+        self._session = ctx.Value("q", 0, lock=False)
+        self._zeros = tuple(ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+                            for _ in range(HEAD_ZERO_QUEUE_DEPTH))
+        self._zero_orders = ctx.Array("q", HEAD_ZERO_QUEUE_DEPTH, lock=False)
+        self._zero_head = ctx.Value("i", 0, lock=False)
+        self._zero_count = ctx.Value("i", 0, lock=False)
+        self._motion = ctx.Array("c", self._MAX_BYTES + 1, lock=False)
+        self._motion_order = ctx.Value("q", 0, lock=False)
+        self._order = ctx.Value("q", 0, lock=False)
+
+    def activate(self, session):
+        with self._lock:
+            self._session.value = session
+            self._zero_head.value = self._zero_count.value = self._order.value = 0
+            self._motion.value = b""
+
+    def put(self, session, data):
+        if len(data) > self._MAX_BYTES:
+            return
+        encoded = data.encode("utf-8")
+        if len(encoded) > self._MAX_BYTES or b"\0" in encoded:
+            return
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            payload = None
+        values = payload.get("values") if isinstance(payload, dict) else None
+        zero = (isinstance(values, list) and len(values) == 6
+                and all(type(value) in (int, float) and value == 0 for value in values))
+        with self._lock:
+            if self._session.value != session:
+                return
+            self._order.value += 1
+            if zero:
+                # A later candidate has not been validated and must not evict
+                # an earlier stop when this bounded inbox is full.
+                if self._zero_count.value == HEAD_ZERO_QUEUE_DEPTH:
+                    return
+                tail = (self._zero_head.value + self._zero_count.value) % HEAD_ZERO_QUEUE_DEPTH
+                self._zeros[tail].value = encoded
+                self._zero_orders[tail] = self._order.value
+                self._zero_count.value += 1
+            else:
+                self._motion.value = encoded
+                self._motion_order.value = self._order.value
+
+    def pop(self, session):
+        # The child may exit while holding the lock. Leave the servo's watchdog
+        # and bridge-exit check able to run.
+        if not self._lock.acquire(timeout=0.005):
+            return None
+        try:
+            if self._session.value != session:
+                return None
+            if self._zero_count.value:
+                head = self._zero_head.value
+                self._zero_head.value = (head + 1) % HEAD_ZERO_QUEUE_DEPTH
+                self._zero_count.value -= 1
+                return self._zeros[head].value, self._zero_orders[head]
+            data = self._motion.value
+            self._motion.value = b""
+            return (data, None) if data else None
+        finally:
+            self._lock.release()
+
+    def confirm_stop(self, session, order):
+        if not self._lock.acquire(timeout=0.005):
+            return False
+        try:
+            if self._session.value != session:
+                return False
+            if self._motion_order.value < order:
+                self._motion.value = b""
+            return True
+        finally:
+            self._lock.release()
 
 
 class BridgeWorker:
@@ -51,7 +140,7 @@ class BridgeWorker:
         self._media_lock = threading.Lock()
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
-        self._head_q = self._ctx.Queue(maxsize=2)
+        self._head_inbox = _HeadServoInbox(self._ctx)
         self._head_subscription = self._ctx.Value("q", 0)
         self._proc = None
         self._debug = debug
@@ -61,7 +150,7 @@ class BridgeWorker:
         """Spawn the bridge subprocess."""
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
-            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q, self._head_q,
+            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q, self._head_inbox,
                   self._head_subscription, self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
         )
@@ -135,15 +224,10 @@ class BridgeWorker:
         return "pending"
 
     def pop_head_command(self, session):
-        latest = None
-        for _ in range(2):
-            try:
-                packet_session, data = self._head_q.get_nowait()
-            except queue.Empty:
-                break
-            if packet_session == session:
-                latest = data
-        return latest
+        return self._head_inbox.pop(session)
+
+    def confirm_head_stop(self, session, order):
+        return self._head_inbox.confirm_stop(session, order)
 
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
@@ -159,7 +243,7 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, head_q: mp.Queue,
+                           audio_q: mp.Queue, speaker_q: mp.Queue, head_inbox: _HeadServoInbox,
                            head_subscription, debug: bool, namespace: str):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
@@ -180,7 +264,6 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     profile = configure_bundled_fastdds_transport()
 
     import hashlib
-    import json
     import signal
 
     import rclpy
@@ -214,6 +297,11 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
         reliability=ReliabilityPolicy.BEST_EFFORT,
         history=HistoryPolicy.KEEP_LAST,
         depth=20,
+    )
+    QOS_HEAD = QoSProfile(
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=8,
     )
 
     # ── Publishers ─────────────────────────────────────────────────────────────
@@ -400,20 +488,6 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    def enqueue_head_command(session, msg):
-        if len(msg.data) > 8192:
-            return
-        try:
-            head_q.put_nowait((session, msg.data))
-            return
-        except queue.Full:
-            pass
-        try:
-            head_q.get_nowait()
-            head_q.put_nowait((session, msg.data))
-        except (queue.Empty, queue.Full):
-            pass
-
     while running:
         # Commands are rare.  Do not block this loop waiting for one: browser
         # mic uploads arrive as bursts of 1 KiB DDS samples, and a 50 ms wait
@@ -441,6 +515,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             elif isinstance(cmd, dict) and cmd.get("kind") == "head_servo_config":
                 session = cmd["session"]
                 head_subscription.value = 0
+                head_inbox.activate(0)
                 try:
                     if head_sub is not None:
                         node.destroy_subscription(head_sub)
@@ -448,8 +523,9 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     if cmd["topic"]:
                         head_sub = node.create_subscription(
                             String, cmd["topic"],
-                            lambda msg, session=session: enqueue_head_command(session, msg),
-                            QOS_SENSOR)
+                            lambda msg, session=session: head_inbox.put(session, msg.data),
+                            QOS_HEAD)
+                        head_inbox.activate(session)
                         head_subscription.value = session
                 except Exception as exc:
                     if session is not None:
