@@ -54,6 +54,25 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in self.bundle.get_all_tools()], ["navi_preflight"])
         self.assertEqual(self.bundle.dispatch("navi_preflight", {}), self.call("info"))
 
+    def test_schema_advertises_lifecycle_and_start_parameters(self):
+        schema = self.bundle.get_all_tools()[0]["inputSchema"]
+        properties = schema["properties"]
+        actions = schema["x-action-params"]
+        self.assertEqual(set(properties["action"]["enum"]), {"start", "stop", "info"})
+        self.assertEqual(set(actions), {"start", "stop", "info"})
+        self.assertEqual(actions["start"]["params"], ["input_topic", "input_topics", "camera_info"])
+        self.assertEqual(actions["stop"]["params"], [])
+        self.assertEqual(actions["info"]["params"], [])
+        self.assertEqual(properties["input_topic"]["type"], "string")
+        self.assertEqual(properties["input_topics"]["type"], "array")
+        self.assertEqual(properties["input_topics"]["items"]["type"], "string")
+        camera_list, camera_mapping, camera_null = properties["camera_info"]["oneOf"]
+        self.assertEqual(camera_list["type"], "array")
+        self.assertEqual(camera_mapping["type"], "object")
+        self.assertEqual(camera_null["type"], "null")
+        self.assertEqual(camera_list["items"], camera_mapping["additionalProperties"])
+        self.assertEqual(camera_list["items"]["properties"]["schema"]["const"], camera_info.SCHEMA)
+
     def test_monitor_topic_is_advertised_in_tool_and_info(self):
         port, = self.bundle.get_all_tools()[0]["topic_out"]
         self.assertEqual((port["topic"], port["format"]),

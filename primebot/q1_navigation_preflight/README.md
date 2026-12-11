@@ -34,7 +34,7 @@
 
 ## 镜像与感知依赖
 
-驱动复用仓库的 `ros-base`，通过 ROS 2 Humble 订阅三路数据。预检进程使用域 42 和 Motus 本机 DDS profile。镜像新增组件代码、共享驱动代码和基础镜像缺少的 ROS 消息与 DDS 包。
+驱动复用仓库的 `ros-base`，通过 ROS 2 Humble 订阅三路数据。预检进程使用域 42 和 Motus 本机 DDS profile。Orin 上验证的 ARM64 `ros-base`（`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`）已提供 `ros-humble-sensor-msgs` 和 `ros-humble-rmw-fastrtps-cpp`，默认构建无需为这两个包新增安装层。若 `ROS_BASE_IMAGE` 指向缺少依赖的基础镜像，Dockerfile 只安装缺少的包。
 
 `visual_depth` 需要保留 RGB 帧的 ROS header，预检才能核对源图。使用省略帧头的感知版本时，深度数据可以正常接收，`blockers` 会报告 `rgb_depth_frame_unverified`。
 

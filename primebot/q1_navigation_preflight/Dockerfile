@@ -1,8 +1,17 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
-RUN if ! dpkg -s ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
+RUN set -eu; \
+    set --; \
+    for package in ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp; do \
+      if [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]; then \
+        set -- "$@" "$package"; \
+      fi; \
+    done; \
+    if [ "$#" -gt 0 ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends "$@"; \
+      rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
