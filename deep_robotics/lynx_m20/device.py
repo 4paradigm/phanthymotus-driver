@@ -48,8 +48,8 @@ class M20Nodes:
         core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
         self.core_bridge = None
         if core_profile:
-            self.core_bridge = CoreBridge(core_profile, int(config.get("ros", {}).get("core_domain_id", 42)),
-                                          self.robot.get_clock())
+            core_domain = int(config.get("ros", {}).get("core_domain_id", 42))
+            self.core_bridge = CoreBridge(core_profile, core_domain, self.robot.get_clock())
             self.core = self.core_bridge
         else:
             self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
@@ -197,7 +197,7 @@ class M20Nodes:
                     "localization": localization},
         )
         message = string_type()
-        # The monitor shows the first 120 characters of a state/odom sample.
+        # Put velocity first so the monitor's short log preview shows it.
         message.data = json.dumps({"twist": sample["twist"], **sample}, ensure_ascii=False,
                                   allow_nan=False, separators=(",", ":"))
         self.odom_publisher.publish(message)
@@ -417,6 +417,7 @@ class M20Nodes:
 
 class M20StatePlugin:
     ODOM_STALE_SECONDS = 3.0
+    LIFECYCLE_STATES = {"info": "ready", "start": "running", "stop": "idle"}
 
     def __init__(self, nodes): self.nodes = nodes
 
@@ -458,13 +459,9 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if action == "info":
-            if name in self.nodes.streams:
-                return self._stream_response(name, "ready")
-            return {"state": "ready"}
-        if action in ("start", "stop"):
-            state = "running" if action == "start" else "idle"
-            if name in self.nodes.streams and (name == "odometry" or name in NATIVE_REPORTS):
+        state = self.LIFECYCLE_STATES.get(action)
+        if state:
+            if name in self.nodes.streams and (action == "info" or name == "odometry" or name in NATIVE_REPORTS):
                 return self._stream_response(name, state)
             return {"state": state}
         if name == "state": return self.nodes.snapshot()
@@ -474,15 +471,14 @@ class M20StatePlugin:
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name == "errors": return self.nodes.native.request(1002, 3)
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
-        if name == "capabilities":
-            return {
-                "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
-                "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
-                "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
-                "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
-                "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
-                "hardware_validated": False,
-            }
+        if name == "capabilities": return {
+            "model": "DEEPRobotics Lynx M20 Pro" if self.nodes.is_pro else "DEEPRobotics Lynx M20",
+            "firmware_documented": "V1.1.8", "ros_middleware": "Fast DDS", "native_protocol": "basic_server TCP/UDP",
+            "standard": ["stand", "lie", "soft_estop", "four_gaits", "normalized_axis", "navigation_velocity", "usage_mode", "sleep", "front_rear_lights", "motion_state", "sixteen_joint_state", "dual_battery_state", "temperature", "errors", "front_rear_rtsp", "lidar", "imu", "hard_estop", "optional_gps", "optional_autonomous_charging"],
+            "pro_only_enabled": ["odometry", "localization", "navigation"] if self.nodes.is_pro else [],
+            "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
+            "hardware_validated": False,
+        }
 
 
 class M20MotionPlugin:

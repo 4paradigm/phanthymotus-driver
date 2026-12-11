@@ -9,7 +9,6 @@ deep-robotics-lynx-m20:
     - ROS_NAMESPACE=lynx_m20
     - M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-pro}
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
-    - PYTHONUNBUFFERED=1
   logging:
     driver: local
     options:

@@ -91,8 +91,7 @@ class BasicServerClient:
         self._message_id = 0
         self._stop = threading.Event()
         self._thread = None
-        self.latest = {}
-        self._received_at = {}
+        self._reports: dict[str, tuple[float, dict]] = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,8 +108,7 @@ class BasicServerClient:
         body = payload.get("PatrolDevice", {})
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
-            self.latest[key] = payload
-            self._received_at[key] = time.monotonic()
+            self._reports[key] = time.monotonic(), payload
 
     def report(self, command: int) -> dict:
         """Read a recent 1002 status report pushed after a heartbeat."""
@@ -118,10 +116,10 @@ class BasicServerClient:
             return {"state": "disabled"}
         key = f"1002:{command}"
         with self._state_lock:
-            payload = self.latest.get(key)
-            received_at = self._received_at.get(key)
-        if received_at is None:
+            report = self._reports.get(key)
+        if report is None:
             return {"state": "waiting", "report": key}
+        received_at, payload = report
         if time.monotonic() - received_at > 3:
             return {"state": "stale", "report": key}
         return payload
@@ -174,7 +172,7 @@ class BasicServerClient:
 
     def snapshot(self) -> dict:
         with self._state_lock:
-            latest = dict(self.latest)
+            latest = {key: payload for key, (_, payload) in self._reports.items()}
         return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
 
     def _close_tcp(self):
