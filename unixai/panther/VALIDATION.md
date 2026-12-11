@@ -143,11 +143,12 @@ Probe: `tests/probe_spatial.py`. It never sends a velocity or navigation goal.
 
 ## Navigation lifecycle, isolated ROS integration
 
-`tests/probe_navigation.py` ran against a private fake Nav2 action server on
-ROS domain 91, action `/panther_validation/navigate_to_pose`.
-All five cases passed: succeeded, aborted, rejected, cancelled, timed out.
-Each emitted exactly one completion callback with its matching action ID.
-No goal was sent to the physical robot's Nav2 server.
+`tests/probe_navigation.py` now targets private fake `ComputePathToPose` and
+`FollowPath` action servers on ROS domain 91. It covers succeeded, aborted,
+rejected, cancelled, and timed-out cases without sending a goal to the
+physical robot. The earlier `NavigateToPose` probe result is not acceptance
+evidence for this new action path; rerun the probe under ROS domain 91 before
+deployment.
 
 Actual driving, obstacle avoidance, arrival accuracy and interruption during
 physical movement remain to be verified on a complete map with an operator.
@@ -159,8 +160,8 @@ runtime packages to Panther. Each supports a runtime path exercised by the drive
 
 | Added package | Runtime use |
 |---|---|
-| `ros-humble-nav2-msgs` | Send and track `NavigateToPose` goals against the robot's Nav2 server |
-| `ros-humble-lifecycle-msgs` | Check that the Nav2 navigator is active before sending a goal |
+| `ros-humble-nav2-msgs` | Compute, validate, and follow explicit position paths through Nav2 |
+| `ros-humble-lifecycle-msgs` | Vendor Nav2 lifecycle support in the deployed host stack |
 | `ros-humble-rcl-interfaces` | Read the controller's `cmd_vel_timeout` before arming continuous base control |
 | `ros-humble-std-srvs` | Call the vendor SLAM reset and localization mode services |
 | `ros-humble-tf2-ros` | Resolve map-frame localization and camera/IMU transforms |

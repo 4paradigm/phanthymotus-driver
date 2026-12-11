@@ -1128,28 +1128,636 @@ class StraightNavigator:
         return self._zero(self.phase, self.failed_reason, terminal=True)
 
 
+def _costmap_layout(message):
+    """Return width, height, resolution, origin and data for a costmap."""
+    info = getattr(message, 'info', None)
+    if info is not None:
+        width_source = getattr(info, 'width', None)
+        height_source = getattr(info, 'height', None)
+        resolution_source = getattr(info, 'resolution', None)
+        origin_pose = getattr(getattr(info, 'origin', None), 'position', None)
+    else:
+        metadata = getattr(message, 'metadata', None)
+        if metadata is None:
+            return None, 'invalid_costmap_dimensions'
+        width_source = getattr(metadata, 'size_x', None)
+        height_source = getattr(metadata, 'size_y', None)
+        resolution_source = getattr(metadata, 'resolution', None)
+        origin_pose = getattr(getattr(metadata, 'origin', None), 'position', None)
+
+    try:
+        width = int(width_source)
+        height = int(height_source)
+        resolution = float(resolution_source)
+        origin_x = float(origin_pose.x)
+        origin_y = float(origin_pose.y)
+    except (TypeError, ValueError, OverflowError):
+        return None, 'invalid_costmap_dimensions'
+    if width <= 0 or height <= 0:
+        return None, 'invalid_costmap_dimensions'
+    if not all(math.isfinite(value) for value in (resolution, origin_x, origin_y)):
+        return None, 'invalid_costmap_resolution'
+    if resolution <= 0.0:
+        return None, 'invalid_costmap_resolution'
+    data = getattr(message, 'data', None)
+    try:
+        if data is None or len(data) < width * height:
+            return None, 'invalid_costmap_dimensions'
+    except (TypeError, OverflowError):
+        return None, 'invalid_costmap_dimensions'
+    return (width, height, resolution, origin_x, origin_y, data), ''
+
+
 def costmap_cost_at(message, x, y):
     """Return one costmap cell as (cost, reason)."""
-    info = message.info
-    try:
-        width = int(info.width)
-        height = int(info.height)
-    except (TypeError, ValueError, OverflowError):
-        return None, "invalid_costmap_dimensions"
-    if width <= 0 or height <= 0 or len(message.data) < width * height:
-        return None, "invalid_costmap_dimensions"
-    resolution = float(info.resolution)
-    if not math.isfinite(resolution) or resolution <= 0.0:
-        return None, "invalid_costmap_resolution"
+    layout, reason = _costmap_layout(message)
+    if reason:
+        return None, reason
+    return _costmap_cost_from_layout(layout, x, y)
+
+
+def _costmap_cost_from_layout(layout, x, y):
+    """Return one cell from an already validated costmap layout."""
+    width, height, resolution, origin_x, origin_y, data = layout
     x = float(x)
     y = float(y)
     if not math.isfinite(x) or not math.isfinite(y):
         return None, "invalid_costmap_query"
-    col = math.floor((x - info.origin.position.x) / resolution)
-    row = math.floor((y - info.origin.position.y) / resolution)
+    col = math.floor((x - origin_x) / resolution)
+    row = math.floor((y - origin_y) / resolution)
     if not (0 <= col < width and 0 <= row < height):
         return None, "outside_costmap"
-    return int(message.data[row * width + col]), ""
+    return int(data[row * width + col]), ""
+
+
+def nav2_obstacle_settings(config):
+    """Validate the Nav2 forward-obstacle hold policy."""
+    raw = (config or {}).get('nav2_obstacle_gate') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('nav2_obstacle_gate must be an object')
+    enabled = raw.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('nav2_obstacle_gate.enabled must be a boolean')
+    numeric = {
+        'front_edge_m': ('front_edge_m', 0.40, 0.10, 1.00),
+        'lookahead_m': ('lookahead_m', 1.50, 0.20, 5.00),
+        'half_width_m': ('half_width_m', 0.40, 0.10, 1.00),
+        'hold_s': ('hold_s', 5.0, 0.50, 30.0),
+        'clear_reset_s': ('clear_reset_s', 2.0, 0.20, 10.0),
+        'cost_threshold': ('cost_threshold', 90, 1, 100),
+        'max_attempts': ('max_attempts', 5, 1, 20),
+        'escape_cost_threshold': ('escape_cost_threshold', 95, 1, 100),
+        'escape_scan_step_deg': ('escape_scan_step_deg', 15.0, 5.0, 45.0),
+        'escape_shift_m': ('escape_shift_m', 0.15, 0.05, 0.40),
+        'escape_step_m': ('escape_step_m', 0.30, 0.05, 0.60),
+        'escape_speed_mps': ('escape_speed_mps', 0.05, 0.01, 0.15),
+        'escape_angular_radps': ('escape_angular_radps', 0.20, 0.05, 0.40),
+        'escape_max_s': ('escape_max_s', 5.0, 0.50, 15.0),
+    }
+    result = {'enabled': enabled}
+    for name, (key, default, minimum, maximum) in numeric.items():
+        value = raw.get(key, default)
+        if isinstance(value, bool):
+            raise ValueError(f'nav2_obstacle_gate.{key} must be numeric')
+        if name == 'max_attempts':
+            try:
+                numeric_value = int(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f'nav2_obstacle_gate.{key} must be an integer') from exc
+            if float(value) != numeric_value:
+                raise ValueError(f'nav2_obstacle_gate.{key} must be an integer')
+        else:
+            try:
+                numeric_value = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f'nav2_obstacle_gate.{key} must be numeric') from exc
+        if not math.isfinite(numeric_value) or not minimum <= numeric_value <= maximum:
+            raise ValueError(
+                f'nav2_obstacle_gate.{key} must be between {minimum} and {maximum}'
+            )
+        result[name] = numeric_value
+    return result
+
+
+def nav2_path_preflight_settings(config):
+    """Validate Nav2 position-path preflight and bounded replanning."""
+    raw = (config or {}).get('nav2_path_preflight') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('nav2_path_preflight must be an object')
+    enabled = raw.get('enabled', True)
+    if type(enabled) is not bool:
+        raise ValueError('nav2_path_preflight.enabled must be a boolean')
+    planner_id = str(
+        raw.get('planner_id', 'GridBased_SmacPlanner2D_Planner')).strip()
+    if not planner_id or any(char.isspace() for char in planner_id):
+        raise ValueError(
+            'nav2_path_preflight.planner_id must be a non-empty token')
+    numeric = {
+        'max_attempts': ('max_attempts', 5, 1, 20),
+        'retry_hold_s': ('retry_hold_s', 1.0, 0.0, 10.0),
+        'request_timeout_s': ('request_timeout_s', 5.0, 1.0, 30.0),
+        'cost_threshold': ('cost_threshold', 95, 1, 100),
+        'clearance_margin_m': ('clearance_margin_m', 0.0, 0.0, 0.20),
+        'sample_step_m': ('sample_step_m', 0.05, 0.02, 0.20),
+        'rotation_step_deg': ('rotation_step_deg', 5.0, 1.0, 15.0),
+    }
+    result = {'enabled': enabled, 'planner_id': planner_id}
+    for name, (key, default, minimum, maximum) in numeric.items():
+        value = raw.get(key, default)
+        if isinstance(value, bool):
+            raise ValueError(f'nav2_path_preflight.{key} must be numeric')
+        try:
+            numeric_value = int(value) if name == 'max_attempts' else float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f'nav2_path_preflight.{key} must be numeric') from exc
+        if name == 'max_attempts' and float(value) != numeric_value:
+            raise ValueError(
+                'nav2_path_preflight.max_attempts must be an integer')
+        if (not math.isfinite(numeric_value)
+                or not minimum <= numeric_value <= maximum):
+            raise ValueError(
+                f'nav2_path_preflight.{key} must be between '
+                f'{minimum} and {maximum}')
+        result[name] = numeric_value
+    result['rotation_step_rad'] = math.radians(
+        result.pop('rotation_step_deg'))
+    return result
+
+
+def estop_state_from_diagnostics(message):
+    """Return (active, detail) from the vendor /hardware_states message."""
+    normal_values = {'', '0', 'false', 'normal', 'ok', 'released', '正常'}
+    for status in getattr(message, 'status', ()) or ():
+        name = str(getattr(status, 'name', '') or '')
+        message_text = str(getattr(status, 'message', '') or '')
+        lowered_name = name.lower()
+        if ('emergency stop' not in lowered_name
+                and '急停' not in name
+                and '紧急停止' not in name):
+            continue
+        values = {}
+        for item in getattr(status, 'values', ()) or ():
+            key = str(getattr(item, 'key', '') or '').strip()
+            value = str(getattr(item, 'value', '') or '').strip()
+            if key:
+                values[key] = value
+        try:
+            level = int(getattr(status, 'level', 0))
+        except (TypeError, ValueError, OverflowError):
+            level = 0
+        button = values.get('stop_button_status')
+        active = level != 0
+        if button is not None:
+            active = active or button.lower() not in normal_values
+        elif message_text:
+            lowered_message = message_text.lower()
+            active = active or (
+                message_text not in normal_values
+                and lowered_message not in normal_values
+                and '正常' not in message_text
+            )
+        detail = button or message_text or name
+        return bool(active), detail
+    return False, ''
+
+
+def circular_footprint_clear(message, pose, radius, threshold):
+    """Check a conservative circular footprint against raw obstacle costs."""
+    layout, reason = _costmap_layout(message)
+    if reason:
+        return False
+    resolution = max(layout[2], 0.01)
+    step = max(resolution, 0.05)
+    count = max(12, int(math.ceil(2.0 * math.pi * radius / step)))
+    for index in range(count):
+        angle = 2.0 * math.pi * index / count
+        x = float(pose['x']) + math.cos(angle) * radius
+        y = float(pose['y']) + math.sin(angle) * radius
+        cost, reason = _costmap_cost_from_layout(layout, x, y)
+        if reason or cost < 0 or cost == 255 or cost >= threshold:
+            return False
+    return True
+
+
+def rectangular_footprint_clear(message, pose, half_length, half_width, threshold):
+    """Check a rotated rectangular footprint against raw obstacle costs."""
+    layout, reason = _costmap_layout(message)
+    if reason:
+        return False
+    resolution = max(layout[2], 0.01)
+    step = max(resolution, 0.05)
+    x_count = max(2, int(math.ceil(half_length * 2.0 / step)))
+    y_count = max(2, int(math.ceil(half_width * 2.0 / step)))
+    cos_yaw = math.cos(float(pose['yaw']))
+    sin_yaw = math.sin(float(pose['yaw']))
+    for x_index in range(x_count + 1):
+        local_x = -half_length + 2.0 * half_length * x_index / x_count
+        for y_index in range(y_count + 1):
+            local_y = -half_width + 2.0 * half_width * y_index / y_count
+            x = float(pose['x']) + cos_yaw * local_x - sin_yaw * local_y
+            y = float(pose['y']) + sin_yaw * local_x + cos_yaw * local_y
+            cost, reason = _costmap_cost_from_layout(layout, x, y)
+            if reason or cost < 0 or cost == 255 or cost >= threshold:
+                return False
+    return True
+
+
+def rotation_sweep_clear(message, pose, target_yaw, half_length, half_width,
+                         threshold, max_step_rad):
+    """Check the shortest in-place rotation from the current to target yaw."""
+    delta = normalize_angle(float(target_yaw) - float(pose['yaw']))
+    count = max(1, int(math.ceil(abs(delta) / max_step_rad)))
+    for index in range(count + 1):
+        sample = {
+            'x': float(pose['x']),
+            'y': float(pose['y']),
+            'yaw': normalize_angle(
+                float(pose['yaw']) + delta * index / count),
+        }
+        if not rectangular_footprint_clear(
+                message, sample, half_length, half_width, threshold):
+            return False, sample
+    return True, None
+
+
+def validate_nav2_path(path, costmap, start_pose, final_yaw, half_length,
+                       half_width, threshold, sample_step_m, rotation_step_rad):
+    """Validate a position path and its in-place rotation phases."""
+    path_frame = str(getattr(getattr(path, 'header', None), 'frame_id', '')
+                     or '').lstrip('/')
+    if path_frame and path_frame != 'map':
+        return False, f'path frame is {path_frame}, expected map', None
+    costmap_frame = str(
+        getattr(getattr(costmap, 'header', None), 'frame_id', '')
+        or '').lstrip('/')
+    if costmap_frame != 'map':
+        return False, 'raw global costmap is not in the map frame', None
+
+    points = []
+    for index, stamped_pose in enumerate(getattr(path, 'poses', ()) or ()):
+        pose = getattr(getattr(stamped_pose, 'pose', None), 'position', None)
+        try:
+            x = float(pose.x)
+            y = float(pose.y)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False, f'path pose {index} is invalid', None
+        if not math.isfinite(x) or not math.isfinite(y):
+            return False, f'path pose {index} is not finite', None
+        if not points or math.hypot(x - points[-1][0], y - points[-1][1]) > 1e-6:
+            points.append((x, y))
+    if len(points) < 2:
+        return False, 'position path has fewer than two distinct poses', None
+
+    first_yaw = None
+    previous_yaw = None
+    travelled = 0.0
+    for start, end in zip(points, points[1:]):
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length <= 1e-6:
+            continue
+        yaw = normalize_angle(math.atan2(dy, dx))
+        if first_yaw is None:
+            first_yaw = yaw
+            clear, blocked = rotation_sweep_clear(
+                costmap, start_pose, first_yaw, half_length, half_width,
+                threshold, rotation_step_rad)
+            if not clear:
+                return (
+                    False,
+                    'start rotation sweep enters high-cost space at '
+                    f'({blocked["x"]:.3f}, {blocked["y"]:.3f})',
+                    None,
+                )
+        elif previous_yaw is not None and abs(normalize_angle(
+                yaw - previous_yaw)) > 1e-6:
+            corner_pose = {
+                'x': start[0],
+                'y': start[1],
+                'yaw': previous_yaw,
+            }
+            clear, blocked = rotation_sweep_clear(
+                costmap, corner_pose, yaw, half_length, half_width,
+                threshold, rotation_step_rad)
+            if not clear:
+                return (
+                    False,
+                    'corner rotation sweep enters high-cost space at '
+                    f'({blocked["x"]:.3f}, {blocked["y"]:.3f})',
+                    None,
+                )
+        samples = max(1, int(math.ceil(length / sample_step_m)))
+        for index in range(samples + 1):
+            fraction = index / samples
+            sample = {
+                'x': start[0] + dx * fraction,
+                'y': start[1] + dy * fraction,
+                'yaw': yaw,
+            }
+            if not rectangular_footprint_clear(
+                    costmap, sample, half_length, half_width, threshold):
+                return (
+                    False,
+                    'path footprint enters high-cost or unknown space at '
+                    f'({sample["x"]:.3f}, {sample["y"]:.3f}, '
+                    f'{math.degrees(yaw):.1f} deg)',
+                    None,
+                )
+        travelled += length
+        previous_yaw = yaw
+
+    if first_yaw is None:
+        return False, 'position path has no measurable segment', None
+    last_yaw = yaw
+    final_pose = {
+        'x': points[-1][0],
+        'y': points[-1][1],
+        'yaw': last_yaw,
+    }
+    clear, blocked = rotation_sweep_clear(
+        costmap, final_pose, final_yaw, half_length, half_width,
+        threshold, rotation_step_rad)
+    if not clear:
+        return (
+            False,
+            'final rotation sweep enters high-cost space at '
+            f'({blocked["x"]:.3f}, {blocked["y"]:.3f})',
+            None,
+        )
+    return True, '', {
+        'path_poses': len(points),
+        'path_length_m': round(travelled, 3),
+        'first_yaw': normalize_angle(first_yaw),
+        'final_yaw': normalize_angle(float(final_yaw)),
+        'footprint_half_length_m': round(float(half_length), 3),
+        'footprint_half_width_m': round(float(half_width), 3),
+        'cost_threshold': int(threshold),
+    }
+
+
+def orient_nav2_path(path):
+    """Return a path whose poses face each segment tangent."""
+    oriented = copy(path)
+    poses = list(getattr(oriented, 'poses', ()) or ())
+    if not poses:
+        return oriented
+    last_yaw = None
+    for index, stamped_pose in enumerate(poses):
+        start = getattr(stamped_pose.pose, 'position', None)
+        yaw = None
+        for next_pose in poses[index + 1:]:
+            end = getattr(next_pose.pose, 'position', None)
+            dx = float(end.x) - float(start.x)
+            dy = float(end.y) - float(start.y)
+            if math.hypot(dx, dy) > 1e-6:
+                yaw = math.atan2(dy, dx)
+                break
+        if yaw is None:
+            yaw = last_yaw if last_yaw is not None else 0.0
+        yaw = normalize_angle(yaw)
+        stamped_pose.pose.orientation.z = math.sin(yaw / 2.0)
+        stamped_pose.pose.orientation.w = math.cos(yaw / 2.0)
+        last_yaw = yaw
+    return oriented
+
+
+def lateral_escape_candidate(local_message, local_pose, settings):
+    """Compare left and right raw-clearance windows and pick the clearer side."""
+    path_settings = {
+        'front_edge_m': 0.0,
+        'lookahead_m': settings['escape_shift_m'],
+        'half_width_m': settings['half_width_m'],
+        'cost_threshold': settings['cost_threshold'],
+    }
+    candidates = []
+    for side, offset in (('left', math.pi / 2.0), ('right', -math.pi / 2.0)):
+        pose = dict(local_pose)
+        pose['yaw'] = local_pose['yaw'] + offset
+        result = forward_obstacle_in_costmap(local_message, pose, path_settings)
+        candidates.append({
+            'side': side,
+            'offset_rad': offset,
+            'clearance_m': (
+                settings['escape_shift_m']
+                if not result['detected']
+                else max(0.0, result.get('distance_m', 0.0))
+            ),
+        })
+    if not candidates:
+        return None
+    selected = max(candidates, key=lambda item: item['clearance_m'])
+    if selected['clearance_m'] < settings['escape_shift_m']:
+        return None
+    return selected
+
+
+def lethal_escape_candidate(
+        local_message, local_pose, global_message, map_pose, settings,
+        preferred_heading=None):
+    """Scan 360 degrees and prefer the clear heading closest to the path."""
+    current_cost, reason = costmap_cost_at(
+        global_message, map_pose['x'], map_pose['y'])
+    if reason or current_cost < settings['escape_cost_threshold']:
+        return None
+    radius = settings['half_width_m']
+    if not circular_footprint_clear(
+            local_message, local_pose, radius, settings['cost_threshold']):
+        return None
+    path_settings = {
+        'front_edge_m': 0.0,
+        'lookahead_m': settings['escape_step_m'],
+        'half_width_m': radius,
+        'cost_threshold': settings['cost_threshold'],
+    }
+    candidates = []
+    step_deg = settings['escape_scan_step_deg']
+    count = max(8, int(round(360.0 / step_deg)))
+    if preferred_heading is None:
+        preferred_heading = map_pose['yaw']
+    for index in range(count):
+        offset_rad = -math.pi + 2.0 * math.pi * index / count
+        local_heading = local_pose['yaw'] + offset_rad
+        local_path = dict(local_pose)
+        local_path['yaw'] = local_heading
+        path_check = forward_obstacle_in_costmap(
+            local_message, local_path, path_settings)
+        clearance = (
+            settings['escape_step_m']
+            if not path_check['detected']
+            else max(0.0, path_check.get('distance_m', 0.0))
+        )
+        target_x = map_pose['x'] + math.cos(map_pose['yaw'] + offset_rad) * settings['escape_step_m']
+        target_y = map_pose['y'] + math.sin(map_pose['yaw'] + offset_rad) * settings['escape_step_m']
+        target_cost, target_reason = costmap_cost_at(global_message, target_x, target_y)
+        if target_reason:
+            continue
+        candidates.append({
+            'heading': normalize_angle(map_pose['yaw'] + offset_rad),
+            'target_x': target_x,
+            'target_y': target_y,
+            'cost': target_cost,
+            'offset_rad': offset_rad,
+            'clearance_m': clearance,
+            'path_error_rad': abs(normalize_angle(
+                normalize_angle(map_pose['yaw'] + offset_rad) - preferred_heading)),
+        })
+    if not candidates:
+        return None
+    full_path = [
+        item for item in candidates
+        if item['clearance_m'] >= settings['escape_step_m']
+    ]
+    if not full_path:
+        return None
+    return min(
+        full_path,
+        key=lambda item: (
+            item['path_error_rad'],
+            item['cost'],
+            -item['clearance_m'],
+        ),
+    )
+
+
+def nav2_speed_limit_settings(config):
+    """Validate the Nav2 cost-based speed limiter."""
+    raw = (config or {}).get('nav2_speed_limit') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('nav2_speed_limit must be an object')
+    enabled = raw.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('nav2_speed_limit.enabled must be a boolean')
+    try:
+        threshold = int(raw.get('cost_threshold', 95))
+        limited_speed = float(raw.get('speed_limit_mps', 0.15))
+        maximum_speed = float(raw.get('max_speed_mps', 0.40))
+        lookahead = float(raw.get('lookahead_m', 1.50))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('nav2_speed_limit numeric values are invalid') from exc
+    if not 0 <= threshold <= 100:
+        raise ValueError('nav2_speed_limit.cost_threshold must be in [0, 100]')
+    if not 0 < limited_speed <= maximum_speed <= 1.0:
+        raise ValueError(
+            'nav2_speed_limit requires 0 < speed_limit_mps <= max_speed_mps <= 1')
+    if not math.isfinite(lookahead) or not 0 <= lookahead <= 5:
+        raise ValueError('nav2_speed_limit.lookahead_m must be in [0, 5]')
+    percentage = max(1, min(100, int(round(100 * limited_speed / maximum_speed))))
+    topic = str(raw.get('topic', 'speed_limit')).strip()
+    if not topic or any(char.isspace() for char in topic):
+        raise ValueError('nav2_speed_limit.topic must be a ROS topic name')
+    return {
+        'enabled': enabled,
+        'cost_threshold': threshold,
+        'speed_limit_mps': limited_speed,
+        'max_speed_mps': maximum_speed,
+        'lookahead_m': lookahead,
+        'percentage': percentage,
+        'topic': topic,
+    }
+
+
+def cost_at_heading(message, pose, threshold, lookahead_m):
+    """Return true if the current heading enters a high-cost cell."""
+    layout, reason = _costmap_layout(message)
+    if reason:
+        return False
+    resolution = max(layout[2], 0.01)
+    step = max(resolution, 0.05)
+    count = max(0, int(math.ceil(lookahead_m / step)))
+    yaw = float(pose['yaw'])
+    c = math.cos(yaw)
+    s = math.sin(yaw)
+    for index in range(count + 1):
+        along = lookahead_m * index / count if count else 0.0
+        x = float(pose['x']) + c * along
+        y = float(pose['y']) + s * along
+        cost, reason = costmap_cost_at(message, x, y)
+        if not reason and cost >= threshold:
+            return True
+    return False
+
+
+def forward_obstacle_in_costmap(message, robot_pose, settings):
+    """Find a high-cost cell in the configured forward rectangle."""
+    half_width = float(settings['half_width_m'])
+    start = float(settings['front_edge_m'])
+    end = start + float(settings['lookahead_m'])
+    threshold = int(settings['cost_threshold'])
+    layout, reason = _costmap_layout(message)
+    if reason:
+        return {
+            'detected': True,
+            'distance_m': 0.0,
+            'reason': reason,
+        }
+    resolution = max(layout[2], 0.01)
+    step = max(resolution, 0.05)
+    along_count = max(1, int(math.ceil((end - start) / step)))
+    lateral_count = max(1, int(math.ceil(half_width / step)))
+    pose_x = float(robot_pose['x'])
+    pose_y = float(robot_pose['y'])
+    pose_yaw = float(robot_pose['yaw'])
+    cos_yaw = math.cos(pose_yaw)
+    sin_yaw = math.sin(pose_yaw)
+    for along_index in range(along_count + 1):
+        along = start + (end - start) * along_index / along_count
+        for lateral_index in range(lateral_count * 2 + 1):
+            lateral = -half_width + 2.0 * half_width * lateral_index / (lateral_count * 2)
+            x = pose_x + cos_yaw * along - sin_yaw * lateral
+            y = pose_y + sin_yaw * along + cos_yaw * lateral
+            cost, reason = costmap_cost_at(message, x, y)
+            if reason:
+                return {
+                    'detected': True,
+                    'distance_m': round(max(0.0, along - start), 3),
+                    'reason': reason,
+                }
+            if cost >= threshold:
+                return {
+                    'detected': True,
+                    'distance_m': round(max(0.0, along - start), 3),
+                    'cost': cost,
+                    'x': round(x, 3),
+                    'y': round(y, 3),
+                }
+    return {'detected': False}
+
+
+def forward_obstacle_in_scan(scan, base_from_laser, settings):
+    """Find a finite scan return inside the configured travel rectangle."""
+    half_width = float(settings['half_width_m'])
+    start = float(settings['front_edge_m'])
+    end = start + float(settings['lookahead_m'])
+    angle_min = float(scan.angle_min)
+    angle_increment = float(scan.angle_increment)
+    range_min = float(scan.range_min)
+    range_max = float(scan.range_max)
+    matrix = base_from_laser
+    for index, range_m in enumerate(scan.ranges):
+        try:
+            range_m = float(range_m)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(range_m) or not range_min <= range_m <= range_max:
+            continue
+        angle = angle_min + index * angle_increment
+        laser_x = range_m * math.cos(angle)
+        laser_y = range_m * math.sin(angle)
+        x = (matrix[0][0] * laser_x + matrix[0][1] * laser_y
+             + matrix[0][3])
+        y = (matrix[1][0] * laser_x + matrix[1][1] * laser_y
+             + matrix[1][3])
+        if start <= x <= end and abs(y) <= half_width:
+            return {
+                'detected': True,
+                'distance_m': round(max(0.0, x - start), 3),
+                'x': round(x, 3),
+                'y': round(y, 3),
+                'source': 'scan',
+            }
+    return {'detected': False, 'source': 'scan'}
 
 
 def self_filter_regions(config):
@@ -1416,6 +2024,7 @@ class ControlledSpatialPlugin:
         self.scan_received = 0.0
         self.scan_frames = 0
         self.scan_frame = None
+        self.scan_message = None
         self.external_scan_received = 0.0
         self.input_scan_frame = None
         self.relayed_scans = 0
@@ -1426,11 +2035,21 @@ class ControlledSpatialPlugin:
         self.grid_received = 0.0
         self.global_costmap = None
         self.global_costmap_received = 0.0
+        self.global_costmap_raw = None
+        self.global_costmap_raw_received = 0.0
         self.local_costmap = None
         self.local_costmap_received = 0.0
+        self.local_costmap_raw = None
+        self.local_costmap_raw_received = 0.0
+        self.nav2_obstacle_settings = nav2_obstacle_settings(config)
+        self.nav2_path_preflight_settings = nav2_path_preflight_settings(config)
+        self.nav2_speed_limit_settings = nav2_speed_limit_settings(config)
         self.straight_settings = straight_nav_settings(self.config)
         self.straight_cmd_pub = None
         self.straight_cmd_topic = self.straight_settings["cmd_topic"]
+        self.speed_limit_pub = None
+        self.speed_limit_type = None
+        self.last_speed_limit_percentage = None
         self.twist_type = None
         self.nav = None
         self.map_operation = None
@@ -1438,6 +2057,10 @@ class ControlledSpatialPlugin:
         self.map_response_events = {}
         self.last_navigation = None
         self.last_error = ''
+        self.estop_active = False
+        self.estop_latched = False
+        self.estop_detail = ''
+        self.estop_last_change = 0.0
         self.stop_generation = 0
         self.base_device = None
 
@@ -1503,9 +2126,12 @@ class ControlledSpatialPlugin:
         from rclpy.action import ActionClient
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
         from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+        from diagnostic_msgs.msg import DiagnosticArray
         from nav_msgs.msg import OccupancyGrid
         from sensor_msgs.msg import LaserScan
-        from nav2_msgs.action import NavigateToPose
+        from nav2_msgs.msg import Costmap
+        from nav2_msgs.action import ComputePathToPose, FollowPath
+        from nav2_msgs.srv import ClearEntireCostmap
         from tf2_ros import Buffer, TransformListener
         from std_srvs.srv import Trigger, SetBool
         from unix_msgs.srv import SaveMap, LoadMap, DeleteMap, GetMapList
@@ -1542,6 +2168,9 @@ class ControlledSpatialPlugin:
             Twist, self.straight_cmd_topic, 10)
         from rclpy.qos import qos_profile_sensor_data
         self.node.create_subscription(LaserScan, '/scan', while_active(self._scan), qos_profile_sensor_data, callback_group=group)
+        self.node.create_subscription(
+            DiagnosticArray, '/hardware_states',
+            while_active(self._hardware_states), 10, callback_group=group)
         self.scan_relay = None
         if source:
             # The shipped vendor merger waits forever for a second lidar on
@@ -1559,17 +2188,49 @@ class ControlledSpatialPlugin:
             OccupancyGrid, '/global_costmap/costmap',
             while_active(self._global_costmap), qos, callback_group=group)
         self.node.create_subscription(
+            Costmap, '/global_costmap/costmap_raw',
+            while_active(self._global_costmap_raw), qos, callback_group=group)
+        self.node.create_subscription(
             OccupancyGrid, '/local_costmap/costmap',
             while_active(self._local_costmap), qos, callback_group=group)
-        self.client = ActionClient(self.node, NavigateToPose, self.config.get('navigation_action', '/navigate_to_pose'), callback_group=group)
-        navigator_state_service = self.config.get('navigator_state_service')
-        if navigator_state_service:
-            from lifecycle_msgs.srv import GetState
+        self.node.create_subscription(
+            Costmap, '/local_costmap/costmap_raw',
+            while_active(self._local_costmap_raw), qos, callback_group=group)
+        if self.nav2_speed_limit_settings['enabled']:
+            from nav2_msgs.msg import SpeedLimit
 
-            self.types['navigator_state'] = GetState
-            self.services['navigator_state'] = self.node.create_client(
-                GetState, navigator_state_service, callback_group=group)
+            self.speed_limit_type = SpeedLimit
+            self.speed_limit_pub = self.node.create_publisher(
+                SpeedLimit, self.nav2_speed_limit_settings['topic'], 10)
+        self.client = ActionClient(
+            self.node,
+            FollowPath,
+            self.config.get('follow_path_action', '/follow_path'),
+            callback_group=group,
+        )
+        self.path_client = ActionClient(
+            self.node,
+            ComputePathToPose,
+            self.config.get(
+                'compute_path_action', '/compute_path_to_pose'),
+            callback_group=group,
+        )
+        self.clear_costmap_type = ClearEntireCostmap
+        self.nav2_clear_clients = [
+            self.node.create_client(
+                ClearEntireCostmap,
+                service_name,
+                callback_group=group,
+            )
+            for service_name in (
+                '/local_costmap/clear_entirely_local_costmap',
+                '/global_costmap/clear_entirely_global_costmap',
+            )
+        ]
         self.node.create_timer(0.5, while_active(self._watchdog), callback_group=group)
+        self.node.create_timer(0.2, while_active(self._nav2_obstacle_tick), callback_group=group)
+        if self.nav2_speed_limit_settings['enabled']:
+            self.node.create_timer(0.2, while_active(self._nav2_speed_limit_tick), callback_group=group)
         self.node.create_timer(0.1, while_active(self._tf_pose), callback_group=group)
         self.executor.add_node(self.node)
 
@@ -1606,12 +2267,23 @@ class ControlledSpatialPlugin:
             if node is None:
                 return
             self.pose = self.pose_source = self.grid = None
-            self.global_costmap = self.local_costmap = None
+            self.global_costmap = self.global_costmap_raw = None
+            self.local_costmap = self.local_costmap_raw = None
             self.pose_received = self.pose_stamp = self.grid_received = 0.0
-            self.global_costmap_received = self.local_costmap_received = 0.0
+            self.global_costmap_received = self.global_costmap_raw_received = 0.0
+            self.local_costmap_received = 0.0
+            self.local_costmap_raw_received = 0.0
+            self.speed_limit_pub = None
+            self.speed_limit_type = None
+            self.last_speed_limit_percentage = None
             self.scan_received = self.external_scan_received = 0.0
             self.scan_frame = self.input_scan_frame = None
+            self.scan_message = None
             self.scan_filter_error = ''
+            self.estop_active = False
+            self.estop_latched = False
+            self.estop_detail = ''
+            self.estop_last_change = 0.0
             self.localization_verified = False
             # Keep active_map to protect the map still loaded by vendor SLAM
             # from deletion. The operator can load it again or unload it.
@@ -1619,9 +2291,16 @@ class ControlledSpatialPlugin:
         try:
             if getattr(self, 'client', None) is not None:
                 self.client.destroy()
+            if getattr(self, 'path_client', None) is not None:
+                self.path_client.destroy()
+            for client in getattr(self, 'nav2_clear_clients', ()):
+                client.destroy()
         finally:
             node.destroy_node()
-            self.client = self.scan_relay = self.initial_pose_pub = None
+            self.client = self.path_client = None
+            self.nav2_clear_clients = []
+            self.clear_costmap_type = None
+            self.scan_relay = self.initial_pose_pub = None
             self.straight_cmd_pub = self.twist_type = None
             self.straight_cmd_topic = self.straight_settings["cmd_topic"]
             self.tf_listener = self.tf_buffer = None
@@ -1719,6 +2398,37 @@ class ControlledSpatialPlugin:
     def _stop_straight_cmd(self):
         """Publish an explicit zero without changing navigation state."""
         return self._publish_straight_cmd(0.0, 0.0)
+
+    def _publish_escape_cmd(self, linear_x, linear_y, angular_z):
+        """Publish a bounded escape command with lateral motion enabled."""
+        publisher = self.straight_cmd_pub
+        twist_type = self.twist_type
+        if publisher is None or twist_type is None:
+            return False
+        values = (linear_x, linear_y, angular_z)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(float(value)) for value in values):
+            raise ValueError('escape command values must be finite numbers')
+        linear_x = float(linear_x)
+        linear_y = float(linear_y)
+        angular_z = float(angular_z)
+        if linear_x < 0.0:
+            raise ValueError('escape reverse motion is disabled')
+        limit = self.nav2_obstacle_settings['escape_speed_mps']
+        angular_limit = self.nav2_obstacle_settings['escape_angular_radps']
+        if abs(linear_x) > limit + 1e-9 or abs(linear_y) > limit + 1e-9:
+            raise ValueError('escape translation exceeds the configured limit')
+        if abs(angular_z) > angular_limit + 1e-9:
+            raise ValueError('escape rotation exceeds the configured limit')
+        message = twist_type()
+        message.linear.x = linear_x
+        message.linear.y = linear_y
+        message.angular.z = angular_z
+        publisher.publish(message)
+        return True
+
+    def _stop_escape_cmd(self):
+        return self._publish_escape_cmd(0.0, 0.0, 0.0)
 
     def _publish_straight_stop_hold(self, duration_s=0.8):
         """Repeat zero long enough for the velocity smoother to consume it."""
@@ -2174,8 +2884,50 @@ class ControlledSpatialPlugin:
             self.scan_received = time.monotonic()
             self.scan_frames += 1
             self.scan_frame = msg.header.frame_id
+            self.scan_message = msg
             if self.input_scan_frame and msg.header.frame_id != self.input_scan_frame:
                 self.external_scan_received = time.monotonic()
+
+    def _hardware_states(self, msg):
+        active, detail = estop_state_from_diagnostics(msg)
+        with self.lock:
+            previous = self.estop_active
+            self.estop_active = active
+            if detail:
+                self.estop_detail = detail
+            if active != previous:
+                self.estop_last_change = time.monotonic()
+            if active and not previous:
+                self.estop_latched = True
+                self.last_error = (
+                    f'Emergency stop active ({detail}); navigation cancelled '
+                    'and requires a new navigation command'
+                )
+        if active and not previous:
+            threading.Thread(
+                target=self._cancel_for_estop,
+                name='panther-estop-cancel',
+                daemon=True,
+            ).start()
+
+    def _cancel_for_estop(self):
+        try:
+            self.stop_nav()
+        except Exception as exc:
+            with self.lock:
+                self.last_error = f'Emergency stop cancellation failed: {exc}'
+
+    def _clear_estop_latch_for_navigation(self):
+        lock = getattr(self, 'lock', None)
+        with lock if lock is not None else nullcontext():
+            if getattr(self, 'estop_active', False):
+                raise RuntimeError(
+                    f"Emergency stop is active "
+                    f"({getattr(self, 'estop_detail', '')}); release it "
+                    'before starting a new navigation')
+            self.estop_latched = False
+            if getattr(self, 'last_error', '').startswith('Emergency stop'):
+                self.last_error = ''
 
     def _require_scan(self):
         if not self.scan_received or time.monotonic() - self.scan_received > 3:
@@ -2198,12 +2950,28 @@ class ControlledSpatialPlugin:
             self.global_costmap = msg
             self.global_costmap_received = time.monotonic()
 
+    def _global_costmap_raw(self, msg):
+        _, reason = _costmap_layout(msg)
+        if reason or not msg.header.frame_id:
+            return
+        with self.lock:
+            self.global_costmap_raw = msg
+            self.global_costmap_raw_received = time.monotonic()
+
     def _local_costmap(self, msg):
         if not msg.header.frame_id or not msg.info.width or not msg.info.height:
             return
         with self.lock:
             self.local_costmap = msg
             self.local_costmap_received = time.monotonic()
+
+    def _local_costmap_raw(self, msg):
+        _, reason = _costmap_layout(msg)
+        if reason or not msg.header.frame_id:
+            return
+        with self.lock:
+            self.local_costmap_raw = msg
+            self.local_costmap_raw_received = time.monotonic()
 
     def _costmap_age(self, message, received):
         if message is None or not received:
@@ -2223,8 +2991,8 @@ class ControlledSpatialPlugin:
         """Check a center line against free global-costmap cells.
 
         The global costmap already inflates obstacles by robot_radius and
-        inflation_radius. Therefore a line point is clear only when its cell is
-        exactly free (0); unknown and inflated cells block this first version.
+        inflation_radius. Unknown cells always block; known cells are checked
+        against the configured maximum global cost.
         """
         with self.lock:
             msg = self.global_costmap
@@ -2246,6 +3014,10 @@ class ControlledSpatialPlugin:
             cost, reason = costmap_cost_at(msg, x, y)
             if reason:
                 blocked = {'clear': False, 'reason': reason,
+                           'x': x, 'y': y, 'cost': cost}
+                break
+            if cost < 0:
+                blocked = {'clear': False, 'reason': 'unknown_space',
                            'x': x, 'y': y, 'cost': cost}
                 break
             blocked_by_cost = cost >= cost_limit if cost_limit > 0 else cost != 0
@@ -2309,6 +3081,39 @@ class ControlledSpatialPlugin:
             float(matrix[1, 0] * x + matrix[1, 1] * y + matrix[1, 3]),
         )
 
+    def _forward_obstacle_snapshot(self):
+        settings = self.nav2_obstacle_settings
+        if not settings['enabled']:
+            return None
+        with self.lock:
+            scan = self.scan_message
+            scan_received = self.scan_received
+        if scan is not None and time.monotonic() - scan_received <= 1.5:
+            try:
+                from rclpy.time import Time
+                from spatial_inputs import transform_matrix
+
+                transform = self.tf_buffer.lookup_transform(
+                    self.config.get('base_frame', 'base_link'),
+                    scan.header.frame_id,
+                    Time.from_msg(scan.header.stamp),
+                )
+                return forward_obstacle_in_scan(
+                    scan, transform_matrix(transform), settings)
+            except Exception:
+                pass
+        with self.lock:
+            message = self.local_costmap_raw
+            received = self.local_costmap_raw_received
+        if (message is None
+                or self._costmap_age(message, received) > 1.5):
+            return None
+        try:
+            pose = self._transform_pose_in_frame(message.header.frame_id)
+        except Exception:
+            return None
+        return forward_obstacle_in_costmap(message, pose, settings)
+
     def _rotation_clear(self):
         with self.lock:
             message = self.local_costmap
@@ -2325,6 +3130,53 @@ class ControlledSpatialPlugin:
         limit = self.straight_settings["max_local_cost"]
         clear = cost < limit if limit > 0 else cost == 0
         return clear, "rotation footprint is clear" if clear else "rotation footprint is blocked"
+
+    def _nav2_final_rotation_clear(self, target_yaw):
+        """Check the final rotation in the local raw costmap footprint."""
+        with self.lock:
+            message = getattr(self, 'local_costmap_raw', None)
+            received = getattr(self, 'local_costmap_raw_received', 0.0)
+            map_pose = dict(self.pose) if self.pose is not None else None
+        if message is None or map_pose is None:
+            return False, 'raw local costmap or map pose is unavailable'
+        if self._costmap_age(message, received) > 1.5:
+            return False, 'fresh raw local costmap is unavailable'
+        try:
+            local_pose = self._transform_pose_in_frame(message.header.frame_id)
+            target_map_x = map_pose['x'] + math.cos(float(target_yaw))
+            target_map_y = map_pose['y'] + math.sin(float(target_yaw))
+            target_local_x, target_local_y = self._transform_point(
+                message.header.frame_id, 'map', target_map_x, target_map_y)
+            target_local_yaw = math.atan2(
+                target_local_y - local_pose['y'],
+                target_local_x - local_pose['x'],
+            )
+            path_settings = self.nav2_path_preflight_settings
+            obstacle_settings = self.nav2_obstacle_settings
+            clear, blocked = rotation_sweep_clear(
+                message,
+                local_pose,
+                target_local_yaw,
+                (
+                    float(obstacle_settings['front_edge_m'])
+                    + float(path_settings['clearance_margin_m'])
+                ),
+                (
+                    float(obstacle_settings['half_width_m'])
+                    + float(path_settings['clearance_margin_m'])
+                ),
+                float(path_settings['cost_threshold']),
+                float(path_settings['rotation_step_rad']),
+            )
+        except Exception as exc:
+            return False, f'final rotation footprint check failed: {exc}'
+        if not clear:
+            return (
+                False,
+                'final rotation footprint is blocked at '
+                f'({blocked["x"]:.3f}, {blocked["y"]:.3f})',
+            )
+        return True, 'final rotation footprint is clear'
 
     def _live_segment_clearance(
             self, plan, *, heading_yaw=None, max_length_m=None):
@@ -2548,7 +3400,9 @@ class ControlledSpatialPlugin:
                     key: value for key, value in self.nav.items()
                     if key not in (
                         'handle', 'future', 'thread', 'cancel_event',
-                        'navigator', 'plan', 'route_tags',
+                        'navigator', 'plan', 'path', 'route_tags',
+                        'planning_thread', 'planning_cancel_event',
+                        'final_yaw_thread', 'final_yaw_cancel_event',
                     )
                 }
                 if navigation.get('route'):
@@ -2560,6 +3414,22 @@ class ControlledSpatialPlugin:
                     key: value for key, value in active_map_operation.items()
                     if key != 'thread'
                 }
+            obstacle_settings = getattr(self, 'nav2_obstacle_settings', None)
+            if obstacle_settings is None:
+                obstacle_settings = nav2_obstacle_settings(self.config)
+            speed_limit_settings = getattr(self, 'nav2_speed_limit_settings', None)
+            if speed_limit_settings is None:
+                speed_limit_settings = nav2_speed_limit_settings(self.config)
+            active_mode = navigation.get('mode') if navigation else None
+            if active_mode == 'nav2':
+                navigation_mode = 'nav2'
+            elif active_mode in ('straight', 'route'):
+                navigation_mode = 'straight'
+            else:
+                navigation_mode = (
+                    'straight' if self.straight_settings['enabled']
+                    else 'nav2'
+                )
             return {'state': state,
                     'active_map': self.active_map, 'pose': pose, 'pose_source': self.pose_source,
                     'localization_verified': self.localization_verified,
@@ -2571,6 +3441,12 @@ class ControlledSpatialPlugin:
                     'last_map_operation': getattr(
                         self, 'last_map_operation', None),
                     'last_navigation': self.last_navigation, 'error': self.last_error,
+                    'estop': {
+                        'active': getattr(self, 'estop_active', False),
+                        'latched': getattr(self, 'estop_latched', False),
+                        'detail': getattr(self, 'estop_detail', ''),
+                        'last_change': getattr(self, 'estop_last_change', 0.0),
+                    },
                     'scan': {'frames': self.scan_frames, 'frame_id': self.scan_frame,
                              'single_lidar_topic': self.config.get('single_lidar_topic'),
                              'relayed_frames': self.relayed_scans,
@@ -2578,11 +3454,29 @@ class ControlledSpatialPlugin:
                              'filter_error': self.scan_filter_error,
                              'age_s': time.monotonic()-self.scan_received if self.scan_received else None},
                     'map_available': self.grid is not None,
-                    'navigation_mode': (
-                        'straight' if self.straight_settings['enabled']
-                        else 'nav2'
-                    ),
-                    'nav2_enabled': not self.straight_settings['enabled'],
+                    'navigation_mode': navigation_mode,
+                    'nav2_enabled': navigation_mode == 'nav2',
+                    'nav2_obstacle_gate': {
+                        'enabled': obstacle_settings['enabled'],
+                        'front_edge_m': obstacle_settings['front_edge_m'],
+                        'lookahead_m': obstacle_settings['lookahead_m'],
+                        'half_width_m': obstacle_settings['half_width_m'],
+                        'hold_s': obstacle_settings['hold_s'],
+                        'max_attempts': obstacle_settings['max_attempts'],
+                        'raw_costmap_available': getattr(self, 'local_costmap_raw', None) is not None,
+                        'state': navigation.get('state') if navigation else None,
+                        'attempts': navigation.get('obstacle_attempts') if navigation else 0,
+                    },
+                    'nav2_speed_limit': {
+                        'enabled': speed_limit_settings['enabled'],
+                        'cost_threshold': speed_limit_settings['cost_threshold'],
+                        'speed_limit_mps': speed_limit_settings['speed_limit_mps'],
+                        'percentage': speed_limit_settings['percentage'],
+                        'publisher_ready': getattr(
+                            self, 'speed_limit_pub', None) is not None,
+                        'last_percentage': getattr(
+                            self, 'last_speed_limit_percentage', None),
+                    },
                     'straight_nav': {
                         'enabled': self.straight_settings['enabled'],
                         'local_override_enabled': self.straight_settings['local_override_enabled'],
@@ -3437,6 +4331,7 @@ class ControlledSpatialPlugin:
                     f'Robot is {start_distance:.2f} m from start tag '
                     f'{start_tag_name}; move within {tolerance:.2f} m')
 
+            self._clear_estop_latch_for_navigation()
             target_indices = plan_route_target_indices(
                 route, start_tag_name, target_tag_name)
             direction = route_direction(
@@ -3491,13 +4386,14 @@ class ControlledSpatialPlugin:
                 target = {key: float(args[key]) for key in ('x', 'y', 'yaw')}
             if not all(math.isfinite(target[key]) for key in ('x', 'y', 'yaw')):
                 raise ValueError('Pose values must be finite')
+            self._clear_estop_latch_for_navigation()
             return self._navigate(
                 target,
-                nav2_fallback=(action == 'navigate_to_tag'),
+                force_nav2=action in ('navigate_to_tag', 'navigate_to_pose'),
             )
         raise ValueError('Unknown action: ' + action)
 
-    def _navigate(self, target, nav2_fallback=False):
+    def _navigate(self, target, nav2_fallback=False, force_nav2=False):
         device = self.base_device
         with device._base_gate if device is not None else nullcontext():
             if device is not None:
@@ -3505,7 +4401,10 @@ class ControlledSpatialPlugin:
                     device._base_servo.pause_for_explicit_command()
                 device.base_check_available("controlled_spatial")
             return self._navigate_auto(
-                target, nav2_fallback=nav2_fallback)
+                target,
+                nav2_fallback=nav2_fallback,
+                force_nav2=force_nav2,
+            )
 
     def _start_route(self, route_name, route, target_indices, direction,
                      start_tag, target_tag, tags_by_name):
@@ -3525,18 +4424,19 @@ class ControlledSpatialPlugin:
                 tags_by_name,
             )
 
-    def _navigate_auto(self, target, nav2_fallback=False):
+    def _navigate_auto(self, target, nav2_fallback=False, force_nav2=False):
         """Run exactly one configured navigation mode."""
         with self.lock:
             if self.nav:
                 raise RuntimeError('Navigation is already active')
-        if not self.straight_settings['enabled']:
+        if force_nav2 or not self.straight_settings['enabled']:
             result = self._navigate_owned(target)
             result.update(
                 mode='nav2',
                 straight_check={
                     'enabled': False,
                     'fallback': False,
+                    'forced': bool(force_nav2),
                 },
             )
             return result
@@ -3616,65 +4516,908 @@ class ControlledSpatialPlugin:
             f"{check.get('reason')}")
 
     def _navigate_owned(self, target):
-        from nav2_msgs.action import NavigateToPose
         with self.lock:
             if self.nav:
                 raise RuntimeError('Navigation is already active')
             generation = self.stop_generation
-        if self.config.get('navigator_state_service'):
-            from lifecycle_msgs.msg import State
-
-            state = self._call('navigator_state').current_state
-            if state.id != State.PRIMARY_STATE_ACTIVE:
-                raise RuntimeError(f'Nav2 bt_navigator is {state.label}; check its lifecycle and behavior tree configuration')
+            current_pose = getattr(self, 'pose', None)
+            pose = dict(current_pose) if current_pose is not None else None
+        if pose is None:
+            raise RuntimeError('A fresh map-frame pose is required for Nav2 navigation')
         if not self.client.wait_for_server(timeout_sec=2):
-            raise RuntimeError('Nav2 navigate_to_pose action server is unavailable')
-        goal = NavigateToPose.Goal()
-        goal.pose.header.frame_id = 'map'
-        goal.pose.header.stamp = self.node.get_clock().now().to_msg()
-        goal.pose.pose.position.x = float(target['x'])
-        goal.pose.pose.position.y = float(target['y'])
-        goal.pose.pose.orientation.z = math.sin(target['yaw'] / 2)
-        goal.pose.pose.orientation.w = math.cos(target['yaw'] / 2)
+            raise RuntimeError('Nav2 follow_path action server is unavailable')
+        path_settings = self.nav2_path_preflight_settings
+        settings = self.nav2_obstacle_settings
+        start_blocked = bool(
+            path_settings['enabled']
+            and settings['enabled']
+            and self._lethal_start_cost() is not None
+        )
+        if not start_blocked and not self.path_client.wait_for_server(
+                timeout_sec=2):
+            raise RuntimeError(
+                'Nav2 compute_path_to_pose action server is unavailable')
         action_id = str(uuid.uuid4())
-        nav = {'action_id': action_id, 'target': target, 'state': 'accepting',
-               'started': time.monotonic(), 'handle': None}
+        nav = {
+            'action_id': action_id,
+            'mode': 'nav2',
+            'target': target,
+            'final_yaw': normalize_angle(float(target['yaw'])),
+            'path': None,
+            'path_preflight': {
+                'enabled': bool(path_settings['enabled']),
+                'reason': 'start_blocked_escape' if start_blocked else '',
+            },
+            'state': 'starting',
+            'started': time.monotonic(),
+            'handle': None,
+            'attempt': 0,
+            'obstacle_gate_enabled': bool(settings['enabled']),
+            'obstacle_attempts': 0,
+            'obstacle_hold_active': False,
+            'obstacle_hold_completed': False,
+            'obstacle_hold_until': 0.0,
+            'obstacle_cancel_done': False,
+            'obstacle_clear_since': None,
+            'obstacle_retry_after': None,
+            'last_obstacle_detected': False,
+            'planning_thread': None,
+            'planning_cancel_event': None,
+            'planning_retry': False,
+            'planning_failures': 0,
+            'final_yaw_thread': None,
+            'final_yaw_cancel_event': None,
+            'escape_heading': None,
+            'escape_stage': None,
+            'escape_side': None,
+            'escape_path_heading': None,
+            'escape_start_x': None,
+            'escape_start_y': None,
+            'escape_deadline': None,
+        }
         with self.lock:
             if generation != self.stop_generation:
                 raise RuntimeError('Navigation canceled before sending the goal')
             self.nav = nav
             try:
-                future = self.client.send_goal_async(goal)
-                nav['future'] = future
+                if start_blocked:
+                    self._begin_nav2_lethal_escape_locked(nav)
+                else:
+                    self._start_nav2_planning_locked(nav)
             except Exception:
                 self.nav = None
                 raise
-        def accepted(f):
-            try:
-                handle = f.result()
-                with self.lock:
-                    nav['handle'] = handle
-                    canceled = self.nav is not nav or nav['state'] == 'canceling'
-                    if handle.accepted and not canceled:
-                        nav['state'] = 'navigating'
-                if not handle.accepted:
-                    self._finish(nav, 'error', 'Nav2 rejected the goal')
-                else:
-                    handle.get_result_async().add_done_callback(lambda r: self._result(nav, r))
-                    if canceled:
-                        handle.cancel_goal_async()
-            except Exception as exc:
-                self._finish(nav, 'error', str(exc))
-        future.add_done_callback(accepted)
         return {'status': 'accepted', 'action_id': action_id, 'target': target}
 
-    def _result(self, nav, future):
+    def _start_nav2_planning_locked(self, nav):
+        """Plan and validate one path without sending a motion goal yet."""
+        with self.lock:
+            if self.nav is not nav:
+                return
+            thread = nav.get('planning_thread')
+            if thread is not None and thread.is_alive():
+                return
+            cancel_event = threading.Event()
+            nav['state'] = 'planning'
+            nav['handle'] = None
+            nav['path'] = None
+            nav['path_preflight'] = {
+                'enabled': bool(self.nav2_path_preflight_settings['enabled']),
+                'state': 'planning',
+            }
+            nav['planning_retry'] = False
+            nav['obstacle_retry_after'] = None
+            nav['planning_cancel_event'] = cancel_event
+            thread = threading.Thread(
+                target=self._run_nav2_planning,
+                args=(nav, cancel_event),
+                name='panther-nav2-plan',
+                daemon=True,
+            )
+            nav['planning_thread'] = thread
+        thread.start()
+
+    def _run_nav2_planning(self, nav, cancel_event):
+        try:
+            pose, pose_age = self._strict_pose_snapshot()
+            if pose is None or pose_age > self.straight_settings['pose_timeout_s']:
+                raise RuntimeError(
+                    'Nav2 path planning requires a fresh map-frame pose')
+            if (self.nav2_path_preflight_settings['enabled']
+                    and self.nav2_obstacle_settings['enabled']
+                    and self._lethal_start_cost() is not None):
+                with self.lock:
+                    if (self.nav is not nav or cancel_event.is_set()
+                            or nav.get('state') != 'planning'):
+                        return
+                    nav['planning_thread'] = None
+                    nav['planning_cancel_event'] = None
+                    self._begin_nav2_lethal_escape_locked(nav)
+                return
+            generation = self.stop_generation
+            path, summary = self._compute_validated_nav2_path(
+                nav['target'], pose, generation, cancel_event)
+            with self.lock:
+                if (self.nav is not nav or cancel_event.is_set()
+                        or nav.get('state') != 'planning'):
+                    return
+                nav['path'] = path
+                nav['path_preflight'] = summary
+                nav['planning_thread'] = None
+                nav['planning_cancel_event'] = None
+                nav['planning_failures'] = 0
+                self._send_nav2_goal_locked(nav)
+        except Exception as exc:
+            settings = self.nav2_path_preflight_settings
+            with self.lock:
+                if (self.nav is not nav or cancel_event.is_set()
+                        or nav.get('state') != 'planning'):
+                    return
+                nav['planning_thread'] = None
+                nav['planning_cancel_event'] = None
+                nav['planning_failures'] = nav.get('planning_failures', 0) + 1
+                nav['planning_retry'] = True
+                nav['state'] = 'waiting_retry'
+                nav['obstacle_retry_after'] = (
+                    time.monotonic() + settings['retry_hold_s'])
+                nav['last_error'] = f'Nav2 path planning failed: {exc}'
+                self.last_error = nav['last_error']
+
+    def _request_nav2_path(self, target, pose):
+        from nav2_msgs.action import ComputePathToPose
+
+        settings = self.nav2_path_preflight_settings
+        stamp = self.node.get_clock().now().to_msg()
+
+        def fill(pose_stamped, x, y, yaw):
+            pose_stamped.header.frame_id = 'map'
+            pose_stamped.header.stamp = stamp
+            pose_stamped.pose.position.x = float(x)
+            pose_stamped.pose.position.y = float(y)
+            pose_stamped.pose.orientation.z = math.sin(float(yaw) / 2)
+            pose_stamped.pose.orientation.w = math.cos(float(yaw) / 2)
+
+        goal = ComputePathToPose.Goal()
+        # SmacPlanner2D plans in x/y. A neutral start yaw makes the caller's
+        # intent explicit and keeps any future yaw-aware planner fallback from
+        # inheriting the robot's current heading accidentally.
+        fill(goal.start, pose['x'], pose['y'], 0.0)
+        fill(goal.goal, target['x'], target['y'], target['yaw'])
+        goal.planner_id = settings['planner_id']
+        if hasattr(goal, 'use_start'):
+            goal.use_start = True
+        handle = self._wait(
+            self.path_client.send_goal_async(goal),
+            settings['request_timeout_s'],
+        )
+        if not handle.accepted:
+            raise RuntimeError('Nav2 rejected the path planning request')
+        response = self._wait(
+            handle.get_result_async(),
+            settings['request_timeout_s'],
+        )
+        if int(getattr(response, 'status', 0)) != 4:
+            raise RuntimeError(
+                'Nav2 path planner terminal status '
+                + str(getattr(response, 'status', 'unknown')))
+        payload = getattr(response, 'result', None)
+        error_code = int(getattr(payload, 'error_code', 0) or 0)
+        if error_code:
+            raise RuntimeError(
+                'Nav2 path planner error '
+                f'{error_code}: {getattr(payload, "error_msg", "") or "unknown"}'
+            )
+        path = getattr(payload, 'path', None)
+        if path is None:
+            raise RuntimeError('Nav2 path planner returned no path')
+        return path
+
+    def _clear_nav2_costmaps(self):
+        """Clear transient costmap data before a genuinely new replan."""
+        request_type = getattr(self, 'clear_costmap_type', None)
+        if request_type is None:
+            return
+        for client in getattr(self, 'nav2_clear_clients', ()):
+            if not client.wait_for_service(timeout_sec=0.25):
+                continue
+            try:
+                self._wait(client.call_async(request_type.Request()), 1.0)
+            except Exception:
+                continue
+
+    def _compute_validated_nav2_path(
+            self, target, pose, generation, cancel_event=None):
+        settings = self.nav2_path_preflight_settings
+        obstacle_settings = self.nav2_obstacle_settings
+        last_reason = 'no path planning attempt completed'
+        if not settings['enabled']:
+            path = orient_nav2_path(self._request_nav2_path(target, pose))
+            return path, {
+                'enabled': False,
+                'planner_id': settings['planner_id'],
+                'attempts': 1,
+            }
+        for attempt in range(1, settings['max_attempts'] + 1):
+            if generation != self.stop_generation:
+                raise RuntimeError('Navigation canceled during path preflight')
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError('Navigation canceled during path preflight')
+            try:
+                path = orient_nav2_path(
+                    self._request_nav2_path(target, pose))
+                with self.lock:
+                    costmap = getattr(self, 'global_costmap_raw', None)
+                    received = getattr(
+                        self, 'global_costmap_raw_received', 0.0)
+                if costmap is None:
+                    raise RuntimeError('raw global costmap is unavailable')
+                costmap_age = self._costmap_age(costmap, received)
+                if costmap_age > 1.5:
+                    raise RuntimeError('raw global costmap is stale')
+                clear, reason, summary = validate_nav2_path(
+                    path,
+                    costmap,
+                    pose,
+                    normalize_angle(float(target['yaw'])),
+                    (
+                        float(obstacle_settings['front_edge_m'])
+                        + float(settings['clearance_margin_m'])
+                    ),
+                    (
+                        float(obstacle_settings['half_width_m'])
+                        + float(settings['clearance_margin_m'])
+                    ),
+                    float(settings['cost_threshold']),
+                    float(settings['sample_step_m']),
+                    float(settings['rotation_step_rad']),
+                )
+                if clear:
+                    summary.update(
+                        enabled=True,
+                        planner_id=settings['planner_id'],
+                        attempts=attempt,
+                        costmap_age_s=round(costmap_age, 3),
+                    )
+                    with self.lock:
+                        if str(getattr(self, 'last_error', '')).startswith(
+                                'Nav2 path preflight'):
+                            self.last_error = ''
+                    return path, summary
+                last_reason = reason
+            except Exception as exc:
+                last_reason = str(exc)
+            with self.lock:
+                self.last_error = (
+                    f'Nav2 path preflight attempt {attempt}/'
+                    f'{settings["max_attempts"]} rejected: {last_reason}'
+                )
+            if attempt < settings['max_attempts']:
+                self._clear_nav2_costmaps()
+                if cancel_event is not None:
+                    if cancel_event.wait(settings['retry_hold_s']):
+                        raise RuntimeError(
+                            'Navigation canceled during path preflight')
+                else:
+                    time.sleep(settings['retry_hold_s'])
+        raise RuntimeError(
+            'No footprint-safe Nav2 path after '
+            f'{settings["max_attempts"]} plans: {last_reason}')
+
+    def _make_nav2_goal(self, path):
+        from nav2_msgs.action import FollowPath
+
+        if path is None or not getattr(path, 'poses', None):
+            raise RuntimeError('Validated FollowPath goal has no path')
+        goal = FollowPath.Goal()
+        goal.path = path
+        goal.controller_id = str(
+            self.config.get('follow_path_controller_id', '') or '')
+        goal.goal_checker_id = str(
+            self.config.get('follow_path_goal_checker_id', '') or '')
+        if hasattr(goal, 'progress_checker_id'):
+            goal.progress_checker_id = str(
+                self.config.get('follow_path_progress_checker_id', '') or '')
+        return goal
+
+    def _send_nav2_goal_locked(self, nav):
+        attempt = int(nav['attempt'])
+        future = self.client.send_goal_async(
+            self._make_nav2_goal(nav.get('path')))
+        nav['future'] = future
+        nav['handle'] = None
+        nav['state'] = 'accepting'
+        nav['started'] = time.monotonic()
+        nav['obstacle_cancel_done'] = False
+        nav['obstacle_hold_active'] = False
+        nav['obstacle_hold_until'] = 0.0
+        future.add_done_callback(
+            lambda result: self._nav2_accepted(nav, result, attempt))
+
+    def _nav2_accepted(self, nav, future, attempt):
+        try:
+            handle = future.result()
+            with self.lock:
+                current = self.nav is nav and nav['attempt'] == attempt
+                if current:
+                    nav['handle'] = handle
+                    if handle.accepted and nav['state'] == 'accepting':
+                        nav['state'] = 'navigating'
+                cancel_now = (
+                    current and nav['state'] in ('canceling', 'holding')
+                ) or not current
+            if not handle.accepted:
+                if current and nav['state'] == 'holding':
+                    with self.lock:
+                        nav['obstacle_cancel_done'] = True
+                elif current:
+                    self._finish(nav, 'error', 'Nav2 rejected the goal')
+                return
+            if cancel_now:
+                self._request_nav2_cancel(nav, handle)
+            handle.get_result_async().add_done_callback(
+                lambda result: self._nav2_result(nav, result, attempt))
+        except Exception as exc:
+            with self.lock:
+                current = self.nav is nav and nav['attempt'] == attempt
+                holding = current and nav['state'] == 'holding'
+            if holding:
+                with self.lock:
+                    nav['obstacle_cancel_done'] = True
+            elif current:
+                self._finish(nav, 'error', str(exc))
+
+    def _nav2_result(self, nav, future, attempt):
         try:
             result = future.result()
-            status = {4: 'completed', 5: 'cancelled', 6: 'error'}.get(result.status, 'error')
+            status = {4: 'completed', 5: 'cancelled', 6: 'error'}.get(
+                result.status, 'error')
+            with self.lock:
+                if self.nav is not nav or nav['attempt'] != attempt:
+                    return
+                if nav['state'] == 'holding':
+                    nav['obstacle_cancel_done'] = True
+                    nav['handle'] = None
+                    return
+                if (status == 'error'
+                        and nav.get('obstacle_gate_enabled')
+                        and self._lethal_start_cost() is not None):
+                    self._begin_nav2_lethal_escape_locked(nav)
+                    return
+                if status == 'error' and nav.get('obstacle_gate_enabled'):
+                    self._queue_nav2_retry_locked(nav)
+                    return
+                if status == 'completed' and nav.get('final_yaw') is not None:
+                    self._begin_final_yaw_locked(nav)
+                    return
             self._finish(nav, status, 'Nav2 terminal status ' + str(result.status))
         except Exception as exc:
-            self._finish(nav, 'error', str(exc))
+            with self.lock:
+                if self.nav is nav and nav['attempt'] == attempt:
+                    self._finish(nav, 'error', str(exc))
+
+    def _begin_final_yaw_locked(self, nav):
+        with self.lock:
+            if self.nav is not nav or nav.get('state') != 'navigating':
+                return
+            nav['state'] = 'rotating_final'
+            event = threading.Event()
+            nav['final_yaw_cancel_event'] = event
+            thread = threading.Thread(
+                target=self._final_yaw_loop,
+                args=(nav, event),
+                name='panther-final-yaw',
+                daemon=True,
+            )
+            nav['final_yaw_thread'] = thread
+        thread.start()
+
+    def _final_yaw_loop(self, nav, cancel_event):
+        try:
+            while not cancel_event.is_set():
+                with self.lock:
+                    if self.nav is not nav:
+                        return
+                    target_yaw = float(nav['final_yaw'])
+                pose, pose_age = self._strict_pose_snapshot()
+                if pose is None or pose_age > self.straight_settings['pose_timeout_s']:
+                    self._finish(
+                        nav, 'error',
+                        'Nav2 position reached but final-yaw pose is unavailable',
+                    )
+                    return
+                error = normalize_angle(target_yaw - pose['yaw'])
+                tolerance = self.straight_settings['yaw_tolerance_rad']
+                if abs(error) <= tolerance:
+                    self._stop_straight_cmd()
+                    self._finish(
+                        nav, 'completed',
+                        'Nav2 position reached; final yaw aligned',
+                    )
+                    return
+                rotation_clear, rotation_reason = (
+                    self._nav2_final_rotation_clear(target_yaw))
+                if not rotation_clear:
+                    self._stop_straight_cmd()
+                    self._finish(
+                        nav, 'error',
+                        f'Final yaw rotation blocked: {rotation_reason}',
+                    )
+                    return
+                angular = max(
+                    -self.straight_settings['angular_speed_radps'],
+                    min(
+                        self.straight_settings['angular_speed_radps'],
+                        error * 1.5,
+                    ),
+                )
+                if abs(angular) < self.straight_settings['tracking_min_angular_speed_radps']:
+                    angular = math.copysign(
+                        self.straight_settings['tracking_min_angular_speed_radps'],
+                        error,
+                    )
+                self._publish_straight_cmd(0.0, angular)
+                cancel_event.wait(0.05)
+        except Exception as exc:
+            self._stop_straight_cmd()
+            self._finish(nav, 'error', f'Final yaw rotation failed: {exc}')
+        finally:
+            if cancel_event.is_set():
+                self._stop_straight_cmd()
+
+    def _queue_nav2_retry_locked(self, nav):
+        settings = self.nav2_obstacle_settings
+        nav['handle'] = None
+        nav['obstacle_hold_active'] = False
+        nav['obstacle_cancel_done'] = True
+        if nav['obstacle_attempts'] >= settings['max_attempts']:
+            nav['state'] = 'blocked_waiting'
+            nav['obstacle_retry_after'] = None
+            return
+        nav['obstacle_attempts'] += 1
+        nav['state'] = 'waiting_retry'
+        nav['obstacle_retry_after'] = time.monotonic() + settings['hold_s']
+        nav['planning_retry'] = True
+
+    def _lethal_start_cost(self):
+        with self.lock:
+            message = getattr(self, 'global_costmap', None)
+            received = getattr(self, 'global_costmap_received', 0.0)
+            raw_message = getattr(self, 'global_costmap_raw', None)
+            raw_received = getattr(self, 'global_costmap_raw_received', 0.0)
+            current_pose = getattr(self, 'pose', None)
+            pose = dict(current_pose) if current_pose is not None else None
+        if (raw_message is not None and pose is not None
+                and raw_message.header.frame_id.lstrip('/') == 'map'
+                and self._costmap_age(raw_message, raw_received) <= 1.5):
+            threshold = self.nav2_obstacle_settings['escape_cost_threshold']
+            radius = float(self.config.get('lethal_start_radius', 0.37))
+            samples = [(pose['x'], pose['y'])]
+            for index in range(24):
+                angle = 2.0 * math.pi * index / 24.0
+                samples.append((
+                    pose['x'] + math.cos(angle) * radius,
+                    pose['y'] + math.sin(angle) * radius,
+                ))
+            worst = 0
+            for x, y in samples:
+                cost, reason = costmap_cost_at(raw_message, x, y)
+                if reason:
+                    return threshold
+                worst = max(worst, int(cost))
+            return worst if worst >= threshold else None
+        if (message is None or pose is None
+                or message.header.frame_id.lstrip('/') != 'map'
+                or self._costmap_age(message, received) > 1.5):
+            return None
+        cost, reason = costmap_cost_at(message, pose['x'], pose['y'])
+        if reason or cost < self.nav2_obstacle_settings['escape_cost_threshold']:
+            return None
+        return cost
+
+    def _begin_nav2_lethal_escape_locked(self, nav):
+        with self.lock:
+            if self.nav is not nav:
+                return True
+            if nav.get('obstacle_attempts', 0) >= self.nav2_obstacle_settings['max_attempts']:
+                nav['state'] = 'blocked_waiting'
+                nav['obstacle_retry_after'] = None
+                return True
+            nav['obstacle_attempts'] = nav.get('obstacle_attempts', 0) + 1
+        with self.lock:
+            local_message = getattr(self, 'local_costmap_raw', None)
+            local_received = getattr(self, 'local_costmap_raw_received', 0.0)
+            global_message = getattr(self, 'global_costmap', None)
+            global_received = getattr(self, 'global_costmap_received', 0.0)
+            current_pose = getattr(self, 'pose', None)
+            pose = dict(current_pose) if current_pose is not None else None
+        if (local_message is None or global_message is None or pose is None
+                or self._costmap_age(local_message, local_received) > 1.5
+                or self._costmap_age(global_message, global_received) > 1.5
+                or global_message.header.frame_id.lstrip('/') != 'map'):
+            with self.lock:
+                if self.nav is nav:
+                    nav['state'] = 'blocked_waiting'
+                    nav['obstacle_retry_after'] = None
+            return True
+        try:
+            local_pose = self._transform_pose_in_frame(local_message.header.frame_id)
+            target = nav.get('target') or {}
+            target_dx = float(target.get('x', pose['x'])) - pose['x']
+            target_dy = float(target.get('y', pose['y'])) - pose['y']
+            preferred_heading = (
+                math.atan2(target_dy, target_dx)
+                if math.hypot(target_dx, target_dy) > 1e-6
+                else pose['yaw']
+            )
+            footprint_clear = circular_footprint_clear(
+                local_message,
+                local_pose,
+                self.nav2_obstacle_settings['half_width_m'],
+                self.nav2_obstacle_settings['cost_threshold'],
+            )
+            lateral = (
+                lateral_escape_candidate(
+                    local_message, local_pose, self.nav2_obstacle_settings)
+                if footprint_clear else None
+            )
+            candidate = None
+            if lateral is None:
+                candidate = lethal_escape_candidate(
+                    local_message,
+                    local_pose,
+                    global_message,
+                    pose,
+                    self.nav2_obstacle_settings,
+                    preferred_heading=preferred_heading,
+                )
+            device = getattr(self, 'base_device', None)
+            if device is not None:
+                device.base_check_available("controlled_spatial")
+                if getattr(device, '_base_servo', None) is not None:
+                    device._base_servo.pause_for_explicit_command()
+            self._prepare_straight_cmd_topic()
+        except Exception as exc:
+            candidate = None
+            self.last_error = f'Lethal start escape unavailable: {exc}'
+        with self.lock:
+            if self.nav is not nav:
+                return True
+            if lateral is None and candidate is None:
+                nav['state'] = 'blocked_waiting'
+                nav['obstacle_retry_after'] = None
+                return True
+            nav['state'] = 'escaping'
+            nav['escape_path_heading'] = preferred_heading
+            if lateral is not None:
+                nav['escape_stage'] = 'lateral'
+                nav['escape_side'] = lateral['side']
+                nav['escape_heading'] = preferred_heading
+            else:
+                nav['escape_stage'] = 'scan_rotate'
+                nav['escape_side'] = None
+                nav['escape_heading'] = candidate['heading']
+            nav['escape_start_x'] = pose['x']
+            nav['escape_start_y'] = pose['y']
+            nav['escape_deadline'] = (
+                time.monotonic()
+                + self.nav2_obstacle_settings['escape_max_s']
+            )
+        return True
+
+    def _stop_nav2_escape_wait(self, nav, reason):
+        self._stop_escape_cmd()
+        with self.lock:
+            if self.nav is nav:
+                nav['state'] = 'blocked_waiting'
+                nav['obstacle_retry_after'] = None
+                self.last_error = reason
+
+    def _resume_nav2_after_escape(self, nav):
+        self._stop_escape_cmd()
+        with self.lock:
+            if self.nav is not nav:
+                return
+            nav['attempt'] += 1
+            nav['planning_retry'] = True
+            self._start_nav2_planning_locked(nav)
+
+    def _nav2_lethal_escape_tick(self, nav):
+        settings = self.nav2_obstacle_settings
+        now = time.monotonic()
+        with self.lock:
+            if self.nav is not nav or nav.get('state') != 'escaping':
+                return
+            deadline = nav.get('escape_deadline', now)
+            heading = nav.get('escape_heading')
+            stage = nav.get('escape_stage') or 'scan_rotate'
+            side = nav.get('escape_side')
+            path_heading = nav.get('escape_path_heading', heading)
+        with self.lock:
+            local_message = getattr(self, 'local_costmap_raw', None)
+            local_received = getattr(self, 'local_costmap_raw_received', 0.0)
+            global_message = getattr(self, 'global_costmap', None)
+            global_received = getattr(self, 'global_costmap_received', 0.0)
+            current_pose = getattr(self, 'pose', None)
+            pose = dict(current_pose) if current_pose is not None else None
+        if (local_message is None or global_message is None or pose is None
+                or self._costmap_age(local_message, local_received) > 1.5
+                or self._costmap_age(global_message, global_received) > 1.5):
+            self._stop_nav2_escape_wait(nav, 'Lethal start escape lost map data')
+            return
+        current_cost, reason = costmap_cost_at(
+            global_message, pose['x'], pose['y'])
+        try:
+            local_pose = self._transform_pose_in_frame(local_message.header.frame_id)
+        except Exception as exc:
+            self._stop_nav2_escape_wait(nav, f'Lethal start escape TF failed: {exc}')
+            return
+        if now >= deadline:
+            if stage in ('lateral', 'rotate'):
+                self._fallback_nav2_scan_escape(
+                    nav, local_message, local_pose, global_message, pose)
+            else:
+                self._stop_nav2_escape_wait(nav, 'Lethal start escape timed out')
+            return
+        if stage == 'lateral':
+            if reason is None and current_cost < settings['escape_cost_threshold']:
+                with self.lock:
+                    if self.nav is nav:
+                        nav['escape_stage'] = 'rotate'
+                        nav['escape_heading'] = path_heading
+                        nav['escape_deadline'] = now + settings['escape_max_s']
+                stage = 'rotate'
+                heading = path_heading
+            else:
+                if not circular_footprint_clear(
+                        local_message, local_pose,
+                        settings['half_width_m'], settings['cost_threshold']):
+                    self._fallback_nav2_scan_escape(
+                        nav, local_message, local_pose, global_message, pose)
+                    return
+                side_heading = local_pose['yaw'] + (
+                    math.pi / 2.0 if side == 'left' else -math.pi / 2.0
+                )
+                side_pose = dict(local_pose)
+                side_pose['yaw'] = side_heading
+                path_settings = {
+                    'front_edge_m': 0.0,
+                    'lookahead_m': settings['escape_shift_m'],
+                    'half_width_m': settings['half_width_m'],
+                    'cost_threshold': settings['cost_threshold'],
+                }
+                if forward_obstacle_in_costmap(
+                        local_message, side_pose, path_settings)['detected']:
+                    self._fallback_nav2_scan_escape(
+                        nav, local_message, local_pose, global_message, pose)
+                    return
+                start_x = nav.get('escape_start_x')
+                start_y = nav.get('escape_start_y')
+                shifted = (
+                    start_x is not None and start_y is not None
+                    and math.hypot(pose['x'] - start_x, pose['y'] - start_y)
+                    >= settings['escape_shift_m']
+                )
+                if shifted:
+                    self._stop_escape_cmd()
+                    with self.lock:
+                        if self.nav is nav:
+                            nav['escape_stage'] = 'rotate'
+                            nav['escape_heading'] = path_heading
+                            nav['escape_deadline'] = now + settings['escape_max_s']
+                    return
+                try:
+                    lateral = (
+                        settings['escape_speed_mps']
+                        if side == 'left' else -settings['escape_speed_mps']
+                    )
+                    self._publish_escape_cmd(0.0, lateral, 0.0)
+                except Exception as exc:
+                    self._stop_nav2_escape_wait(
+                        nav, f'Lethal start lateral escape failed: {exc}')
+                return
+        if heading is None or path_heading is None:
+            self._stop_nav2_escape_wait(nav, 'Lethal start escape has no heading')
+            return
+        if not circular_footprint_clear(
+                local_message, local_pose,
+                settings['half_width_m'], settings['cost_threshold']):
+            self._stop_nav2_escape_wait(nav, 'Lethal start escape footprint is not clear')
+            return
+        yaw_error = normalize_angle(heading - pose['yaw'])
+        if abs(yaw_error) > 0.08:
+            try:
+                angular = max(
+                    -settings['escape_angular_radps'],
+                    min(settings['escape_angular_radps'], yaw_error * 0.6),
+                )
+                self._publish_straight_cmd(0.0, angular)
+            except Exception as exc:
+                self._stop_nav2_escape_wait(
+                    nav, f'Lethal start escape rotation failed: {exc}')
+            return
+        if reason is None and current_cost < settings['escape_cost_threshold']:
+            self._resume_nav2_after_escape(nav)
+            return
+        if stage == 'rotate':
+            self._fallback_nav2_scan_escape(
+                nav, local_message, local_pose, global_message, pose)
+            return
+        self._stop_nav2_escape_wait(nav, 'Lethal start scan found no safe retry')
+
+    def _fallback_nav2_scan_escape(self, nav, local_message, local_pose,
+                                   global_message, pose):
+        preferred = nav.get('escape_path_heading', pose['yaw'])
+        candidate = lethal_escape_candidate(
+            local_message,
+            local_pose,
+            global_message,
+            pose,
+            self.nav2_obstacle_settings,
+            preferred_heading=preferred,
+        )
+        with self.lock:
+            if self.nav is not nav:
+                return
+            if candidate is None:
+                nav['state'] = 'blocked_waiting'
+                nav['obstacle_retry_after'] = None
+                return
+            nav['escape_stage'] = 'scan_rotate'
+            nav['escape_heading'] = candidate['heading']
+            nav['escape_deadline'] = (
+                time.monotonic()
+                + self.nav2_obstacle_settings['escape_max_s']
+            )
+
+    def _begin_nav2_hold(self, nav):
+        with self.lock:
+            if self.nav is not nav or nav['state'] not in ('accepting', 'navigating'):
+                return
+            now = time.monotonic()
+            nav['state'] = 'holding'
+            nav['obstacle_hold_active'] = True
+            nav['obstacle_hold_until'] = now + self.nav2_obstacle_settings['hold_s']
+            nav['obstacle_cancel_done'] = False
+            nav['obstacle_attempts'] = max(1, nav['obstacle_attempts'])
+            nav['last_obstacle_detected'] = True
+            handle = nav.get('handle')
+        if handle is not None and handle.accepted:
+            self._request_nav2_cancel(nav, handle)
+
+    def _request_nav2_cancel(self, nav, handle):
+        try:
+            future = handle.cancel_goal_async()
+            attempt = int(nav.get('attempt', 0))
+            future.add_done_callback(
+                lambda result: self._nav2_cancel_response(nav, result, attempt))
+        except Exception as exc:
+            with self.lock:
+                if self.nav is nav:
+                    nav['obstacle_cancel_done'] = False
+                    self.last_error = f'Nav2 cancel request failed: {exc}'
+
+    def _nav2_cancel_response(self, nav, future, attempt):
+        try:
+            response = future.result()
+            if not getattr(response, 'goals_canceling', []):
+                with self.lock:
+                    if self.nav is nav and nav.get('attempt') == attempt:
+                        nav['obstacle_cancel_done'] = False
+                        self.last_error = 'Nav2 did not acknowledge obstacle hold cancellation'
+        except Exception as exc:
+            with self.lock:
+                if self.nav is nav and nav.get('attempt') == attempt:
+                    nav['obstacle_cancel_done'] = False
+                    self.last_error = f'Nav2 cancel response failed: {exc}'
+
+    def _nav2_obstacle_tick(self):
+        with self.lock:
+            nav = self.nav
+            settings = self.nav2_obstacle_settings
+            if nav is None or nav.get('mode') != 'nav2':
+                return
+            if not settings['enabled']:
+                if (nav.get('state') == 'waiting_retry'
+                        and nav.get('planning_retry')
+                        and nav.get('obstacle_retry_after') is not None
+                        and time.monotonic() >= nav['obstacle_retry_after']):
+                    if nav.get('obstacle_attempts', 0) >= settings['max_attempts']:
+                        nav['state'] = 'blocked_waiting'
+                        nav['obstacle_retry_after'] = None
+                    else:
+                        nav['obstacle_attempts'] = (
+                            nav.get('obstacle_attempts', 0) + 1)
+                        nav['attempt'] += 1
+                        self._start_nav2_planning_locked(nav)
+                return
+            if not nav.get('obstacle_gate_enabled'):
+                return
+            escaping = nav.get('state') == 'escaping'
+            rotating_final = nav.get('state') == 'rotating_final'
+        if rotating_final:
+            return
+        if escaping:
+            self._nav2_lethal_escape_tick(nav)
+            return
+        detected = self._forward_obstacle_snapshot()
+        now = time.monotonic()
+        with self.lock:
+            if self.nav is not nav:
+                return
+            if detected is not None:
+                if detected['detected']:
+                    nav['last_obstacle_detected'] = True
+                    nav['obstacle_clear_since'] = None
+                elif nav['obstacle_clear_since'] is None:
+                    nav['obstacle_clear_since'] = now
+                elif (now - nav['obstacle_clear_since']
+                      >= settings['clear_reset_s']):
+                    nav['last_obstacle_detected'] = False
+                    nav['obstacle_hold_completed'] = False
+                    nav['obstacle_attempts'] = 0
+                    if nav['state'] == 'blocked_waiting':
+                        nav['state'] = 'waiting_retry'
+                        nav['obstacle_retry_after'] = now
+                        nav['planning_retry'] = True
+            state = nav['state']
+            if (state in ('accepting', 'navigating')
+                    and detected is not None and detected['detected']
+                    and not nav['obstacle_hold_completed']):
+                self._begin_nav2_hold(nav)
+                return
+            if (state == 'holding'
+                    and now >= nav['obstacle_hold_until']
+                    and nav['obstacle_cancel_done']):
+                nav['obstacle_hold_active'] = False
+                nav['obstacle_hold_completed'] = True
+                nav['attempt'] += 1
+                nav['planning_retry'] = True
+                self._start_nav2_planning_locked(nav)
+            elif (state == 'waiting_retry'
+                    and nav['obstacle_retry_after'] is not None
+                    and now >= nav['obstacle_retry_after']):
+                if nav['obstacle_attempts'] >= settings['max_attempts']:
+                    nav['state'] = 'blocked_waiting'
+                    nav['obstacle_retry_after'] = None
+                else:
+                    nav['attempt'] += 1
+                    nav['planning_retry'] = True
+                    self._start_nav2_planning_locked(nav)
+
+    def _nav2_speed_limit_tick(self):
+        settings = self.nav2_speed_limit_settings
+        if not settings['enabled'] or self.speed_limit_pub is None:
+            return
+        with self.lock:
+            nav = self.nav
+            message = self.global_costmap
+            received = self.global_costmap_received
+            pose = dict(self.pose) if self.pose is not None else None
+        if nav is None or nav.get('mode') != 'nav2':
+            desired = 100
+        else:
+            if (message is None or pose is None
+                    or message.header.frame_id.lstrip('/') != 'map'
+                    or self._costmap_age(message, received) > 1.5):
+                return
+            desired = (
+                settings['percentage']
+                if cost_at_heading(
+                    message, pose,
+                    settings['cost_threshold'],
+                    settings['lookahead_m'],
+                )
+                else 100
+            )
+        if desired == self.last_speed_limit_percentage:
+            return
+        try:
+            limit = self.speed_limit_type()
+            limit.percentage = desired
+            self.speed_limit_pub.publish(limit)
+        except Exception:
+            return
+        self.last_speed_limit_percentage = desired
 
     def _finish(self, nav, status, message):
         with self.lock:
@@ -3738,6 +5481,7 @@ class ControlledSpatialPlugin:
             nav = self.nav
             if not nav:
                 return {'state': 'idle'}
+            prior_state = nav.get('state')
             nav['state'] = 'canceling'
             local_executor = nav.get('mode') in ('straight', 'route')
             if local_executor:
@@ -3760,6 +5504,47 @@ class ControlledSpatialPlugin:
                         'error': 'Local navigation did not stop within 2 seconds',
                     }
             return {'state': 'idle', 'cancelled_nav': True, 'action_id': action_id}
+        if prior_state == 'escaping':
+            self._stop_escape_cmd()
+            self._finish(nav, 'cancelled', 'Navigation cancelled during lethal start escape')
+            return {'state': 'idle', 'cancelled_nav': True, 'action_id': action_id}
+        if prior_state == 'planning':
+            event = nav.get('planning_cancel_event')
+            thread = nav.get('planning_thread')
+            if event is not None:
+                event.set()
+            if thread is not None and thread is not threading.current_thread():
+                settings = self.nav2_path_preflight_settings
+                thread.join(timeout=settings['request_timeout_s'] + 1.0)
+            if thread is not None and thread.is_alive():
+                return {
+                    'state': 'error',
+                    'error': 'Path planning did not stop; retry stop_nav',
+                }
+            self._finish(
+                nav, 'cancelled',
+                'Navigation cancelled during path planning')
+            return {'state': 'idle', 'cancelled_nav': True,
+                    'action_id': action_id}
+        if prior_state == 'rotating_final':
+            event = nav.get('final_yaw_cancel_event')
+            if event is not None:
+                event.set()
+            self._stop_straight_cmd()
+            thread = nav.get('final_yaw_thread')
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+            self._finish(
+                nav, 'cancelled',
+                'Navigation cancelled during final yaw rotation',
+            )
+            return {'state': 'idle', 'cancelled_nav': True,
+                    'action_id': action_id}
+        if (nav.get('mode') == 'nav2'
+                and prior_state in ('holding', 'waiting_retry', 'blocked_waiting')
+                and (handle is None or not getattr(handle, 'accepted', False))):
+            self._finish(nav, 'cancelled', 'Navigation cancelled while waiting for obstacle')
+            return {'state': 'idle', 'cancelled_nav': True, 'action_id': action_id}
         if handle is not None and handle.accepted:
             response = self._wait(handle.cancel_goal_async(), 5)
             if not response.goals_canceling:
@@ -3772,6 +5557,11 @@ class ControlledSpatialPlugin:
         with self.lock:
             nav = self.nav
             if nav is None or nav.get('timeout'):
+                return
+            if (nav.get('mode') == 'nav2'
+                    and nav.get('state') in (
+                        'holding', 'waiting_retry', 'blocked_waiting',
+                        'escaping', 'planning', 'rotating_final')):
                 return
             mode = nav.get('mode')
             timeout_s = (

@@ -160,6 +160,11 @@ plugins:
     enabled: true
     static_map_mode: true
     static_map_name: panther_3f_corridorj_ekf_20261209
+    compute_path_action: "/compute_path_to_pose"
+    follow_path_action: "/follow_path"
+    follow_path_controller_id: ""
+    follow_path_goal_checker_id: ""
+    follow_path_progress_checker_id: ""
     # Single mode switch: false = Nav2, true = straight-line navigation.
     straight_nav_enabled: true
     straight_nav_cmd_topic: "/cmd_vel"
@@ -193,6 +198,41 @@ plugins:
     straight_nav_angular_speed_radps: 0.60
     straight_nav_route_timeout_s: 600
     straight_nav_route_start_tolerance_m: 1.5
+    # Nav2-only forward gate: wait briefly for a person in the actual travel
+    # corridor before allowing MPPI to plan a detour.
+    nav2_obstacle_gate:
+      enabled: true
+      front_edge_m: 0.325
+      lookahead_m: 1.50
+      half_width_m: 0.325
+      hold_s: 5.0
+      clear_reset_s: 2.0
+      cost_threshold: 90
+      max_attempts: 5
+      escape_cost_threshold: 95
+      escape_scan_step_deg: 15.0
+      escape_shift_m: 0.15
+      escape_step_m: 0.30
+      escape_speed_mps: 0.05
+      escape_angular_radps: 0.20
+      escape_max_s: 5.0
+    nav2_path_preflight:
+      enabled: true
+      planner_id: "GridBased_SmacPlanner2D_Planner"
+      max_attempts: 5
+      retry_hold_s: 1.0
+      request_timeout_s: 5.0
+      cost_threshold: 95
+      clearance_margin_m: 0.0
+      sample_step_m: 0.05
+      rotation_step_deg: 5.0
+    nav2_speed_limit:
+      enabled: true
+      cost_threshold: 95
+      speed_limit_mps: 0.15
+      max_speed_mps: 0.40
+      lookahead_m: 1.50
+      topic: speed_limit
     # This robot has one active lidar. Preserve its frame and timestamp when
     # feeding the vendor SLAM/Nav2 /scan input; do not wait for a rear sensor.
     # Set to "" on dual-lidar variants whose native merger already works.
@@ -207,7 +247,6 @@ plugins:
     require_origin_localization: true
     localization_ready_timeout_s: 30.0
     localization_settle_timeout_s: 10.0
-    navigator_state_service: "/bt_navigator/get_state"
     native_slam_pcd_dir: "/opt/phanthy-motus/data/maps"
     native_slam_db_path: "/opt/phanthy-motus/data/controlled_spatial.db"
     vendor_map_dir: "/home/unix_ai/map_dir"

@@ -244,13 +244,49 @@ the required pose checks complete.
 - `start_route(route_name, start_tag, target_tag)`: infer route direction and
   execute corner segments in order. Reverse travel uses the same route.
 - `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. With straight mode enabled, bounded
-  obstacle probes may search a clear side and resume after a stable clear hold;
-  otherwise Nav2 terminal results determine completion. Timeout requests
-  cancellation and retains ownership until the selected executor terminates.
-  The straight executor resolves `/cmd_vel` or `/cmd_vel_teleop` through the
-  Panther base-device subscriber check and refuses to arm if neither route is
-  connected; it does not publish to `/cmd_vel_nav`.
+  map, fresh localization and live scans. Both actions force Nav2 navigation;
+  `start_route` remains the custom straight-line route executor. Before a Nav2
+  goal can move the base, the card requests a position path from
+  `GridBased_SmacPlanner2D_Planner` with a neutral start yaw and checks the
+  path against a `0.65 × 0.65 m` square envelope. The position planner uses a
+  conservative `0.46 m` circular approximation, while the path and rotation
+  validation uses the square envelope. Unknown, lethal, or configured high-cost
+  cells reject that candidate before any velocity is
+  published. An unsafe candidate is replanned up to five times; the action
+  returns an error only after every candidate is unsafe. Path planning itself
+  never uses the current heading, and the first significant path segment sets
+  the yaw that RotationShim aligns to before forward travel. In Nav2 mode,
+  `/local_costmap/costmap_raw` is checked inside a forward rectangle from the
+  front edge to 1.5 m and within the configured half-width. The Panther square
+  planning envelope is a 0.65 m square, so the local gate uses
+  `front_edge_m: 0.325` and `half_width_m: 0.325`. A detected obstacle
+  cancels the current FollowPath goal, holds for 5 seconds, then replans and
+  validates before sending a new FollowPath goal. The policy keeps five
+  attempts per obstacle episode and remains in a
+  safe waiting state rather than reporting a terminal error while blocked.
+  The validated oriented path is sent directly to `FollowPath`; Nav2 does not
+  plan a second path between validation and execution. Each retry clears stale
+  costmap data, plans a fresh path, validates it, and only then sends
+  `FollowPath`. The position planner has `allow_unknown: false`, and both
+  costmaps keep `track_unknown_space: true`, so unknown space cannot become a
+  free-space shortcut. A successful start escape also returns to this planning
+  gate instead of bypassing it.
+  If Nav2 reports a lethal start while the raw footprint is clear, it first
+  compares left and right side clearance and performs a bounded lateral nudge
+  toward the clearer side. It then rotates toward the target path. If that
+  still leaves the start lethal, it falls back to a 360-degree scan in
+  15-degree steps and prefers a full-step-clear heading closest to the path.
+  Motion is limited to `0.05 m/s` and `0.20 rad/s` for at most 5 seconds. It
+  never backs up; any raw-collision or map-data failure returns to waiting.
+  When the global costmap reaches cost 95 within the current heading lookahead,
+  the Nav2 speed limiter publishes a 38% speed limit, which is about `0.15 m/s`
+  for the configured `0.40 m/s` maximum speed. This limiter does not change the
+  custom straight executor.
+  Timeout requests cancellation and retains ownership until the selected
+  executor terminates. The straight executor resolves `/cmd_vel` or
+  `/cmd_vel_teleop` through the Panther base-device subscriber check and
+  refuses to arm if neither route is connected; it does not publish to
+  `/cmd_vel_nav`.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
 - `stop`: release the card's ROS node and scan relay once the selected Nav2 or
@@ -406,8 +442,8 @@ for these concrete runtime paths:
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
 | `ros-humble-nav-msgs` | `nav_msgs/msg/Odometry` on `/odom` | Required for measured body velocity and pose |
-| `ros-humble-nav2-msgs` | `NavigateToPose` action for `controlled_spatial` | Panther navigation runtime dependency |
-| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator is active | Explicit dependency already present in the tested driver image |
+| `ros-humble-nav2-msgs` | `ComputePathToPose`, `FollowPath`, and costmap messages for `controlled_spatial` | Panther navigation runtime dependency |
+| `ros-humble-lifecycle-msgs` | Vendor Nav2 lifecycle support in the deployed host stack | Keep the host Nav2 dependency available |
 | `ros-humble-std-srvs` | Vendor SLAM `Trigger` / `SetBool` services | Panther mapping/localization runtime dependency |
 | `ros-humble-tf2-ros` | Capture-time camera/IMU transforms and map-frame localization | Panther TF runtime dependency |
 | `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo` | Panther controller-timeout verification dependency |
