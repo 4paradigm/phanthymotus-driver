@@ -32,6 +32,37 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 相机卡（camera_front / camera_rear）
+
+供应商只给 RTSP：`rtsp://<host>:8554/video1`（前视）与 `video2`（后视），编码是 **H.265**。
+把地址原样声明给画布取不到画面——RTSP 不是浏览器协议，H.265 在浏览器端解码支持也不完整。
+
+因此这张卡做真实取流：容器内的 `ffmpeg` 解 H.265，转成 **`image/jpeg`** 发布到
+`/{namespace}/lynx_m20/camera_front|rear`，画布按 `image/jpeg` 渲染。源码流仍是 H.265，
+在 `source_codec` 里如实标注。镜像因此装了 `ffmpeg`（见 Dockerfile）。
+
+**契约**
+
+- `start` / `stop` 是 **per-lane** 的：画布上前后视是两张独立的卡，`start` 前视只起前视那一路，
+  `stop` 前视也不会碰到后视的 ffmpeg。返回值仍是 `{"state": "running"}` / `{"state": "idle"}`。
+- 每一路各自持有取流线程、`ffmpeg` 进程和一个停止标志；某一路的线程因为 spawn 失败退出后，
+  再 `start` 这一路会重新拉起，不会被上一次的失败永久锁死。
+- `info`（或直接读卡）返回扁平标量：`lane`、`topic`、`source_rtsp`、`source_codec=h265`、
+  `output_format=image/jpeg`、`decoder=ffmpeg`、`fps`、`max_width`、`quality`、`frames`、`restarts`、
+  `width`、`height`、`last_frame_bytes`、`last_frame_age_s`、`last_error`、`last_error_at`，
+  以及 `camera_info`（`motus.camera/1` 声明）。
+- `width`/`height` 在拿到首帧之前是 **null**：出厂没给分辨率，猜一个会让下游按错误尺寸算偏移；
+  首帧后用 JPEG 的 SOF 实测值填充。
+
+**什么算故障 / 什么情况 null**
+
+- 只有拼成完整 JPEG（`FFD8…FFD9`）才发布，半帧不发给 DDS——否则画布会一直等下一帧。
+- ffmpeg 退出（相机重启、网线断、地址错）记一次 `restarts` 并在 1 秒后重连；`last_error` 保留 stderr 最后一行。
+- 镜像里没有 `ffmpeg` 时 `start` 仍返回 running，但 `last_error` 写明 `ffmpeg not found`，不做静默失败。
+- 出厂未提供内参，`camera_info` 的 `K`/`half_fov_rad` 为 **null**、`distortion_model=unknown`；不抄别的镜头数据。
+- `fps` ∈ [1,30]、`max_width` ∈ [160,1920]、`quality` ∈ [2,31]，越界启动即 `ValueError`，不 clamp。
+- 相机 IP 与 `basic_server.host` 不同时，用 `plugins.camera.rtsp` 按 lane 覆盖地址。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
