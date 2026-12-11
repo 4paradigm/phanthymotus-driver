@@ -219,6 +219,8 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._teleop_active = False
+        self._teleop_grippers_owned = False
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -305,6 +307,9 @@ class PantherDevice:
         self._drive_qos = reliable_qos
         self._head_pub = self._node.create_publisher(
             Float64MultiArray, "/head_forward_position_controller/commands", reliable_qos
+        )
+        self._dual_arm_pub = self._node.create_publisher(
+            Float64MultiArray, "/dual_arm_forward_position_controller/commands", reliable_qos
         )
         self._lifting_pub = self._node.create_publisher(
             JointState, "/lifting_controller/commands", reliable_qos
@@ -1349,6 +1354,8 @@ class PantherDevice:
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
         self._ensure_motion_ready()
+        if getattr(self, "_teleop_active", False):
+            raise RuntimeError("arm_control cannot run while teleop_control is active")
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
         side = "both" if action == "move_separate" else args.get(
@@ -1461,6 +1468,8 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
+            if getattr(self, "_teleop_active", False):
+                raise RuntimeError("arm_control cannot run while teleop_control is active")
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},
@@ -1571,6 +1580,98 @@ class PantherDevice:
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
 
+    def arm_joint_positions(self, *, max_age_s: float = 2.0) -> list[float] | None:
+        joint_msg, received = self._get("joints")
+        if joint_msg is None or not fresh(received, max_age_s):
+            return None
+        by_name = {name: float(val) for name, val in zip(joint_msg.name, joint_msg.position)}
+        ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+        if any(name not in by_name for name in ordered):
+            return None
+        result = [by_name[name] for name in ordered]
+        return result if all(map(math.isfinite, result)) else None
+
+    def teleop_replay_positions(self) -> list[float]:
+        self._ensure_motion_ready()
+        states, received = self._get("controllers")
+        if not fresh(received, 3.0) or (states or {}).get("dual_arm_forward_position_controller") != "active":
+            raise RuntimeError("replay_forward_controller_not_active")
+        positions = self.arm_joint_positions(max_age_s=0.2)
+        if positions is None:
+            raise RuntimeError("replay_joint_feedback_unavailable")
+        return positions
+
+    def teleop_prepare(self, live: bool = True, *, enable_gripper: bool = True) -> dict:
+        with self._arm_lock:
+            if self._arm_active is not None:
+                raise RuntimeError("teleop_control cannot start while arm_control motion is active")
+            if self.arm_joint_positions() is None:
+                raise RuntimeError("fresh /joint_states for all 16 arm joints is required")
+            ordered = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+            if not self._joint_limits:
+                raise RuntimeError("live /robot_description limits are required for teleop_control")
+            missing_limits = [name for name in ordered if name not in self._joint_limits]
+            if missing_limits:
+                raise RuntimeError(
+                    f"live /robot_description limits missing arm joints: {', '.join(missing_limits)}"
+                )
+            states = self.controller_states()
+            if live:
+                self._ensure_motion_ready()
+                forward = "dual_arm_forward_position_controller"
+                if states.get(forward) != "active":
+                    deactivate = [
+                        name for name in (
+                            "left_arm_joint_trajectory_position_controller",
+                            "right_arm_joint_trajectory_position_controller",
+                        )
+                        if states.get(name) == "active"
+                    ]
+                    self._switch_controllers_exact([forward], deactivate)
+                    states = self.controller_states()
+                    if states.get(forward) != "active":
+                        raise RuntimeError(f"{forward} failed to activate")
+            self._teleop_active = True
+            self._teleop_grippers_owned = live and enable_gripper
+        return {"controllers": states}
+
+    def teleop_set_gripper_enabled(self, enabled: bool) -> None:
+        with self._arm_lock:
+            self._teleop_grippers_owned = self._teleop_active and enabled
+
+    def teleop_release(self) -> None:
+        with self._arm_lock:
+            self._teleop_active = False
+            self._teleop_grippers_owned = False
+
+    def teleop_publish_arms(self, positions_16: list[float]) -> None:
+        if len(positions_16) != 16:
+            raise ValueError("dual_arm_forward_position_controller requires 16 joint positions")
+        from std_msgs.msg import Float64MultiArray
+        msg = Float64MultiArray()
+        msg.data = [float(v) for v in positions_16]
+        with self._arm_lock:
+            if not self._teleop_active:
+                raise RuntimeError("teleop_control does not own the Panther arms")
+            self._dual_arm_pub.publish(msg)
+
+    def teleop_publish_gripper(self, side: str, position: float) -> None:
+        with self._arm_lock:
+            if not self._teleop_grippers_owned:
+                raise RuntimeError("teleop_control does not own the Panther grippers")
+            self._publish_gripper_position(side, min(1.0, max(0.0, float(position))))
+
+    def _publish_gripper_position(self, side: str, position: float) -> None:
+        from sensor_msgs.msg import JointState
+        from unix_msgs.msg import GripperCommand
+        msg = GripperCommand()
+        msg.mode = "parallel"
+        cmd = JointState()
+        cmd.name = [""]
+        cmd.position = [position]
+        msg.command = cmd
+        (self._left_gripper_pub if side == "left" else self._right_gripper_pub).publish(msg)
+
     def gripper(self, args: dict) -> dict:
         action = args.get("action", "set")
         if action == "stop":
@@ -1592,8 +1693,6 @@ class PantherDevice:
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
         self._ensure_motion_ready()
-        from sensor_msgs.msg import JointState
-        from unix_msgs.msg import GripperCommand
         side = args.get("side", "both")
         if side not in ("left", "right", "both"):
             raise ValueError("side must be left, right, or both")
@@ -1609,13 +1708,12 @@ class PantherDevice:
                     finite_number(args.get("position"), "position"))
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
-        mode = "parallel"
-        for item in sides:
-            message = GripperCommand(); message.mode = mode
-            command = JointState(); command.name = [""]; command.position = [position]
-            message.command = command
-            (self._left_gripper_pub if item == "left" else self._right_gripper_pub).publish(message)
-        return {"state": "commanded", "side": side, "mode": mode, "position": position}
+        with self._arm_lock:
+            if getattr(self, "_teleop_grippers_owned", False):
+                raise RuntimeError("Panther grippers are reserved by teleop_control")
+            for item in sides:
+                self._publish_gripper_position(item, position)
+        return {"state": "commanded", "side": side, "mode": "parallel", "position": position}
 
     def lifting(self, args: dict) -> dict:
         action = args.get("action", "set_position")
