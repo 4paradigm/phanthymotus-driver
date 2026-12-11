@@ -1,5 +1,6 @@
 """Offline tests and a loopback-only MCP demo for the Adam Pro jog card."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 import math
@@ -445,8 +446,18 @@ class ArmJogAcceptanceProfileTests(unittest.TestCase):
         factory.assert_not_called()
 
     def test_acceptance_config_boot_creates_only_lowstate_subscriber_and_no_grpc(self):
-        import main
+        self._check_native_boot("real_read_only")
 
+    def test_real_control_profile_without_vendor_backend_cannot_create_a_writer(self):
+        self._check_native_boot("real_control")
+
+    def _check_native_boot(self, mode):
+        import main
+        import yaml
+
+        config = yaml.safe_load(ACCEPTANCE_CONFIG.read_text(encoding="utf-8"))
+        config["plugins"]["arm_jog"].update(mode=mode, enable_real_motion=True)
+        loader = patch.object(main, "_load_config", return_value=config) if mode == "real_control" else nullcontext()
         reader = FakeLowStateSubscriber()
         reader.Init, reader.Close = Mock(), Mock()
         factory, subscriber, publisher, grpc = Mock(), Mock(return_value=reader), Mock(), Mock()
@@ -461,6 +472,7 @@ class ArmJogAcceptanceProfileTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, modules),
             patch.dict(os.environ, {"CONFIG_PATH": str(ACCEPTANCE_CONFIG)}, clear=True),
+            loader,
             patch.object(sys, "argv", ["main.py"]),
             patch.object(main, "_start_registration"),
             patch.object(main, "_bundle", None),
@@ -469,6 +481,9 @@ class ArmJogAcceptanceProfileTests(unittest.TestCase):
         ):
             main.main()
             self.assertEqual([tool["name"] for tool in main._bundle.get_all_tools()], [CARD])
+            if mode == "real_control":
+                self.assertEqual(main._bundle.dispatch(CARD, {"action": "prepare"})["code"],
+                                 "vendor_adapter_unavailable")
         factory.assert_called_once_with(1, "eno1")
         subscriber.assert_called_once_with("rt/lowstate", idl.LowState_)
         publisher.assert_not_called()

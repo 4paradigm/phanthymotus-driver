@@ -29,29 +29,29 @@
   .hint { margin: .7rem 0 0; font-size: .9rem; }
 </style>
 <main>
-  <header><h1>Adam Pro 双臂点动调试</h1><strong id="mode">正在确认反馈模式</strong></header>
+  <header><h1 id="title">Adam Pro 双臂点动调试</h1><strong id="mode">正在确认反馈模式</strong></header>
   <section aria-label="关节点动">
     <div class="row">
-      <label>手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
+      <label id="side-label">手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
       <label>关节<select id="joint"></select></label>
-      <label data-dry-run hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1"></label>
+      <label data-motion hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1" required></label>
     </div>
-    <div class="row controls" data-dry-run hidden>
+    <div class="row controls" data-motion hidden>
       <button id="minus" type="button" disabled>− 负向点动</button>
       <button id="plus" type="button" disabled>+ 正向点动</button>
     </div>
     <p class="hint" data-dry-run hidden>每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
   </section>
-  <section class="row" aria-label="控制会话" data-dry-run hidden>
+  <section class="row" aria-label="控制会话" data-motion hidden>
     <button id="prepare" type="button" disabled>获取模拟控制权</button>
     <button id="stop" type="button" disabled>停止并退出</button>
-    <button id="clear_fault" type="button" disabled>清除模拟故障</button>
+    <button id="clear_fault" type="button" data-dry-run hidden disabled>清除模拟故障</button>
   </section>
   <section aria-label="关节反馈">
     <dl>
       <dt>控制状态</dt><dd id="state">IDLE</dd>
       <dt id="actual-label">关节角度</dt><dd id="actual">—</dd>
-      <dt data-dry-run hidden>目标角度</dt><dd id="target" data-dry-run hidden>—</dd>
+      <dt data-target hidden>目标角度</dt><dd id="target" data-target hidden>—</dd>
       <dt id="limits-label">关节索引</dt><dd id="limits">—</dd>
       <dt id="timestamp-label">反馈更新时间</dt><dd id="timestamp">—</dd>
       <dt>通信</dt><dd id="connection">等待工作台连接</dd>
@@ -61,9 +61,11 @@
       <dt data-real-feedback hidden>实测加速度</dt><dd id="acceleration" data-real-feedback hidden>—</dd>
       <dt data-real-feedback hidden>估计力矩</dt><dd id="torque" data-real-feedback hidden>—</dd>
       <dt data-real-feedback hidden>反馈年龄</dt><dd id="feedback-age" data-real-feedback hidden>—</dd>
+      <dt id="authority-label" hidden>控制权</dt><dd id="authority" hidden>—</dd>
+      <dt id="arrival-label" hidden>到位判定</dt><dd id="arrival" hidden>—</dd>
     </dl>
-    <p class="hint" data-real-feedback hidden>设备故障状态未知，控制权未验证。</p>
-    <p class="hint">真实运动控制暂不可用，等待安全评审。</p>
+    <p id="read-only-note" class="hint" hidden>设备故障状态未知，控制权未验证。</p>
+    <p id="motion-blocker" class="hint" role="status" hidden></p>
   </section>
   <section aria-label="离线运动后端诊断">
     <details>
@@ -96,6 +98,8 @@
   const prepare = $('prepare'), stop = $('stop'), clearFault = $('clear_fault');
   const minus = $('minus'), plus = $('plus');
   const dryControls = document.querySelectorAll('[data-dry-run]');
+  const motionControls = document.querySelectorAll('[data-motion]');
+  const targets = document.querySelectorAll('[data-target]');
   const realTelemetry = document.querySelectorAll('[data-real-feedback]');
   const readOnlyReasons = {
     dds_unavailable: '未建立 LowState 订阅', feedback_missing: '未收到有效 LowState',
@@ -114,6 +118,22 @@
     session_timeout: '会话已超时', operator_stop: '操作者已停止',
     card_stopped: '画布已停止', measured_target_reached: '模拟反馈确认到位',
   };
+  const realReasons = {
+    ...readOnlyReasons, motion_disabled: '服务端未授权真实运动',
+    vendor_adapter_unavailable: '等待经确认的厂商执行器适配',
+    interlocks_unverified: '控制联锁证据不可用', motion_not_authorized: '底层未授予运动权限',
+    mode_not_allowed: '当前设备模式不允许点动', device_health_unverified: '设备健康未确认',
+    body_not_still: '全身未达到接管条件', non_target_motion: '非目标关节异常移动',
+    feedback_before_release: '等待释放确认后的新反馈', feedback_replayed: '等待新反馈',
+    target_tracking_error: '目标关节偏离指令', target_hold_lost: '姿态保持失效',
+    session_timeout: '会话已超时', motion_timeout: '未收到到位反馈',
+    authority_lost: '设备控制权已丢失', authority_unavailable: '设备控制权查询失败',
+    release_unconfirmed: '未在期限内确认释放', write_failed: '运动接口写入失败',
+    invalid_session: '会话已失效', joint_limit: '超出已批准的关节限位', invalid_step: '步长无效',
+  };
+  const canMove = () => status?.mode === 'dry_run'
+    || (status?.mode === 'real_control' && status.motion_available === true);
+  const errorText = code => (status?.mode === 'dry_run' ? reasons : realReasons)[code] || code;
   const pending = new Map();
   let port, status, token, writeId;
   let id = 0, seq = 0, revision = 0, nextRenew = 0;
@@ -131,23 +151,43 @@
   }
 
   function render() {
-    renderJoints();
     const dryRun = status?.mode === 'dry_run';
     const readOnly = status?.mode === 'real_read_only';
-    const realAvailable = readOnly && connected && status.feedback_fresh;
+    const realControl = status?.mode === 'real_control';
+    const native = readOnly || realControl;
+    const motion = canMove();
+    const realAvailable = native && connected && status.feedback_fresh;
+    $('side-label').hidden = realControl;
+    if (realControl) side.value = 'left';
+    renderJoints();
     for (const element of dryControls) element.hidden = !dryRun;
-    for (const element of realTelemetry) element.hidden = !readOnly;
+    for (const element of motionControls) element.hidden = !motion;
+    for (const element of targets) element.hidden = !(dryRun || realControl);
+    for (const element of realTelemetry) element.hidden = !native;
+    $('title').textContent = realControl ? 'Adam Pro 左臂点动' : 'Adam Pro 双臂点动调试';
     $('mode').textContent = dryRun ? '离线模拟 / DRY-RUN'
-      : readOnly ? '真机只读 / REAL READ-ONLY' : '正在确认反馈模式';
+      : readOnly ? '真机只读 / REAL READ-ONLY'
+        : realControl ? '真机左臂 / REAL CONTROL' : '正在确认反馈模式';
+    $('read-only-note').hidden = !readOnly;
+    $('motion-blocker').hidden = !realControl || motion;
+    $('motion-blocker').textContent = '运动已锁定 · ' + (errorText(status?.motion_blocker) || '等待授权');
+    for (const id of ['authority-label', 'authority', 'arrival-label', 'arrival']) $(id).hidden = !realControl;
+    $('authority').textContent = ({
+      release_pending: '等待设备确认释放', released: '已确认释放', session_active: '会话已接管',
+    })[status?.control_authority] || '未验证';
+    $('arrival').textContent = status?.measured_arrival ? '实测到位'
+      : status?.command_generated ? '目标指令已生成，等待实测到位' : '—';
+    prepare.textContent = realControl ? '接管左臂控制' : '获取模拟控制权';
+    if (motion && status.step_range_deg) [step.min, step.max] = status.step_range_deg;
     const entry = status?.joints[joint.value];
     $('state').textContent = status?.control_state || 'IDLE';
     $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
-    $('actual').textContent = readOnly && !realAvailable ? '不可用' : angle(entry?.measured_deg);
+    $('actual').textContent = native && !realAvailable ? '不可用' : angle(entry?.measured_deg);
     $('target').textContent = angle(entry?.target_deg);
     $('limits-label').textContent = dryRun ? '关节索引及模拟限位' : '关节索引';
     const index = entry ? '#' + entry.index : '—';
     $('limits').textContent = entry && dryRun ? index + ' · ' + entry.dry_run_limits_deg.join('° 至 ') + '°' : index;
-    $('timestamp-label').textContent = readOnly ? '主机接收时间' : '反馈更新时间';
+    $('timestamp-label').textContent = native ? '主机接收时间' : '反馈更新时间';
     $('timestamp').textContent = status?.feedback_timestamp_ms
       ? new Date(status.feedback_timestamp_ms).toLocaleTimeString()
         + (status.feedback_fresh && connected ? ' · 新鲜' : ' · 无效')
@@ -161,13 +201,14 @@
     $('feedback-age').textContent = connected ? number(status?.feedback_age_ms, ' ms', 1) : '不可用';
     $('connection').textContent = connected ? '已连接' : port ? '通信异常或等待反馈' : '等待工作台连接';
     const detail = status?.fault_code || status?.feedback_error || status?.reason;
-    $('fault').textContent = error || (readOnly ? readOnlyReasons[detail] : reasons[detail]) || detail || '—';
-    prepare.disabled = !dryRun || !connected || Boolean(writeId || stopping || status?.busy)
+    $('fault').textContent = error || [...new Set([detail, status?.release_error].filter(Boolean))]
+      .map(errorText).join(' · ') || '—';
+    prepare.disabled = !motion || !connected || Boolean(writeId || stopping || status?.busy)
       || status?.control_state !== 'IDLE' || !status.feedback_fresh || status.state !== 'running';
     clearFault.disabled = !dryRun || !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
-    stop.disabled = !dryRun || stopping || !token;
+    stop.disabled = !motion || stopping || !token;
     side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
-    minus.disabled = plus.disabled = !dryRun || !connected || Boolean(writeId || stopping) || !token
+    minus.disabled = plus.disabled = !motion || !connected || Boolean(writeId || stopping) || !token
       || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
   }
 
@@ -255,6 +296,7 @@
     if (result?.success !== true || !result.joints) {
       throw new Error(reasons[result?.code] || result?.code || '无效的工作台响应');
     }
+    if (result.mode === 'real_control' && status?.mode !== result.mode) step.value = '';
     status = result;
     connected = true;
   }
@@ -284,7 +326,7 @@
   });
 
   async function mutate(action, args = {}) {
-    if (status?.mode !== 'dry_run') return;
+    if (!canMove()) return;
     const epoch = generation;
     const request = rpc(action, args, true);
     render();
@@ -297,7 +339,7 @@
         return;
       }
       if (result?.success === false) {
-        error = reasons[result.code] || result.code;
+        error = errorText(result.code);
         if (result.code === 'invalid_session') token = undefined;
         return;
       }
@@ -306,7 +348,7 @@
       if (action === 'prepare') {
         token = result.session_id;
         seq = 0;
-        nextRenew = performance.now() + 750;
+        nextRenew = performance.now() + (result.renew_after_ms ?? 750);
       }
     } catch (failure) {
       if (epoch === generation) disconnect(failure);
@@ -351,9 +393,12 @@
       if (before !== revision) return;
       accept(result);
       if (!result.busy) token = undefined;
+      if (result.mode === 'real_control' && result.control_state === 'FAULT') token = undefined;
       if (token && !writeId && performance.now() >= nextRenew) {
-        nextRenew = performance.now() + 750;
-        await mutate('renew', {session_id: token});
+        nextRenew = performance.now() + (result.renew_after_ms ?? 750);
+        const heartbeat = {session_id: token};
+        if (result.mode === 'real_control') heartbeat.seq = ++seq;
+        await mutate('renew', heartbeat);
       }
     } catch (failure) {
       if (before === revision) disconnect(failure);
@@ -364,7 +409,7 @@
   }
 
   function jog(sign) {
-    if (!step.reportValidity()) return;
+    if (!canMove() || !token || !step.reportValidity()) return;
     mutate('jog', {session_id: token, seq: ++seq, joint: joint.value, delta_deg: sign * step.valueAsNumber});
   }
 

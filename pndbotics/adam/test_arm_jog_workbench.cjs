@@ -10,7 +10,7 @@ const script = html.split('<script>')[1].split('</script>')[0];
 
 function fixture() {
   const elements = new Map();
-  const groups = {'[data-dry-run]': [], '[data-real-feedback]': []};
+  const groups = {'[data-dry-run]': [], '[data-real-feedback]': [], '[data-motion]': [], '[data-target]': []};
   for (const tag of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
     const element = {
       options: [], files: [], value: '', listeners: {}, hidden: /\bhidden\b/.test(tag[0]),
@@ -109,4 +109,47 @@ test('local diagnostic report has separate milestones and never sends an MCP act
   assert.equal(get('diagnostic-result').hidden, true);
   assert.match(get('diagnostic-status').textContent, /无法读取/);
   assert.deepEqual(calls.map(call => call.args.action), ['info']);
+});
+
+test('blocked real mode displays left arm feedback with no control requests', async () => {
+  const {get, calls, respond} = fixture();
+  get('side').value = 'right';
+  await respond({...feedback, mode: 'real_control', motion_available: false,
+    motion_blocker: 'vendor_adapter_unavailable', control_state: 'BLOCKED'});
+  assert.match(get('mode').textContent, /REAL CONTROL/);
+  assert.match(get('motion-blocker').textContent, /厂商执行器/);
+  assert.equal(get('side-label').hidden, true);
+  assert.equal(get('joint').value, 'left_elbow');
+  assert.equal(get('actual').textContent, '25.00°');
+  assert.equal(get('target').textContent, '—');
+  assert.equal(get('prepare').disabled, true);
+  get('prepare').listeners.click();
+  get('plus').listeners.click();
+  assert.deepEqual(calls.map(call => call.args.action), ['info']);
+});
+
+test('enabled real view uses the host session and displays measured arrival separately', async () => {
+  const {get, calls, respond} = fixture();
+  const idle = {...feedback, mode: 'real_control', motion_available: true, state: 'running',
+    control_state: 'IDLE', step_range_deg: [0, 2], renew_after_ms: 200};
+  await respond(idle);
+  assert.equal(get('step').value, '');
+  assert.equal(get('prepare').disabled, false);
+  const prepare = get('prepare').listeners.click();
+  const ready = {...idle, control_state: 'READY', busy: true, control_authority: 'session_active'};
+  await respond({...ready, session_id: 'session'});
+  await prepare;
+  get('step').valueAsNumber = 0.5;
+  get('plus').listeners.click();
+  const {action, joint, session_id, seq, delta_deg} = calls.at(-1).args;
+  assert.deepEqual([action, joint, session_id, seq, delta_deg], ['jog', 'left_elbow', 'session', 1, 0.5]);
+  await respond({...ready, control_state: 'MOVING', command_generated: true,
+    joints: {left_elbow: {...feedback.joints.left_elbow, target_deg: 25.5}}});
+  assert.equal(get('target').textContent, '25.50°');
+  assert.match(get('arrival').textContent, /等待实测/);
+  const stop = get('stop').listeners.click();
+  assert.equal(calls.at(-1).args.action, 'stop');
+  await respond({...ready, control_state: 'STOPPING', control_authority: 'release_pending'});
+  await stop;
+  assert.match(get('authority').textContent, /等待设备/);
 });

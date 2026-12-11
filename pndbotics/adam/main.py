@@ -240,8 +240,8 @@ def main():
     jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
     need_jog_lowstate = False
     if jog_cfg.get("enabled", False):
-        from arm_jog import REAL_READ_ONLY, configured_jog_mode
-        need_jog_lowstate = configured_jog_mode(cfg) == REAL_READ_ONLY
+        from arm_jog import REAL_CONTROL, REAL_READ_ONLY, configured_jog_mode
+        need_jog_lowstate = configured_jog_mode(cfg) in (REAL_READ_ONLY, REAL_CONTROL)
 
     # Adam exposes its low-state DDS bus on the robot-facing Ethernet NIC.
     # Prefer an explicit CLI override, then deployment environment and config,

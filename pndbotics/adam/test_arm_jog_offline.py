@@ -308,7 +308,7 @@ class OfflineJogTests(unittest.TestCase):
         self.assertEqual(len(self.recorder.frames), 1)
 
     def test_offline_controller_cannot_be_selected_as_driver_mode(self):
-        with self.assertRaisesRegex(ValueError, "only mode=dry_run or mode=real_read_only"):
+        with self.assertRaisesRegex(ValueError, "only mode=dry_run"):
             configured_jog_mode({"variant": "pro", "plugins": {
                 "arm_jog": {"enabled": True, "mode": "offline_motion"},
             }})
