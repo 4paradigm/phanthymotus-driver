@@ -120,7 +120,7 @@ class M20Nodes:
             if key in STATUS_SENSORS:
                 self._status_publishers[key] = pub
                 subscription_qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
-            if key == "hard_estop" and self.is_pro:
+            if key == "hard_estop":
                 subscription_qos = QoSProfile(
                     depth=depth, reliability=ReliabilityPolicy.RELIABLE,
                     durability=DurabilityPolicy.TRANSIENT_LOCAL,

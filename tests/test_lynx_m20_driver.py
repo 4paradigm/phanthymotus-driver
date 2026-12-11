@@ -5,12 +5,14 @@ import json
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +32,7 @@ def load(name, path):
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
 domain_bridge = load("lynx_m20_domain_bridge_contract", DRIVER / "domain_bridge.py")
+main = load("lynx_m20_main_contract", DRIVER / "main.py")
 
 
 class FakeNative:
@@ -268,7 +271,56 @@ class LynxM20ContractTests(unittest.TestCase):
         with self.assertRaises(queue.Empty):
             event_pending.get_nowait()
 
-    def test_core_publish_child_installs_logsafe_before_ros_initialization(self):
+    def test_hard_estop_requests_retained_feedback_for_standard_and_pro(self):
+        def messages(names):
+            return SimpleNamespace(**dict.fromkeys(names.split(), object))
+
+        profile = "/opt/phanthy-motus/dds-local.xml"
+        reliability = SimpleNamespace(RELIABLE="reliable", BEST_EFFORT="best_effort")
+        durability = SimpleNamespace(TRANSIENT_LOCAL="transient_local")
+        modules = {
+            "drdds.msg": messages("Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus"),
+            "nav_msgs.msg": messages("Odometry"),
+            "sensor_msgs.msg": messages("Imu PointCloud2"),
+            "std_msgs.msg": messages("String"),
+            "rclpy.node": SimpleNamespace(Node=lambda *args, **kwargs: Mock()),
+            "rclpy.qos": SimpleNamespace(
+                QoSProfile=SimpleNamespace, ReliabilityPolicy=reliability, DurabilityPolicy=durability,
+            ),
+        }
+        ros = SimpleNamespace(ctx_robot=object(), executor_robot=Mock())
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": profile}):
+            with patch.object(m20.threading, "Thread"), patch.object(m20, "CoreBridge") as bridge:
+                for variant in ("standard", "pro"):
+                    with self.subTest(variant=variant):
+                        nodes = m20.M20Nodes({"model_variant": variant}, "test", ros)
+                        qos = {c.args[1]: c.args[3] for c in nodes.robot.create_subscription.call_args_list}
+                        self.assertEqual(reliability.RELIABLE, qos["/HES_STATUS"].reliability)
+                        self.assertEqual(durability.TRANSIENT_LOCAL, qos["/HES_STATUS"].durability)
+                        self.assertEqual(reliability.BEST_EFFORT, qos["/GPS"].reliability)
+                        bridge.assert_called_with(profile, 42, nodes.robot.get_clock.return_value)
+
+    def test_body_dds_whitelist_uses_loopback_and_the_robot_route(self):
+        route = MagicMock()
+        route.__enter__.return_value = route
+        route.getsockname.return_value = ("192.0.2.12", 45678)
+        robot = ("192.0.2.34", 31001)
+        config = {"basic_server": {"host": robot[0], "tcp_port": robot[1]}}
+
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {}):
+            profile = Path(scratch) / "robot-dds.xml"
+            with patch.object(main, "load_config", return_value=config):
+                with patch.object(main.socket, "socket", return_value=route) as socket:
+                    main.configure_body_dds(profile)
+            socket.assert_called_once_with(main.socket.AF_INET, main.socket.SOCK_DGRAM)
+            route.connect.assert_called_once_with(robot)
+            root = ET.parse(profile).getroot()
+            addresses = root.findall(".//{*}interfaceWhiteList/{*}address")
+            self.assertCountEqual(["127.0.0.1", "192.0.2.12"], [node.text for node in addresses])
+            self.assertEqual("false", root.findtext(".//{*}useBuiltinTransports"))
+            self.assertEqual(str(profile), os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+
+    def test_core_publish_child_installs_logsafe_and_selects_its_profile_before_ros_initialization(self):
         trace = []
 
         class Stop:
@@ -294,7 +346,10 @@ class LynxM20ContractTests(unittest.TestCase):
 
         logsafe = SimpleNamespace(install=lambda: trace.append("logsafe"))
         rclpy = SimpleNamespace(
-            init=lambda **kwargs: trace.append(("rclpy.init", kwargs)),
+            init=lambda **kwargs: trace.append((
+                "rclpy.init", kwargs, os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE"),
+                os.environ.get("ROS_DOMAIN_ID"),
+            )),
             ok=lambda: False,
             shutdown=lambda: trace.append("rclpy.shutdown"),
         )
@@ -308,11 +363,16 @@ class LynxM20ContractTests(unittest.TestCase):
             "rosidl_runtime_py": SimpleNamespace(),
             "rosidl_runtime_py.utilities": SimpleNamespace(get_message=lambda name: object),
         }
-        with patch.dict(os.environ, {}, clear=False), patch.dict(sys.modules, modules):
-            domain_bridge._publish_core("/tmp/m20-fastdds.xml", 17, [], Stop(), Ready())
+        profile = "/opt/phanthy-motus/dds-local.xml"
+        with patch.dict(os.environ, {
+            "FASTRTPS_DEFAULT_PROFILES_FILE": "/tmp/body-fastdds.xml",
+            "M20_CORE_FASTDDS_PROFILE": profile,
+            "ROS_DOMAIN_ID": "0",
+        }), patch.dict(sys.modules, modules):
+            domain_bridge._publish_core(os.environ["M20_CORE_FASTDDS_PROFILE"], 42, [], Stop(), Ready())
 
         self.assertEqual("logsafe", trace[0])
-        self.assertEqual("rclpy.init", trace[1][0])
+        self.assertEqual(("rclpy.init", {"domain_id": 42}, profile, "42"), trace[1])
         self.assertEqual(("node", "lynx_m20_driver_core"), trace[2])
         self.assertEqual("ready", trace[3])
         self.assertEqual("destroy", trace[4])
