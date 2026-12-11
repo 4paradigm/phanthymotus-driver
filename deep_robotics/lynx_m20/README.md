@@ -40,4 +40,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+镜像将 `deploy/service.yml` 打包为 `/deploy/service.yml`，供 Motus 画布部署和 PR Bot 的 `run-pr-image.sh` 使用。服务默认启动 M20 Pro，注册 Sensor 和 Actuator 卡。标准版机器可设置 `M20_MODEL_VARIANT=standard`。机身 DDS 使用通往 `basic_server` 的本机网卡，画布 DDS 由独立进程使用宿主机的 loopback 配置。
+
+已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`，并确认现有驱动会持续转发原始关节数据。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。
+
+新镜像的 `errors` 自动查询、画布骨架与实机动作的姿态和方向同步，仍需现场验证。运动状态转换、速度方向、选配件、充电及 Pro 导航也有待实机验收。联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
