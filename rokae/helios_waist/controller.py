@@ -1,0 +1,594 @@
+"""iNex body control session for the Helios waist card."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+import aiohttp
+
+
+PART = 0
+BODY_AXES = 4
+FEEDBACK_GROUP = "waist"
+PLAN_GROUP = "body"
+POWER_BIT = 1 << 2
+POWER_GROUP = 3
+ALLOWED_ROBOT_MODES = (3, 4)
+SYSTEM, PLAN, ESTOP, JOINT = (
+    "robot/system_status",
+    "plan/status",
+    "safety/estop_status",
+    "joint/state",
+)
+TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
+STATIONARY_DEG_S = 0.1
+
+
+class WaistNotReady(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class WaistFeedback:
+    sequence: int
+    received_at: float
+    stamp: float
+    angles_deg: tuple
+    speeds_deg_s: tuple
+    state: str
+    powered: bool
+    robot_mode: int
+    estop: int
+    system_state: int
+    planner_state: int
+    global_active: int
+    not_ready: str | None
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _integer(value, name):
+    if type(value) is not int:
+        raise RuntimeError(f"invalid iNex {name}")
+    return value
+
+
+def _axes(values, name):
+    if not isinstance(values, list) or len(values) != BODY_AXES or not all(map(_finite, values)):
+        raise RuntimeError(f"invalid iNex {name}")
+    return tuple(float(v) for v in values)
+
+
+def _validate_url(url):
+    parts = urlsplit(url)
+    if parts.scheme not in ("ws", "wss") or not parts.hostname:
+        raise ValueError("state_url must be a ws:// or wss:// URL")
+    return url
+
+
+class InexWaistSession:
+    def __init__(self):
+        self.socket = None
+        self.client = None
+        self.lock = asyncio.Lock()
+        self.messages = {}
+        self.serial = 0
+        self.sequence = 0
+        self.owned = False
+        self.keepalive = None
+        self.lease_error = None
+        self.native = None
+        self.native_reader = None
+        self.native_writer = None
+
+    async def open(self, url, *, acquire, sdk_root, machine_id_file):
+        self.client = aiohttp.ClientSession()
+        self.socket = await asyncio.wait_for(
+            self.client.ws_connect(url, max_msg_size=256 * 1024), 3
+        )
+        await self.socket.send_json(
+            {"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)}
+        )
+        await self.sample()
+        if acquire:
+            reply = await self.rpc(
+                "session/acquire",
+                {"name": "Motus Helios Waist (dev)", "force": False},
+                lease=False,
+            )
+            if reply.get("mine") is not True:
+                owner = await self.session_owner()
+                if owner and owner.get("held"):
+                    detail = owner.get("owner_name") or "another client"
+                    remote = owner.get("owner_remote")
+                    if remote:
+                        detail = f"{detail} ({remote})"
+                    raise RuntimeError(f"iNex control is owned by {detail}; release it first")
+                raise RuntimeError("iNex control is already owned")
+            self.owned = True
+            self.keepalive = asyncio.create_task(self.heartbeat())
+            await self.open_worker(url, sdk_root, machine_id_file)
+
+    async def open_worker(self, url, sdk_root, machine_id_file):
+        root = Path(sdk_root)
+        machine_id = Path(machine_id_file)
+        if not (root / "env.sh").is_file() or not machine_id.is_file():
+            raise RuntimeError("native iNex SDK and machine ID must be mounted")
+        host = urlsplit(url).hostname
+        host = f"[{host}]" if ":" in host else host
+        env = dict(os.environ)
+        env["HELIOS_MACHINE_ID_FILE"] = str(machine_id)
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.native = await asyncio.create_subprocess_exec(
+                    "/bin/bash",
+                    "-c",
+                    'source "$1/env.sh" >/dev/null && exec "$2" -u -m rokae.helios_waist.worker "$3" "$4"',
+                    "waist-sdk",
+                    str(root),
+                    sys.executable,
+                    host,
+                    str(child.fileno()),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    pass_fds=(child.fileno(),),
+                    env=env,
+                )
+            self.native_reader, self.native_writer = await asyncio.open_connection(sock=parent)
+        except BaseException:
+            parent.close()
+            raise
+        if (await self._native_reply()).get("ready") is not True:
+            raise RuntimeError("native iNex SDK worker not ready")
+
+    async def _native_reply(self):
+        try:
+            line = await asyncio.wait_for(self.native_reader.readline(), 5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if self.native.returncode is None:
+                self.native.kill()
+            raise
+        if not line:
+            raise RuntimeError("native iNex SDK worker exited before replying")
+        message = json.loads(line)
+        if "error" in message:
+            raise RuntimeError(message["error"])
+        return message
+
+    async def _native_command(self, action, args=()):
+        if self.native is None:
+            raise RuntimeError("native iNex worker is not open")
+        payload = json.dumps([action, args], allow_nan=False).encode() + b"\n"
+        self.native_writer.write(payload)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
+        return (await self._native_reply())["result"]
+
+    async def close(self):
+        if self.owned and self.socket is not None:
+            try:
+                await self.rpc("session/release", {}, lease=False)
+            except Exception:
+                pass
+            self.owned = False
+        if self.native is not None:
+            if self.native_writer is not None:
+                self.native_writer.close()
+            try:
+                await asyncio.wait_for(self.native.wait(), 1)
+            except asyncio.TimeoutError:
+                self.native.kill()
+                await self.native.wait()
+            self.native = None
+            self.native_reader = self.native_writer = None
+        if self.keepalive is not None:
+            self.keepalive.cancel()
+            await asyncio.gather(self.keepalive, return_exceptions=True)
+            self.keepalive = None
+        if self.client is not None:
+            if self.socket is not None:
+                try:
+                    await asyncio.wait_for(self.socket.close(), 1)
+                except asyncio.TimeoutError:
+                    pass
+                self.socket = None
+            await self.client.close()
+            self.client = None
+
+    async def heartbeat(self):
+        try:
+            while True:
+                await asyncio.sleep(0.4)
+                async with self.lock:
+                    await self.renew_lease()
+        except Exception as exc:
+            self.owned = False
+            self.lease_error = str(exc) or type(exc).__name__
+
+    async def renew_lease(self):
+        heartbeat = await self.rpc("session/heartbeat", {}, lease=False)
+        status = await self.rpc("session/status", {}, lease=False)
+        if heartbeat.get("ok") is False or heartbeat.get("mine") is False or status.get("mine") is not True:
+            self.owned = False
+            raise RuntimeError("cannot verify iNex control lease")
+
+    async def receive(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("waiting for iNex reply or feedback")
+        msg = await self.socket.receive_json(timeout=remaining)
+        if not isinstance(msg, dict):
+            raise RuntimeError("invalid iNex message")
+        method, data = msg.get("method"), msg.get("params")
+        if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
+            self.owned = False
+            raise RuntimeError("iNex control lease was lost")
+        if method in TOPICS:
+            if not isinstance(data, dict):
+                raise RuntimeError(f"invalid iNex {method} feedback")
+            self.messages[method] = (time.monotonic(), data)
+            if method == JOINT:
+                self.sequence += 1
+        return msg
+
+    def require_lease(self):
+        if not self.owned:
+            raise RuntimeError(self.lease_error or "iNex control lease is not held")
+
+    async def rpc(self, method, params, *, lease=True):
+        if lease:
+            self.require_lease()
+        self.serial += 1
+        request_id = self.serial
+        await asyncio.wait_for(
+            self.socket.send_json(
+                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            ),
+            1,
+        )
+        deadline = time.monotonic() + 3
+        while True:
+            msg = await self.receive(deadline)
+            if type(msg.get("id")) is not int or msg["id"] != request_id:
+                continue
+            reply = msg.get("result")
+            if msg.get("error") is not None or not isinstance(reply, dict):
+                raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
+            for field in ("status", "reject_reason", "error_code"):
+                if field in reply and _integer(reply[field], field) != 0:
+                    raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
+            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
+                fields = ", ".join(sorted(reply)[:12]) or "none"
+                raise RuntimeError(
+                    f"iNex {method} did not acknowledge success (result fields: {fields})"
+                )
+            return reply
+
+    async def session_owner(self):
+        try:
+            status = await self.rpc("session/status", {}, lease=False)
+        except Exception:
+            return None
+        if not isinstance(status, dict):
+            return None
+        return {
+            "held": bool(status.get("held")),
+            "mine": bool(status.get("mine")),
+            "owner_name": status.get("owner_name"),
+            "owner_remote": status.get("owner_remote"),
+        }
+
+    async def sample(self):
+        baseline = time.monotonic()
+        deadline = baseline + 1.5
+        while any(self.messages.get(topic, (0,))[0] < baseline for topic in TOPICS):
+            await self.receive(deadline)
+        system, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
+        stamp = min(self.messages[topic][0] for topic in TOPICS)
+        angles = tuple(map(math.degrees, _axes(joints.get("pos", {}).get(FEEDBACK_GROUP), "waist position")))
+        speeds = tuple(map(math.degrees, _axes(joints.get("vel", {}).get(FEEDBACK_GROUP), "waist velocity")))
+        body = plan.get(PLAN_GROUP)
+        if not isinstance(body, dict):
+            raise RuntimeError("missing iNex body planner feedback")
+        planner = _integer(body.get("planner_state"), "body planner state")
+        global_active = _integer(plan.get("global_active"), "global activity")
+        system_state = _integer(system.get("state"), "system state")
+        robot_mode = _integer(system.get("robot_mode"), "robot mode")
+        powered = bool(_integer(system.get("powered_mask"), "powered mask") & POWER_BIT)
+        emergency = _integer(estop.get("estop_active"), "emergency stop")
+        if emergency or system_state == 3 or planner == 4:
+            state = "fault"
+        elif planner in (1, 2) or global_active or system_state == 2:
+            state = "running"
+        elif not powered:
+            state = "unpowered"
+        elif system_state == 1:
+            state = "ready"
+        else:
+            state = "idle"
+        reasons = []
+        if emergency:
+            reasons.append(f"emergency stop is active ({emergency})")
+        if not powered:
+            reasons.append("body is not powered; run power_on first")
+        if robot_mode not in ALLOWED_ROBOT_MODES:
+            reasons.append(
+                f"robot_mode={robot_mode} does not allow body motion; "
+                "use WholeBody(3) or BodyOnly(4)"
+            )
+        if system_state != 1:
+            reasons.append(f"iNex is not READY (state={system_state})")
+        if planner not in (0, 3) or global_active:
+            reasons.append(
+                f"body planner is busy (planner_state={planner}, global_active={global_active})"
+            )
+        peak = max(map(abs, speeds), default=0.0)
+        if peak > STATIONARY_DEG_S:
+            reasons.append(f"body is not stationary ({peak:.3f} deg/s)")
+        return WaistFeedback(
+            self.sequence,
+            stamp,
+            stamp,
+            angles,
+            speeds,
+            state,
+            powered,
+            robot_mode,
+            emergency,
+            system_state,
+            planner,
+            global_active,
+            "; ".join(reasons) or None,
+        )
+
+    @staticmethod
+    def require_ready(sample):
+        if sample.not_ready:
+            raise WaistNotReady(sample.not_ready)
+
+    async def soft_limits(self, *, lease=True):
+        result = await self.rpc("robot/get_soft_limits", {"part": PART}, lease=lease)
+        if _integer(result.get("n"), "soft limit axis count") != BODY_AXES:
+            raise RuntimeError("invalid iNex body soft-limit count")
+        mins = _axes(result.get("q_min_deg"), "body minimum limits")
+        maxs = _axes(result.get("q_max_deg"), "body maximum limits")
+        return tuple(zip(mins, maxs))
+
+    async def power(self, on, *, timeout=12):
+        sample = await self.sample()
+        if (sample.estop or sample.system_state == 3
+                or sample.robot_mode not in ALLOWED_ROBOT_MODES
+                or sample.planner_state not in (0, 3) or sample.global_active
+                or max(map(abs, sample.speeds_deg_s)) > STATIONARY_DEG_S):
+            raise WaistNotReady("body power changes require idle, stationary, fault-free feedback")
+        await self._native_command("power", (1 if on else 0, POWER_GROUP))
+        deadline = time.monotonic() + timeout
+        while True:
+            sample = await self.sample()
+            if sample.powered is bool(on):
+                return sample
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"body power {'on' if on else 'off'} was not confirmed within {timeout}s"
+                )
+            await asyncio.sleep(0.1)
+
+    async def move(self, target, speed_percent, cancel, *, timeout, start_timeout, tolerance):
+        sample = await self.sample()
+        self.require_ready(sample)
+        await self.rpc("robot/set_motion_profile", {"part": PART, "profile": 1})
+        await self._native_command("load", (list(target), speed_percent / 100.0))
+        await self._native_command("start")
+        deadline = time.monotonic() + timeout
+        start_deadline = time.monotonic() + start_timeout
+        started = False
+        last_lease = time.monotonic()
+        try:
+            while True:
+                if time.monotonic() - last_lease >= 0.4:
+                    await self.renew_lease()
+                    last_lease = time.monotonic()
+                if cancel.is_set():
+                    raise RuntimeError("motion cancelled")
+                sample = await self.sample()
+                if sample.state == "fault":
+                    raise RuntimeError(sample.not_ready or "iNex reported a fault")
+                error = max(abs(a - t) for a, t in zip(sample.angles_deg, target))
+                moving = (
+                    sample.planner_state in (1, 2)
+                    or sample.global_active
+                    or max(map(abs, sample.speeds_deg_s)) > STATIONARY_DEG_S
+                )
+                if moving:
+                    started = True
+                if sample.planner_state in (0, 3) and not sample.global_active:
+                    if max(map(abs, sample.speeds_deg_s)) <= STATIONARY_DEG_S:
+                        if error <= tolerance:
+                            return {
+                                "state": "completed",
+                                "angles_deg": list(sample.angles_deg),
+                                "max_error_deg": round(error, 4),
+                            }
+                        if started:
+                            raise RuntimeError(
+                                f"waist path ended {error:.2f} deg from target "
+                                f"(tolerance {tolerance:.2f} deg)"
+                            )
+                if not started and time.monotonic() >= start_deadline and error > tolerance:
+                    raise RuntimeError("controller did not start the queued waist path")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"waist move did not finish within {timeout}s")
+                await asyncio.sleep(0.05)
+        except Exception:
+            await self.safe_stop()
+            raise
+
+    async def safe_stop(self):
+        if self.native is None:
+            return
+        try:
+            await self._native_command("halt")
+        except Exception:
+            return
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            try:
+                sample = await self.sample()
+            except Exception:
+                break
+            if sample.planner_state in (0, 3) and not sample.global_active:
+                if max(map(abs, sample.speeds_deg_s)) <= STATIONARY_DEG_S:
+                    break
+            await asyncio.sleep(0.05)
+        try:
+            await self._native_command("cancel")
+        except Exception:
+            pass
+
+
+class InexWaistController:
+    def __init__(self, config):
+        self.url = _validate_url(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+        self.sdk_root = os.environ.get("HELIOS_INEX_SDK_ROOT", "/opt/helios-inex-sdk")
+        self.machine_id_file = os.environ.get(
+            "HELIOS_MACHINE_ID_FILE", "/opt/helios-machine-id"
+        )
+        self.timeout = float(config.get("motion_timeout_s", 60))
+        self.start_timeout = float(config.get("start_timeout_s", 4))
+        self.tolerance = float(config.get("target_tolerance_deg", 1.0))
+        self._session = None
+        self._loop = None
+        self._thread = None
+
+    def acquire(self):
+        if self._session is not None:
+            raise RuntimeError("iNex waist session is already open")
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="helios-waist", daemon=True
+        )
+        self._thread.start()
+
+        async def open_session():
+            self._session = InexWaistSession()
+            await self._session.open(
+                self.url,
+                acquire=True,
+                sdk_root=self.sdk_root,
+                machine_id_file=self.machine_id_file,
+            )
+
+        try:
+            self._wait(open_session(), 20)
+        except Exception:
+            self.release()
+            raise
+
+    def _wait(self, coroutine, timeout):
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+        return future.result(timeout=timeout)
+
+    def _call(self, name, *args, wait_timeout=8, **kwargs):
+        if self._session is None:
+            raise RuntimeError("iNex waist session is not open")
+
+        async def invoke():
+            async with self._session.lock:
+                return await getattr(self._session, name)(*args, **kwargs)
+
+        return self._wait(invoke(), wait_timeout)
+
+    def feedback(self):
+        return self._call("sample", wait_timeout=4)
+
+    def soft_limits(self):
+        return self._call("soft_limits")
+
+    def power(self, on):
+        return self._call("power", on, wait_timeout=16)
+
+    def move(self, target, speed_percent, cancel):
+        return self._call(
+            "move",
+            tuple(target),
+            int(speed_percent),
+            cancel,
+            wait_timeout=self.timeout + 20,
+            timeout=self.timeout,
+            start_timeout=self.start_timeout,
+            tolerance=self.tolerance,
+        )
+
+    def release(self):
+        if self._loop is None:
+            return
+        try:
+            if self._session is not None:
+                self._wait(self._session.close(), 5)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(timeout=3)
+            if not self._thread.is_alive():
+                self._loop.close()
+            self._session = None
+            self._loop = None
+            self._thread = None
+
+    def status(self):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        session = InexWaistSession()
+
+        async def read():
+            await session.open(
+                self.url,
+                acquire=False,
+                sdk_root=self.sdk_root,
+                machine_id_file=self.machine_id_file,
+            )
+            try:
+                sample = await session.sample()
+                owner = await session.session_owner()
+                limits = None
+                try:
+                    limits = await session.soft_limits(lease=False)
+                except Exception:
+                    limits = None
+                return sample, owner, limits
+            finally:
+                await session.close()
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(read(), loop)
+            sample, owner, limits = future.result(timeout=6)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=3)
+            if not thread.is_alive():
+                loop.close()
+        return {
+            "state": sample.state,
+            "powered": sample.powered,
+            "robot_mode": sample.robot_mode,
+            "system_state": sample.system_state,
+            "planner_state": sample.planner_state,
+            "global_active": sample.global_active,
+            "estop": sample.estop,
+            "angles_deg": [round(v, 4) for v in sample.angles_deg],
+            "speeds_deg_s": [round(v, 4) for v in sample.speeds_deg_s],
+            "not_ready": sample.not_ready,
+            "limits_deg": [[round(lo, 3), round(hi, 3)] for lo, hi in limits] if limits else None,
+            "session": owner,
+        }

@@ -1,0 +1,60 @@
+# ROKAE Helios-2.1 Waist Driver
+
+Standalone MCP actuator driver for the four-axis Helios body group. It uses the
+vendor iNex SDK body path and the iNex HMI control lease; it does not replace the
+read-only `rokae/helios` driver.
+
+## Card
+
+`waist` (actuator):
+
+| Action | Parameters | Notes |
+|---|---|---|
+| `status` | none | read-only angles, velocity, power, mode, e-stop and control owner |
+| `power_on` / `power_off` | `confirm_move=true` | body power group only |
+| `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
+| `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes are zero |
+| `stop_motion` | none | halt the body path and clear the body queue |
+| `start` / `stop` | none | card lifecycle only |
+
+The controller is the soft-limit authority: motion validates every target
+against `robot/get_soft_limits(part=BODY)` at call time. The example robot
+reported four axes around `J1 -70..5`, `J2 -90..140`, `J3 -90..90`,
+`J4 -180..90` degrees; those are observations, not constants. This build caps
+speed at `5..10` percent and each request at `20` degrees, and allows one waist
+action at a time.
+
+## Deployment
+
+The image expects the iNex client SDK at `/opt/helios-inex-sdk` and the machine
+ID at `/opt/helios-machine-id`; `deploy/service.yml` mounts them from the robot.
+The image installs `aiohttp` and `PyYAML` explicitly because the base runtime
+does not guarantee those Python packages for this standalone module.
+MCP listens on loopback port `15752`. The deployment includes the standard
+domain-42 loopback DDS profile wiring for the repository deployment contract.
+The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden with
+`HELIOS_STATE_URL`.
+
+The card acquires the iNex HMI control lease for each motion and releases it
+afterwards. It refuses to move while another HMI client owns control. Body
+collision detection and the body safety monitor are vendor configuration; this
+driver does not enable them and does not provide collision planning.
+
+Worker commands and replies use a dedicated socket pair. Standard output and
+standard error remain available for logs without descriptor replacement.
+
+## Validation
+
+Only read-only status was verified on the robot before this PR: body soft limits
+return four axes and the card registers in Core. Waist motion, body power and
+the body collision boundary were not exercised while the robot was in use.
+
+Hardware-free regression coverage includes action validation, soft limits,
+active-action exclusion, cancellation and lifecycle replies, native reply
+decoding, fresh feedback/unit conversion, power gating and subprocess IPC with
+a fake SDK that writes diagnostic output:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest tests/test_helios_waist.py -q
+python scripts/check_service_yml.py rokae/helios_waist
+```

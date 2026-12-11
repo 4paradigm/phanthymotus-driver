@@ -1,0 +1,13 @@
+id: rokae-helios-waist-driver
+name: ROKAE Helios-2.1 Waist Driver
+category: driver
+hardware_provider: rokae
+hardware_model: helios-2.1-waist
+image_name: rokae-helios-waist
+port: 15752
+mcp_url: http://localhost:15752/mcp
+description: Four-axis body/waist actuator over the iNex SDK body group, with absolute and relative joint motion, halt, power control and read-only status
+build_context_extras:
+  - ../../common
+cards:
+  - {name: waist, type: actuator}

@@ -1,0 +1,11 @@
+mcp_port: 15752
+name: ROKAE Helios-2.1 Waist
+state_url: ws://192.168.0.161:8888/ws
+motion_timeout_s: 60
+start_timeout_s: 4
+target_tolerance_deg: 1.0
+max_speed_percent: 10
+default_speed_percent: 5
+max_delta_deg: 20
+auto_power_on: false
+async_actions: true
