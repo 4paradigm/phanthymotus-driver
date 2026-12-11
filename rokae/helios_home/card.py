@@ -475,9 +475,14 @@ class HomeCard:
         try:
             if job.get("cancel_retry") and job.get("job_id"):
                 # Cancel raced ahead of job-id assignment and the immediate
-                # stop failed.  Retry until confirmed before touching the
-                # result, so a rejected motion task is never left untracked.
-                self._confirm_cancel(job["job_id"])
+                # stop failed.  Retry until confirmed; if VMR never confirms,
+                # fail closed and keep the job addressable rather than posting
+                # a bogus "cancelled" while the base may still be moving.
+                if not self._confirm_cancel(job["job_id"]):
+                    # Keep this job addressable: further cancel/stop calls must
+                    # still be able to reach the moving VMR task.
+                    job["stop_pending"] = True
+                    raise RuntimeError("VMR did not confirm charge stop")
             result = charge_job.wait(timeout + 15)
             # A cancel arriving in any blocking phase must win over completion.
             if job["cancel"].is_set():
@@ -496,6 +501,11 @@ class HomeCard:
             status = "cancelled" if job["cancel"].is_set() else "error"
             result = {"error": str(exc) or type(exc).__name__,
                       "charger": self.charger.snapshot() if self.charger is not None else None}
+        if job.get("stop_pending"):
+            # Stop never confirmed: keep the job slot for further cancel/stop
+            # and do not post a terminal completion that would hide motion.
+            print(f"[home] {job['action_id']} stop pending; job kept for retry", flush=True)
+            return
         if self.notify is None:
             job["response_sent"].wait(10)
         with self._lock:
@@ -553,11 +563,20 @@ class HomeCard:
                 job["charge_job"] = undock_job
                 cancelled = job["cancel"].is_set()
             if cancelled:
-                self.client.cancel(undock_job.job_id)
-                with self._lock:
-                    if self._job is job:
-                        self._job = None
-                return {"state": "cancelled", "action_id": job["action_id"]}
+                # Same race as go_home: the stop must be confirmed before the
+                # job slot is released.  On failure keep the slot and let
+                # _run_undock retry cancellation until VMR confirms.
+                confirmed = self._confirm_cancel(undock_job.job_id)
+                if not confirmed:
+                    job["cancel_retry"] = True
+                self._pool.submit(self._run_undock, job, undock_job)
+                if confirmed:
+                    with self._lock:
+                        if self._job is job:
+                            self._job = None
+                    return {"state": "cancelled", "action_id": job["action_id"]}
+                return {"state": "cancelling",
+                        "action_id": _MarkedActionId(job["action_id"])}
             self._pool.submit(self._run_undock, job, undock_job)
         except Exception:
             with self._lock:
@@ -569,11 +588,19 @@ class HomeCard:
     def _run_undock(self, job, undock_job):
         status, result = "error", {}
         try:
+            if job.get("cancel_retry") and job.get("job_id"):
+                if not self._confirm_cancel(job["job_id"]):
+                    job["stop_pending"] = True
+                    raise RuntimeError("VMR did not confirm undock stop")
             result = {"result": undock_job.wait(50)}
             status = "cancelled" if job["cancel"].is_set() else "completed"
         except Exception as exc:
             status = "cancelled" if job["cancel"].is_set() else "error"
             result = {"error": str(exc) or type(exc).__name__}
+        if job.get("stop_pending"):
+            print(f"[home] {job['action_id']} undock stop pending; job kept for retry",
+                  flush=True)
+            return
         if self.notify is None:
             job["response_sent"].wait(10)
         with self._lock:

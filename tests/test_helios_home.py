@@ -839,6 +839,27 @@ def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
     assert status == "cancelled"
 
 
+def test_stop_pending_keeps_job_addressable():
+    """When VMR never confirms a stop, the job must stay addressable."""
+    from types import SimpleNamespace
+    from rokae.helios_home.card import HomeCard
+    from rokae.helios_home.store import DockStore
+    import tempfile
+
+    plugin = HomeCard({"db_path": tempfile.mktemp(), "charge_timeout_s": 60},
+                      notify=lambda *a: None, charger=None)
+    job = {"action_id": "job-stop-pending", "cancel": threading.Event(),
+           "job_id": "vmr-1", "cancel_retry": True, "stop_pending": False}
+    plugin._confirm_cancel = lambda jid, **kw: False
+    charge_job = SimpleNamespace(event=threading.Event())
+    charge_job.event.set()
+    plugin._job = job
+    plugin._run_job(job, charge_job, 60)
+    # stop never confirmed -> job remains in the slot, no completion posted.
+    assert plugin._job is job
+    assert job["stop_pending"] is True
+
+
 def test_undock_is_cancellable(home):
     """Cancel during undock must cancel the underlying VMR job."""
     plugin, fake, _, _ = home
