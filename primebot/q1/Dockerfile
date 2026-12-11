@@ -1,8 +1,12 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+ARG UBUNTU_MIRROR=http://ports.ubuntu.com/ubuntu-ports
 FROM ${ROS_BASE_IMAGE} AS interface-builder
 ARG DEBIAN_FRONTEND=noninteractive
+ARG UBUNTU_MIRROR
 RUN if ! command -v colcon >/dev/null || ! dpkg -s curl ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs >/dev/null 2>&1; then \
-      apt-get update && QEMU_RESERVED_VA=0x1000000000 apt-get install -y --no-install-recommends curl python3-colcon-common-extensions ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs && rm -rf /var/lib/apt/lists/*; \
+      find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+        -exec sed -i -e "s|https\?://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" {} + && \
+      apt-get -o APT::Update::Error-Mode=any update && QEMU_RESERVED_VA=0x1000000000 apt-get install -y --no-install-recommends curl python3-colcon-common-extensions ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /q1_ws
 ARG Q1_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/q1-sdk-v1.1.8.0.zip
@@ -16,9 +20,12 @@ RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select a
 
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
+ARG UBUNTU_MIRROR
 WORKDIR /work
 # Reserve guest address space to avoid Jammy ldconfig crashes on older AArch64 QEMU (LP #2072564).
-RUN apt-get update && \
+RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+    -exec sed -i -e "s|https\?://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" {} + && \
+    apt-get -o APT::Update::Error-Mode=any update && \
     QEMU_RESERVED_VA=0x1000000000 apt-get install -y --no-install-recommends \
       libpulse0 pulseaudio-utils python3-yaml ros-humble-nav-msgs ros-humble-sensor-msgs \
       ros-humble-rosidl-default-runtime ros-humble-rmw-fastrtps-cpp && \
