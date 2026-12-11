@@ -146,6 +146,16 @@ and `controller_configuration` are not offered, and the joint cards take a
 robot IP as described above. The left/right IPs in `config.yaml` are not used
 as a fallback, because they describe one installation.
 
+## Visual pick-and-place into a container
+
+Use `observe` to obtain object and opening candidates. Pass a destination
+point from that observation to `grab_to`, or use `grab_by` with a millimetre
+offset along the image axes. The driver checks the destination against the
+RGB-D snapshot and selects tabletop release or above-rim release automatically.
+For a container it checks the opening fit and the height of the rim and contents.
+If the destination cannot be confirmed, the transfer stops in planning.
+Wait for each result and observe again before choosing the next target.
+
 ## Joint control
 
 | Action | Parameters |
@@ -176,7 +186,7 @@ feedback before submitting motion. Offline or unsafe states still reject motion.
 | `stopmotion` | Requests a confirmed stop and may release a held object. |
 
 The width limit is the smaller of 80 mm and the measured maximum opening.
-Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (30–70 N). The `info` action reports the current and maximum opening.
+Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (10–70 N). The `info` action reports the current and maximum opening.
 
 ## Action feedback
 
