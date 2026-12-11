@@ -6838,7 +6838,7 @@ def build_plugins(config, namespace, ros2):
         plugins["estop"] = EstopPlugin(nodes)
     if enabled("teleop_control"):
         from teleop_control import TeleopControlPlugin
-        from teleop_motion import ArmFollower, COMMAND_GAP_NS, COMMAND_PERIOD_S, MAX_JOINT_EXCURSION, MAX_JOINT_RATE
+        from teleop_motion import ArmFollower, COMMAND_GAP_NS, COMMAND_PERIOD_S, MAX_JOINT_RATE
         from teleop_trajectory import DEFAULT_RECORDING_DIR, TrajectoryStore
 
         model_path = Path(__file__).parent / "resource" / "a3_ultra.urdf"
@@ -6847,7 +6847,6 @@ def build_plugins(config, namespace, ros2):
         trajectory_store = TrajectoryStore(
             plugins_cfg["teleop_control"].get("recording_dir", DEFAULT_RECORDING_DIR), model_path, limits,
             max_gap_ns=COMMAND_GAP_NS, max_step=MAX_JOINT_RATE * COMMAND_PERIOD_S + 1e-9,
-            max_excursion=2 * MAX_JOINT_EXCURSION + 1e-9,
         )
 
         def motion_factory():

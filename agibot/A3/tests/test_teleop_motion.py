@@ -226,6 +226,13 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), 1)
 
+    def test_replay_checks_excursion_against_current_start_position(self):
+        self.robot.feedback["left"] = (-0.02, 0., 0., 0., 0., 0., 0.)
+        frames = [(index * 10_000_000, (index * 0.004,) + (0.,) * 13) for index in range(101)]
+        with self.assertRaisesRegex(ValueError, "replay_joint_excursion"):
+            self.follower.prepare_replay("a3-test.json", frames)
+        self.assertFalse(self.robot.messages)
+
 
 class RobotArmSafetyTest(unittest.TestCase):
     def setUp(self):

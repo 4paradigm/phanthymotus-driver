@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
-from teleop_trajectory import Capture
+from teleop_trajectory import Capture, exceeds_excursion
 
 COMMAND_PERIOD_S = 0.01
 COMMAND_PERIOD_NS = 10_000_000
@@ -16,7 +16,6 @@ INPUT_AGE_NS = 150_000_000
 GUARD_AGE_NS = 250_000_000
 MAX_JOINT_RATE = 0.45  # rad/s，首次实机验证使用的速度上限。
 MAX_FOLLOWING_ERROR = 0.15  # rad
-MAX_JOINT_EXCURSION = 0.4  # rad，相对于本次接通时的实测角度。
 CONFIRM_HOLD_NS = 1_000_000_000
 GRIP_PRESS = 0.65
 GRIP_RELEASE = 0.35
@@ -64,6 +63,7 @@ class _Replay:
     filename: str
     frames: list
     previous: tuple
+    origin: tuple | None = None
     index: int = 0
     frame_at: int | None = None
     active: bool = True
@@ -236,6 +236,8 @@ class ArmFollower:
             measured = self._ordered_feedback()
             if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, frames[0][1])):
                 raise ValueError("replay_start_pose_mismatch")
+            if any(exceeds_excursion(measured, positions) for _, positions in frames):
+                raise ValueError("replay_joint_excursion")
             self._replay = _Replay(filename, frames, measured)
             self._reason = "moving_to_start"
 
@@ -278,8 +280,7 @@ class ArmFollower:
             delta = Pose.from_controller(frame[side]).relative_to(reference.controllers[side])
             target = self._model.target(reference.wrists[side], delta, reference.alignment)
             angles = chain.inverse(target, feedback[side])
-            if any(abs(angle - start) > MAX_JOINT_EXCURSION for angle, start in
-                   zip(angles, reference.joints[side])):
+            if exceeds_excursion(reference.joints[side], angles):
                 raise ValueError("joint_excursion_exceeded")
             desired[side] = angles
         return desired
@@ -310,6 +311,7 @@ class ArmFollower:
             if self._last_write is None:
                 if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, replay.frames[0][1])):
                     raise ValueError("replay_start_pose_mismatch")
+                replay.origin = measured
                 replay.previous = measured
             elif any(abs(q - prior) > MAX_FOLLOWING_ERROR for q, prior in zip(measured, replay.previous)):
                 raise ValueError("arm_feedback_deviation")
@@ -331,6 +333,8 @@ class ArmFollower:
             else:
                 advance = now - replay.frame_at >= stamp_ns - replay.frames[replay.index - 1][0]
                 position = target if advance else replay.previous
+            if exceeds_excursion(replay.origin, position):
+                raise ValueError("replay_joint_excursion")
             self._publish(position)
         except (OSError, RuntimeError, ValueError) as error:
             self._inhibit(str(error) or "arm_command_failed")

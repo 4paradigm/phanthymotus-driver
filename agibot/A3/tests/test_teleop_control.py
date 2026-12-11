@@ -1,5 +1,6 @@
 """用 PICO 的实际消息格式验证入站校验和遥操会话释放。"""
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -38,7 +39,7 @@ class TeleopControlTest(unittest.TestCase):
         self.store = TrajectoryStore(
             directory.name, DRIVER_DIR / "resource" / "a3_ultra.urdf",
             {"left": (-1., 1.), "right": (-1., 1.)},
-            max_gap_ns=30_000_000, max_step=0.004500001, max_excursion=0.8,
+            max_gap_ns=30_000_000, max_step=0.004500001,
         )
         self.plugin = TeleopControlPlugin(
             self.core, SimpleNamespace, "a3_test", motion_factory=self.factory,
@@ -77,6 +78,7 @@ class TeleopControlTest(unittest.TestCase):
         self.factory.assert_not_called()
         card, = self.bundle.get_all_tools()
         self.assertEqual(card["type"], "actuator")
+        self.assertEqual(card["name"], self.plugin.PREFIX)
         self.assertEqual(card["topic_in"][0]["format"], COMMAND_FORMAT)
         self.assertEqual(card["topic_out"][0]["topic"], "/a3_test/teleop_control/state")
         self.assertIsNone(self.dispatch("unknown_action"))
@@ -261,6 +263,22 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.dispatch("recordings")["recordings"], [])
         self.motion.record_start.return_value = Capture().status()
         self.assertTrue(self.dispatch("record_start")["recording"]["active"])
+
+    def test_checksummed_file_over_live_excursion_is_rejected_before_motion(self):
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        path = self.store.directory / capture.filename
+        file = json.loads(path.read_text())
+        file.pop("sha256")
+        # 文件摘要、时间戳和单帧步长都合法，但总偏移达到 0.5 rad。
+        file["frames"] = [[index * 10_000_000, [index * 0.004, 0.]] for index in range(126)]
+        file["sha256"] = hashlib.sha256(json.dumps(file, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(file))
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_joint_excursion")
+        self.factory.assert_not_called()
 
 
 if __name__ == "__main__":

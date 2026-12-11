@@ -56,6 +56,8 @@ class _InputSession:
 
 
 class TeleopControlPlugin:
+    PREFIX = "teleop_control"
+
     def __init__(self, core, msg_type, namespace, *, motion_factory, trajectory_store,
                  clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify):
         self._core = core
@@ -64,7 +66,7 @@ class TeleopControlPlugin:
         self._clock_id = clock_id
         self._motion_factory = motion_factory
         self._trajectory_store = trajectory_store
-        self._topic = f"/{namespace}/teleop_control/state"
+        self._topic = f"/{namespace}/{self.PREFIX}/state"
         self._lifecycle_lock = Lock()
         self._state_lock = Lock()
         self._record_lock = Lock()
@@ -100,7 +102,7 @@ class TeleopControlPlugin:
         schema["x-resource"] = ["arm_l", "arm_r"]
         schema["x-completion"] = {"actions": ["play"], "timeout": REPLAY_COMPLETION_TIMEOUT_S}
         return tool(
-            "teleop_control", "actuator",
+            self.PREFIX, "actuator",
             "A3 Ultra 双臂实时遥操。松开双握把，长按 X+A 确认，松键后双握接通。"
             "松开任一握把、输入失效或运控异常时停止下发。Y+B 结束本轮。"
             "可录制成功下发的双臂轨迹，停止实时遥操后复现。",
@@ -250,7 +252,7 @@ class TeleopControlPlugin:
                 self._last_action = {"action_id": action_id, "status": status, "result": result}
         if not self._completion_gate.wait(action_id, 2.0):
             LOGGER.warning("轨迹复现响应未确认，继续上报终态：%s", action_id)
-        self._notify(action_id, status, result, "teleop_control", retries=2)
+        self._notify(action_id, status, result, self.PREFIX, retries=2)
 
     def _start_session(self, input_topic):
         if input_topic != COMMAND_TOPIC:

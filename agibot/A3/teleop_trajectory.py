@@ -18,11 +18,16 @@ SCHEMA = "motus.a3.trajectory/1"
 MAX_DURATION_NS = 30_000_000_000
 MAX_FRAMES = 3001
 MAX_BYTES = 2 * 1024 * 1024
+MAX_JOINT_EXCURSION = 0.4  # rad，相对于每段轨迹的起点。
 RECORDING_NAME = re.compile(r"a3-[0-9a-f]{32}\.json")
 
 
 def _encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+def exceeds_excursion(origin, positions):
+    return any(abs(q - start) > MAX_JOINT_EXCURSION for start, q in zip(origin, positions))
 
 
 class Capture:
@@ -43,6 +48,9 @@ class Capture:
         if elapsed_ns > MAX_DURATION_NS or len(self.frames) >= MAX_FRAMES:
             self.reason = "recording_limit"
             return
+        if self.frames and exceeds_excursion(self.frames[0][1], positions):
+            self.reason = "recording_excursion_limit"
+            return
         self.frames.append((elapsed_ns, tuple(positions)))
 
     def finish(self, reason):
@@ -55,13 +63,12 @@ class Capture:
 
 
 class TrajectoryStore:
-    def __init__(self, directory, model_path, joint_limits, *, max_gap_ns, max_step, max_excursion):
+    def __init__(self, directory, model_path, joint_limits, *, max_gap_ns, max_step):
         self.directory = Path(directory)
         self._model_path = Path(model_path)
         self._joint_limits = joint_limits
         self._max_gap_ns = max_gap_ns
         self._max_step = max_step
-        self._max_excursion = max_excursion
 
     def _header(self):
         return {"schema": SCHEMA, "model_sha256": hashlib.sha256(self._model_path.read_bytes()).hexdigest(),
@@ -89,7 +96,7 @@ class TrajectoryStore:
                     raise ValueError("trajectory_time_gap")
                 if any(abs(q - prior) > self._max_step for q, prior in zip(values, previous)):
                     raise ValueError("trajectory_joint_step")
-                if any(abs(q - start) > self._max_excursion for q, start in zip(values, validated[0][1])):
+                if exceeds_excursion(validated[0][1], values):
                     raise ValueError("trajectory_joint_excursion")
             elif stamp_ns != 0:
                 raise ValueError("trajectory_time_origin")
