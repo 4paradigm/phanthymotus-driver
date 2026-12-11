@@ -27,3 +27,6 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+# Native status query uses the existing shared connection; enable after review.
+charge_status_native_query: false
