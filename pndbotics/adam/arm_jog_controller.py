@@ -16,6 +16,7 @@ class JogActuator(Protocol):
 
 
 class ConfirmedJogActuator(JogActuator, Protocol):
+    def release(self, owner: str, *, fault: str | None = None) -> None: ...
     def release_confirmed(self, owner: str) -> bool: ...
 
 
@@ -83,10 +84,11 @@ class JogMotionController:
     """Shared single-caller controller. Transport and interlocks are supplied separately."""
 
     def __init__(self, joint_order, policy: MotionPolicy, *, clock, actuator: ConfirmedJogActuator,
-                 left_only=False):
+                 right_only=False, hold_on_ready=False):
         self.indices = arm_indices(joint_order)
-        if left_only:
-            self.indices = {name: index for name, index in self.indices.items() if name.endswith("_Left")}
+        if right_only:
+            self.indices = {name: index for name, index in self.indices.items() if name.endswith("_Right")}
+        self._hold_on_ready = hold_on_ready
         self.joint_order = tuple(joint_order)
         self.policy = policy
         self.clock = clock
@@ -95,6 +97,7 @@ class JogMotionController:
         self.owner = self.sample = self.command = None
         self.plan = self.arrival = None
         self.command_generated = self.measured_arrival = self.released = False
+        self.initial_hold_pending = False
         self.anomalies = ()
         self.fault = self.release_error = None
         self.feedback_error = None
@@ -155,13 +158,17 @@ class JogMotionController:
         self.owner, self.command = owner, self.sample.q
         self.plan = self.arrival = None
         self.command_generated = self.measured_arrival = self.released = False
+        self.initial_hold_pending = self._hold_on_ready
         self.anomalies = ()
+        self._last_frame_at = self.clock()
         self.state = "READY"
         return None
 
     def jog(self, joint, delta_rad, interlocks):
         if self.state not in ("READY", "HOLDING"):
             return "not_ready"
+        if self.initial_hold_pending:
+            return "initial_hold_pending"
         now = self.clock()
         problem = self._active_problem(now, interlocks)
         if problem:
@@ -219,6 +226,8 @@ class JogMotionController:
             self._begin_release(now, problem)
             return
         if self.state == "READY":
+            if self._hold_on_ready:
+                self._write_frame(now)
             return
         if self.state == "MOVING" and now >= self._motion_deadline:
             self._begin_release(now, "motion_timeout")
@@ -235,8 +244,8 @@ class JogMotionController:
             return
         if dt == 0:
             return
-        frame = self.plan.next_frame(self.command, dt * self.policy.command_speed_rad_s)
-        if not self.command_generated and frame[self.plan.index] == self.plan.target:
+        frame = self.command if self.plan is None else self.plan.next_frame(self.command, dt * self.policy.command_speed_rad_s)
+        if self.plan and not self.command_generated and frame[self.plan.index] == self.plan.target:
             self.command_generated = True
             self.arrival = Arrival(self.sample.sequence)
         try:
@@ -246,6 +255,7 @@ class JogMotionController:
         if written is not True:
             self._begin_release(now, "write_failed")
             return
+        self.initial_hold_pending = False
         self._last_frame_at, self.command = now, frame
 
     def stop(self):
@@ -260,16 +270,12 @@ class JogMotionController:
     def release_pending(self):
         return self._release_deadline is not None
 
-    @property
-    def waiting_for_release(self):
-        return self.release_pending and self.clock() < self._release_deadline
-
     def _begin_release(self, now, problem=None):
         self.fault = problem
         self.state = "FAULT" if problem else "STOPPING"
         self._release_deadline = now + self.policy.release_timeout_s
         try:
-            self._actuator.release(self.owner)
+            self._actuator.release(self.owner, fault=problem)
         except Exception:
             self.release_error = "release_request_failed"
             self.state = "FAULT"

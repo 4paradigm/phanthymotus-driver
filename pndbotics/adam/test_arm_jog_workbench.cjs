@@ -111,15 +111,16 @@ test('local diagnostic report has separate milestones and never sends an MCP act
   assert.deepEqual(calls.map(call => call.args.action), ['info']);
 });
 
-test('blocked real mode displays left arm feedback with no control requests', async () => {
+test('blocked real mode displays right arm feedback with no control requests', async () => {
   const {get, calls, respond} = fixture();
-  get('side').value = 'right';
-  await respond({...feedback, mode: 'real_control', motion_available: false,
+  get('side').value = 'left';
+  await respond({...feedback, joints: {right_elbow: feedback.joints.left_elbow},
+    mode: 'real_control', motion_available: false,
     motion_blocker: 'vendor_adapter_unavailable', control_state: 'BLOCKED'});
   assert.match(get('mode').textContent, /REAL CONTROL/);
   assert.match(get('motion-blocker').textContent, /厂商执行器/);
   assert.equal(get('side-label').hidden, true);
-  assert.equal(get('joint').value, 'left_elbow');
+  assert.equal(get('joint').value, 'right_elbow');
   assert.equal(get('actual').textContent, '25.00°');
   assert.equal(get('target').textContent, '—');
   assert.equal(get('prepare').disabled, true);
@@ -130,7 +131,8 @@ test('blocked real mode displays left arm feedback with no control requests', as
 
 test('enabled real view uses the host session and displays measured arrival separately', async () => {
   const {get, calls, respond} = fixture();
-  const idle = {...feedback, mode: 'real_control', motion_available: true, state: 'running',
+  const idle = {...feedback, joints: {right_elbow: feedback.joints.left_elbow},
+    mode: 'real_control', motion_available: true, state: 'running',
     control_state: 'IDLE', step_range_deg: [0, 2], renew_after_ms: 200};
   await respond(idle);
   assert.equal(get('step').value, '');
@@ -142,9 +144,9 @@ test('enabled real view uses the host session and displays measured arrival sepa
   get('step').valueAsNumber = 0.5;
   get('plus').listeners.click();
   const {action, joint, session_id, seq, delta_deg} = calls.at(-1).args;
-  assert.deepEqual([action, joint, session_id, seq, delta_deg], ['jog', 'left_elbow', 'session', 1, 0.5]);
+  assert.deepEqual([action, joint, session_id, seq, delta_deg], ['jog', 'right_elbow', 'session', 1, 0.5]);
   await respond({...ready, control_state: 'MOVING', command_generated: true,
-    joints: {left_elbow: {...feedback.joints.left_elbow, target_deg: 25.5}}});
+    joints: {right_elbow: {...feedback.joints.left_elbow, target_deg: 25.5}}});
   assert.equal(get('target').textContent, '25.50°');
   assert.match(get('arrival').textContent, /等待实测/);
   const stop = get('stop').listeners.click();

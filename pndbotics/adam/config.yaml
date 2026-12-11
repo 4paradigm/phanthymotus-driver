@@ -99,7 +99,7 @@ plugins:
     # Use deploy/arm-jog-read-only.yaml for the isolated read-only profile.
     enabled: true
     mode: "dry_run"
-    # Real control also requires a verified vendor backend in driver assembly.
+    # Real control requires a reviewed official_sdk profile and site authorization.
     enable_real_motion: false
   waist:
     enabled: true

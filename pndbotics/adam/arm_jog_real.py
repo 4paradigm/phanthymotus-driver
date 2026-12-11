@@ -1,4 +1,4 @@
-"""Server-side left arm session and the vendor integration contract."""
+"""Server-side right arm session and the vendor integration contract."""
 
 import math
 from typing import Protocol
@@ -21,7 +21,7 @@ class VendorJogBackend(ConfirmedJogActuator, Protocol):
     period_s: float
     lease_s: float
 
-    def interlocks(self, sample: RealLowState) -> MotionInterlocks | None: ...
+    def interlocks(self, sample: RealLowState | None) -> MotionInterlocks | None: ...
 
 
 class RealJogSession:
@@ -36,18 +36,16 @@ class RealJogSession:
         self.period_s = backend.period_s
         self.joints = joints
         self.motion = JogMotionController(joint_order, backend.motion_policy, clock=clock,
-                                          actuator=backend, left_only=True)
+                                          actuator=backend, right_only=True, hold_on_ready=True)
         self.session_id = None
         self.sequence = 0
         self.deadline = None
 
     def _evidence(self, sample):
-        if sample is not None:
-            try:
-                return self.backend.interlocks(sample)
-            except Exception:
-                return None
-        return None
+        try:
+            return self.backend.interlocks(sample)
+        except Exception:
+            return None
 
     def _renew(self):
         self.deadline = self.clock() + self.backend.lease_s
@@ -67,7 +65,8 @@ class RealJogSession:
         self._expire()
         if feedback_error:
             self.stop(feedback_error)
-        evidence = self._evidence(sample) if self.session_id is not None else None
+            sample = None
+        evidence = self._evidence(sample) if self.session_id is not None or self.motion.release_pending else None
         self._expire()
         self.motion.tick(sample, evidence)
         if self.motion.state == "FAULT":

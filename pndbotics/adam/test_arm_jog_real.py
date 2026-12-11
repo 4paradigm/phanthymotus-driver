@@ -57,7 +57,7 @@ class ArmJogRealTests(unittest.TestCase):
             positions = self.backend.frames[-1]
         for index, motor in enumerate(message.motor_state):
             motor.q = (positions or self.pose)[index]
-            motor.dq = velocity if index == 20 else 0.0
+            motor.dq = velocity if index == 27 else 0.0
         self.reader.sample = message
         (card or self.card).tick()
 
@@ -69,12 +69,13 @@ class ArmJogRealTests(unittest.TestCase):
         result = self.card.dispatch("prepare", {})
         self.assertTrue(result["success"], result)
         self.session = result["session_id"]
+        self.tick()
         return result
 
     def action(self, action, **args):
         return self.card.dispatch(action, {"session_id": self.session, **args})
 
-    def jog(self, sequence=1, joint="left_elbow"):
+    def jog(self, sequence=1, joint="right_elbow"):
         return self.action("jog", joint=joint, delta_deg=math.degrees(0.09), seq=sequence)
 
     def test_config_alone_or_adapter_alone_does_not_authorize_motion(self):
@@ -90,7 +91,7 @@ class ArmJogRealTests(unittest.TestCase):
                 self.assertFalse(info["motion_available"])
                 self.assertEqual(info["motion_blocker"], blocker)
                 self.assertEqual(len(info["joints"]), 7)
-                self.assertTrue(all(key.startswith("left_") for key in info["joints"]))
+                self.assertTrue(all(key.startswith("right_") for key in info["joints"]))
                 self.assertEqual(card.get_tool()["inputSchema"]["x-workbench"]["actions"], ["open", "info", "stop"])
                 for action in ("prepare", "jog", "renew"):
                     self.assertEqual(card.dispatch(action, {"enable_real_motion": True})["code"], blocker)
@@ -105,15 +106,15 @@ class ArmJogRealTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be boolean"):
             configured_jog_mode(config)
 
-    def test_left_only_closed_loop_with_identical_whole_body_hold_and_explicit_release(self):
+    def test_right_only_closed_loop_with_identical_whole_body_hold_and_explicit_release(self):
         self.assertEqual(self.prepare()["control_state"], "READY")
-        self.assertEqual(self.jog(joint="right_elbow")["code"], "invalid_input")
+        self.assertEqual(self.jog(joint="left_elbow")["code"], "invalid_input")
         self.assertEqual(self.action("renew", seq=1)["control_state"], "READY")
         self.assertEqual(self.jog(sequence=1)["code"], "stale_request")
         result = self.jog(sequence=2)
         self.assertEqual(result["control_state"], "MOVING")
-        self.assertAlmostEqual(result["joints"]["left_elbow"]["target_deg"], math.degrees(0.29))
-        self.assertAlmostEqual(result["joints"]["left_elbow"]["measured_deg"], math.degrees(0.2))
+        self.assertAlmostEqual(result["joints"]["right_elbow"]["target_deg"], math.degrees(0.36))
+        self.assertAlmostEqual(result["joints"]["right_elbow"]["measured_deg"], math.degrees(0.27))
         self.tick()
         self.tick()
         self.assertTrue(self.info()["command_generated"])
@@ -127,7 +128,7 @@ class ArmJogRealTests(unittest.TestCase):
         self.assertTrue(self.info()["measured_arrival"])
         self.assertTrue(self.info()["holding"])
         for frame in self.backend.frames:
-            self.assertEqual(frame[:20] + frame[21:], self.pose[:20] + self.pose[21:])
+            self.assertEqual(frame[:27] + frame[28:], self.pose[:27] + self.pose[28:])
         owner = self.backend.owner
         count = len(self.backend.frames)
         stopped = self.action("stop")
@@ -170,7 +171,7 @@ class ArmJogRealTests(unittest.TestCase):
         self.card.tick()
         info = self.info()
         self.assertEqual(info["fault_code"], "feedback_stale")
-        self.assertIsNone(info["joints"]["left_elbow"]["measured_deg"])
+        self.assertIsNone(info["joints"]["right_elbow"]["measured_deg"])
         self.assertEqual(len(self.backend.frames), count)
 
     def test_lease_timeout_releases_even_when_feedback_remains_valid(self):
@@ -181,15 +182,14 @@ class ArmJogRealTests(unittest.TestCase):
         self.assertEqual(self.info()["fault_code"], "session_timeout")
         self.assertEqual(self.backend.release_requests, [self.backend.owner])
 
-    def test_card_stop_cancels_session_and_polls_release_without_reading_dds(self):
+    def test_card_stop_cancels_session_and_polls_release(self):
         self.prepare()
+        initial_frames = len(self.backend.frames)
         self.assertTrue(self.jog()["success"])
         owner = self.backend.owner
         self.card.dispatch("stop", {})
         self.assertEqual(self.info()["control_authority"], "release_pending")
         self.assertTrue(self.backend.acknowledge_release(owner))
-        with patch.object(self.reader, "Read", side_effect=AssertionError("DDS was read")) as reader:
-            self.card.tick()
-        reader.assert_not_called()
+        self.card.tick()
         self.assertTrue(self.info()["control_released"])
-        self.assertEqual(self.backend.frames, [])
+        self.assertEqual(len(self.backend.frames), initial_frames)

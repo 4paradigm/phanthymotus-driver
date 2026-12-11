@@ -63,6 +63,8 @@
       <dt data-real-feedback hidden>反馈年龄</dt><dd id="feedback-age" data-real-feedback hidden>—</dd>
       <dt id="authority-label" hidden>控制权</dt><dd id="authority" hidden>—</dd>
       <dt id="arrival-label" hidden>到位判定</dt><dd id="arrival" hidden>—</dd>
+      <dt id="approval-label" hidden>现场授权编号</dt><dd id="approval" hidden>—</dd>
+      <dt id="handoff-label" hidden>退出阶段</dt><dd id="handoff" hidden>—</dd>
     </dl>
     <p id="read-only-note" class="hint" hidden>设备故障状态未知，控制权未验证。</p>
     <p id="motion-blocker" class="hint" role="status" hidden></p>
@@ -121,6 +123,8 @@
   const realReasons = {
     ...readOnlyReasons, motion_disabled: '服务端未授权真实运动',
     vendor_adapter_unavailable: '等待经确认的厂商执行器适配',
+    site_authorization_pending: '等待现场负责人授权',
+    initial_hold_pending: '等待初始姿态保持帧',
     interlocks_unverified: '控制联锁证据不可用', motion_not_authorized: '底层未授予运动权限',
     mode_not_allowed: '当前设备模式不允许点动', device_health_unverified: '设备健康未确认',
     body_not_still: '全身未达到接管条件', non_target_motion: '非目标关节异常移动',
@@ -158,29 +162,39 @@
     const motion = canMove();
     const realAvailable = native && connected && status.feedback_fresh;
     $('side-label').hidden = realControl;
-    if (realControl) side.value = 'left';
+    if (realControl) side.value = 'right';
     renderJoints();
     for (const element of dryControls) element.hidden = !dryRun;
     for (const element of motionControls) element.hidden = !motion;
     for (const element of targets) element.hidden = !(dryRun || realControl);
     for (const element of realTelemetry) element.hidden = !native;
-    $('title').textContent = realControl ? 'Adam Pro 左臂点动' : 'Adam Pro 双臂点动调试';
+    $('title').textContent = realControl ? 'Adam Pro 右臂点动' : 'Adam Pro 双臂点动调试';
     $('mode').textContent = dryRun ? '离线模拟 / DRY-RUN'
       : readOnly ? '真机只读 / REAL READ-ONLY'
-        : realControl ? '真机左臂 / REAL CONTROL' : '正在确认反馈模式';
+        : realControl ? '真机右臂 / REAL CONTROL' : '正在确认反馈模式';
     $('read-only-note').hidden = !readOnly;
     $('motion-blocker').hidden = !realControl || motion;
     $('motion-blocker').textContent = '运动已锁定 · ' + (errorText(status?.motion_blocker) || '等待授权');
     for (const id of ['authority-label', 'authority', 'arrival-label', 'arrival']) $(id).hidden = !realControl;
+    for (const id of ['approval-label', 'approval', 'handoff-label', 'handoff']) {
+      $(id).hidden = !realControl || !status.approval_instance;
+    }
+    $('approval').textContent = status?.approval_instance || '—';
+    $('handoff').textContent = ({
+      ramping: '右臂位置增益正在降低', damping: '阻尼发送中，等待现场停流许可',
+      stream_closed: '发布器已关闭，等待现场确认交接', operator_confirmed: '现场负责人已确认交接',
+    })[status?.handoff_state] || '—';
     $('authority').textContent = ({
-      release_pending: '等待设备确认释放', released: '已确认释放', session_active: '会话已接管',
+      release_pending: status?.approval_instance ? '等待现场确认释放' : '等待设备确认释放',
+      released: status?.approval_instance ? '现场已确认释放' : '已确认释放',
+      session_active: status?.approval_instance ? '现场许可有效' : '会话已接管',
     })[status?.control_authority] || '未验证';
     $('arrival').textContent = status?.measured_arrival ? '实测到位'
       : status?.command_generated ? '目标指令已生成，等待实测到位' : '—';
-    prepare.textContent = realControl ? '接管左臂控制' : '获取模拟控制权';
+    prepare.textContent = realControl ? '接管右臂控制' : '获取模拟控制权';
     if (motion && status.step_range_deg) [step.min, step.max] = status.step_range_deg;
     const entry = status?.joints[joint.value];
-    $('state').textContent = status?.control_state || 'IDLE';
+    $('state').textContent = status?.initial_hold_pending ? 'READY · 等待初始保持帧' : status?.control_state || 'IDLE';
     $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
     $('actual').textContent = native && !realAvailable ? '不可用' : angle(entry?.measured_deg);
     $('target').textContent = angle(entry?.target_deg);
@@ -209,6 +223,7 @@
     stop.disabled = !motion || stopping || !token;
     side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
     minus.disabled = plus.disabled = !motion || !connected || Boolean(writeId || stopping) || !token
+      || status?.initial_hold_pending
       || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
   }
 

@@ -16,6 +16,7 @@ from arm_jog_feedback import (
 )
 from arm_jog_motion import arm_indices
 from arm_jog_real import RealJogSession, VendorJogBackend
+from arm_jog_sdk import OfficialArmJogBackend
 
 
 CARD = "adam-keyboard-teleop"
@@ -140,19 +141,23 @@ class ArmJogPlugin:
         self._real = None
         self._real_blocker = None
         if self._mode == REAL_CONTROL:
-            left = {name for name in arm_indices(joint_order) if name.endswith("_Left")}
-            arm_controls = {key: value for key, value in arm_controls.items() if value[1] in left}
-            if len(arm_controls) != len(left) or {value[1] for value in arm_controls.values()} != left:
-                raise ValueError(f"{CARD}: real_control requires all seven left arm joints")
+            right = {name for name in arm_indices(joint_order) if name.endswith("_Right")}
+            arm_controls = {key: value for key, value in arm_controls.items() if value[1] in right}
+            if len(arm_controls) != len(right) or {value[1] for value in arm_controls.values()} != right:
+                raise ValueError(f"{CARD}: real_control requires all seven right arm joints")
             if not config.get("enable_real_motion", False):
                 self._real_blocker = "motion_disabled"
-            elif vendor_backend is None:
-                self._real_blocker = "vendor_adapter_unavailable"
             else:
-                self._real = RealJogSession(
-                    joint_order, {key: value[1] for key, value in arm_controls.items()},
-                    vendor_backend, clock=clock,
-                )
+                sdk_config = config.get("official_sdk")
+                if vendor_backend is None and sdk_config is not None:
+                    vendor_backend = OfficialArmJogBackend(sdk_config, joint_order, clock=clock)
+                if vendor_backend is None:
+                    self._real_blocker = "vendor_adapter_unavailable"
+                else:
+                    self._real = RealJogSession(
+                        joint_order, {key: value[1] for key, value in arm_controls.items()},
+                        vendor_backend, clock=clock,
+                    )
         self._joints = {
             key: (label, joint_order.index(name), math.radians(lo), math.radians(hi))
             for key, (label, name, lo, hi) in arm_controls.items()
@@ -188,7 +193,7 @@ class ArmJogPlugin:
 
     def get_tool(self):
         actions = ACTIONS if self._mode == DRY_RUN else REAL_ACTIONS if self._real else READ_ONLY_ACTIONS
-        title = "Adam Pro 左臂点动" if self._mode == REAL_CONTROL else TITLE
+        title = "Adam Pro 右臂点动" if self._mode == REAL_CONTROL else TITLE
         description = {DRY_RUN: "Dry-run", REAL_READ_ONLY: "Real read-only", REAL_CONTROL: "Real control"}[self._mode]
         return {
             "name": CARD, "type": "actuator",
@@ -236,9 +241,10 @@ class ArmJogPlugin:
                 if self._state == "STOPPING":
                     self._state = "IDLE"
                 if self._real is not None:
-                    self._real.stop()
-            if self._real is not None:
-                self._finish_real_shutdown()
+                    self._real.stop("driver_stopped")
+                    backend = self._real.backend
+                    if isinstance(backend, OfficialArmJogBackend) and not backend.shutdown():
+                        self._real.motion.mark_release_timeout()
             self._shutdown.set()
             if self._thread is not None:
                 self._thread.join()
@@ -252,19 +258,6 @@ class ArmJogPlugin:
             self.tick()
             if self._real is not None:
                 wait = max(0.0, period - (self._clock() - started))
-
-    def _finish_real_shutdown(self):
-        deadline = time.monotonic() + self._real.motion.policy.release_timeout_s
-        while True:
-            with self._lock:
-                self._real.tick(None)
-                if not self._real.motion.waiting_for_release:
-                    return
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    self._real.motion.mark_release_timeout()
-                    return
-            time.sleep(min(self._real.period_s, left))
 
     def _release(self):
         if self._owner is not None:
@@ -321,7 +314,8 @@ class ArmJogPlugin:
 
     def _read_lowstate(self):
         with self._lock:
-            if not self._enabled:
+            polling_release = self._real is not None and self._real.motion.release_pending
+            if not self._enabled and not polling_release:
                 if self._real is not None:
                     self._real.tick(None)
                 return
@@ -334,7 +328,8 @@ class ArmJogPlugin:
             sample = None
             error = str(exc)
         with self._lock:
-            if epoch != self._read_epoch or not self._enabled:
+            polling_release = self._real is not None and self._real.motion.release_pending
+            if epoch != self._read_epoch or (not self._enabled and not polling_release):
                 return
             if error:
                 self._real_feedback_error = error
@@ -344,7 +339,7 @@ class ArmJogPlugin:
                 self._feedback = sample
                 self._real_feedback_error = None
             if self._real is not None:
-                self._real.tick(self._feedback, self._native_feedback_problem(self._clock()))
+                self._real.tick(self._feedback, self._native_feedback_problem(self._clock(), polling_release))
 
     def _check_session(self, now):
         if self._owner is None:
@@ -393,8 +388,8 @@ class ArmJogPlugin:
         move.command = command
         move.feedback_sequence = sample.sequence
 
-    def _native_feedback_problem(self, now):
-        if not self._enabled:
+    def _native_feedback_problem(self, now, polling_release=False):
+        if not self._enabled and not polling_release:
             return "feedback_stopped"
         if self._real_feedback_error:
             return self._real_feedback_error
@@ -470,9 +465,19 @@ class ArmJogPlugin:
                               "released" if motion.released else "session_active" if motion.owner else "unverified",
             command_generated=motion.command_generated, measured_arrival=motion.measured_arrival,
             holding=motion.state == "HOLDING", control_released=motion.released,
+            initial_hold_pending=motion.state == "READY" and motion.initial_hold_pending,
             step_range_deg=[0, math.degrees(motion.policy.max_step_rad)],
             renew_after_ms=self._real.backend.lease_s * 1000 / 3,
         )
+        if isinstance(self._real.backend, OfficialArmJogBackend):
+            backend = self._real.backend
+            authorized = backend.authorized
+            status.update(
+                motion_available=authorized,
+                motion_blocker=None if authorized else "site_authorization_pending",
+                approval_instance=backend.approval_instance, handoff_state=backend.handoff_state,
+                release_confirmation_source="site_operator",
+            )
         if motion.plan and motion.owner and not motion.release_pending:
             for joint in status["joints"].values():
                 if joint["index"] == motion.plan.index:
@@ -543,6 +548,9 @@ class ArmJogPlugin:
             return self._status(now)
         if self._real is None:
             return self._reject(self._real_blocker)
+        if (action == "prepare" and isinstance(self._real.backend, OfficialArmJogBackend)
+                and not self._real.backend.authorized):
+            return self._reject("site_authorization_pending")
         if not self._enabled and action != "stop":
             return self._reject("feedback_stopped")
         error = self._real.dispatch(action, args, self._feedback, self._native_feedback_problem(now))

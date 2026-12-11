@@ -262,6 +262,10 @@ def main():
 
     # DDS init (pnd_sdk_python) — MUST be before rclpy.init() to avoid CycloneDDS/FastDDS conflict
     dds_domain_id = int(cfg.get("dds_domain_id", 0))
+    if (jog_cfg.get("enabled") and jog_cfg.get("mode") == "real_control"
+            and jog_cfg.get("enable_real_motion") and jog_cfg.get("official_sdk") is not None
+            and (dds_domain_id != 1 or network_iface != "eno1")):
+        raise ValueError("site SDK jog requires DDS Domain 1 and eno1")
     try:
         from pndbotics_sdk_py.core.channel import ChannelFactoryInitialize
         if network_iface:

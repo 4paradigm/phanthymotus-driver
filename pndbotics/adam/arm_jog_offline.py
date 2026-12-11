@@ -33,7 +33,7 @@ class RecordingJogActuator:
         self.frames.append(positions)
         return True
 
-    def release(self, owner):
+    def release(self, owner, *, fault=None):
         self.release_requests.append(owner)
         if self.fail_release:
             raise RuntimeError("fixture release request failed")
