@@ -239,6 +239,36 @@ class SessionTest(unittest.TestCase):
         session.step()
         self.assertTrue(session.engaged)
 
+    def test_double_grip_captures_the_baseline_when_live_has_none(self):
+        from kuavo_teleop.offline import sample, VirtualClock
+        clock = VirtualClock()
+        captures = {'n': 0}
+
+        def provider():
+            captures['n'] += 1
+            return {'model': PreviewModel(), 'arms': {s: [0.] * 7 for s in SIDES},
+                    'head': [0., 0.]}
+
+        session = PreviewSession(clock=clock, clock_id="offline-demo", require_chord=False)
+        session.baseline_provider = provider
+        session.start("/teleop/command")
+        seq = 0
+
+        def send(grip=0.):
+            nonlocal seq
+            seq += 1
+            clock.now += 33_000_000
+            frame = sample(seq, clock.now, grip=grip)
+            frame["received_monotonic_ns"] = clock.now
+            return session.receive(frame)
+
+        send()
+        send(grip=1.)
+        session.step()
+        self.assertEqual(captures['n'], 1)
+        self.assertTrue(session.engaged)
+        self.assertIsNotNone(session.anchor)
+
     def test_slow_frames_do_not_clear_the_release_edge(self):
         self.engage()
         self.send(grip=0.)

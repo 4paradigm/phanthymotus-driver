@@ -251,6 +251,16 @@ class PreviewSession:
                                    ("head_reference", "left", "right"))
                     self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
                 return
+            if (self.anchor is None and self.baseline_provider is not None
+                    and all(self.latest[s]["grip"] >= .5 for s in SIDES)):
+                # Live with no baseline yet: a double grip is the operator's
+                # explicit request to connect, so capture and anchor here. This
+                # is what makes the card usable by one person wearing a headset.
+                try:
+                    self._confirm(self.latest)
+                except (ValueError, RuntimeError) as exc:
+                    self._hold("baseline_capture_failed:" + str(exc))
+                    return
             if self.anchor is None or self._button is not None:
                 return
             if self._must_release_buttons and self.require_chord:
