@@ -9,11 +9,11 @@ import os
 import glob
 import ssl
 import urllib.request
+from dataclasses import dataclass
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from modbus_client import (JOINT_COUNT, L20LiteModbusClient,
-                           ModbusResponseTimeout, _bytes, _remaining_time)
+from modbus_client import JOINT_COUNT, L20LiteModbusClient, ModbusResponseTimeout, _bytes, _remaining_time
 
 JOINT_NAMES = [
     "thumb_root", "thumb_sway", "index_root", "middle_root", "ring_root",
@@ -47,44 +47,68 @@ def _named(values: list[int]) -> dict[str, int]:
 
 
 def confirm_motion_ok(args: dict) -> bool:
-    """Only a boolean True confirms motion; strings/numbers fail closed."""
+    """Only boolean True confirms motion; strings/numbers fail closed."""
     return args.get("confirm_motion") is True
 
 
-class L20LiteConnection:
-    """Open the serial device on first use, never on server startup."""
+@dataclass
+class _SerialPort:
+    path: str
+    client: L20LiteModbusClient
+    users: int = 0
+    retired: bool = False
 
-    def __init__(self, config: dict):
+
+class L20LiteConnection:
+    """Open on first use and share one serial descriptor per physical port."""
+
+    def __init__(self, config: dict, *, ports: dict[str, _SerialPort] | None = None,
+                 port_lock: threading.RLock | None = None):
         self.port = str(config.get("serial_port", "/dev/ttyUSB0"))
         self.side = str(config.get("side", "right")).lower()
         if self.side not in ("right", "left"):
             raise ValueError("side must be right or left")
         self.baudrate = int(config.get("baudrate", 115200))
         self.timeout_s = float(config.get("response_timeout_s", 0.5))
-        self._client: L20LiteModbusClient | None = None
-        self._lock = threading.Lock()
+        self._ports = ports if ports is not None else {}
+        self._lock = port_lock if port_lock is not None else threading.RLock()
+        self._serial_port: _SerialPort | None = None
+        self._target: L20LiteModbusClient | None = None
+
+    @property
+    def _client(self) -> L20LiteModbusClient | None:
+        return self._target
 
     def get(self, side: str | None = None) -> L20LiteModbusClient:
         target_side = side or self.side
         if target_side not in ("left", "right"):
             raise ValueError("side must be left or right")
         with self._lock:
-            if self._client is not None and self._client.side != target_side:
-                self._client.close()
-                self._client = None
-            if self._client is None:
-                self._client = L20LiteModbusClient(
-                    self.port, target_side, baudrate=self.baudrate,
-                    timeout_s=self.timeout_s,
-                )
-            return self._client
+            # Existing holders can finish using the port. A new request
+            # renews a retired connection after its holders release it.
+            if self._serial_port is not None and self._serial_port.retired:
+                self.close()
+            if self._client is not None and self._client.side == target_side:
+                return self._client
+            if self._serial_port is None:
+                path = os.path.realpath(self.port)
+                shared = self._ports.get(path)
+                if shared is not None and shared.retired:
+                    raise OSError(f"RS485 port {path} is waiting for existing connections to release")
+                if shared is None:
+                    client = L20LiteModbusClient(
+                        self.port, target_side, baudrate=self.baudrate, timeout_s=self.timeout_s,
+                    )
+                    shared = self._ports[path] = _SerialPort(path, client)
+                shared.users += 1
+                self._serial_port = shared
+            self._target = self._serial_port.client.for_side(target_side)
+            return self._target
 
     def detect_sides(self, *, deadline: float | None = None) -> list[str]:
         """Probe only the two known slave IDs using read-only position frames."""
         with self._lock:
-            client = self._client
-        if client is None:
-            client = self.get()
+            client = self.get(self._client.side if self._client is not None else None)
         found = []
         try:
             for side in ("right", "left"):
@@ -95,21 +119,39 @@ class L20LiteConnection:
                         _remaining_time(deadline)
                     continue
                 found.append(side)
+        except TimeoutError:
+            # An expired poll cannot determine whether the adapter is stale.
+            raise
         except Exception:
             # A bad frame or disconnected adapter is not evidence of absence.
-            self.close()
+            self.invalidate()
             raise
         if not found:
             # A USB adapter may have been unplugged and reinserted at this path.
             # Do not keep a stale file descriptor across the next probe.
-            self.close()
+            self.invalidate()
         return found
+
+    def _close_port(self, port: _SerialPort) -> None:
+        if self._ports.get(port.path) is port:
+            del self._ports[port.path]
+        port.client.close()
+
+    def invalidate(self) -> None:
+        with self._lock:
+            if self._serial_port is not None:
+                # Reserve the path until the last existing holder releases it.
+                self._serial_port.retired = True
+            self.close()
 
     def close(self) -> None:
         with self._lock:
-            client, self._client = self._client, None
-        if client is not None:
-            client.close()
+            port, self._serial_port = self._serial_port, None
+            self._target = None
+            if port is not None:
+                port.users -= 1
+                if port.users == 0:
+                    self._close_port(port)
 
 
 class HandPlugin:
@@ -522,13 +564,10 @@ def build_plugins(config: dict, _namespace: str, _ros2) -> list:
     gesture_config = config.get("plugins", {}).get("hand_gesture", {})
     if gesture_config.get("enabled", False):
         from gesture_device import GesturePlugin
-        gesture = GesturePlugin(hand, gesture_config)
-        plugins.append(gesture)
+        gesture = GesturePlugin(hand, gesture_config); plugins.append(gesture)
     follow_config = config.get("plugins", {}).get("servo", {})
     if follow_config.get("enabled", False):
         from visual_follow import VisualFollowPlugin
-        # gesture is constructed first: pass it so the stream card can refuse
-        # to start during an in-flight call-shaped motion (and vice versa).
         plugins.append(VisualFollowPlugin(hand, follow_config, _ros2, gesture))
     tactile_config = config.get("plugins", {}).get("hand_tactile", {})
     if tactile_config.get("enabled", False):
@@ -550,22 +589,23 @@ class MultiHandPlugin:
         # Serial discovery and motion never overlap. Two cards may be queued,
         # but no second controller may open/probe a moving RS-485 port.
         self._bus_lock = threading.RLock()
+        self._serial_ports: dict[str, _SerialPort] = {}
+        self._serial_port_lock = threading.RLock()
         self._command_lock = threading.RLock()
         self._servo = self._gesture = None
-        # Tactile polls reuse a confirmed port; a missing port is retried at
-        # most once per 2 s so discovery does not run at poll_hz.
+        self._external_connection_providers: list = []
         self._tactile_ports: dict[str, str] = {}
         self._tactile_retry_at: dict[str, float] = {}
         self._bindings: dict[str, str] = {}
         self._controllers: dict[str, HandPlugin] = {}
         self._stopped_instances: set[str] = set()
         self._legacy_owner: str | None = None
-        # External cards (e.g. visual-follow servo) own their own
-        # L20LiteConnection. Discovery must see them so it never opens a
-        # second descriptor on the same RS-485 TTY to probe it.
-        self._external_connection_providers: list = []
-        self._legacy = HandPlugin(L20LiteConnection(config), hand_config,
+        self._legacy = HandPlugin(self._connection(), hand_config,
                                   motion_lock=self._bus_lock)
+
+    def _connection(self, **overrides) -> L20LiteConnection:
+        return L20LiteConnection({**self.config, **overrides}, ports=self._serial_ports,
+                                 port_lock=self._serial_port_lock)
 
     def get_tool(self) -> dict:
         definition = self._legacy.get_tool()
@@ -615,28 +655,6 @@ class MultiHandPlugin:
                 ports.append(path)
         return ports
 
-    def register_external_connections(self, provider) -> None:
-        """Register a callable returning live connections owned by another card."""
-        with self._bus_lock:
-            if provider not in self._external_connection_providers:
-                self._external_connection_providers.append(provider)
-
-    def unregister_external_connections(self, provider) -> None:
-        with self._bus_lock:
-            if provider in self._external_connection_providers:
-                self._external_connection_providers.remove(provider)
-
-    def _all_open_connections(self) -> list:
-        """Every live connection on this bus, including externally owned ones."""
-        owned = [c.connection for c in [self._legacy, *self._controllers.values()]
-                 if c.connection is not None]
-        for provider in list(self._external_connection_providers):
-            try:
-                owned.extend(provider())
-            except Exception:        # noqa: BLE001 -- a dead card must not block discovery
-                pass
-        return [c for c in owned if getattr(c, "_client", None) is not None]
-
     def _discover(self, *, deadline: float | None = None) -> dict[str, str]:
         """Read only: side -> serial path. Duplicate side is never guessed."""
         with self._bus_lock:
@@ -644,10 +662,9 @@ class MultiHandPlugin:
             for port in self._ports():
                 if deadline is not None:
                     _remaining_time(deadline)
-                existing = next((connection for connection in
-                                 self._all_open_connections()
+                existing = next((connection for connection in self._all_open_connections()
                                  if os.path.realpath(connection.port) == port), None)
-                connection = existing or L20LiteConnection({**self.config, "serial_port": port})
+                connection = existing or self._connection(serial_port=port)
                 try:
                     sides = connection.detect_sides(deadline=deadline)
                 except (OSError, TimeoutError):
@@ -674,7 +691,7 @@ class MultiHandPlugin:
                 # The old path may now point at a different device. Do not
                 # write even zero torque through an unverified stale port.
                 controller.connection.close()
-            connection = L20LiteConnection({**self.config, "side": side, "serial_port": port})
+            connection = self._connection(side=side, serial_port=port)
             single_config = {**self.hand_config, "auto_detect_gestures": False}
             controller = HandPlugin(connection, single_config, motion_lock=self._bus_lock)
             self._controllers[instance_id] = controller
@@ -698,7 +715,6 @@ class MultiHandPlugin:
             missing = f"{'左手' if side == 'left' else '右手'}未连接"
             if time.monotonic() < self._tactile_retry_at.get(side, 0.0):
                 raise ValueError(missing)
-            # Discovery probes every port; never let it overlap a motion.
             self._acquire_bus(deadline)
             try:
                 port = self._discover(deadline=deadline).get(side)
@@ -706,12 +722,11 @@ class MultiHandPlugin:
             finally:
                 self._bus_lock.release()
             if port is None:
+                # Discovery probes every port; do not repeat it at poll_hz.
                 self._tactile_retry_at[side] = time.monotonic() + 2.0
                 raise ValueError(missing)
             self._tactile_ports[side] = port
-        # The board-specific controller owns its own descriptor; a tactile
-        # read uses a dedicated one so stop()/rebind of a card cannot close it.
-        connection = L20LiteConnection({**self.config, "side": side, "serial_port": port})
+        connection = self._connection(side=side, serial_port=port)
         results: dict = {}
         try:
             for finger in fingers:
@@ -728,7 +743,7 @@ class MultiHandPlugin:
                 except (TimeoutError, ValueError, RuntimeError) as exc:
                     results[finger] = exc
                 except OSError:
-                    connection.close()
+                    connection.invalidate()
                     raise
                 finally:
                     self._bus_lock.release()
@@ -739,7 +754,7 @@ class MultiHandPlugin:
             raise
         finally:
             connection.close()
-        if (results and all(isinstance(value, Exception) for value in results.values())
+        if (all(isinstance(value, Exception) for value in results.values())
                 and any(isinstance(value, (ModbusResponseTimeout, ValueError, RuntimeError))
                         for value in results.values())):
             # No valid reply confirmed this port. An exhausted round budget
@@ -758,6 +773,21 @@ class MultiHandPlugin:
     def is_moving(self) -> bool:
         return (self._legacy._active is not None or any(c._active is not None for c in self._controllers.values())
                 or (self._gesture is not None and self._gesture.is_moving()))
+
+    def register_external_connections(self, provider) -> None:
+        with self._bus_lock:
+            if provider not in self._external_connection_providers: self._external_connection_providers.append(provider)
+
+    def unregister_external_connections(self, provider) -> None:
+        with self._bus_lock:
+            if provider in self._external_connection_providers: self._external_connection_providers.remove(provider)
+
+    def _all_open_connections(self) -> list:
+        owned = [c.connection for c in [self._legacy, *self._controllers.values()] if c.connection is not None]
+        for provider in list(self._external_connection_providers):
+            try: owned.extend(provider())
+            except Exception: pass
+        return [c for c in owned if getattr(c, "_client", None) is not None]
 
     def _dispatch(self, action: str, args: dict) -> dict | None:
         instance_id = args.get("instance_id") or ""
