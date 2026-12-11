@@ -7,6 +7,8 @@ import json
 import threading
 import time
 
+import joints_spec
+
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -26,6 +28,11 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        joints_cfg = config.get("plugins", {}).get("joints", {})
+        self.expected_joints = joints_spec.validate_expected_count(
+            joints_cfg.get("expected_joints", joints_spec.JOINT_COUNT)
+        )
+        self.flat_stream_keys = {"joints"}
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
@@ -81,19 +88,24 @@ class M20Nodes:
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            flatter = None
+            if key == "joints":
+                flatter = lambda message, count=self.expected_joints: joints_spec.flatten_joints(message, expected_count=count)
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
-                self._callback(key, pub, as_json=as_json, string_type=String),
+                self._callback(key, pub, as_json=as_json, string_type=String, flatter=flatter),
                 depth,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
-    def _callback(self, key, publisher, *, as_json=False, string_type=None):
+    def _callback(self, key, publisher, *, as_json=False, string_type=None, flatter=None):
         def callback(msg):
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
+            elif flatter is not None:
+                value = flatter(msg)
             else:
                 value = jsonable(msg)
             if as_json:
@@ -331,7 +343,11 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        flat_keys = getattr(self.nodes, "flat_stream_keys", set())
+        result.extend(
+            tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}])
+            for key, item in self.nodes.streams.items() if key not in flat_keys
+        )
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -374,6 +390,41 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+
+
+class M20JointsPlugin:
+    """独立关节卡：读 /JOINTS_DATA 的 16 关节扁平样本。"""
+
+    def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self):
+        stream = self.nodes.streams["joints"]
+        return [{"topic": stream["topic"], "format": "data/json"}]
+
+    def get_tool(self):
+        return tool(
+            "joints", "sensor",
+            "山猫 M20 16 关节反馈：位置、速度、力矩、电机与驱动温度（joint_00_* 顶层标量）；"
+            "ready 表示全部关节有效。收不到 /JOINTS_DATA 时各字段为 null，不控制关节",
+            topic_out=self._topic_out(),
+        )
+
+    def start(self): return {"state": "running"}
+    def stop(self): return {"state": "idle"}
+
+    def dispatch(self, action, args):
+        if action == "start": return {"state": "running"}
+        if action == "stop": return {"state": "idle"}
+        # 未知 action 返回 None（运行时据此报 Unknown tool），不要静默当成功读取。
+        if action not in ("info", "read", "get", "joints"): return None
+        with self.nodes.lock:
+            payload = dict(self.nodes.values.get("joints", {}))
+        if not payload:
+            # 首帧之前没有缓存：返回 joint_count=0 / usable_joints=0 / ready=false
+            # 的不可用样本，让消费端能区分「还没收到 /JOINTS_DATA」与「响应损坏」。
+            payload = joints_spec.flatten_joints(
+                None, expected_count=getattr(self.nodes, "expected_joints", joints_spec.JOINT_COUNT))
+        return {**payload, "state": "running", "topic_out": self._topic_out()}
 
 
 class M20MotionPlugin:
@@ -549,5 +600,11 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("joints", {}).get("enabled", False):
+        plugins.append(M20JointsPlugin(nodes))
+        print("[bundle] M20JointsPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20JointsPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
