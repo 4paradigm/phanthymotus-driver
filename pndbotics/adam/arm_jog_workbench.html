@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adam Pro 双臂点动调试</title>
+<style>
+  :root { font: 15px system-ui, sans-serif; color: #18283a; background: #edf2f7; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  [hidden] { display: none !important; }
+  main { max-width: 54rem; margin: auto; padding: clamp(1rem, 3vw, 2rem); }
+  header, .row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+  header { justify-content: space-between; margin-bottom: 1rem; }
+  h1 { font-size: 1.5rem; margin: 0; }
+  strong { background: #fce9be; color: #664100; padding: .35rem .65rem; border-radius: .35rem; }
+  section { padding: 1rem; border: 1px solid #cbd7e5; background: white; border-radius: .6rem; margin-bottom: .75rem; }
+  label { display: grid; gap: .3rem; }
+  button, input, select { font: inherit; color: inherit; background: white; padding: .5rem .7rem; border: 1px solid #afbfce; border-radius: .35rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #1958a6; outline-offset: 2px; }
+  #prepare { background: #1557a3; border-color: #1557a3; color: white; }
+  #stop { color: #a12323; border-color: #cf8e8e; }
+  #step { width: 6rem; }
+  .controls { margin-top: .85rem; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: 0; }
+  dt, .hint { color: #54657a; }
+  dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .hint { margin: .7rem 0 0; font-size: .9rem; }
+</style>
+<main>
+  <header><h1 id="title">Adam Pro 双臂点动调试</h1><strong id="mode">正在确认反馈模式</strong></header>
+  <section aria-label="关节点动">
+    <div class="row">
+      <label id="side-label">手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
+      <label>关节<select id="joint"></select></label>
+      <label data-motion hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1" required></label>
+    </div>
+    <div class="row controls" data-motion hidden>
+      <button id="minus" type="button" disabled>− 负向点动</button>
+      <button id="plus" type="button" disabled>+ 正向点动</button>
+    </div>
+    <p class="hint" data-dry-run hidden>每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
+  </section>
+  <section class="row" aria-label="控制会话" data-motion hidden>
+    <button id="prepare" type="button" disabled>获取模拟控制权</button>
+    <button id="stop" type="button" disabled>停止并退出</button>
+    <button id="clear_fault" type="button" data-dry-run hidden disabled>清除模拟故障</button>
+  </section>
+  <section aria-label="关节反馈">
+    <dl>
+      <dt>控制状态</dt><dd id="state">IDLE</dd>
+      <dt id="actual-label">关节角度</dt><dd id="actual">—</dd>
+      <dt data-target hidden>目标角度</dt><dd id="target" data-target hidden>—</dd>
+      <dt id="limits-label">关节索引</dt><dd id="limits">—</dd>
+      <dt id="timestamp-label">反馈更新时间</dt><dd id="timestamp">—</dd>
+      <dt>通信</dt><dd id="connection">等待工作台连接</dd>
+      <dt>故障或停止原因</dt><dd id="fault" role="status">—</dd>
+      <dt data-real-feedback hidden>DDS 原始状态</dt><dd id="raw-state" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>实测速度</dt><dd id="velocity" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>实测加速度</dt><dd id="acceleration" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>估计力矩</dt><dd id="torque" data-real-feedback hidden>—</dd>
+      <dt data-real-feedback hidden>反馈年龄</dt><dd id="feedback-age" data-real-feedback hidden>—</dd>
+      <dt id="authority-label" hidden>控制权</dt><dd id="authority" hidden>—</dd>
+      <dt id="arrival-label" hidden>到位判定</dt><dd id="arrival" hidden>—</dd>
+      <dt id="approval-label" hidden>现场授权编号</dt><dd id="approval" hidden>—</dd>
+      <dt id="handoff-label" hidden>退出阶段</dt><dd id="handoff" hidden>—</dd>
+    </dl>
+    <p id="read-only-note" class="hint" hidden>设备故障状态未知，控制权未验证。</p>
+    <p id="motion-blocker" class="hint" role="status" hidden></p>
+  </section>
+  <section aria-label="离线运动后端诊断">
+    <details>
+      <summary>离线运动后端诊断</summary>
+      <p class="hint">读取本地测试报告。以下数据来自离线替身。</p>
+      <div class="row controls">
+        <label>测试报告<input id="diagnostic-file" type="file" accept=".json,application/json"></label>
+        <label id="diagnostic-selection" hidden>执行阶段<select id="diagnostic-step"></select></label>
+      </div>
+      <p id="diagnostic-status" class="hint" role="status">未载入报告</p>
+      <dl id="diagnostic-result" hidden>
+        <dt>阶段与控制授权</dt><dd id="diagnostic-state"></dd>
+        <dt>指令、到位、保持、释放</dt><dd id="diagnostic-milestones"></dd>
+        <dt>关节与角度</dt><dd id="diagnostic-position"></dd>
+        <dt>速度、力矩、反馈年龄</dt><dd id="diagnostic-feedback"></dd>
+        <dt>非目标关节异常</dt><dd id="diagnostic-anomalies"></dd>
+        <dt>故障及反报码</dt><dd id="diagnostic-fault"></dd>
+      </dl>
+    </details>
+  </section>
+</main>
+<script>
+(() => {
+  'use strict';
+  const PROTOCOL = 'motus.workbench/1';
+  const $ = id => document.getElementById(id);
+  const number = (value, unit, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+  const angle = value => number(value, '°', 2);
+  const side = $('side'), joint = $('joint'), step = $('step');
+  const prepare = $('prepare'), stop = $('stop'), clearFault = $('clear_fault');
+  const minus = $('minus'), plus = $('plus');
+  const dryControls = document.querySelectorAll('[data-dry-run]');
+  const motionControls = document.querySelectorAll('[data-motion]');
+  const targets = document.querySelectorAll('[data-target]');
+  const realTelemetry = document.querySelectorAll('[data-real-feedback]');
+  const readOnlyReasons = {
+    dds_unavailable: '未建立 LowState 订阅', feedback_missing: '未收到有效 LowState',
+    feedback_invalid: 'LowState 帧不完整或字段无效', feedback_stale: 'LowState 已过期',
+    feedback_read_failed: 'LowState 读取失败', feedback_stopped: '已停止读取',
+  };
+  const reasons = {
+    feedback_missing: '缺少模拟反馈', feedback_invalid: '模拟反馈不完整',
+    feedback_stale: '模拟反馈已过期', encoder_fault: '模拟编码器故障',
+    actuator_fault: '模拟执行器故障', mode_not_ready: '模拟控制模式未就绪',
+    tracking_error: '模拟反馈偏离指令', motion_timeout: '未收到到位反馈',
+    write_failed: 'Mock 发布失败', authority_lost: '模拟控制权已丢失',
+    resource_busy: '模拟全身控制资源已被占用', invalid_session: '会话已失效',
+    joint_limit: '请求超出模拟关节限位', step_out_of_range: '步长超出允许范围',
+    not_idle: '卡片尚未准备好或已被占用', not_ready: '当前状态不允许点动',
+    session_timeout: '会话已超时', operator_stop: '操作者已停止',
+    card_stopped: '画布已停止', measured_target_reached: '模拟反馈确认到位',
+  };
+  const realReasons = {
+    ...readOnlyReasons, motion_disabled: '服务端未授权真实运动',
+    vendor_adapter_unavailable: '等待经确认的厂商执行器适配',
+    site_authorization_pending: '等待现场负责人授权',
+    initial_hold_pending: '等待初始姿态保持帧',
+    interlocks_unverified: '控制联锁证据不可用', motion_not_authorized: '底层未授予运动权限',
+    mode_not_allowed: '当前设备模式不允许点动', device_health_unverified: '设备健康未确认',
+    body_not_still: '全身未达到接管条件', non_target_motion: '非目标关节异常移动',
+    feedback_before_release: '等待释放确认后的新反馈', feedback_replayed: '等待新反馈',
+    target_tracking_error: '目标关节偏离指令', target_hold_lost: '姿态保持失效',
+    session_timeout: '会话已超时', motion_timeout: '未收到到位反馈',
+    authority_lost: '设备控制权已丢失', authority_unavailable: '设备控制权查询失败',
+    release_unconfirmed: '未在期限内确认释放', write_failed: '运动接口写入失败',
+    invalid_session: '会话已失效', joint_limit: '超出已批准的关节限位', invalid_step: '步长无效',
+  };
+  const canMove = () => status?.mode === 'dry_run'
+    || (status?.mode === 'real_control' && status.motion_available === true);
+  const errorText = code => (status?.mode === 'dry_run' ? reasons : realReasons)[code] || code;
+  const pending = new Map();
+  let port, status, token, writeId;
+  let id = 0, seq = 0, revision = 0, nextRenew = 0;
+  let error = '', connected = false, polling = false, stopping = false;
+  let generation = 0;
+
+  function renderJoints() {
+    const choices = Object.entries(status?.joints || {})
+      .filter(([key]) => key.startsWith(side.value + '_'))
+      .sort((a, b) => a[1].index - b[1].index);
+    if (choices.map(([key]) => key).join() === Array.from(joint.options, option => option.value).join()) return;
+    const axis = joint.value.replace(/^(left|right)_/, '') || 'elbow';
+    joint.replaceChildren(...choices.map(([key, entry]) => new Option(entry.label, key)));
+    if (choices.some(([key]) => key === side.value + '_' + axis)) joint.value = side.value + '_' + axis;
+  }
+
+  function render() {
+    const dryRun = status?.mode === 'dry_run';
+    const readOnly = status?.mode === 'real_read_only';
+    const realControl = status?.mode === 'real_control';
+    const native = readOnly || realControl;
+    const motion = canMove();
+    const realAvailable = native && connected && status.feedback_fresh;
+    $('side-label').hidden = realControl;
+    if (realControl) side.value = 'right';
+    renderJoints();
+    for (const element of dryControls) element.hidden = !dryRun;
+    for (const element of motionControls) element.hidden = !motion;
+    for (const element of targets) element.hidden = !(dryRun || realControl);
+    for (const element of realTelemetry) element.hidden = !native;
+    $('title').textContent = realControl ? 'Adam Pro 右臂点动' : 'Adam Pro 双臂点动调试';
+    $('mode').textContent = dryRun ? '离线模拟 / DRY-RUN'
+      : readOnly ? '真机只读 / REAL READ-ONLY'
+        : realControl ? '真机右臂 / REAL CONTROL' : '正在确认反馈模式';
+    $('read-only-note').hidden = !readOnly;
+    $('motion-blocker').hidden = !realControl || motion;
+    $('motion-blocker').textContent = '运动已锁定 · ' + (errorText(status?.motion_blocker) || '等待授权');
+    for (const id of ['authority-label', 'authority', 'arrival-label', 'arrival']) $(id).hidden = !realControl;
+    for (const id of ['approval-label', 'approval', 'handoff-label', 'handoff']) {
+      $(id).hidden = !realControl || !status.approval_instance;
+    }
+    $('approval').textContent = status?.approval_instance || '—';
+    $('handoff').textContent = ({
+      ramping: '右臂位置增益正在降低', damping: '阻尼发送中，等待现场停流许可',
+      stream_closed: '发布器已关闭，等待现场确认交接', operator_confirmed: '现场负责人已确认交接',
+    })[status?.handoff_state] || '—';
+    $('authority').textContent = ({
+      release_pending: status?.approval_instance ? '等待现场确认释放' : '等待设备确认释放',
+      released: status?.approval_instance ? '现场已确认释放' : '已确认释放',
+      session_active: status?.approval_instance ? '现场许可有效' : '会话已接管',
+    })[status?.control_authority] || '未验证';
+    $('arrival').textContent = status?.measured_arrival ? '实测到位'
+      : status?.command_generated ? '目标指令已生成，等待实测到位' : '—';
+    prepare.textContent = realControl ? '接管右臂控制' : '获取模拟控制权';
+    if (motion && status.step_range_deg) [step.min, step.max] = status.step_range_deg;
+    const entry = status?.joints[joint.value];
+    $('state').textContent = status?.initial_hold_pending ? 'READY · 等待初始保持帧' : status?.control_state || 'IDLE';
+    $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
+    $('actual').textContent = native && !realAvailable ? '不可用' : angle(entry?.measured_deg);
+    $('target').textContent = angle(entry?.target_deg);
+    $('limits-label').textContent = dryRun ? '关节索引及模拟限位' : '关节索引';
+    const index = entry ? '#' + entry.index : '—';
+    $('limits').textContent = entry && dryRun ? index + ' · ' + entry.dry_run_limits_deg.join('° 至 ') + '°' : index;
+    $('timestamp-label').textContent = native ? '主机接收时间' : '反馈更新时间';
+    $('timestamp').textContent = status?.feedback_timestamp_ms
+      ? new Date(status.feedback_timestamp_ms).toLocaleTimeString()
+        + (status.feedback_fresh && connected ? ' · 新鲜' : ' · 无效')
+      : '—';
+    $('raw-state').textContent = realAvailable && entry
+      ? `rt/lowstate · tick ${status.lowstate_tick} · mode_pr ${status.lowstate_mode_pr} · 电机 mode ${entry.motor_mode} · state ${entry.motor_state}`
+      : '不可用';
+    $('velocity').textContent = realAvailable ? number(entry?.dq_rad_s, ' rad/s') : '不可用';
+    $('acceleration').textContent = realAvailable ? number(entry?.ddq_rad_s2, ' rad/s²') : '不可用';
+    $('torque').textContent = realAvailable ? number(entry?.tau_est_nm, ' N·m') : '不可用';
+    $('feedback-age').textContent = connected ? number(status?.feedback_age_ms, ' ms', 1) : '不可用';
+    $('connection').textContent = connected ? '已连接' : port ? '通信异常或等待反馈' : '等待工作台连接';
+    const detail = status?.fault_code || status?.feedback_error || status?.reason;
+    $('fault').textContent = error || [...new Set([detail, status?.release_error].filter(Boolean))]
+      .map(errorText).join(' · ') || '—';
+    prepare.disabled = !motion || !connected || Boolean(writeId || stopping || status?.busy)
+      || status?.control_state !== 'IDLE' || !status.feedback_fresh || status.state !== 'running';
+    clearFault.disabled = !dryRun || !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
+    stop.disabled = !motion || stopping || !token;
+    side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
+    minus.disabled = plus.disabled = !motion || !connected || Boolean(writeId || stopping) || !token
+      || status?.initial_hold_pending
+      || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
+  }
+
+  const diagnosticFile = $('diagnostic-file'), diagnosticStep = $('diagnostic-step');
+  let diagnosticSteps = [], fileRevision = 0;
+  const diagnosticStates = ['IDLE', 'READY', 'MOVING', 'HOLDING', 'STOPPING', 'FAULT'];
+
+  function renderDiagnostic() {
+    const entry = diagnosticSteps[diagnosticStep.value];
+    $('diagnostic-result').hidden = !entry;
+    $('diagnostic-selection').hidden = !entry;
+    if (!entry) return;
+    const {state, authority, joint, command_generated, measured_arrival, holding, released} = entry;
+    $('diagnostic-state').textContent = `${state} · ${authority}`;
+    $('diagnostic-milestones').textContent = [command_generated, measured_arrival, holding, released]
+      .map(flag => flag === true ? '是' : '否').join(' / ');
+    const radians = value => Number.isFinite(value) ? angle(value * 180 / Math.PI) : '—';
+    $('diagnostic-position').textContent =
+      `${joint} · 实测 ${radians(entry.q_rad)} · 目标 ${radians(entry.target_rad)} · 误差 ${radians(entry.error_rad)}`;
+    $('diagnostic-feedback').textContent = [
+      number(entry.dq_rad_s, ' rad/s'), number(entry.tau_est_nm, ' N·m'), number(entry.feedback_age_ms, ' ms', 1),
+    ].join(' / ');
+    $('diagnostic-anomalies').textContent = entry.non_target_joints.join(', ') || '—';
+    $('diagnostic-fault').textContent = [
+      entry.fault, entry.release_error,
+      `tick ${entry.feedback_sequence ?? '—'} · mode_pr ${entry.lowstate_mode_pr ?? '—'} · 电机 mode ${entry.motor_mode ?? '—'} · state ${entry.motor_state ?? '—'}`,
+    ].filter(Boolean).join(' / ');
+  }
+
+  diagnosticStep.addEventListener('change', renderDiagnostic);
+  diagnosticFile.addEventListener('change', async () => {
+    const revision = ++fileRevision;
+    const file = diagnosticFile.files[0];
+    diagnosticSteps = [];
+    diagnosticStep.replaceChildren();
+    renderDiagnostic();
+    $('diagnostic-status').textContent = file ? '正在读取报告' : '未载入报告';
+    if (!file) return;
+    try {
+      if (file.size > 256 * 1024) throw new Error('报告超过大小限制');
+      const report = JSON.parse(await file.text());
+      if (revision !== fileRevision) return;
+      if (report?.schema !== 'adam-jog-offline/1' || !Array.isArray(report.steps)
+          || !report.steps.length || !report.steps.every(entry => entry && diagnosticStates.includes(entry.state)
+            && typeof entry.authority === 'string' && typeof entry.joint === 'string'
+            && Array.isArray(entry.non_target_joints) && entry.non_target_joints.every(name => typeof name === 'string'))) {
+        throw new Error('报告格式无效');
+      }
+      diagnosticSteps = report.steps;
+      diagnosticStep.replaceChildren(...diagnosticSteps.map((entry, index) => new Option(entry.state, index)));
+      $('diagnostic-status').textContent = `已载入 ${diagnosticSteps.length} 项离线状态`;
+      renderDiagnostic();
+    } catch {
+      if (revision === fileRevision) $('diagnostic-status').textContent = '无法读取离线测试报告';
+    }
+  });
+
+  function rpc(action, args = {}, write = false) {
+    return new Promise((resolve, reject) => {
+      const requestId = String(++id);
+      if (write) {
+        if (writeId) return reject(new Error('上一项写操作仍在处理'));
+        writeId = requestId;
+        revision++;
+      }
+      const item = {resolve, reject, action, timedOut: false};
+      item.timer = setTimeout(() => {
+        item.timedOut = true;
+        if (!write) pending.delete(requestId);
+        reject(new Error('工作台请求超时'));
+      }, 1400);
+      pending.set(requestId, item);
+      try {
+        port.postMessage({id: requestId, method: 'call', args: {action, ...args}});
+      } catch (failure) {
+        clearTimeout(item.timer);
+        pending.delete(requestId);
+        if (requestId === writeId) writeId = undefined;
+        reject(failure);
+      }
+    });
+  }
+
+  function accept(result) {
+    if (result?.success !== true || !result.joints) {
+      throw new Error(reasons[result?.code] || result?.code || '无效的工作台响应');
+    }
+    if (result.mode === 'real_control' && status?.mode !== result.mode) step.value = '';
+    status = result;
+    connected = true;
+  }
+
+  window.addEventListener('message', event => {
+    if (port || event.source !== parent || event.data?.protocol !== PROTOCOL || !event.ports[0]) return;
+    port = event.ports[0];
+    port.onmessage = ({data}) => {
+      const item = pending.get(data?.id);
+      if (!item) return;
+      clearTimeout(item.timer);
+      pending.delete(data.id);
+      if (data.id === writeId) writeId = undefined;
+      if (item.timedOut) {
+        if (item.action === 'prepare' && data.result?.session_id) {
+          rpc('stop', {session_id: data.result.session_id}).catch(() => {});
+        }
+        render();
+      } else if (data.error) {
+        item.reject(new Error(data.error));
+      } else {
+        item.resolve(data.result);
+      }
+    };
+    port.onmessageerror = () => disconnect(new Error('无法读取工作台消息'));
+    poll();
+  });
+
+  async function mutate(action, args = {}) {
+    if (!canMove()) return;
+    const epoch = generation;
+    const request = rpc(action, args, true);
+    render();
+    try {
+      const result = await request;
+      if (epoch !== generation) {
+        if (action === 'prepare' && result?.session_id) {
+          await rpc('stop', {session_id: result.session_id});
+        }
+        return;
+      }
+      if (result?.success === false) {
+        error = errorText(result.code);
+        if (result.code === 'invalid_session') token = undefined;
+        return;
+      }
+      accept(result);
+      error = '';
+      if (action === 'prepare') {
+        token = result.session_id;
+        seq = 0;
+        nextRenew = performance.now() + (result.renew_after_ms ?? 750);
+      }
+    } catch (failure) {
+      if (epoch === generation) disconnect(failure);
+    } finally {
+      render();
+    }
+  }
+
+  async function halt() {
+    generation++;
+    revision++;
+    const owned = token;
+    token = undefined;
+    if (!owned) return;
+    stopping = true;
+    render();
+    try {
+      const result = await rpc('stop', {session_id: owned});
+      if (result?.code !== 'invalid_session') accept(result);
+    } catch (failure) {
+      connected = false;
+      error = failure.message + '，等待会话超时';
+    } finally {
+      stopping = false;
+      render();
+    }
+  }
+
+  function disconnect(failure) {
+    connected = false;
+    error = failure.message;
+    halt();
+    render();
+  }
+
+  async function poll() {
+    if (!port || polling || document.hidden) return;
+    polling = true;
+    const before = revision;
+    try {
+      const result = await rpc('info');
+      if (before !== revision) return;
+      accept(result);
+      if (!result.busy) token = undefined;
+      if (result.mode === 'real_control' && result.control_state === 'FAULT') token = undefined;
+      if (token && !writeId && performance.now() >= nextRenew) {
+        nextRenew = performance.now() + (result.renew_after_ms ?? 750);
+        const heartbeat = {session_id: token};
+        if (result.mode === 'real_control') heartbeat.seq = ++seq;
+        await mutate('renew', heartbeat);
+      }
+    } catch (failure) {
+      if (before === revision) disconnect(failure);
+    } finally {
+      polling = false;
+      render();
+    }
+  }
+
+  function jog(sign) {
+    if (!canMove() || !token || !step.reportValidity()) return;
+    mutate('jog', {session_id: token, seq: ++seq, joint: joint.value, delta_deg: sign * step.valueAsNumber});
+  }
+
+  prepare.addEventListener('click', () => mutate('prepare'));
+  stop.addEventListener('click', halt);
+  clearFault.addEventListener('click', () => mutate('clear_fault'));
+  minus.addEventListener('click', () => jog(-1));
+  plus.addEventListener('click', () => jog(1));
+  side.addEventListener('change', render);
+  joint.addEventListener('change', render);
+  window.addEventListener('pagehide', halt);
+  document.addEventListener('visibilitychange', () => document.hidden ? halt() : poll());
+  setInterval(poll, 230);
+})();
+</script>
+</html>

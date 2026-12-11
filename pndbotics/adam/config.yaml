@@ -97,6 +97,13 @@ plugins:
     enabled: true
     # Vendor arm-control example uses 50Hz complete rt/lowcmd packets.
     control_rate_hz: 50
+  arm_jog:
+    # "dry_run" simulates jogging. "real_read_only" displays native LowState.
+    # Use deploy/arm-jog-read-only.yaml for the isolated read-only profile.
+    enabled: true
+    mode: "dry_run"
+    # Real control requires a reviewed official_sdk profile and site authorization.
+    enable_real_motion: false
   waist:
     enabled: true
   head:

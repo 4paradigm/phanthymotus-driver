@@ -16,6 +16,7 @@ build_context_extras:
 # they expose is listed. camera_pointcloud is included even though its nested
 # `camera.pointcloud.enabled` defaults to false — that only gates whether the
 # point-cloud stream auto-starts, not whether the card is discoverable.
+# adam-keyboard-teleop is enabled by default in Dry-run mode.
 cards:
   - { name: mic,                type: sensor }
   - { name: joints,             type: sensor }
@@ -28,6 +29,7 @@ cards:
   - { name: loco,               type: actuator }
   - { name: motion,             type: actuator }
   - { name: arm_control,        type: actuator }
+  - { name: adam-keyboard-teleop, type: actuator }
   - { name: waist_control,       type: actuator }
   - { name: head_control,        type: actuator }
   - { name: hand,               type: actuator }

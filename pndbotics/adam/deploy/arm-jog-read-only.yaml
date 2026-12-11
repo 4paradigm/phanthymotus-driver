@@ -1,0 +1,28 @@
+# Full CONFIG_PATH profile for one existing Adam Pro service.
+# Only the jog workbench is enabled. Use "dry_run" here to switch to
+# simulation on the same image while the legacy motion cards stay disabled.
+mcp_port: 15722
+ros_namespace: "pnd_humanoid"
+variant: "pro"
+dds_domain_id: 1
+dds_interface: "eno1"
+
+plugins:
+  arm_jog:
+    enabled: true
+    mode: "real_read_only"
+  arm: {enabled: false}
+  waist: {enabled: false}
+  head: {enabled: false}
+  hand: {enabled: false}
+  hand_gesture: {enabled: false}
+  hand_state: {enabled: false}
+  loco: {enabled: false}
+  motion: {enabled: false}
+  tracking_motion: {enabled: false}
+  estop: {enabled: false}
+  state: {enabled: false}
+  model: {enabled: false}
+  mic: {enabled: false}
+  camera: {enabled: false}
+  vision_capture: {enabled: false}

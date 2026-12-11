@@ -44,6 +44,8 @@ COPY resource/      /work/resource/
 COPY common/ /work/common/
 COPY main.py        /work/main.py
 COPY device.py      /work/device.py
+COPY arm_jog.py arm_jog_feedback.py arm_jog_workbench.html /work/
+COPY arm_jog_motion.py arm_jog_controller.py arm_jog_real.py arm_jog_sdk.py /work/
 COPY adam_mic.py    /work/adam_mic.py
 COPY adam_mic_alsa.py /work/adam_mic_alsa.py
 COPY estop.py       /work/estop.py
