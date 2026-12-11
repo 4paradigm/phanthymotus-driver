@@ -6,7 +6,7 @@ from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT
 from modbus_device import L20LiteConnection, confirm_motion_ok
 from pose2d_flexions import HAND_SLICES, pose2d_flexions
-PREFIX = "hand-servo"; logger = logging.getLogger("linkerhand.l20_lite.hand_servo")
+PREFIX = "hand-imitate"; logger = logging.getLogger("linkerhand.l20_lite.hand_imitate")
 POSE_INPUT_CONTRACT = {"id": "motus.pose2d.timestamped/1", "format": "sensor/pose2d", "required": ["persons", "timestamp"], "timestamp": "finite positive Unix capture seconds; same host clock", "hands": "59 keypoints: body17, left21, right21; visible bound hand required", "validation": "live sample required before execute/resume energizes; no receive-time fallback"}
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
@@ -120,13 +120,13 @@ class VisualFollowPlugin:
     def get_tool(self) -> dict:
         schema = action_schema(
             {"stop": ([], "停止跟随并立即释放力矩"), "pause": ([], "暂停跟随并释放力矩；保留绑定"),
-             "resume": (["confirm_motion"], "仅恢复已暂停的跟随"),
+             "execute": (["confirm_motion"], "开始跟随；确认 true 后上电，需先启动画布"), "resume": (["confirm_motion"], "仅恢复已暂停的跟随"),
              "info": ([], "只读查看绑定、检测到的手、最近目标与拒绝原因"), "config": (["bound_side"], "绑定到左手或右手；保存配置不会运动")},
-            {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；resume 需要"},
+            {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
-        schema["properties"]["action"].update({"title": "Servo", "enum": ["pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
-        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；resume 需要"})
+        schema["properties"]["action"].update({"title": "hand-imitate", "enum": ["execute", "pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "start"), ("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
+        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；start/resume 需要"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：订阅带时间戳的 pose2d 骨架（pose 需开 hands），计算五指弯曲量，按已标定姿态映射到 L20 Lite 关节；确认后运动，丢失数据自动松手。",
                           schema, topic_in=[{"format": "sensor/pose2d", "desc": "Timestamped pose2d only: Unix capture timestamp required, hands:true", "contract": dict(POSE_INPUT_CONTRACT)}])
@@ -228,13 +228,13 @@ class VisualFollowPlugin:
                 if stream is None: return {"state": "idle", "message": "card is not running"}
                 stream.update(paused=True, energized=False)
             self._release(instance_id); return {"state": "paused", "torque_released": True}
-        if action == "resume":
+        if action in ("execute", "resume"):
             if not confirm_motion_ok(args): return {"state": "error", "error": f"{action} requires confirm_motion: true"}
             if getattr(self.hand, "is_moving", lambda: False)() or (self._gesture is not None and self._gesture.is_moving()): return {"state": "error", "error": "hand/hand_gesture 正在运动；请先等待动作结束"}
             with self._lock:
                 stream = self._streams.get(instance_id)
                 if stream is None: return {"state": "error", "error": "请先连接 pose 并启动画布"}
-                if not stream.get("activated"): return {"state": "error", "error": "项目未 start，无法 resume"}
+                if action == "resume" and not stream.get("activated"): return {"state": "error", "error": "尚未开始跟随，请选择开始跟随"}
                 if not stream.get("paused"): return {"state": "running", "side": stream["side"]}
                 stamp = stream.get("input_stamp_ms"); age = int(time.time()*1000) - stamp if stamp is not None else None
                 if stream.get("input_error") or age is None or not -self.future_tolerance_ms <= age <= self.max_obs_age_ms: return {"state": "error", "error": "Input contract not ready: " + (stream.get("input_error") or "no fresh timestamped pose2d"), "input_contract": dict(POSE_INPUT_CONTRACT)}
@@ -262,14 +262,7 @@ class VisualFollowPlugin:
         except Exception as error: self._stop_streams(); return {"state": "error", "error": f"subscribe failed: {error}"}
         self._ownership(True)
         fields = "max_hz watchdog_ms max_step thumb_gain thumb_travel thumb_sway_travel thumb_roll_travel thumb_roll_lead angle_deadband_deg speed_ratio flexion_gain flexion_gamma fist_reference thumb_root_fist thumb_from_landmarks thumb_adaptive thumb_bias".split()
-        if getattr(self.hand, "is_moving", lambda: False)() or (self._gesture is not None and self._gesture.is_moving()):
-            with self._lock: self._streams[instance_id].update(paused=True, activated=True, confirmed=True, message="explicit motion active; will not energize")
-            return {"state": "running", "energized": False, "input": topic, "side": side, "message": "explicit motion active; not energized"}
-        try: self._energize(instance_id)
-        except Exception as error:
-            self._release(instance_id); self._stop_streams(); return {"state": "error", "error": f"energize failed: {error}"}
-        with self._lock: self._streams[instance_id].update(paused=False, activated=True, confirmed=True, energized=True)
-        return {"state": "running", "energized": True, "input": topic, "side": side, "message": "Started and energized; following as soon as the bound hand is visible", "input_contract": dict(POSE_INPUT_CONTRACT),
+        return {"state": "ready", "armed": True, "input": topic, "side": side, "message": "Subscribed, torque off; waiting for timestamped pose2d contract validation before Start", "input_contract": dict(POSE_INPUT_CONTRACT),
                 **{key: getattr(self, key) for key in fields}, "thumb_observed_range": self._observed_thumb_range()}
     def _subscribe(self, topic, instance_id):
         from rclpy.node import Node

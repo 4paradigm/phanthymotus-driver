@@ -64,17 +64,22 @@ def fake_bus(monkeypatch):
     FakeConnection.created.clear(); monkeypatch.setattr(vf, "L20LiteConnection", FakeConnection)
 def start(plugin, iid="card", side=None, topic="/pose2d", seed=True):
     if side: plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
-    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] in ("running", "ready"), result; return result
-def running(plugin, iid="card", side=None): start(plugin, iid, side)
+    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] == "ready" and result["armed"], result
+    if seed: plugin.accept(payload(side=plugin._streams[iid]["side"]), instance_id=iid)
+    return result
+def running(plugin, iid="card", side=None):
+    start(plugin, iid, side); action = "execute" if plugin.__class__.__module__ == "visual_follow" else "resume"
+    assert plugin.dispatch(action, {"instance_id": iid,
+                                      "confirm_motion": True})["state"] == "running"
 def test_pose2d_visibility_channel_uses_mean_threshold():
     body = [[0.0, 0.0, 1.0] for _ in range(17)]; points = hand_points(True); points[4][2] = 0.0; visible = pose2d_flexions(body + points + points, "right"); assert visible["index"] == 1.0
     for point in points: point[2] = 0.0
     assert pose2d_flexions(body + points + points, "right") == {}
 def test_schema_declares_pose2d_stream_and_single_motion_gate():
-    tool = make_plugin().get_tool(); assert tool["name"] == "hand-servo" and tool["type"] == "actuator"; assert tool["topic_in"][0]["format"] == "sensor/pose2d"; assert tool["inputSchema"]["x-is-dangerous"] is True; assert tool["multiInstance"] is True
+    tool = make_plugin().get_tool(); assert tool["name"] == "hand-imitate" and tool["type"] == "actuator"; assert tool["topic_in"][0]["format"] == "sensor/pose2d"; assert tool["inputSchema"]["x-is-dangerous"] is True; assert tool["multiInstance"] is True
     assert tool["configSchema"]["properties"]["bound_side"]["scope"] == "instance"; enum = tool["inputSchema"]["properties"]["action"]["enum"]; assert {"stop", "pause", "resume", "info", "config"} <= set(enum)
-    assert "execute" not in enum and "start" not in enum and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; options = [a for a in enum if a not in {"stop", "info", "config"}]
-    titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}; assert [titles[a] for a in options] == ["pause", "resume"]; assert "start" not in enum and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
+    assert enum[0] == "execute" and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; options = [a for a in enum if a not in {"start", "stop", "info", "config"}]
+    titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}; assert [titles[a] for a in options] == ["start", "pause", "resume"]; assert "start" not in enum and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
 @pytest.mark.parametrize("change", [
     {"speed": 111}, {"speed": True}, {"speed": 0},
     {"speed_ratio": 1.2}, {"torque": 0}, {"torque": 256},
@@ -107,11 +112,12 @@ def test_configuration_needs_at_least_one_calibrated_side():
 def test_start_requires_topic_and_side_detection_is_strict():
     plugin = make_plugin(); assert plugin.dispatch("start", {"instance_id": "card"})["state"] == "error"; plugin = make_plugin(sides={"left": "l", "right": "r"}); plugin._subscribe = lambda *_a, **_k: None
     with pytest.raises(RuntimeError, match="0 只或多只手"): plugin.dispatch("start", {"instance_id": "card", "input_topic": "/p"})
-def test_start_energizes_immediately_and_resume_needs_confirmation():
-    plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; client = FakeConnection.created[-1]._client; assert stream["energized"] and not stream["paused"] and client.torques[-1] == [100] * 10
-    assert plugin.dispatch("pause", {})["state"] == "paused"; assert plugin.dispatch("resume", {"confirm_motion": False})["state"] == "error"
-    assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"  # no fresh input yet
-    assert not plugin.accept(payload()); assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+def test_start_arms_without_torque_and_resume_needs_confirmation():
+    plugin = make_plugin(); start(plugin); assert plugin._streams["card"]["paused"] is True; assert FakeConnection.created[-1]._client.torques == []; assert plugin.accept(payload()) is False
+    assert plugin.dispatch("resume", {"instance_id": "card"})["state"] == "error"; assert plugin.dispatch("resume", {"instance_id": "card", "confirm_motion": True})["state"] == "error"
+    assert plugin.dispatch("execute", {"instance_id": "card"})["state"] == "error"
+    assert plugin.dispatch("execute", {"instance_id": "card",
+                                      "confirm_motion": True})["state"] == "running"
 def test_resume_energizes_speed_and_torque_with_thumb_gear_scale():
     plugin = make_plugin(); running(plugin); client = FakeConnection.created[-1]._client; assert client.speeds[-1] == [92, 92, 200, 200, 200, 200, 200, 200, 200, 114]; assert client.torques[-1] == [100] * 10
 def test_pause_and_stop_release_torque_and_clear_state():
@@ -126,8 +132,8 @@ def test_config_binding_and_exclusive_ownership():
     with pytest.raises(RuntimeError, match="cannot change binding"): plugin.dispatch("config", {"instance_id": "a", "bound_side": "right"})
     with pytest.raises(ValueError, match="required"): plugin.dispatch("config", {"bound_side": "left"})
 def test_start_is_idempotent_and_info_reports_state():
-    plugin = make_plugin(); start(plugin); again = plugin.dispatch("start", {"instance_id": "card", "input_topic": "/pose2d"}); assert again["state"] == "ready" and "already started" in again["message"]; info = plugin.dispatch("info", {"instance_id": "card"})
-    assert info["state"] == "running" and info["bound_side"] is None; assert info["detected_sides"] == ["right"]; assert info["topic"] == ""; assert info["topic_in"] == []; assert info["calibrated_sides"] == ["left", "right"]
+    plugin = make_plugin(); start(plugin); again = plugin.dispatch("start", {"instance_id": "card", "input_topic": "/pose2d"}); assert again["state"] == "ready" and again["armed"] and "already started" in again["message"]; info = plugin.dispatch("info", {"instance_id": "card"})
+    assert info["state"] == "armed" and info["bound_side"] is None; assert info["detected_sides"] == ["right"]; assert info["topic"] == ""; assert info["topic_in"] == []; assert info["calibrated_sides"] == ["left", "right"]
 def test_subscription_failure_cleans_up():
     plugin = make_plugin()
     def boom(*_a, **_k): raise RuntimeError("no ros")
@@ -169,10 +175,12 @@ def test_write_failure_releases_and_stops_every_stream():
     plugin = make_plugin(); running(plugin); FakeConnection.created[-1]._client.fail_write = True; assert plugin.accept(payload(curled=True)) is False; assert plugin._streams == {}; assert FakeConnection.created[-1]._client.torques[-1] == [0] * 10
     assert "write failed" in plugin._rejects[-1]
 def test_two_instances_do_not_drive_each_others_hand():
-    plugin = make_plugin(sides={"left": "l", "right": "r"}); start(plugin, "a", side="left"); start(plugin, "b", side="right"); left, right = FakeConnection.created[0]._client, FakeConnection.created[1]._client; assert plugin.accept(payload(side="right", curled=True), instance_id="b") is True
+    plugin = make_plugin(sides={"left": "l", "right": "r"}); start(plugin, "a", side="left"); start(plugin, "b", side="right"); plugin.dispatch("execute", {"instance_id": "a", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "b", "confirm_motion": True}); left, right = FakeConnection.created[0]._client, FakeConnection.created[1]._client; assert plugin.accept(payload(side="right", curled=True), instance_id="b") is True
     assert len(right.writes) == 1 and left.writes == []; assert plugin.accept(payload(side="left", curled=True), instance_id="a") is True; assert len(left.writes) == 1 and len(right.writes) == 1
 def test_accept_without_instance_id_refuses_ambiguity():
-    plugin = make_plugin(sides={"left": "l", "right": "r"}); start(plugin, "a", side="left"); start(plugin, "b", side="right"); assert plugin.accept(payload()) is False; assert plugin._rejects[-1] == "multiple streams: instance_id is required"
+    plugin = make_plugin(sides={"left": "l", "right": "r"}); start(plugin, "a", side="left"); start(plugin, "b", side="right"); plugin.dispatch("execute", {"instance_id": "a", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "b", "confirm_motion": True}); assert plugin.accept(payload()) is False; assert plugin._rejects[-1] == "multiple streams: instance_id is required"
 def test_active_hand_connection_listing_and_watchdog_abort():
     plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.accept(payload(curled=True)) and len(plugin._external_connections()) == 1
     sink = stream["sink"]; sink._last_apply_ms = int(time.monotonic() * 1000) - 5000; sink._last_watchdog_ms = None; sink._watchdog_strikes = 4; plugin._on_watchdog()
@@ -213,15 +221,15 @@ def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
 def test_pause_resume_and_replayed_binding_keep_stream_identity():
     plugin = make_plugin(); running(plugin, side="right"); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.dispatch("config", {"instance_id": "card", "bound_side": "right"})["state"] == "configured"
     assert plugin._streams["card"] is stream and not stream["paused"]; assert plugin.dispatch("pause", {})["state"] == "paused" and client.torques[-1] == [0] * 10; assert plugin.dispatch("info", {})["state"] == "paused"
-    assert plugin.dispatch("resume", {"confirm_motion": False})["state"] == "error" and stream["paused"]; assert not plugin.accept(payload()); assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
-    assert "execute" not in plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+    assert plugin.dispatch("resume", {"confirm_motion": False})["state"] == "error" and stream["paused"]; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+    count = len(client.torques); plugin.dispatch("execute", {"confirm_motion": True}); assert len(client.torques) == count
 def test_stream_and_gesture_handover():
     class FakeGesture:
         def __init__(self): self.moving = False; self.attached = None
         def attach_servo(self, servo): self.attached = servo
         def is_moving(self): return self.moving
-    gesture = FakeGesture(); plugin = make_plugin(); gesture.attach_servo(plugin); plugin._gesture = gesture; gesture.moving = True; start(plugin); stream = plugin._streams["card"]; assert stream["paused"] and not stream["energized"]
-    gesture.moving = False; assert not plugin.accept(payload(curled=True)); assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"; assert not stream["paused"]; assert plugin.is_moving() is True
+    gesture = FakeGesture(); plugin = make_plugin(); gesture.attach_servo(plugin); plugin._gesture = gesture; start(plugin); gesture.moving = True; r = plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True}); assert r["state"] == "error", r
+    gesture.moving = False; assert plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True})["state"] == "running"; assert not plugin._streams["card"]["paused"]; assert plugin.is_moving() is True
     assert plugin.pause_for_explicit_command("hand_gesture.ok") is True; assert plugin._streams["card"]["paused"] is True and plugin.is_moving() is False
 @pytest.mark.parametrize("gamma,gain,reference", [(1., 1., .6), (.3, 2., .2)])
 def test_throttled_frames_do_not_advance_sink_and_raw_steps_stay_bounded(monkeypatch, gamma, gain, reference):
@@ -250,11 +258,11 @@ def test_primary_hand_preempts_servo_and_blocks_restart_until_completion(monkeyp
 def test_real_gesture_preempts_and_excludes_primary_hand(monkeypatch):
     import modbus_device as md
     from common.vendor_runtime import load_config
-    cfg = load_config(str(WORK / "main.py")); plugins = md.build_plugins(cfg, "", None); hand, gesture, plugin = [next(p for p in plugins if p.PREFIX == name) for name in ("hand", "hand_gesture", "hand-servo")]
+    cfg = load_config(str(WORK / "main.py")); plugins = md.build_plugins(cfg, "", None); hand, gesture, plugin = [next(p for p in plugins if p.PREFIX == name) for name in ("hand", "hand_gesture", "hand-imitate")]
     monkeypatch.setattr(hand, "_discover", lambda: {"right": "/dev/fake"}); running(plugin); monkeypatch.setattr(gesture, "_prepare", lambda *args: {}); monkeypatch.setattr(threading.Thread, "start", lambda self: None)
     assert gesture.dispatch("ok_gesture", {"confirm_motion": True})["state"] == "running"; assert plugin._streams["card"]["paused"] and plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"
     with pytest.raises(RuntimeError): hand.dispatch("open", {"confirm_motion": True})
-    gesture._active = None; assert not plugin.accept(payload()); assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+    gesture._active = None; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
 def test_pause_waits_for_inflight_frame_before_releasing_torque(monkeypatch):
     plugin = make_plugin(); running(plugin); client = plugin._connections["card"]._client; entered, finish, paused = threading.Event(), threading.Event(), threading.Event(); write = client.set_positions
     def blocked(values): entered.set(); assert finish.wait(2); write(values)
@@ -273,31 +281,39 @@ def test_future_timestamp_is_rejected_and_negative_age_is_not_clamped():
     plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert not plugin.accept(payload(timestamp=time.time() + 5)); assert "future timestamp" in plugin._rejects[-1] and client.writes == []
     assert stream["sink_seq"] == 0 and not stream.get("obs_ages_ms"); assert plugin.accept(payload(curled=True, timestamp=time.time() + 0.02)); stats = plugin.dispatch("info", {})["obs_age_ms"]; assert stats["samples"] == 1 and stats["last"] < 0
 @pytest.mark.parametrize("stamp", [None, True, "now", 0, float("nan"), float("inf")])
-def test_contract_errors_block_resume_not_start(stamp):
-    plugin = make_plugin(); start(plugin); client = plugin._connections["card"]._client
-    assert client.torques[-1] == [100] * 10                    # start energizes
-    plugin.dispatch("pause", {}); data = payload(); data.pop("timestamp")
+def test_required_capture_timestamp_is_validated_before_energizing(stamp):
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"; data = payload(); data.pop("timestamp")
     if stamp is not None: data["timestamp"] = stamp
-    assert not plugin.accept(data); result = plugin.dispatch("resume", {"confirm_motion": True}); assert result["state"] == "error" and "timestamp" in result["error"]; assert result["input_contract"]["required"] == ["persons", "timestamp"]
-    assert not plugin.accept(payload()); assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
-def test_expired_input_blocks_resume():
-    plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; plugin.dispatch("pause", {}); assert not plugin.accept(payload()); stream["input_stamp_ms"] -= 1000; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"
-    assert not plugin.accept(payload()) and stream["sink_seq"] == 0; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+    assert not plugin.accept(data); result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "timestamp" in result["error"]; assert result["input_contract"]["required"] == ["persons", "timestamp"]
+    assert not client.torques and not client.speeds and not client.writes; assert plugin.dispatch("info", {})["input_error"]
+    # Still refused: no valid sample has arrived yet.
+    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"
+    # A compliant paused sample validates input without energizing...
+    assert not plugin.accept(payload()) and not client.torques
+    # ...only then may a confirmed execute energize.
+    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+def test_expired_preflight_and_paused_samples_never_enable_motion():
+    plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; stream["input_stamp_ms"] -= 1000; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error" and not client.torques
+    assert not plugin.accept(payload()) and stream["sink_seq"] == 0; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"; plugin.dispatch("pause", {}); count = len(client.torques)
+    assert not plugin.accept(payload(curled=True)) and len(client.torques) == count; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
 def test_deployed_speed_vector_is_unchanged_and_contract_is_declared():
     import yaml
     cfg = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]; plugin = make_plugin(**cfg); running(plugin); assert plugin._connections["card"]._client.speeds[-1] == [118,117,255,255,255,255,255,255,255,146]
     declared = plugin.get_tool()["topic_in"][0]["contract"]; assert declared["id"] == "motus.pose2d.timestamped/1" and declared["required"] == ["persons", "timestamp"]
-def test_invisible_bound_hand_start_energizes_but_writes_nothing():
-    plugin = make_plugin(); start(plugin); client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False, timestamp=time.time())); info = plugin.dispatch("info", {})
-    assert info["input_error"] == "" and "not visible" in info["hand_error"]; assert client.torques[-1] == [100] * 10 and not client.writes; assert plugin.accept(payload(curled=True)) and client.writes and plugin.dispatch("info", {})["energized"] is True
-def test_hands_disabled_payload_blocks_resume_with_clear_error():
-    plugin = make_plugin(); start(plugin); data = payload(); data["persons"][0]["keypoints"] = data["persons"][0]["keypoints"][:17]; assert not plugin.accept(data); assert "hands not enabled" in plugin.dispatch("info", {})["input_error"]
-    plugin.dispatch("pause", {}); result = plugin.dispatch("resume", {"confirm_motion": True}); assert result["state"] == "error" and "hands not enabled" in result["error"]
+def test_invisible_bound_hand_still_energizes_but_writes_nothing():
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False, timestamp=time.time())); info = plugin.dispatch("info", {})
+    assert info["input_error"] == "" and "not visible" in info["hand_error"]; result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "running" and result["energized"] is True and client.torques[-1] == [100] * 10
+    assert not client.writes; assert plugin.accept(payload(curled=True)) and client.writes; assert plugin.dispatch("info", {})["energized"] is True
+def test_hands_disabled_payload_is_a_contract_error_not_a_silent_start():
+    plugin = make_plugin(); start(plugin, seed=False); data = payload(); data["persons"][0]["keypoints"] = data["persons"][0]["keypoints"][:17]; assert not plugin.accept(data); assert "hands not enabled" in plugin.dispatch("info", {})["input_error"]
+    result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "hands not enabled" in result["error"]
 @pytest.mark.parametrize("field", ["fail_speeds", "fail_torques"])
-def test_recovery_energize_failure_releases_and_stops_instead_of_raising(field):
+def test_deferred_energize_failure_releases_and_stops_instead_of_raising(field):
     plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.accept(payload(curled=True))
     sink = stream["sink"]; sink._last_apply_ms = int(time.monotonic() * 1000) - 5000; sink._last_watchdog_ms = None; sink._watchdog_strikes = 4; plugin._on_watchdog(); assert stream["starved"] and not stream["energized"] and plugin._streams
-    setattr(client, field, True); stream["last_command_monotonic"] = 0; assert not plugin.accept(payload(curled=True)); assert plugin._streams == {} and "energize failed" in plugin._rejects[-1]; assert client.torques[-1] == [0] * 10
-def test_start_without_any_frame_releases_torque():
-    plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert stream["energized"] and client.torques[-1] == [100] * 10; stream["last_data_monotonic"] -= 5; plugin._on_watchdog()
-    assert client.torques[-1] == [0] * 10 and stream["starved"] and not stream["energized"]
+    setattr(client, field, True); stream["last_command_monotonic"] = 0
+    assert not plugin.accept(payload(curled=True))          # must not propagate out of the callback
+    assert plugin._streams == {} and "energize failed" in plugin._rejects[-1]; assert client.torques[-1] == [0] * 10
+def test_immediate_energize_without_any_frame_releases_torque():
+    plugin = make_plugin(); start(plugin, seed=False); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False)) and stream["input_stamp_ms"]; assert plugin.dispatch("execute", {"confirm_motion": True})["energized"] is True and client.torques[-1] == [100] * 10
+    stream["last_data_monotonic"] -= 5; plugin._on_watchdog(); assert client.torques[-1] == [0] * 10 and stream["starved"] and not stream["energized"]

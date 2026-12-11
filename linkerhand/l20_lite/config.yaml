@@ -75,8 +75,8 @@ plugins:
     left_open_pose: [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
     left_fist_pose: [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
   # 连续跟随：订阅 pose 卡 sensor/pose2d（pose 需开 hands）；复用最高分的人。
-  # 画布启动即 start、直接上电按帧驱动；pause 松手，resume 需布尔 true；
-  # watchdog 释放力矩、新数据自动恢复；stop/pause 不自动恢复。位置为 0..255。
+  # execute/resume 确认一次后按帧驱动；watchdog 释放力矩、新数据自动恢复；
+  # stop/pause 是急停不自动恢复。位置值为 0..255 原始协议值。
   servo:
     enabled: true
     # 110 为基础速度档上限，不是最终速度上限；操作者要求保留当前工作速度。
