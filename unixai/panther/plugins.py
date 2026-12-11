@@ -294,6 +294,15 @@ def build_plugins(config, namespace, device):
         plugins.append(CameraPlugin(
             device, "camera_depth", "depth", "Panther Gemini 2 depth stream (zlib 16UC1)"
         ))
+    if on("object_localization"):
+        from localization_plugin import build_localization_plugin
+
+        plugins.append(
+            build_localization_plugin(
+                device,
+                enabled.get("camera", {}),
+            )
+        )
     for eye in ("left", "right"):
         if on(f"camera_{eye}"):
             plugins.append(StereoCameraPlugin(device, eye))

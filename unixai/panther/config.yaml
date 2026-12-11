@@ -50,6 +50,7 @@ plugins:
   camera_depth: {enabled: true}
   camera_left: {enabled: true}
   camera_right: {enabled: true}
+  object_localization: {enabled: true}
   stereo_camera:
     # Start the vendor stereo source only when an eye card is armed.
     manage_vendor_source: true
