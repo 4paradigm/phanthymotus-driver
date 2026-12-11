@@ -118,6 +118,7 @@ class ArmPlugin:
                     "type": "string",
                     "description": "本机网卡 IPv4 地址（外部控制脚本回连用，留空自动选择）",
                     "scope": "shared",
+                    "x-sensitive": True,
                 },
                 "dashboard_port": {
                     "type": "integer",
@@ -125,14 +126,6 @@ class ArmPlugin:
                     "minimum": 1,
                     "maximum": 65535,
                     "description": "Dashboard 端口，范围 [1, 65535]（默认 29999）",
-                    "scope": "shared",
-                },
-                "rtsi_port": {
-                    "type": "integer",
-                    "default": 30004,
-                    "minimum": 1,
-                    "maximum": 65535,
-                    "description": "RTSI 实时数据端口，范围 [1, 65535]（默认 30004）",
                     "scope": "shared",
                 },
                 "model_name": {
@@ -753,13 +746,12 @@ class ArmPlugin:
             )
 
         if action in ("config", "start") and any(
-            k in args for k in ("controller_ip", "local_ip", "dashboard_port", "rtsi_port", "model_name", "headless_mode")
+            k in args for k in ("controller_ip", "local_ip", "dashboard_port", "model_name", "headless_mode")
         ):
             summary = self.client.reconfigure(
                 controller_ip=args.get("controller_ip"),
                 local_ip=args.get("local_ip"),
                 dashboard_port=args.get("dashboard_port"),
-                rtsi_port=args.get("rtsi_port"),
                 model_name=args.get("model_name"),
                 headless_mode=args.get("headless_mode"),
             )

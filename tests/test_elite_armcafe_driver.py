@@ -656,3 +656,45 @@ def test_coffee_maker_stop_preserves_active_order_and_arm_interlock():
     assert completed[0][1] == "completed"
     assert ownership.owner is None
     assert coffee.is_machine_busy()[0] is False
+
+
+def test_sensitive_schema_fields_and_no_ineffective_rtsi_port():
+    cfg = {"coffee": {}, "arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg), ownership=ownership)
+    arm_client = ArmClient(cfg, sdk=FakeEliteSDK())
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+
+    arm_tools = {t["name"]: t for t in arm.get_tools()}
+    joints_props = arm_tools["joints"]["configSchema"]["properties"]
+    assert joints_props["controller_ip"].get("x-sensitive") is True
+    assert joints_props["local_ip"].get("x-sensitive") is True
+    assert "rtsi_port" not in joints_props
+    assert "rtsi_port" not in arm_client.config_summary()
+
+    coffee_tools = {t["name"]: t for t in coffee.get_tools()}
+    coffee_props = coffee_tools["coffee_state"]["configSchema"]["properties"]
+    assert coffee_props["base_url"].get("x-sensitive") is True
+    assert coffee_props["account"].get("x-sensitive") is True
+    assert coffee_props["password"].get("x-sensitive") is True
+
+
+def test_https_acp_completion_requires_valid_ca_cert(monkeypatch):
+    from elite_robots.armcafe import completion as armcafe_completion
+
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        armcafe_completion.build_acp_ssl_context()
+
+    def _forbid_urlopen(*args, **kwargs):
+        raise AssertionError("urlopen must not be called when AGENT_CORE_CA_CERT is missing")
+
+    monkeypatch.setattr(armcafe_completion, "urlopen", _forbid_urlopen)
+    ok = armcafe_completion.post_acp_complete("act_1", "completed", {"state": "idle"}, "arm_control")
+    assert ok is False
+
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", "/nonexistent/path/ca.pem")
+    with pytest.raises(RuntimeError, match="not found"):
+        armcafe_completion.build_acp_ssl_context()

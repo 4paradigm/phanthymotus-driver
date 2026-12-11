@@ -97,6 +97,7 @@ class CoffeePlugin:
                     "default": "https://coffee.armaster.cn/api",
                     "description": "千臂智能咖啡机云端 API 基地址",
                     "scope": "shared",
+                    "x-sensitive": True,
                 },
                 "account": {
                     "type": "string",

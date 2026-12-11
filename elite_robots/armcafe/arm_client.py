@@ -67,7 +67,6 @@ class ArmClient:
         self.controller_ip = (os.environ.get("ELITE_CONTROLLER_IP") or str(cfg.get("controller_ip", ""))).strip()
         self.local_ip = (os.environ.get("ELITE_LOCAL_IP") or str(cfg.get("local_ip", ""))).strip()
         self.dashboard_port = int(cfg.get("dashboard_port", 29999) or 29999)
-        self.rtsi_port = int(cfg.get("rtsi_port", 30004) or 30004)
         self.rtsi_frequency_hz = float(cfg.get("rtsi_frequency_hz", 50.0) or 50.0)
         self.model_name = (os.environ.get("ELITE_MODEL_NAME") or str(cfg.get("model_name", DEFAULT_MODEL_NAME))).strip()
         self.headless_mode = bool(cfg.get("headless_mode", True))
@@ -111,7 +110,6 @@ class ArmClient:
         controller_ip: str | None = None,
         local_ip: str | None = None,
         dashboard_port: int | None = None,
-        rtsi_port: int | None = None,
         model_name: str | None = None,
         headless_mode: bool | None = None,
     ) -> dict[str, Any]:
@@ -125,9 +123,6 @@ class ArmClient:
                 changed = True
             if dashboard_port is not None:
                 self.dashboard_port = int(dashboard_port)
-                changed = True
-            if rtsi_port is not None:
-                self.rtsi_port = int(rtsi_port)
                 changed = True
             if model_name is not None and str(model_name).strip():
                 self.model_name = str(model_name).strip()
@@ -143,7 +138,6 @@ class ArmClient:
                 "controller_ip": self.controller_ip,
                 "local_ip": self.local_ip,
                 "dashboard_port": self.dashboard_port,
-                "rtsi_port": self.rtsi_port,
                 "model_name": self.model_name,
                 "detected_robot_type": self._detected_robot_type,
                 "headless_mode": self.headless_mode,
@@ -175,7 +169,7 @@ class ArmClient:
                     self.rtsi_frequency_hz,
                 )
                 if not rtsi.connect(self.controller_ip):
-                    self._last_error = f"RTSI connect failed ({self.controller_ip}:{self.rtsi_port})"
+                    self._last_error = f"RTSI connect failed ({self.controller_ip}:30004)"
                     raise RuntimeError(self._last_error)
                 self._rtsi = rtsi
             self._connected = True

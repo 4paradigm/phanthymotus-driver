@@ -54,15 +54,13 @@ class ResponseGate:
 
 
 def build_acp_ssl_context() -> ssl.SSLContext:
-    """Build TLS context for Agent Core ACP completion callback."""
+    """Build verified TLS context for Agent Core ACP completion callback."""
     ca_cert = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
-    if ca_cert:
-        return ssl.create_default_context(cafile=ca_cert)
-    # Fallback for local dev/unverified endpoints when AGENT_CORE_CA_CERT is not set.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    if not ca_cert:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for HTTPS Agent Core ACP completion")
+    if not os.path.isfile(ca_cert):
+        raise RuntimeError(f"AGENT_CORE_CA_CERT file not found: {ca_cert}")
+    return ssl.create_default_context(cafile=ca_cert)
 
 
 def post_acp_complete(
@@ -84,7 +82,14 @@ def post_acp_complete(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    context = build_acp_ssl_context() if base_url.startswith("https://") else None
+    try:
+        context = build_acp_ssl_context() if base_url.startswith("https://") else None
+    except Exception as exc:
+        print(
+            f"[{tool_name}] ACP completion refused for {action_id} ({type(exc).__name__}): {exc}",
+            flush=True,
+        )
+        return False
     attempts = max(1, int(retries) + 1)
     for attempt in range(attempts):
         try:

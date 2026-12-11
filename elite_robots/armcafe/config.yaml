@@ -20,7 +20,6 @@ arm:
   controller_ip: ""
   local_ip: ""
   dashboard_port: 29999
-  rtsi_port: 30004
   rtsi_frequency_hz: 50.0
   publish_hz: 20.0
   model_name: "cs66"
