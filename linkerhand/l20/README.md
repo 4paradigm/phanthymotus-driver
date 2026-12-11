@@ -1,4 +1,4 @@
-# LinkerHand L20 USB-CAN 驱动与五张卡片
+# LinkerHand L20 USB-CAN 驱动与六张卡片
 
 本目录适配第四范式 Agent Core / PhanthyMotus，当前开发和实测设备为 **L20-10**：16 个主动关节、USB-CAN、五指指尖触觉反馈。L20 Lite（又称 L10）的 RS-485/Modbus 驱动位于相邻的 `l20_lite` 目录。
 
@@ -8,13 +8,30 @@
 | `hand_gesture` | `actuator` | 预置手势、0–9 数字及已调试的拇指避碰路径 |
 | `hand_grasp` | `actuator` | 自适应接触停止抓取、释放和状态读取 |
 | `hand_tactile` | `sensor` | 按卡片选择采集左右手触觉，发布供 Core 渲染的实时触觉数据 |
+| `servo` | `actuator` | 消费 pose 的 `sensor/pose2d` 骨架，连续视觉伺服五指；不改 pose 卡 |
 | `joints` | `sensor` | 每张卡片选择左手或右手，CAN 接口自动匹配，持续读取 16 主动关节实测位置，只输出该手的实时骨架 |
 
 另有 `model`（`resource`）向 Core 提供左右手骨架 URDF，不是画布卡片。
 
+### 视觉伺服卡 `servo`
+
+`servo` 只消费 pose 卡原有的 `sensor/pose2d` 骨架，不修改 pose 卡。`persons[]` 和传感器采集时间戳 `timestamp` 均为必需字段；缺失采集时间戳的帧直接拒绝运动，不能用驱动接收时刻替代。每张卡片持有独立的 ROS 节点与订阅，按 `instance_id` 创建和销毁，`stop` 不会误关其他实例。它保留投影角度映射作为参考，并在驱动侧增加：
+
+- 连续捏合意图：四指分别与拇指建立稳定候选，联合求解主动关节与同电机耦合的 PIP/DIP、MCP/IP。
+- 完整 URDF 正向运动学、约束限位、阻尼最小二乘和参考姿态正则化；其他三指不参与每次求解。
+- 采集时间戳 Kalman 角度/角速度估计、EWMA、有限预测、速度/加速度/原始步长限制和到位死区。
+- 四指固定竖直，不做侧摆；手背视角丢失指尖时用 MCP 弯曲比例补全，四指 MCP 同时弯曲时补全握拳。
+- 点赞时拇指按 `thumb_up_gesture` 外翻；同侧手才驱动同侧机械手，默认不做跨手回退。
+
+`mapping_mode: kinematic` 是随包默认值。`resource/SOURCE.md` 记录了厂家确认：`L20_10`/`L20_11` 别名 `G20`，这套 G20 文件就是 L20-10 的正确模型；右侧 URDF 内部的 `linkerhand_L25NS_right.urdf` 只是 SolidWorks 导出名。`calibration_verified` 与 `right_urdf_verified` 因此为 true。映射后的 20 维原始位置会先转换为 `motus.control/1` 的 `joint_position` 命令，经共享 `common.control.ControlSink` 检查新鲜度、序号、步长、硬限位与看门狗后才写入电机；`info.control_interface` 返回同一 descriptor（`force_torque: null`）。保留槽位 11–14 在 descriptor 中固定为 `[0,0]`，并在提交前清零，避免上游误以为可驱动。Jetson 实测单次捏合求解 20–33 ms、CAN 写约 15 ms、控制周期 33 ms；观测 250 ms、看门狗 750 ms 是在此基础上为 pose 传输留出的保守上限，尚未完成相机到 pose 的端到端时延标定。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全、CAN 失败恢复和停止/回调竞争，但不代表真实接触点或深度精度已标定。
+
 `hand_grasp` 使用指尖触觉阵列峰值停止进给，不进行恒压调节，也不判断物体是否抓稳。当前触觉读数没有力值标定关系，原始值不能直接换算为牛顿。
 
 本版将原 `side_grasp/top_grasp` 替换为 `adaptive_grasp`，不再公开手势动作 `count`，基础控制和手势动作也不再接受 `hold_torque` 参数。已有调用应按本版卡片参数更新；自适应抓握会保持原位置目标与输出限值，直到释放或停止。
+
+## 标定文件来源
+
+`calibration/` 中的 JSON 是厂家 G20 参考机标定表和示例序列号，不是逐台实测序列号；URDF 是随包模型数据。厂家 SDK 与 `resource/SOURCE.md` 确认 `L20_10` 别名 `G20`，该套文件适用于 L20-10；右侧 URDF 内部名称 `linkerhand_L25NS_right.urdf` 只是 SolidWorks 导出名。左手四指侧摆表按 `joints_model.NEGATED_TABLES` 取反使用。
 
 ## 1. 硬件连接与关节映射
 
