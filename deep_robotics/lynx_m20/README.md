@@ -41,3 +41,19 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Optional gas sensor
+
+The existing local gas relay on GOS sends exactly six verified concentration channels: CO, H2S, O2, EX, CO2 and NOX. `gas_sensor` exposes only those six numeric values, their fixed channel units, and the minimal runtime metadata `state`, `fresh`, `age_s` and `topic_out`. Raw alarm codes are deliberately not exposed because their semantics have not been verified. Temperature, humidity, pressure, pump status, device faults, calibration, history, trends and statistics are outside this card and must be implemented as separate cards only after their source interfaces are verified. This card does not open the serial port or write Modbus registers. The sensor is discoverable by default, can be omitted with `gas_sensor.enabled: false`, and accepts `start`, `query`/`info`, and `stop`. The deployment variable `M20_MODEL_VARIANT=pro` overrides the packaged Standard default so Pro odometry/navigation remain registered. Its default configuration refuses receiver registration: the vendor relay retains only the last registered receiver. Enable only after the operator confirms exclusive use; do not repeatedly register or take over an existing receiver. The driver must share the relay host network namespace. A sample becomes stale after three seconds; stale concentrations are null. Use only an operator-approved deployment configuration with `allow_exclusive_registration: true` or the driver container environment `M20_GAS_RELAY_EXCLUSIVE=true` for the single receiver. The environment overrides the YAML value; `false` or any invalid value denies registration. This setting is per deployment, not an MCP action parameter. Configure it through the authorized deployment configuration, recreate the driver, then click Start in Canvas. Start never registers during driver boot. Stop closes the local socket but does not guarantee relay-side unregister; the next authorized receiver must register again. Keep the public image default false.
+
+## DDS deployment isolation
+
+Reuses the shared two-process Lynx M20 DDS deployment pattern from #768/#797. The service fragment mounts the fleet loopback profile read-only, sets domain 42, uses host networking and bounded local logging. The body process selects a robot-interface-only profile; a spawned Core publisher uses the fleet profile. The gas publisher lane is declared before bridge startup, but UDP registration still requires explicit authorized Card Start. Configure `M20_MODEL_VARIANT=pro` and, after exclusive receiver approval, `M20_GAS_RELAY_EXCLUSIVE=true` in the deployment environment. Do not run a second full Driver on the same host. Offline checks do not replace actual discovery and Canvas acceptance.
+
+## 后续独立 Card 边界
+
+- `gas_alarm`：只有在厂商报警码、各通道阈值和报警复位语义完成核验后开发。
+- `gas_environment`：承载温度、湿度、压力等环境量；先确认这些数值是否由同一设备接口输出。
+- `gas_device_status`：承载泵状态、传感器故障、电池和校准状态；仅接入协议真实提供的字段。
+- `gas_history`：承载历史记录、实时曲线、最大值、最小值和平均值；先确认设备记录读取接口及时间戳语义。
+- `gas_sampling`：承载定时/主动采样或泵控制；必须先确认厂商控制协议及其对原厂服务的影响。
