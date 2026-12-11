@@ -1010,11 +1010,6 @@ class A3Nodes:
                 })
             except (ImportError, AttributeError):
                 pass
-            try:
-                from aimdk.protocol.aim_master import am_channel_pb2
-                self._pb.setdefault("commands", {})["HFAEmoction"] = am_channel_pb2.HFAEmoction
-            except (ImportError, AttributeError):
-                pass
         # ProcessedAudioOutput is optional across A3 SDK wheel revisions. It
         # must never disable the independent BMS/emergency decoders.
         if self._pb is not None:
@@ -1080,14 +1075,10 @@ class A3Nodes:
                 self._wrapper_msg_type, "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel", 10)
             self.waist_pub = self.robot.create_publisher(
                 self._wrapper_msg_type, "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel", 10)
-            self.face_play_pub = self.robot.create_publisher(
-                self._wrapper_msg_type,
-                "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction", 10)
         else:
             self.locomotion_pub = None
             self.waist_pub = None
-            self.face_play_pub = None
-            print("[warn] ros2_plugin_proto not importable — loco/waist_control/face_play "
+            print("[warn] ros2_plugin_proto not importable — loco/waist_control "
                   "command publishers withheld (install the AimDK dev-kit prebuilt)")
         self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
@@ -1674,7 +1665,6 @@ class A3Nodes:
     _PB_TOPIC_MESSAGES = {
         "/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel": "MotionControlLocomotionVelocityChannel",
         "/motion/control/move_waist/pb_3Aaimdk_2Eprotocol_2EMotionControlMoveWaistChannel": "MotionControlMoveWaistChannel",
-        "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction": "HFAEmoction",
     }
 
     def _encode_pb(self, topic, proto_dict):
@@ -5076,72 +5066,338 @@ class InteractionPlugin:
         raise ValueError(f"interaction: unknown action {action!r}")
 
 
+class _FacePlayActionId(str):
+    __slots__ = ()
+    response_mark = "face_play_admitted"
+    requires_response_delivery = True
+
+
+@dataclass
+class _FacePlayback:
+    action_id: str
+    completion_at: float
+    detail: dict
+    report_after: float | None = None
+    cancel_reason: str | None = None
+    timer: threading.Timer | None = None
+
+
+@dataclass
+class _FaceLoop:
+    """A device-side loop (repeat=0): nothing to renew or report, only to stop."""
+    expression: dict
+
+
 class FacePlayPlugin:
     """face_play 卡片：表情播放 + 表情资源列表。
 
-    对应 /skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction 话题
-    （RosMsgWrapper + HFAEmoction）+ HDU
+    对应遥控器 MQTT /aimmaster/face/play（AimRT 封装的 HFAEmoction）+ HDU
     ResourceService/GetResourceList（emoticon 类）。is_stop=true 可取消所有
     正在播放的表情（此场景其余字段可空）。
     """
 
+    MQTT_TOPIC = "/channel/%2Faimmaster%2Fface%2Fplay/pb%3Aaimdk.protocol.HFAEmoction"
+    PLAY_TIMEOUT_S = 600
+
     def __init__(self, nodes):
         self.nodes = nodes
+        self._play_lock = threading.Lock()
+        self._active_play: _FacePlayback | _FaceLoop | None = None
+        self._pending_plays: dict[str, _FacePlayback] = {}
 
     def get_tool(self):
         schema = action_schema(
-            {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path"], "播放表情动画（e_id 可选，repeat 为重播次数）"),
+            {"list": ([], "列出所有可用表情 expressions：序号 index、原始资源 ID e_id、名称 name、"
+                             "单次时长 duration_ms；resources 为原始资源信息"),
+             "play": (["index", "repeat"],
+                      "输入 list 返回的表情序号 index 播放；"
+                      "默认持续播放，直到 cancel 或新的 play"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
-                "e_path": {"type": "string", "description": "表情文件绝对路径（list → emoticon）"},
-                "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
-                "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
+                "index": {"type": "integer", "minimum": 1,
+                          "description": "输入 list 返回的表情序号（1、2、3…）"},
+                "repeat": {"type": "integer", "minimum": 0, "default": 0,
+                           "description": "省略或填 0 持续播放，正整数指定播放次数"},
             },
         )
+        # AimDK publishes no per-play completion receipt for this interface.
+        schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
         # 表情显示在头部屏幕上 —— 与 head_control 同一 head 通道。
         schema["x-resource"] = "head"
         return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
-                                             "GetResourceList RPC；e_path 为 emoticon 资源绝对路径，priority 固定 440）",
+                                             "GetResourceList RPC；先 list 查看表情序号，priority 固定 440）",
                     schema)
+
+    def _expressions(self):
+        """(expressions, raw resources) from one GetResourceList read.
+
+        ``expressions`` keeps playable emoticons in resource order, one entry per
+        path; ``index`` is the 1-based position in it. play resolves
+        ``index`` against a fresh read so the path and duration
+        always come from the same resource record.
+        """
+        response = self.nodes.rpc.resource_list("emoticon")
+        resources = response.get("resources")
+        data = response.get("data")
+        if resources is None and isinstance(data, dict):
+            resources = data.get("resources")
+        if resources is None:
+            resources = []
+        if not isinstance(resources, list):
+            raise RpcError("GetResourceList: resources 必须为列表")
+        expressions, seen = [], set()
+        for resource in resources:
+            if not isinstance(resource, dict):
+                continue
+            path = resource.get("resource_path")
+            if not isinstance(path, str) or not path.startswith("/") or path in seen:
+                continue
+            seen.add(path)
+            extra = resource.get("emoticon_extra_info")
+            names = extra.get("display_name") if isinstance(extra, dict) else None
+            names = names if isinstance(names, dict) else {}
+            duration = resource.get("duration")
+            if not (isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0):
+                duration = None
+            expressions.append({
+                "index": len(expressions) + 1,
+                "e_id": resource.get("resource_id"),
+                "name": names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path,
+                "duration_ms": duration,
+                "e_path": path,
+            })
+        return expressions, resources
+
+    def _resolve_expression(self, index):
+        """(expression, None) on success, else (None, rejection)."""
+        try:
+            expressions, _ = self._expressions()
+        except Exception as exc:
+            return None, _rejected("NOT_READY", f"无法读取表情库: {exc}", "检查 HDU 连接后重试")
+        if 1 <= index <= len(expressions):
+            return expressions[index - 1], None
+        return None, _rejected("UNKNOWN_EXPRESSION",
+                               f"index={index} 超出范围（共 {len(expressions)} 个表情）",
+                               "先调用 list 查看可用表情的 index")
+
+    @staticmethod
+    def _int_arg(args, key):
+        value = args.get(key)
+        if value is None or value == "":
+            return None
+        _require(not isinstance(value, bool), f"{key} 必须为整数")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} 必须为整数") from None
+
+    def response_sent(self, action_id):
+        if not isinstance(action_id, _FacePlayActionId):
+            return
+        with self._play_lock:
+            playback = self._pending_plays.get(action_id)
+            if playback is None or playback.report_after is not None:
+                return
+            # The write precedes Agent Core's registration. Keep a short grace period
+            # after it, including when cancel arrived while the reply was being written.
+            playback.report_after = time.monotonic() + 1.0
+            self._schedule_play_report(playback)
+
+    def response_failed(self, action_id):
+        if not isinstance(action_id, _FacePlayActionId):
+            return
+        with self._play_lock:
+            playback = self._pending_plays.get(action_id)
+            if playback is not None and playback.report_after is None:
+                self._pending_plays.pop(action_id)
+                if self._active_play is playback:
+                    # Nobody will track this play any more, so stop it on the screen too.
+                    self._active_play = None
+                    self._publish_stop()
+
+    def _schedule_play_report(self, playback):
+        """Arm the terminal report after the admission response. Caller holds the lock."""
+        if playback.report_after is None:
+            return
+        if playback.timer is not None:
+            playback.timer.cancel()
+        deadline = playback.report_after
+        if playback.cancel_reason is None:
+            deadline = max(deadline, playback.completion_at)
+        playback.timer = threading.Timer(max(0.0, deadline - time.monotonic()),
+                                         self._finish_play, args=(playback.action_id,))
+        playback.timer.daemon = True
+        playback.timer.start()
+
+    def _finish_play(self, action_id):
+        with self._play_lock:
+            playback = self._pending_plays.get(action_id)
+            if playback is None or playback.report_after is None:
+                return
+            self._pending_plays.pop(action_id)
+            if self._active_play is playback:
+                self._active_play = None
+        if playback.cancel_reason is None:
+            _acp_notify(action_id, "completed", playback.detail, "face_play")
+        else:
+            _acp_notify(action_id, "cancelled", {"reason": playback.cancel_reason}, "face_play")
+
+    def _retire_playback(self, reason):
+        """Drop the active playback and settle its ACP action. Caller holds the lock."""
+        active, self._active_play = self._active_play, None
+        if isinstance(active, _FacePlayback):
+            active.cancel_reason = reason
+            self._schedule_play_report(active)
+            return active.action_id
+        return None
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        self._cancel("driver_stopped", only_if_active=True)
+
+    def _publish_stop(self):
+        return self._publish({"header": create_header(), "e_path": "", "e_id": -1,
+                              "repeat": 0, "priority": 440, "is_stop": True})
+
+    def _cancel(self, reason, *, only_if_active=False):
+        with self._play_lock:
+            if self._active_play is None and only_if_active:
+                return {"state": "idle"}
+            rejected = self._publish_stop()
+            if rejected:
+                # The device is still playing, so keep tracking it for a retry.
+                return rejected
+            action_id = self._retire_playback(reason)
+        result = {"state": "published", "is_stop": True}
+        if action_id is not None:
+            result["cancelled_action_id"] = action_id
+        return result
+
+    @staticmethod
+    def _mqtt_frame(payload):
+        from aimdk.protocol.aim_master.am_channel_pb2 import HFAEmoction
+
+        message = HFAEmoction()
+        _fill_protobuf(message.header, payload["header"])
+        message.e_path = payload["e_path"]
+        message.e_id = payload["e_id"]
+        message.repeat = payload["repeat"]
+        message.priority = payload["priority"]
+        message.is_stop = payload["is_stop"]
+        # AimRT channel envelope: length-prefixed "pb", zero context pairs, then protobuf.
+        return b"\x02pb\x00" + message.SerializeToString()
+
+    def _send_mqtt(self, frame):
+        import paho.mqtt.client as mqtt
+
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        client.connect_timeout = 3.0
+
+        def poll(deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MQTT broker acknowledgment timed out")
+            rc = client.loop(timeout=min(remaining, 0.25))
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(mqtt.error_string(rc))
+
+        try:
+            client.connect(self.nodes.rpc.mdu_port, 1883)
+            deadline = time.monotonic() + 3.0
+            while not client.is_connected():
+                poll(deadline)
+            receipt = client.publish(self.MQTT_TOPIC, frame, qos=1, retain=False)
+            if receipt.rc != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError(mqtt.error_string(receipt.rc))
+            while not receipt.is_published():
+                poll(deadline)
+        finally:
+            client.disconnect()
+
+    def _publish(self, payload):
+        try:
+            self._send_mqtt(self._mqtt_frame(payload))
+        except ImportError as exc:
+            return _rejected("NOT_READY", f"表情 MQTT 依赖未就绪: {exc}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _rejected("MQTT_PUBLISH_FAILED", f"未能确认表情 MQTT 发布: {exc}",
+                             topic=self.MQTT_TOPIC)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            return {"state": "idle"}
+            result = self._cancel("project_stopped", only_if_active=True)
+            return result if result["state"] == "rejected" else {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            response = self.nodes.rpc.resource_list("emoticon")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
+            expressions, resources = self._expressions()
+            # resources keeps the original list contract for existing callers.
+            return {"expressions": expressions, "resources": resources}
         if action == "play":
-            e_path = args.get("e_path", "")
-            _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")
+            index = self._int_arg(args, "index")
+            repeat = self._int_arg(args, "repeat") or 0
+            _require(args.get("e_id") is None, "仅支持通过表情序号 index 选择表情")
+            _require(index is not None and index >= 1, "需要提供从 1 开始的表情序号 index")
+            _require(repeat >= 0, "repeat 必须为 0 或正整数")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
+            expression, rejected = self._resolve_expression(index)
+            if rejected:
+                return rejected
+            selected = {key: expression[key] for key in ("index", "e_id", "name")}
+            if repeat:
+                if expression["duration_ms"] is None:
+                    # Without a duration the driver cannot report completion, and
+                    # Agent Core would release the head barrier early.
+                    return _rejected("DURATION_UNAVAILABLE", f"表情 {expression['name']} 没有有效时长",
+                                     "省略 repeat 持续播放，或换一个 duration_ms 非空的表情",
+                                     expression=selected)
+                # Stay inside the ACP timeout, with room to deliver the completion.
+                max_duration_ms = (self.PLAY_TIMEOUT_S - 10) * 1000
+                duration_ms = math.ceil(expression["duration_ms"] * repeat)
+                if duration_ms > max_duration_ms:
+                    return _rejected("DURATION_TOO_LONG",
+                                     f"总时长 {duration_ms} ms 超过上限 {max_duration_ms} ms",
+                                     "减少 repeat，或省略 repeat 持续播放", expression=selected)
             payload = {
                 "header": create_header(),
-                "e_path": e_path,
-                "e_id": int(args.get("e_id", 0)),
-                "repeat": int(args.get("repeat", 1)),
+                "e_path": expression["e_path"],
+                "e_id": -1,
+                "repeat": repeat or -1,
                 "priority": 440,
                 "is_stop": False,
             }
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {**payload, "state": "published"}
+            with self._play_lock:
+                if self._active_play is not None:
+                    rejected = self._publish_stop()
+                    if rejected:
+                        return rejected
+                    self._retire_playback("replaced_by_play")
+                rejected = self._publish(payload)
+                if rejected:
+                    return rejected
+                if repeat == 0:
+                    # No action_id keeps the loop outside the ACP barrier, so the
+                    # agent can keep using other tools while the face plays.
+                    self._active_play = _FaceLoop(selected)
+                    return {"state": "looping", "expression": selected, **payload, "repeat": repeat}
+                action_id = f"face_play_{uuid4().hex[:8]}"
+                timing = {"duration_ms": duration_ms, "completion_source": "resource_duration_estimate"}
+                detail = {"expression": selected, "e_path": payload["e_path"],
+                          "repeat": payload["repeat"], **timing}
+                playback = _FacePlayback(action_id, time.monotonic() + duration_ms / 1000.0, detail)
+                self._pending_plays[action_id] = playback
+                self._active_play = playback
+            return {"state": "playing", "action_id": _FacePlayActionId(action_id),
+                    "expected_duration_s": duration_ms / 1000.0, "expression": selected,
+                    **timing, **payload}
         if action == "cancel":
-            payload = {"header": create_header(), "e_path": "", "e_id": 0,
-                       "repeat": 0, "priority": 440, "is_stop": True}
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {"state": "published", "is_stop": True}
+            return self._cancel("cancelled_by_request")
         raise ValueError(f"face_play: unknown action {action!r}")
 
 
@@ -6708,7 +6964,7 @@ def build_plugins(config, namespace, ros2):
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
-    without audio access). loco/waist_control/face_play need ros2_plugin_proto
+    without audio access). loco/waist_control need ros2_plugin_proto
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
     entirely when it is not importable.
     """
@@ -6753,7 +7009,7 @@ def build_plugins(config, namespace, ros2):
             # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
             print(f"[vision_capture] disabled: camera stream {stream} not selected",
                   flush=True)
-    # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
+    # loco/waist_control publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
@@ -6787,7 +7043,7 @@ def build_plugins(config, namespace, ros2):
         plugins["interaction"] = InteractionPlugin(nodes)
     if enabled("resources"):
         plugins["model"] = ModelPlugin(nodes)
-    if enabled("face_play") and wrapper_cmds:
+    if enabled("face_play"):
         plugins["face_play"] = FacePlayPlugin(nodes)
     if enabled("skill_play"):
         plugins["skill_play"] = SkillPlayPlugin(nodes)
