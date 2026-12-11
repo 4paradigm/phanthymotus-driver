@@ -224,14 +224,24 @@ def test_hardware_lifecycle_evidence_expires(rig):
     assert client.get_lifecycle_state(max_age_s=2.5) == "unknown"
 
 
-def test_active_q5_neck_fault_blocks_motion_until_cleared(rig):
+@pytest.mark.parametrize(("joint_name", "level", "blocked"), [
+    ("neck_yaw_joint", 2, True),
+    ("neck_yaw_joint", 3, False),
+    ("left_elbow_pitch_joint", 1, True),
+    ("left_elbow_pitch_joint", 2, False),
+])
+def test_q5_faults_use_numeric_severity_and_clear_on_update(rig, joint_name, level, blocked):
     plugin = rig.make(False)
     interlocks = plugin._interlocks
-    fault = SimpleNamespace(joint_name="neck_yaw_joint", fault_code=31,
-                            level=2, is_active=True, CRITICAL=1, ERROR=2)
+    fault = SimpleNamespace(joint_name=joint_name, fault_code=31,
+                            level=level, is_active=True, CRITICAL=b"\x01", ERROR=b"\x02")
     head_servo._RobotInterlocks._on_faults(interlocks, SimpleNamespace(faults=[fault]))
     result = plugin.dispatch("start", {})
-    assert not result["ok"] and "neck_yaw_joint fault 31" in result["message"]
+    assert result["ok"] is not blocked
+    if blocked:
+        assert f"{joint_name} fault 31" in result["message"]
+    else:
+        assert plugin.dispatch("stop", {})["ok"]
     fault.is_active = False
     head_servo._RobotInterlocks._on_faults(interlocks, SimpleNamespace(faults=[fault]))
     assert plugin.dispatch("start", {})["ok"]

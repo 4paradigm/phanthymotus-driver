@@ -30,6 +30,9 @@ LIFECYCLE_MAX_AGE_S = 2.5
 SUBSCRIPTION_TIMEOUT_S = 1.0
 MPC_POLL_S = 0.15
 MPC_MAX_AGE_S = 0.4
+# FaultStatus.msg declares byte constants, while its level field is uint8.
+FAULT_LEVEL_CRITICAL = 1
+FAULT_LEVEL_ERROR = 2
 TOPIC_PATTERN = re.compile(r"(?:/[a-zA-Z_][a-zA-Z0-9_]*)+")
 
 
@@ -84,8 +87,8 @@ class _RobotInterlocks:
         self.blocking_fault = next(
             (f"{fault.joint_name or 'Q5'} fault {fault.fault_code}"
              for fault in message.faults if fault.is_active
-             and (fault.level <= fault.CRITICAL or
-                  (fault.joint_name in JOINTS and fault.level <= fault.ERROR))),
+             and (fault.level <= FAULT_LEVEL_CRITICAL or
+                  (fault.joint_name in JOINTS and fault.level <= FAULT_LEVEL_ERROR))),
             None,
         )
 
