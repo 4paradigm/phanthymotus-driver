@@ -51,6 +51,8 @@ class BridgeWorker:
         self._media_lock = threading.Lock()
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
+        self._head_q = self._ctx.Queue(maxsize=2)
+        self._head_subscription = self._ctx.Value("q", 0)
         self._proc = None
         self._debug = debug
         self._namespace = namespace
@@ -59,8 +61,8 @@ class BridgeWorker:
         """Spawn the bridge subprocess."""
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
-            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q,
-                  self._debug, self._namespace),
+            args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q, self._head_q,
+                  self._head_subscription, self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
         )
         self._proc.start()
@@ -116,6 +118,33 @@ class BridgeWorker:
         except Exception:
             return None
 
+    def configure_head_servo(self, topic, session):
+        if self._proc is None or not self._proc.is_alive():
+            return False
+        self._cmd_q.put_nowait({"kind": "head_servo_config", "topic": topic, "session": session})
+        return True
+
+    def head_servo_subscription(self, session):
+        if self._proc is None or not self._proc.is_alive():
+            return "bridge_exited"
+        subscription = self._head_subscription.value
+        if subscription == session:
+            return "ready"
+        if subscription == -session:
+            return "failed"
+        return "pending"
+
+    def pop_head_command(self, session):
+        latest = None
+        for _ in range(2):
+            try:
+                packet_session, data = self._head_q.get_nowait()
+            except queue.Empty:
+                break
+            if packet_session == session:
+                latest = data
+        return latest
+
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
         try:
@@ -130,7 +159,8 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, debug: bool, namespace: str):
+                           audio_q: mp.Queue, speaker_q: mp.Queue, head_q: mp.Queue,
+                           head_subscription, debug: bool, namespace: str):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
         from common import logsafe
@@ -140,7 +170,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
             f"[BridgeWorker] logsafe unavailable ({exc}); stdout unprotected\n")
 
     # ── Environment: Force Domain 42 + FastDDS in subprocess ────────────────────
-    os.environ["ROS_DOMAIN_ID"] = "42"
+    os.environ["ROS_DOMAIN_ID"] = os.environ.get("AGENT_CORE_ROS_DOMAIN_ID") or "42"
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     # The bridge is in a separate Docker process from Agent Core. Force the
@@ -162,7 +192,8 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     from sensor_msgs.msg import CompressedImage, Image
     from audio_msgs.msg import AudioChunk
 
-    print(f"[BridgeWorker:pid={os.getpid()}] subprocess ready (Domain 42/FastDDS)", flush=True)
+    print(f"[BridgeWorker:pid={os.getpid()}] subprocess ready "
+          f"(Domain {os.environ['ROS_DOMAIN_ID']}/FastDDS)", flush=True)
 
     # ── DDS/ROS2 init ──────────────────────────────────────────────────────────
     rclpy.init()
@@ -210,6 +241,7 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     # a reliability negotiation mismatch or unnecessary retransmission delay.
     pub_mic = node.create_publisher(AudioChunk, f"{prefix}/mic/audio", QOS_AUDIO)
     speaker_sub = None
+    head_sub = None
     mic_frames_published = 0
     speaker_frames_received = 0
     speaker_duplicate_frames_dropped = 0
@@ -368,6 +400,20 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    def enqueue_head_command(session, msg):
+        if len(msg.data) > 8192:
+            return
+        try:
+            head_q.put_nowait((session, msg.data))
+            return
+        except queue.Full:
+            pass
+        try:
+            head_q.get_nowait()
+            head_q.put_nowait((session, msg.data))
+        except (queue.Empty, queue.Full):
+            pass
+
     while running:
         # Commands are rare.  Do not block this loop waiting for one: browser
         # mic uploads arrive as bursts of 1 KiB DDS samples, and a 50 ms wait
@@ -392,6 +438,23 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     AudioChunk, str(cmd["topic"]), _on_speaker, QOS_AUDIO)
                 node.get_logger().info(
                     f"speaker subscribed to {cmd['topic']} (BEST_EFFORT)")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "head_servo_config":
+                session = cmd["session"]
+                head_subscription.value = 0
+                try:
+                    if head_sub is not None:
+                        node.destroy_subscription(head_sub)
+                        head_sub = None
+                    if cmd["topic"]:
+                        head_sub = node.create_subscription(
+                            String, cmd["topic"],
+                            lambda msg, session=session: enqueue_head_command(session, msg),
+                            QOS_SENSOR)
+                        head_subscription.value = session
+                except Exception as exc:
+                    if session is not None:
+                        head_subscription.value = -session
+                    node.get_logger().error(f"head_servo subscription update failed: {exc}")
             elif debug:
                 node.get_logger().debug(f"bridge cmd: {cmd}")
         except Exception:
