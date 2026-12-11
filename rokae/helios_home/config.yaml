@@ -19,8 +19,11 @@ localization_ok_statuses: [0]
 navigate_approach: true       # 先用 nav.async_NavigateTo 自由导航避障接近桩位
 nav_stop_dist_m: 0.35         # 停障距离，VMR 运行时生效
 nav_slow_dist_m: 0.8          # 减速距离，-1 表示不启用
-coarse_dock: true             # 最后30cm用车尾点云做粗对齐，再交给底盘对正
-coarse_max_distance_m: 0.3    # 粗对齐最多倒车距离，硬上限，防止冲过充电桩
+# 点云粗对齐已禁用：该 VMR SDK 的 point_cloud/obstacle C++ 回调会抢占 worker
+# 的 RPC 线程，导致所有 snapshot 请求超时（真机复现 0.3s -> 5s timeout）。
+# 最终对接由 VMR async_charge_task 的 V 型导向槽完成。
+coarse_dock: false            # 必须保持 false，直到 SDK 提供安全的订阅方式
+coarse_max_distance_m: 0.3    # 保留参数，仅当 coarse_dock 重新启用时生效
 undock_distance_m: 0.4
 undock_angle_deg: 180
 ros_namespace: rokae_helios

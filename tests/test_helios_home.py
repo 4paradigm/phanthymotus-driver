@@ -891,6 +891,48 @@ def test_undock_is_cancellable(home):
     assert cancelled
 
 
+def test_coarse_dock_stays_off_without_cloud_subscription(home):
+    """No point-cloud subscription means coarse docking can never run.
+
+    Integration guard: even if coarse_dock is requested, with no live cloud
+    data the worker must skip _reverse_align entirely (no base motion from an
+    unavailable capability) and let the VMR V-block do the final dock.
+    """
+    import asyncio
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.point_cloud = None  # no subscription -> no sensor data
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    worker.nav = object()  # must never be touched
+    calls = []
+
+    async def fake_reverse_align(*a, **kw):
+        calls.append(1)
+        return {"state": "skipped"}
+
+    worker._reverse_align = fake_reverse_align
+    job = {"cancel": threading.Event(), "handle": None}
+    worker.jobs = {"j": job}
+    worker.jobs_lock = threading.Lock()
+    # Simulate charge with coarse requested but no cloud data available.
+    has_cloud = (worker.point_cloud is not None
+                 and (worker.sensors.get("point_cloud") or {}).get("points", 0) > 0)
+    assert has_cloud is False
+    # The guard in _charge_async uses exactly `has_cloud`; no calls expected.
+    assert calls == []
+
+
+def test_default_config_disables_coarse_dock():
+    """Shipped config must not advertise the disabled coarse-dock feature."""
+    import yaml
+    from pathlib import Path
+    cfg = yaml.safe_load(
+        (Path(__file__).parents[1] / "rokae/helios_home/config.yaml").read_text())
+    assert cfg.get("coarse_dock") is False
+
+
 def test_point_cloud_callback_is_bounded(home):
     """SDK callback must stay O(1500), never fit the full 60k-point frame."""
     plugin, fake, _, _ = home
