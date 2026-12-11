@@ -38,8 +38,8 @@ DEFAULT_CMD_DURATION_S = 0.5
 STANDING_FSMS = frozenset((500, 501, 801, 802))
 FSM_MAX_AGE_S = 1.0
 
-# Measured on G1 (54 cm overall shoulder/chassis width -> 0.27 m half-width).
-FOOTPRINT_HALF_WIDTH_M = 0.27
+# Measured on G1 with swing/arm clearance margin (0.30 m half-width).
+FOOTPRINT_HALF_WIDTH_M = 0.30
 FOOTPRINT_HALF_LENGTH_M = 0.12
 FOOTPRINT_HEIGHT_M = 1.32
 
@@ -182,9 +182,7 @@ class G1LocoServoPlugin:
 
         self._sink: ControlSink | None = None
         self._sub_node = None
-        self._state_pub = None
         self._ticker = None
-        self._state_topic = f"/{self._namespace}/loco_servo/state"
         self._running = False
         self._paused = False
         self._shutdown = False
@@ -285,11 +283,6 @@ class G1LocoServoPlugin:
             "topic_in": [
                 {"format": "control/velocity",
                  "desc": "motus.control/1 twist [vx, vy, vz, wx, wy, wz]"},
-            ],
-            "topic_out": [
-                {"topic": self._state_topic,
-                 "format": "data/json",
-                 "desc": "loco_servo 实时状态流（state / dry_run / applied / last_twist / fsm）"},
             ],
             "configSchema": {
                 "type": "object",
@@ -423,7 +416,6 @@ class G1LocoServoPlugin:
                 "dry_run": summary["dry_run"],
                 "require_standing": summary["require_standing"],
             }
-        self._publish_state()
         return {
             "ok": True,
             "status": "configured",
@@ -500,9 +492,6 @@ class G1LocoServoPlugin:
             "state": "ready",
             "stream_state": summary["state"],
             "cmd_duration_s": self._cmd_duration_s,
-            "topic_out": [
-                {"topic": self._state_topic, "format": "data/json"},
-            ],
             "control_interface": self._interface(),
         }
 
@@ -539,7 +528,6 @@ class G1LocoServoPlugin:
             self._rebase_zero()
         elif resumed:
             print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
-        self._publish_state()
         return {
             **self._status_summary(),
             "last_stop_ret": self._last_stop_ret,
@@ -578,26 +566,8 @@ class G1LocoServoPlugin:
                 "cmd_duration_s": self._cmd_duration_s,
                 "last_ret": self._last_ret,
                 "last_stop_ret": self._last_stop_ret,
-                "topic_out": [
-                    {"topic": self._state_topic, "format": "data/json"},
-                ],
                 "control_interface": self._interface(),
             }
-
-    def _publish_state(self):
-        pub = self._state_pub
-        if pub is None:
-            return
-        try:
-            from std_msgs.msg import String
-            msg = String()
-            msg.data = json.dumps(
-                {**self._status_summary(), "ts": round(time.time(), 3)},
-                ensure_ascii=False,
-            )
-            pub.publish(msg)
-        except Exception:
-            pass
 
     # ── ROS2 subscription & watchdog ─────────────────────────────────────────
 
@@ -613,14 +583,12 @@ class G1LocoServoPlugin:
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
         node.create_subscription(String, topic, self._on_message, qos)
-        self._state_pub = node.create_publisher(String, self._state_topic, qos)
         ticker = node.create_timer(WATCHDOG_MS / 2000.0, self._tick)
         self._executor.add_node(node)
         self._sub_node = node
         self._ticker = ticker
 
     def _close_node(self, node, ticker):
-        self._state_pub = None
         if node is None:
             return
         if ticker is not None:
@@ -694,7 +662,6 @@ class G1LocoServoPlugin:
             sink = self._sink if (self._running and not self._paused) else None
         if sink is not None:
             sink.tick()
-        self._publish_state()
 
     def _rebase_zero(self):
         """Reset ControlSink slew baseline to zero after a confirmed hold (outside submit)."""

@@ -312,7 +312,6 @@ class _TestableServo(loco_servo.G1LocoServoPlugin):
     def _open(self, topic: str):
         self._sub_node = _FakeSubNode()
         self._ticker = object()
-        self._state_pub = None
 
 
 class TestG1LocoServo(unittest.TestCase):
@@ -338,11 +337,11 @@ class TestG1LocoServo(unittest.TestCase):
             expected_hz=10.0,
             min_vx=0.20,
             min_wz=0.30,
-            footprint_half_width=0.27,
+            footprint_half_width=0.30,
             footprint_source="measured",
         )
         desc = parse_descriptor(raw)
-        self.assertEqual(raw["footprint"]["half_width"], 0.27)
+        self.assertEqual(raw["footprint"]["half_width"], 0.30)
         self.assertEqual(raw["footprint"]["source"], "measured")
         # Step limit must be >= standstill deadband
         self.assertGreaterEqual(raw["limits"]["max_delta_per_step"][0], 0.20)
@@ -485,6 +484,7 @@ class TestG1LocoServo(unittest.TestCase):
             "ubuntu", _FakeExecutor(), client, lambda: fsm,
         )
         tool = servo.get_tool()
+        self.assertNotIn("topic_out", tool)
         schema = tool["inputSchema"]
         actions = schema["properties"]["action"]["enum"]
         x_params = schema["x-action-params"]
@@ -741,6 +741,17 @@ class TestG1LocoServo(unittest.TestCase):
         if not main_path.is_file():
             main_path = Path("/work/main.py")
         self.assertIn("create_servo_client(LocoClient, 0.05)", main_path.read_text(encoding="utf-8"))
+
+    def test_switch_mode_expert_pauses_loco_servo_before_fsm_rpc(self):
+        dev_path = _G1_DIR / "device.py"
+        if not dev_path.is_file():
+            dev_path = Path("/work/device.py")
+        src = dev_path.read_text(encoding="utf-8")
+        branch = src[src.index('elif action == "switch_mode_expert":'):]
+        branch = branch[:branch.index('elif action == "set_stand_height":')]
+        pause_idx = branch.index("self._pause_loco_servo()")
+        rpc_idx = branch.index("self._client.SetFsmId(")
+        self.assertLess(pause_idx, rpc_idx)
 
 
 class TestErrorLogThrottling(unittest.TestCase):
