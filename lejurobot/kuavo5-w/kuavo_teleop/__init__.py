@@ -161,6 +161,11 @@ class KuavoTeleopPlugin:
                 if self._player is None:
                     from .teach import Player
                     self._player = Player(self._bundle)
+                if self._executor is not None:
+                    # Playback writes the same topics as live output, so it needs
+                    # the same resume/mode preparation. require_motion alone only
+                    # checks the driver's own flags and can be stale.
+                    self._executor.prepare()
                 return self._player.play(args.get("file"), speed=args.get("speed", 1.))
             if action == "play_stop":
                 return self._player.stop() if self._player is not None else {"state": "idle"}
