@@ -150,8 +150,12 @@ plugins:
     # 标定完成前 mode 配成 live 会在构造时 fail-closed。
     mode: "shadow"
     position_scale: 0.5
+    # 示教轨迹与技能包落盘目录（容器内路径，宿主 /opt/phanthy-motus/data 挂载）。
+    data_dir: "/opt/phanthy-motus/data/q5"
     # 配对源准入：填入配对设备的 device_id（配对证书 SHA256），bridge 只接受该源；
     # live 另需经 Q5_TELEOP_PAIRING_SECRET 注入密钥，逐帧校验 HMAC 签名。
     allowed_device_id: ""
+  teaching:
+    enabled: true
   robot_status:
     enabled: true

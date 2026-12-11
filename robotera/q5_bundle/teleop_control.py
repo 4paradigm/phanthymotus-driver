@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import threading
@@ -40,10 +41,21 @@ from common.teleop_contract import (
 from control_contract import q5_is_control_ready
 from q5_acp import notify as _acp_notify
 from source_auth import SourceAuthenticator
+from trajectory_control import TrajectoryControl
 
 CARD = "teleop_control"
 TYPE = "actuator"
 URDF_PATH = Path(__file__).parent / "resource" / "q5_model.urdf"
+PROFILE_ID = "robotera_q5_dual_arm_v1"
+PROFILE_VERSION = "1"
+
+
+def _urdf_sha256():
+    try:
+        return hashlib.sha256(URDF_PATH.read_bytes()).hexdigest()
+    except OSError:
+        return "unavailable"
+
 
 
 def _host_boot_id():
@@ -345,6 +357,9 @@ class Plugin:
         self._calib_generation = 0
         self._frames = 0
         self._seq = 0
+        self._generation = 0
+        self._operator = None
+        self._closed = threading.Event()
         self._watchdog_held = False
         self._escalated = False
         self._last_guard = None
@@ -382,6 +397,80 @@ class Plugin:
                 self._guard_node.create_timer(0.1, self._tick_sink)
             except Exception as exc:  # pragma: no cover - STUB 无 rclpy
                 print(f"[teleop_control] live guard unavailable: {exc}", flush=True)
+        # 示教录制/回放适配：执行器视图 + 轨迹控制器。回放与录制在 shadow 下
+        # 只算不发，live 路径待真机 latency/stop 标定后开放。
+        self.executor = _Q5Executor(self)
+        self.trajectory = TrajectoryControl(self, notify=self._notify_completion)
+
+    @property
+    def live(self):
+        return self._mode == "live"
+
+    @property
+    def clock(self):
+        return self._clock
+
+    def can_record(self):
+        """录制前置：必须是 live 映射遥操、会话已开始且基准已建立、输入新鲜。
+
+        shadow 模式结构性返回 False，与 live 红线一致；示教轨迹只能在
+        真机 live 标定开放后录制。
+        """
+        if self._mode != "live" or not self._started or not self._calibrated:
+            return False
+        return self._fresh_feedback() is not None
+
+    def input_status(self):
+        if not self._started:
+            return {"state": "waiting_binding", "hint": "请先 start 建立操作员会话"}
+        if self._escalated:
+            return {"state": "transport_error", "hint": "输入已升级停止，等待新鲜输入恢复"}
+        return {"state": "fresh", "hint": None}
+
+    def _fresh_feedback(self):
+        """读当前真实关节角与角速度；任一关节缺失/反馈陈旧返回 None。"""
+        if not self._available or self._client is None:
+            return None
+        try:
+            snap = self._client.snapshot()
+        except (ValueError, RuntimeError, OSError):
+            return None
+        if not isinstance(snap, dict) or not snap.get("fresh"):
+            return None
+        joints = snap.get("joints", {})
+        vels = snap.get("velocities", {})
+        q, dq = [], []
+        for name in self._joint_order:
+            value = joints.get(name)
+            if value is None or not math.isfinite(float(value)):
+                return None
+            q.append(float(value))
+            velocity = vels.get(name, 0.0)
+            dq.append(float(velocity) if velocity is not None and math.isfinite(float(velocity)) else 0.0)
+        return q, dq
+
+    def _record_frame(self, frame, values14):
+        """把一帧成功解算的目标连同本体反馈写入示教录制器（若正在录制）。"""
+        sink = getattr(self.executor, "record_sink", None)
+        if sink is None:
+            return
+        feedback = self._fresh_feedback()
+        if feedback is None:
+            return
+        q, dq = feedback
+        now_ns = int(self._mono_ns())
+        sink.append({
+            "kind": "target",
+            "target_q": [float(v) for v in values14],
+            "feedback_q": q,
+            "feedback_dq": dq,
+            "t_ns": now_ns,
+            "feedback_ns": now_ns,
+            "source_sequence": int(frame.get("sequence") or self._seq),
+            "mapping_epoch": self._calib_generation,
+            "session_id": self._operator or "local",
+            "sdk_sequence": self._seq,
+        })
 
     def _time_basis(self):
         return "shadow_only_no_live_output"
@@ -668,6 +757,9 @@ class Plugin:
             self._calib_thread = None
             self._calib_action_id = None
             self._calib_stop = threading.Event()
+            self._operator = f"op-{uuid.uuid4().hex}"
+            self._closed.clear()
+            self._generation += 1
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
@@ -845,6 +937,8 @@ class Plugin:
                 }
             result["ik_solved"] = bool(all_solved)
             self._frames += 1
+            if all_solved:
+                self._record_frame(frame, values14)
             if self._mode == "live":
                 if not all_solved:
                     # 残差超差：拒绝下发，不把局部解/停滞解发给硬件。
@@ -919,6 +1013,12 @@ class Plugin:
             self._escalated = False
             self._input_identity = None
             self._input_sequence = -1
+            self._generation += 1
+            self._closed.set()
+            self._operator = None
+            if getattr(self.executor, "record_sink", None) is not None:
+                self.executor.record_sink = None
+            self.trajectory.stop()
             if self._available:
                 self._router.release(CARD)
         if calib_thread is not None and calib_thread is not threading.current_thread():
@@ -952,6 +1052,74 @@ class Plugin:
             return None
         except (ValueError, RuntimeError, OSError) as exc:
             return _failure("TELEOP_ERROR", str(exc))
+
+
+class _Q5Executor:
+    """Arm/feedback view exposed to the teaching workbench.
+
+    Does not own motion or leases; the teleop controller remains the only
+    caller of the shared router. This adapter only reads state and exposes
+    profile/limits/feedback expected by the trajectory layer.
+    """
+
+    def __init__(self, control):
+        self.control = control
+        arm_lower = list(control._arms["left"].lower) + list(control._arms["right"].lower)
+        arm_upper = list(control._arms["left"].upper) + list(control._arms["right"].upper)
+        self.limits = list(zip(arm_lower, arm_upper))
+        self.profile = {
+            "profile_id": PROFILE_ID,
+            "version": PROFILE_VERSION,
+            "arm_joint_names": list(control._joint_order),
+            "urdf_sha256": _urdf_sha256(),
+            "locked_joints": {},
+        }
+        self.record_sink = None
+        self.last_q = None
+
+    @property
+    def lock(self):
+        return self.control._lock
+
+    @property
+    def boot_id(self):
+        return self.control._clock_id
+
+    @property
+    def session_id(self):
+        return self.control._operator
+
+    @property
+    def feedback_epoch(self):
+        return self.control._frames
+
+    @property
+    def profile_sha256(self):
+        return self.profile["urdf_sha256"]
+
+    @property
+    def state(self):
+        return "active" if self.control._started else "idle"
+
+    @property
+    def opening(self):
+        return self.control._calib_thread is not None
+
+    def status(self):
+        return {
+            "state": self.state,
+            "ownership_held": self.control._started,
+            "opening": self.opening,
+            "release": {"operation_id": None, "completed": bool(not self.control._started)},
+        }
+
+    def _fresh(self):
+        feedback = self.control._fresh_feedback()
+        if feedback is None:
+            raise ValueError("no_fresh_feedback")
+        q, dq = feedback
+        self.last_q = q
+        return self.boot_id, q, dq
 
 
 def make_plugin(plugin_config, namespace, executor, client):

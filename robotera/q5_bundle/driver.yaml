@@ -35,5 +35,6 @@ cards:
   - { name: odom,              type: sensor }
   - { name: teleop_state,      type: sensor }
   - { name: teleop_control,    type: actuator }
+  - { name: q5_teaching,        type: actuator }
   - { name: robot_status,      type: sensor }
   - { name: model,             type: resource }

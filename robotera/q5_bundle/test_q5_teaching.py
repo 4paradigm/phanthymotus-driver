@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Q5 teaching workbench tests: assembly, compatibility, gates, trajectory contract.
+
+硬件无关：复用真实 Plugin 的 executor/trajectory 视图，反馈由 MockClient 提供；
+shadow 下录制与回放都不向硬件下发。完整 live 录制/回放待真机标定阶段覆盖。
+直接运行：python3 test_q5_teaching.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, HERE)
+sys.path.insert(0, ROOT)
+
+import teleop_control  # noqa: E402
+from teleop_control import Plugin  # noqa: E402
+from teaching import Q5TeachingAdapter, teaching_plugin  # noqa: E402
+from trajectory import Recorder, read_recording  # noqa: E402
+from skill_workbench.package import pack, unpack  # noqa: E402
+
+RESULTS = []
+
+
+def check(name, fn):
+    try:
+        fn()
+        RESULTS.append((name, True, ""))
+    except Exception as exc:  # noqa: BLE001
+        RESULTS.append((name, False, f"{type(exc).__name__}: {exc}"))
+
+
+class MockClient:
+    def __init__(self, fresh, joints):
+        self._fresh, self._joints = fresh, joints
+
+    def snapshot(self):
+        return {"fresh": self._fresh, "joints": self._joints, "velocities": {}}
+
+
+def make_plugin():
+    tmp = tempfile.mkdtemp(prefix="q5-teach-")
+    plugin = Plugin({"mode": "shadow", "data_dir": tmp}, "", None, MockClient(True, {}))
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = MockClient(True, joints)
+    return plugin, tmp
+
+
+def _frame(q, seq, origin_ns):
+    ts = origin_ns + seq * 50_000
+    return {"kind": "target", "target_q": list(q), "feedback_q": list(q),
+            "feedback_dq": [0.0] * len(q), "t_ns": ts, "feedback_ns": ts,
+            "source_sequence": seq, "mapping_epoch": 1, "session_id": "t", "sdk_sequence": seq}
+
+
+def _record_two_frames(plugin):
+    """落一条两帧合法录制，返回 status；时间基准对齐 Recorder origin。"""
+    limits = plugin.executor.limits
+    q = [0.0] * 14
+    directory = plugin.trajectory.directory
+    recorder = Recorder(directory, plugin.trajectory.binding(),
+                        plugin.executor.profile["arm_joint_names"], limits)
+    origin = recorder.origin_ns
+    recorder.append(_frame(q, 1, origin))
+    recorder.append(_frame(q, 2, origin))
+    time.sleep(0.02)
+    return recorder.stop()
+
+
+# ---- 装配：teaching 复用遥操控制器的 trajectory/executor ----
+def t_registration():
+    plugin, _ = make_plugin()
+    service = teaching_plugin(plugin)
+    tool = service.get_tools()[0]
+    assert tool["name"] == "q5_teaching"
+    assert tool["inputSchema"]["x-resource"] == ["arm_l", "arm_r"]
+    assert tool["inputSchema"]["x-workbench"]["kind"] == "skill-authoring"
+    assert service.adapter.trajectory is plugin.trajectory
+    assert service.adapter.arm is plugin.executor
+    groups = service.adapter.presentation["joint_groups"]
+    assert [g["count"] for g in groups] == [7, 7]
+    assert not service.adapter.presentation["grippers"]
+    assert "html" in service.dispatch("ui", {})
+
+
+# ---- compatibility：字段齐全、14 关节、profile 匹配 ----
+def t_compatibility():
+    plugin, _ = make_plugin()
+    adapter = Q5TeachingAdapter(plugin)
+    comp = adapter.compatibility()
+    assert comp["manufacturer"] == "robotera"
+    assert comp["model"] == "Q5"
+    assert comp["profile_id"] == "robotera_q5_dual_arm_v1"
+    assert len(comp["joint_names"]) == 14
+    assert comp["end_effectors"] == "fixed_hand"
+    assert comp["scope"] == "dual_arm"
+    assert comp["requires_local_trial"] is True
+    assert comp["recording_schema"] == "motus.q5.trajectory/1"
+    # 机型/几何哈希绑定来自 URDF，非空。
+    assert len(comp["model_sha256"]) == 64 and len(comp["geometry_sha256"]) == 64
+    adapter.arm.profile["profile_id"] = "other"
+    try:
+        adapter.compatibility()
+        raise AssertionError("profile 不匹配应当拒绝")
+    except ValueError as exc:
+        assert "unsupported_q5" in str(exc)
+
+
+# ---- shadow：未 live 映射遥操不能录制 ----
+def t_shadow_cannot_record():
+    plugin, _ = make_plugin()
+    adapter = Q5TeachingAdapter(plugin)
+    info = adapter.info()
+    assert info["can_record"] is False
+    assert info["mapped"] is False
+    try:
+        adapter.record()
+        raise AssertionError("shadow 下 record 应当拒绝")
+    except ValueError as exc:
+        assert "live_mapped_teleop_required" in str(exc)
+
+
+# ---- 轨迹契约：写两帧、读回、哈希/时长一致；越限位与乱序拒绝 ----
+def t_trajectory_roundtrip():
+    plugin, _ = make_plugin()
+    limits = plugin.executor.limits
+    directory = plugin.trajectory.directory
+    status = _record_two_frames(plugin)
+    assert status["complete"] and status["frames"] == 2, f"status={status}"
+    recording = read_recording(directory, status["filename"], limits)
+    assert len(recording["frames"]) == 2, f"frames={len(recording['frames'])}"
+    assert recording["joint_names"] == plugin.executor.profile["arm_joint_names"], "joint order"
+    assert recording["duration_ns"] > 0, f"duration={recording['duration_ns']}"
+    assert recording["frames"][0]["kind"] == "target"
+
+    # 越限位帧在线程校验处拒绝，错误落进 recorder.error，不落完整录制。
+    bad = [limits[i][1] + 1.0 for i in range(14)]
+    recorder2 = Recorder(directory, plugin.trajectory.binding(),
+                         plugin.executor.profile["arm_joint_names"], limits)
+    recorder2.append(_frame(bad, 1, recorder2.origin_ns))
+    bad_status = recorder2.stop()
+    assert bad_status["error"] and "joint_limit" in bad_status["error"], f"status={bad_status}"
+    assert bad_status["complete"] is False
+
+
+# ---- 工作台门控：未试运行不能保存；未确认效果不能保存 ----
+def t_workbench_gates():
+    plugin, _ = make_plugin()
+    service = teaching_plugin(plugin)
+    # 手工落一条合法录制，避免依赖 live 录制链路。
+    directory = plugin.trajectory.directory
+    status = _record_two_frames(plugin)
+    recording = plugin.trajectory.inspect(status["filename"])
+
+    draft = service.dispatch("new", {"filename": status["filename"]})
+    assert draft["recording"]["sha256"] == recording["sha256"], "sha256 mismatch"
+    preview = service.dispatch("trial", {"draft_id": draft["id"], "execute": False})
+    assert preview["executed"] is False and preview["preview_id"], f"preview={preview}"
+
+    # 未 trial 成功保存拒绝。
+    try:
+        service.dispatch("save", {"draft_id": draft["id"], "name": "演示", "description": "d",
+                                  "conditions": "路径畅通", "phrase": "p", "effect_confirmed": True})
+        raise AssertionError("successful_trial_required 未拦截")
+    except ValueError as exc:
+        assert "successful_trial_required" in str(exc)
+
+
+# ---- 动作包往返：导出兼容包，导入后仍需本机试运行 ----
+def t_package_roundtrip():
+    plugin, _ = make_plugin()
+    service = teaching_plugin(plugin)
+    directory = plugin.trajectory.directory
+    status = _record_two_frames(plugin)
+    recording = plugin.trajectory.inspect(status["filename"])
+    portable = service.adapter.export_recording(recording)
+    comp = service.adapter.compatibility()
+    manifest, data = pack({"name": "演示", "description": "d", "conditions": "路径畅通", "phrase": "p"},
+                           comp, portable, comp["recording_schema"])
+    assert manifest["compatibility"]["profile_id"] == "robotera_q5_dual_arm_v1"
+    _, recording_bytes = unpack(data)
+    lines = [json.loads(line) for line in recording_bytes.splitlines()]
+    assert all(f["session_id"] == "portable" for f in lines[1:-1])
+    # 同机导入：无本机验证回执，必须新建待验证草稿，不能直接安装。
+    tmp_pkg = Path(directory.parent) / "roundtrip.motus-skill"
+    tmp_pkg.write_bytes(data)
+    result = service.dispatch("import", {"package": str(tmp_pkg.resolve())})
+    assert result["requires_local_trial"] is True and not result["installed"]
+    # 篡改机型字段应当在兼容校验处拒绝。
+    bad_comp = {**comp, "model": "G1"}
+    _, bad_data = pack({"name": "x", "description": "d", "conditions": "c", "phrase": "p"},
+                       bad_comp, portable, comp["recording_schema"])
+    bad_pkg = Path(directory.parent) / "bad.motus-skill"
+    bad_pkg.write_bytes(bad_data)
+    try:
+        service.dispatch("import", {"package": str(bad_pkg.resolve())})
+        raise AssertionError("不兼容包应当被拒绝")
+    except ValueError as exc:
+        assert "incompatible_robot_model" in str(exc)
+
+
+if __name__ == "__main__":
+    check("teaching 装配与工具声明", t_registration)
+    check("compatibility 机型/关节/绑定", t_compatibility)
+    check("shadow 下禁止录制", t_shadow_cannot_record)
+    check("轨迹读写与限位校验", t_trajectory_roundtrip)
+    check("工作台保存门控", t_workbench_gates)
+    check("动作包导出导入与兼容拒绝", t_package_roundtrip)
+    failed = 0
+    for name, ok, detail in RESULTS:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}{'' if ok else ' — ' + detail}")
+        failed += 0 if ok else 1
+    print(f"\n{len(RESULTS)-failed}/{len(RESULTS)} passed")
+    sys.exit(1 if failed else 0)

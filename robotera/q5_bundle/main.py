@@ -74,13 +74,30 @@ class Q5Bundle:
 
     def __init__(self, cfg, namespace, executor, client):
         self._plugins = []
+        self._teleop = None
         pc = cfg.get("plugins", {}) or {}
-        for card, conf in pc.items():
-            if not (isinstance(conf, dict) and conf.get("enabled")):
+        enabled = [(card, conf) for card, conf in pc.items()
+                   if isinstance(conf, dict) and conf.get("enabled")]
+        # 遥控实例先建：teaching 工作台需要复用它的轨迹/执行器视图。
+        for card, conf in enabled:
+            if card != "teleop_control":
                 continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                self._teleop = mod.make_plugin(conf, namespace, executor, client)
+                self._plugins.append(self._teleop)
+            except Exception as e:
+                print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
+        for card, conf in enabled:
+            if card == "teleop_control":
+                continue
+            try:
+                mod = importlib.import_module(card)
+                if card == "teaching":
+                    self._plugins.append(
+                        mod.make_plugin(conf, namespace, executor, client, control=self._teleop))
+                else:
+                    self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
         print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
