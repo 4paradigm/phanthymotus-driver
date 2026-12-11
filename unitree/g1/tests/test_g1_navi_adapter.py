@@ -52,17 +52,21 @@ def _load_navi_camera_module():
     return None
 
 
-def _load_extract_body_twist():
-    """Extract `_extract_body_twist` from `device.py` without importing rclpy/unitree_sdk2py."""
+def _load_device_helpers():
+    """Extract `_ErrorLogThrottle` and `_extract_body_twist` from `device.py` without importing rclpy."""
     dev_path = _G1_DIR / "device.py"
     if not dev_path.is_file():
         dev_path = Path("/work/device.py")
     source = dev_path.read_text(encoding="utf-8")
-    start = source.index("def _extract_body_twist(")
+    start = source.index("class _ErrorLogThrottle:")
     end = source.index("\n\nclass _LocoStateNode", start)
     ns = {"math": math}
     exec(source[start:end], ns)
-    return ns["_extract_body_twist"]
+    return ns["_ErrorLogThrottle"], ns["_extract_body_twist"]
+
+
+def _load_extract_body_twist():
+    return _load_device_helpers()[1]
 
 
 class TestCameraSpecs(unittest.TestCase):
@@ -574,6 +578,36 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertFalse(servo._dry_run)
         servo._on_message(self._make_cmd(201, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
+
+
+class TestErrorLogThrottling(unittest.TestCase):
+    def test_camera_worker_error_throttle_logs_transition_and_samples(self):
+        throttle_cls, _ = _load_device_helpers()
+        throttle = throttle_cls(every=100)
+
+        emitted = []
+        for _ in range(250):
+            should_log, count = throttle.record_error()
+            if should_log:
+                emitted.append(count)
+        # Transition (1st error) + periodic 100th samples only — never per-frame spam.
+        self.assertEqual(emitted, [1, 100, 200])
+
+        # Recovery resets the streak so a later error transition logs unthrottled again.
+        self.assertEqual(throttle.record_success(), 250)
+        self.assertEqual(throttle.record_error(), (True, 1))
+        self.assertEqual(throttle.record_error(), (False, 2))
+
+    def test_realsense_workers_use_throttled_error_logging(self):
+        dev_path = _G1_DIR / "device.py"
+        if not dev_path.is_file():
+            dev_path = Path("/work/device.py")
+        src = dev_path.read_text(encoding="utf-8")
+        rs_section = src[src.index("def run_realsense_process("):]
+        for attr in ("_depth_err_log", "_color_err_log", "_frame_err_log",
+                     "_capture_err_log", "_reconnect_err_log"):
+            self.assertIn(f"self.{attr}.record_error()", rs_section)
+            self.assertIn(f"self.{attr}.record_success()", rs_section)
 
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()

@@ -1213,6 +1213,25 @@ class SmartMotionPlugin:
 from led_control import LedPlugin  # Re-export for existing bundle imports.
 
 
+# ── Per-frame / per-message error log throttling ─────────────────────────────
+
+class _ErrorLogThrottle:
+    """Log transition into error unthrottled (1st failure), then sample every `every` failures."""
+
+    def __init__(self, every: int = 100):
+        self._every = max(1, int(every))
+        self._count = 0
+
+    def record_error(self) -> tuple[bool, int]:
+        self._count += 1
+        return (self._count == 1 or self._count % self._every == 0), self._count
+
+    def record_success(self) -> int:
+        prev = self._count
+        self._count = 0
+        return prev
+
+
 # ── LocoStatePlugin (sensor) ─────────────────────────────────────────────────
 
 def _extract_body_twist(velocity, yaw_speed, yaw_rad=None, rotate_world: bool = False) -> list:
@@ -1333,8 +1352,16 @@ class _LocoStateNode(Node):
                 received_ms=int(time.time() * 1000),
             )
         except Exception as exc:
-            self.get_logger().warn(f"motus.odom/1 read failed: {exc}")
+            throttle = getattr(self, "_odom_read_err", None)
+            if throttle is None:
+                throttle = self._odom_read_err = _ErrorLogThrottle(every=100)
+            should_log, n = throttle.record_error()
+            if should_log:
+                self.get_logger().warn(f"motus.odom/1 read failed (n={n}): {exc}")
             return
+        throttle = getattr(self, "_odom_read_err", None)
+        if throttle is not None:
+            throttle.record_success()
         self._burst.append(row)
         self._stamp_ms = stamp_ms
         self._stamp_provenance = provenance
@@ -1360,8 +1387,16 @@ class _LocoStateNode(Node):
                 },
             )
         except Exception as exc:
-            self.get_logger().warn(f"motus.odom/1 publish failed: {exc}")
+            throttle = getattr(self, "_odom_pub_err", None)
+            if throttle is None:
+                throttle = self._odom_pub_err = _ErrorLogThrottle(every=100)
+            should_log, n = throttle.record_error()
+            if should_log:
+                self.get_logger().warn(f"motus.odom/1 publish failed (n={n}): {exc}")
             return
+        throttle = getattr(self, "_odom_pub_err", None)
+        if throttle is not None:
+            throttle.record_success()
         msg = String()
         msg.data = json.dumps(sample)
         self._motus_odom_pub.publish(msg)
@@ -4272,6 +4307,12 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
             self._capture_worker = None
 
             self._worker_stop = threading.Event()
+            self._depth_err_log = _ErrorLogThrottle(every=100)
+            self._color_err_log = _ErrorLogThrottle(every=100)
+            self._frame_err_log = _ErrorLogThrottle(every=100)
+            self._capture_err_log = _ErrorLogThrottle(every=20)
+            self._reconnect_err_log = _ErrorLogThrottle(every=20)
+            self._nodev_err_log = _ErrorLogThrottle(every=20)
 
             self.get_logger().info(
                 f"RealSenseNode ready — color:{color_topic} depth:{depth_topic} dist:{dist_topic}"
@@ -4281,8 +4322,11 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
             ctx = rs.context()
             devs = ctx.query_devices()
             if len(devs) == 0:
-                self.get_logger().warn("RealSenseNode: no device connected")
+                should_log, n = self._nodev_err_log.record_error()
+                if should_log:
+                    self.get_logger().warn(f"RealSenseNode: no device connected (n={n})")
                 return None
+            self._nodev_err_log.record_success()
             if hw_reset:
                 try:
                     self.get_logger().warn("[realsense] issuing hardware_reset() to recover stream")
@@ -4388,9 +4432,12 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
             if self._worker_stop.is_set():
                 return
             try:
-                self._open_pipeline(hw_reset=hw_reset)
+                if self._open_pipeline(hw_reset=hw_reset) is not None:
+                    self._reconnect_err_log.record_success()
             except Exception as exc:
-                self.get_logger().warn(f"[realsense] reconnect failed: {exc}")
+                should_log, n = self._reconnect_err_log.record_error()
+                if should_log:
+                    self.get_logger().warn(f"[realsense] reconnect failed (n={n}): {exc}")
                 time.sleep(2.0)
 
         def _capture_loop(self):
@@ -4407,7 +4454,11 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
                         break
                     msg = str(exc)
                     consec_timeouts += 1
-                    self.get_logger().warn(f"[realsense] wait_for_frames error ({consec_timeouts}): {msg}")
+                    should_log, n = self._capture_err_log.record_error()
+                    if should_log:
+                        self.get_logger().warn(
+                            f"[realsense] wait_for_frames error (n={n}, consec={consec_timeouts}): {msg}"
+                        )
                     fatal = ("disconnected" in msg.lower() or "before start" in msg.lower())
                     if fatal or consec_timeouts >= 3:
                         consec_timeouts = 0
@@ -4417,10 +4468,13 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
                     continue
                 except Exception as exc:
                     if not self._worker_stop.is_set():
-                        self.get_logger().error(f"[realsense] capture error: {exc}")
+                        should_log, n = self._capture_err_log.record_error()
+                        if should_log:
+                            self.get_logger().error(f"[realsense] capture error (n={n}): {exc}")
                     time.sleep(0.5)
                     continue
                 consec_timeouts = 0
+                self._capture_err_log.record_success()
                 self._on_frame(fs)
 
         def _depth_loop(self):
@@ -4461,8 +4515,11 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
                             mount_cfg=self._mount_cfg,
                         ))
                         self._mount_pub.publish(mount_msg)
+                    self._depth_err_log.record_success()
                 except Exception as e:
-                    self.get_logger().error(f"[realsense] depth publish error: {e}")
+                    should_log, n = self._depth_err_log.record_error()
+                    if should_log:
+                        self.get_logger().error(f"[realsense] depth publish error (n={n}): {e}")
 
         def _color_loop(self):
             while not self._worker_stop.is_set():
@@ -4479,8 +4536,11 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
                         cmsg.format = "jpeg"
                         cmsg.data = jpg.tobytes()
                         self._color_pub.publish(cmsg)
+                    self._color_err_log.record_success()
                 except Exception as e:
-                    self.get_logger().error(f"[realsense] color publish error: {e}")
+                    should_log, n = self._color_err_log.record_error()
+                    if should_log:
+                        self.get_logger().error(f"[realsense] color publish error (n={n}): {e}")
 
         def _on_frame(self, frame):
             try:
@@ -4524,8 +4584,11 @@ def run_realsense_process(namespace: str, meta_q=None, align_depth: bool = True,
                     self._dist_pub.publish(out)
                 else:
                     self._last_ts = now
+                self._frame_err_log.record_success()
             except Exception as e:
-                self.get_logger().error(f"[realsense] frame error: {e}")
+                should_log, n = self._frame_err_log.record_error()
+                if should_log:
+                    self.get_logger().error(f"[realsense] frame error (n={n}): {e}")
 
     color_topic = f"/{namespace}/camera/rgb"
     depth_topic = f"/{namespace}/camera/depth"

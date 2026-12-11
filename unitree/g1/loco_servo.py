@@ -184,6 +184,8 @@ class G1LocoServoPlugin:
         self._last_command: dict | None = None
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
+        self._sdk_err_streak = 0
+        self._stop_err_streak = 0
         self._fsm_problem = ""
 
     # ── bundle lifecycle (deliberately inert on boot) ────────────────────────
@@ -331,6 +333,7 @@ class G1LocoServoPlugin:
         if not changed:
             return None
         need_stop = False
+        enabled_live = False
         with self._lock:
             dangerous_transition = (
                 (changed.get("dry_run") is False and self._dry_run)
@@ -344,11 +347,15 @@ class G1LocoServoPlugin:
             if "dry_run" in changed:
                 if not self._dry_run and changed["dry_run"] and self._running:
                     need_stop = True
+                if self._dry_run and not changed["dry_run"]:
+                    enabled_live = True
                 self._dry_run = changed["dry_run"]
             if "rotate_only" in changed:
                 self._rotate_only = changed["rotate_only"]
             if "require_standing" in changed:
                 self._require_standing = changed["require_standing"]
+        if enabled_live:
+            print("[loco_servo] live control enabled (dry_run=False, confirmed)", flush=True)
         if need_stop:
             # Switching live -> dry_run while running should actively brake first.
             self._hold(force_live=True)
@@ -497,17 +504,22 @@ class G1LocoServoPlugin:
             busy_reason = self._check_base_available()
             if busy_reason:
                 return {"state": "error", "message": busy_reason}
+        resumed = False
         with self._lock:
             if self._shutdown and not halted:
                 return {"state": "error", "message": "驱动正在关闭"}
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            if not halted and self._paused:
+                resumed = True
             self._paused = bool(halted)
             if halted:
                 self._epoch += 1
         if halted:
             self._hold()
             self._rebase_zero()
+        elif resumed:
+            print("[loco_servo] resumed: fresh valid commands may move the chassis", flush=True)
         self._publish_state()
         return {
             **self._status_summary(),
@@ -724,6 +736,8 @@ class G1LocoServoPlugin:
                         self._active_motion = False
                         if ret not in (0, None):
                             self._sdk_errors += 1
+                        else:
+                            self._sdk_err_streak = 0
                 else:
                     ret = self._client.SetVelocity(vx, vy, wz, duration_s)
                     with self._lock:
@@ -733,10 +747,15 @@ class G1LocoServoPlugin:
                         self._active_motion = True
                         if ret not in (0, None):
                             self._sdk_errors += 1
+                        else:
+                            self._sdk_err_streak = 0
             except Exception as exc:
                 with self._lock:
                     self._sdk_errors += 1
-                print(f"[loco_servo] SDK command failed: {exc}", flush=True)
+                    self._sdk_err_streak += 1
+                    streak = self._sdk_err_streak
+                if streak == 1 or streak % 100 == 0:
+                    print(f"[loco_servo] SDK command failed (n={streak}): {exc}", flush=True)
 
     def _hold(self, *, force_live: bool = False):
         # Always advance _epoch under _lock before waiting on _sdk_lock so any
@@ -759,7 +778,12 @@ class G1LocoServoPlugin:
                     self._active_motion = False
                     if ret not in (0, None):
                         self._sdk_errors += 1
+                    else:
+                        self._stop_err_streak = 0
             except Exception as exc:
                 with self._lock:
                     self._sdk_errors += 1
-                print(f"[loco_servo] StopMove failed: {exc}", flush=True)
+                    self._stop_err_streak += 1
+                    streak = self._stop_err_streak
+                if streak == 1 or streak % 100 == 0:
+                    print(f"[loco_servo] StopMove failed (n={streak}): {exc}", flush=True)
