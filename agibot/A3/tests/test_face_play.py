@@ -148,8 +148,10 @@ class ArbiterTests(unittest.TestCase):
     def setUp(self):
         self.screen, self.clock = MemoryScreen(), Clock()
         self.standing = True
+        self.timers = []
         self.arbiter = FaceArbiter(self.screen, EFFECTS, standing=lambda: self.standing,
-                                   clock=self.clock)
+                                   clock=self.clock,
+                                   schedule=lambda delay, callback: self.timers.append((delay, callback)))
 
     def hook(self, name, advance=1.0):
         self.clock.now += advance
@@ -197,6 +199,36 @@ class ArbiterTests(unittest.TestCase):
         self.assertEqual(self.hook("on_idle", advance=1.0), "skipped")
         self.assertEqual(self.hook("on_idle", advance=FaceArbiter.ERROR_HOLD_SEC), "stopped")
 
+    def test_error_loops_and_releases_on_its_own_timer(self):
+        # 报错那一轮的 on_idle 被挡掉，之后不会再有事件：必须由定时器收尾，
+        # 否则单次表情播完，屏幕自己回原厂（idle_hold 的中性脸出不来）。
+        self.assertEqual(self.hook("on_error"), "playing")
+        self.assertEqual(self.screen.calls, [("show", "/error", 0)])
+        self.assertEqual(len(self.timers), 1)
+        delay, release = self.timers[0]
+        self.assertEqual(delay, FaceArbiter.ERROR_HOLD_SEC)
+        self.clock.now += FaceArbiter.ERROR_HOLD_SEC
+        self.assertEqual(release()["state"], "stopped")
+        self.assertEqual(self.screen.calls[-1], ("clear",))
+        self.assertIsNone(self.arbiter.showing)
+
+    def test_error_timer_voided_by_a_newer_face(self):
+        self.hook("on_error")
+        first = self.timers[0][1]
+        self.assertEqual(self.hook("on_thinking", advance=1.0), "playing")
+        self.assertEqual(first()["state"], "skipped")   # 屏幕上已不是这次报错
+        self.assertEqual(self.arbiter.showing, "on_thinking")
+        self.assertNotIn(("clear",), self.screen.calls)
+
+    def test_new_error_voids_the_old_timer(self):
+        self.hook("on_error")
+        old = self.timers[0][1]
+        self.assertEqual(self.hook("on_error", advance=1.0), "playing")
+        new = self.timers[1][1]
+        self.assertEqual(old()["state"], "skipped")
+        self.assertEqual(new()["state"], "stopped")
+        self.assertIsNone(self.arbiter.showing)
+
     def test_speaking_survives_turn_end_until_speech_ends(self):
         self.hook("on_speaking")
         seq = self.arbiter.speech_seq
@@ -239,7 +271,7 @@ class ArbiterTests(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertFalse(screen.overlapped)
-        self.assertEqual(screen.calls[-1], ("show", "/error", 1))
+        self.assertEqual(screen.calls[-1], ("show", "/error", 0))
         self.assertEqual(arbiter.showing, "on_error")
 
     def test_slow_standing_check_cannot_land_after_turn_end(self):

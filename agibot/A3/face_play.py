@@ -78,7 +78,10 @@ class FaceArbiter:
       都让路；on_error 例外。
     - 同一钩子 ``THROTTLE_SEC`` 内只处理一次。
     - on_hearing（VAD）不打断思考 / 说话表情：机器人自己的声音也会触发它。
-    - 报错表情至少显示 ``ERROR_HOLD_SEC``。
+    - 报错表情固定循环显示 ``ERROR_HOLD_SEC``，到期由定时器自动交回空闲画面。
+      不能只靠挡住同一轮的 on_idle：agent-core 每轮只发一次 on_idle，挡掉之后就
+      没人再收尾，单次表情播完会自己回到原厂画面（2026-12-11 真机现象）。
+      on_error 忽略 effects 里的 repeat —— 单次播放撑不满整个保持窗口。
     - on_idle（回合结束）只在屏幕被本卡占用时交回；说话表情在屏上时不交回 ——
       TTS 是异步动作，回合可能先说完，要等 ``release_after_speech``。
       ``idle_hold`` 时总是交回，让空闲画面回到 idle_e_path。
@@ -93,18 +96,34 @@ class FaceArbiter:
 
     def __init__(self, screen, effects=None, *,
                  standing: Callable[[], bool] = lambda: True,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 schedule: Callable[[float, Callable[[], None]], None] | None = None):
         self.screen = screen
         self._effects = self.parse_effects(effects)
         self._standing = standing
         self._clock = clock
+        self._schedule = schedule or self._start_timer
+        self.error_hold_sec = self.ERROR_HOLD_SEC
         self._lock = threading.Lock()
         self.showing: str | None = None   # 屏上本卡的表情：钩子名 / "manual"；None = 已交回
         self._manual_until = 0.0
         self._error_until = 0.0
         self._last: dict[str, float] = {}
         self.speech_seq = 0               # 每次 on_speaking 加一，过期的说完事件据此作废
+        self.error_seq = 0                # 每次 on_error 加一，过期的报错收尾定时器据此作废
         self.skipped = 0
+
+    @staticmethod
+    def _start_timer(delay: float, callback: Callable[[], None]) -> None:
+        """后台定时器；RPC 失败只记日志，不能把异常留在 timer 线程里。"""
+        def fire():
+            try:
+                callback()
+            except Exception as exc:
+                print(f"[face_play] scheduled release failed: {exc}", flush=True)
+        timer = threading.Timer(delay, fire)
+        timer.daemon = True
+        timer.start()
 
     @classmethod
     def parse_effects(cls, effects) -> dict:
@@ -141,10 +160,18 @@ class FaceArbiter:
                     or (last is not None and now - last < self.THROTTLE_SEC)
                     or not self._standing()):
                 return self._skip()
-            result = self.screen.show(*effect)
+            e_path, repeat = effect
+            if hook == "on_error":
+                repeat = 0   # 循环撑满保持窗口，避免单次播完闪回原厂画面
+            result = self.screen.show(e_path, repeat)
             self._last[hook] = now
             self.showing, self._manual_until = hook, 0.0
-            self._error_until = now + self.ERROR_HOLD_SEC if hook == "on_error" else 0.0
+            self._error_until = 0.0
+            if hook == "on_error":
+                self._error_until = now + self.error_hold_sec
+                self.error_seq += 1
+                self._schedule(self.error_hold_sec,
+                               lambda seq=self.error_seq: self._error_expired(seq))
             return {"state": "playing", "hook": hook, **result}
 
     def release_after_speech(self, seq: int) -> dict:
@@ -171,6 +198,16 @@ class FaceArbiter:
                     "manual": self._clock() < self._manual_until}
 
     # -- 以下在锁内调用 -----------------------------------------------------------
+
+    def _error_expired(self, seq: int) -> dict:
+        """报错保持窗口到期：屏幕还是这次报错就交回空闲画面。
+
+        期间又来了别的表情（思考 / 手动）或新的报错，旧定时器直接作废。
+        """
+        with self._lock:
+            if self.showing != "on_error" or seq != self.error_seq:
+                return {"state": "skipped"}
+            return self._release()
 
     def _turn_end(self) -> dict:
         now = self._clock()

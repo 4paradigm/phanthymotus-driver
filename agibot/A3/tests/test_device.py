@@ -6004,6 +6004,19 @@ class FacePlayWiringTests(unittest.TestCase):
             face.dispatch("effect", {"hook_id": "on_thinking"})
         self.assertIsNone(face.dispatch("info", {})["showing"])
 
+    def test_error_holds_looped_then_releases(self):
+        # 报错表情循环播（忽略 repeat），ERROR_HOLD_SEC 到期自动收尾，回到空闲画面。
+        face, transport, _ = self._face({"effects": {"on_error": {"e_path": "/emo/err", "repeat": 1}}})
+        face.arbiter.error_hold_sec = 0.05
+        self.assertEqual(face.dispatch("effect", {"hook_id": "on_error"})["state"], "playing")
+        deadline = time.monotonic() + 2
+        while len(self._emoticon_calls(transport)) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self._emoticon_calls(transport), [
+            ("PlayEmoticon", "/emo/err", -1), ("PlayEmoticon", "/emo/err", 1),
+            ("StopEmoticon", None, None)])
+        self.assertIsNone(face.dispatch("info", {})["showing"])
+
     def test_bad_config_fails_startup(self):
         for bad in ({"idle_e_path": 123}, {"idle_hold": "yes"}, {"idle_hold": True},
                     {"effects": {"on_dancing": {"e_path": "/x"}}}):
