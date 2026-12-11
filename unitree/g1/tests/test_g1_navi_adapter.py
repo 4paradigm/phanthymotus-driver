@@ -721,6 +721,27 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 5)
         self.assertAlmostEqual(client.vel_calls[-1][0], 0.15)
 
+    def test_servo_client_calls_init_before_set_timeout(self):
+        """Regression test: LocoClient.Init() resets timeout to 5s, so
+        SetTimeout(0.05) must always be called after Init()."""
+        calls = []
+
+        class _RecordingClient:
+            def Init(self):
+                calls.append(("Init",))
+
+            def SetTimeout(self, timeout_s):
+                calls.append(("SetTimeout", timeout_s))
+
+        client = loco_servo.create_servo_client(_RecordingClient, 0.05)
+        self.assertIsInstance(client, _RecordingClient)
+        self.assertEqual(calls, [("Init",), ("SetTimeout", 0.05)])
+
+        main_path = _G1_DIR / "main.py"
+        if not main_path.is_file():
+            main_path = Path("/work/main.py")
+        self.assertIn("create_servo_client(LocoClient, 0.05)", main_path.read_text(encoding="utf-8"))
+
 
 class TestErrorLogThrottling(unittest.TestCase):
     def test_camera_worker_error_throttle_logs_transition_and_samples(self):

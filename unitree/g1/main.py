@@ -140,11 +140,10 @@ class G1DeviceBundle:
         if plugins_cfg.get("loco_servo", {}).get("enabled", False):
             if not plugins_cfg.get("loco", {}).get("enabled", False):
                 raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
-            from loco_servo import G1LocoServoPlugin
+            from loco_servo import G1LocoServoPlugin, create_servo_client
             from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
-            servo_client = LocoClient()
-            servo_client.SetTimeout(0.05)  # Bound local DDS writes; never await slow RPCs.
-            servo_client.Init()
+            # Init() resets SDK timeout to 5s, so SetTimeout(0.05) must run after Init().
+            servo_client = create_servo_client(LocoClient, 0.05)
             servo_plugin = G1LocoServoPlugin(
                 plugins_cfg["loco_servo"], namespace, executor,
                 servo_client, loco_state.node.get_fsm,

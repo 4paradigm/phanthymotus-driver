@@ -64,6 +64,17 @@ def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
     return max(per_step, float(floor))
 
 
+def create_servo_client(client_cls, timeout_s: float = 0.05):
+    """Initialize a G1 LocoClient and then apply the bounded RPC timeout.
+
+    `Init()` resets the SDK timeout to 5.0 s, so `SetTimeout()` must run after `Init()`.
+    """
+    client = client_cls()
+    client.Init()
+    client.SetTimeout(float(timeout_s))
+    return client
+
+
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
                      min_vx: float = DEFAULT_MIN_VX,
                      min_wz: float = DEFAULT_MIN_WZ,
