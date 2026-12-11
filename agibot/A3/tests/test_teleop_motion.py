@@ -76,7 +76,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.update_guard()
 
     def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
-              finish=False, period_ns=10_000_000):
+              finish=False, period_ns=10_000_000, solve=True):
         self.now += period_ns
         self.sequence += 1
         frame = {
@@ -94,6 +94,8 @@ class ArmFollowerTest(unittest.TestCase):
                 end: {"available": True, "pressed": finish},
             }}
         self.follower.observe(frame)
+        if solve:
+            self.follower._solve_latest()
         self.follower.tick()
 
     def engage(self, *, epoch=1):
@@ -138,12 +140,51 @@ class ArmFollowerTest(unittest.TestCase):
         self.now += 31_000_000
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
+        self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], 31.)
         self.engage()
         self.now += 160_000_000
         self.follower.update_guard()
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
         self.assertEqual(len(self.robot.messages), 2)
+
+    def test_pending_ik_does_not_block_timed_output_or_move_from_the_last_pose(self):
+        self.engage()
+        first = self.robot.messages[-1]
+        self.frame(1., 1., offset=.1, solve=False)
+        entered, release = threading.Event(), threading.Event()
+
+        def wait_for_release():
+            entered.set()
+            release.wait(2)
+
+        self.chains["left"].on_inverse = wait_for_release
+        worker = threading.Thread(target=self.follower._solve_latest)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            for _ in range(4):
+                self.frame(1., 1., offset=.2, solve=False)
+            self.assertEqual(self.robot.messages, [first] * 6)
+            self.assertTrue(self.follower.status()["active"])
+        finally:
+            release.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.frame(1., 1., offset=.2, solve=False)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+        self.assertLessEqual(self.robot.messages[-1]["left_0"], MAX_JOINT_RATE * .01)
+        self.frame(0., 1., solve=False)
+        self.assertFalse(self.robot.claimed)
+        self.assertFalse(self.follower.status()["active"])
+
+    def test_fresh_controller_frames_cannot_keep_an_expired_solution_active(self):
+        self.engage()
+        for _ in range(15):
+            self.frame(1., 1., offset=.1, solve=False)
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertFalse(self.follower.status()["active"])
+        self.assertFalse(self.robot.claimed)
 
     def test_motion_rejects_foreign_writer_and_active_estop(self):
         self.robot.guard = "arm_command_channel_not_exclusive"

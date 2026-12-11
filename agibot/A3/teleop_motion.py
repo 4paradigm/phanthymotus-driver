@@ -58,6 +58,13 @@ class _Reference:
     alignment: object
 
 
+@dataclass(frozen=True)
+class _SolvedTarget:
+    sequence: int
+    received_at: int
+    joints: dict
+
+
 @dataclass
 class _Replay:
     filename: str
@@ -80,6 +87,7 @@ class ArmFollower:
         self._clock = clock
         self._lock = Lock()
         self._stop = Event()
+        self._solve_wake = Event()
         self._threads = ()
         self._claimed = False
         self._revision = 0
@@ -90,10 +98,13 @@ class ArmFollower:
         self._released = False
         self._gripping = False
         self._reference = None
+        self._solution = None
         self._previous = None
         self._last_write = None
-        self._last_sequence = None
-        self._desired = None
+        self._applied_sequence = None
+        self._last_solve_ms = None
+        self._last_publish_ms = None
+        self._deadline_status = None
         self._guard_at = None
         self._guard_reason = "waiting_robot_state"
         self._reason = "waiting_baseline_confirmation"
@@ -105,6 +116,8 @@ class ArmFollower:
             Thread(target=self._guard_loop, name="a3-teleop-guard", daemon=True),
             Thread(target=self._output_loop, name="a3-teleop-motion", daemon=True),
         )
+        if self._replay is None:
+            self._threads += (Thread(target=self._solve_loop, name="a3-teleop-ik", daemon=True),)
         started = []
         try:
             for thread in self._threads:
@@ -118,6 +131,7 @@ class ArmFollower:
     def stop(self, *, reason="stopped"):
         with self._lock:
             self._stop.set()
+            self._solve_wake.set()
             if self._replay is None or self._replay.active:
                 self._inhibit(reason)
         for thread in self._threads:
@@ -127,6 +141,13 @@ class ArmFollower:
         return self._stop.wait(timeout)
 
     def _inhibit(self, reason, *, keep_confirmation=False):
+        missed_deadline = reason == "command_deadline_missed" and self._last_write is not None
+        if missed_deadline:
+            self._deadline_status = {
+                "command_gap_ms": round((self._clock() - self._last_write) / 1e6, 3),
+                "last_solve_ms": self._last_solve_ms,
+                "last_publish_ms": self._last_publish_ms,
+            }
         if self._capture is not None and self._capture.frames:
             self._capture.finish(reason)
         if self._replay is not None and self._replay.active:
@@ -139,11 +160,15 @@ class ArmFollower:
         self._gripping = False
         self._released = False
         self._reference = None
+        self._solution = None
+        self._applied_sequence = None
         self._last_write = None
         self._reason = reason
         if self._claimed:
             self._robot.release_teleop_arms()
             self._claimed = False
+        if missed_deadline:
+            print(f"[teleop] {reason} {self._deadline_status}", flush=True)
 
     def invalidate_input(self):
         with self._lock:
@@ -191,7 +216,10 @@ class ArmFollower:
             if self._released and all(hand["grip"] >= GRIP_PRESS for hand in controllers):
                 self._released = False
                 self._gripping = True
+                self._last_solve_ms = self._last_publish_ms = self._deadline_status = None
                 self._reason = "waiting_robot_state"
+            if self._gripping:
+                self._solve_wake.set()
 
     @staticmethod
     def _pressed(frame, left, right):
@@ -205,6 +233,8 @@ class ArmFollower:
         with self._lock:
             status = {"active": self._last_write is not None, "reason": self._reason,
                       "robot_interlock": self._guard_reason}
+            if self._deadline_status is not None:
+                status["last_deadline_miss"] = self._deadline_status.copy()
             if self._capture is not None:
                 status["recording"] = self._capture.status()
             if self._replay is not None:
@@ -287,10 +317,14 @@ class ArmFollower:
         return desired
 
     def _publish(self, positions):
-        if not self._claimed:
-            self._robot.claim_teleop_arms()
-            self._claimed = True
-        self._robot.publish_teleop_arms(dict(zip(self._joint_names, positions)))
+        started = self._clock()
+        try:
+            if not self._claimed:
+                self._robot.claim_teleop_arms()
+                self._claimed = True
+            self._robot.publish_teleop_arms(dict(zip(self._joint_names, positions)))
+        finally:
+            self._last_publish_ms = round((self._clock() - started) / 1e6, 3)
 
     def _ordered_feedback(self):
         feedback = self._robot.teleop_joint_feedback()
@@ -347,42 +381,27 @@ class ArmFollower:
             replay.frame_at = now
             self._reason = "settling" if replay.index == len(replay.frames) else "replaying"
 
-    def tick(self):
+    def _solve_latest(self):
+        """独立求解最新输入，不在发帧线程内等待逆运动学。"""
         with self._lock:
-            if self._stop.is_set():
+            if self._stop.is_set() or not self._gripping:
                 return
-            if self._replay is not None:
-                if self._replay.active:
-                    self._tick_replay(self._clock())
+            frame = self._frame
+            if self._solution is not None and frame["sequence"] == self._solution.sequence:
                 return
-            if not self._gripping:
-                return
-            now = self._clock()
-            reason = self._admission_error(now)
+            started = self._clock()
+            reason = self._admission_error(started)
             if reason:
                 self._inhibit(reason)
                 return
-            revision, frame, reference = self._revision, self._frame, self._reference
-            previous, desired, last_sequence = self._previous, self._desired, self._last_sequence
+            revision, reference = self._revision, self._reference
 
         try:
             feedback = self._robot.teleop_joint_feedback()
             if reference is None:
                 reference = self._make_reference(frame, feedback)
-                previous = feedback
-                desired = self._targets(frame, reference, feedback)
-            elif frame["sequence"] != last_sequence:
-                desired = self._targets(frame, reference, feedback)
-            if any(abs(reported - command) > MAX_FOLLOWING_ERROR for side in self._names
-                   for reported, command in zip(feedback[side], previous[side])):
-                raise ValueError("arm_feedback_deviation")
-            step = MAX_JOINT_RATE * COMMAND_PERIOD_S
-            positions = {
-                side: tuple(prior + max(-step, min(step, (goal - prior) * 0.25))
-                            for prior, goal in zip(previous[side], desired[side]))
-                for side in self._names
-            }
-            if not all(math.isfinite(value) for side in self._names for value in positions[side]):
+            desired = self._targets(frame, reference, feedback)
+            if not all(math.isfinite(value) for side in self._names for value in desired[side]):
                 raise ValueError("non_finite_arm_command")
         except (OSError, RuntimeError, ValueError, ArithmeticError) as error:
             with self._lock:
@@ -394,19 +413,82 @@ class ArmFollower:
             if revision != self._revision or self._stop.is_set():
                 return
             now = self._clock()
+            self._last_solve_ms = round((now - started) / 1e6, 3)
+            if now - frame["received_monotonic_ns"] >= INPUT_AGE_NS:
+                self._inhibit("solved_input_expired")
+                return
+            self._reference = reference
+            self._solution = _SolvedTarget(frame["sequence"], frame["received_monotonic_ns"], desired)
+
+    def tick(self):
+        with self._lock:
+            if self._stop.is_set():
+                return
+            now = self._clock()
+            if self._replay is not None:
+                if self._replay.active:
+                    self._tick_replay(now)
+                return
+            if not self._gripping:
+                return
             reason = self._admission_error(now)
-            if reason or now - frame["received_monotonic_ns"] >= INPUT_AGE_NS:
+            if reason:
+                self._inhibit(reason)
+                return
+            solution = self._solution
+            if solution is None:
+                return
+            if now - solution.received_at >= INPUT_AGE_NS:
+                self._inhibit("solved_input_expired")
+                return
+            revision = self._revision
+            first = self._last_write is None
+            previous = self._reference.joints if first else self._previous
+
+        try:
+            feedback = self._robot.teleop_joint_feedback()
+            if any(abs(reported - command) > MAX_FOLLOWING_ERROR for side in self._names
+                   for reported, command in zip(feedback[side], previous[side])):
+                raise ValueError("arm_feedback_deviation")
+        except (OSError, RuntimeError, ValueError) as error:
+            with self._lock:
+                if revision == self._revision:
+                    self._inhibit(str(error) or "arm_feedback_unavailable")
+            return
+
+        with self._lock:
+            if revision != self._revision or self._stop.is_set():
+                return
+            if first:
+                # 首帧从当前实测关节角开始。
+                positions = feedback
+            elif solution.sequence == self._applied_sequence and self._frame["sequence"] != solution.sequence:
+                # 新输入尚在求解时保持最后一次成功下发的姿态。
+                positions = previous
+            else:
+                step = MAX_JOINT_RATE * COMMAND_PERIOD_S
+                positions = {
+                    side: tuple(prior + max(-step, min(step, (goal - prior) * 0.25))
+                                for prior, goal in zip(previous[side], solution.joints[side]))
+                    for side in self._names
+                }
+            angles = tuple(value for side in self._names for value in positions[side])
+            if not all(map(math.isfinite, angles)):
+                self._inhibit("non_finite_arm_command")
+                return
+            now = self._clock()
+            reason = self._admission_error(now)
+            if reason or now - solution.received_at >= INPUT_AGE_NS:
                 self._inhibit(reason or "solved_input_expired")
                 return
             try:
                 # 一帧包含两侧全部关节，速度与力矩字段由已有发布器置零。
-                angles = tuple(value for side in self._names for value in positions[side])
                 self._publish(angles)
             except (OSError, RuntimeError, ValueError) as error:
                 self._inhibit(str(error) or "arm_command_failed")
                 return
-            self._reference, self._previous, self._desired = reference, positions, desired
-            self._last_write, self._last_sequence = now, frame["sequence"]
+            self._previous = positions
+            self._last_write, self._applied_sequence = now, solution.sequence
             self._reason = "following"
             if self._capture is not None:
                 self._capture.append(now, angles)
@@ -415,6 +497,12 @@ class ArmFollower:
         while not self._stop.is_set():
             self.update_guard()
             self._stop.wait(0.05)
+
+    def _solve_loop(self):
+        while not self._stop.is_set():
+            self._solve_wake.wait()
+            self._solve_wake.clear()
+            self._solve_latest()
 
     def _output_loop(self):
         deadline = time.monotonic()
