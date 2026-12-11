@@ -14,13 +14,13 @@ build_context_extras:
 # per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
 # Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`
 # in device.py's build_plugins()/M20Nodes, and are excluded here because
-# config.yaml currently sets model_variant: "standard".
+# config.yaml currently sets model_variant: "standard". Unified lidar is declared
+# once; configured channels are optional and are not opened at startup.
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
-  - { name: lidar_rear,            type: sensor }
   - { name: hard_estop,            type: sensor }
   - { name: charge_status,         type: sensor }
   - { name: gps,                   type: sensor }
