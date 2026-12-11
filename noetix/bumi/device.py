@@ -64,6 +64,35 @@ _AUDIO_AGENT_POLL_INTERVAL_S = 0.1
 # Only ERROR_SLEEPED means the audio agent itself is down.
 _AUDIO_RESET_RECOVERED_STATUSES = frozenset(("READY", "SLEEPED"))
 
+# ── Capture process lifecycle ────────────────────────────────────────────────
+# The camera and mic cards each own a child process, and `stop` on them is
+# reachable from the canvas at any moment. The child may be wedged inside a
+# vendor read loop that ignores SIGTERM; returning while it is still alive
+# leaves the device held, so the next `start` fails with "busy" — after the
+# card already told the user it stopped. Waiting, then killing, is what makes
+# the reported state true.
+_CAPTURE_STOP_TIMEOUT_S = 3.0
+
+
+def _stop_capture_process(proc, label: str) -> None:
+    """SIGTERM, wait, then SIGKILL. Idempotent for an already-dead process."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=_CAPTURE_STOP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(f"[{label}] capture process ignored SIGTERM after "
+              f"{_CAPTURE_STOP_TIMEOUT_S:.0f}s; killing", flush=True)
+        proc.kill()
+        try:
+            proc.wait(timeout=_CAPTURE_STOP_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            print(f"[{label}] capture process survived SIGKILL", flush=True)
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[{label}] capture stop failed: {exc}", flush=True)
+
+
 # ── Joint Mapping ─────────────────────────────────────────────────────────────
 # SDK motor_id order → URDF joint names (must match URDF exactly for skeleton renderer)
 
@@ -247,12 +276,26 @@ class _BumiStateNode(Node):
         self._thread: threading.Thread | None = None
 
     def start_polling(self):
+        # `start` is a canvas action, not only an entry in `start_all`: it can
+        # arrive twice (double click, retry after a failed info) and a second
+        # thread would double every publish rate on the same three topics.
+        if self.is_running():
+            return
         self._running = True
         self._thread = threading.Thread(target=self._poll_loop, daemon=True, name="bumi_state_poll")
         self._thread.start()
 
     def stop_polling(self):
         self._running = False
+        # Join before reporting idle. A thread that is only told to stop keeps
+        # publishing for up to one poll period, so a canvas that follows `stop`
+        # with `start` would see samples from a loop it believes is gone.
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    def is_running(self) -> bool:
+        return bool(self._running and self._thread is not None
+                    and self._thread.is_alive())
 
     def _poll_loop(self):
         last_joints_time = 0.0
@@ -381,13 +424,24 @@ class StatePlugin:
     def stop(self) -> None:
         self._node.stop_polling()
 
+    def _lifecycle_state(self) -> dict:
+        """Report the poller, not the last command sent to it.
+
+        `start`/`stop` used to answer with a constant. When the poll thread
+        died on an SDK error the card still said `running`, and a canvas stop
+        said `idle` while the three topics kept publishing.
+        """
+        return {"state": "running" if self._node.is_running() else "idle"}
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
-            return {"state": "running"}
+            self._node.start_polling()
+            return self._lifecycle_state()
         if action == "stop":
-            return {"state": "idle"}
+            self._node.stop_polling()
+            return self._lifecycle_state()
         if action == "info":
-            return {"state": "running"}
+            return self._lifecycle_state()
         if action == "model":
             urdf_path = Path(__file__).parent / "resource" / "bumi_model.urdf"
             if urdf_path.exists():
@@ -1970,7 +2024,15 @@ class MicPlugin:
 
     def start(self) -> None:
         import sys
-        self._proc = subprocess.Popen(
+        if self.is_running():
+            # A canvas `start` is not a one-shot: the same click can arrive
+            # twice, and a second capture child would open the array twice and
+            # split the stdout pipe between two forwarders.
+            return
+        # A previous child that is still dying must be reaped before the same
+        # device is opened again.
+        _stop_capture_process(self._proc, "mic")
+        proc = subprocess.Popen(
             [sys.executable, "-c",
              # Protect import-time output as well as the child entry point.
              "import sys; sys.path.insert(0, '/work'); "
@@ -1978,24 +2040,53 @@ class MicPlugin:
              f"from device import _mic_subprocess; _mic_subprocess({self._namespace!r})"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        # Forward subprocess stdout in background
+        self._proc = proc
+        # Forward subprocess stdout in background. Keep the local `proc`: the
+        # forwarder must read the pipe of the child it was started for, not
+        # whatever `self._proc` points at after a later restart.
         def _fwd():
-            for line in self._proc.stdout:
+            for line in proc.stdout:
                 print(line.decode(errors='replace').rstrip(), flush=True)
         threading.Thread(target=_fwd, daemon=True).start()
 
     def stop(self) -> None:
-        if self._proc:
-            self._proc.terminate()
-            self._proc = None
+        _stop_capture_process(self._proc, "mic")
+        self._proc = None
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _capture_state(self) -> dict:
+        """What the capture child is doing, not what was asked of it.
+
+        A stopped child and a crashed one both read as `idle`; `last_exit_code`
+        keeps the crash visible so it is not mistaken for a deliberate stop.
+        """
+        topic_out = [{"topic": self._topic, "format": "audio/pcm-16k"}]
+        if self._proc is None:
+            return {"state": "idle", "topic_out": topic_out}
+        exit_code = self._proc.poll()
+        if exit_code is None:
+            return {"state": "running", "topic_out": topic_out}
+        return {"state": "idle", "topic_out": topic_out,
+                "last_exit_code": exit_code,
+                "reason": "mic capture process exited; start relaunches it"}
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
-            return {"state": "running", "topic_out": [{"topic": self._topic, "format": "audio/pcm-16k"}]}
+            try:
+                self.start()
+            except Exception as exc:                          # noqa: BLE001
+                print(f"[mic] capture start failed: {exc}", flush=True)
+                return {"state": "idle",
+                        "topic_out": [{"topic": self._topic, "format": "audio/pcm-16k"}],
+                        "reason": f"capture start failed: {exc}"}
+            return self._capture_state()
         if action == "stop":
-            return {"state": "idle"}
+            self.stop()
+            return self._capture_state()
         if action == "info":
-            return {"state": "running" if self._proc and self._proc.poll() is None else "idle"}
+            return self._capture_state()
         return None
 
 
@@ -2833,8 +2924,15 @@ class CameraPlugin:
 
     def start(self) -> None:
         import sys
+        if self.is_running():
+            # Starting twice opens the same RealSense twice; the second open
+            # fails and the first child's stdout ends up split.
+            return
+        # Reap a previous child that is still dying before re-opening the
+        # device, otherwise the new one races it for /dev/video*.
+        _stop_capture_process(self._proc, "camera")
         env = dict(os.environ)
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, "-c",
              # Protect import-time output as well as the child entry point.
              "import sys; sys.path.insert(0, '/work'); "
@@ -2842,10 +2940,13 @@ class CameraPlugin:
              f"from device import _camera_subprocess; _camera_subprocess({self._namespace!r})"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
         )
+        self._proc = proc
         def _fwd():
             from camera_specs import parse_intrinsics_line
 
-            for line in self._proc.stdout:
+            # Read the pipe of the child this forwarder was started for; after
+            # a restart `self._proc` is a different process.
+            for line in proc.stdout:
                 text = line.decode(errors='replace').rstrip()
                 # Printed either way: the declaration is what the cards serve,
                 # but the line itself is what somebody debugging a wrong field
@@ -2860,22 +2961,38 @@ class CameraPlugin:
         threading.Thread(target=_fwd, daemon=True).start()
 
     def stop(self) -> None:
-        if self._proc:
-            self._proc.terminate()
-            self._proc = None
+        _stop_capture_process(self._proc, "camera")
+        self._proc = None
 
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
+
+    def _capture_state(self) -> dict:
+        """What the capture child is doing, not what was asked of it."""
+        if self._proc is None:
+            return {"state": "idle"}
+        exit_code = self._proc.poll()
+        if exit_code is None:
+            return {"state": "running"}
+        return {"state": "idle", "last_exit_code": exit_code,
+                "reason": "camera capture process exited; start relaunches it"}
 
     def wait_for_color_frame(self, after_sequence=None, timeout_s=5.0):
         return self._frame_node.wait_for_frame(after_sequence, timeout_s)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
-            return {"state": "running"}
+            try:
+                self.start()
+            except Exception as exc:                          # noqa: BLE001
+                print(f"[camera] capture start failed: {exc}", flush=True)
+                return {"state": "idle", "reason": f"capture start failed: {exc}"}
+            return self._capture_state()
         if action == "stop":
-            return {"state": "idle"}
+            self.stop()
+            return self._capture_state()
         if action == "info":
+            state = self._capture_state()
             tool_name = args.get('_tool_name', '')
             topic_map = {
                 "camera": (self._color_topic, "image/jpeg"),
@@ -2883,10 +3000,10 @@ class CameraPlugin:
             }
             if tool_name in topic_map:
                 topic, fmt = topic_map[tool_name]
-                return {"state": "running",
+                return {**state,
                         "topic_out": [{"topic": topic, "format": fmt}],
                         "camera_info": self._camera_info(tool_name, topic, fmt)}
-            return {"state": "running"}
+            return state
         return None
 
 
@@ -2994,7 +3111,9 @@ class _MotionStateNode(Node):
         return self._odom_topic
 
     def start_polling(self):
-        if self._running:
+        # Same contract as _BumiStateNode: a repeated `start` must not add a
+        # second publisher pair on the same two topics.
+        if self.is_running():
             return
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="bumi_motion_state")
@@ -3008,6 +3127,10 @@ class _MotionStateNode(Node):
         for thread in (self._thread, self._odom_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=1.0)
+
+    def is_running(self) -> bool:
+        return bool(self._running and self._thread is not None
+                    and self._thread.is_alive())
 
     # ── motus.odom/1 ─────────────────────────────────────────────────────────
 
@@ -3233,14 +3356,20 @@ class MotionStatePlugin:
     def stop(self):
         self._node.stop_polling()
 
+    def _lifecycle_state(self) -> dict:
+        """Report the poller, not the last command sent to it."""
+        return {"state": "running" if self._node.is_running() else "idle"}
+
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
-            return {"state": "running"}
+            self._node.start_polling()
+            return self._lifecycle_state()
         if action == "stop":
-            return {"state": "idle"}
+            self._node.stop_polling()
+            return self._lifecycle_state()
         if action == "info":
             return {
-                "state": "running",
+                **self._lifecycle_state(),
                 "topic_out": [{"topic": self._node.topic, "format": "data/json"},
                               {"topic": self._node.odom_topic,
                                "format": "state/odom"}],
