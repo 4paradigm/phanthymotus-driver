@@ -49,6 +49,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
 | `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
+| `camera_pointcloud` | sensor | Odin2 厂家生成的 XYZRGB 彩色点云 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
 | `depth` | sensor | Odin2 官方标定深度图转 640×480 毫米 16UC1、zlib 压缩（`image/depth-zlib`） |
@@ -191,6 +192,8 @@ Sobel 边缘抑制和最近邻上采样均由众擎节点完成。使用 `depth`
 点云默认转发 `cloud/slam`。Odin2 的 `cloud/raw` 虽然数据稳定，但处于
 传感器坐标系，设备安装俯角会直接体现在画面中；仅做 z 取反不能消除该倾斜。
 `cloud/slam` 是重力对齐的 odom 标准坐标系，适合作为监控页默认源；仍可用
+`camera_pointcloud` 订阅 `topics.vision_depth_cloud`。`status` 会返回数据状态（`waiting`、`running`、`stale` 或 `idle`）和 `native_topic`。下游 ROS 2 节点可在 Core 域订阅 `/<namespace>/vision/camera_pointcloud/points`（`sensor_msgs/msg/PointCloud2`，Best Effort），直接读取原生 XYZRGB、时间戳和 `frame_id`。画布预览使用现有 `sensor/pointcloud` 格式，每帧最多 40,000 个 XYZ 点，颜色由画布按高度映射。
+
 `pointcloud` 工具的 `select_source` action 在 `raw`/`slam` 之间切换。Odin2 topic 带逐设备前缀 `/{topic_prefix}/{model}/device{N}/`，
 默认按 `config.yaml:topics.vision_*` 的 `/manifold/ODIN2/device0` 订阅，
 上机前请用 `ros_graph` 工具核对实际前缀。

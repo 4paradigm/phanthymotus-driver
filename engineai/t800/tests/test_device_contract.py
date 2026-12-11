@@ -206,6 +206,7 @@ def install_ros_stubs():
 
     sensor_msgs = types.ModuleType("sensor_msgs.msg")
     sensor_msgs.PointCloud2 = type("PointCloud2", (Message,), {})
+    sensor_msgs.PointField = types.SimpleNamespace(UINT32=6, FLOAT32=7)
     sensor_msgs.CompressedImage = type("CompressedImage", (Message,), {})
     sensor_msgs.Image = type("Image", (Message,), {})
     sys.modules["sensor_msgs.msg"] = sensor_msgs
@@ -328,6 +329,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.device._notify_acp_completion = self._original_notify_acp
 
     def test_complete_tool_surface_is_declared(self):
+        from camera_pointcloud import CameraPointCloudPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         motion_mode = self.device.SafeMotionModePlugin(CONFIG, "robot", self.ros, self.state)
@@ -347,6 +349,7 @@ class DevicePluginContractTests(unittest.TestCase):
             self.device.MicPlugin(CONFIG, "robot", self.ros),
             self.device.SpeakerPlugin(CONFIG, "robot", self.ros),
             self.device.VisionPlugin(CONFIG, "robot", self.ros),
+            CameraPointCloudPlugin(CONFIG, "robot", self.ros),
             self.device.MotorPowerPlugin(CONFIG, "robot", self.ros),
             self.device.NativeNodeControlPlugin(CONFIG, "robot", self.ros),
             self.device.SafetyControlPlugin(CONFIG, "robot", self.ros, self.state),
@@ -372,12 +375,12 @@ class DevicePluginContractTests(unittest.TestCase):
              "native_interface_probe",
              "loco", "safe_motion_mode", "dance", "joint_plan", "joint_plan_state", "gesture", "head",
              "joint_override", "joint_bridge",
-             "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth",
+             "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth", "camera_pointcloud",
              "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk"},
             names,
         )
-        self.assertEqual(44, len(names))
-        self.assertEqual(44, len(definitions), "tool names must be unique")
+        self.assertEqual(45, len(names))
+        self.assertEqual(45, len(definitions), "tool names must be unique")
         for tool in definitions:
             schema = tool.get("inputSchema")
             self.assertEqual("object", schema.get("type"), tool["name"])
@@ -3076,6 +3079,50 @@ class DevicePluginContractTests(unittest.TestCase):
         health = plugin.health_sources()["odin2_pointcloud"]
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
+
+    def test_camera_pointcloud_preserves_native_color_and_packs_xyz_preview(self):
+        from camera_pointcloud import CameraPointCloudPlugin
+
+        plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
+        args = {"_tool_name": "camera_pointcloud"}
+        self.assertEqual("waiting", plugin.dispatch("start", args)["state"])
+        self.assertEqual("/manifold/ODIN2/device0/depth_cloud", plugin._subscription.topic)
+        topic_out = [{"topic": "/robot/vision/camera_pointcloud", "format": "sensor/pointcloud"}]
+        self.assertEqual(topic_out, plugin.get_tool()["topic_out"])
+        self.assertEqual(topic_out, plugin.dispatch("info", args)["topic_out"])
+
+        # Two padded, big-endian rows with nonstandard field offsets.
+        def point(x, rgb):
+            return struct.pack(">Ifff", rgb, 2.0, x, 3.0) + bytes(8)
+
+        msg = types.SimpleNamespace(
+            header=types.SimpleNamespace(frame_id="odin_lidar", stamp=object()),
+            width=1,
+            height=2,
+            point_step=20,
+            row_step=24,
+            is_bigendian=True,
+            fields=[
+                types.SimpleNamespace(name=name, offset=offset, datatype=7)
+                for name, offset in (("rgb", 0), ("y", 4), ("x", 8), ("z", 12))
+            ],
+            data=point(float("nan"), 0) + point(1.0, 0x00AE27F1),
+        )
+        plugin._on_cloud(msg)
+        self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+        self.assertEqual(
+            struct.pack("<IIfff", 12, 1, 1.0, 2.0, 3.0),
+            bytes(plugin._color_cloud_pub.messages[-1].data),
+        )
+        self.assertEqual("running", plugin.dispatch("status", args)["state"])
+        with mock.patch.object(self.device.time, "monotonic", return_value=time.monotonic() + 10):
+            self.assertEqual("stale", plugin.dispatch("status", args)["state"])
+        self.assertEqual("idle", plugin.dispatch("stop", args)["state"])
+        plugin._on_cloud(msg)
+        self.assertEqual(1, len(plugin._color_cloud_pub.messages))
+        self.assertEqual("waiting", plugin.dispatch("start", args)["state"])
+        self.assertEqual(1, len(plugin._sub_node.subscriptions))
+        self.assertEqual(2, len(plugin._pub_node.publishers))
 
     def test_vision_defaults_to_slam_source(self):
         plugin = self.device.VisionPlugin(CONFIG, "robot", self.ros)
