@@ -2,11 +2,12 @@
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 DRIVER_DIR = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ from common.teleop_contract import COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC
 from common.vendor_runtime import DriverBundle
 from teleop_control import TeleopControlPlugin
 from teleop_motion import INPUT_AGE_NS
+from teleop_trajectory import Capture, TrajectoryStore
 
 
 class TeleopControlTest(unittest.TestCase):
@@ -27,10 +29,18 @@ class TeleopControlTest(unittest.TestCase):
         self.core = Mock()
         self.motion = Mock()
         self.motion.status.return_value = {"active": False, "reason": "waiting_baseline_confirmation"}
+        self.motion.take_recording.return_value = None
         self.factory = Mock(return_value=self.motion)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = TrajectoryStore(
+            directory.name, DRIVER_DIR / "resource" / "a3_ultra.urdf",
+            {"left": (-1., 1.), "right": (-1., 1.)},
+            max_gap_ns=30_000_000, max_step=0.004500001, max_excursion=0.8,
+        )
         self.plugin = TeleopControlPlugin(
             self.core, SimpleNamespace, "a3_test", motion_factory=self.factory,
-            clock_ns=lambda: self.now, clock_id="local-boot",
+            trajectory_store=self.store, clock_ns=lambda: self.now, clock_id="local-boot",
         )
         self.addCleanup(self.plugin.stop)
         self.bundle = DriverBundle({"teleop_control": self.plugin})
@@ -114,6 +124,88 @@ class TeleopControlTest(unittest.TestCase):
         self.connect()
         self.assertTrue(stopped.wait(1))
         self.assertEqual(self.dispatch("info")["reason"], "status_publish_failed")
+
+    def test_record_and_replay_use_persistent_files_and_exclude_live_motion(self):
+        self.assertEqual(self.dispatch("record_start")["error"], "start_teleop_before_recording")
+        self.connect()
+        capture = Capture()
+        self.motion.record_start.return_value = capture.status()
+        self.assertTrue(self.dispatch("record_start")["recording"]["active"])
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, -0.003))
+        capture.finish("grip_released")
+        self.motion.take_recording.side_effect = [capture, None, None]
+        saved = self.dispatch("record_stop")
+        self.assertTrue(saved["complete"])
+        self.assertEqual(self.dispatch("recordings")["recordings"], [capture.filename])
+        self.assertEqual(self.dispatch("inspect", filename=capture.filename)["start_joints_rad"],
+                         {"left": 0., "right": 0.})
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "stop_teleop_before_replay")
+        self.dispatch("stop")
+
+        replay = Mock()
+        replay.status.return_value = {"active": False, "reason": "moving_to_start", "replay": {"active": True}}
+        replay.take_recording.return_value = None
+        self.factory.return_value = replay
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["state"], "running")
+        self.core.create_subscription.assert_called_once()
+        replay.prepare_replay.assert_called_once_with(capture.filename, [(0, (0., 0.)), (10_000_000, (0.003, -0.003))])
+        self.assertEqual(self.connect()["error"], "replay_active")
+        self.assertEqual(self.dispatch("stop")["state"], "idle")
+        replay.stop.assert_called_once()
+
+    def test_failed_save_can_be_retried_and_modified_files_cannot_play(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.motion.take_recording.side_effect = [capture, None, None]
+        with patch.object(self.store, "save", side_effect=OSError("disk unavailable")):
+            self.assertEqual(self.dispatch("record_stop")["state"], "error")
+        saved = self.dispatch("record_stop")
+        self.assertTrue(saved["complete"])
+        self.dispatch("stop")
+        path = self.store.directory / capture.filename
+        payload = json.loads(path.read_text())
+        payload["frames"][1][1][0] = 0.004
+        path.write_text(json.dumps(payload))
+        self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_checksum_mismatch")
+        self.assertEqual(self.dispatch("play", filename="../other.json")["error"], "invalid_trajectory_filename")
+        self.factory.assert_called_once()
+
+    def test_stop_during_file_load_prevents_replay_from_starting(self):
+        loading, proceed = Event(), Event()
+
+        def load(_):
+            loading.set()
+            if not proceed.wait(2):
+                raise RuntimeError("file_load_test_timeout")
+            return [(0, (0., 0.)), (10_000_000, (0.001, 0.))]
+
+        result = []
+        with patch.object(self.store, "load", side_effect=load):
+            runner = Thread(target=lambda: result.append(self.dispatch("play", filename="sample")))
+            runner.start()
+            try:
+                self.assertTrue(loading.wait(1))
+                self.assertEqual(self.dispatch("stop")["state"], "idle")
+            finally:
+                proceed.set()
+                runner.join(2)
+        self.assertEqual(result[0]["error"], "motion_changed_during_load")
+        self.motion.start.assert_not_called()
+
+    def test_invalid_recording_is_not_listed_and_does_not_block_next_recording(self):
+        self.connect()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.3, 0.))
+        self.motion.take_recording.side_effect = [capture, None]
+        self.assertEqual(self.dispatch("record_stop")["error"], "trajectory_joint_step")
+        self.assertEqual(self.dispatch("recordings")["recordings"], [])
+        self.motion.record_start.return_value = Capture().status()
+        self.assertTrue(self.dispatch("record_start")["recording"]["active"])
 
 
 if __name__ == "__main__":

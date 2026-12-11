@@ -64,6 +64,8 @@ plugins:
     enabled: true
   teleop_control:
     enabled: true
+    # 保存双臂关节轨迹。驱动重启后仍可列出已保存的文件。
+    recording_dir: "/opt/phanthy-motus/data/agibot-a3/recordings"
   vision_capture:
     enabled: true
     # 拍照/录像卡（胸前 D457 RGB）：照片存 photos/（JPEG），录像存 videos/

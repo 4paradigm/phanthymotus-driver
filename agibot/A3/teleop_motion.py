@@ -7,7 +7,10 @@ import time
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
+from teleop_trajectory import Capture
+
 COMMAND_PERIOD_S = 0.01
+COMMAND_PERIOD_NS = 10_000_000
 COMMAND_GAP_NS = 30_000_000
 INPUT_AGE_NS = 150_000_000
 GUARD_AGE_NS = 250_000_000
@@ -17,6 +20,10 @@ MAX_JOINT_EXCURSION = 0.4  # rad，相对于本次接通时的实测角度。
 CONFIRM_HOLD_NS = 1_000_000_000
 GRIP_PRESS = 0.65
 GRIP_RELEASE = 0.35
+REPLAY_START_TOLERANCE = 0.05  # rad
+REPLAY_START_STEP = 0.1 * COMMAND_PERIOD_S  # rad，缓慢接入录制起点。
+REPLAY_END_TOLERANCE = 0.03  # rad
+REPLAY_END_WAIT_NS = 500_000_000
 
 
 @dataclass(frozen=True)
@@ -52,12 +59,23 @@ class _Reference:
     alignment: object
 
 
+@dataclass
+class _Replay:
+    filename: str
+    frames: list
+    previous: tuple
+    index: int = 0
+    frame_at: int | None = None
+    active: bool = True
+
+
 class ArmFollower:
     """仅接受已通过共享校验的帧。所有输出、停止和输入事件经过同一把锁。"""
 
     def __init__(self, model, arm_names, robot, *, clock=time.monotonic_ns):
         self._model = model
         self._names = arm_names
+        self._joint_names = tuple(name for names in arm_names.values() for name in names)
         self._robot = robot
         self._clock = clock
         self._lock = Lock()
@@ -79,6 +97,8 @@ class ArmFollower:
         self._guard_at = None
         self._guard_reason = "waiting_robot_state"
         self._reason = "waiting_baseline_confirmation"
+        self._capture = None
+        self._replay = None
 
     def start(self):
         self._threads = (
@@ -103,6 +123,11 @@ class ArmFollower:
             thread.join()
 
     def _inhibit(self, reason, *, keep_confirmation=False):
+        if self._capture is not None and self._capture.frames:
+            self._capture.finish(reason)
+        if self._replay is not None and self._replay.active:
+            self._replay.active = False
+            self._stop.set()
         self._revision += 1
         if not keep_confirmation:
             self._confirmed = False
@@ -174,8 +199,41 @@ class ArmFollower:
 
     def status(self):
         with self._lock:
-            return {"active": self._last_write is not None, "reason": self._reason,
-                    "robot_interlock": self._guard_reason}
+            status = {"active": self._last_write is not None, "reason": self._reason,
+                      "robot_interlock": self._guard_reason}
+            if self._capture is not None:
+                status["recording"] = self._capture.status()
+            if self._replay is not None:
+                status["replay"] = {"filename": self._replay.filename, "active": self._replay.active,
+                                    "frame": self._replay.index, "frames": len(self._replay.frames)}
+            return status
+
+    def record_start(self):
+        with self._lock:
+            if self._capture is None:
+                self._capture = Capture()
+            elif self._capture.reason is not None:
+                raise ValueError("save_previous_recording_first")
+            return self._capture.status()
+
+    def take_recording(self):
+        with self._lock:
+            capture, self._capture = self._capture, None
+            if capture is not None:
+                capture.finish("recording_stopped")
+            return capture
+
+    def prepare_replay(self, filename, frames):
+        self.update_guard()
+        with self._lock:
+            reason = self._guard_error(self._clock())
+            if reason:
+                raise ValueError(reason)
+            measured = self._ordered_feedback()
+            if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, frames[0][1])):
+                raise ValueError("replay_start_pose_mismatch")
+            self._replay = _Replay(filename, frames, measured)
+            self._reason = "moving_to_start"
 
     def update_guard(self):
         try:
@@ -185,14 +243,18 @@ class ArmFollower:
         with self._lock:
             self._guard_at = self._clock()
             self._guard_reason = reason
-            if reason and self._gripping:
+            if reason and (self._gripping or (self._replay is not None and self._replay.active)):
                 self._inhibit(reason)
 
-    def _admission_error(self, now):
+    def _guard_error(self, now):
         if self._guard_at is None or now - self._guard_at > GUARD_AGE_NS:
             return "robot_state_stale"
-        if self._guard_reason:
-            return self._guard_reason
+        return self._guard_reason
+
+    def _admission_error(self, now):
+        guard_error = self._guard_error(now)
+        if guard_error:
+            return guard_error
         if self._frame is None or not 0 <= now - self._frame["received_monotonic_ns"] < INPUT_AGE_NS:
             return "input_timeout"
         if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
@@ -218,9 +280,73 @@ class ArmFollower:
             desired[side] = angles
         return desired
 
+    def _publish(self, positions):
+        if not self._claimed:
+            self._robot.claim_teleop_arms()
+            self._claimed = True
+        self._robot.publish_teleop_arms(dict(zip(self._joint_names, positions)))
+
+    def _ordered_feedback(self):
+        feedback = self._robot.teleop_joint_feedback()
+        return tuple(q for side in self._names for q in feedback[side])
+
+    def _tick_replay(self, now):
+        replay = self._replay
+        reason = self._guard_error(now)
+        if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
+            reason = reason or "command_deadline_missed"
+        if reason:
+            self._inhibit(reason)
+            return
+        if self._last_write is not None and now - self._last_write < COMMAND_PERIOD_NS:
+            return
+
+        try:
+            measured = self._ordered_feedback()
+            if self._last_write is None:
+                if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, replay.frames[0][1])):
+                    raise ValueError("replay_start_pose_mismatch")
+                replay.previous = measured
+            elif any(abs(q - prior) > MAX_FOLLOWING_ERROR for q, prior in zip(measured, replay.previous)):
+                raise ValueError("arm_feedback_deviation")
+            if replay.index == len(replay.frames):
+                if all(abs(q - target) <= REPLAY_END_TOLERANCE for q, target in zip(measured, replay.previous)):
+                    self._inhibit("replay_completed")
+                    return
+                if now - replay.frame_at >= REPLAY_END_WAIT_NS:
+                    raise ValueError("replay_end_pose_timeout")
+                self._publish(replay.previous)
+                self._last_write = now
+                return
+            stamp_ns, target = replay.frames[replay.index]
+            if replay.index == 0:
+                position = tuple(q if abs(q - prior) <= REPLAY_START_STEP else
+                                 prior + math.copysign(REPLAY_START_STEP, q - prior)
+                                 for q, prior in zip(target, replay.previous))
+                advance = position == target
+            else:
+                advance = now - replay.frame_at >= stamp_ns - replay.frames[replay.index - 1][0]
+                position = target if advance else replay.previous
+            self._publish(position)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._inhibit(str(error) or "arm_command_failed")
+            return
+        self._last_write = now
+        replay.previous = position
+        if advance:
+            replay.index += 1
+            replay.frame_at = now
+            self._reason = "settling" if replay.index == len(replay.frames) else "replaying"
+
     def tick(self):
         with self._lock:
-            if self._stop.is_set() or not self._gripping:
+            if self._stop.is_set():
+                return
+            if self._replay is not None:
+                if self._replay.active:
+                    self._tick_replay(self._clock())
+                return
+            if not self._gripping:
                 return
             now = self._clock()
             reason = self._admission_error(now)
@@ -264,19 +390,17 @@ class ArmFollower:
                 self._inhibit(reason or "solved_input_expired")
                 return
             try:
-                if not self._claimed:
-                    self._robot.claim_teleop_arms()
-                    self._claimed = True
                 # 一帧包含两侧全部关节，速度与力矩字段由已有发布器置零。
-                command = {name: value for side, names in self._names.items()
-                           for name, value in zip(names, positions[side])}
-                self._robot.publish_teleop_arms(command)
+                angles = tuple(value for side in self._names for value in positions[side])
+                self._publish(angles)
             except (OSError, RuntimeError, ValueError) as error:
                 self._inhibit(str(error) or "arm_command_failed")
                 return
             self._reference, self._previous, self._desired = reference, positions, desired
             self._last_write, self._last_sequence = now, frame["sequence"]
             self._reason = "following"
+            if self._capture is not None:
+                self._capture.append(now, angles)
 
     def _guard_loop(self):
         while not self._stop.is_set():

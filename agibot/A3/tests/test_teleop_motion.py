@@ -177,6 +177,55 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(1., 1.)
         self.assertEqual(len(self.robot.messages), 1)
 
+    def test_recording_keeps_only_successful_commands_in_the_same_grip_segment(self):
+        self.follower.record_start()
+        self.frame(1., 1.)
+        self.assertEqual(self.follower.status()["recording"]["frames"], 0)
+        self.engage()
+        self.frame(1., 1., offset=0.1)
+        expected = [tuple(command.values()) for command in self.robot.messages]
+        self.frame(1., 0.)
+        self.assertFalse(self.follower.status()["recording"]["active"])
+        self.engage()
+        capture = self.follower.take_recording()
+        self.assertEqual(capture.reason, "grip_released")
+        self.assertEqual(capture.frames, list(zip((0, 10_000_000), expected)))
+        self.assertGreater(len(self.robot.messages), len(capture.frames))
+
+    def test_replay_ramps_to_first_pose_and_preserves_the_saved_frame_order(self):
+        self.robot.feedback["left"] = (0.002, 0., 0., 0., 0., 0., 0.)
+        first = (0.,) * 14
+        last = (0.004, *first[1:])
+        self.follower.prepare_replay("a3-test.json", [(0, first), (20_000_000, first), (30_000_000, last)])
+        for expected, index in ((0.001, 0), (0., 1), (0., 1), (0., 2), (0.004, 3)):
+            self.now += 10_000_000
+            self.follower.tick()
+            self.assertAlmostEqual(self.robot.messages[-1]["left_0"], expected)
+            self.assertEqual(self.follower.status()["replay"]["frame"], index)
+        self.assertEqual(self.follower.status()["reason"], "settling")
+        self.now += 10_000_000
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "replay_completed")
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 5)
+
+    def test_replay_rejects_a_distant_start_and_aborts_on_estop(self):
+        first = (0.,) * 14
+        frames = [(0, first), (10_000_000, first)]
+        self.robot.feedback["left"] = (0.1, *first[1:7])
+        with self.assertRaisesRegex(ValueError, "replay_start_pose_mismatch"):
+            self.follower.prepare_replay("a3-test.json", frames)
+        self.assertFalse(self.robot.messages)
+        self.robot.feedback["left"] = first[:7]
+        self.follower.prepare_replay("a3-test.json", frames)
+        self.follower.tick()
+        self.robot.failure = "emergency_stop_active"
+        self.now += 10_000_000
+        self.follower.tick()
+        self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 1)
+
 
 class RobotArmSafetyTest(unittest.TestCase):
     def setUp(self):

@@ -6838,20 +6838,28 @@ def build_plugins(config, namespace, ros2):
         plugins["estop"] = EstopPlugin(nodes)
     if enabled("teleop_control"):
         from teleop_control import TeleopControlPlugin
-        from teleop_motion import ArmFollower
+        from teleop_motion import ArmFollower, COMMAND_GAP_NS, COMMAND_PERIOD_S, MAX_JOINT_EXCURSION, MAX_JOINT_RATE
+        from teleop_trajectory import DEFAULT_RECORDING_DIR, TrajectoryStore
+
+        model_path = Path(__file__).parent / "resource" / "a3_ultra.urdf"
+        limits = {joint: _joint_limit(joint, ARM_JOINT_LIMITS)
+                  for joints in ARM_JOINTS.values() for joint in joints}
+        trajectory_store = TrajectoryStore(
+            plugins_cfg["teleop_control"].get("recording_dir", DEFAULT_RECORDING_DIR), model_path, limits,
+            max_gap_ns=COMMAND_GAP_NS, max_step=MAX_JOINT_RATE * COMMAND_PERIOD_S + 1e-9,
+            max_excursion=2 * MAX_JOINT_EXCURSION + 1e-9,
+        )
 
         def motion_factory():
             try:
                 from teleop_kinematics import DualArmKinematics
             except ImportError as error:
                 raise RuntimeError("双臂运动学需要镜像中的 NumPy") from error
-            model_path = Path(__file__).parent / "resource" / "a3_ultra.urdf"
-            limits = {joint: _joint_limit(joint, ARM_JOINT_LIMITS)
-                      for joints in ARM_JOINTS.values() for joint in joints}
             return ArmFollower(DualArmKinematics(model_path, ARM_JOINTS, limits), ARM_JOINTS, nodes)
 
         plugins["teleop_control"] = TeleopControlPlugin(
             nodes.core, nodes._String, namespace, motion_factory=motion_factory,
+            trajectory_store=trajectory_store,
         )
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
