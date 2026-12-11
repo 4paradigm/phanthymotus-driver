@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 import threading
@@ -33,6 +34,16 @@ def _normalize_motion_info(value, received_timestamp):
         else:
             value.pop("header", None)
         value.update(timestamp=received_timestamp, stamp_source="received")
+    return value
+
+
+def _state_json_value(value):
+    if isinstance(value, dict):
+        return {key: _state_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_state_json_value(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
@@ -192,9 +203,21 @@ class M20Nodes:
             self.robot.create_subscription(msg_type, robot_topic, callback, depth)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
+        state_topic = f"/{namespace}/lynx_m20/state"
+        self.state_output = [{"topic": state_topic, "format": "data/json"}]
+        self._start_state_stream(String, state_topic)
         if core_profile:
             self.core.start()
         self._motion_thread.start()
+
+    def _start_state_stream(self, string_type, topic):
+        publisher = self.core.create_publisher(string_type, topic, 1)
+
+        def publish():
+            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+            publisher.publish(string_type(data=payload))
+
+        self.robot.create_timer(1.0, publish)
 
     def _record_stream(self, key, value, received_at):
         with self.lock:
@@ -448,7 +471,7 @@ class M20Nodes:
             now = time.monotonic()
             values["stream_status"] = {key: self._stream_status(key, now) for key in self.streams}
         values["basic_server"] = self.native.snapshot()
-        return values
+        return _state_json_value(values)
 
     def _stream_status(self, key, now):
         age = now - self._received_at[key] if key in self._received_at else None
@@ -481,7 +504,8 @@ class M20Nodes:
 class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
-        result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
+        result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态",
+                       topic_out=self.nodes.state_output)]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
@@ -496,6 +520,8 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "state" and action in ("info", "start"):
+            return {"state": "running" if action == "start" else "ready", "topic_out": self.nodes.state_output}
         if action == "info" or (action == "start" and name == "lidar"):
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
@@ -510,8 +536,6 @@ class M20StatePlugin:
                     "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
                 }
             return {"state": "ready"}
-        if action == "start" and name == "state":
-            return {"state": "running"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
         if name == "lidar": return {**self.nodes.streams[name], **self.nodes.lidar_status()}
