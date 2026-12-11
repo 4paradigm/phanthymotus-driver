@@ -17,7 +17,7 @@ sys.path.insert(0, str(DRIVER.parents[1]))
 sys.path.insert(0, str(DRIVER))
 
 from common.vendor_runtime import DriverBundle
-from led import EFFECTS, SERVICE, LedCard, command_for
+from led import EFFECTS, LOW_BATTERY_PERCENT, SERVICE, LedCard, command_for, warnings_for
 from led_robot import LedTransport
 from vendor_link import LinkSession, VendorLink
 
@@ -26,6 +26,9 @@ class CardTest(unittest.TestCase):
     def setUp(self):
         self.link = Mock()
         self.link.state.return_value = "ready"
+        self.link.busy.return_value = False
+        # A healthy, fresh BMS sample: half charge, only the discharging bit set.
+        self.link.battery.return_value = (time.monotonic(), {"percentage": 50, "status_bits": 1 << 2})
         self.card = LedCard(self.link)
 
     def test_custom_modes_and_preset_allowlist(self):
@@ -83,6 +86,65 @@ class CardTest(unittest.TestCase):
         self.link.request.return_value = {"service_ready": True}
         self.assertEqual(self.card.dispatch("info", {})["last_request"], reply)
 
+    def test_a_firmware_warning_blocks_every_write_including_off(self):
+        self.card.start()
+        for bit, label in ((4, "电池短路"), (17, "MOSFET 禁止放电"), (27, "正在关机")):
+            with self.subTest(bit=bit):
+                self.link.battery.return_value = (time.monotonic(),
+                                                  {"percentage": 90, "status_bits": 1 << bit})
+                for action, args in (("steady", {"r": 0, "g": 0, "b": 80}), ("off", {}),
+                                     ("effect", {"effect": "rainbow"})):
+                    reply = self.card.dispatch(action, args)
+                    self.assertEqual(reply["code"], "WARNING_ACTIVE")
+                    self.assertFalse(reply["command_sent"])
+                    self.assertIn(label, reply["message"])
+        self.link.battery.return_value = (time.monotonic(), {"percentage": LOW_BATTERY_PERCENT,
+                                                             "status_bits": 1 << 2})
+        reply = self.card.dispatch("off", {})
+        self.assertEqual(reply["code"], "WARNING_ACTIVE")
+        self.assertEqual(reply["interlock"]["warnings"], [f"低电量 {LOW_BATTERY_PERCENT}%"])
+        self.link.request.assert_not_called()
+        # Charging, discharging, "full" and the key bits are state, not warnings.
+        self.link.battery.return_value = (time.monotonic(),
+                                          {"percentage": 90, "status_bits": 0b1 | 0b100 | 1 << 20 | 1 << 25})
+        self.link.request.return_value = {"state": "accepted", "accepted": True, "command_sent": True}
+        self.assertEqual(self.card.dispatch("off", {})["state"], "accepted")
+
+    def test_a_stale_or_absent_battery_sample_is_reported_not_assumed_safe(self):
+        now = time.monotonic()
+        self.assertEqual(warnings_for(None, now), ([], False))
+        self.assertEqual(warnings_for((now - 6, {"percentage": 4, "status_bits": 1 << 4}), now), ([], False))
+        self.assertEqual(warnings_for((now, {"percentage": 4, "status_bits": 0}), now)[0], ["低电量 4%"])
+        self.assertEqual(warnings_for((now, {"percentage": 4, "status_bits": 0}), now, 3), ([], True))
+        self.card.start()
+        self.link.battery.return_value = None
+        self.link.request.return_value = {"state": "accepted", "accepted": True, "command_sent": True}
+        reply = self.card.dispatch("steady", {"r": 0, "g": 0, "b": 80})
+        self.assertEqual(reply["state"], "accepted")
+        self.link.request.return_value = {"service_ready": True}
+        interlock = self.card.dispatch("info", {})["interlock"]
+        self.assertEqual((interlock["battery_sample_known"], interlock["writes_blocked"]), (False, False))
+        self.assertEqual(interlock["low_battery_percent"], LOW_BATTERY_PERCENT)
+
+    def test_info_answers_locally_while_the_link_runs_a_motion(self):
+        self.card.start()
+        self.link.busy.return_value = True
+        info = self.card.dispatch("info", {})
+        self.assertEqual(info["connection_state"], "ready")
+        self.assertIsNone(info["service_ready"])
+        self.assertIsNone(info["connection_error"])
+        self.link.request.assert_not_called()
+
+    def test_the_configured_low_battery_threshold_reaches_the_card_description(self):
+        card = LedCard(self.link, {"low_battery_percent": 15})
+        self.assertIn("15%", card.get_tool()["description"])
+        card.start()
+        self.card.start()
+        self.link.battery.return_value = (time.monotonic(), {"percentage": 20, "status_bits": 1 << 2})
+        self.link.request.return_value = {"state": "accepted", "accepted": True, "command_sent": True}
+        self.assertEqual(card.dispatch("off", {})["state"], "accepted")
+        self.assertEqual(self.card.dispatch("off", {})["code"], "WARNING_ACTIVE")
+
     def test_standard_bundle_registers_manifest_cards_and_uses_the_shared_link(self):
         # Only replace ROS system resources. Let build_plugins construct the actual cards.
         modules = {"rclpy.node": NS(Node=Mock()), "rclpy.qos": NS(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
@@ -91,7 +153,9 @@ class CardTest(unittest.TestCase):
         entry = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, modules):
             spec.loader.exec_module(entry)
-            with patch("battery.Node"), patch("multiprocessing.get_context"), \
+            ctx = Mock()
+            ctx.Pipe.side_effect = lambda *a, **k: (Mock(), Mock())
+            with patch("battery.Node"), patch("multiprocessing.get_context", return_value=ctx), \
                     patch.object(entry, "VendorLink", return_value=self.link):
                 bundle = DriverBundle(entry.build_plugins({"ros": {"robot_domain_id": 93}}, "test", Mock()))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))

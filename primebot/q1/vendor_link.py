@@ -48,9 +48,10 @@ class LinkSession:
 
     def handle(self, kind, rid, payload, deadline):
         if kind == "light":
-            from led import result
             if self.light is None:
-                self.send(("reply", rid, result("unavailable", "灯带服务未启用")))
+                self.send(("reply", rid, {"state": "unavailable", "accepted": False,
+                                          "command_sent": False, "execution_confirmed": False,
+                                          "message": "灯带服务未启用"}))
             else:
                 self.light.handle(rid, payload, deadline)
             return
@@ -205,7 +206,11 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
 
 
 class VendorLink:
-    """The LED can await one SDK reply independently of motion control and stops."""
+    """Driver-side handle: events routed by a reader thread.
+
+    One motion RPC at a time, with a light request able to await its own SDK
+    reply alongside it so a pending light never delays a stop.
+    """
 
     def __init__(self, domain, target=run_link):
         self.domain, self.target = domain, target
@@ -213,7 +218,6 @@ class VendorLink:
         self._cancel = self.mp.Event()
         self._lock = threading.Lock()
         self._call = threading.Lock()
-        self._light_call = threading.Lock()
         self._closing = threading.Event()
         self._thread = None
         self._process = self._conn = None
@@ -274,13 +278,14 @@ class VendorLink:
         deadline = time.monotonic() + timeout
         light = kind == "light"
         if light:
-            call = self._light_call
+            # Concurrent light writes are held off where the constraint really
+            # lives: the card serialises its own dispatch and the child transport
+            # carries one pending future. A lock here as well gated nothing.
             none_sent = {"accepted": False, "command_sent": False, "execution_confirmed": False}
         else:
-            call = self._call
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
-        if not call.acquire(timeout=0 if light else timeout):
-            return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
+            if not self._call.acquire(timeout=timeout):
+                return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
         rid = None
         try:
             # A light change never queues behind process startup or a motion RPC.
@@ -291,7 +296,14 @@ class VendorLink:
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队指令"}
                 if light and self._call.locked():
-                    return {"state": "busy", **none_sent, "message": "运控请求正在处理，本次未发送"}
+                    # Checked while holding the link lock, which a motion request
+                    # also takes before sending: the child reads one message at a
+                    # time, so a light command posted behind a motion RPC would sit
+                    # unread until it timed out as an unknown outcome. Refusing it
+                    # here keeps the result honest. The reverse never happens — a
+                    # light awaiting its reply holds neither lock.
+                    return {"state": "busy", **none_sent,
+                            "message": "厂家链路正在处理运控请求，本次未发送灯效"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}
                 if light and payload is not None:
@@ -319,7 +331,8 @@ class VendorLink:
             if rid is not None:
                 with self._lock:
                     self._pending.pop(rid, None)
-            call.release()
+            if not light:
+                self._call.release()
 
     # -- reader thread ---------------------------------------------------------
 

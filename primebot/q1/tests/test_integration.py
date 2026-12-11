@@ -14,11 +14,16 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard")
+        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
+                 "VisionCaptureCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        scope['MicCard'].from_ros = Mock(return_value='MicCard')
-        scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
+        # Two cards are read for their attributes, so they stand in as objects
+        # whose class is named after the card rather than as plain strings.
+        scope['MicCard'].from_ros = Mock(
+            return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+        scope['LocoStateCard'] = Mock(
+            return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -29,8 +34,9 @@ class IntegratedEntryContract(unittest.TestCase):
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, _ = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
-                         ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
-                          "LocoCard", "JointsCard", "ExpressionCard"])
+                         ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
+                          "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
+                          "VisionCaptureCard"])
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

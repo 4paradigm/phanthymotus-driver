@@ -23,7 +23,7 @@ def build_plugins(config, namespace, ros):
     return [
         state,
         BatteryCard(namespace, ros, link),
-        LedCard(link),
+        LedCard(link, config.get("light", {})),
         PresetPosturesCard(link),
         mic,
         LocoCard(link),
