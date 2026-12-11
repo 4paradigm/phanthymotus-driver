@@ -152,6 +152,8 @@ plugins:
   vision_capture:
     enabled: true
     camera: "left"           # left | right —— 默认拍摄的一路
+    fps: 10                  # 录像帧率 1-15；Odin2 双目实测约 10 fps 以上
+    max_duration_s: 30       # 单段录像上限 1-30 秒
     output_dir: /opt/phanthy-motus/data/vision_capture
   gait:
     enabled: true
