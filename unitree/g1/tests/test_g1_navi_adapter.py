@@ -463,6 +463,38 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertFalse(t_wd.is_alive())
         self.assertEqual(events, [("StopMove",)])
 
+    def test_tool_schema_x_action_params_and_stop_lifecycle(self):
+        client = _FakeLocoClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": False},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+        tool = servo.get_tool()
+        schema = tool["inputSchema"]
+        actions = schema["properties"]["action"]["enum"]
+        x_params = schema["x-action-params"]
+        # Every declared action must have an x-action-params entry whose params exist in properties.
+        self.assertEqual(set(actions), set(x_params.keys()))
+        self.assertIn("input_topic", x_params["start"]["params"])
+        self.assertEqual(x_params["stop"]["params"], [])
+        for act, spec in x_params.items():
+            for param in spec["params"]:
+                self.assertIn(param, schema["properties"], msg=f"{act} references unknown param {param}")
+
+        # Lifecycle: start -> stop must tear down node, brake hardware, and return state="idle".
+        start_res = servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(start_res["state"], "running")
+        sub_node = servo._sub_node
+        self.assertIsNotNone(sub_node)
+        stops_before = client.stop_calls
+        stop_res = servo.dispatch("stop", {})
+        self.assertEqual(stop_res["state"], "idle")
+        self.assertEqual(client.stop_calls, stops_before + 1)
+        self.assertTrue(sub_node.destroyed)
+        self.assertIsNone(servo._sub_node)
+        self.assertEqual(servo._info()["state"], "idle")
+
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()
         base_state = {"available": False, "reason": "底盘正在执行显式移动（move）"}

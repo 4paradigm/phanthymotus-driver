@@ -232,6 +232,14 @@ class G1LocoServoPlugin:
                 },
                 "required": ["action"],
                 "x-action-params": {
+                    "start": {
+                        "params": ["input_topic"],
+                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服",
+                    },
+                    "stop": {
+                        "params": [],
+                        "description": "停稳底盘并取消订阅，退回空闲态",
+                    },
                     "info": {"params": [], "description": "查看当前状态、已执行计数、实时 FSM 姿态与安全开关"},
                     "pause": {"params": [], "description": "立即停稳底盘并暂停消费指令流"},
                     "resume": {"params": [], "description": "恢复消费指令流"},
@@ -475,7 +483,7 @@ class G1LocoServoPlugin:
             self._hold()
         finally:
             self._close_node(node, ticker)
-        return {"state": "stopped", "last_stop_ret": self._last_stop_ret}
+        return {"state": "idle", "last_stop_ret": self._last_stop_ret}
 
     def _interface(self) -> dict:
         out = dict(self._descriptor_raw)
