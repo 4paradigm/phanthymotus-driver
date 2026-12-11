@@ -23,7 +23,6 @@ WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
 MAX_SPEED = (0.20, 0.25)
 MAX_LEAD_RAD = 0.05
-SOFT_MARGIN_RAD = 0.03
 FEEDBACK_AGE_MS = 500
 FSM_AGE_MS = 2500
 LIFECYCLE_MAX_AGE_S = 2.5
@@ -102,10 +101,6 @@ class Plugin:
         self._signs = (config.get("pitch_sign", 1), config.get("yaw_sign", 1))
         if type(self._dry_run) is not bool or any(type(v) is not int or v not in (-1, 1) for v in self._signs):
             raise ValueError("dry_run must be boolean and pitch_sign/yaw_sign must be +1 or -1")
-        self._soft_limits = {
-            name: (JOINT_LIMITS[name][0] + SOFT_MARGIN_RAD, JOINT_LIMITS[name][1] - SOFT_MARGIN_RAD)
-            for name in JOINTS
-        }
         self._interlocks = _RobotInterlocks(executor) if not self._dry_run and executor is not None else None
         topic_namespace = f"_{namespace}" if namespace[:1].isdigit() else namespace
         self._default_topic = f"/{topic_namespace}/q5/head_servo/cmd"
@@ -215,7 +210,8 @@ class Plugin:
                 "state": self._state, "dry_run": self._dry_run,
                 "input_topic": self._topic, "control_interface": copy.deepcopy(self._descriptor),
                 "subscription": self._subscription, "hold_status": self._hold_status,
-                "joint_limits_rad": limits_for(JOINTS), "soft_limits_rad": dict(self._soft_limits),
+                "joint_limits_rad": limits_for(JOINTS),
+                "soft_limits_rad": {name: JOINT_LIMITS[name] for name in JOINTS},
                 "actual_rad": self._feedback(),
                 "target_rad": dict(self._target) if self._target is not None else None,
                 "last_verdict": self._last_verdict, "reason": self._reason,
@@ -327,10 +323,9 @@ class Plugin:
         target = {}
         for name, speed, sign, was_moving in zip(JOINTS, values[4:], self._signs, self._moving_axes):
             position = actual[name]
-            lo, hi = self._soft_limits[name]
-            # Outside a soft bound, permit inward motion from the measured position.
-            lo = max(min(lo, position), position - MAX_LEAD_RAD)
-            hi = min(max(hi, position), position + MAX_LEAD_RAD)
+            lo, hi = JOINT_LIMITS[name]
+            lo = max(lo, position - MAX_LEAD_RAD)
+            hi = min(hi, position + MAX_LEAD_RAD)
             if speed:
                 target[name] = _clamp(previous[name] + sign * speed * dt, lo, hi)
             else:
