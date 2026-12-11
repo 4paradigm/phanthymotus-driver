@@ -130,11 +130,28 @@ class G1DeviceBundle:
                 self._plugins.append(state_plugin)
                 posture_source = state_plugin.node
                 print("[bundle] StatePlugin loaded (posture source for LocoPlugin)")
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
-                                            slam_client=slam_client, smart_motion=smart_motion,
-                                            state_node=loco_state.node,
-                                            posture_node=posture_source))
+            loco_plugin = LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
+                                     slam_client=slam_client, smart_motion=smart_motion,
+                                     state_node=loco_state.node,
+                                     posture_node=posture_source)
+            self._plugins.append(loco_plugin)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
+
+        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            from loco_servo import G1LocoServoPlugin
+            from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
+            servo_client = LocoClient()
+            servo_client.SetTimeout(0.05)  # Bound local DDS writes; never await slow RPCs.
+            servo_client.Init()
+            servo_plugin = G1LocoServoPlugin(
+                plugins_cfg["loco_servo"], namespace, executor,
+                servo_client, loco_state.node.get_fsm,
+                can_start=loco_plugin.is_base_available)
+            loco_plugin.set_loco_servo(servo_plugin)
+            self._plugins.append(servo_plugin)
+            print("[bundle] G1LocoServoPlugin loaded (bounded SetVelocity, chassis-arbitrated)")
 
         if plugins_cfg.get("loco_relative_move", {}).get("enabled", False):
             if not plugins_cfg.get("loco", {}).get("enabled", False):
@@ -328,7 +345,8 @@ class G1DeviceBundle:
         other_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") != "vision_capture"]
         # Stop the direct closed-loop task before other base plugins.
-        point_plugins = [p for p in other_plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
+        point_plugins = [p for p in other_plugins
+                         if getattr(p, "PREFIX", "") in ("loco_relative_move", "loco_servo")]
         remaining_plugins = [p for p in other_plugins if p not in point_plugins]
         for p in capture_plugins + point_plugins + remaining_plugins:
             p.stop()
