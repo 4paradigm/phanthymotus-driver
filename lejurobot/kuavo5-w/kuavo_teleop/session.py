@@ -88,8 +88,10 @@ class PreviewSession:
             self.input_topic = None
             self._clear()
 
-    def _hold(self, reason, *, invalidate=False):
-        self.engaged = self.release_seen = False
+    def _hold(self, reason, *, invalidate=False, keep_release=False):
+        self.engaged = False
+        if not keep_release:
+            self.release_seen = False
         self.preview = None
         self.state, self.reason = "hold", reason
         self._button = self._button_since = None
@@ -134,7 +136,10 @@ class PreviewSession:
                         if frame["received_monotonic_ns"] < self.latest["received_monotonic_ns"]:
                             raise ValueError("input_time_regressed")
                         if frame["received_monotonic_ns"] - self.latest["received_monotonic_ns"] > MAX_INPUT_AGE_NS:
-                            self._hold("input_gap")
+                            # A slower frame rate while the operator stands still is
+                            # not a tracking loss; keep the release edge so the
+                            # next double grip can still connect.
+                            self._hold("input_gap", keep_release=True)
                     else:
                         self._hold("tracking_space_or_connection_changed", invalidate=True)
                 self.source, self.epochs = source, epochs
@@ -241,8 +246,9 @@ class PreviewSession:
                 return
             if not self._fresh():
                 if self.latest is not None:
-                    self._hold("tracking_lost" if not all(self.latest[k]["tracked"] for k in
-                               ("head_reference", "left", "right")) else "input_stale")
+                    lost = not all(self.latest[k]["tracked"] for k in
+                                   ("head_reference", "left", "right"))
+                    self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
                 return
             if self.anchor is None or self._button is not None or self._must_release_buttons:
                 return
@@ -297,11 +303,13 @@ class PreviewSession:
     def info(self):
         with self.lock:
             if self.running and self.latest is not None and not self._fresh():
-                self._hold("input_stale" if all(self.latest[k]["tracked"] for k in
-                           ("head_reference", "left", "right")) else "tracking_lost")
+                lost = not all(self.latest[k]["tracked"] for k in
+                               ("head_reference", "left", "right"))
+                self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
             return {"state": self.state, "reason": self.reason, "mode": "preview",
                     "actuation_enabled": False, "input_topic": self.input_topic,
                     "input_fresh": self.running and self._fresh(), "mapped": self.anchor is not None,
+                    "release_seen": self.release_seen, "must_release_buttons": self._must_release_buttons,
                     "preview_engaged": self.engaged, "mapping_epoch": self.mapping_epoch,
                     "accepted_inputs": self.accepted, "rejected_inputs": self.rejected,
                     "last_error": self.last_error, "model": self.model.description(),

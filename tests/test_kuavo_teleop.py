@@ -217,6 +217,18 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.session.anchor)
         self.assertIsNone(self.session.preview)
 
+    def test_slow_frames_do_not_clear_the_release_edge(self):
+        self.engage()
+        self.send(grip=0.)
+        self.assertTrue(self.session.release_seen)
+        self.clock.now += 400_000_000
+        self.send(grip=0.)
+        self.session.step()
+        self.assertTrue(self.session.release_seen, "a slow frame is not a tracking loss")
+        self.send(grip=1.)
+        self.session.step()
+        self.assertTrue(self.session.engaged)
+
     def test_tracking_loss_requires_regrip(self):
         self.engage()
         self.send(grip=1., mutate=lambda f: f["left"].update(tracked=False, position=None, orientation_xyzw=None))
