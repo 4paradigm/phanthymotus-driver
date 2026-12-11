@@ -9,11 +9,15 @@ ARG UBUNTU_APT_MIRROR=
 # Optional prebuilt wheel URL (e.g. hosted on COS). When set, skips C++ compilation.
 ARG ELITE_CS_SDK_WHEEL_URL=
 ARG ELITE_CS_SDK_WHEEL_SHA256=
-# Pinned upstream revisions used for multi-stage source compilation when no COS wheel URL is given.
-ARG ELITE_CS_SDK_REPO_URL=https://github.com/Elite-Robots/Elite_Robots_CS_SDK.git
-ARG ELITE_CS_SDK_REF=1.4.7
-ARG ELITE_CS_SDK_PY_REPO_URL=https://github.com/Elite-Robots/Elite_Robots_CS_SDK_Python.git
-ARG ELITE_CS_SDK_PY_REF=1.0.0
+# Pinned official source tarballs (Gitee official mirror first for domestic CI,
+# GitHub official tag archive as fallback; both share identical SHA-256).
+# Can also be overridden with COS URLs once uploaded.
+ARG ELITE_CS_SDK_URL=https://gitee.com/Elite-Robots/Elite_Robots_CS_SDK/repository/archive/1.4.7.tar.gz
+ARG ELITE_CS_SDK_FALLBACK_URL=https://github.com/Elite-Robots/Elite_Robots_CS_SDK/archive/refs/tags/1.4.7.tar.gz
+ARG ELITE_CS_SDK_SHA256=3ff1fe1abca404e7eb257e058c66850c17f75cf730d3805668eed376573813b1
+ARG ELITE_CS_SDK_PY_URL=https://gitee.com/Elite-Robots/Elite_Robots_CS_SDK_Python/repository/archive/1.0.0.tar.gz
+ARG ELITE_CS_SDK_PY_FALLBACK_URL=https://github.com/Elite-Robots/Elite_Robots_CS_SDK_Python/archive/refs/tags/1.0.0.tar.gz
+ARG ELITE_CS_SDK_PY_SHA256=ef90cf839761bbf2e5dc38d0e751bfe509a7a6008150872ab3b9489e652f3d09
 
 RUN set -eu; mkdir -p /tmp/wheels; \
     if [ -n "${ELITE_CS_SDK_WHEEL_URL}" ]; then \
@@ -29,22 +33,32 @@ RUN set -eu; mkdir -p /tmp/wheels; \
                    -e "s|http://ports.ubuntu.com/ubuntu-ports|${UBUNTU_APT_MIRROR}|g" /etc/apt/sources.list; \
         fi; \
         apt-get update && apt-get install -y --no-install-recommends \
-            build-essential cmake git ca-certificates python3-dev python3-pip \
-            libboost-dev libboost-system-dev && \
+            build-essential cmake curl ca-certificates python3-dev python3-pip \
+            libboost-dev && \
         rm -rf /var/lib/apt/lists/*; \
         python3 -m pip install --no-cache-dir -i "${PYPI_MIRROR}" \
             setuptools wheel build pybind11 pybind11-stubgen; \
-        git clone --depth 1 --branch "${ELITE_CS_SDK_REF}" "${ELITE_CS_SDK_REPO_URL}" /tmp/Elite_Robots_CS_SDK; \
-        git clone --depth 1 --branch "${ELITE_CS_SDK_PY_REF}" "${ELITE_CS_SDK_PY_REPO_URL}" /tmp/Elite_Robots_CS_SDK_Python; \
-        cmake -S /tmp/Elite_Robots_CS_SDK_Python -B /tmp/Elite_Robots_CS_SDK_Python/build \
+        mkdir -p /tmp/elite_src/sdk /tmp/elite_src/sdk_py; \
+        (curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 "${ELITE_CS_SDK_URL}" -o /tmp/elite_src/sdk.tar.gz \
+            || curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 "${ELITE_CS_SDK_FALLBACK_URL}" -o /tmp/elite_src/sdk.tar.gz); \
+        echo "${ELITE_CS_SDK_SHA256}  /tmp/elite_src/sdk.tar.gz" | sha256sum -c -; \
+        (curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 "${ELITE_CS_SDK_PY_URL}" -o /tmp/elite_src/sdk_py.tar.gz \
+            || curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 "${ELITE_CS_SDK_PY_FALLBACK_URL}" -o /tmp/elite_src/sdk_py.tar.gz); \
+        echo "${ELITE_CS_SDK_PY_SHA256}  /tmp/elite_src/sdk_py.tar.gz" | sha256sum -c -; \
+        tar -xzf /tmp/elite_src/sdk.tar.gz --strip-components=1 -C /tmp/elite_src/sdk; \
+        tar -xzf /tmp/elite_src/sdk_py.tar.gz --strip-components=1 -C /tmp/elite_src/sdk_py; \
+        python3 -c 'import pathlib; p = pathlib.Path("/tmp/elite_src/sdk_py/src/cpp/CMakeLists.txt"); s = p.read_text(); old = "FetchContent_Declare(\n  pybind11\n  GIT_REPOSITORY ${PYBIND11_REPO}\n  GIT_TAG stable\n)\nFetchContent_MakeAvailable(pybind11)"; assert old in s, "pybind11 FetchContent block not found"; p.write_text(s.replace(old, "find_package(pybind11 CONFIG REQUIRED)", 1))'; \
+        PYBIND11_CMAKE_DIR="$(python3 -m pybind11 --cmakedir)"; \
+        cmake -S /tmp/elite_src/sdk_py -B /tmp/elite_src/sdk_py/build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DELITE_CS_SDK_REPO=/tmp/Elite_Robots_CS_SDK \
+            -DELITE_CS_SDK_REPO=/tmp/elite_src/sdk \
             -DELITE_COMPILE_KIN_PLUGIN=OFF \
             -DELITE_COMPILE_POSE_ALG_PLUGIN=OFF \
+            -Dpybind11_DIR="${PYBIND11_CMAKE_DIR}" \
             -DPython3_EXECUTABLE="$(which python3)"; \
-        cmake --build /tmp/Elite_Robots_CS_SDK_Python/build --parallel "$(nproc)" --target python_wheel; \
-        cp /tmp/Elite_Robots_CS_SDK_Python/dist/elite_cs_sdk-*.whl /tmp/wheels/; \
-        rm -rf /tmp/Elite_Robots_CS_SDK /tmp/Elite_Robots_CS_SDK_Python; \
+        cmake --build /tmp/elite_src/sdk_py/build --parallel "$(nproc)" --target python_wheel; \
+        cp /tmp/elite_src/sdk_py/dist/elite_cs_sdk-*.whl /tmp/wheels/; \
+        rm -rf /tmp/elite_src; \
     fi
 
 # ── Stage 2: minimal runtime image ────────────────────────────────────────────
