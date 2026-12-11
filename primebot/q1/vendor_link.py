@@ -308,7 +308,7 @@ class VendorLink:
                 if not self._ready or self._closing.is_set():
                     return {"state": "initializing", **none_sent,
                             "message": "正在连接 Q1（网线、机身或厂家服务未就绪）；本次未发送或排队任何动作"}
-                if speech and payload[0] != "interrupt" and len(self._pending) >= 16:
+                if speech and payload[0] not in ("interrupt", "interrupt_all") and len(self._pending) >= 16:
                     return {"state": "busy", **none_sent, "message": "请求过多，本次未发送"}
                 conn = self._conn
                 slot = {"done": threading.Event(), "result": None, "progress": dict(none_sent)}

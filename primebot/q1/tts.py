@@ -25,14 +25,18 @@ class NativeTtsCard:
         schema = action_schema({
             "speak": (["text", "interrupt"], "播报；interrupt=true 抢占同优先级旧播报。"),
             "get_volume": ([], "读取音量。"), "set_volume": (["volume"], "设置音量。"),
-            "interrupt": ([], "按 trace 停止本卡播报。"),
+            "interrupt": (["trace_id"], "停止本卡指定句子。"),
+            "interrupt_all": ([], "停止本卡全部播报。"),
         }, {"text": {"type": "string", "minLength": 1, "maxLength": 4096},
             "interrupt": {"type": "boolean", "default": False},
+            "trace_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "volume": {"type": "integer", "minimum": 0, "maximum": 100}})
         schema.update({"x-resource": "mouth", "x-completion": {"actions": ["speak"], "timeout": 140},
                        "x-hooks": {name: {"action": action} for name, action in
-                                   (("on_notify", "speak"), ("on_interrupt_speak", "interrupt"),
-                                    ("on_interrupt_all", "interrupt"))}})
+                                   (("on_notify", "speak"), ("on_interrupt_speak", "interrupt_all"),
+                                    ("on_interrupt_all", "interrupt_all"))},
+                       "allOf": [{"if": {"properties": {"action": {"const": "interrupt"}},
+                                          "required": ["action"]}, "then": {"required": ["trace_id"]}}]})
         return tool("tts", "actuator", "Q1 原生语音、音量与按句打断；真实终态完成 ACP。", schema)
 
     def response_sent(self, action_id):
@@ -53,7 +57,7 @@ class NativeTtsCard:
         if action in ("start", "stop"):
             getattr(self, action)()
             return {"state": "ready" if action == "start" else "idle"}
-        if not isinstance(action, str) or action not in SERVICES:
+        if not isinstance(action, str) or action not in (*SERVICES, "interrupt_all"):
             return None
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
@@ -64,10 +68,13 @@ class NativeTtsCard:
             raise ValueError("interrupt must be boolean")
         if action == "set_volume" and (type(volume) is not int or not 0 <= volume <= 100):
             raise ValueError("volume must be an integer between 0 and 100")
+        trace = args.get("trace_id")
+        if action == "interrupt" and (not isinstance(trace, str) or not trace.strip() or len(trace) > 128):
+            raise ValueError("trace_id must be a non-empty string of at most 128 characters")
         payload = ({"text": text, "interrupt": args.get("interrupt", False)} if action == "speak"
-                   else {"volume": volume} if action == "set_volume" else {})
+                   else {"volume": volume} if action == "set_volume" else {"trace_id": trace} if action == "interrupt" else {})
         with self._lock:
-            cancelled = self._cancelled if action != "interrupt" else None
+            cancelled = self._cancelled if action not in ("interrupt", "interrupt_all") else None
         if cancelled is not None and cancelled.is_set():
             return failure("stopped", "Start this card before calling it")
         with ExitStack() as cleanup:
@@ -116,11 +123,15 @@ class TtsSession:
     def handle(self, rid, payload, deadline):
         action, args = payload
         args = dict(args)  # IPC is private; public arguments were validated by the card.
-        if action == "interrupt":
+        if action in ("interrupt", "interrupt_all"):
+            targets = list(self.playing) if action == "interrupt_all" else [args["trace_id"]]
+            if any(trace not in self.playing for trace in targets):
+                self.send(("reply", rid, failure("unknown_trace", "指定 trace 不属于本卡当前播报")))
+                return
             for key, item in list(self.pending.items()):
-                if item["action"] == "speak" and item["future"] is None:
+                if item["action"] == "speak" and item["future"] is None and item["args"].get("trace") in targets:
                     self.finish(key, failure("cancelled", "未发送的播报已取消"))
-            args["targets"] = list(self.playing)
+            action, args["targets"] = "interrupt", [trace for trace in targets if trace in self.playing]
             if not args["targets"]:
                 self.send(("reply", rid, {"ret": 0, "state": "idle"}))
                 return

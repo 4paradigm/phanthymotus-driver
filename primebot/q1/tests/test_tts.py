@@ -5,6 +5,7 @@ import multiprocessing as mp
 from pathlib import Path
 from types import SimpleNamespace as N
 from concurrent.futures import Future
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
@@ -40,7 +41,8 @@ def begin(env, action="speak", args=None, rid="a"):
 
 @pytest.mark.parametrize("action,args", [("speak", {"text": x}) for x in ("", " ", None, [], "x"*4097)]
                          + [("speak", {"text": "x", "interrupt": x}) for x in ("true", 1)]
-                         + [("set_volume", {"volume": x}) for x in (-1, 101, True, 1.5, "30")])
+                         + [("set_volume", {"volume": x}) for x in (-1, 101, True, 1.5, "30")]
+                         + [("interrupt", {"trace_id": x}) for x in (None, "", " ", 1, "x"*129)])
 def test_validation(action, args):
     with pytest.raises(ValueError):
         NativeTtsCard(Mock()).dispatch(action, args)
@@ -56,7 +58,7 @@ def test_terminal(env, code, expected):
             s.observe(N(domain=domain, trace_id=trace, tts_status=N(value=3), error_message=""))
             assert not reader.poll()
         if code == 4:
-            stop = begin(env, "interrupt", rid="stop")
+            stop = begin(env, "interrupt", {"trace_id": "owned"}, rid="stop")
             assert clients["interrupt"].call_async.call_args.args[0].trace_id == "owned"
             stop["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message="")))
             s.tick()
@@ -80,14 +82,41 @@ def test_rpc_and_interrupt(env):
     clients["speak"].remove_pending_request.assert_called_once()
 
 
+@pytest.mark.parametrize("ready", [False, True])
+def test_sentence_stop_preserves_other_playback(env, ready):
+    s, clients, replies = env
+    clients["speak"].service_is_ready.return_value = ready
+    with ExitStack() as cleanup:
+        readers = {}
+        for trace in ("one", "two"):
+            reader, writer = mp.Pipe(duplex=False)
+            cleanup.callback(reader.close)
+            cleanup.callback(writer.close)
+            readers[trace] = reader
+            begin(env, args={"text": trace, "_trace": trace, "_completion": writer}, rid=trace)
+        begin(env, "interrupt", {"trace_id": "missing"}, rid="missing")
+        assert replies[-1][2]["error"] == "unknown_trace" and set(s.playing) == {"one", "two"}
+        begin(env, "interrupt", {"trace_id": "one"}, rid="stop-one")
+        if ready:
+            assert clients["interrupt"].call_async.call_args.args[0].trace_id == "one"
+            s.observe(N(domain=DOMAIN, trace_id="one", tts_status=N(value=4), error_message=""))
+        assert readers["one"].poll() and not readers["two"].poll() and "two" in s.playing
+        begin(env, "interrupt_all", rid="stop-all")
+        if ready:
+            assert clients["interrupt"].call_async.call_args.args[0].trace_id == "two"
+        assert clients["speak"].call_async.call_count == (2 if ready else 0)
+        s.close()
+
+
 def test_contract_lifecycle_and_acp():
     link = Mock(mp=mp.get_context("spawn"))
     link.request.return_value = {"ret": 0}
     card = NativeTtsCard(link)
     s = card.get_tool()["inputSchema"]
     assert s["x-resource"] == "mouth" and s["x-completion"]["actions"] == ["speak"]
-    assert s["x-hooks"]["on_interrupt_speak"] == {"action": "interrupt"}
-    assert set(s["x-action-params"]) == set(SERVICES) and "voice" not in s["properties"]
+    assert s["x-hooks"]["on_interrupt_speak"] == {"action": "interrupt_all"}
+    assert set(s["x-action-params"]) == {*SERVICES, "interrupt_all"} and "voice" not in s["properties"]
+    assert s["x-action-params"]["interrupt"]["params"] == ["trace_id"]
     assert card.dispatch("start", {})["state"] == "ready"
     assert card.dispatch("stop", {})["state"] == "idle" and card.dispatch("speak", {"text": "x"})["error"] == "stopped"
     card.link.request.assert_not_called()

@@ -181,4 +181,4 @@ docker run --rm --network none \
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
 
-Native TTS: `tts` provides speak/get_volume/set_volume/interrupt, shares VendorLink, and reports real trace-matched terminal states via ACP. See [firmware interfaces](tts_interfaces/README.md).
+Native TTS: `tts` provides speak/get_volume/set_volume, interrupt(trace_id) for one owned utterance, and interrupt_all() for all owned utterances (also bound to speech/all hooks). It shares VendorLink and reports real trace-matched terminal states via ACP. See [firmware interfaces](tts_interfaces/README.md).
