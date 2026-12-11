@@ -355,13 +355,22 @@ class LynxM20ContractTests(unittest.TestCase):
 
 
 class LynxM20LidarDeploymentTests(unittest.TestCase):
-    def test_compose_model_variant_default_matches_driver(self):
+    def test_compose_model_variant_resolves_host_default_and_explicit_override(self):
+        import os
         import yaml
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         deploy = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
-        environ = deploy["deep-robotics-lynx-m20"]["environment"]
-        self.assertIn("M20_MODEL_VARIANT=${M20_MODEL_VARIANT:-" + config["model_variant"] + "}", environ)
+        service = deploy["deep-robotics-lynx-m20"]
+        self.assertIn("M20_MODEL_VARIANT", service["environment"])
+        self.assertEqual([{"path": "/opt/phanthy-motus/lynx-m20.env", "required": False}], service["env_file"])
+        for env, variant in (
+            ({}, "standard"),
+            ({"M20_MODEL_VARIANT_DEFAULT": "pro"}, "pro"),
+            ({"M20_MODEL_VARIANT_DEFAULT": "pro", "M20_MODEL_VARIANT": "standard"}, "standard"),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(variant, m20.resolve_model_variant(config))
 
     @staticmethod
     def cloud(points, endian="<", padding=0):
@@ -397,6 +406,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         with (patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": ""}),
               patch.object(m20.threading, "Thread")):
             os.environ.pop("M20_MODEL_VARIANT", None)
+            os.environ.pop("M20_MODEL_VARIANT_DEFAULT", None)
             state = m20.build_plugins({"basic_server": {"enabled": False}}, "host", Mock())[0]
 
         definitions = {tool["name"]: tool for tool in state.get_tools()}
@@ -467,13 +477,14 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
 
         entrypoint = load("lynx_m20_entrypoint", DRIVER / "main.py")
         bridge = load("lynx_m20_core_bridge", DRIVER / "domain_bridge.py")
-        for variant, subnet in (("standard", "10.21.31"), ("pro", "10.21.31"), ("pro", "10.21.33")):
-            with self.subTest(variant=variant, subnet=subnet), TemporaryDirectory() as scratch:
+        for variant, subnet in ((None, "10.21.31"), ("M20_MODEL_VARIANT_DEFAULT", "10.21.31"),
+                                ("M20_MODEL_VARIANT", "10.21.33")):
+            with self.subTest(variant_setting=variant, subnet=subnet), TemporaryDirectory() as scratch:
                 core = Path(scratch) / "core.xml"
                 core.write_text("<dds/>", encoding="utf-8")
                 env = {"M20_CORE_FASTDDS_PROFILE": str(core)}
-                if variant == "pro":
-                    env["M20_MODEL_VARIANT"] = "pro"
+                if variant:
+                    env[variant] = "pro"
                 config = {"basic_server": {"host": f"{subnet}.103"}}
                 with (patch.dict(os.environ, env, clear=True),
                       patch.object(entrypoint, "load_config", return_value=config),

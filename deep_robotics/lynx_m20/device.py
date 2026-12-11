@@ -694,9 +694,15 @@ class M20ProNavigationPlugin:
         return self.nodes.native.request(1003, 1, items)
 
 
+def resolve_model_variant(config):
+    variant = (os.environ.get("M20_MODEL_VARIANT") or os.environ.get("M20_MODEL_VARIANT_DEFAULT")
+               or config.get("model_variant", "standard"))
+    return str(variant).lower()
+
+
 def build_plugins(config, namespace, ros2):
-    config["model_variant"] = os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))
-    if config["model_variant"].lower() == "pro":
+    config["model_variant"] = resolve_model_variant(config)
+    if config["model_variant"] == "pro":
         if config.get("name") == "云深处山猫 M20":
             config["name"] = "云深处山猫 M20 Pro"
     nodes = M20Nodes(config, namespace, ros2)

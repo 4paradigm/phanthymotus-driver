@@ -40,7 +40,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 
 ## 型号边界
 
-驱动配置和 Compose 都默认使用 `standard`。部署 Pro 时，在 Compose 环境显式设置 `M20_MODEL_VARIANT=pro`，或在直接运行驱动时将 `model_variant` 设为 `pro`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+Compose 使用宿主机可选配置 `/opt/phanthy-motus/lynx-m20.env`（Compose 2.24 或以上）。在 Pro 主机的该文件中写入 `M20_MODEL_VARIANT_DEFAULT=pro`，以后即可原样使用 Bot 的部署命令。显式设置的 `M20_MODEL_VARIANT` 优先于主机默认值，两者均未设置时使用驱动配置中的 `standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 

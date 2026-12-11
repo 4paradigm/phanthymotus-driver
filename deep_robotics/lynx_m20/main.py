@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from common.vendor_runtime import load_config, run_driver
-from device import build_plugins
+from device import build_plugins, resolve_model_variant
 
 
 def configure_robot_dds(config, directory):
@@ -49,9 +49,9 @@ def configure_robot_dds(config, directory):
 
 def main():
     config = load_config(__file__)
-    variant = os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))
+    variant = resolve_model_variant(config)
     with TemporaryDirectory(prefix="lynx-m20-") as scratch:
-        if str(variant).lower() == "pro" or os.environ.get("M20_CORE_FASTDDS_PROFILE"):
+        if variant == "pro" or os.environ.get("M20_CORE_FASTDDS_PROFILE"):
             configure_robot_dds(config, Path(scratch))
         run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins)
 
