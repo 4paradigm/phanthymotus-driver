@@ -459,6 +459,7 @@ class _LocoStateNode(Node):
         self._topic = topic
         self._pub = self.create_publisher(String, topic, _LOW_LAT_QOS)
         self._last_pub_time = 0.0
+        self._sport_mode = None  # Unthrottled; see get_sport_mode().
 
         try:
             from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -469,8 +470,18 @@ class _LocoStateNode(Node):
         except Exception as e:
             self.get_logger().warn(f"LocoStateNode: failed to subscribe: {e}")
 
+    def get_sport_mode(self) -> dict | None:
+        """Latest raw mode/progress/error_code (the published "mode" is error_code)."""
+        return self._sport_mode
+
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        try:
+            self._sport_mode = {"mode": int(msg.mode), "progress": float(msg.progress),
+                                "gait_type": int(msg.gait_type),
+                                "error_code": int(msg.error_code), "ts": now}
+        except Exception:
+            self._sport_mode = None
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now

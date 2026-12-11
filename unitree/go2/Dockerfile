@@ -70,6 +70,8 @@ COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py /work/device.py
 COPY rpc_proxy.py /work/rpc_proxy.py
+COPY loco_relative_move.py /work/loco_relative_move.py
+COPY relative_feedback.py /work/relative_feedback.py
 COPY controlled_spatial.py /work/controlled_spatial.py
 COPY spatial.py /work/spatial.py
 COPY scan_context.py /work/scan_context.py

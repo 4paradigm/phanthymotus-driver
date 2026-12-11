@@ -1,0 +1,366 @@
+"""Go2 loco_relative_move tests without ROS 2/DDS (run: python3 -m unittest).
+
+The card and feedback modules are exec'd from unitree/go2 and driven by a small
+kinematic simulation, so the real RelativeController, MotionSafety and
+PoseFeedback code paths run. main.py is loaded with stubbed runtime modules to
+test the Go2-specific admission and base-ownership closures.
+"""
+from pathlib import Path
+import math
+import sys
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+GO2 = ROOT / "unitree/go2"
+
+
+def _exec(name, path, extra_modules=None):
+    module = types.ModuleType(name)
+    with mock.patch.dict(sys.modules, extra_modules or {}):
+        exec(compile("from __future__ import annotations\n" + path.read_text(), str(path), "exec"),
+             module.__dict__)
+    return module
+
+
+feedback_mod = _exec("relative_feedback", GO2 / "relative_feedback.py")
+card_mod = _exec("loco_relative_move", GO2 / "loco_relative_move.py",
+                 {"relative_feedback": feedback_mod})
+PoseFeedback = feedback_mod.PoseFeedback
+RelativeController = feedback_mod.RelativeController
+LocoRelativeMovePlugin = card_mod.LocoRelativeMovePlugin
+PointBackend = card_mod.PointBackend
+
+
+class Sim:
+    """Backend with the card's interface (command/snapshot) over real PoseFeedback."""
+
+    def __init__(self, converge=True):
+        self.fb = PoseFeedback(timeout=.5)
+        self.x = self.y = self.yaw = 0.
+        self.cmd = (0., 0., 0.)
+        self.converge, self.ret, self.frozen = converge, 0, False
+        self.fake_motion_after_stop = 0  # Report speed despite zero command.
+        self.sent = []
+        self.lock = threading.Lock()
+
+    def command(self, vx, vy, vyaw):
+        with self.lock:
+            self.cmd = (vx, vy, vyaw)
+            self.sent.append(self.cmd)
+        return self.ret
+
+    def snapshot(self):
+        with self.lock:
+            vx, vy, vyaw = self.cmd
+            if self.converge:
+                c, s = math.cos(self.yaw), math.sin(self.yaw)
+                self.x += (vx * c - vy * s) * .05
+                self.y += (vx * s + vy * c) * .05
+                self.yaw = math.atan2(math.sin(self.yaw + vyaw * .05), math.cos(self.yaw + vyaw * .05))
+            speed = [vx, vy]
+            if self.cmd == (0., 0., 0.) and self.fake_motion_after_stop:
+                self.fake_motion_after_stop -= 1
+                speed = [.4, 0.]
+            if not self.frozen:
+                self.fb.update_odom({"position": [self.x, self.y, 0.], "velocity": speed + [0.],
+                                     "imu": {"rpy": [0., 0., self.yaw]}, "yaw_speed": vyaw})
+        return self.fb.snapshot()
+
+
+def make(sim=None, can_start=None, admission=None, **config):
+    sim = sim or Sim()
+    events = []
+    cfg = dict(translation_speed=.3, rotation_speed=.5, min_translation_speed=.2,
+               min_rotation_speed=.3, diagnostics_dir=str(Path(
+                   __import__("tempfile").mkdtemp()) / "diag"), **config)
+    plugin = LocoRelativeMovePlugin(
+        cfg, sim, lambda ident, status, result, tool: events.append((ident, status, result, tool)),
+        can_start=can_start or (lambda: {"available": True}),
+        admission=admission or (lambda: {"admitted": True}))
+    return plugin, sim, events
+
+
+def wait_idle(test, plugin, timeout=30., events=None):
+    """Wait for the worker; with events, also for its ACP notify (sent after release)."""
+    deadline = time.monotonic() + timeout
+    while plugin.busy and time.monotonic() < deadline:
+        time.sleep(.02)
+    test.assertFalse(plugin.busy, "worker did not finish")
+    if events is not None:
+        wait_events(test, events)
+
+
+def wait_events(test, events, n=1, timeout=5.):
+    """Wait until at least n events have been appended by the worker thread."""
+    deadline = time.monotonic() + timeout
+    while len(events) < n and time.monotonic() < deadline:
+        time.sleep(.02)
+    test.assertGreaterEqual(len(events), n, f"expected {n} event(s), got {events}")
+
+
+class TestContract(unittest.TestCase):
+    def test_schema_matches_g1(self):
+        tool = make()[0].get_tools()[0]
+        schema = tool["inputSchema"]
+        self.assertEqual(tool["name"], "loco_relative_move")
+        self.assertEqual(schema["properties"]["action"]["enum"], ["move", "stop_move"])
+        self.assertEqual(schema["properties"]["angle"]["enum"], [0, 30, 60, 90, 180])
+        self.assertEqual(schema["x-resource"], "base")
+        self.assertEqual(schema["x-completion"], {"actions": ["move"], "timeout": 300})
+
+    def test_parameter_validation(self):
+        plugin = make()[0]
+        for bad in ({"x": .2}, {"x": 5.5}, {"y": -.1}, {"x": float("nan")},
+                    {"angle": 45}, {"angle": True}, {"angle": "x"}, {"direction": "up"}):
+            self.assertIn("error", plugin.dispatch("move", dict(bad)), bad)
+        self.assertEqual(plugin.plan({"angle": "90", "direction": "right"})["yaw"], -math.pi / 2)
+        self.assertEqual(plugin.dispatch("move", {}), {"ret": 0, "state": "idle", "noop": True})
+
+
+class TestMotion(unittest.TestCase):
+    def run_move(self, args):
+        plugin, sim, events = make()
+        result = plugin.dispatch("move", args)
+        self.assertEqual((result["ret"], result["state"], result["control"]), (0, "moving", "closed_loop"))
+        self.assertTrue(result["action_id"].startswith("go2_point_"))
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(len(events), 1)
+        ident, status, summary, tool = events[0]
+        self.assertEqual((ident, status, tool), (result["action_id"], "completed", "loco_relative_move"))
+        self.assertLessEqual(summary["position_error_m"], RelativeController.POSITION_TOLERANCE)
+        self.assertLess(len(__import__("json").dumps(summary)), 600)
+        for vx, vy, vyaw in sim.sent:
+            self.assertFalse((vx or vy) and vyaw, "translation and rotation sent together")
+        return sim
+
+    def test_translate_then_turn_completes(self):
+        sim = self.run_move({"x": .5, "angle": 90, "direction": "left"})
+        self.assertAlmostEqual(sim.yaw, math.pi / 2, delta=math.radians(5))
+        first_turn = next(i for i, c in enumerate(sim.sent) if c[2])
+        self.assertTrue(all(c[2] == 0 for c in sim.sent[:first_turn]))
+        self.assertGreater(first_turn, 0, "translation must come first")
+
+    def test_lateral_move_completes(self):
+        sim = self.run_move({"y": -.4})
+        self.assertAlmostEqual(sim.y, -.4, delta=.08)
+
+
+class TestStopAndFaults(unittest.TestCase):
+    def test_stop_move_cancels_with_confirmation(self):
+        plugin, sim, events = make(Sim(converge=False))
+        plugin.dispatch("move", {"x": 3.})
+        time.sleep(.3)
+        stopped = plugin.dispatch("stop_move", {})
+        self.assertEqual((stopped["ret"], stopped["state"]), (0, "idle"))
+        self.assertTrue(stopped["stop_confirmed_by_feedback"])
+        wait_events(self, events)
+        self.assertEqual(events[-1][1], "cancelled")
+        self.assertEqual(sim.sent[-1], (0., 0., 0.))
+
+    def test_unconfirmed_stop_latches_until_confirmed(self):
+        plugin, sim, _ = make()
+        sim.snapshot()
+        sim.fake_motion_after_stop = 10 ** 6
+        failed = plugin.dispatch("stop_move", {})
+        self.assertEqual((failed["ret"], failed["state"]), (None, "stop_failed"))
+        self.assertIn("retry stop_move", plugin.dispatch("move", {"x": .5})["error"])
+        sim.fake_motion_after_stop = 0
+        self.assertEqual(plugin.dispatch("stop_move", {})["state"], "idle")
+        self.assertFalse(plugin.faulted)
+
+    def test_stale_feedback_stops_and_latches(self):
+        plugin, sim, events = make(Sim(converge=False))
+        plugin.dispatch("move", {"x": 3.})
+        time.sleep(.2)
+        sim.frozen = True
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(events[-1][1], "error")
+        self.assertEqual(events[-1][2]["safety_reason"], "feedback_stale")
+        self.assertTrue(plugin.faulted)
+        self.assertEqual(sim.sent[-1], (0., 0., 0.))
+
+    def test_admission_loss_mid_run_stops_and_latches(self):
+        state = {"admitted": True}
+        plugin, sim, events = make(Sim(converge=False), admission=lambda: dict(state))
+        plugin.dispatch("move", {"x": 3.})
+        time.sleep(.2)
+        state["admitted"] = False  # e.g. remote controller takes over
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(events[-1][2]["safety_reason"], "locomotion_not_ready")
+        self.assertTrue(events[-1][2]["stop_confirmed_by_feedback"])
+        self.assertTrue(plugin.faulted)
+
+    def test_timeout_reports_error(self):
+        plugin, _, events = make(Sim(converge=False))
+        plugin.MAX_MOTION_SECONDS = .4
+        plugin.dispatch("move", {"x": 3.})
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(events[-1][1], "error")
+        self.assertIn("deadline", events[-1][2]["error"])
+
+    def test_send_failure_reports_error(self):
+        plugin, sim, events = make()
+        sim.ret = 3102
+        plugin.dispatch("move", {"x": .5})
+        wait_idle(self, plugin, events=events)
+        self.assertEqual(events[-1][1], "error")
+        self.assertTrue(plugin.faulted)
+
+
+class Peer:
+    def __init__(self, gate=None):
+        self.actions, self.gate = [], gate
+
+    def dispatch(self, action, args):
+        self.actions.append(action)
+        if self.gate:
+            self.gate.wait(5)
+        return {"ret": 0}
+
+
+class TestBaseExclusion(unittest.TestCase):
+    def test_running_card_rejects_motion_and_stop_cancels_it(self):
+        plugin, _, events = make(Sim(converge=False))
+        plugin.dispatch("move", {"x": 3.})
+        peer = Peer()
+        self.assertIn("error", plugin.dispatch_base(peer, "move", {}))
+        self.assertEqual(plugin.dispatch_base(peer, "info", {}), {"ret": 0})
+        self.assertEqual(plugin.dispatch_base(peer, "damp", {}), {"ret": 0})
+        self.assertFalse(plugin.busy)
+        wait_events(self, events)
+        self.assertEqual(events[-1][1], "cancelled")
+        self.assertEqual(peer.actions, ["info", "damp"])
+
+    def test_blocking_peer_runs_outside_card_locks(self):
+        plugin, sim, _ = make()
+        sim.snapshot()
+        gate = threading.Event()
+        worker = threading.Thread(target=plugin.dispatch_base, args=(Peer(gate), "move", {}))
+        worker.start()
+        time.sleep(.1)
+        self.assertIn("Another base action", plugin.dispatch("move", {"x": .5})["error"])
+        started = time.monotonic()
+        self.assertEqual(plugin.dispatch("stop_move", {})["state"], "idle")
+        self.assertLess(time.monotonic() - started, 3.)
+        gate.set()
+        worker.join(5)
+        self.assertEqual(plugin.peer_calls, 0)
+
+
+class TestPointBackend(unittest.TestCase):
+    def test_move_and_stop_use_sportclient_move(self):
+        client = mock.Mock()
+        client.Move.return_value = 0
+        backend = PointBackend(client, PoseFeedback())
+        self.assertEqual(backend.command(.3, 0., 0.), 0)
+        backend.command(0., 0., 0.)
+        self.assertEqual(client.Move.call_args_list, [mock.call(.3, 0., 0.), mock.call(0., 0., 0.)])
+        client.StopMove.assert_not_called()
+
+
+def load_main():
+    stubs = {name: types.ModuleType(name) for name in (
+        "yaml", "rclpy", "rclpy.executors", "rclpy.node", "rclpy.qos", "std_msgs", "std_msgs.msg",
+        "unitree_sdk2py", "unitree_sdk2py.core", "unitree_sdk2py.core.channel", "rpc_proxy",
+        "unitree_sdk2py.go2", "unitree_sdk2py.go2.sport", "unitree_sdk2py.go2.sport.sport_client")}
+    stubs["unitree_sdk2py.core.channel"].ChannelFactoryInitialize = None
+    stubs["rpc_proxy"].RpcProxy = object
+    stubs["rclpy.node"].Node = lambda name: mock.Mock(name=name)
+    stubs["rclpy.qos"].QoSProfile = lambda **kw: kw
+    stubs["rclpy.qos"].ReliabilityPolicy = stubs["rclpy.qos"].HistoryPolicy = mock.Mock()
+    stubs["std_msgs.msg"].String = object
+    stubs["unitree_sdk2py.go2.sport.sport_client"].SportClient = mock.Mock
+    stubs.update(relative_feedback=feedback_mod, loco_relative_move=card_mod)
+    sys.path.insert(0, str(ROOT))
+    with mock.patch.dict(sys.modules, stubs):
+        main = _exec("go2_main_test", GO2 / "main.py", stubs)
+        bundle = object.__new__(main.Go2DeviceBundle)
+        return main, bundle, stubs
+
+
+class TestMainWiring(unittest.TestCase):
+    def build(self, sport=None, remote=None, nav=False):
+        main, bundle, stubs = load_main()
+        loco_state = types.SimpleNamespace(PREFIX="loco_state", _node=mock.Mock())
+        loco_state._node.get_sport_mode.return_value = sport
+        loco = types.SimpleNamespace(PREFIX="loco", _continuous_move_stop=None)
+        state = types.SimpleNamespace(PREFIX="state", _node=types.SimpleNamespace(last_remote=remote))
+        spatial = types.SimpleNamespace(PREFIX="spatial", _nav_executing=nav)
+        bundle._plugins = [loco_state, loco, state, spatial]
+        nodes = []
+        executor = types.SimpleNamespace(add_node=nodes.append, remove_node=nodes.remove,
+                                         get_nodes=lambda: list(nodes))
+        with mock.patch.dict(sys.modules, stubs):
+            plugin = bundle._load_relative_move({"enabled": True}, "ns", executor)
+        return plugin, loco, nodes
+
+    def sport(self, mode=1, progress=0., age=0.):
+        return {"mode": mode, "progress": progress, "gait_type": 1, "error_code": 0,
+                "ts": time.monotonic() - age}
+
+    def test_admission_modes_progress_age_and_remote(self):
+        # sport() must be called fresh inside each iteration, not at list-build time,
+        # so the ts stays within the 1-second admission window even on slow machines.
+        def S(mode=1, progress=0., age=0.):
+            return self.sport(mode, progress, age)
+        cases = [
+            (lambda: S(),         None,                                              True),
+            (lambda: S(mode=3),   None,                                              True),
+            (lambda: S(mode=7),   None,                                              False),
+            (lambda: S(progress=1.), None,                                           False),
+            (lambda: S(age=2.),   None,                                              False),
+            (lambda: None,        None,                                              False),
+            (lambda: S(), {"available": True, "fresh": True,  "active": True},      False),
+            (lambda: S(), {"available": True, "fresh": False, "active": False},     False),
+            (lambda: S(), {"available": True, "fresh": True,  "active": False},     True),
+        ]
+        for sport_fn, remote, expected in cases:
+            sport = sport_fn()
+            plugin = self.build(sport, remote)[0]
+            self.assertIs(plugin.admission()["admitted"], expected, (sport, remote))
+
+    def test_base_available_checks_loco_nav_motion_and_feedback(self):
+        plugin, loco, _ = self.build(self.sport())
+        self.assertIn("feedback_unavailable", plugin.can_start()["busy"][0])
+        plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [0, 0, 0],
+                                          "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
+        self.assertEqual(plugin.can_start(), {"available": True, "busy": []})
+        loco._continuous_move_stop = threading.Event()
+        self.assertEqual(plugin.can_start()["busy"], ["loco_continuous_move"])
+        plugin = self.build(self.sport(), nav=True)[0]
+        plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [.3, 0, 0],
+                                          "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
+        self.assertEqual(plugin.can_start()["busy"], ["spatial_navigation", "base_moving"])
+
+    def test_close_is_idempotent(self):
+        plugin, _, nodes = self.build(self.sport())
+        self.assertEqual(len(nodes), 1)
+        plugin.loco.close()
+        plugin.loco.close()
+        self.assertEqual(nodes, [])
+
+    def test_base_tools_and_stop_order(self):
+        main, bundle, _ = load_main()
+        self.assertTrue({"loco", "obstacles_avoid", "spatial", "switch_gait"} <= main._BASE_TOOLS)
+        order = []
+        bundle._plugins = [types.SimpleNamespace(PREFIX=p, stop=lambda p=p: order.append(p))
+                           for p in ("loco", "spatial", "loco_relative_move")]
+        bundle.stop_all()
+        self.assertEqual(order, ["loco_relative_move", "loco", "spatial"])
+
+
+class TestManifest(unittest.TestCase):
+    def test_card_declared_and_copied(self):
+        self.assertIn("- { name: loco_relative_move, type: actuator }", (GO2 / "driver.yaml").read_text())
+        self.assertIn("loco_relative_move:\n    enabled: true", (GO2 / "config.yaml").read_text())
+        docker = (GO2 / "Dockerfile").read_text()
+        for name in ("loco_relative_move.py", "relative_feedback.py"):
+            self.assertIn(f"COPY {name} /work/{name}", docker)
+
+
+if __name__ == "__main__":
+    unittest.main()
