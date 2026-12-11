@@ -6,7 +6,7 @@ hardware_model: "t800"
 image_name: engineai-t800
 port: 15708
 mcp_url: "http://localhost:15708/mcp"
-description: "EngineAI T800 开发版 — speaker 音频播放、loco 安全运动、gait 步态切换、motion_recorder 录制回放、head 头部控制，以及 ROS2/Native SDK、全身状态、舞蹈/手势、虚拟手柄与 LED 控制"
+description: "EngineAI T800 开发版 — speaker 音频播放、loco 安全运动、gait 步态切换、motion_recorder 录制回放、head 头部控制、head_servo 头部连续速度伺服，以及 ROS2/Native SDK、全身状态、舞蹈/手势、虚拟手柄与 LED 控制"
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
@@ -44,6 +44,7 @@ cards:
   - { name: joint_plan,              type: actuator }
   - { name: gesture,                 type: actuator }
   - { name: head,                    type: actuator }
+  - { name: head_servo,              type: actuator }
   - { name: joint_override,          type: actuator }
   - { name: joint_bridge,            type: actuator }
   - { name: led,                     type: actuator }

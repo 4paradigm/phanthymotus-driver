@@ -41,6 +41,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
+| `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi`（`rotate_to`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
 | `gesture` | actuator | 官方完整挥手/握手多步序列及任意自定义关节动作队列 |
 | `joint_override` | actuator | 指定关节 100 Hz 覆盖控制 |
@@ -103,6 +104,47 @@ Gesture/Head 的 planner cancel 无论发布
 成功还是重试，都会保留 request-id 门禁直到 planner 反馈 `IDLE`；发布失败
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
+
+`head_servo` 提供 `motus.control/1` `twist`（`control/velocity`，6-DOF）头部连续
+角速度伺服接口，用于对接 ActuCore `navi`（`rotate_to`）等通用头部视觉跟随卡。
+描述符将 `vx/vy/vz/wx` 固定为 `[0, 0]`，仅开放 `wy`（俯仰，下正上负，默认
+`±0.6 rad/s`）与 `wz`（偏航，左正右负，默认 `±1.0 rad/s`）。卡片在 bundle
+启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经
+`common.control.ControlSink` 严格校验（强制 `obs_stamp_ms` 且年龄 < 600 ms、
+`ttl_ms` ≤ 500 ms；命令或观测时间戳超前主机超过 50 ms 时拒绝，
+剩余租约必须 > 0）后积分转换为 Domain 69 的
+`/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。状态切换
+（`watchdog_hold`、`resumed_from_watchdog`、`paused`、`resumed_from_pause`）
+会同步上报至 `MotionEventsPlugin` 并发布到 Domain 42 活动流话题
+`/{ns}/state/head_servo/events`（`data/json`），不逐帧刷屏。默认开启
+`dry_run=true` 供首次上机空跑验流；启用、启动或恢复真机输出（`dry_run=false`）
+必须显式传入 `confirm=true`，且要求机器人处于 `lower_body_balance` 且
+`/motion/motion_state`、`/hardware/joint_state`、`/hardware/power_info` 与
+`fault_summary` 均新鲜健康（任一路缺失/过期均 fail-closed 阻断且不推进速度斜坡）。卡片与 `head`、`dance`、`gesture`、
+`motion_recorder`、`joint_plan`、`joint_override`、`joint_bridge` 实施双向头控
+仲裁，在 `pause`/`stop`/`halt`/安全阻断或切回 `dry_run` 时自动发送 `weight=0.0`
+释放头部覆盖；若释放包发送失败则保持 fail-closed 门禁直到重试成功。
+
+视觉输入的 `expected_hz`（默认 15 Hz）与关节执行的 `control_rate_hz`（默认
+100 Hz，配置范围 `[50, 200]`）独立。接收回调只校验并保存期望角速度及剩余租约，
+执行循环按真实周期限制角加速度、积分并裁剪软限位/位置前瞻，每周期复核状态与
+头部仲裁。限位后的速度与有效位置增量保持一致，不再朝限位外施加速度参考。
+调度落后时最多积分两个执行周期，不补跑积压周期，也不通过重复发送来延长输入租约。
+运行中收紧速度、角度或前瞻限制会撤销旧租约并真实保持，需新输入重新准入。
+新角度范围若排除了当前实际角度或已有目标则拒绝配置；执行期间实际角度已在软限位外
+时释放覆盖并报错，不能用一次位置跳变将头部拉回边界。
+
+显式零速度、命令 TTL/观测寿命到期以及 watchdog 会实际发送零速度保持，保持目标
+在进入保持时锚定到当前角度；继续运行时仅重复健康的静止保持，不沿用过期速度。
+这些停止可能不经过常规加速度斜坡。暂停/停止/安全异常则释放覆盖，释放后的姿态由
+固件控制，不能将其等同于保持。`info.desired_command` 表示已准入的期望，
+`last_command` 与 `last_published` 仅在成功调用硬件发布接口后更新，后者包含
+位置、速度与覆盖权重；发布成功不代表电机已到位，实际角度仍以 `actual_deg` 为准。
+`info` 同时显示执行频率、线程状态和剩余租约。原版 `navi.rotate_to` 发送
+固定 `source` 的速度流。若单独重启 navi 后序号回到 1，低于或等于已接收序号的命令会被丢弃。
+此时停止并重新启动头部跟随链即可开启新的控制会话。水杯的识别与选择由上游负责。
+`joint_override` / `joint_bridge` 的活动流继续采用保守互斥；本卡不保证与这两类
+活动流并行，即使其当前载荷只指定手臂关节。
 
 `virtual_gamepad` 使用 Native SDK 官方通道
 `virtual_gamepad/gamepad_keys`，默认连接 `udpm://239.255.76.67:7667?ttl=1`。
