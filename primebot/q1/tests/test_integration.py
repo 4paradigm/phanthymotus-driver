@@ -15,7 +15,7 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard", "LocoServoCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope['MicCard'].from_ros = Mock(return_value='MicCard')
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
@@ -30,7 +30,7 @@ class IntegratedEntryContract(unittest.TestCase):
         result, _ = self.build(Q1 / "main.py", "build_plugins")
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
-                          "LocoCard", "JointsCard", "ExpressionCard"])
+                          "LocoCard", "LocoServoCard", "JointsCard", "ExpressionCard"])
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

@@ -33,6 +33,39 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+## Continuous velocity with `loco_servo`
+
+Add **PrimeBot Q1 Explorer Bundle → loco_servo** and connect a `control/velocity`
+producer. The Core-side DDS input carries `motus.control/1` JSON in `std_msgs/String`
+with `mode: twist`, `dof: 6` and `[vx, vy, vz, wx, wy, wz]` in `base_link`.
+Use m/s and rad/s. A command must carry a source, increasing sequence per source,
+Unix millisecond command and observation timestamps, and a positive TTL.
+Navigation preview output in `motus.navi_preview/1` is a diagnostic stream and uses
+an incompatible format.
+
+- Start with `dry_run: true` and inspect `info` for the accepted source, disposition,
+  shaped output and any fault. Dry run neither registers a vendor input source nor
+  switches the robot's mode. Live testing requires an explicit `dry_run: false` and
+  `confirm: true` on start.
+- Translation is capped at a combined 0.30 m/s and yaw at 0.30 rad/s. The receiver
+  rejects out-of-range axes and nonzero `vz/wx/wy`. After shaping, individual speeds
+  below the existing Q1 gait minimum of 0.20 m/s or rad/s are set to zero. These are
+  initial command limits, pending real-robot validation. The nominal input is 10 Hz.
+- The timed and relative move cards, preset motions and the live stream share the
+  Q1 motion controller. Competing velocity producers are arbitrated by `priority`
+  and freshness. Before sending nonzero speed, the receiver requires fresh vendor
+  feedback confirming walking mode and the selected input source. Loss of that
+  ownership, a posture fault, an expired command/observation, or 500 ms without an
+  accepted frame ends the stream, sends zero and relinquishes the vendor source.
+  Start the card again after resolving the fault. The vendor source also has a
+  1000 ms lease as a fallback if the driver process exits unexpectedly.
+
+For acceptance, first use a standard velocity producer in dry run. Verify rejected
+frames, zero output on dropout, and source priority under `info`. With the Q1 master
+present in a cleared area and the factory stop available, verify a short low-speed
+run, upstream dropout and stop, and manual takeover before routing a live navigation
+producer to the card.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.

@@ -19,3 +19,4 @@ cards:
   - { name: loco_state, type: sensor }
   - { name: loco, type: actuator }
   - { name: loco_relative_move, type: actuator }
+  - { name: loco_servo, type: actuator }

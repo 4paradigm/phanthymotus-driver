@@ -46,6 +46,14 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "servo":
+            if self.motion is None or time.monotonic() >= deadline:
+                result = {"state": "error", "message": "速度卡请求已超时或运控不可用"}
+            else:
+                action, token, args = payload
+                result = self.motion.servo_handle(action, token, args, preset_busy=self.tracker is not None)
+            self.send(("reply", rid, result))
+            return
         if kind == "locomotion":
             action, args = payload
             completion = args.pop("_completion", None)

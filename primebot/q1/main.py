@@ -8,6 +8,7 @@ from joints import JointsCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
+from loco_servo import LocoServoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
 
@@ -21,6 +22,7 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
         LocoCard(link),
+        LocoServoCard(link, ros),
         JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
         ExpressionCard(config["ros"]["robot_domain_id"]),
     ]
