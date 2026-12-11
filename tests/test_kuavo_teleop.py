@@ -880,6 +880,18 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertLessEqual(abs(pitch), 25. + 1e-6)
         self.assertAlmostEqual(yaw, 30., places=3)
 
+    def test_a_slow_headset_keeps_streaming_without_faulting(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        start = time.monotonic()
+        executor.tick(self.preview(.1), True, now_mono=start)
+        # Next frame arrives 500 ms later: slow, but inside the grace window.
+        later = self.preview(.1)
+        later["received_monotonic_ns"] = time.monotonic_ns() - 500_000_000
+        executor.tick(later, True, now_mono=start + .1)
+        self.assertFalse(executor.status()["faulted"])
+        self.assertGreaterEqual(executor.status()["published"], 2)
+
     def test_first_failure_is_reported_after_the_session_faults(self):
         executor, bundle = self.make()
         self.baseline(executor)

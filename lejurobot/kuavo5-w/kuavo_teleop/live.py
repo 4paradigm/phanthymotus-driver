@@ -18,6 +18,7 @@ ARM_TOPIC = '/kuavo_arm_traj'
 HEAD_TOPIC = '/robot_head_motion_data'
 CHANNELS = ('arms', 'head', 'lower_body', 'base')
 MODES = (3,)
+TARGET_GRACE_NS = 750_000_000
 
 
 def _numbers(value, size, name):
@@ -193,7 +194,9 @@ class LiveExecutor:
 
     def _fresh_target(self, preview):
         stamp = preview.get('received_monotonic_ns')
-        if type(stamp) is not int or not 0 <= time.monotonic_ns()-stamp <= MAX_INPUT_AGE_NS:
+        # The headset slows down when the operator stands still. Hold the last
+        # target through a short gap instead of faulting and stopping output.
+        if type(stamp) is not int or not 0 <= time.monotonic_ns()-stamp <= TARGET_GRACE_NS:
             raise RuntimeError('teleop_target_stale')
 
     def tick(self, preview, engaged, now_mono=None):

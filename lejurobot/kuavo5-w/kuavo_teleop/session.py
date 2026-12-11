@@ -19,6 +19,8 @@ from common.teleop_contract import (
 )
 from .model import PreviewModel, SIDES, multiply, quaternion_matrix, rotate, transpose
 
+INPUT_GRACE_NS = 750_000_000  # slow frames pause output but keep the mapping
+
 
 def host_clock_id():
     try:
@@ -136,10 +138,10 @@ class PreviewSession:
                             raise ValueError("input_out_of_order")
                         if frame["received_monotonic_ns"] < self.latest["received_monotonic_ns"]:
                             raise ValueError("input_time_regressed")
-                        if frame["received_monotonic_ns"] - self.latest["received_monotonic_ns"] > MAX_INPUT_AGE_NS:
-                            # A slower frame rate while the operator stands still is
-                            # not a tracking loss; keep the release edge so the
-                            # next double grip can still connect.
+                        if (frame["received_monotonic_ns"] - self.latest["received_monotonic_ns"]
+                                > MAX_INPUT_AGE_NS and self._button is not None):
+                            # A gap invalidates an in-progress chord press, but a
+                            # slow frame rate must not drop an established mapping.
                             self._hold("input_gap", keep_release=True)
                     else:
                         self._hold("tracking_space_or_connection_changed", invalidate=True)
@@ -249,6 +251,10 @@ class PreviewSession:
                 if self.latest is not None:
                     lost = not all(self.latest[k]["tracked"] for k in
                                    ("head_reference", "left", "right"))
+                    age = self.clock() - self.latest["received_monotonic_ns"]
+                    if not lost and 0 <= age <= INPUT_GRACE_NS:
+                        # Slow frames: stop publishing this cycle but stay engaged.
+                        return
                     self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
                 return
             if (self.anchor is None and self.baseline_provider is not None
