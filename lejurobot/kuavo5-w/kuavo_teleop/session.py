@@ -2,7 +2,7 @@
 
 The existing G1 card's public button workflow is the reference. This implementation
 shares only common.teleop_contract; it does not import G1 or its motion executor.
-No hardware publisher or live execution path exists at this stage.
+The optional live executor supplies a measured baseline through a read-only callback.
 """
 from __future__ import annotations
 
@@ -41,6 +41,8 @@ class PreviewSession:
     def __init__(self, *, clock=time.monotonic_ns, clock_id=None, model=None):
         self.clock, self.clock_id = clock, clock_id or host_clock_id()
         self.model = model or PreviewModel()
+        self.baseline_provider = None
+        self.execution_status = None
         self.lock = threading.RLock()
         self.server_epoch = uuid.uuid4().hex
         self.feedback_sequence = self.mapping_epoch = self.run_id = 0
@@ -62,6 +64,7 @@ class PreviewSession:
         self._must_release_buttons = False
         self._processed = None
         self._seed = self.model.neutral()
+        self._head_seed = [0., 0.]
         self.state, self.reason = "idle", None
 
     def start(self, topic, instance_id="teleop_control"):
@@ -188,6 +191,23 @@ class PreviewSession:
             self.anchor = None
             self.state, self.reason = "ready", "waiting_baseline_confirmation"
             return
+        self._confirm(frame)
+
+    def _confirm(self, frame):
+        # Clear an old mapping before a failed replacement can leave it active.
+        self.anchor = self.preview = None
+        if self.baseline_provider is not None:
+            try:
+                baseline = self.baseline_provider()
+            except Exception as exc:
+                self._hold('baseline_capture_failed:' + str(exc), invalidate=True)
+                raise ValueError(self.reason) from exc
+            self.model = baseline['model']
+            self._seed = copy.deepcopy(baseline['arms'])
+            self._head_seed = list(baseline['head'])
+        else:
+            self._seed = self.model.neutral()
+            self._head_seed = [0., 0.]
         head = quaternion_matrix(frame["head_reference"]["orientation_xyzw"])
         yaw = math.atan2(head[1][0], head[0][0])
         from .model import axis_rotation
@@ -195,6 +215,18 @@ class PreviewSession:
                        "poses": {s: self.model.forward(s, self._seed[s])[0] for s in SIDES}}
         self.mapping_epoch += 1
         self.state, self.reason = "ready", "release_buttons_then_regrip"
+
+    def calibrate(self):
+        """Capture a baseline without moving motors; same operation as X+A."""
+        with self.lock:
+            if not self.running or not self._fresh():
+                raise ValueError('calibrate_requires_running_and_fresh_pico_input')
+            if any(self.latest[s]['grip'] >= .5 for s in SIDES):
+                raise ValueError('release_both_grips_before_calibrate')
+            self.engaged = self.release_seen = False
+            self._processed = None
+            self._must_release_buttons = True
+            self._confirm(self.latest)
 
     def _fresh(self):
         if self.latest is None:
@@ -245,7 +277,8 @@ class PreviewSession:
                                      transpose(quaternion_matrix(origin["head_reference"]["orientation_xyzw"])))
             head_r = multiply(multiply(alignment, relative_head), transpose(alignment))
             self._seed = {s: results[s]["joints"] for s in SIDES}
-            self.preview = {"arms": results, "targets": targets, "head": self.model.head(head_r),
+            self.preview = {"arms": results, "targets": targets, "head": self.model.head(head_r, self._head_seed),
+                            "mapping_epoch": self.mapping_epoch,
                             "source_sequence": self.last_sequence,
                             "received_monotonic_ns": frame["received_monotonic_ns"]}
             self.state, self.reason = "ready", "preview_only_no_motion"
@@ -253,7 +286,13 @@ class PreviewSession:
     def output(self):
         """Latest preview for an output stage; caller must not mutate it."""
         with self.lock:
+            if self.running and not self._fresh():
+                self._hold('input_stale')
             return copy.deepcopy(self.preview), self.engaged
+
+    def set_execution(self, status):
+        with self.lock:
+            self.execution_status = copy.deepcopy(status)
 
     def info(self):
         with self.lock:
@@ -281,17 +320,24 @@ class PreviewSession:
             frame = self.latest
             preview = info["preview"]
             fresh = preview is not None and info["input_fresh"]
+            execution = self.execution_status
+            streaming = bool(execution and execution['streaming'] and self.engaged and fresh)
+            measured_fresh = bool(execution and execution.get('measured_monotonic_ns') is not None
+                                  and 0 <= self.clock()-execution['measured_monotonic_ns'] <= MAX_INPUT_AGE_NS)
             return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
                     "control_instance_id": self.instance_id, "server_epoch": self.server_epoch,
                     "sequence": self.feedback_sequence, "emitted_monotonic_ns": self.clock(),
                     "clock_id": self.clock_id, "source_sequence": frame["sequence"],
                     "connection_epoch": frame["connection_epoch"], "space_epoch": frame["space_epoch"],
                     "operator_session_id": None, "mapping_epoch": self.mapping_epoch,
-                    "state": info["state"], "reason": info["reason"], "capabilities": ["dual_arm", "head_preview"],
-                    "execution": {"mode": "shadow", "armed": False, "started": False,
-                                  "actuation_enabled": False}, "receipts": [],
+                    "state": info["state"], "reason": ('live_streaming' if streaming else info["reason"]),
+                    "capabilities": ["dual_arm", "head" if execution else "head_preview"],
+                    "execution": {"mode": "live" if execution else "shadow",
+                                  "armed": bool(execution and execution['calibrated'] and not execution['faulted']),
+                                  "started": streaming, "actuation_enabled": streaming}, "receipts": [],
                     "visualization": {"available": preview is not None, "stale": not fresh,
-                                      "feedback_fresh": fresh, "measured": [],
+                                      "feedback_fresh": measured_fresh if execution else fresh,
+                                      "measured": execution['measured'] if measured_fresh else [],
                                       "intent_age_ms": max(0, (self.clock()-frame["received_monotonic_ns"])/1e6),
                                       "shoulder_height": sum(preview["arms"][s]["points"][0][2] for s in SIDES)/2 if preview else 0.,
                                       "targets": [preview["targets"][s][:3] for s in SIDES] if preview else [],

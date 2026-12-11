@@ -112,6 +112,7 @@ class PreviewBus:
                             self.executor.tick(preview, engaged)
                         except Exception as exc:
                             self.session.reject(f"live_output_failed: {exc}", self.run_id)
+                        self.session.set_execution(self.executor.status())
                     feedback = self.session.feedback(self.run_id)
                     if feedback is not None:
                         message = String()

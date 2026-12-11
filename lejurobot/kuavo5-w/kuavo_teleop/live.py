@@ -1,197 +1,239 @@
-"""Live dual-arm output for the Kuavo teleop card.
+"""Opt-in ROS1 dual-arm/head streaming from a measured runtime-URDF baseline.
 
-Preview stays the default. Live output exists only when the operator selects
-``mode: live`` **and** supplies calibrated per-joint signs, because a wrong sign
-or offset drives a joint into its limit at speed. There is no safe default for
-that mapping: the URDF, the card convention and the controller convention are
-three different frames of reference.
-
-Every published sample passes four gates:
-
-1. engaged and fresh (grips held, input younger than the contract limit),
-2. per-joint slew limit, so a jump in the operator's hand cannot become a step,
-3. the controller's own joint limits, read from the live model,
-4. a lease on the ``arms`` channel, so another card cannot be publishing too.
-
-Releasing, losing tracking, an unreachable IK solution or an error all stop the
-stream and finish the lease. The controller then holds the last commanded pose;
-this module never sends "move to zero".
+No automatic resume/mode switch and no calibration jog. Pausing stops new
+commands; finishing a software lease is not proof of a physical stop.
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
 
-ARM_TOPIC = "/kuavo_arm_traj"
-TORSO_JOINTS = 14
+from common.teleop_contract import MAX_INPUT_AGE_NS
+from .model import ARM_NAMES, BODY_NAMES, HEAD_NAMES, PreviewModel, SIDES
+
+ARM_TOPIC = '/kuavo_arm_traj'
+HEAD_TOPIC = '/robot_head_motion_data'
+CHANNELS = ('arms', 'head', 'lower_body', 'base')
 MODES = (3,)
 
 
 def _numbers(value, size, name):
+    # Older hand-edited configs sometimes contain a JSON list as a YAML string.
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            pass
     if (not isinstance(value, (list, tuple)) or len(value) != size
             or any(type(v) not in (int, float) or not math.isfinite(v) for v in value)):
-        raise ValueError(f"{name}_must_be_{size}_finite_numbers")
+        raise ValueError(f'plugins.teleop_control.live.{name}: expected YAML list of {size} finite numbers')
     return [float(v) for v in value]
 
 
 class LiveExecutor:
-    """Streams dual-arm joint targets; refuses to run without calibration."""
-
     def __init__(self, bundle, config):
         cfg = config or {}
         self.bundle = bundle
-        self.rate_hz = float(cfg.get("rate_hz", 20.))
-        self.max_speed = float(cfg.get("max_joint_speed_rad_s", .6))
-        self.max_jump = float(cfg.get("max_engage_jump_rad", 1.2))
-        # Signs may be absent on purpose: that is the state you calibrate from.
-        # Output stays blocked until they are supplied, so an uncalibrated card
-        # can still preview and still run calibrate, but never drives a joint.
-        signs = cfg.get("joint_signs")
-        self.calibrated = signs is not None
-        self.signs = _numbers(signs, TORSO_JOINTS, "joint_signs") if self.calibrated else None
-        self.offsets = _numbers(cfg.get("joint_offsets_rad", [0.] * TORSO_JOINTS),
-                                TORSO_JOINTS, "joint_offsets_rad")
-        if self.rate_hz <= 0 or not math.isfinite(self.rate_hz):
-            raise ValueError("live_rate_hz_must_be_positive")
-        if not 0 < self.max_speed <= 2.:
-            raise ValueError("live_max_joint_speed_out_of_range")
+        # Sensors expose raw URDF q; the human-facing arm card has a different
+        # sign convention. Do not apply its display signs to these raw samples.
+        signs = _numbers(cfg.get('joint_signs', [1.] * 14), 14, 'joint_signs')
+        offsets = _numbers(cfg.get('joint_offsets_rad', [0.] * 14), 14, 'joint_offsets_rad')
+        if signs != [1.] * 14 or offsets != [0.] * 14:
+            raise ValueError('raw_runtime_urdf_mapping_required: remove joint_signs and joint_offsets_rad; calibration uses measured raw q')
+        self.rate_hz = float(cfg.get('rate_hz', 20.))
+        self.max_speed = float(cfg.get('max_joint_speed_rad_s', .3))
+        self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
+        self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
+        for name, value, ceiling in (('rate_hz', self.rate_hz, 30.),
+                                     ('max_joint_speed_rad_s', self.max_speed, .6),
+                                     ('max_head_speed_rad_s', self.head_speed, .6),
+                                     ('max_engage_jump_rad', self.max_jump, .5)):
+            if not math.isfinite(value) or not 0 < value <= ceiling:
+                raise ValueError(f'{name}_must_be_in_(0,{ceiling}]')
         self._lock = threading.RLock()
-        self._lease = None
-        self._last = None
-        self._last_mono = 0.
-        self._published = 0
-        self._refused = 0
+        self._leases = {}
+        self._baseline = None
+        self._last = self._last_head = None
+        self._last_mono = None
+        self._published = self._refused = 0
         self._error = None
+        self._measured = []
+        self._measurement_ns = None
+        self._faulted = False
 
-    # -- state -----------------------------------------------------------
-    def measured(self):
-        return list(self.bundle.sensors.joint_positions()[0][4:4 + TORSO_JOINTS])
+    def _snapshot(self):
+        snapshot = self.bundle.sensors.teleop_snapshot()
+        q = _numbers(snapshot['q'], 20, 'measured_q')
+        if not 0 <= time.monotonic() - snapshot['captured_at'] <= .3:
+            raise RuntimeError('measured_joint_feedback_stale')
+        expected = list(BODY_NAMES) + list(ARM_NAMES['left']) + list(ARM_NAMES['right']) + list(HEAD_NAMES)
+        if snapshot['joint_names'] != expected:
+            raise RuntimeError('runtime_joint_order_does_not_match_kuavo5w')
+        return snapshot, q
+
+    def baseline(self):
+        """Read-only capture. A live baseline always comes from fresh raw q."""
+        with self._lock, self.bundle.tracker.lock:
+            self.stop_publishing('baseline_capture')
+            snapshot, q = self._snapshot()
+            connection = self.bundle.ros1.connection
+            if not connection[0]:
+                raise RuntimeError('robot_disconnected')
+            model = PreviewModel(urdf=snapshot['urdf'])
+            model.background_q = dict(zip(BODY_NAMES, q[:4]))
+            arms = {s: q[4+i*7:11+i*7] for i, s in enumerate(SIDES)}
+            for side in SIDES:
+                for name, value in zip(ARM_NAMES[side], arms[side]):
+                    if not model.limits[name][0] <= value <= model.limits[name][1]:
+                        raise RuntimeError('measured_joint_outside_runtime_urdf:' + name)
+            self._baseline = {'model_sha256': snapshot['model_sha256'],
+                              'connection': connection, 'body': q[:4], 'model': model}
+            self._last = self._last_head = None
+            self._last_mono = None
+            self._faulted = False
+            self._error = None
+            return {'model': model, 'arms': arms, 'head': q[18:20]}
 
     def status(self):
         with self._lock:
-            return {"enabled": True, "calibrated": self.calibrated,
-                    "rate_hz": self.rate_hz,
-                    "max_joint_speed_rad_s": self.max_speed, "published": self._published,
-                    "refused": self._refused, "leased": self._lease is not None,
-                    "error": self._error}
+            return {'enabled': True, 'calibrated': self._baseline is not None,
+                    'rate_hz': self.rate_hz, 'max_joint_speed_rad_s': self.max_speed,
+                    'published': self._published, 'refused': self._refused,
+                    'leased': bool(self._leases), 'streaming': bool(self._leases) and not self._faulted,
+                    'faulted': self._faulted, 'error': self._error,
+                    'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
+                    'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
-    # -- mapping ---------------------------------------------------------
     def command(self, preview):
-        """URDF radians -> controller radians, in left-then-right order."""
-        if not self.calibrated:
-            raise RuntimeError("live_output_needs_calibrated_joint_signs")
-        raw = list(preview["arms"]["left"]["joints"]) + list(preview["arms"]["right"]["joints"])
-        if len(raw) != TORSO_JOINTS:
-            raise ValueError("preview_joint_count_changed")
-        return [s * q + o for s, q, o in zip(self.signs, raw, self.offsets)]
+        return _numbers(list(preview['arms']['left']['joints']) +
+                        list(preview['arms']['right']['joints']), 14, 'arm_target')
 
-    def slew(self, target, dt):
-        if self._last is None:
-            return list(target)
-        limit = self.max_speed * max(0., min(dt, .2))
-        return [now + max(-limit, min(limit, want - now))
-                for now, want in zip(self._last, target)]
+    def slew(self, target, dt, *, previous=None, speed=None):
+        previous = self._last if previous is None else previous
+        if previous is None:
+            raise RuntimeError('measured_seed_required_before_slew')
+        limit = (self.max_speed if speed is None else speed) * max(0., min(dt, 1. / self.rate_hz))
+        return [now + max(-limit, min(limit, want-now)) for now, want in zip(previous, target)]
 
-    # -- output ----------------------------------------------------------
-    def _publish(self, positions):
-        self.bundle.ros1.publish(ARM_TOPIC, "sensor_msgs/JointState", {
-            "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
-            "name": [f"joint{i}" for i in range(1, TORSO_JOINTS + 1)],
-            "position": [math.degrees(v) for v in positions], "velocity": [], "effort": []})
+    def _require_control(self):
+        b = self.bundle
+        if b._closing or b._transition is not None:
+            raise RuntimeError('robot_control_transition_or_shutdown')
+        if b.state.motion_send_uncertain or b._resume_unresolved() or b._mode_unresolved():
+            raise RuntimeError('robot_control_reconciliation_required')
+        if b.spatial.unresolved():
+            raise RuntimeError('spatial_control_busy')
+        # Read-only readiness checks. Operator must prepare BaseArm control
+        # separately; a grip can never enable a robot or wait for services.
+        b.state.require_motion(MODES)
+        if b.ros1.connection != self._baseline['connection']:
+            raise RuntimeError('robot_connection_changed_recalibrate')
 
-    def _ensure_lease(self):
-        if self._lease is not None:
-            aid = self._lease[0]
-            if self.bundle.tracker.current("arms", aid):
-                return
-            self._lease = None
-        current = self.measured()
-        if self._last is None:
-            self._last = current
-        jump = max(abs(a - b) for a, b in zip(self._last, current))
-        if jump > self.max_jump:
-            raise RuntimeError(
-                f"live_output_refused_joint_jump={jump:.2f}rad; "
-                "the model and the measured pose disagree, re-confirm the baseline")
-        self.bundle.sensors.validate_joint_target("arm", self._last)
-        self._lease = self.bundle.start_motion(
-            "arms", "teleop_control", MODES,
-            lambda: self._publish(self._last),
-            lambda: self.bundle.sensors.validate_joint_target("arm", self._last),
-            notify=False)
+    def _acquire(self, q, target, head):
+        if self._leases:
+            if not all(self.bundle.tracker.current(c, aid) for c, aid in self._leases.items()):
+                raise RuntimeError('teleop_lease_cancelled_recalibrate')
+            return
+        if max(abs(a-b) for a, b in zip(q[4:18]+q[18:20], target+head)) > self.max_jump:
+            raise RuntimeError('live_output_refused_joint_jump_recalibrate')
+        # Freeze lower-body/base resources while using a base-relative baseline.
+        # Reserve all channels atomically under the same lock as global pause.
+        try:
+            for channel in CHANNELS:
+                aid, _ = self.bundle.tracker.begin(channel, 'teleop_control', notify=False)
+                self._leases[channel] = aid
+        except Exception:
+            self.stop_publishing('resource_busy')
+            raise
+        self._last, self._last_head = q[4:18], q[18:20]
+        self._last_mono = None
+
+    def _fresh_target(self, preview):
+        stamp = preview.get('received_monotonic_ns')
+        if type(stamp) is not int or not 0 <= time.monotonic_ns()-stamp <= MAX_INPUT_AGE_NS:
+            raise RuntimeError('teleop_target_stale')
 
     def tick(self, preview, engaged, now_mono=None):
-        """One output period. Caller owns pacing; errors abort the stream."""
-        with self._lock:
+        with self._lock, self.bundle.tracker.lock:
             if not engaged or preview is None:
-                self.stop_publishing("disengaged")
+                self.stop_publishing('disengaged')
                 return
-            if not self.calibrated:
-                self.stop_publishing("not_calibrated")
-                return
-            now_mono = time.monotonic() if now_mono is None else now_mono
-            dt = min(now_mono - self._last_mono, .2) if self._last_mono else 1. / self.rate_hz
             try:
-                command = self.slew(self.command(preview), dt)
-                self._ensure_lease()
-                self.bundle.sensors.validate_joint_target("arm", command)
-                self._publish(command)
+                if self._baseline is None or self._faulted:
+                    raise RuntimeError('live_baseline_required_recalibrate')
+                self._fresh_target(preview)
+                self._require_control()
+                snapshot, q = self._snapshot()
+                if snapshot['model_sha256'] != self._baseline['model_sha256']:
+                    raise RuntimeError('robot_model_changed_recalibrate')
+                if max(abs(a-b) for a, b in zip(q[:4], self._baseline['body'])) > .025:
+                    raise RuntimeError('lower_body_moved_recalibrate')
+                target = self.command(preview)
+                if not all(preview['arms'][s].get('converged') is True for s in SIDES):
+                    raise RuntimeError('ik_not_converged')
+                model = self._baseline['model']
+                head = _numbers(preview['head']['radians'], 2, 'head_target')
+                head = [max(max(model.limits[n][0], -math.radians(deg)),
+                            min(min(model.limits[n][1], math.radians(deg)), v))
+                        for n, deg, v in zip(HEAD_NAMES, (30., 25.), head)]
+                self.bundle.sensors.validate_joint_target('arm', target)
+                self._acquire(q, target, head)
+                now = time.monotonic() if now_mono is None else now_mono
+                if self._last_mono is not None and now-self._last_mono < 1./self.rate_hz:
+                    return
+                dt = 1./self.rate_hz if self._last_mono is None else now-self._last_mono
+                if self._last_mono is not None and dt > .3:
+                    raise RuntimeError('teleop_output_loop_gap_recalibrate')
+                if max(abs(a-b) for a, b in zip(q[4:18], self._last)) > self.max_jump:
+                    raise RuntimeError('arm_tracking_error_recalibrate')
+                if max(abs(a-b) for a, b in zip(q[18:20], self._last_head)) > self.max_jump:
+                    raise RuntimeError('head_tracking_error_recalibrate')
+                arms = self.slew(target, dt)
+                head = self.slew(head, dt, previous=self._last_head, speed=self.head_speed)
+                self.bundle.sensors.validate_joint_target('arm', arms)
+                if any(abs(v) > math.radians(d) for v, d in zip(head, (30., 25.))):
+                    raise RuntimeError('measured_head_outside_card_limits')
+                # Recheck expiry after validation/acquisition, before any write.
+                self._fresh_target(preview)
+                try:
+                    if self._last_mono is None:
+                        self.bundle.zero_head()
+                    self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
+                        'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+                        'name': [f'joint{i}' for i in range(1, 15)],
+                        'position': [math.degrees(v) for v in arms], 'velocity': [], 'effort': []})
+                    self.bundle.ros1.publish(HEAD_TOPIC, 'kuavo_msgs/robotHeadMotionData',
+                                             {'joint_data': [math.degrees(v) for v in head]})
+                except Exception:
+                    self.bundle.state.motion_blocked = True
+                    self.bundle.state.motion_send_uncertain = True
+                    raise
+                self._last, self._last_head, self._last_mono = arms, head, now
+                self._measured = [model.forward(s, q[4+i*7:11+i*7])[1] for i, s in enumerate(SIDES)]
+                self._measurement_ns = snapshot['capture_ns']
+                self._published += 1
+                self._error = None
             except Exception as exc:
                 self._refused += 1
-                self._error = f"{type(exc).__name__}: {exc}"
-                self.stop_publishing("live_output_failed")
+                self._error = f'{type(exc).__name__}: {exc}'
+                self._faulted = True
+                self.stop_publishing('live_output_failed')
                 raise
-            self._last, self._last_mono = command, now_mono
-            self._published += 1
-            self._error = None
 
-    def stop_publishing(self, reason="idle"):
-        with self._lock:
-            if self._lease is not None:
-                aid = self._lease[0]
-                if self.bundle.tracker.current("arms", aid):
-                    self.bundle.tracker.finish("arms", aid, "teleop_control",
-                                               "cancelled", {"reason": reason})
-                self._lease = None
+    def stop_publishing(self, reason='idle'):
+        with self._lock, self.bundle.tracker.lock:
+            for channel, aid in list(self._leases.items()):
+                self.bundle.tracker.finish(channel, aid, 'teleop_control', 'cancelled',
+                                           {'reason': reason, 'physical_stop_confirmed': False})
+            self._leases.clear()
+            self._last = self._last_head = None
+            self._last_mono = None
 
     def close(self):
-        self.stop_publishing("shutdown")
         with self._lock:
-            self._last = None
-
-    # -- bring-up --------------------------------------------------------
-    def calibrate(self, index, delta_rad, settle_s=.8):
-        """Nudge one joint and report which way it moved.
-
-        This is how the per-joint sign is established on a specific robot:
-        the operator commands +delta on a single joint, reads the measured
-        change, and records sign = +1 when both agree.
-        """
-        index = int(index)
-        delta_rad = float(delta_rad)
-        if not 0 <= index < TORSO_JOINTS:
-            raise ValueError("calibrate_joint_out_of_range")
-        if not .005 <= abs(delta_rad) <= .1:
-            raise ValueError("calibrate_delta_must_be_between_0.005_and_0.1_rad")
-        with self._lock:
-            before = self.measured()
-            target = list(before)
-            target[index] += delta_rad
-            self.bundle.sensors.validate_joint_target("arm", target)
-            lease = self.bundle.start_motion(
-                "arms", "teleop_control", MODES,
-                lambda: self._publish(target),
-                lambda: self.bundle.sensors.validate_joint_target("arm", target),
-                notify=False)
-            aid = lease[0]
-        time.sleep(settle_s)
-        with self._lock:
-            after = self.measured()
-            if self.bundle.tracker.current("arms", aid):
-                self.bundle.tracker.finish("arms", aid, "teleop_control", "completed",
-                                           {"reason": "calibration"})
-        change = after[index] - before[index]
-        return {"joint": index, "commanded_rad": delta_rad, "measured_change_rad": change,
-                "same_sign": bool(change * delta_rad > 0),
-                "hint": "record +1 if same_sign is true, -1 otherwise"}
+            self.stop_publishing('shutdown')
+            self._baseline = None
+            self._measured = []
+            self._measurement_ns = None

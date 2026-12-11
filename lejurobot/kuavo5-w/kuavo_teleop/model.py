@@ -16,6 +16,7 @@ ARM_NAMES = {side: tuple(f"zarm_{letter}{i}_joint" for i in range(1, 8))
              for side, letter in (("left", "l"), ("right", "r"))}
 END_LINKS = {"left": "zarm_l7_end_effector", "right": "zarm_r7_end_effector"}
 HEAD_NAMES = ("zhead_1_joint", "zhead_2_joint")  # yaw, pitch in the v63 model
+BODY_NAMES = ("knee_joint", "leg_joint", "waist_pitch_joint", "waist_yaw_joint")
 SIDES = ("left", "right")
 
 
@@ -123,9 +124,11 @@ def solve_linear(a, b):
 class PreviewModel:
     """FK and bounded damped-least-squares IK; output is preview-only."""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, urdf=None):
         self.path = Path(path) if path else Path(__file__).resolve().parents[1] / "resource/kuavo5w_model.urdf"
-        data = self.path.read_bytes()
+        data = urdf.encode('utf-8') if urdf is not None else self.path.read_bytes()
+        self.runtime = urdf is not None
+        self.background_q = {}
         root = ET.fromstring(data)
         self.sha256 = hashlib.sha256(data).hexdigest()
         self.joints = {j.attrib["name"]: j for j in root.findall("joint")}
@@ -161,7 +164,7 @@ class PreviewModel:
         names = self.names[side]
         if len(q) != 7 or any(type(v) not in (int, float) or not math.isfinite(v) for v in q):
             raise ValueError("invalid_arm_configuration")
-        values = dict(zip(names, q))
+        values = {**self.background_q, **dict(zip(names, q))}
         r, p, axes, origins, points = identity(), [0., 0., 0.], {}, {}, []
         for joint in self.chains[side]:
             origin = joint.find("origin")
@@ -170,11 +173,14 @@ class PreviewModel:
             p = [a+b for a, b in zip(p, rotate(r, xyz))]
             r = multiply(r, rpy_matrix(*rpy))
             name = joint.attrib["name"]
-            if name in names:
+            if joint.attrib['type'] in ('revolute', 'continuous'):
                 axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
-                axes[name], origins[name] = rotate(r, axis), list(p)
-                r = multiply(r, axis_rotation(axis, values[name]))
-                points.append(list(p))
+                if name in names:
+                    axes[name], origins[name] = rotate(r, axis), list(p)
+                    points.append(list(p))
+                elif name not in BODY_NAMES:
+                    raise ValueError('unsupported_joint_in_arm_chain:' + name)
+                r = multiply(r, axis_rotation(axis, values.get(name, 0.)))
         points.append(list(p))
         jacobian = transpose([cross(axes[n], [a-b for a, b in zip(p, origins[n])])+axes[n]
                               for n in names])
@@ -208,13 +214,13 @@ class PreviewModel:
             q = [min(high, max(low, v+min(.12, max(-.12, d))))
                  for v, d, (low, high) in zip(q, delta, bounds)]
 
-    def head(self, rotation):
+    def head(self, rotation, baseline=None):
         # v63 has yaw then pitch. Headset roll is diagnostic only; there is no
         # roll motor, and the fixed camera tilt is not a head-joint offset.
         pitch = math.asin(max(-1., min(1., -rotation[2][0])))
         roll = math.atan2(rotation[2][1], rotation[2][2])
         yaw = math.atan2(rotation[1][0], rotation[0][0])
-        requested = [yaw, pitch]
+        requested = [v+b for v, b in zip((yaw, pitch), baseline or (0., 0.))]
         limited = [min(self.limits[n][1], max(self.limits[n][0], v))
                    for n, v in zip(HEAD_NAMES, requested)]
         return {"joint_names": list(HEAD_NAMES), "radians": limited,
@@ -226,6 +232,6 @@ class PreviewModel:
                 "robot": "kuavo5w", "reference_version": 63,
                 "joint_names": {**self.names, "head": list(HEAD_NAMES)},
                 "end_links": dict(END_LINKS),
-                "geometry": "checked_in_monitor_urdf_unverified_on_hardware",
-                "baseline": "synthetic_bent_arms_with_zero_waist_and_legs",
+                "geometry": "runtime_urdf" if self.runtime else "checked_in_monitor_urdf_unverified_on_hardware",
+                "baseline": "measured_joints" if self.runtime else "synthetic_bent_arms_with_zero_waist_and_legs",
                 "collision_checked": False, "hardware_calibrated": False}

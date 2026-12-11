@@ -546,24 +546,36 @@ if __name__ == "__main__":
 
 class FakeTracker:
     def __init__(self):
+        self.lock = threading.RLock()
         self.active = set()
         self.finished = []
+        self.next_aid = 0
+
+    def begin(self, channel, tool, notify=True):
+        self.next_aid += 1
+        self.active.add((channel, self.next_aid))
+        self.last_channel = channel
+        return (self.next_aid, False)
 
     def current(self, channel, aid):
-        return aid in self.active
+        return (channel, aid) in self.active
 
     def finish(self, channel, aid, tool, state, details=None):
-        self.active.discard(aid)
+        self.active.discard((channel, aid))
         self.finished.append((channel, aid, tool, state, details))
 
 
 class FakeSensors:
-    def __init__(self, q=None):
-        self.q = list(q or [0.1] * 20)
+    def __init__(self, q):
+        self.q = list(q)
         self.validated = 0
 
-    def joint_positions(self):
-        return (list(self.q), [], 0.)
+    def teleop_snapshot(self):
+        from kuavo_teleop.model import ARM_NAMES, BODY_NAMES, HEAD_NAMES
+        names = (list(BODY_NAMES) + list(ARM_NAMES["left"]) + list(ARM_NAMES["right"])
+                 + list(HEAD_NAMES))
+        return {"q": list(self.q), "captured_at": time.monotonic(), "capture_ns": time.monotonic_ns(),
+                "urdf": URDF_TEXT, "joint_names": names, "model_sha256": "test-sha"}
 
     def validate_joint_target(self, card, target):
         if len(target) != 14:
@@ -574,104 +586,126 @@ class FakeSensors:
 class FakeROS1:
     def __init__(self):
         self.published = []
+        self.connection = (True, 1)
 
     def publish(self, topic, message_type, payload):
         self.published.append((topic, message_type, payload))
 
 
-class FakeBundle:
-    def __init__(self, q=None):
-        self.sensors, self.ros1, self.tracker = FakeSensors(q), FakeROS1(), FakeTracker()
-        self.motions = []
+class FakeState:
+    motion_blocked = False
+    motion_send_uncertain = False
 
-    def start_motion(self, channel, tool, modes, publish, validate=None, notify=True):
-        validate and validate()
-        publish()
-        aid = len(self.motions) + 1
-        self.motions.append((channel, tool, modes))
-        self.tracker.active.add(aid)
-        return (aid, False, 1, time.monotonic(), {})
+    def require_motion(self, modes):
+        return None
+
+
+class FakeSpatial:
+    def unresolved(self):
+        return False
+
+
+class FakeBundle:
+    def __init__(self, q):
+        self.sensors, self.ros1 = FakeSensors(q), FakeROS1()
+        self.tracker, self.state, self.spatial = FakeTracker(), FakeState(), FakeSpatial()
+        self._closing, self._transition = False, None
+        self.head_zeroed = 0
+
+    def _resume_unresolved(self):
+        return False
+
+    def _mode_unresolved(self):
+        return False
+
+    def zero_head(self):
+        self.head_zeroed += 1
+
+
+URDF_TEXT = (ROOT / "lejurobot/kuavo5-w/resource/kuavo5w_model.urdf").read_text()
 
 
 class LiveExecutorTest(unittest.TestCase):
-    def make(self, bundle=None, **live):
+    def make(self, q=None, **live):
         from kuavo_teleop.live import LiveExecutor
-        bundle = bundle or FakeBundle()
-        config = {"joint_signs": [1.] * 14, **live}
-        return LiveExecutor(bundle, config), bundle
+        bundle = FakeBundle(q if q is not None else [0.] * 20)
+        return LiveExecutor(bundle, live), bundle
 
-    def preview(self, value=0.5):
-        return {"arms": {side: {"joints": [value] * 7} for side in SIDES}}
+    def preview(self, value=.2, head=(.1, .05)):
+        return {"arms": {side: {"joints": [value] * 7, "converged": True} for side in SIDES},
+                "head": {"radians": list(head)},
+                "received_monotonic_ns": time.monotonic_ns()}
 
-    def test_uncalibrated_executor_previews_but_never_publishes(self):
-        from kuavo_teleop.live import LiveExecutor
-        bundle = FakeBundle()
-        executor = LiveExecutor(bundle, {})
-        self.assertFalse(executor.calibrated)
-        executor.tick(self.preview(.2), True, now_mono=1.)
+    def baseline(self, executor):
+        executor.baseline()
+
+    def test_live_requires_a_measured_baseline_before_any_output(self):
+        executor, bundle = self.make()
+        with self.assertRaisesRegex(RuntimeError, "live_baseline_required_recalibrate"):
+            executor.tick(self.preview(), True)
         self.assertEqual(bundle.ros1.published, [])
-        self.assertEqual(bundle.motions, [])
-        self.assertFalse(executor.status()["calibrated"])
-        self.assertTrue(executor.calibrate(0, .03, settle_s=0.)["joint"] == 0)
 
-    def test_slew_limit_caps_each_period(self):
-        executor, _ = self.make(max_joint_speed_rad_s=.6)
-        executor._last = [0.] * 14
-        self.assertEqual(executor.slew([1.] * 14, 1 / 20),
-                         [.03] * 14)
-
-    def test_signs_and_offsets_are_applied_per_joint(self):
-        executor, _ = self.make(joint_signs=[-1.] * 7 + [1.] * 7,
-                                joint_offsets_rad=[.1] * 14)
-        command = executor.command(self.preview(.5))
-        self.assertAlmostEqual(command[0], -.4)
-        self.assertAlmostEqual(command[13], .6)
-
-    def test_engage_jump_guard_refuses_a_pose_mismatch(self):
-        executor, bundle = self.make(max_engage_jump_rad=.2)
-        executor._last = [1.] * 14
-        bundle.sensors.q = [0.1] * 20
-        with self.assertRaisesRegex(RuntimeError, "live_output_refused_joint_jump"):
-            executor.tick(self.preview(1.), True, now_mono=1.)
-
-    def test_tick_publishes_degrees_and_holds_a_lease(self):
+    def test_baseline_reads_measured_joints_and_publishes_degrees(self):
         executor, bundle = self.make()
-        executor.tick(self.preview(.2), True, now_mono=1.)
-        topic, message_type, payload = bundle.ros1.published[-1]
-        self.assertEqual(topic, "/kuavo_arm_traj")
-        self.assertEqual(message_type, "sensor_msgs/JointState")
-        self.assertEqual(len(payload["position"]), 14)
-        self.assertAlmostEqual(payload["position"][0], math.degrees(.2))
-        self.assertEqual(len(bundle.motions), 1)
+        self.baseline(executor)
+        start = time.monotonic()
+        for i in range(120):
+            executor.tick(self.preview(.2), True, now_mono=start + i / 20)
+        topics = [entry[0] for entry in bundle.ros1.published]
+        self.assertIn("/kuavo_arm_traj", topics)
+        self.assertIn("/robot_head_motion_data", topics)
+        arms = next(e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj")
+        self.assertEqual(len(arms[2]["position"]), 14)
+        last = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][-1]
+        self.assertAlmostEqual(last[2]["position"][0], math.degrees(.2), places=3)
+        self.assertEqual(bundle.head_zeroed, 1)
 
-    def test_disengage_stops_publishing_and_finishes_the_lease(self):
+    def test_period_slew_caps_each_joint(self):
+        executor, bundle = self.make(max_joint_speed_rad_s=.3, rate_hz=20,
+                                     max_engage_jump_rad=.5)
+        self.baseline(executor)
+        start = time.monotonic()
+        executor.tick(self.preview(.4), True, now_mono=start)
+        executor.tick(self.preview(.4), True, now_mono=start + 1 / 20)
+        arms = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"]
+        first = math.radians(arms[0][2]["position"][0])
+        second = math.radians(arms[-1][2]["position"][0])
+        self.assertAlmostEqual(first, .3 / 20, places=6)
+        self.assertAlmostEqual(second, 2 * .3 / 20, places=6)
+
+    def test_unconverged_ik_never_publishes(self):
         executor, bundle = self.make()
-        executor.tick(self.preview(.2), True, now_mono=1.)
-        published = len(bundle.ros1.published)
-        executor.tick(None, False, now_mono=1.1)
-        self.assertEqual(len(bundle.ros1.published), published)
-        self.assertEqual(len(bundle.tracker.finished), 1)
+        self.baseline(executor)
+        preview = self.preview()
+        preview["arms"]["left"]["converged"] = False
+        with self.assertRaisesRegex(RuntimeError, "ik_not_converged"):
+            executor.tick(preview, True)
+        self.assertEqual(bundle.ros1.published, [])
+
+    def test_disengage_finishes_every_lease(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        executor.tick(self.preview(), True)
+        executor.tick(None, False)
+        self.assertFalse(bundle.tracker.active)
+        self.assertTrue(bundle.tracker.finished)
         self.assertEqual(bundle.tracker.finished[0][4]["reason"], "disengaged")
 
-    def test_unreachable_preview_never_publishes(self):
-        executor, bundle = self.make()
-        executor.tick(self.preview(.2), True, now_mono=1.)
-        executor.tick(None, True, now_mono=1.1)
-        self.assertEqual(bundle.tracker.finished[-1][4]["reason"], "disengaged")
+    def test_head_target_is_clamped_to_card_limits(self):
+        q = [0.] * 20
+        q[18], q[19] = .5, .4
+        executor, bundle = self.make(q, max_head_speed_rad_s=.6, max_engage_jump_rad=.5)
+        self.baseline(executor)
+        start = time.monotonic()
+        for i in range(200):
+            executor.tick(self.preview(head=(3.0, 3.0)), True, now_mono=start + i / 20)
+        head = [e for e in bundle.ros1.published if e[0] == "/robot_head_motion_data"][-1]
+        yaw, pitch = head[2]["joint_data"]
+        self.assertLessEqual(abs(yaw), 30. + 1e-6)
+        self.assertLessEqual(abs(pitch), 25. + 1e-6)
+        self.assertAlmostEqual(yaw, 30., places=3)
 
-    def test_calibration_reports_the_measured_sign(self):
-        executor, bundle = self.make()
-        calls = {"n": 0}
-
-        def positions():
-            calls["n"] += 1
-            q = [.0] * 20
-            if calls["n"] > 1:
-                q[4] = .03
-            return (q, [], 0.)
-
-        bundle.sensors.joint_positions = positions
-        result = executor.calibrate(0, .03, settle_s=0.)
-        self.assertEqual(result["joint"], 0)
-        self.assertTrue(result["same_sign"])
-        self.assertEqual(bundle.ros1.published[-1][2]["position"][0], math.degrees(.03))
+    def test_config_rejects_legacy_sign_mapping(self):
+        from kuavo_teleop.live import LiveExecutor
+        with self.assertRaisesRegex(ValueError, "raw_runtime_urdf_mapping_required"):
+            LiveExecutor(FakeBundle([0.] * 20), {"joint_signs": [-1.] * 14})

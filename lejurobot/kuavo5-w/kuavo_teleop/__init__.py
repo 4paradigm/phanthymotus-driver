@@ -40,6 +40,7 @@ class KuavoTeleopPlugin:
                 if bundle is None:
                     raise ValueError("live_output_requires_the_robot_bundle")
                 self._executor = factory(bundle, plugin_cfg.get("live") or {})
+                self.session.baseline_provider = self._executor.baseline
             except (ValueError, RuntimeError, ImportError) as exc:
                 self._live_error = f"{type(exc).__name__}: {exc}"
                 LOGGER.error("teleop live output disabled: %s", self._live_error)
@@ -48,16 +49,14 @@ class KuavoTeleopPlugin:
         description = (
             "乐聚Kuavo 5-W双臂与头部遥操。连接PICO teleop_device；启动后松开双握把，长按X+A一秒"
             "建立模型基准，松键后双握预览，松握暂停，长按Y+B清除基准。"
-            + ("当前 mode=live，已启用双臂真机输出；头部仍只做预览。" if self._executor is not None
+            + ("当前 mode=live，实测标定后双握可输出双臂与头部。机器人须已处于 BaseArm 模式并使能；本卡不自动使能。" if self._executor is not None
                else "当前 mode=preview，只计算模型，不驱动机器人；模型姿态不是实测反馈。"))
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": description,
                 "inputSchema": {"type": "object", "required": ["action"],
                                 "properties": {"action": {"type": "string",
                                                           "enum": ["info", "start", "stop", "calibrate"]},
-                                               "input_topic": {"type": "string"},
-                                               "joint": {"type": "integer"},
-                                               "delta_rad": {"type": "number"}},
+                                               "input_topic": {"type": "string"}},
                                 "x-resource": ["arm_l", "arm_r", "head"],
                                 "x-is-dangerous": self._executor is not None,
                                 "x-hooks": {"on_interrupt_motion": {"action": "stop"},
@@ -66,8 +65,8 @@ class KuavoTeleopPlugin:
                                     "info": {"params": []},
                                     "start": {"params": ["input_topic"]},
                                     "stop": {"params": []},
-                                    "calibrate": {"params": ["joint", "delta_rad"],
-                                                  "description": "mode=live 时单关节小幅点动，用于确认关节符号"}}},
+                                    "calibrate": {"params": [],
+                                                  "description": "松开双握把，读取当前机器人与PICO姿态作为基准，不点动电机"}}},
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT}],
                 "topic_out": [{"port_id": "state", "topic": STATE_TOPIC, "format": FEEDBACK_FORMAT}]}
 
@@ -81,6 +80,7 @@ class KuavoTeleopPlugin:
             executor, bus = self._executor, self._bus
         if executor is not None:
             executor.close()
+            self.session.set_execution(executor.status())
         if bus is not None:
             bus.close()
             with self._lock:
@@ -119,16 +119,19 @@ class KuavoTeleopPlugin:
             if action == "info":
                 result = self.session.info()
                 result["mode"] = "live" if self._executor is not None else "preview"
-                result["actuation_enabled"] = self._executor is not None
+                result["actuation_enabled"] = bool(self._executor and self._executor.status()["streaming"])
                 result.update(self._status())
                 return result
             if action == "stop":
                 self.stop()
                 return self.dispatch("info", {})
             if action == "calibrate":
-                if self._executor is None:
-                    raise ValueError(self._live_error or "calibrate_requires_mode_live")
-                return self._executor.calibrate(args.get("joint"), args.get("delta_rad", .03))
+                if 'joint' in args or 'delta_rad' in args:
+                    raise ValueError('calibrate_is_read_only_baseline_capture_remove_joint_and_delta_rad')
+                if self._live_error:
+                    raise ValueError(self._live_error)
+                self.session.calibrate()
+                return self.dispatch('info', {})
             if action != "start":
                 return None
             if self._live_error and self._executor is None:
@@ -170,13 +173,13 @@ class KuavoTeleopPlugin:
             return self.dispatch("info", {})
         except (ValueError, RuntimeError) as exc:
             return {"state": "error", "error": str(exc), "mode": self.mode,
-                    "actuation_enabled": self._executor is not None}
+                    "actuation_enabled": False}
         except Exception as exc:
             # A transport or ROS entity failure must surface as a card error with a
             # reason, not as an opaque 500 from the MCP server.
             LOGGER.exception("teleop_control dispatch failed")
             return {"state": "error", "error": f"{type(exc).__name__}: {exc}",
-                    "mode": self.mode, "actuation_enabled": self._executor is not None}
+                    "mode": self.mode, "actuation_enabled": False}
 
 
 def _attach_executor(bus, executor):

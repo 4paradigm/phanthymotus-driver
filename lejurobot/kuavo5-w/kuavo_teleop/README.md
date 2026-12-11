@@ -29,9 +29,17 @@
 
 ## 真机输出（mode: live）
 
-默认 `preview`，不会驱动电机。真机输出需要同时满足：`mode: live` 与 14 个已标定的
-`live.joint_signs`。符号缺失时卡片启动直接报错，不会猜测方向——URDF、卡片约定和控制器
-约定是三套坐标系，猜错就是关节顶着限位冲。
+默认 `preview`，不驱动电机。`mode: live` 时双臂与头部同时下发：
+
+- 双臂 `/kuavo_arm_traj`，14 关节角度
+- 头部 `/robot_head_motion_data`，yaw/pitch 角度，限幅 ±30°/±25°
+
+**前置条件**：机器人必须已经处于 BaseArm 模式并使能。本卡不自动恢复、不切模式、不按 A 键，
+`calibrate` 也不会让机器人动。关节反馈必须新鲜，否则拒绝输出。
+
+**不需要符号标定**。基准直接取自实测原始关节角（运行时 URDF 的 raw q），不使用 `arm` 卡的
+显示约定，因此没有 `joint_signs`。若配置里写了非单位映射，构造直接报错
+`raw_runtime_urdf_mapping_required`。
 
 ```yaml
 plugins:
@@ -39,35 +47,33 @@ plugins:
     enabled: true
     mode: live
     live:
-      joint_signs: [1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1, 1, 1]
-      joint_offsets_rad: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-      max_joint_speed_rad_s: 0.6
-      max_engage_jump_rad: 1.2
       rate_hz: 20
+      max_joint_speed_rad_s: 0.3
+      max_head_speed_rad_s: 0.3
+      max_engage_jump_rad: 0.25
 ```
 
 首次上机流程：
 
-1. 配置 `mode: live` 但**不填** `joint_signs`。这时卡片处于未标定态：可以预览、可以标定，
-   但不下发任何指令；`info.live.calibrated` 为 false。
-2. 机器人双臂自然下垂，启动项目，完成预览基准确认，确认橙色目标方向合理。
-3. 逐关节标定符号：`calibrate` 动作传 `joint`（0–13，左臂 0–6、右臂 7–13）与
-   `delta_rad`（0.005–0.1）。返回的 `measured_change_rad` 与指令同向记 `+1`，反向记 `-1`。
-4. 把 14 个符号写入 `joint_signs`，重启容器；`info.live.calibrated` 变 true 后才会下发。
-5. 先单手小幅度，再双手；每次只增加一档幅度。
+1. 机器人双臂自然下垂、头部朝前，确认已在 BaseArm 模式并使能。
+2. 画布启动项目，`teleop_device` 和 `teleop_control` 就绪。
+3. 调 `calibrate`（无参数）：只读采集一次实测基准，机器人不动。
+4. 松双 Grip → 长按 X+A 建立映射 → 松键 → 双握，开始输出。
 
-输出门控（任一条不满足即停止下发并交还控制权）：
+输出门控（任一条不满足立即停止下发并交还租约）：
 
 | 门 | 行为 |
 | --- | --- |
-| 双握未接通，或输入超过 300 ms、跟踪丢失、IK 不可达 | 停止下发，控制器保持最后指令 |
-| 单周期增量 | 限制在 `max_joint_speed_rad_s × dt`，默认 0.6 rad/s |
-| 接通瞬间模型与实测差 | 超过 `max_engage_jump_rad` 拒绝输出并报错 |
-| 关节限位 | 每次发布前用实时模型限位校验，越界拒绝 |
-| 控制权 | 抢占 `arms` 通道租约；`arm` 卡或官方 VR 模式占用时启动失败 |
+| 未采集基准、输入超过 300 ms、IK 未收敛 | 拒绝输出，要求重新标定 |
+| 单周期增量 | 限制在 `max_joint_speed_rad_s × dt` |
+| 接通或运行中模型与实测差超过 `max_engage_jump_rad` | 拒绝并报 `*_recalibrate` |
+| 下肢/躯干移动超过 0.025 rad | 拒绝，基准失效 |
+| 关节限位、头部 ±30°/±25° | 每次发布前校验，越界拒绝 |
+| 控制权 | 一次性占用 `arms`、`head`、`lower_body`、`base` 四个通道租约 |
 
-头部仍是预览值，不参与 live 输出。测试覆盖符号/偏移映射、限速、跳变拒绝、松握停止与
-标定符号推断。
+停止语义：松握、超时或出错只是**停止下发指令**，返回里明确写
+`physical_stop_confirmed: false`，不声称机器人已物理停止。`arm` 卡或官方 VR 模式占用时本卡
+启动失败，不会并行。
 
 `plugins.teleop_control` 显式配置优先；该键缺失时按 `{enabled: true, mode: preview}` 启用并打印
 `[bundle] plugins.teleop_control absent: enabling preview default`，因此旧部署无需手改 `config.yaml`
