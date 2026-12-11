@@ -494,24 +494,39 @@ class ArmSdkChannel:
 
     # ── 发布 ─────────────────────────────────────────────────────────────────
 
-    def publish_arms(self, radians, waist=None):
+    def publish_arms(self, radians, waist=None, *, require_receipt=False):
         """14 个臂关节角（弧度），可选 3 个腰关节角 `(roll, pitch, yaw)`。"""
         with self._lock:
-            publisher, message = self._arm_pub, self._message
-            self._last_target = list(radians)
-        if publisher is None or message is None:
-            return
-        for motor_id, value in zip(self._driven_arm_ids, radians):
-            # 已经是弧度：descriptor 用的就是线上的单位，这里没有换算可以弄反。
-            message.motor_cmd[motor_id].q = float(value)
-        if waist is not None and self._waist:
-            # 入参永远是标准布局的 [roll, pitch, yaw]，只写这台机器人真有的那些。
-            values = dict(zip(("roll", "pitch", "yaw"), (float(v) for v in waist)))
-            for name in self._driven_waist:
-                message.motor_cmd[WAIST_MOTOR_IDS[name]].q = values[name]
-        return self._write(message)
+            message = self._message
+            target = list(radians)
+            if not require_receipt:
+                self._last_target = target
+            if self._arm_pub is None or message is None:
+                if require_receipt:
+                    raise RuntimeError("arm_sdk writer is not open")
+                return
 
-    def publish_servo_position(self, radians, *, weight):
+            positions = dict(zip(self._driven_arm_ids, target))
+            if waist is not None and self._waist:
+                values = dict(zip(("roll", "pitch", "yaw"), waist))
+                positions.update((WAIST_MOTOR_IDS[name], values[name]) for name in self._driven_waist)
+
+            # Handback reuses the message itself after a watchdog/pause clears last_target.
+            previous = {i: message.motor_cmd[i].q for i in positions} if require_receipt else {}
+            try:
+                for i, value in positions.items():
+                    message.motor_cmd[i].q = float(value)
+                receipt = self._write(message)
+                if require_receipt and receipt is not True:
+                    raise RuntimeError(f"arm_sdk Write returned {receipt!r}")
+            except Exception:
+                for i, value in previous.items():
+                    message.motor_cmd[i].q = value
+                raise
+            self._last_target = target
+            return receipt
+
+    def publish_servo_position(self, radians, *, weight, waist_yaw=None):
         """Use the existing servo gains and position writer, without RNEA.
 
         The execution owner supplies takeover/handback weight. This is not
@@ -530,7 +545,12 @@ class ArmSdkChannel:
             for motor_id in self._driven_arm_ids:
                 cmd = self._message.motor_cmd[motor_id]
                 cmd.kp, cmd.kd = (40.0, 1.5) if motor_id in WRIST_MOTOR_IDS else (80.0, 3.0)
-        return self.publish_arms(radians)
+        if waist_yaw is None:
+            return self.publish_arms(radians)
+        if (not self._waist or self._driven_waist != ('yaw',)
+                or type(waist_yaw) not in (int, float) or not math.isfinite(waist_yaw)):
+            raise ValueError('invalid_waist_servo_position')
+        return self.publish_arms(radians, waist=(0., 0., waist_yaw), require_receipt=True)
 
     def publish_stream(self, radians, tau_ff, *, weight):
         """Strict arm-only stream write with a real SDK write receipt.
@@ -583,7 +603,7 @@ class ArmSdkChannel:
         command.kd = 0.1
         publisher.Write(MotorCmds_(cmds=[command]))
 
-    def ramp(self, start: float, end: float, seconds: float):
+    def ramp(self, start: float, end: float, seconds: float, *, require_receipt=False):
         """把混合权重从 start 渐变到 end，并在这期间持续发布。
 
         接管和交还都必须渐变，理由不对称：
@@ -600,6 +620,8 @@ class ArmSdkChannel:
         """
         publisher, message = self._arm_pub, self._message
         if publisher is None or message is None:
+            if require_receipt:
+                raise RuntimeError("arm_sdk writer is not open")
             return
         steps = max(1, int(seconds * RAMP_HZ))
         period = 1.0 / RAMP_HZ
@@ -608,12 +630,22 @@ class ArmSdkChannel:
             weight = start + (end - start) * fraction
             # 接管走平方曲线（前段更慢），交还走线性 —— 和官方例程一致。
             blended = weight * weight if end > start else weight
+            previous_weight = self._weight
             self._weight = max(0.0, min(1.0, blended))
             target = self._last_target
             if target is not None:
                 for motor_id, value in zip(self._driven_arm_ids, target):
                     message.motor_cmd[motor_id].q = float(value)
-            self._write(message)
+            try:
+                receipt = self._write(message)
+                if require_receipt and receipt is not True:
+                    raise RuntimeError(f"arm_sdk Write returned {receipt!r} at weight {self._weight:g}")
+            except Exception:
+                # An ambiguous write may have reached the controller. Keep the
+                # higher weight for rollback and reporting, even on the last step.
+                if require_receipt:
+                    self._weight = max(previous_weight, self._weight)
+                raise
             time.sleep(period)
         self._weight = max(0.0, min(1.0, end))
 
