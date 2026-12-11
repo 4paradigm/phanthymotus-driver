@@ -355,9 +355,14 @@ class VisualFollowPlugin:
         if not math.isfinite(raw) or raw <= 0: return [], 0
         stamp = int(float(raw) * 1000); return (persons, stamp) if stamp > 0 else ([], 0)
     def _hand_visible(self, kps, side):
-        if not isinstance(kps, list) or len(kps) < HAND_SLICES[side][1]: return False
-        hand = kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]]; pts = [p for p in hand if len(p) >= 2 and math.isfinite(p[0]) and math.isfinite(p[1])]; vis = [float(p[2]) for p in hand if len(p) >= 3 and math.isfinite(p[2])]
-        return len(pts) == 21 and (not vis or sum(vis) / len(vis) >= self.min_hand_visibility)
+        try:
+            if not isinstance(kps, list) or len(kps) < HAND_SLICES[side][1]: return False
+            hand = kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]]
+            if len(hand) != 21: return False
+            values = [(float(p[0]), float(p[1]), float(p[2]) if len(p) >= 3 else 1.0) for p in hand]
+            if any(not (math.isfinite(x) and math.isfinite(y)) for x, y, v in values): return False
+            vis = [v if math.isfinite(v) else 0.0 for x, y, v in values]; return sum(vis) / len(vis) >= self.min_hand_visibility
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError): return False
     def _select_person(self, instance_id, persons, side="right"):
         valid = [p for p in persons if isinstance(p, dict) and isinstance(p.get("keypoints"), list)]
         if not valid: return None
@@ -389,7 +394,11 @@ class VisualFollowPlugin:
         for instance_id, stream in streams.items():
             now = time.monotonic()
             if now - stream["last_command_monotonic"] < 1.0 / self.max_hz: self._reject("throttled"); continue
-            side = stream["side"]; person = self._select_person(instance_id, persons, side); kps = person.get("keypoints") if person else None
+            side = stream["side"]
+            try: person = self._select_person(instance_id, persons, side)
+            except (TypeError, ValueError, IndexError, KeyError, OverflowError) as error:
+                stream["input_error"] = f"malformed keypoints: {error}"; self._reject(stream["input_error"]); continue
+            kps = person.get("keypoints") if person else None
             if not kps or len(kps) < HAND_SLICES[side][1]:
                 stream.update(input_error=f"pose hands not enabled: need {HAND_SLICES[side][1]} keypoints, got {len(kps or [])}", hand_error=None); self._reject(stream["input_error"]); continue
             age_ms = int(time.time() * 1000) - pose_stamp

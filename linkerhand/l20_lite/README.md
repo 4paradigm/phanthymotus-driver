@@ -230,10 +230,12 @@ unless `hold_torque=false`. Contact detection is inferred from position
 stall only: the gesture controller does not use the tactile stream, so
 these options do **not** guarantee an object will not be squeezed or dropped.
 
-The new gesture implementation lives in `gesture_device.py` and shares the
-existing driver's USB discovery and serial bus lock. The hand card's
-`modbus_device.py` implementation and its original configuration remain
-unchanged apart from loading this additional plugin. Run offline checks with
+The gesture implementation lives in `gesture_device.py` and shares the
+driver's USB discovery and serial bus lock. `modbus_device.py` is **not**
+unchanged: this PR adds the servo/hand-imitate plugin, external-connection
+registration so discovery sees other cards' serial handles, a shared explicit
+motion admission lock (`is_moving`), and boolean-only `confirm_motion`. These
+affect the existing hand and tactile paths as well. Run offline checks with
 `python3 -m pytest tests/test_linkerhand_l20_lite_gesture.py -q`; these checks
 do not move hardware.
 

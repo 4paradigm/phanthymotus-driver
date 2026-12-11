@@ -324,3 +324,9 @@ def test_occluded_locked_person_yields_to_a_visible_hand_after_grace():
     plugin._person_seen["card"] -= 0.6
     assert plugin._select_person("card", [hidden, other], "right")["id"] == 2   # grace expired: follow visible hand
     assert plugin._select_person("card", [hidden, other], "right")["id"] == 2
+@pytest.mark.parametrize("bad", [None, 5, True, "ab", {}, [0.0]])
+def test_malformed_hand_keypoints_are_rejected_without_raising(bad):
+    plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; data = payload(); data["persons"][0]["keypoints"][38] = bad
+    assert not plugin.accept(data)                      # no exception escapes the callback
+    assert plugin._streams and plugin._last_error == ""  # streams and torque path intact
+    assert stream["input_error"] or stream["hand_error"]; stream["last_command_monotonic"] = 0; assert plugin.accept(payload(curled=True)) and client.writes
