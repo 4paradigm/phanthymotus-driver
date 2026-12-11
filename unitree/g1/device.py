@@ -1434,6 +1434,7 @@ class LocoStatePlugin:
             provides=self.ODOM_AXES,
             rate_hz=10.0,
             pose_drift="unbounded",
+            # 100 ms burst-averaging window (500 Hz -> 10 Hz) + 50 ms publish/scheduling margin.
             timing={"stamp_source": "received", "max_measurement_delay_ms": 150.0},
         )
         iface["topic"] = self._motus_odom_topic
@@ -1572,7 +1573,7 @@ class LocoPlugin:
         self._loco_servo = servo
 
     def _pause_loco_servo(self) -> None:
-        servo = self._loco_servo
+        servo = getattr(self, "_loco_servo", None)
         if servo is not None:
             try:
                 servo.dispatch("pause", {})
@@ -1581,13 +1582,15 @@ class LocoPlugin:
 
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""
-        if self._smart_motion is not None:
+        smart_motion = getattr(self, "_smart_motion", None)
+        if smart_motion is not None:
             try:
-                current = self._smart_motion.get_state()
+                current = smart_motion.get_state()
                 return {**current, "available": current.get("base_available") is True}
             except Exception:
                 return {"available": False, "reason": "smart_motion state unavailable"}
-        if self._fallback_motion is not None and getattr(self._fallback_motion, "is_active", lambda: False)():
+        fallback_motion = getattr(self, "_fallback_motion", None)
+        if fallback_motion is not None and getattr(fallback_motion, "is_active", lambda: False)():
             return {"available": False, "reason": "explicit loco timed move is active"}
         return {"available": True}
 

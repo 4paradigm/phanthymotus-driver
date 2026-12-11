@@ -389,13 +389,14 @@ class G1LocoServoPlugin:
     def _config(self, args: dict) -> dict:
         changed = self._apply_toggles(args)
         if isinstance(changed, dict) and "error" in changed:
+            summary = self._status_summary()
             return {
                 "ok": False,
-                "state": "error",
+                "state": summary["state"],
                 "code": changed.get("code", "INVALID_ARGUMENT"),
                 "message": changed["error"],
-                "dry_run": self._dry_run,
-                "require_standing": self._require_standing,
+                "dry_run": summary["dry_run"],
+                "require_standing": summary["require_standing"],
             }
         self._publish_state()
         return {
@@ -466,8 +467,12 @@ class G1LocoServoPlugin:
             return self._start_reply()
 
     def _start_reply(self) -> dict:
+        summary = self._status_summary()
         return {
-            **self._status_summary(),
+            **summary,
+            # Actuator lifecycle contract: `start` returns state="ready", `stop` returns state="idle".
+            "state": "ready",
+            "stream_state": summary["state"],
             "cmd_duration_s": self._cmd_duration_s,
             "topic_out": [
                 {"topic": self._state_topic, "format": "data/json"},

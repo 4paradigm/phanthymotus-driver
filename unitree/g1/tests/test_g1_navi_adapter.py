@@ -353,7 +353,8 @@ class TestG1LocoServo(unittest.TestCase):
             "ubuntu", _FakeExecutor(), client, lambda: fsm,
         )
         start_res = servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
-        self.assertEqual(start_res["state"], "running")
+        self.assertEqual(start_res["state"], "ready")
+        self.assertEqual(start_res["stream_state"], "running")
         self.assertTrue(start_res["dry_run"])
         self.assertTrue(start_res["control_interface"]["dry_run"])
 
@@ -419,7 +420,7 @@ class TestG1LocoServo(unittest.TestCase):
         )
         self.assertEqual(
             servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
-            "running",
+            "ready",
         )
 
         # Wrap _sdk_lock acquire via a hook so we know deterministically when
@@ -485,9 +486,11 @@ class TestG1LocoServo(unittest.TestCase):
             for param in spec["params"]:
                 self.assertIn(param, schema["properties"], msg=f"{act} references unknown param {param}")
 
-        # Lifecycle: start -> stop must tear down node, brake hardware, and return state="idle".
+        # Lifecycle: start -> stop must return state="ready", then tear down node,
+        # brake hardware, and return state="idle".
         start_res = servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
-        self.assertEqual(start_res["state"], "running")
+        self.assertEqual(start_res["state"], "ready")
+        self.assertEqual(start_res["stream_state"], "running")
         sub_node = servo._sub_node
         self.assertIsNotNone(sub_node)
         stops_before = client.stop_calls
@@ -511,7 +514,7 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertTrue(servo._descriptor.zero_immediate)
         self.assertEqual(
             servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
-            "running",
+            "ready",
         )
 
         # Ramp up to full vx=0.6 m/s in 4 valid steps (0.15 -> 0.30 -> 0.45 -> 0.60)
@@ -550,7 +553,7 @@ class TestG1LocoServo(unittest.TestCase):
         # Start normally in dry_run=True, then attempt unconfirmed live config.
         self.assertEqual(
             servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
-            "running",
+            "ready",
         )
         bad_cfg = servo.dispatch("config", {"dry_run": False})
         self.assertEqual(bad_cfg["code"], "CONFIRM_REQUIRED")
@@ -586,10 +589,11 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(res["state"], "error")
         self.assertIn("显式移动", res["message"])
 
-        # Base becomes free -> start succeeds
+        # Base becomes free -> start succeeds (actuator lifecycle returns state="ready")
         base_state["available"] = True
         res2 = servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
-        self.assertEqual(res2["state"], "running")
+        self.assertEqual(res2["state"], "ready")
+        self.assertEqual(res2["stream_state"], "running")
 
         # Pause then loco grabs base -> resume refused
         servo.dispatch("pause", {})
