@@ -5225,6 +5225,7 @@ class SkillPlayPlugin:
         self.has_stream = "skill_status" in nodes.streams
         self._play_action_id = None
         self._last_session_id = None
+        self._unrecognized_snapshot_logged = False
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _play_action_id / _last_session_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
@@ -5279,17 +5280,38 @@ class SkillPlayPlugin:
             except Exception:
                 pass
 
-    def _snapshot_terminal(self):
+    # Keys that could carry the skill session's own state. `skill_status` now
+    # carries the MDU's SkillPilotState over MQTT, not the ROS SkillStatus mirror
+    # it used to hold; neither message's field names have been verified against a
+    # vendor proto, so this stays a scan rather than a field read.
+    _STATE_KEYS = ("state", "status", "skill_state", "session_state")
+
+    def _snapshot_has_state_key(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return False
+        for key in self._STATE_KEYS:
+            if key in snapshot:
+                return True
+            nested = snapshot.get("data")
+            if isinstance(nested, dict) and key in nested:
+                return True
+        return False
+
+    def _snapshot_terminal(self, snapshot=None):
         """Probe the skill_status stream snapshot for a terminal state, defensively.
 
-        Accept a top-level or nested `state`/`status`/`skill_state`/`session_state` string whose value
-        (name or enum-ish int ≥ 3) marks the skill no longer playing. Anything
-        unrecognized counts as still-playing — the timeout is the backstop.
+        Accept a top-level or nested `state`/`status`/`skill_state`/`session_state`
+        string whose value (name or enum-ish int ≥ 3) marks the skill no longer
+        playing. Anything unrecognized counts as still-playing — the timeout is
+        the backstop, and `_play_worker` warns once when the snapshot carries none
+        of these keys at all, which is the case that would otherwise wait out the
+        whole timeout with nothing in the log.
         """
-        snapshot = self.nodes.snapshot("skill_status")
+        if snapshot is None:
+            snapshot = self.nodes.snapshot("skill_status")
         if not snapshot:
             return None
-        for key in ("state", "status", "skill_state", "session_state"):
+        for key in self._STATE_KEYS:
             value = snapshot.get(key) if isinstance(snapshot, dict) else None
             if isinstance(value, str) and value.strip().lower() in self._TERMINAL_STATES:
                 return value
@@ -5318,7 +5340,16 @@ class SkillPlayPlugin:
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
-            terminal = self._snapshot_terminal()
+            snapshot = self.nodes.snapshot("skill_status")
+            if snapshot and not self._unrecognized_snapshot_logged \
+                    and not self._snapshot_has_state_key(snapshot):
+                # Without this the first real run of a play just sits here until
+                # PLAY_TIMEOUT_S with no explanation.
+                print(f"[skill_play] SkillPilotState has none of "
+                      f"{'/'.join(self._STATE_KEYS)}; completion falls back to the "
+                      f"{self.PLAY_TIMEOUT_S}s timeout", flush=True)
+                self._unrecognized_snapshot_logged = True
+            terminal = self._snapshot_terminal(snapshot)
             if terminal is not None:
                 result["final_state"] = terminal
                 self._finish(action_id, "completed", result)
@@ -6104,6 +6135,7 @@ class _ChargingAction:
     after: float
     deadline: float
     stopping: bool = False
+    stop_in_flight: bool = False
     error: str | None = None
 
 
@@ -6114,6 +6146,16 @@ class AutoChargingPlugin:
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
     失败后先 STOP 再 RESET 复位。
+
+    两把锁，职责分开，都不跨越对方持有：
+
+    - `_lock` 只保护 `_pending` 和 `_starting`，每段都是几条赋值，绝不包住 RPC。
+    - `_submit` 保证同一时刻只有一条厂家指令在飞，必须包住 HTTP 调用本身 ——
+      两条指令并发就没有顺序可言，STOP 可能先于 START 到达。
+
+    这样 `charge_stop` / `interrupt_charge` 最多等一条 RPC（`rpc.timeout`，默认
+    5 秒），不会排在启动前的状态查询后面；启动提交期间到达的停止请求直接返回
+    busy，而不是抢在 START 之前把 STOP 发出去。
     """
 
     ACTIONS = {
@@ -6131,12 +6173,15 @@ class AutoChargingPlugin:
     COMPLETION_TIMEOUT_S = START_TIMEOUT_S + STOP_TIMEOUT_S + 15
     _POLL_INTERVAL_S = 0.2
     _IDLE_STATES = {"AutoChargingState_Idle", "AutoChargingState_Finished"}
+    _CHARGING_STATE = "AutoChargingState_Charging"
     _FAILED_STATE = "AutoChargingState_Failed"
 
     def __init__(self, nodes):
         self.nodes = nodes
         self._lock = threading.Lock()
+        self._submit = threading.Lock()
         self._pending: _ChargingAction | None = None
+        self._starting = False
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {})
@@ -6148,7 +6193,8 @@ class AutoChargingPlugin:
         # actions immediately after an LLM call to an interrupt-bound action.
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "interrupt_charge"}}
         return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
-                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）",
+                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）。"
+                                                "调用 stop 停止本卡片会下发 charge_stop，中断进行中的回充",
                     schema)
 
     def start(self):
@@ -6160,7 +6206,13 @@ class AutoChargingPlugin:
     def _command(self, action):
         return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
 
+    def _submit_command(self, action):
+        """One vendor command at a time: ordering matters more than latency."""
+        with self._submit:
+            return self._command(action)
+
     def _track(self, action, after, timeout):
+        """Create the tracked action and its watcher. Caller holds `_lock`."""
         pending = _ChargingAction(f"auto_charging_{uuid4().hex}", action, after,
                                   time.monotonic() + timeout)
         self._pending = pending
@@ -6169,8 +6221,12 @@ class AutoChargingPlugin:
 
     def _start_charge(self):
         with self._lock:
-            if self._pending is not None:
+            if self._pending is not None or self._starting:
                 return {"state": "rejected", "reason": "auto_charging already in progress"}
+            self._starting = True
+        try:
+            # Both of these are reads and stay outside every lock: a stop that
+            # arrives while they run must not wait behind them.
             rejected = _motion_gate(self.nodes.rpc, "auto_charging")
             if rejected:
                 return rejected
@@ -6180,72 +6236,101 @@ class AutoChargingPlugin:
                         "auto_charging": state or "unavailable"}
             after = time.monotonic()
             try:
-                response = self._command("charge_start")
+                response = self._submit_command("charge_start")
             except (OSError, ValueError) as exc:
                 # A lost HTTP response does not show whether the MDU started moving.
                 response = {"state": "start_unconfirmed", "reason": str(exc)}
-            return {**response, "action_id": self._track("charge_start", after, self.START_TIMEOUT_S)}
+            with self._lock:
+                if self._pending is not None:
+                    # A stop raced in between; it owns the tracked action now.
+                    return {**response, "action_id": None}
+                return {**response, "action_id": self._track("charge_start", after, self.START_TIMEOUT_S)}
+        finally:
+            with self._lock:
+                self._starting = False
 
     def _request_stop(self, pending):
-        after = time.monotonic()
-        response = self._command("charge_stop")
-        pending.after = after
-        pending.stopping = True
-        pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
-        return response
+        """Ask the vendor to stop a tracked action; never holds `_lock` for the RPC."""
+        with self._lock:
+            if self._pending is not pending:
+                return {"state": "idle"}
+            if pending.stopping or pending.stop_in_flight:
+                return {"state": "stopping"}
+            # Suppress the watcher until the command has actually gone out: a
+            # sample that lands mid-request must not count as a new observation.
+            pending.stop_in_flight = True
+            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+        try:
+            return self._submit_command("charge_stop")
+        finally:
+            with self._lock:
+                pending.after = time.monotonic()
+                pending.stopping = True
+                pending.stop_in_flight = False
 
     def _stop_charge(self, *, active_only=False):
         with self._lock:
             pending = self._pending
-            if pending is not None:
-                if pending.stopping or pending.action == "charge_stop":
-                    return {"state": "stopping"}
-                return self._request_stop(pending)
-            if active_only:
-                return {"state": "idle"}
-            after = time.monotonic()
-            response = self._command("charge_stop")
+            starting = self._starting
+        if pending is not None:
+            return self._request_stop(pending)
+        if starting:
+            # A START is still being submitted. Sending STOP now could reach the
+            # MDU first, leaving the robot docking after a stop was requested.
+            return {"state": "busy", "reason": "charge start is still being submitted; retry"}
+        if active_only:
+            return {"state": "idle"}
+        after = time.monotonic()
+        response = self._submit_command("charge_stop")
+        with self._lock:
             return {**response, "action_id": self._track("charge_stop", after, self.STOP_TIMEOUT_S)}
 
     def _watch(self, pending):
         while True:
             time.sleep(self._POLL_INTERVAL_S)
+            termination = None
+            stop_now = False
             with self._lock:
                 if self._pending is not pending:
                     return
-                received_at, state = self.nodes.auto_charging_sample()
-                fresh = received_at > pending.after
-                stopping = pending.stopping or pending.action == "charge_stop"
-                if fresh and state == self._FAILED_STATE:
-                    status = "error"
-                    error = pending.error or "SkillPilot reported auto charging failure"
-                elif fresh and stopping and state in self._IDLE_STATES:
-                    status = "cancelled" if pending.stopping else "completed"
-                    error = pending.error
-                    if error:
-                        status = "error"
-                elif fresh and not stopping and state == "AutoChargingState_Charging":
-                    status, error = "completed", None
-                elif time.monotonic() < pending.deadline:
-                    continue
-                elif not stopping:
-                    pending.error = "charging did not reach Charging before the deadline"
-                    pending.after = time.monotonic()
-                    try:
-                        self._request_stop(pending)
-                    except Exception as exc:
-                        # A transport failure can still leave STOP in flight.
-                        pending.stopping = True
-                        pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+                if not pending.stop_in_flight:
+                    received_at, state = self.nodes.auto_charging_sample()
+                    fresh = received_at > pending.after
+                    stopping = pending.stopping or pending.action == "charge_stop"
+                    if fresh and state == self._FAILED_STATE:
+                        termination = ("error", pending.error or "SkillPilot reported auto charging failure")
+                    elif fresh and stopping and state in self._IDLE_STATES:
+                        if pending.error:
+                            termination = ("error", pending.error)
+                        else:
+                            termination = ("cancelled" if pending.stopping else "completed", None)
+                    elif fresh and not stopping and state == self._CHARGING_STATE:
+                        termination = ("completed", None)
+                    elif time.monotonic() >= pending.deadline:
+                        if stopping:
+                            error = "SkillPilot did not confirm that charging stopped"
+                            termination = ("error", f"{pending.error}. {error}" if pending.error else error)
+                        else:
+                            # Docking overran: ask the vendor to stop, then keep watching.
+                            pending.error = "charging did not reach Charging before the deadline"
+                            pending.stopping = True
+                            pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
+                            pending.after = time.monotonic()
+                            stop_now = True
+                if termination is not None:
+                    self._pending = None
+            if stop_now:
+                try:
+                    self._submit_command("charge_stop")
+                except Exception as exc:
+                    # A transport failure can still leave STOP in flight.
+                    with self._lock:
                         pending.error += f". charge_stop failed: {exc}"
-                    continue
-                else:
-                    status = "error"
-                    error = "SkillPilot did not confirm that charging stopped"
-                    if pending.error:
-                        error = f"{pending.error}. {error}"
-                self._pending = None
-                break
+                continue
+            if termination is None:
+                continue
+            break
+        status, error = termination
         result = {"action": pending.action, "auto_charging": state or "unavailable"}
         if error:
             result["error"] = error
@@ -6270,9 +6355,11 @@ class AutoChargingPlugin:
             return self._stop_charge()
         if action == "reset":
             with self._lock:
-                if self._pending is not None:
+                if self._pending is not None or self._starting:
                     return {"state": "rejected", "reason": "wait for charge_stop to finish before reset"}
-                return self._command("reset")
+            # Same ordering lock as every other command, but no tracked action:
+            # reset only clears a failed run, it does not move anything.
+            return self._submit_command("reset")
         raise ValueError(f"auto_charging: unknown action {action!r}")
 
 

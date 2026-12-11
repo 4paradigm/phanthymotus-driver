@@ -4118,6 +4118,39 @@ class RpcDispatchTests(unittest.TestCase):
             notify.assert_called_once_with(start["action_id"], "cancelled", {
                 "action": "charge_start", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
 
+    def test_auto_charging_stop_answers_while_a_start_is_being_submitted(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        entered, release = threading.Event(), threading.Event()
+        original = charging._command
+
+        def command(action):
+            if action == "charge_start":
+                entered.set()
+                release.wait(2)
+            return original(action)
+
+        done = threading.Event()
+        with patch.object(charging, "_command", side_effect=command), \
+                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            worker = threading.Thread(target=charging.dispatch, args=("charge_start", {}), daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            # The stop must answer now, not queue behind the start RPC; sending
+            # STOP under it could reach the MDU first and leave the robot docking.
+            self.assertEqual(charging.dispatch("interrupt_charge", {})["state"], "busy")
+            self.assertEqual(charging.dispatch("reset", {})["state"], "rejected")
+            release.set()
+            worker.join(2)
+            # Let the watcher finish before the patch comes off: its final notify
+            # otherwise lands inside the next test's patch and sets that test's event.
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
+        self.assertEqual([body["command"] for _, body in
+                          self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                         ["AutoChargingCommand_START"])
+
     def test_auto_charging_aimrt_mqtt_packet_unwraps_status(self):
         metadata = b"\x0c\x00aimrt-pub_ts\x03\x00123"
         payload = b"\x08\x02\x30\x01"
@@ -4138,7 +4171,8 @@ class RpcDispatchTests(unittest.TestCase):
 
         subscriber = SkillStateSubscriber.__new__(SkillStateSubscriber)
         subscriber._on_payload = decode
-        subscriber._logged_invalid = False
+        subscriber._invalid_count = 0
+        subscriber._invalid_logged_at = 0.0
         message = types.SimpleNamespace(topic=SKILL_STATE_TOPIC, retain=False, payload=b"\x02pb\x00\x30\x01")
         subscriber._receive(None, None, message)
         self.assertEqual(charging.dispatch("state", {}), {"auto_charging": "AutoChargingState_Idle"})

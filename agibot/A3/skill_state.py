@@ -1,10 +1,12 @@
 """Subscribe to the A3 MDU's AimRT SkillPilotState channel."""
 
 import struct
+import time
 from uuid import uuid4
 
 
 TOPIC = "/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState"
+INVALID_LOG_INTERVAL_S = 60.0
 
 
 def protobuf_payload(packet):
@@ -33,7 +35,8 @@ class SkillStateSubscriber:
         self.client.on_disconnect = lambda *_: on_disconnect()
         self.client.on_message = self._receive
         self._on_payload = on_payload
-        self._logged_invalid = False
+        self._invalid_count = 0
+        self._invalid_logged_at = 0.0
 
     def start(self):
         self.client.connect_async(self.host, 1883, keepalive=10)
@@ -57,6 +60,11 @@ class SkillStateSubscriber:
         try:
             self._on_payload(protobuf_payload(message.payload))
         except ValueError as exc:
-            if not self._logged_invalid:
-                print(f"[skill_state] invalid status packet: {exc}", flush=True)
-                self._logged_invalid = True
+            # Rate-limited rather than once ever: a frame layout that changes
+            # later must not go silent after the first sample of the old shape.
+            self._invalid_count += 1
+            now = time.monotonic()
+            if now - self._invalid_logged_at >= INVALID_LOG_INTERVAL_S:
+                print(f"[skill_state] invalid status packet ({self._invalid_count} so far): {exc}",
+                      flush=True)
+                self._invalid_logged_at = now
