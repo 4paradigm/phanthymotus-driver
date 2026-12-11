@@ -275,8 +275,7 @@ def _capsule_box(prim_c: Primitive, c1: Tuple[float, float, float], c2: Tuple[fl
     return min(d1, d2) - cr
 
 
-def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tuple[Tuple[float, float, float], ...],
-             prim_b: Primitive, center_b: Tuple[float, float, float], rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
+def _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
     axes: List[Tuple[float, float, float]] = []
     for i in range(3):
         axes.append((rot_a[0][i], rot_a[1][i], rot_a[2][i]))
@@ -286,7 +285,6 @@ def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tup
     half_a = (prim_a.hx, prim_a.hy, prim_a.hz)
     half_b = (prim_b.hx, prim_b.hy, prim_b.hz)
     delta = tuple(b-a for a, b in zip(center_a, center_b))
-    best = -math.inf
     for ax in axes:
         length = math.sqrt(sum(value * value for value in ax))
         if length < 1e-9:
@@ -296,9 +294,30 @@ def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tup
         ax = _scale(ax, 1 / length)
         radius_a = sum(h * abs(p) for h, p in zip(half_a, _matvecT(rot_a, ax)))
         radius_b = sum(h * abs(p) for h, p in zip(half_b, _matvecT(rot_b, ax)))
-        distance = abs(sum(d * v for d, v in zip(delta, ax)))
-        best = max(best, distance - radius_a - radius_b)
-    return best  # Conservative lower bound on clearance from the separating axes.
+        distance = sum(d * v for d, v in zip(delta, ax))
+        yield ax, distance, radius_a + radius_b
+
+
+def _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
+    return max(abs(distance) - radius for _, distance, radius in
+               _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b))
+
+
+def _swept_box_violation(a, b, delta_z, clearance):
+    """Intersect the axis intervals where the projected gap is below clearance."""
+    lower, upper = 0., 1.
+    for axis, distance, radius in _box_projections(*a, *b):
+        limit = radius + clearance
+        slope = axis[2] * delta_z
+        if slope == 0:
+            if abs(distance) >= limit:
+                return None
+            continue
+        entry, exit = sorted(((-limit - distance) / slope, (limit - distance) / slope))
+        lower, upper = max(lower, entry), min(upper, exit)
+        if lower >= upper:
+            return None
+    return (lower + upper) / 2
 
 
 def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tuple[Tuple[float, float, float], ...],
@@ -363,6 +382,15 @@ class PantherCollision:
         self.moveable_pairs: List[Tuple[str, str]] = []
         self.ground_links: List[Tuple[str, str]] = []
         self._select_pairs()
+        self.lift_links = set()
+        for name, node in self.nodes.items():
+            if self.joint_for_child.get(name) == self.BODY_JOINT_NAME:
+                if (node.joint_type != "prismatic" or
+                        _matvec(node.origin_rot, node.axis) != (0., 0., 1.) or node.parent != "base_link"):
+                    raise ValueError("expected vertical lift joint attached to base_link")
+                self.lift_links.add(name)
+            elif node.parent in self.lift_links:
+                self.lift_links.add(name)
 
     def _load_mesh_boxes(self, collision_urdf_text: str) -> None:
         """Load box envelopes and verify their kinematic frames match source URDF."""
@@ -644,10 +672,10 @@ class PantherCollision:
         ground_links = self.ground_links
         if self.mesh_boxes:
             # The base STL contains the entire fixed assembly, including the
-            # rear column; it is not a ground-contact primitive. Check wheel
-            # link meshes against the configured floor only.
+            # rear column. Check floor contact for wheels and all lift descendants.
             ground_links = [(name, "wheel") for name, _ in self.ground_links if name != "base_link"]
-        for name, _ in ground_links:
+            ground_links += [(name, "lift") for name in world_boxes if name in self.lift_links]
+        for name, kind in ground_links:
             if name not in pose:
                 continue
             if self.mesh_boxes:
@@ -658,7 +686,8 @@ class PantherCollision:
                 if not bottoms:
                     continue
                 bottom = min(bottoms)
-                if bottom < self.floor_z - self.floor_tolerance:
+                threshold = self.floor_z + (self.clearance if kind == "lift" else -self.floor_tolerance)
+                if bottom < threshold:
                     violations.append({"pair": (f"{name}::ground", "floor"),
                                        "type": "box/floor",
                                        "distance_m": round(bottom-self.floor_z, 4)})
@@ -706,12 +735,31 @@ class PantherCollision:
         a, b = ancestors(first), ancestors(second)
         return min((da+b[link] for link, da in a.items() if link in b), default=10**6)
 
-    def check_lifting_endpoints(self, joints: JointMap, current_m: float, target_m: float) -> None:
-        """Check the measured and requested lift heights at the same arm pose."""
+    def check_lifting_motion(self, joints: JointMap, current_m: float, target_m: float) -> None:
+        """Check endpoints and the continuous vertical sweep of moving boxes."""
+        if not all(math.isfinite(height) for height in (current_m, target_m)):
+            raise ValueError("lifting heights must be finite")
         for label, height in (("initial", current_m), ("target", target_m)):
             violations = self.check_state(joints, height)
             if violations:
                 raise ValueError(f"lifting {label} state: {self._violation_error(violations)}")
+        if target_m == current_m or not self.mesh_boxes:
+            return
+        pose = self.pose(joints, current_m)
+        world_boxes = {name: self._world_mesh_boxes(pose, name) for name in self.mesh_boxes}
+        for a, b in self.moveable_pairs:
+            a_moves, b_moves = a in self.lift_links, b in self.lift_links
+            if a_moves == b_moves or self._kinematic_distance(a, b) <= 2:
+                continue
+            # The current pair table only has base_link pairs across the lift
+            # joint. The arm/chest and same-arm exclusions are lift-invariant.
+            delta_z = (target_m - current_m) * (1 if b_moves else -1)
+            for box_a in world_boxes.get(a, ()):
+                for box_b in world_boxes.get(b, ()):
+                    fraction = _swept_box_violation(box_a, box_b, delta_z, self.clearance)
+                    if fraction is not None:
+                        height = current_m + fraction * (target_m - current_m)
+                        raise ValueError(f"lifting sweep clearance violated: {a} / {b} at {height:.4f} m")
 
     def check_path(self, joints: JointMap, lifting_m: float,
                    waypoints: List[Waypoint], sample_rad_deg: float = 1.0,

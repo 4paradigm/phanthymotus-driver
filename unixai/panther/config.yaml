@@ -142,7 +142,7 @@ plugins:
     max_position_m: 0.84
     home_position_m: 0.6
   collision:
-    # Self-collision and ground clearance gate for arm_control / lifting cards.
+    # Self-collision and ground clearance gate for the lifting card.
     # Distance < clearance_m => command refused with violation details.
     enabled: true
     clearance_m: 0.01

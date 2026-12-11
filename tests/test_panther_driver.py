@@ -84,7 +84,7 @@ class PantherDriverTest(unittest.TestCase):
         device._collision_model = None
         device._model_urdf = "invalid URDF"
         with self.assertRaisesRegex(RuntimeError, "motion rejected by collision check"):
-            device._check_lifting_endpoints(0.5)
+            device._check_lifting_motion(0.5)
 
     def test_agent_core_can_discover_all_cards_over_mcp(self):
         card_names = ("joints", "robot_state", "battery", "imu", "odom", "laser_scan",
