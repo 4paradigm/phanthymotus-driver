@@ -37,3 +37,5 @@ cards:
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
+  # Optional; registered only when explicitly enabled in config.yaml.
+  - { name: mapping_view, type: sensor }
