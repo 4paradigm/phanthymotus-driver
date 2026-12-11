@@ -135,8 +135,8 @@ class ArmClient:
     def config_summary(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "controller_ip": self.controller_ip,
-                "local_ip": self.local_ip,
+                "controller_ip_configured": bool(self.controller_ip),
+                "local_ip_configured": bool(self.local_ip),
                 "dashboard_port": self.dashboard_port,
                 "model_name": self.model_name,
                 "detected_robot_type": self._detected_robot_type,
@@ -155,7 +155,7 @@ class ArmClient:
             if self._dashboard is None:
                 dash = sdk.DashboardClientInterface()
                 if not dash.connect(self.controller_ip, self.dashboard_port):
-                    self._last_error = f"Dashboard connect failed ({self.controller_ip}:{self.dashboard_port})"
+                    self._last_error = f"Dashboard connect failed (port {self.dashboard_port})"
                     raise RuntimeError(self._last_error)
                 self._dashboard = dash
                 try:
@@ -169,7 +169,7 @@ class ArmClient:
                     self.rtsi_frequency_hz,
                 )
                 if not rtsi.connect(self.controller_ip):
-                    self._last_error = f"RTSI connect failed ({self.controller_ip}:30004)"
+                    self._last_error = "RTSI connect failed (port 30004)"
                     raise RuntimeError(self._last_error)
                 self._rtsi = rtsi
             self._connected = True

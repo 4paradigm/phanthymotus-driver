@@ -400,21 +400,24 @@ class ArmPlugin:
     def stop(self) -> None:
         with self._lock:
             self._active_tools.clear()
-            if self._freedrive_cancel is not None:
-                self._freedrive_cancel.set()
-            freedrive_thread = self._freedrive_thread
+            has_freedrive = (
+                self._freedrive_active
+                or self._freedrive_lease is not None
+                or self._freedrive_thread is not None
+            )
         shutdown_error: Exception | None = None
         try:
             self._cancel_and_wait_active_motion()
         except Exception as exc:
             shutdown_error = exc
             print(f"[elite_arm] failed to cancel active motion during shutdown: {exc}", flush=True)
-        if (
-            freedrive_thread is not None
-            and freedrive_thread.is_alive()
-            and freedrive_thread is not threading.current_thread()
-        ):
-            freedrive_thread.join(timeout=2.0)
+        if has_freedrive:
+            try:
+                self._stop_freedrive({})
+            except Exception as exc:
+                if shutdown_error is None:
+                    shutdown_error = exc
+                print(f"[elite_arm] failed to stop freedrive during shutdown: {exc}", flush=True)
         self._stop_telemetry_thread()
         with self._lock:
             has_task_lease = self._task_lease is not None

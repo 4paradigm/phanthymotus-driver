@@ -994,3 +994,146 @@ def test_lifecycle_stop_waits_for_trajectory_cancel_before_idle(tmp_path):
     assert arm._active_motion_thread is None
     assert ownership.owner is None
     assert bundle.dispatch("teach", {"action": "info"})["state"] == "idle"
+
+
+def test_arm_plugin_stop_exits_freedrive_and_propagates_failure(tmp_path):
+    # 1. Normal shutdown during active freedrive must emit FREEDRIVE_END + writeIdle and release ownership.
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {
+        "arm": {
+            "controller_ip": "192.168.1.200",
+            "teach_data_dir": str(tmp_path),
+            "freedrive_sample_hz": 50.0,
+        }
+    }
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([arm])
+
+    res = bundle.dispatch(
+        "teach",
+        {"action": "start_freedrive", "trajectory_name": "shutdown_demo", "confirm_move": True},
+    )
+    assert res["state"] == "recording"
+    assert FakeFreedriveAction.FREEDRIVE_START in sdk.state["freedrive_actions"]
+    assert ownership.owner == "teach"
+
+    arm.stop()
+    assert FakeFreedriveAction.FREEDRIVE_END in sdk.state["freedrive_actions"]
+    assert sdk.state["idle_calls"] >= 1
+    assert ownership.owner is None
+    assert arm._freedrive_active is False
+    assert arm_client.config_summary()["connected"] is False
+
+    # 2. Failure during stop_freedrive on shutdown must still disconnect and propagate the error.
+    sdk2 = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    ownership2 = ArmOwnership()
+    arm_client2 = ArmClient(cfg, sdk=sdk2)
+    arm2 = ArmPlugin(cfg, client=arm_client2, ownership=ownership2, notify=lambda *_: None)
+    bundle2 = DriverBundle([arm2])
+
+    res2 = bundle2.dispatch(
+        "teach",
+        {"action": "start_freedrive", "trajectory_name": "shutdown_err_demo", "confirm_move": True},
+    )
+    assert res2["state"] == "recording"
+
+    def _fail_stop_freedrive():
+        raise RuntimeError("freedrive stop failed")
+
+    arm_client2.stop_freedrive = _fail_stop_freedrive
+    with pytest.raises(RuntimeError, match="freedrive stop failed"):
+        arm2.stop()
+    assert arm_client2.config_summary()["connected"] is False
+
+
+def test_sensitive_fields_redacted_in_mcp_responses():
+    secrets = {
+        "controller_ip": "10.20.30.40",
+        "local_ip": "10.20.30.99",
+        "base_url": "https://private-coffee.example.internal/api",
+        "account": "secret_user@example.com",
+        "password": "super_secret_pw_123",
+        "corp_uuid": "corp-secret-uuid-9876",
+    }
+    cfg = {
+        "arm": {
+            "controller_ip": secrets["controller_ip"],
+            "local_ip": secrets["local_ip"],
+            "publish_hz": 0.01,
+        },
+        "coffee": {
+            "base_url": secrets["base_url"],
+            "account": secrets["account"],
+            "password": secrets["password"],
+            "corp_uuid": secrets["corp_uuid"],
+            "equipment_id": 81,
+            "poll_interval_s": 60.0,
+        },
+    }
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    arm_client = ArmClient(cfg, sdk=sdk)
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/login"):
+            return {"code": 200, "result": {"token": "tok_secret", "mobile": "13800000000"}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200, "message": "idle"}}
+        return {"code": 200, "result": {}}
+
+    coffee_client = CoffeeApiClient(cfg, requester=fake_requester)
+    ownership = ArmOwnership()
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=lambda *_: None)
+    coffee = CoffeePlugin(cfg, client=coffee_client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([coffee, arm])
+
+    arm_summary = arm_client.config_summary()
+    assert arm_summary["controller_ip_configured"] is True
+    assert arm_summary["local_ip_configured"] is True
+    assert "controller_ip" not in arm_summary
+    assert "local_ip" not in arm_summary
+
+    coffee_summary = coffee_client.config_summary()
+    assert coffee_summary["base_url_configured"] is True
+    assert coffee_summary["account_configured"] is True
+    assert coffee_summary["corp_uuid_configured"] is True
+    assert "base_url" not in coffee_summary
+    assert "account" not in coffee_summary
+    assert "corp_uuid" not in coffee_summary
+    assert "password" not in coffee_summary
+
+    responses = [
+        bundle.dispatch("joints", {"action": "config", "controller_ip": secrets["controller_ip"], "local_ip": secrets["local_ip"]}),
+        bundle.dispatch("joints", {"action": "info"}),
+        bundle.dispatch("joints", {"action": "start"}),
+        bundle.dispatch("robot_state", {"action": "info"}),
+        bundle.dispatch("estop", {"action": "info"}),
+        bundle.dispatch("motor_power", {"action": "info"}),
+        bundle.dispatch("motor_power", {"action": "start"}),
+        bundle.dispatch("arm_control", {"action": "info"}),
+        bundle.dispatch("arm_control", {"action": "start"}),
+        bundle.dispatch("teach", {"action": "info"}),
+        bundle.dispatch("teach", {"action": "start"}),
+        bundle.dispatch(
+            "coffee_maker",
+            {
+                "action": "config",
+                "base_url": secrets["base_url"],
+                "account": secrets["account"],
+                "password": secrets["password"],
+                "corp_uuid": secrets["corp_uuid"],
+            },
+        ),
+        bundle.dispatch("coffee_state", {"action": "info"}),
+        bundle.dispatch("coffee_state", {"action": "start"}),
+        bundle.dispatch("coffee_maker", {"action": "info"}),
+        bundle.dispatch("coffee_maker", {"action": "start"}),
+    ]
+    try:
+        for resp in responses:
+            serialized = json.dumps(resp, ensure_ascii=False)
+            for key, value in secrets.items():
+                assert value not in serialized, f"Leaked sensitive {key} in response: {serialized}"
+    finally:
+        arm.stop()
+        coffee.stop()

@@ -139,10 +139,10 @@ class CoffeeApiClient:
     def config_summary(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "base_url": self.base_url,
-                "account": self.account,
+                "base_url_configured": bool(self.base_url),
+                "account_configured": bool(self.account),
+                "corp_uuid_configured": bool(self.corp_uuid),
                 "configured": bool(self.account and self.password),
-                "corp_uuid": self.corp_uuid,
                 "equipment_id": self.equipment_id,
                 "lang": self.lang,
                 "authenticated": bool(self._token and self._clock() < self._token_expires_at),
