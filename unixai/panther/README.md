@@ -441,12 +441,9 @@ put the degree range first so narrow cards show the safety limit. The old
 
 ## Kinematic collision gate
 
-The `lifting` card checks clearance before publishing a lift command. It
-holds the measured arm pose fixed and models the lift as vertical translation.
-The floor clearance of a moving box is smallest at the lower endpoint, and
-the relative pose of two boxes that lift together stays constant. Boxes on
-opposite sides of the lift joint can cross between clear endpoints, so the
-checker computes the unsafe height intervals from their box projections.
+Before publishing a command, the `lifting` card checks clearance at the
+current and target lift heights using the same measured arm pose. The
+collision decision uses those two configurations only.
 Runtime geometry is loaded from
 `panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
 generated from the robot's installed `mh3_description` Panther Pro meshes.

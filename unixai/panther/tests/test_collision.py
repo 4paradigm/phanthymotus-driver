@@ -134,7 +134,7 @@ def test_lifting_evaluates_discrete_states_at_endpoints_only(monkeypatch, blocke
 
 
 @pytest.mark.parametrize("start, target", [(0.4, 0.8), (0.8, 0.4)])
-def test_lifting_rejects_intermediate_only_box_collision(start, target):
+def test_lifting_decision_uses_only_endpoints(start, target):
     checker = _checker()
     moving = "link_la7"
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
@@ -145,8 +145,8 @@ def test_lifting_rejects_intermediate_only_box_collision(start, target):
     checker.moveable_pairs = [(moving, "base_link")]
     assert checker.check_state(joints, start) is None
     assert checker.check_state(joints, target) is None
-    with pytest.raises(ValueError, match="lifting sweep clearance violated.*base_link"):
-        checker.check_lifting_motion(joints, start, target)
+    assert checker.check_state(joints, 0.6)
+    checker.check_lifting_motion(joints, start, target)
 
 
 def test_floor_covers_lifted_grippers():

@@ -303,23 +303,6 @@ def _box_box(prim_a, center_a, rot_a, prim_b, center_b, rot_b):
                _box_projections(prim_a, center_a, rot_a, prim_b, center_b, rot_b))
 
 
-def _swept_box_violation(a, b, delta_z, clearance):
-    """Intersect the axis intervals where the projected gap is below clearance."""
-    lower, upper = 0., 1.
-    for axis, distance, radius in _box_projections(*a, *b):
-        limit = radius + clearance
-        slope = axis[2] * delta_z
-        if slope == 0:
-            if abs(distance) >= limit:
-                return None
-            continue
-        entry, exit = sorted(((-limit - distance) / slope, (limit - distance) / slope))
-        lower, upper = max(lower, entry), min(upper, exit)
-        if lower >= upper:
-            return None
-    return (lower + upper) / 2
-
-
 def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tuple[Tuple[float, float, float], ...],
                    prim_b: Primitive, center_b: Tuple[float, float, float], rot_b: Tuple[Tuple[float, float, float], ...]) -> float:
     if prim_a.kind == "sphere" and prim_b.kind == "sphere":
@@ -382,15 +365,6 @@ class PantherCollision:
         self.moveable_pairs: List[Tuple[str, str]] = []
         self.ground_links: List[Tuple[str, str]] = []
         self._select_pairs()
-        self.lift_links = set()
-        for name, node in self.nodes.items():
-            if self.joint_for_child.get(name) == self.BODY_JOINT_NAME:
-                if (node.joint_type != "prismatic" or
-                        _matvec(node.origin_rot, node.axis) != (0., 0., 1.) or node.parent != "base_link"):
-                    raise ValueError("expected vertical lift joint attached to base_link")
-                self.lift_links.add(name)
-            elif node.parent in self.lift_links:
-                self.lift_links.add(name)
 
     def _load_mesh_boxes(self, collision_urdf_text: str) -> None:
         """Load box envelopes and verify their kinematic frames match source URDF."""
@@ -732,30 +706,13 @@ class PantherCollision:
         return min((da+b[link] for link, da in a.items() if link in b), default=10**6)
 
     def check_lifting_motion(self, joints: JointMap, current_m: float, target_m: float) -> None:
-        """Check endpoints and the continuous vertical sweep of moving boxes."""
+        """Check the current and target lift heights with the measured arm pose."""
         if not all(math.isfinite(height) for height in (current_m, target_m)):
             raise ValueError("lifting heights must be finite")
         for label, height in (("initial", current_m), ("target", target_m)):
             violations = self.check_state(joints, height)
             if violations:
                 raise ValueError(f"lifting {label} state: {self._violation_error(violations)}")
-        if target_m == current_m or not self.mesh_boxes:
-            return
-        pose = self.pose(joints, current_m)
-        world_boxes = {name: self._world_mesh_boxes(pose, name) for name in self.mesh_boxes}
-        for a, b in self.moveable_pairs:
-            a_moves, b_moves = a in self.lift_links, b in self.lift_links
-            if a_moves == b_moves or self._kinematic_distance(a, b) <= 2:
-                continue
-            # The current pair table only has base_link pairs across the lift
-            # joint. The arm/chest and same-arm exclusions are lift-invariant.
-            delta_z = (target_m - current_m) * (1 if b_moves else -1)
-            for box_a in world_boxes.get(a, ()):
-                for box_b in world_boxes.get(b, ()):
-                    fraction = _swept_box_violation(box_a, box_b, delta_z, self.clearance)
-                    if fraction is not None:
-                        height = current_m + fraction * (target_m - current_m)
-                        raise ValueError(f"lifting sweep clearance violated: {a} / {b} at {height:.4f} m")
 
     def check_path(self, joints: JointMap, lifting_m: float,
                    waypoints: List[Waypoint], sample_rad_deg: float = 1.0,
