@@ -60,7 +60,12 @@ def build_acp_ssl_context() -> ssl.SSLContext:
         raise RuntimeError("AGENT_CORE_CA_CERT is required for HTTPS Agent Core ACP completion")
     if not os.path.isfile(ca_cert):
         raise RuntimeError(f"AGENT_CORE_CA_CERT file not found: {ca_cert}")
-    return ssl.create_default_context(cafile=ca_cert)
+    context = ssl.create_default_context(cafile=ca_cert)
+    # Agent Core uses a self-signed cert without SAN (see README_dev.md);
+    # keep CA chain pinning (CERT_REQUIRED) while disabling hostname check.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
 
 
 def post_acp_complete(

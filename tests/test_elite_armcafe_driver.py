@@ -701,7 +701,8 @@ def test_sensitive_schema_fields_and_no_ineffective_rtsi_port():
     assert coffee_props["corp_uuid"].get("x-sensitive") is True
 
 
-def test_https_acp_completion_requires_valid_ca_cert(monkeypatch):
+def test_https_acp_completion_requires_valid_ca_cert(monkeypatch, tmp_path):
+    import ssl
     from elite_robots.armcafe import completion as armcafe_completion
 
     monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
@@ -720,6 +721,34 @@ def test_https_acp_completion_requires_valid_ca_cert(monkeypatch):
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/nonexistent/path/ca.pem")
     with pytest.raises(RuntimeError, match="not found"):
         armcafe_completion.build_acp_ssl_context()
+
+    # Valid CA cert (self-signed CN=phanthy-motus without SAN) must retain CERT_REQUIRED
+    # while disabling hostname checking per README_dev.md.
+    ca_pem = (
+        "-----BEGIN CERTIFICATE-----\n"
+        "MIICrDCCAZQCCQChBUpAqu3JwDANBgkqhkiG9w0BAQsFADAYMRYwFAYDVQQDDA1w\n"
+        "aGFudGh5LW1vdHVzMB4XDTI2MTIxMTEzMDAxMVoXDTM2MTIwODEzMDAxMVowGDEW\n"
+        "MBQGA1UEAwwNcGhhbnRoeS1tb3R1czCCASIwDQYJKoZIhvcNAQEBBQADggEPADCC\n"
+        "AQoCggEBAJ9FaQDDEpgoXdISeTgcxYdzi/vzPfNfWQLE2BaWJgjLi/PiCQL9uNzM\n"
+        "3lyOnTzd2It6gNIDd9VA0gyyDZKvgvDxf0VZTIyiI24hGJDQ0lp6d7MSJsB5hWeR\n"
+        "YguOSckQsz79oc7TnyC7k4Ou2NRVQNILWym7jD2oev0agF+0HyEikVdX/nHuCSA5\n"
+        "nBhPZYlZGLgM89YevNQrRIYBT4z0E+dkJHL11nGR6V3QUroQN8p9ABFnjiSnP/xB\n"
+        "qwbZ8IfnS4n1FEYXt0+4RlLw8NlX9lYFedDAQZAS5U/X6evufT/SjtlcK9U+X+Wo\n"
+        "1qD7EkNONUZQSvPh2P8K5hOnvU0wah0CAwEAATANBgkqhkiG9w0BAQsFAAOCAQEA\n"
+        "KYjMk+3TEVVplU5kUWG7QCb67UZDArikHdL38Qx1P8KWpMz80TKiloGNk1RMzO0Y\n"
+        "B2xW1EQr2niuT4rDNZlEaamhJ0NwCZf7lESeFkiCSc+gtlDPT4ilSLhoc/2C/kW1\n"
+        "qhTu0CjjA2DTIwld+aYnee/qL3N6Ryt/toxULkV+cm9MOi8P5dInPHeXORjKSu+a\n"
+        "6i0PMy6aTypEsR+/04lX39tM5aTRJie5G0YWct8nZy8rPiGCzD5eYW2nj3ypgWkS\n"
+        "niqiQGhs93RrqZbcFURShgh+bnx2LpwjLkdINNS/NyCRtzdsVxbSiJig2e+Xdh0H\n"
+        "pmKWBHWdQzMDZTPhf2FV5g==\n"
+        "-----END CERTIFICATE-----\n"
+    )
+    ca_path = tmp_path / "cert.pem"
+    ca_path.write_text(ca_pem, encoding="utf-8")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(ca_path))
+    ctx = armcafe_completion.build_acp_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is False
 
 
 def test_set_speed_scaling_requires_confirmation_safety_and_ownership():
