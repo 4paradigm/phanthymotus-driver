@@ -140,42 +140,32 @@ class Worker:
         if missing:
             raise RuntimeError("VMR required devices unavailable: " + ", ".join(missing))
         localization.loc_state(self._receive_location)
-        # Subscribe to the live sensor channels used by obstacle avoidance.
-        # The 2D laser channel is often absent; the point-cloud channel is the
-        # one that actually feeds avoidance on Helios.
-        if self.point_cloud is not None:
-            try:
-                self.point_cloud.point_cloud_pub(self._receive_point_cloud)
-            except Exception:
-                pass
-        if self.obstacle_avoidance is not None:
-            try:
-                self.obstacle_avoidance.obstacle_avoidance_info(self._receive_obstacle)
-            except Exception:
-                pass
+        # IMPORTANT: do NOT subscribe to point_cloud / obstacle_avoidance here.
+        # On this VMR SDK those callbacks are delivered from C++ threads; even
+        # an O(1) Python callback starves the worker's RPC thread and makes
+        # every snapshot time out (reproduced on-robot: 0.3s -> 5s timeout).
+        # Coarse point-cloud docking is therefore disabled; the VMR
+        # async_charge_task V-block performs the final dock itself.
 
     def _receive_point_cloud(self, cloud):
-        """Keep only a tiny summary; never do heavy fitting in the SDK callback.
+        """Zero-copy SDK callback: never touch per-point attributes here.
 
-        The SDK invokes this at frame rate (~tens of Hz) with up to 60k points.
-        Doing list comprehension + least-squares here blocks the worker's event
-        loop and starves RPC replies.  Store only a down-sampled rear-sector
-        snapshot; the alignment is computed on demand by _reverse_align.
+        The SDK calls this at frame rate from a C++ thread while holding the
+        GIL.  Any per-point Python work (list comprehension, attribute access,
+        fitting) steals GIL from the HTTP/RPC threads and makes the whole
+        driver unresponsive.  Store only the opaque frame reference + scalars;
+        all sampling/fitting happens lazily in _latest_alignment, on demand,
+        off the SDK callback thread and throttled to ~10 Hz.
         """
         try:
             points = getattr(cloud, "points", None)
             reading = {
+                "_frame": cloud,  # opaque; consumed synchronously by alignment
                 "points": len(points) if points is not None else 0,
                 "timestamp_ns": _jsonable(getattr(cloud, "timestamp_ns", None)),
                 "received_at": time.monotonic(),
+                "rear": getattr(cloud, "location", None) in (None, -1),
             }
-            # Only the rear sensor (charger side) matters; cap to 1500 points
-            # (uniform stride) so the callback stays O(1500), not O(60000).
-            if getattr(cloud, "location", None) in (None, -1) and points:
-                stride = max(1, len(points) // 1500)
-                reading["sample"] = [(p.x, p.y, p.z)
-                                     for p in points[::stride]
-                                     if _finite(p.x, p.y, p.z)]
         except Exception:
             return
         with self.sensors_lock:
@@ -193,13 +183,23 @@ class Worker:
         now = time.monotonic()
         # Throttle fitting to ~10 Hz and cache per frame.
         cached = getattr(self, "_align_cache", None)
-        if cached and cached[0] == value.get("timestamp_ns") and now - cached[2] < min_interval_s:
+        stamp = value.get("timestamp_ns")
+        if cached and cached[0] == stamp and now - cached[2] < min_interval_s:
             return cached[1]
-        sample = value.get("sample")
+        cloud = value.get("_frame")
+        points = getattr(cloud, "points", None) if cloud is not None else None
+        if not value.get("rear") or not points:
+            return None
+        try:
+            stride = max(1, len(points) // 1500)
+            sample = [(p.x, p.y, p.z) for p in points[::stride]
+                      if _finite(p.x, p.y, p.z)]
+        except Exception:
+            return None
         if not sample:
             return None
         alignment = dock_align.estimate_alignment(sample)
-        self._align_cache = (value.get("timestamp_ns"), alignment, now)
+        self._align_cache = (stamp, alignment, now)
         return alignment
 
     def _receive_obstacle(self, info):
@@ -311,8 +311,13 @@ class Worker:
         now = time.monotonic()
         for key in ("point_cloud", "obstacle"):
             value = sensors.get(key)
-            if isinstance(value, dict) and value.get("received_at") is not None:
-                value["age_ms"] = round((now - value["received_at"]) * 1000, 1)
+            if isinstance(value, dict):
+                # Never serialize the opaque SDK frame reference.
+                value = dict(value)
+                value.pop("_frame", None)
+                sensors[key] = value
+                if value.get("received_at") is not None:
+                    value["age_ms"] = round((now - value["received_at"]) * 1000, 1)
         sensors["received_at"] = (
             round((now - sensors["received_at"]) * 1000, 1)
             if sensors.get("received_at") is not None else None)
@@ -525,7 +530,9 @@ class Worker:
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()
-            if coarse_dock and self.point_cloud is not None and coarse_budget > 0:
+            has_cloud = (self.point_cloud is not None
+                         and (self.sensors.get("point_cloud") or {}).get("points", 0) > 0)
+            if coarse_dock and has_cloud and coarse_budget > 0:
                 coarse = await self._reverse_align(
                     job, coarse_budget, max_distance=coarse_max_distance)
                 if job["cancel"].is_set():

@@ -692,8 +692,9 @@ def test_worker_snapshot_reports_sensor_channels():
         "points": points, "timestamp_ns": 123, "location": -1})())
     snap = worker._sensor_snapshot()
     assert snap["point_cloud"]["points"] == 24
-    # Heavy alignment is computed on demand, not in the SDK callback.
-    assert len(snap["point_cloud"]["sample"]) == 24
+    # Opaque SDK frame must never leak into the JSON-serializable snapshot.
+    assert "_frame" not in snap["point_cloud"]
+    # Alignment is computed lazily off the callback thread.
     assert worker._latest_alignment() is not None
     assert snap["virtual_obstacle_count"] == 0
 
@@ -903,8 +904,12 @@ def test_point_cloud_callback_is_bounded(home):
     worker._receive_point_cloud(type("C", (), {
         "points": big, "timestamp_ns": 1, "location": -1})())
     with worker.sensors_lock:
-        sample = worker.sensors["point_cloud"]["sample"]
-    assert len(sample) <= 1501
+        before = dict(worker.sensors["point_cloud"])
+    # Only O(1) scalars are copied in the callback; no per-point work, no
+    # derived sample list.  Sampling happens lazily in _latest_alignment.
+    assert before["points"] == 60000
+    assert "sample" not in before
+    assert "_frame" in before  # opaque ref, stripped before serialization
 
 
 def test_reverse_align_respects_near_expired_budget():
