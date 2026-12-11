@@ -923,6 +923,20 @@ def t_info_exposes_descriptor():
 
 
 # descriptor 声明 calibrate 为异步 completion 动作，供 Agent Core 等待终态回执
+def t_tool_exposes_teleop_ports():
+    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
+    tool = plugin.get_tool()
+    assert tool["topic_in"] == [{
+        "port_id": "command", "format": "data/teleop-cmd",
+        "topic": "/teleop/command"}]
+    assert tool["topic_out"] == [{
+        "port_id": "state", "format": "data/teleop-state",
+        "topic": "/teleop/state"}]
+    info = plugin.info()
+    assert info["topic_in"] == tool["topic_in"]
+    assert info["topic_out"] == tool["topic_out"]
+
+
 def t_shadow_descriptor_no_completion():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
     schema = plugin.get_tool()["inputSchema"]
@@ -1253,6 +1267,7 @@ CASES = [
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
+    ("tool 声明 teleop 端口", t_tool_exposes_teleop_ports),
     ("shadow descriptor 不声明 completion", t_shadow_descriptor_no_completion),
     ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),

@@ -30,7 +30,13 @@ except Exception:  # pragma: no cover - 极小镜像缺 numpy 时降级
 
 from body_command import get_router
 from common.control import SCHEMA, ControlSink, parse_descriptor
-from common.teleop_contract import validate_input
+from common.teleop_contract import (
+    COMMAND_FORMAT,
+    COMMAND_TOPIC,
+    FEEDBACK_FORMAT,
+    STATE_TOPIC,
+    validate_input,
+)
 from control_contract import q5_is_control_ready
 from q5_acp import notify as _acp_notify
 from source_auth import SourceAuthenticator
@@ -429,6 +435,12 @@ class Plugin:
                     "info": {"params": []},
                 },
             },
+            # Canvas needs the same port metadata G1 advertises: without it the
+            # PICO output port and this card's command input cannot be wired.
+            "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT,
+                          "topic": COMMAND_TOPIC}],
+            "topic_out": [{"port_id": "state", "format": FEEDBACK_FORMAT,
+                           "topic": STATE_TOPIC}],
         }
 
     def _check_frame(self, frame):
@@ -892,6 +904,7 @@ class Plugin:
             "sink_counters": (dict(self._sink.counters)
                                if self._sink is not None else {}),
             "router": self._router.status() if self._available else None,
+            **{k: self.get_tool()[k] for k in ("topic_in", "topic_out")},
         }
 
     def stop(self):
