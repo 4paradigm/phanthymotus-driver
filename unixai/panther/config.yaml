@@ -146,7 +146,7 @@ plugins:
     # Distance < clearance_m => command refused with violation details.
     enabled: true
     clearance_m: 0.03
-    floor_z_m: 0.054
+    floor_z_m: 0.0
   head:
     enabled: true
     yaw_min_deg: -90.0

@@ -48,12 +48,13 @@ from contracts import (
 from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
-from collision import PantherCollision
+from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, PantherCollision
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -198,8 +199,8 @@ class PantherDevice:
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
-        # Kinematic collision checker for arm/lifting cards (no mesh dependency).
-        self._collision_checker: PantherCollision | None = None
+        # Runtime collision geometry is the committed MH3 STL-derived OBB model.
+        self._collision_model: PantherCollision | None = None
         self._collision_enabled = bool(self._cfg.get("plugins", {}).get("collision", {}).get("enabled", True))
         # The live control URDF can have fixed lift and finger joints. Keep the
         # articulated display model separate from live motion validation.
@@ -933,27 +934,39 @@ class PantherDevice:
         return out
 
     def _collision_checker(self) -> PantherCollision | None:
-        """Lazily build the kinematic collision checker from the live URDF.
+        """Lazily build the checker from the bundled articulated model.
 
         Returns None when the collision gate is disabled in config.yaml.
         """
         if not self._collision_enabled:
             return None
-        if self._collision_checker is None:
-            urdf_text = (Path(__file__).resolve().parent / "resource" / "panther.urdf").read_text(
-                encoding="utf-8")
-            self._collision_checker = PantherCollision(urdf_text)
-        return self._collision_checker
+        if self._collision_model is None:
+            cfg = self._cfg.get("plugins", {}).get("collision", {})
+            self._collision_model = PantherCollision(
+                self._model_urdf, clearance_m=cfg.get("clearance_m", CLEARANCE_DEFAULT),
+                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT),
+                collision_urdf_text=COLLISION_MODEL_PATH.read_text(encoding="utf-8"),
+            )
+        return self._collision_model
 
-    def _check_collision(self, joints: dict, lifting_m: float) -> list[dict] | None:
-        """Return collision violations for the given configuration, or None if clear."""
+    def _check_motion_path(self, waypoint: dict) -> None:
         try:
             checker = self._collision_checker()
             if checker is None:
-                return None
-            return checker.check_state(joints, lifting_m)
-        except Exception:
-            return None
+                return
+            with self._lock:
+                joints, joints_at = self._get("joints")
+                lift, lift_at = self._get("lifting")
+            if joints is None or not fresh(joints_at):
+                raise ValueError("fresh arm joint feedback is required")
+            if lift is None or not fresh(lift_at) or not lift.position:
+                raise ValueError("fresh lifting feedback is required")
+            measured = dict(zip(joints.name, joints.position))
+            required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+            current = {name: finite_number(measured[name], name) for name in required}
+            checker.check_path(current, finite_number(lift.position[0], "lifting feedback"), [waypoint])
+        except Exception as exc:
+            raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 
     def _ensure_motion_ready(self) -> None:
         status = self.robot_state()
@@ -1675,18 +1688,7 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        # Collision gate: check the target configuration before moving.
-        joint_msg, _ = self._get("joints")
-        current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)} if joint_msg is not None else {}
-        violations = self._check_collision(current, position)
-        if violations:
-            checker = self._collision_checker()
-            raise RuntimeError(
-                f"lifting to {position:.3f} m rejected: collision clearance violated; "
-                f"first violation(s):\n  "
-                + "\n  ".join(f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m < {checker.clearance:.4f} m"
-                              for v in violations[:3])
-            )
+        self._check_motion_path({"lifting_m": position})
         message = JointState()
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.name = [""]; message.position = [position]
@@ -1850,4 +1852,3 @@ class PantherDevice:
 
     def vision_capture(self, args: dict) -> dict:
         return self._vision.dispatch(args)
-

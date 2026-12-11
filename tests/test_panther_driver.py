@@ -71,6 +71,21 @@ class PantherAudioContractTest(unittest.TestCase):
 
 
 class PantherDriverTest(unittest.TestCase):
+    def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._collision_enabled = True
+        device._collision_model = None
+        device._cfg = {"plugins": {"collision": {"clearance_m": 0.03, "floor_z_m": 0.06}}}
+        device._model_urdf = device_module.MODEL_PATH.read_text(encoding="utf-8")
+        checker = device._collision_checker()
+        self.assertEqual((checker.clearance, checker.floor_z), (0.03, 0.06))
+        self.assertIs(device._collision_checker(), checker)
+
+        device._collision_model = None
+        device._model_urdf = "invalid URDF"
+        with self.assertRaisesRegex(RuntimeError, "motion rejected by collision check"):
+            device._check_motion_path({"lifting_m": 0.5})
+
     def test_agent_core_can_discover_all_cards_over_mcp(self):
         card_names = ("joints", "robot_state", "battery", "imu", "odom", "laser_scan",
                       "camera_color", "camera_depth")
@@ -1232,4 +1247,3 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
