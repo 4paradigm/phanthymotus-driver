@@ -560,7 +560,9 @@ class Worker:
         if type(state) is not bool:
             raise ValueError("relay state must be boolean")
         accepted = self.robot_task.charge_relay(state)
-        return {"accepted": accepted is True, "relay": state}
+        if accepted is not True:
+            raise RuntimeError("VMR rejected charge relay change")
+        return {"accepted": True, "relay": state}
 
     async def _undock_async(self, distance, angle):
         if (not _finite(distance, angle) or not 0.1 <= distance <= 1.5

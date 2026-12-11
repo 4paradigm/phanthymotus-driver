@@ -704,6 +704,19 @@ def test_rear_sector_filters_front_and_height():
     assert selected[0] == (-0.5, 0.2, 0.0)
 
 
+def test_worker_relay_raises_when_rejected():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        def charge_relay(self, state):
+            return False
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    with pytest.raises(RuntimeError, match="rejected charge relay"):
+        worker.relay({"state": True})
+
+
 def test_worker_rejects_locations_without_timestamp():
     from rokae.helios_home.vmr_worker import Worker
     import threading
