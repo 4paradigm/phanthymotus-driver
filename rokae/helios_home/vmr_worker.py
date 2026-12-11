@@ -379,6 +379,9 @@ class Worker:
 
     async def _reverse_align(self, job, timeout, reverse_speed=0.12,
                              max_distance=0.3, max_duration=20.0, tick=0.05):
+        # `timeout` is the remaining share of the caller's total budget; never
+        # run longer than it even if the caller passes a large max_duration.
+        max_duration = max(0.0, min(max_duration, timeout))
         """Last-N-cm closed-loop reverse, correcting from the rear point cloud.
 
         Uses SDK third-party speed control (~20 Hz) so the chassis keeps its own
@@ -473,10 +476,10 @@ class Worker:
             await self._navigate_async(job, pose, max(0.1, deadline - time.monotonic()))
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
-            if coarse_dock and self.point_cloud is not None:
+            coarse_budget = deadline - time.monotonic()
+            if coarse_dock and self.point_cloud is not None and coarse_budget > 0:
                 coarse = await self._reverse_align(
-                    job, max(0.1, deadline - time.monotonic()),
-                    max_distance=coarse_max_distance)
+                    job, coarse_budget, max_distance=coarse_max_distance)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
         remaining = deadline - time.monotonic()

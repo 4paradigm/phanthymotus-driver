@@ -759,6 +759,53 @@ def test_reverse_align_hard_distance_bound(monkeypatch):
     assert worker.nav.commands and all(v < 0 for v in worker.nav.commands)
 
 
+def test_reverse_align_respects_near_expired_budget():
+    """A near-zero remaining budget must not allow 20 s of extra reversing."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": {"alignment": {
+        "lateral": 0.0, "heading_error": 0.0,
+    }, "received_at": __import__("time").monotonic()}}
+    worker.sensors_lock = threading.Lock()
+    worker._on_dock = lambda: False
+    worker._latest_alignment = lambda max_age_s=0.5: worker.sensors["point_cloud"]["alignment"]
+    job = {"cancel": threading.Event()}
+
+    # Only 0.05 s left but default max_duration is 20 s.
+    result = asyncio.run(worker._reverse_align(
+        job, 0.05, reverse_speed=0.12, max_distance=0.3,
+        max_duration=20.0, tick=0.01))
+    assert result["duration_s"] < 0.5
+    assert len(worker.nav.commands) <= 6
+
+
 def test_charge_rejects_bad_coarse_distance():
     from rokae.helios_home.vmr_worker import Worker
 
