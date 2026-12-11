@@ -15,9 +15,10 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard", "LocoServoCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard", "LocoServoCard",
+                 "VisionCaptureCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        scope['MicCard'].from_ros = Mock(return_value='MicCard')
+        scope['MicCard'].from_ros = Mock(return_value=Mock(pulse_server='pulse-server', source='pulse-source'))
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
         scope['partial'] = partial
         scope['run_link'] = Mock()
@@ -28,9 +29,12 @@ class IntegratedEntryContract(unittest.TestCase):
 
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
-        self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
-                         ["SimpleNamespace", "BatteryCard", "PresetPosturesCard", "MicCard",
-                          "LocoCard", "LocoServoCard", "JointsCard", "ExpressionCard"])
+        state = constructors["LocoStateCard"].return_value
+        mic = constructors["MicCard"].from_ros.return_value
+        self.assertEqual(result, [state, "BatteryCard", "PresetPosturesCard", mic, "LocoCard",
+                                  "LocoServoCard", "JointsCard", "ExpressionCard", "VisionCaptureCard"])
+        constructors["VisionCaptureCard"].assert_called_once_with(
+            {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
         ros = constructors["LocoStateCard"].call_args.args[1]
         constructors["LocoServoCard"].assert_called_once_with(ros)
 
