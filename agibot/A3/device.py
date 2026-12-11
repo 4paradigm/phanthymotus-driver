@@ -572,6 +572,53 @@ def _fill_protobuf(message, payload):
                 pass
 
 
+class _SystemFeedbackExecutor:
+    """由 A3 驱动管理急停和电池订阅的生命周期。"""
+
+    def __init__(self, nodes, node):
+        self.nodes = nodes
+        self.node = node
+        self._executor = None
+        self._worker = None
+
+    def get_tools(self):
+        return []
+
+    def start(self):
+        if self.node is None or self._executor is not None:
+            return
+        from rclpy.executors import SingleThreadedExecutor
+
+        executor = SingleThreadedExecutor(context=self.node.context)
+        executor.add_node(self.node)
+        worker = threading.Thread(target=self._spin, args=(executor,),
+                                  name="a3-system-feedback", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            executor.shutdown()
+            raise
+        self._executor, self._worker = executor, worker
+
+    def _spin(self, executor):
+        try:
+            executor.spin()
+        except Exception as error:
+            print(f"[state] 急停和电池反馈执行器退出：{error}", flush=True)
+        finally:
+            with self.nodes.lock:
+                self.nodes._teleop_emergency = None
+
+    def stop(self):
+        if self.node is None:
+            return
+        if self._executor is not None:
+            self._executor.shutdown()
+            self._worker.join()
+        self.node.destroy_node()
+        self.node = self._executor = self._worker = None
+
+
 class A3Nodes:
     """Robot-side ROS 2 node: mirrors sensor topics into the core domain (same pattern
     as X2's AimdkNodes) and owns the command publishers that go straight to the robot."""
@@ -1034,6 +1081,7 @@ class A3Nodes:
                 self._pb["processed_audio"] = agent_data_pb2.ProcessedAudioOutput
             except (ImportError, AttributeError):
                 pass
+        self._system_feedback = None
         wrapper_type = self._probe_wrapper_type() if self._pb is not None else None
         if self._pb is not None and wrapper_type is not None:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
@@ -1046,7 +1094,7 @@ class A3Nodes:
                    json_filter=self._decode_bms, node=state_node)
             mirror("estop", wrapper_type, estop_topic, "data/json",
                    json_filter=self._decode_emergency, node=state_node)
-            ros2.start_robot_node(state_node)
+            self._system_feedback = _SystemFeedbackExecutor(self, state_node)
             mirror("skill_status", wrapper_type, "/skill/pilot/skill_status",
                    "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
@@ -2184,6 +2232,8 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
+        if self._system_feedback is not None:
+            self._system_feedback.stop()
         self.set_active_camera_streams(set())
         self.robot.destroy_node()
         self.core.destroy_node()
@@ -6832,6 +6882,9 @@ def build_plugins(config, namespace, ros2):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
     plugins = {}
+    # 驱动按注册顺序启动、逆序停止。先启动反馈，等运动卡停稳后再释放订阅。
+    if nodes._system_feedback is not None:
+        plugins["_system_feedback"] = nodes._system_feedback
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
     if enabled("joint_state"):

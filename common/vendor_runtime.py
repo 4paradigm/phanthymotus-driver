@@ -74,24 +74,6 @@ class DualDomainROS2:
             rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
             self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
-        self._robot_workers = []
-
-    def start_robot_node(self, node) -> None:
-        """Spin one robot-domain node independently of the shared executor."""
-        from rclpy.executors import SingleThreadedExecutor
-
-        executor = SingleThreadedExecutor(context=self.ctx_robot)
-        executor.add_node(node)
-
-        def spin():
-            try:
-                executor.spin()
-            except Exception as exc:
-                print(f"[ros2] {node.get_name()} executor stopped: {exc}", flush=True)
-
-        worker = threading.Thread(target=spin, name=node.get_name(), daemon=True)
-        worker.start()
-        self._robot_workers.append((executor, worker, node))
 
     def start_spin(self) -> None:
         def spin(executor, context, label):
@@ -110,11 +92,6 @@ class DualDomainROS2:
             self._threads.append(thread)
 
     def shutdown(self) -> None:
-        for executor, worker, node in reversed(self._robot_workers):
-            executor.shutdown()
-            worker.join()
-            node.destroy_node()
-        self._robot_workers.clear()
         self.executor_robot.shutdown()
         if self.executor_core is not None:
             self.executor_core.shutdown()

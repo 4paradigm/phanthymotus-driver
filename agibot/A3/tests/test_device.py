@@ -29,7 +29,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -166,10 +166,6 @@ class FakeROS2:
         self.ctx_core = object()
         self.executor_robot = FakeExecutor(context=self.ctx_robot)
         self.executor_core = FakeExecutor(context=self.ctx_core)
-        self.isolated_robot_nodes = []
-
-    def start_robot_node(self, node):
-        self.isolated_robot_nodes.append(node)
 
 
 def _install_ros_stubs():
@@ -513,9 +509,8 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
 
         bundle = DriverBundle(plugins)
-        self.assertEqual(len(bundle.plugins), 1)
-        self.assertIs(bundle.plugins[0], plugins["joints"])
-        self.assertTrue(bundle.get_all_tools())
+        self.assertEqual(bundle.plugins, list(plugins.values()))
+        self.assertEqual([card["name"] for card in bundle.get_all_tools()], ["joints"])
 
     def test_tool_names_and_types_match_driver_yaml(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -595,11 +590,44 @@ class ToolInventoryTests(unittest.TestCase):
         config = json.loads(json.dumps({**BASE_CONFIG, "plugins": FULL_PLUGINS}))
         plugins, _ = build_bundle_plugins(config, ros2=ros2)
         nodes = find_plugin(plugins, "estop").nodes
-        state_node, = ros2.isolated_robot_nodes
+        feedback = nodes._system_feedback
+        state_node = feedback.node
         state_topics = {nodes.streams[key]["robot_topic"] for key in ("estop", "battery")}
+        self.assertIs(next(iter(plugins.values())), feedback)
+        self.assertEqual(feedback.get_tools(), [])
         self.assertIs(state_node.context, ros2.ctx_robot)
         self.assertEqual({topic for topic, _ in state_node.subscriptions}, state_topics)
         self.assertTrue(state_topics.isdisjoint(dict(nodes.robot.subscriptions)))
+
+    def test_feedback_executor_shutdown_clears_cached_estop_and_destroys_node_once(self):
+        state = types.SimpleNamespace(lock=threading.RLock(), _teleop_emergency=(1, False))
+        node = Mock(context=object())
+        entered, released = threading.Event(), threading.Event()
+
+        def spin():
+            entered.set()
+            released.wait(2)
+
+        executor = Mock()
+        executor.spin.side_effect = spin
+        executor.shutdown.side_effect = released.set
+        factory = Mock(return_value=executor)
+        fake = types.ModuleType("rclpy.executors")
+        fake.SingleThreadedExecutor = factory
+        feedback = device._SystemFeedbackExecutor(state, node)
+        with patch.dict(sys.modules, {"rclpy.executors": fake}):
+            try:
+                feedback.start()
+                self.assertTrue(entered.wait(1))
+                feedback.start()
+            finally:
+                feedback.stop()
+        feedback.stop()
+        factory.assert_called_once_with(context=node.context)
+        executor.add_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+        self.assertIsNone(state._teleop_emergency)
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
         # 显式模拟模块缺失，避免构建镜像里的 ROS 包被重新导入。
@@ -926,8 +954,10 @@ class StartStopLifecycleTests(unittest.TestCase):
         # fresh transport per run so nothing was recorded outside the lifecycle calls
         plugins, transport = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        exposed = {definition["name"] for definition in tool_definitions(plugins)}
         for name, plugin in plugins.items():
-            self._assert_inert(plugin, name, nodes)
+            if name in exposed:
+                self._assert_inert(plugin, name, nodes)
         self.assertEqual(transport.calls, [], "start/stop must not issue any RPC")
 
         spatial_map = find_plugin(plugins, "spatial_map")
