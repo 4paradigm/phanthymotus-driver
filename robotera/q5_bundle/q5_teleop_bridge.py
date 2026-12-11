@@ -302,8 +302,12 @@ class TeleopForwarder:
                     identity[1] < old[1] or identity[2] < old[2]):
                 raise ValueError("old_input_generation")
             duplicate = identity == old and frame["sequence"] <= self._input_sequence
-            self._input_identity = identity
-            self._input_sequence = frame["sequence"]
+            if not duplicate:
+                # 只有真正被接受的新帧才能推进水位；乱序/重复帧不能把
+                # highest accepted sequence 降回去，否则重放较早的 N 会被
+                # 当成新帧再次转发。
+                self._input_identity = identity
+                self._input_sequence = frame["sequence"]
             return frame, duplicate
         if kind == "operation":
             candidate = canonical_instance(value["instance_id"])

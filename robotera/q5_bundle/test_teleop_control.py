@@ -236,6 +236,22 @@ def t_duplicate():
     assert "ignored" in r and len(mcp.calls) == before
 
 
+# ---- Forwarder：乱序帧不得降低 replay 水位 ----
+def t_out_of_order_does_not_lower_watermark():
+    CLOCK[0] = 1_000_000_000
+    mcp = MockMcp()
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_frame(5, CLOCK[0]))
+    before = len(mcp.calls)
+    CLOCK[0] += 33_000_000
+    r1 = fwd.handle_message(make_frame(4, CLOCK[0]))  # 乱序，必须忽略
+    assert "ignored" in r1, r1
+    CLOCK[0] += 33_000_000
+    r2 = fwd.handle_message(make_frame(5, CLOCK[0]))  # 重放 5，仍必须忽略
+    assert "ignored" in r2, r2
+    assert len(mcp.calls) == before
+
+
 # ---- Forwarder：clock 不匹配拒绝 ----
 def t_clock_mismatch():
     CLOCK[0] = 1_000_000_000
@@ -1171,6 +1187,7 @@ CASES = [
     ("shadow 首帧自动 start+calibrate", t_shadow_first),
     ("第二帧 submit", t_shadow_submit),
     ("重复序列忽略", t_duplicate),
+    ("乱序帧不降低 replay 水位", t_out_of_order_does_not_lower_watermark),
     ("clock 不匹配拒绝", t_clock_mismatch),
     ("过期帧拒绝", t_stale),
     ("live 输入不自动", t_live_waiting),
