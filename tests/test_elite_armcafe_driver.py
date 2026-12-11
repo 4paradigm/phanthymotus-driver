@@ -548,3 +548,111 @@ def test_task_play_ownership_mutual_exclusion():
     with pytest.raises(ArmPowerRequiredError):
         bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
     assert ownership.owner is None
+
+
+def test_arm_control_lifecycle_stop_stops_task_before_releasing_ownership():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    # Start task_play and verify task is PLAYING and lease is held.
+    res_play = bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert res_play["state"] == "running"
+    assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership.owner == "arm_control"
+
+    # Lifecycle stop must stop the controller task before releasing ownership.
+    res_stop = bundle.dispatch("arm_control", {"action": "stop"})
+    assert res_stop["state"] == "idle"
+    assert sdk.state["task_status"] == FakeTaskStatus.STOPPED
+    assert ownership.owner is None
+
+    # If stopProgram() fails, ownership lease must be retained and the error propagated.
+    bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+    assert ownership.owner == "arm_control"
+
+    orig_stop = arm_client._dashboard.stopProgram
+    arm_client._dashboard.stopProgram = lambda: False
+    try:
+        with pytest.raises(RuntimeError, match="stopProgram"):
+            bundle.dispatch("arm_control", {"action": "stop"})
+        assert sdk.state["task_status"] == FakeTaskStatus.PLAYING
+        assert ownership.owner == "arm_control"
+    finally:
+        arm_client._dashboard.stopProgram = orig_stop
+
+    # Once stopProgram() succeeds, stop releases the lease cleanly.
+    res_stop2 = bundle.dispatch("arm_control", {"action": "stop"})
+    assert res_stop2["state"] == "idle"
+    assert sdk.state["task_status"] == FakeTaskStatus.STOPPED
+    assert ownership.owner is None
+
+
+def test_coffee_maker_stop_preserves_active_order_and_arm_interlock():
+    allow_finish = threading.Event()
+    completed = []
+    done_ev = threading.Event()
+
+    def on_notify(aid, status, result):
+        completed.append((aid, status, result))
+        done_ev.set()
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "13900000000", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {
+                "code": 200,
+                "result": [{"makeConfigId": 1, "mcUUID": "u1", "goodsName": "拿铁", "price": 15.0}],
+            }
+        if url.endswith("/order/place/create"):
+            return {
+                "code": 200,
+                "result": {"orderCode": "ORD_STOP_1", "orderUUID": "ou1", "items": [{"otdUUID": "otd_1", "makeConfigId": 1}]},
+            }
+        if url.endswith("/order/place/otdstatus"):
+            state = "SUCCESS" if allow_finish.is_set() else "MAKING"
+            return {"code": 200, "result": {"makeState": state}}
+        return {"code": 200, "result": {}}
+
+    ownership = ArmOwnership()
+    cfg = {
+        "coffee": {"account": "u", "password": "p", "equipment_id": 81, "order_poll_interval_s": 0.02},
+        "arm": {"controller_ip": "192.168.1.200"},
+    }
+    coffee_client = CoffeeApiClient(cfg, requester=fake_requester)
+    coffee = CoffeePlugin(cfg, client=coffee_client, ownership=ownership, notify=on_notify)
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    arm = ArmPlugin(cfg, client=ArmClient(cfg, sdk=sdk), ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    bundle = DriverBundle([coffee, arm])
+
+    assert bundle.dispatch("coffee_maker", {"action": "start"})["state"] == "ready"
+    res_make = bundle.dispatch("coffee_maker", {"action": "make", "goods_name": "拿铁", "count": 1})
+    assert res_make["state"] == "running"
+    marked = marked_strings(res_make)
+    assert len(marked) == 1
+
+    # Stopping coffee_maker card pauses background state poller only; active order & interlock persist.
+    res_stop = bundle.dispatch("coffee_maker", {"action": "stop"})
+    assert res_stop["state"] == "idle"
+    time.sleep(0.08)
+
+    assert ownership.owner == "coffee_maker"
+    busy, _reason = coffee.is_machine_busy()
+    assert busy is True
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+
+    # Once the cloud order reaches SUCCESS, ACP completion fires and interlock/lease are released.
+    allow_finish.set()
+    bundle.action_response_sent(marked[0])
+    assert done_ev.wait(timeout=3.0)
+    assert completed[0][1] == "completed"
+    assert ownership.owner is None
+    assert coffee.is_machine_busy()[0] is False

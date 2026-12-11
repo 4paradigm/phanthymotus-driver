@@ -27,7 +27,7 @@
 `elite_cs_sdk` 未发布至公共 PyPI，官方 GitHub Releases 亦未附带预编译 `.whl`。`Dockerfile` 采用多阶段构建：
 
 - **默认多阶段源码编译**：在 `sdk-builder` 阶段基于固定版本（`Elite_Robots_CS_SDK@1.4.7` + `Elite_Robots_CS_SDK_Python@1.0.0`）编译出对应架构的 `elite_cs_sdk-*.whl`，仅将 `.whl` 拷入运行镜像安装并校验 `import elite_cs_sdk`，运行镜像不保留编译工具链。
-- **后续切换 COS 预编译包**：将预编译 wheel 上传至 COS 后，构建时传入 `--build-arg ELITE_CS_SDK_WHEEL_URL=<COS_URL> --build-arg ELITE_CS_SDK_WHEEL_SHA256=<SHA256>` 即可跳过源码编译直接安装。
+- **后续切换 COS 预编译包**：将预编译 wheel 上传至 COS 后，构建时同时传入 `--build-arg ELITE_CS_SDK_WHEEL_URL=<COS_URL> --build-arg ELITE_CS_SDK_WHEEL_SHA256=<SHA256>`（启用 URL 时强制校验 SHA-256，缺省校验和将直接终止构建）即可跳过源码编译直接安装。
 
 ## 运行单元测试
 

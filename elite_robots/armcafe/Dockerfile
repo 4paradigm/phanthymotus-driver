@@ -17,10 +17,12 @@ ARG ELITE_CS_SDK_PY_REF=1.0.0
 
 RUN set -eu; mkdir -p /tmp/wheels; \
     if [ -n "${ELITE_CS_SDK_WHEEL_URL}" ]; then \
-        python3 -c "import urllib.request; urllib.request.urlretrieve('${ELITE_CS_SDK_WHEEL_URL}', '/tmp/wheels/elite_cs_sdk.whl')"; \
-        if [ -n "${ELITE_CS_SDK_WHEEL_SHA256}" ]; then \
-            echo "${ELITE_CS_SDK_WHEEL_SHA256}  /tmp/wheels/elite_cs_sdk.whl" | sha256sum -c -; \
+        if [ -z "${ELITE_CS_SDK_WHEEL_SHA256}" ]; then \
+            echo "ERROR: ELITE_CS_SDK_WHEEL_SHA256 is required when ELITE_CS_SDK_WHEEL_URL is set" >&2; \
+            exit 1; \
         fi; \
+        python3 -c "import urllib.request; urllib.request.urlretrieve('${ELITE_CS_SDK_WHEEL_URL}', '/tmp/wheels/elite_cs_sdk.whl')"; \
+        echo "${ELITE_CS_SDK_WHEEL_SHA256}  /tmp/wheels/elite_cs_sdk.whl" | sha256sum -c -; \
     else \
         if [ -n "${UBUNTU_APT_MIRROR}" ]; then \
             sed -i -e "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_APT_MIRROR}|g" \

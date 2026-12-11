@@ -47,6 +47,9 @@ class CoffeePlugin:
         self._lock = threading.RLock()
         self._started = False
         self._stop_event = threading.Event()
+        # Separate event for active cloud-order workers so card-level stop() (which only
+        # pauses background state polling) never drops _active_order or the arm interlock.
+        self._order_shutdown_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._node = None
         self._publisher = None
@@ -463,7 +466,7 @@ class CoffeePlugin:
                 deadline = time.time() + timeout_s
                 try:
                     if otd_uuids:
-                        while not self._stop_event.is_set():
+                        while not self._order_shutdown_event.is_set():
                             all_done = True
                             failed_uid = None
                             for uid in otd_uuids:
@@ -495,10 +498,10 @@ class CoffeePlugin:
                                 final_status = "failed"
                                 error_msg = f"order polling timed out after {timeout_s:g}s"
                                 break
-                            self._stop_event.wait(self._order_poll_interval_s)
+                            self._order_shutdown_event.wait(self._order_poll_interval_s)
                         else:
                             final_status = "cancelled"
-                            error_msg = "driver stopped during coffee polling"
+                            error_msg = "driver shut down during coffee polling"
                 except Exception as exc:
                     final_status = "failed"
                     error_msg = str(exc)

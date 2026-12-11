@@ -799,7 +799,11 @@ class ArmPlugin:
                     if self._active_motion_cancel is not None:
                         self._active_motion_cancel.set()
             if tool_name == "arm_control":
-                self._release_task_lease()
+                with self._lock:
+                    has_task_lease = self._task_lease is not None
+                if has_task_lease:
+                    self.client.stop_task()
+                    self._release_task_lease()
             return {"state": "idle"}
 
         # Sensors
@@ -887,10 +891,8 @@ class ArmPlugin:
             if action == "task_pause":
                 return {"state": "paused", **self.client.pause_task()}
             if action == "task_stop":
-                try:
-                    res = self.client.stop_task()
-                finally:
-                    self._release_task_lease()
+                res = self.client.stop_task()
+                self._release_task_lease()
                 return {"state": "idle", **res}
             raise ValueError(f"unsupported arm_control action: {action}")
 
