@@ -46,10 +46,12 @@ class LiveExecutor:
         self.max_speed = float(cfg.get('max_joint_speed_rad_s', .3))
         self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
+        self.max_tracking = float(cfg.get('max_tracking_error_rad', .35))
         for name, value, ceiling in (('rate_hz', self.rate_hz, 30.),
                                      ('max_joint_speed_rad_s', self.max_speed, .6),
                                      ('max_head_speed_rad_s', self.head_speed, .6),
-                                     ('max_engage_jump_rad', self.max_jump, .5)):
+                                     ('max_engage_jump_rad', self.max_jump, .5),
+                                     ('max_tracking_error_rad', self.max_tracking, 1.)):
             if not math.isfinite(value) or not 0 < value <= ceiling:
                 raise ValueError(f'{name}_must_be_in_(0,{ceiling}]')
         self._lock = threading.RLock()
@@ -103,6 +105,7 @@ class LiveExecutor:
                     'published': self._published, 'refused': self._refused,
                     'leased': bool(self._leases), 'streaming': bool(self._leases) and not self._faulted,
                     'faulted': self._faulted, 'error': self._error,
+                    'max_tracking_error_rad': self.max_tracking,
                     'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
@@ -161,8 +164,12 @@ class LiveExecutor:
                 self.stop_publishing('disengaged')
                 return
             try:
-                if self._baseline is None or self._faulted:
+                if self._baseline is None:
                     raise RuntimeError('live_baseline_required_recalibrate')
+                if self._faulted:
+                    # Keep the failure that faulted this session: rewriting it on
+                    # every later tick hid the real cause in the field.
+                    raise RuntimeError('live_faulted_recalibrate:' + str(self._error))
                 self._fresh_target(preview)
                 self._require_control()
                 snapshot, q = self._snapshot()
@@ -186,9 +193,9 @@ class LiveExecutor:
                 dt = 1./self.rate_hz if self._last_mono is None else now-self._last_mono
                 if self._last_mono is not None and dt > .3:
                     raise RuntimeError('teleop_output_loop_gap_recalibrate')
-                if max(abs(a-b) for a, b in zip(q[4:18], self._last)) > self.max_jump:
+                if max(abs(a-b) for a, b in zip(q[4:18], self._last)) > self.max_tracking:
                     raise RuntimeError('arm_tracking_error_recalibrate')
-                if max(abs(a-b) for a, b in zip(q[18:20], self._last_head)) > self.max_jump:
+                if max(abs(a-b) for a, b in zip(q[18:20], self._last_head)) > self.max_tracking:
                     raise RuntimeError('head_tracking_error_recalibrate')
                 arms = self.slew(target, dt)
                 head = self.slew(head, dt, previous=self._last_head, speed=self.head_speed)
@@ -216,8 +223,9 @@ class LiveExecutor:
                 self._published += 1
                 self._error = None
             except Exception as exc:
-                self._refused += 1
-                self._error = f'{type(exc).__name__}: {exc}'
+                if not self._faulted:
+                    self._refused += 1
+                    self._error = f'{type(exc).__name__}: {exc}'
                 self._faulted = True
                 self.stop_publishing('live_output_failed')
                 raise

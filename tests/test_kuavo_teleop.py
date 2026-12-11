@@ -768,6 +768,18 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertLessEqual(abs(pitch), 25. + 1e-6)
         self.assertAlmostEqual(yaw, 30., places=3)
 
+    def test_first_failure_is_reported_after_the_session_faults(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        stale = self.preview()
+        stale["received_monotonic_ns"] = time.monotonic_ns() - 2_000_000_000
+        with self.assertRaisesRegex(RuntimeError, "teleop_target_stale"):
+            executor.tick(stale, True)
+        self.assertTrue(executor.status()["faulted"])
+        with self.assertRaisesRegex(RuntimeError, "live_faulted_recalibrate:.*teleop_target_stale"):
+            executor.tick(self.preview(), True)
+        self.assertIn("teleop_target_stale", executor.status()["error"])
+
     def test_config_rejects_legacy_sign_mapping(self):
         from kuavo_teleop.live import LiveExecutor
         with self.assertRaisesRegex(ValueError, "raw_runtime_urdf_mapping_required"):
