@@ -131,8 +131,8 @@ plugins:
     hold_repetitions: 3
   head_servo:
     enabled: true
-    dry_run: true
-    pitch_sign: 1  # Verify the physical wy/wz direction before setting dry_run: false.
+    dry_run: false
+    pitch_sign: 1  # Verify the physical axes during the first motion test.
     yaw_sign: 1
   leg_control:
     enabled: true
