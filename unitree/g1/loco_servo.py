@@ -180,6 +180,7 @@ class G1LocoServoPlugin:
         self._last_stop_ret: int | None = None
         self._last_command: dict | None = None
         self._last_twist: tuple[float, float, float] | None = None
+        self._active_motion = False
         self._fsm_problem = ""
 
     # ── bundle lifecycle (deliberately inert on boot) ────────────────────────
@@ -632,6 +633,10 @@ class G1LocoServoPlugin:
         if problem:
             with self._lock:
                 self._refused += 1
+                need_brake = self._active_motion
+                self._active_motion = False
+            if need_brake:
+                self._hold()
             return
 
         with self._sdk_lock:
@@ -646,6 +651,7 @@ class G1LocoServoPlugin:
                         self._holds += 1
                         self._last_stop_ret = ret
                         self._last_twist = (0.0, 0.0, 0.0)
+                        self._active_motion = False
                         if ret not in (0, None):
                             self._sdk_errors += 1
                 else:
@@ -654,6 +660,7 @@ class G1LocoServoPlugin:
                         self._applied += 1
                         self._last_ret = ret
                         self._last_twist = (vx, vy, wz)
+                        self._active_motion = True
                         if ret not in (0, None):
                             self._sdk_errors += 1
             except Exception as exc:
@@ -662,7 +669,12 @@ class G1LocoServoPlugin:
                 print(f"[loco_servo] SDK command failed: {exc}", flush=True)
 
     def _hold(self, *, force_live: bool = False):
+        # Always advance _epoch under _lock before waiting on _sdk_lock so any
+        # already-admitted _apply() blocked on _sdk_lock is invalidated and
+        # cannot issue SetVelocity() after a watchdog/abort/pause/posture hold.
         with self._lock:
+            self._epoch += 1
+            self._active_motion = False
             if self._dry_run and not force_live:
                 self._holds += 1
                 self._last_twist = (0.0, 0.0, 0.0)
@@ -674,6 +686,7 @@ class G1LocoServoPlugin:
                     self._holds += 1
                     self._last_stop_ret = ret
                     self._last_twist = (0.0, 0.0, 0.0)
+                    self._active_motion = False
                     if ret not in (0, None):
                         self._sdk_errors += 1
             except Exception as exc:

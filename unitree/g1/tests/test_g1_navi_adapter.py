@@ -13,6 +13,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import threading
 import time
 import types
 import unittest
@@ -370,16 +371,22 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(wz, 0.20)
         self.assertAlmostEqual(dur, 0.5)
 
-        # Non-standing FSM (1 = Damp) refuses SDK dispatch
+        # Non-standing FSM (1 = Damp) refuses SDK dispatch AND actively brakes
+        # the preceding live velocity lease once on the posture transition.
+        stops_before_fsm = client.stop_calls
         fsm["fsm_id"] = 1
         servo._on_message(self._make_cmd(102, vx=0.15, wz=0.20))
         self.assertEqual(len(client.vel_calls), 1)
+        self.assertEqual(client.stop_calls, stops_before_fsm + 1)
         self.assertGreaterEqual(servo._info()["refused"], 1)
+        # Subsequent rejected commands in the same bad posture do not spam StopMove.
+        servo._on_message(self._make_cmd(103, vx=0.15, wz=0.20))
+        self.assertEqual(client.stop_calls, stops_before_fsm + 1)
 
         # Restore standing + rotate_only zeros translation
         fsm["fsm_id"] = 500
         servo.dispatch("config", {"rotate_only": True})
-        servo._on_message(self._make_cmd(103, vx=0.15, wz=0.25))
+        servo._on_message(self._make_cmd(104, vx=0.15, wz=0.25))
         vx, vy, wz, _ = client.vel_calls[-1]
         self.assertEqual((vx, vy), (0.0, 0.0))
         self.assertAlmostEqual(wz, 0.25)
@@ -388,6 +395,73 @@ class TestG1LocoServo(unittest.TestCase):
         stops_before = client.stop_calls
         servo.dispatch("config", {"dry_run": True})
         self.assertEqual(client.stop_calls, stops_before + 1)
+
+    def test_watchdog_invalidates_queued_apply_before_sdk_lock(self):
+        """Deterministic regression test: a pre-watchdog _apply() blocked on
+        _sdk_lock must never issue SetVelocity() after watchdog StopMove()."""
+        events = []
+
+        class _OrderClient:
+            def SetVelocity(self, vx, vy, wz, duration):
+                events.append(("SetVelocity", vx, vy, wz, duration))
+                return 0
+
+            def StopMove(self):
+                events.append(("StopMove",))
+                return 0
+
+        client = _OrderClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": False, "cmd_duration_s": 0.5},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "running",
+        )
+
+        # Wrap _sdk_lock acquire via a hook so we know deterministically when
+        # _apply() has captured epoch and reached the _sdk_lock boundary.
+        apply_reached_lock = threading.Event()
+        real_lock = servo._sdk_lock
+
+        class _InstrumentedLock:
+            def __enter__(self):
+                if threading.current_thread().name == "apply_worker":
+                    apply_reached_lock.set()
+                real_lock.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                real_lock.release()
+
+        servo._sdk_lock = _InstrumentedLock()
+
+        with real_lock:
+            epoch_before = servo._epoch
+            t_apply = threading.Thread(
+                target=servo._apply,
+                args=([0.20, 0.0, 0.0, 0.0, 0.0, 0.25],),
+                name="apply_worker",
+            )
+            t_apply.start()
+            self.assertTrue(apply_reached_lock.wait(timeout=2.0))
+
+            # Fire watchdog while _sdk_lock is still held; _hold() must bump
+            # _epoch under _lock before blocking on _sdk_lock.
+            t_wd = threading.Thread(target=servo._on_watchdog, name="watchdog_worker")
+            t_wd.start()
+            deadline = time.monotonic() + 2.0
+            while servo._epoch == epoch_before and time.monotonic() < deadline:
+                time.sleep(0.002)
+            self.assertGreater(servo._epoch, epoch_before)
+
+        t_apply.join(timeout=2.0)
+        t_wd.join(timeout=2.0)
+        self.assertFalse(t_apply.is_alive())
+        self.assertFalse(t_wd.is_alive())
+        self.assertEqual(events, [("StopMove",)])
 
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()
