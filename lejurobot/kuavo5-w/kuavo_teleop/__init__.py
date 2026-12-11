@@ -166,7 +166,19 @@ class KuavoTeleopPlugin:
                     # the same resume/mode preparation. require_motion alone only
                     # checks the driver's own flags and can be stale.
                     self._executor.prepare()
-                return self._player.play(args.get("file"), speed=args.get("speed", 1.))
+                name = args.get("file")
+                if not name:
+                    # The canvas does not render this action's parameters, so a
+                    # bare play must still be usable: replay the newest file.
+                    from .teach import list_recordings
+                    complete = [r for r in list_recordings() if r.get("complete")]
+                    if len(complete) != 1:
+                        raise ValueError(
+                            "file_required: pass file, or keep exactly one complete recording")
+                    name = complete[0]["file"]
+                if not str(name).endswith(".jsonl"):
+                    name = str(name) + ".jsonl"
+                return self._player.play(name, speed=args.get("speed", 1.))
             if action == "play_stop":
                 return self._player.stop() if self._player is not None else {"state": "idle"}
             if action == "prepare":
