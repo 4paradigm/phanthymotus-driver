@@ -704,11 +704,12 @@ class HeadServoPlugin:
             sink.tick()
 
     def _safety_check(self, now: float) -> str | None:
-        if self._power_status_at is not None and (now - self._power_status_at) <= STATUS_MAX_AGE_S:
-            if self._power_status.get("is_estop") or self._power_status.get("is_remote_estop"):
-                return "head_servo blocked: emergency stop is active"
-            if self._power_status.get("is_power_on") is False:
-                return "head_servo blocked: robot power is off"
+        if self._power_status_at is None or (now - self._power_status_at) > STATUS_MAX_AGE_S:
+            return f"head_servo waiting for fresh {POWER_STATUS_TOPIC}"
+        if self._power_status.get("is_estop") or self._power_status.get("is_remote_estop"):
+            return "head_servo blocked: emergency stop is active"
+        if self._power_status.get("is_power_on") is not True:
+            return "head_servo blocked: robot power is off"
         if self._head_status_at is None or (now - self._head_status_at) > STATUS_MAX_AGE_S:
             return "head_servo waiting for fresh /head/status"
         for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW):

@@ -198,7 +198,13 @@ def test_safety_blocks_on_estop_motor_fault_or_stale_status(monkeypatch):
     plugin = _make_plugin(dry_run=False)
     plugin._cmd_pub = pub
 
-    # No status yet -> blocked.
+    # No power status yet -> blocked.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert len(published) == 0
+    assert HS.POWER_STATUS_TOPIC in plugin._last_error
+
+    # Power status ok, but no /head/status yet -> blocked.
+    plugin._on_power_status(_power_msg())
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
     assert len(published) == 0
     assert "fresh /head/status" in plugin._last_error
@@ -239,6 +245,7 @@ def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monke
     plugin._cmd_pub = pub
 
     # Trigger a transient safety block before /head/status arrives.
+    plugin._on_power_status(_power_msg())
     plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
     info = plugin._info()
     assert "error" not in info
@@ -688,3 +695,34 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
     assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud", "data/json"]
     assert plugin.dispatch("start", {})["state"] == "running"
     assert plugin.dispatch("stop", {})["state"] == "idle"
+
+
+def test_head_servo_fails_closed_when_power_status_missing_or_stale(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [200.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+
+    # Fresh /head/status, but /power/board/key_status has never arrived -> must block.
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
+    assert len(published) == 0
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
+
+    # Fresh power status arrives -> motion permitted.
+    plugin._on_power_status(_power_msg(estop=False, remote_estop=False, power_on=True))
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
+    assert len(published) == 1
+
+    # Power status goes stale while /head/status stays fresh -> must block again.
+    now[0] += HS.STATUS_MAX_AGE_S + 0.5
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.03))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.0, 0.3])
+    assert len(published) == 1
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
+    plugin.stop()
