@@ -13,11 +13,11 @@ from common.vendor_runtime import action_schema, tool
 if __package__:
     from .coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
     from .completion import AcpNotifier
-    from .ownership import ArmOwnership
+    from .ownership import ArmBusyError, ArmOwnership
 else:
     from coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
     from completion import AcpNotifier
-    from ownership import ArmOwnership
+    from ownership import ArmBusyError, ArmOwnership
 
 TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "ABORTED"}
 
@@ -470,6 +470,9 @@ class CoffeePlugin:
         lease = self.ownership.acquire("coffee_maker", reason="making coffee")
         action_id: str | None = None
         try:
+            with self._lock:
+                if self._active_order is not None:
+                    raise ArmBusyError("coffee_maker already has an active order")
             busy_info = self.client.is_busy(corp_uuid=corp_uuid, equipment_id=equipment_id)
             with self._lock:
                 self._last_busy = busy_info

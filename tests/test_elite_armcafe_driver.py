@@ -1435,3 +1435,96 @@ def test_post_acquire_coffee_busy_race_blocks_arm_motion_and_releases_lease(tmp_
         bundle.dispatch("teach", {"action": "replay", "trajectory_name": "demo", "confirm_move": True})
     assert ownership.owner is None
     arm.stop()
+
+
+def test_concurrent_coffee_make_rejected_without_overwriting_active_order():
+    create_started = threading.Event()
+    release_create = threading.Event()
+    finish_order = threading.Event()
+    create_calls = [0]
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/login") or "/login" in url:
+            return {"code": 200, "result": {"token": "tok", "corpUUID": "c1", "mobile": "139", "expire": 3600}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"makeConfigId": 1, "mcUUID": "mc-1", "goodsName": "美式", "price": 1.0}]}
+        if url.endswith("/order/place/create"):
+            create_calls[0] += 1
+            create_started.set()
+            assert release_create.wait(timeout=3.0)
+            return {
+                "code": 200,
+                "result": {
+                    "orderCode": f"ORD-{create_calls[0]}",
+                    "orderUUID": f"u-{create_calls[0]}",
+                    "items": [{"otdUUID": f"otd-{create_calls[0]}", "makeConfigId": 1}],
+                },
+            }
+        if url.endswith("/order/place/otdstatus"):
+            state = "SUCCESS" if finish_order.is_set() else "MAKING"
+            return {"code": 200, "result": {"makeState": state}}
+        return {"code": 200, "result": {}}
+
+    completions: list[tuple[str, str, dict]] = []
+    done_ev = threading.Event()
+
+    def on_notify(action_id, status, result):
+        completions.append((action_id, status, result))
+        done_ev.set()
+
+    cfg = {
+        "coffee": {
+            "account": "u",
+            "password": "p",
+            "equipment_id": 81,
+            "order_poll_interval_s": 0.02,
+            "poll_interval_s": 60.0,
+        }
+    }
+    ownership = ArmOwnership()
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=fake_requester), ownership=ownership, notify=on_notify)
+    bundle = DriverBundle([coffee])
+    payload = {"action": "make", "items": [{"makeConfigId": 1, "goodsName": "美式", "count": 1, "sum": 1.0}]}
+
+    first_result: dict = {}
+    first_err: list[Exception] = []
+
+    def run_first():
+        try:
+            first_result.update(bundle.dispatch("coffee_maker", dict(payload)))
+        except Exception as exc:
+            first_err.append(exc)
+
+    t1 = threading.Thread(target=run_first, daemon=True)
+    t1.start()
+    assert create_started.wait(timeout=3.0)
+
+    # A second concurrent make while the first is still submitting must be rejected
+    # before calling create_order or overwriting ownership/_active_order.
+    with pytest.raises(ArmBusyError, match="coffee_maker"):
+        bundle.dispatch("coffee_maker", dict(payload))
+
+    release_create.set()
+    t1.join(timeout=3.0)
+    assert not first_err
+    assert first_result["order_code"] == "ORD-1"
+    assert create_calls[0] == 1
+    coffee.response_sent(first_result["action_id"])
+
+    # A second make while the first order is actively polling must also be rejected.
+    with pytest.raises(ArmBusyError, match="coffee_maker"):
+        bundle.dispatch("coffee_maker", dict(payload))
+    assert create_calls[0] == 1
+
+    status = bundle.dispatch("coffee_maker", {"action": "status"})
+    assert status["active_order"]["order_code"] == "ORD-1"
+
+    # Once the first order finishes, ownership is cleanly released.
+    finish_order.set()
+    assert done_ev.wait(timeout=3.0)
+    assert completions[0][1] == "completed"
+    assert completions[0][2]["order_code"] == "ORD-1"
+    assert ownership.owner is None
+    coffee.stop()
