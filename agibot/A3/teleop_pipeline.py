@@ -39,7 +39,12 @@ class OfflinePipeline:
     FEEDBACK_AGE_NS = 200_000_000
     SOLVE_BUDGET_NS = 150_000_000
 
-    def __init__(self, *, clock_id, clock=time.monotonic_ns, scale=1., solver=None, trace=None):
+    LIVE_TRANSLATION_STEP_M = .04
+    LIVE_ROTATION_STEP_RAD = .25
+    LIVE_SEED_DIVERGENCE_RAD = .20
+
+    def __init__(self, *, clock_id, clock=time.monotonic_ns, scale=1., solver=None,
+                 trace=None, live_following=False):
         self.clock, self.clock_id = clock, clock_id
         self.trace = trace or TimingTrace(clock=clock)
         self.lock = threading.RLock()
@@ -51,6 +56,9 @@ class OfflinePipeline:
                                      baseline_callback=self._calibrate)
         self.feedback = self.baseline_feedback = None
         self.baseline_epoch = None
+        self.live_following = bool(live_following)
+        self.commanded_seed = None
+        self.commanded_seed_generation = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a3-offline-ik")
         self.future = self.inflight = self.pending = None
         self.closed = False
@@ -104,6 +112,8 @@ class OfflinePipeline:
         self.baseline_feedback = feedback
         # Callback executes before TeleopSession increments its mapping epoch.
         self.baseline_epoch = self.session.mapping_epoch + 1
+        self.commanded_seed = None
+        self.commanded_seed_generation = None
 
     def start(self):
         with self.lock:
@@ -207,6 +217,15 @@ class OfflinePipeline:
 
     def _call_solver(self, job):
         kwargs = {"waist": dict(zip(WAIST_NAMES, job.feedback.waist))}
+        seed = job.feedback.joints
+        if self.live_following:
+            with self.lock:
+                cmd_seed = self.commanded_seed
+                cmd_gen = self.commanded_seed_generation
+            if (cmd_seed is not None and cmd_gen == job.token.generation
+                    and max(abs(a-b) for a, b in zip(cmd_seed, job.feedback.joints))
+                        <= self.LIVE_SEED_DIVERGENCE_RAD):
+                seed = cmd_seed
         if self.worker:
             remaining = job.deadline_ns-self.clock()
             if remaining <= 0:
@@ -218,7 +237,10 @@ class OfflinePipeline:
                 "source_sequence": token.sequence, "received_ns": token.received_ns,
                 "deadline_ns": job.deadline_ns, "feedback_epoch": job.feedback.epoch,
                 "feedback_sequence": job.feedback.sequence})
-        return self.solve(job.targets, job.feedback.joints, **kwargs)
+            if self.live_following:
+                kwargs.update(translation_step_limit_m=self.LIVE_TRANSLATION_STEP_M,
+                              rotation_step_limit_rad=self.LIVE_ROTATION_STEP_RAD)
+        return self.solve(job.targets, seed, **kwargs)
 
     def prepare_worker(self):
         """Explicit recovery only; no old target is submitted during warm-up."""
@@ -312,6 +334,11 @@ class OfflinePipeline:
                     if not solved.accepted:
                         self.session.pause(solved.reason)
                         self.pending = None
+                        self.commanded_seed = None
+                        self.commanded_seed_generation = None
+                    elif self.live_following:
+                        self.commanded_seed = tuple(solved.joints)
+                        self.commanded_seed_generation = job.token.generation
             self.trace.event("candidate_decision", sequence=job.token.sequence,
                 accepted=result["accepted"], reason=result.get("reason"))
             # Deliver the completed candidate before scheduling more numerical
@@ -326,6 +353,8 @@ class OfflinePipeline:
             self.session.stop()
             self.pending = None
             self.mapping.anchor = None
+            self.commanded_seed = None
+            self.commanded_seed_generation = None
             if self.worker:
                 self.worker.interrupt()
 

@@ -180,7 +180,8 @@ class A3NumericalWorker:
                     raise ValueError("ik_worker_invalid_result")
         return IKResult(raw["accepted"], raw["reason"], joints, positions, rotations, tuple(counts), diagnostics)
 
-    def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None):
+    def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None,
+              translation_step_limit_m=None, rotation_step_limit_rad=None):
         if type(timeout_ns) is not int or not 0 < timeout_ns <= 300_000_000:
             raise ValueError("invalid_solve_budget")
         call_ns = time.monotonic_ns()
@@ -207,8 +208,13 @@ class A3NumericalWorker:
             try:
                 wire = DeadlineSocket(sock, deadline)
                 timing["send_start_ns"] = time.monotonic_ns()
-                send(wire, {"identity": tag, "deadline": deadline,
-                            "targets": targets, "seed": seed, "waist": waist})
+                payload = {"identity": tag, "deadline": deadline,
+                           "targets": targets, "seed": seed, "waist": waist}
+                if translation_step_limit_m is not None:
+                    payload["translation_step_limit_m"] = translation_step_limit_m
+                if rotation_step_limit_rad is not None:
+                    payload["rotation_step_limit_rad"] = rotation_step_limit_rad
+                send(wire, payload)
                 timing["send_end_ns"] = time.monotonic_ns()
                 reply = receive(wire)
                 timing["reply_received_ns"] = time.monotonic_ns()
@@ -269,7 +275,12 @@ def serve(sock):
             if not math.isfinite(request["deadline"]) or time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
             solve_start_ns, cpu_start_ns = time.monotonic_ns(), time.thread_time_ns()
-            solved = solver.solve_reference(request["targets"], request["seed"], waist=request["waist"])
+            solve_kwargs = {"waist": request["waist"]}
+            if "translation_step_limit_m" in request:
+                solve_kwargs["translation_step_limit_m"] = request["translation_step_limit_m"]
+            if "rotation_step_limit_rad" in request:
+                solve_kwargs["rotation_step_limit_rad"] = request["rotation_step_limit_rad"]
+            solved = solver.solve_reference(request["targets"], request["seed"], **solve_kwargs)
             solve_end_ns, cpu_end_ns = time.monotonic_ns(), time.thread_time_ns()
             if time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")

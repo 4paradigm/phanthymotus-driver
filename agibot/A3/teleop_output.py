@@ -11,6 +11,7 @@ import fcntl
 import os
 from pathlib import Path
 import secrets
+import socket
 import threading
 import time
 
@@ -45,6 +46,22 @@ def decode_emergency(msg):
         raise ValueError("emergency_schema_missing_reason")
     value["reason"] = field.enum_type.values_by_number[int(data.reason)].name
     return payload
+
+
+def verify_motion_player_stopped(host="10.42.10.12", port=56444, timeout=.5):
+    """Actively probe MDU motion_player RPC port; fail closed if listening or unreachable."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, int(port)))
+    except ConnectionRefusedError:
+        return True
+    except OSError as exc:
+        raise ValueError(f"motion_player_status_unverifiable: {exc}") from exc
+    else:
+        raise ValueError("motion_player_port_56444_still_listening")
+    finally:
+        sock.close()
 
 
 class ArmLease:

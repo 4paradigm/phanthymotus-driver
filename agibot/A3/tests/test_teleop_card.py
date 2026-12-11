@@ -499,6 +499,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card = TeleopPreviewCard(
             pipeline_factory=lambda **kw: OfflinePipeline(**kw, solver=self.kin.solve),
             bridge_factory=make_bridge,
+            motion_player_probe=lambda: True,
             clock=lambda: self.input.now,
             background=False,
             lock_path=str(Path(self.tmp.name) / "arm.lock"))
@@ -633,6 +634,57 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.pipeline.session.engaged)
         self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
         self.assertIsNone(self.card.executor.lease)
+
+    def test_live_mode_rejects_when_motion_player_port_is_still_listening(self):
+        def still_open():
+            raise ValueError("motion_player_port_56444_still_listening")
+        self.card.motion_player_probe = still_open
+        res = self.card.dispatch("start", {
+            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": True})
+        self.assertEqual(res["state"], "error")
+        self.assertIn("motion_player_port_56444_still_listening", res["error"])
+        self.assertIsNone(self.card.pipeline)
+
+    def test_live_following_uses_continuous_seed_and_wider_step_limit(self):
+        self._start_live()
+        self.assertTrue(self.card.pipeline.live_following)
+        palms = self.kin.forward(self.positions, waist={"waist_yaw_joint": 0., "waist_roll_joint": 0., "waist_pitch_joint": 0.})
+        lifted = [list(palms[0]), list(palms[1])]
+        lifted[0][0] += 0.03  # +3 cm forward
+        lifted[0][2] += 0.03  # +3 cm up
+        res = self.kin.solve_reference(
+            lifted, self.positions,
+            waist={"waist_yaw_joint": 0., "waist_roll_joint": 0., "waist_pitch_joint": 0.},
+            translation_step_limit_m=0.04, rotation_step_limit_rad=0.25)
+        self.assertTrue(res.accepted)
+        self.assertGreater(res.diagnostics["reference"]["fraction"], 0.8)
+        # Verify continuous seed does not chase small gravity droop in feedback
+        self._calibrate_and_grip(with_conditions=True)
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertIsNotNone(self.card.pipeline.commanded_seed)
+        saved_seed = self.card.pipeline.commanded_seed
+        # Simulate slight gravity droop (-0.015 rad on shoulder_pitch) in feedback
+        self.positions[0] -= 0.015
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.bridges[0].events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
+        self.card.step()
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        # Commanded seed remains locked near upright baseline rather than chasing droop
+        self.assertAlmostEqual(self.card.pipeline.commanded_seed[0], saved_seed[0], places=3)
 
 
 if __name__ == "__main__":

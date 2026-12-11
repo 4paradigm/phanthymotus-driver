@@ -173,16 +173,20 @@ class A3Kinematics:
         return IKResult(accepted, reason, tuple(values) if accepted else None,
                         tuple(positions), tuple(rotations), tuple(iterations), diagnostics)
 
-    def solve_reference(self, targets, seed, *, waist):
-        """Generate a small feasible reference, never claim the full goal reached.
+    def solve_reference(self, targets, seed, *, waist,
+                        translation_step_limit_m=.002, rotation_step_limit_rad=.02):
+        """Generate a bounded feasible reference, never claim the full goal reached.
 
         Like G1's requested-vs-executable target distinction, the full operator
         goal is retained in diagnostics. Unlike its five-DOF weighted NLP, A3
-        uses geometric continuation from measured FK with unchanged strict IK
-        residual gates. Reference advancement depends on new measured feedback,
-        not repeated calls or wall-clock gaps; this also prevents offline preview
-        from marching an unobserved virtual arm away from the physical seed.
+        uses geometric continuation from the provided seed FK with unchanged
+        strict IK residual gates.
         """
+        if (type(translation_step_limit_m) not in (int, float)
+                or not 0 < translation_step_limit_m <= .1
+                or type(rotation_step_limit_rad) not in (int, float)
+                or not 0 < rotation_step_limit_rad <= .5):
+            raise ValueError("invalid_reference_step_limit")
         q, waist = self._joints(seed), self._waist(waist)
         if not isinstance(targets, (list, tuple)) or len(targets) != 2:
             raise ValueError("dual_arm_targets_required")
@@ -204,9 +208,9 @@ class A3Kinematics:
             distance = math.sqrt(sum((a-b)**2 for a, b in zip(start[:3], goal[:3])))
             angle = angle_between(start[3:], goal[3:])
             if distance > 0:
-                fraction = min(fraction, .002/distance)
+                fraction = min(fraction, translation_step_limit_m/distance)
             if angle > 0:
-                fraction = min(fraction, .02/angle)
+                fraction = min(fraction, rotation_step_limit_rad/angle)
         # Common fraction preserves the coupled dual-arm goal direction.
         for reduction in (1., .5, .25):
             part = fraction*reduction
@@ -220,7 +224,8 @@ class A3Kinematics:
             diagnostic = dict(result.diagnostics or {})
             diagnostic["reference"] = {"fraction": part, "requested_targets": requested,
                 "reference_targets": references, "requested_goal_reached": False,
-                "translation_step_limit_m": .002, "rotation_step_limit_rad": .02}
+                "translation_step_limit_m": float(translation_step_limit_m),
+                "rotation_step_limit_rad": float(rotation_step_limit_rad)}
             if result.accepted:
                 achieved = self.forward(result.joints, waist=waist)
                 position_errors = [math.sqrt(sum((a-b)**2 for a, b in zip(p[:3], t[:3])))

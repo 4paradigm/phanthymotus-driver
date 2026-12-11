@@ -14,12 +14,13 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
-                 clock=time.monotonic_ns, background=True, lock_path=None):
+                 motion_player_probe=None, clock=time.monotonic_ns, background=True, lock_path=None):
         self.clock = clock
         self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
             "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
         self.bus_factory = bus_factory
+        self.motion_player_probe = motion_player_probe
         self.lock_path = lock_path or os.environ.get(
             "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock")
         self.background = background
@@ -139,8 +140,11 @@ class TeleopPreviewCard:
                 from .teleop_pipeline import OfflinePipeline
                 from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
                 from .teleop_bridge import PreviewBridge
-                from .teleop_output import ControlStateCache, RobotReferenceBus
+                from .teleop_output import ControlStateCache, RobotReferenceBus, verify_motion_player_stopped
+                if mode == "live":
+                    (self.motion_player_probe or verify_motion_player_stopped)()
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
+                pipeline.live_following = (mode == "live")
                 self.trace = TimingTrace(clock=self.clock)
                 pipeline.trace = self.trace
                 self._previous_step_ns = None
