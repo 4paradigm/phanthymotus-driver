@@ -412,41 +412,163 @@ class DualArmGraspCardTests(unittest.TestCase):
         card = DualArmGraspPlugin(cfg, worker or SimulatedGraspWorker(), gate or MotionGate(), notify=notify)
         return card, events, done
 
+    def test_simplified_schema_plain_language_and_debug_toggle(self):
+        card, _, _ = self._make_card()
+        tool_def = card.get_tool()
+        schema = tool_def['inputSchema']
+        action_params = schema['x-action-params']
+
+        # Exactly 6 public actions; start/stop/observe/action_status/move_joints are absent.
+        self.assertEqual(
+            {'prepare', 'pick', 'place', 'release', 'cancel', 'info'},
+            set(action_params.keys()),
+        )
+        self.assertEqual(
+            ['point_x', 'point_y', 'object_width_m', 'confirm_motion'],
+            action_params['pick']['params'],
+        )
+        self.assertEqual(
+            ['point_x', 'point_y', 'object_width_m', 'confirm_motion'],
+            action_params['pick']['required'],
+        )
+        self.assertEqual(['confirm_motion'], action_params['place']['params'])
+        self.assertEqual(['confirm_motion'], action_params['place']['required'])
+        self.assertEqual([], action_params['cancel']['params'])
+        self.assertEqual(['point_x', 'point_y'], action_params['info']['params'])
+        self.assertEqual(
+            {'action', 'point_x', 'point_y', 'object_width_m', 'confirm_motion'},
+            set(schema['properties'].keys()),
+        )
+
+        # No internal engineering jargon or LLM directives in card/action/param descriptions.
+        texts = [tool_def['description']]
+        for name, prop in schema['properties'].items():
+            if name != 'confirm_motion':
+                texts.append(prop.get('description', ''))
+        for meta in action_params.values():
+            texts.append(meta.get('description', ''))
+        joined = '\n'.join(texts)
+        for forbidden in (
+            'torso', 'skills.stop', 'rosbridge', '500 Hz', '20 Hz', 'VOP',
+            'avatar/', 'move_components_json', 'MetaClamp', 'URDF', '16UC1',
+            'holding_object_possible', 'priority',
+        ):
+            self.assertNotIn(forbidden, joined)
+
+        # debug_torso_target=true exposes target_*_m in schema and makes visual/direct optional pair.
+        dbg_card, _, _ = self._make_card(config={'debug_torso_target': True})
+        dbg_schema = dbg_card.get_tool()['inputSchema']
+        for key in ('target_x_m', 'target_y_m', 'target_z_m'):
+            self.assertIn(key, dbg_schema['properties'])
+            self.assertIn(key, dbg_schema['x-action-params']['pick']['params'])
+        self.assertEqual(
+            ['object_width_m', 'confirm_motion'],
+            dbg_schema['x-action-params']['pick']['required'],
+        )
+
+    def test_config_yaml_defaults_keep_card_disabled_and_debug_off(self):
+        from pathlib import Path
+        import yaml
+
+        cfg_path = Path(__file__).resolve().parents[1] / 'config.yaml'
+        cfg = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+        grasp_cfg = cfg['plugins']['dual_arm_grasp']
+        self.assertIs(False, grasp_cfg['enabled'])
+        self.assertIs(False, grasp_cfg['debug_torso_target'])
+        limits = GraspSafetyLimits(grasp_cfg)
+        self.assertEqual(8.0, limits.max_force_n)
+        self.assertEqual(0.08, limits.lift_height_m)
+        self.assertEqual(0.025, limits.squeeze_step_m)
+        self.assertEqual(0.04, limits.clearance_m)
+        self.assertEqual(-0.28, limits.z_min)
+        self.assertEqual('preview', limits.coordinate_space)
+        self.assertEqual('contact', limits.place_mode)
+        self.assertIsNone(limits.drop_lift_m)
+
+    def test_config_tuning_validation_rejects_out_of_bounds_at_init(self):
+        for bad_cfg in (
+            {'max_force_n': 25.0},
+            {'max_force_n': 1.0},
+            {'lift_height_m': 0.50},
+            {'squeeze_step_m': 0.05},
+            {'clearance_m': 0.20},
+            {'coordinate_space': 'invalid'},
+            {'place_mode': 'invalid'},
+            {'drop_lift_m': 0.30},
+            {'table_z_min_m': 0.50},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                with self.assertRaises(ValueError):
+                    GraspSafetyLimits(bad_cfg)
+
     def test_safety_rejections_fail_before_io_or_gate_claim(self):
+        # Default mode: direct target_*_m and config-only tuning params are rejected before I/O.
         worker, gate = Mock(), MotionGate()
         card, _, _ = self._make_card(worker, gate)
-        bad_cases = [
-            # Missing target
+        default_bad_cases = [
+            # Missing point_x/point_y
             {'confirm_motion': True, 'object_width_m': 0.30},
+            # Direct target disabled by default
+            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
+            # Point out of [-1, 1]
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 1.5, 'point_y': 0.0},
+            # Missing point_y
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0.0},
+            # Width out of bounds
+            {'confirm_motion': True, 'object_width_m': 0.02, 'point_x': 0.0, 'point_y': 0.0},
+            # Non-finite width
+            {'confirm_motion': True, 'object_width_m': float('nan'), 'point_x': 0.0, 'point_y': 0.0},
+            # Config-only parameters rejected on pick
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0.0, 'point_y': 0.0, 'max_force_n': 6.0},
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0.0, 'point_y': 0.0, 'lift_height_m': 0.05},
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0.0, 'point_y': 0.0, 'table_z_min_m': -0.10},
+            {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0.0, 'point_y': 0.0, 'coordinate_space': 'native'},
+        ]
+        for args in default_bad_cases:
+            with self.subTest(mode='default', args=args):
+                res = card.dispatch('pick', args)
+                self.assertEqual('error', res['state'])
+        # Config-only parameters also rejected on place.
+        for bad_place in (
+            {'confirm_motion': True, 'place_mode': 'release_only'},
+            {'confirm_motion': True, 'drop_lift_m': 0.05},
+        ):
+            self.assertEqual('error', card.dispatch('place', bad_place)['state'])
+
+        # Debug mode: direct torso workspace & span checks still fail closed before I/O.
+        dbg_card, _, _ = self._make_card(worker, gate, config={'debug_torso_target': True, 'clearance_m': 0.10})
+        dbg_bad_cases = [
             # Both visual and direct
             {'confirm_motion': True, 'object_width_m': 0.30, 'point_x': 0, 'point_y': 0,
              'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
             # Below table guard
             {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': -0.35},
-            # Exceeds custom tightened table_z_min_m
-            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': -0.10, 'table_z_min_m': -0.05},
             # Outside X workspace
             {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.95, 'target_y_m': 0.0, 'target_z_m': 0.0},
-            # Force above light-grasp cap (15 N)
-            {'confirm_motion': True, 'object_width_m': 0.30, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0, 'max_force_n': 25.0},
-            # Width out of bounds
-            {'confirm_motion': True, 'object_width_m': 0.02, 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
-            # Non-finite
-            {'confirm_motion': True, 'object_width_m': float('nan'), 'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': 0.0},
             # Valid centre (y=0) but width/clearance-derived pre-grasp hands at +/-0.35 exceed [-0.30, 0.30]
-            {'confirm_motion': True, 'object_width_m': 0.50, 'clearance_m': 0.10,
+            {'confirm_motion': True, 'object_width_m': 0.50,
              'target_x_m': 0.55, 'target_y_m': 0.0, 'target_z_m': -0.05},
-            # Valid off-centre target (y=0.18) but left_pre.y = 0.32 exceeds [-0.30, 0.30]
-            {'confirm_motion': True, 'object_width_m': 0.20, 'clearance_m': 0.04,
+            # Valid off-centre target (y=0.18) with clearance=0.10 -> left_pre.y = 0.38 > 0.30
+            {'confirm_motion': True, 'object_width_m': 0.20,
              'target_x_m': 0.55, 'target_y_m': 0.18, 'target_z_m': -0.05},
             # Visual pick with impossible lateral span (0.50/2 + 0.10 = 0.35 > 0.30)
-            {'confirm_motion': True, 'object_width_m': 0.50, 'clearance_m': 0.10,
-             'point_x': 0.0, 'point_y': 0.0},
+            {'confirm_motion': True, 'object_width_m': 0.50, 'point_x': 0.0, 'point_y': 0.0},
         ]
-        for args in bad_cases:
-            with self.subTest(args=args):
-                res = card.dispatch('pick', args)
+        for args in dbg_bad_cases:
+            with self.subTest(mode='debug', args=args):
+                res = dbg_card.dispatch('pick', args)
                 self.assertEqual('error', res['state'])
+        # Tightened config table_z_min_m rejects higher targets too.
+        tight_card, _, _ = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'table_z_min_m': -0.05}
+        )
+        self.assertEqual(
+            'error',
+            tight_card.dispatch('pick', {
+                'confirm_motion': True, 'object_width_m': 0.30,
+                'target_x_m': 0.5, 'target_y_m': 0.0, 'target_z_m': -0.10,
+            })['state'],
+        )
         worker.call.assert_not_called()
         self.assertIsNone(gate.owner)
 
@@ -455,13 +577,12 @@ class DualArmGraspCardTests(unittest.TestCase):
         # but with object_width_m=0.28 + clearance_m=0.04 -> right_pre.y ~ -0.34m < -0.30m.
         worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700))
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={'clearance_m': 0.04})
         res = card.dispatch('pick', {
             'confirm_motion': True,
             'point_x': 0.30,
             'point_y': 0.0,
             'object_width_m': 0.28,
-            'clearance_m': 0.04,
         })
         self.assertEqual('running', res['state'])
         self.assertTrue(done.wait(3.0))
@@ -472,32 +593,56 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertFalse(any(m in ('skills.start', 'lift.set_target') for m, _ in worker.calls))
         self.assertIsNone(gate.owner)
 
-    def test_observe_with_and_without_visual_projection(self):
+    def test_info_merges_status_telemetry_projection_and_cancel_closes_telemetry(self):
+        from canvas_lifecycle import CanvasCard
+
         worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700))
         card, _, _ = self._make_card(worker)
-        self.assertEqual('ready', card.dispatch('start', {})['state'])
-        obs1 = card.dispatch('observe', {})
-        self.assertTrue(obs1['ok'])
-        self.assertNotIn('projection', obs1)
-        obs2 = card.dispatch('observe', {'point_x': 0.0, 'point_y': 0.0})
-        self.assertTrue(obs2['ok'])
-        self.assertTrue(obs2['projection']['in_workspace'])
-        self.assertAlmostEqual(0.70, obs2['projection']['depth_m'], places=3)
+        wrapped = CanvasCard(card)
+
+        # CanvasCard start does NOT start telemetry prematurely.
+        self.assertEqual('ready', wrapped.dispatch('start', {})['state'])
+        self.assertFalse(worker.telemetry_active)
+
+        # info auto-starts telemetry and returns merged status + telemetry without projection.
+        info1 = wrapped.dispatch('info', {})
+        self.assertEqual('idle', info1['state'])
+        self.assertTrue(worker.telemetry_active)
+        self.assertTrue(info1['telemetry']['available'])
+        self.assertNotIn('projection', info1)
+        self.assertIsNone(info1['latest'])
+
+        # info with point_x/point_y includes torso_xyz and in_workspace.
+        info2 = wrapped.dispatch('info', {'point_x': 0.0, 'point_y': 0.0})
+        self.assertEqual('idle', info2['state'])
+        self.assertTrue(info2['projection']['in_workspace'])
+        self.assertEqual(3, len(info2['projection']['torso_xyz']))
+        self.assertAlmostEqual(0.70, info2['projection']['depth_m'], places=3)
+
+        # Invalid partial point_x fails before RPC.
+        self.assertEqual('error', wrapped.dispatch('info', {'point_x': 0.0})['state'])
+
+        # cancel stops telemetry even when idle.
+        cancel_res = wrapped.dispatch('cancel', {})
+        self.assertEqual('idle', cancel_res['state'])
+        self.assertFalse(worker.telemetry_active)
 
     def test_direct_pick_stops_at_light_force_and_lifts_synchronously_then_places(self):
         worker = SimulatedGraspWorker(lift_pos=0.10, force_per_squeeze_step=4.5, lift_load_fz=8.0)
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={
+            'debug_torso_target': True,
+            'max_force_n': 8.0,
+            'lift_height_m': 0.08,
+            'squeeze_step_m': 0.015,
+            'clearance_m': 0.04,
+        })
         res = card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.32,
-            'max_force_n': 8.0,
-            'lift_height_m': 0.08,
-            'squeeze_step_m': 0.015,
-            'clearance_m': 0.04,
         })
         self.assertEqual('running', res['state'])
         self.assertTrue(done.wait(3.0))
@@ -512,6 +657,12 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertEqual('loaded', out['payload_state'])
         self.assertIsNone(gate.owner)
 
+        # info reports latest completed pick and holding_object_possible=True.
+        after_pick = card.dispatch('info', {})
+        self.assertEqual('idle', after_pick['state'])
+        self.assertEqual('pick', after_pick['latest']['action'])
+        self.assertTrue(after_pick['holding_object_possible'])
+
         # Verify synchronized dual-arm move_components_json (mode=3, 12-element torso delta).
         skill_starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
         dual_moves = [i for i in skill_starts if i['actionId'] == 'move_components_json']
@@ -520,7 +671,7 @@ class DualArmGraspCardTests(unittest.TestCase):
         self.assertEqual(3, dual_moves[0]['args']['mode'])
         self.assertEqual(12, len(dual_moves[0]['args']['delta']))
 
-        # Now place back down: should lower torso by 0.08 m and run contact place action.
+        # Now place back down (no args): auto-lowers torso by 0.08 m and runs contact place action.
         done.clear()
         res_place = card.dispatch('place', {'confirm_motion': True})
         self.assertEqual('running', res_place['state'])
@@ -535,14 +686,12 @@ class DualArmGraspCardTests(unittest.TestCase):
 
     def test_visual_pick_deprojects_depth_and_executes(self):
         worker = SimulatedGraspWorker(depth_frame=_make_depth_frame(depth_mm=700), force_per_squeeze_step=8.5)
-        card, events, done = self._make_card(worker)
+        card, events, done = self._make_card(worker, config={'max_force_n': 8.0, 'lift_height_m': 0.05})
         res = card.dispatch('pick', {
             'confirm_motion': True,
             'point_x': 0.0,
             'point_y': 0.0,
             'object_width_m': 0.30,
-            'max_force_n': 8.0,
-            'lift_height_m': 0.05,
         })
         self.assertEqual('running', res['state'])
         self.assertTrue(done.wait(3.0))
@@ -555,7 +704,7 @@ class DualArmGraspCardTests(unittest.TestCase):
         # Single squeeze step spikes past 25 N collision abort threshold.
         worker = SimulatedGraspWorker(force_per_squeeze_step=30.0)
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.52,
@@ -574,11 +723,11 @@ class DualArmGraspCardTests(unittest.TestCase):
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 
-    def test_mid_pick_cancel_stops_skill_and_marks_recovery(self):
+    def test_mid_pick_cancel_stops_skill_closes_telemetry_and_marks_recovery(self):
         unblock = threading.Event()
         worker = SimulatedGraspWorker(block_skill_event=unblock)
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
@@ -591,8 +740,10 @@ class DualArmGraspCardTests(unittest.TestCase):
         while not worker.skills and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertTrue(worker.skills)
+        self.assertTrue(worker.telemetry_active)
         cancel_res = card.dispatch('cancel', {})
         self.assertEqual('cancelling', cancel_res['state'])
+        self.assertFalse(worker.telemetry_active)
         self.assertTrue(done.wait(3.0))
         _, status, out, _ = events[-1]
         self.assertEqual('cancelled', status)
@@ -638,7 +789,7 @@ class DualArmGraspCardTests(unittest.TestCase):
 
         worker.call = flaky_call
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
@@ -680,14 +831,15 @@ class DualArmGraspCardTests(unittest.TestCase):
 
         worker.call = flaky_lift_call
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'lift_height_m': 0.08}
+        )
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'lift_height_m': 0.08,
         })
         self.assertTrue(lift_started.wait(2.0))
 
@@ -717,7 +869,7 @@ class DualArmGraspCardTests(unittest.TestCase):
             with self.subTest(left_frame=left_frame, right_frame=right_frame):
                 worker = SimulatedGraspWorker(left_frame_id=left_frame, right_frame_id=right_frame)
                 gate = MotionGate()
-                card, events, done = self._make_card(worker, gate)
+                card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
                 res = card.dispatch('pick', {
                     'confirm_motion': True,
                     'target_x_m': 0.55,
@@ -741,15 +893,15 @@ class DualArmGraspCardTests(unittest.TestCase):
             in_flight_squeeze_force_on_poll=(2, 9.5, 20),
         )
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'max_force_n': 8.0, 'lift_height_m': 0.05}
+        )
         res = card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'max_force_n': 8.0,
-            'lift_height_m': 0.05,
         })
         self.assertEqual('running', res['state'])
         self.assertTrue(done.wait(3.0))
@@ -771,14 +923,15 @@ class DualArmGraspCardTests(unittest.TestCase):
             in_flight_squeeze_force_on_poll=(2, 28.0, 20),
         )
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'max_force_n': 8.0}
+        )
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'max_force_n': 8.0,
         })
         self.assertTrue(done.wait(3.0))
         _, status, out, _ = events[-1]
@@ -796,15 +949,15 @@ class DualArmGraspCardTests(unittest.TestCase):
         # Object absent or zero force reading: squeeze travel exhausts with peak_fy == 0 < 8 N.
         worker = SimulatedGraspWorker(lift_pos=0.10, force_per_squeeze_step=0.0)
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'max_force_n': 8.0, 'lift_height_m': 0.08}
+        )
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'max_force_n': 8.0,
-            'lift_height_m': 0.08,
         })
         self.assertTrue(done.wait(3.0))
         _, status, out, _ = events[-1]
@@ -831,7 +984,7 @@ class DualArmGraspCardTests(unittest.TestCase):
 
         worker.call = spike_on_approach
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
@@ -861,7 +1014,7 @@ class DualArmGraspCardTests(unittest.TestCase):
             with self.subTest(left_ft=left_ft, right_ft=right_ft):
                 worker = SimulatedGraspWorker(initial_left_ft=left_ft, initial_right_ft=right_ft)
                 gate = MotionGate()
-                card, events, done = self._make_card(worker, gate)
+                card, events, done = self._make_card(worker, gate, config={'debug_torso_target': True})
                 res = card.dispatch('pick', {
                     'confirm_motion': True,
                     'target_x_m': 0.55,
@@ -886,15 +1039,15 @@ class DualArmGraspCardTests(unittest.TestCase):
             force_per_squeeze_step=9.0,
         )
         gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
+        card, events, done = self._make_card(
+            worker, gate, config={'debug_torso_target': True, 'max_force_n': 8.0, 'lift_height_m': 0.08}
+        )
         card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'max_force_n': 8.0,
-            'lift_height_m': 0.08,
         })
         self.assertTrue(done.wait(3.0))
         _, status, out, _ = events[-1]
@@ -905,26 +1058,30 @@ class DualArmGraspCardTests(unittest.TestCase):
         card.dispatch('cancel', {})
         self.assertIsNone(gate.owner)
 
-    def test_plugin_contract_prefix_start_and_unknown_action_returns_none(self):
+    def test_plugin_contract_prefix_start_and_removed_actions_return_none(self):
         card, _, _ = self._make_card()
         self.assertEqual('dual_arm_grasp', DualArmGraspPlugin.PREFIX)
         self.assertEqual(DualArmGraspPlugin.PREFIX, DualArmGraspPlugin.NAME)
         self.assertEqual({'state': 'ready'}, card.start())
-        self.assertIsNone(card.dispatch('unknown_action', {}))
+        for removed in ('observe', 'action_status', 'move_joints', 'unknown_action'):
+            self.assertIsNone(card.dispatch(removed, {}))
 
     def test_allow_empty_eef_frame_id_accepts_empty_but_still_rejects_mismatched_or_missing(self):
         # Verified Y1 firmware emits header.frame_id="" for X_TorsoEE poses.
         worker_ok = SimulatedGraspWorker(
             lift_pos=0.10, force_per_squeeze_step=9.0, left_frame_id='', right_frame_id=''
         )
-        card, events, done = self._make_card(worker_ok, config={'allow_empty_eef_frame_id': True})
+        card, events, done = self._make_card(worker_ok, config={
+            'allow_empty_eef_frame_id': True,
+            'debug_torso_target': True,
+            'lift_height_m': 0.05,
+        })
         res = card.dispatch('pick', {
             'confirm_motion': True,
             'target_x_m': 0.55,
             'target_y_m': 0.0,
             'target_z_m': -0.05,
             'object_width_m': 0.30,
-            'lift_height_m': 0.05,
         })
         self.assertEqual('running', res['state'])
         self.assertTrue(done.wait(3.0))
@@ -936,7 +1093,7 @@ class DualArmGraspCardTests(unittest.TestCase):
                 worker_bad = SimulatedGraspWorker(left_frame_id=left_frame, right_frame_id=right_frame)
                 gate = MotionGate()
                 card_bad, ev_bad, done_bad = self._make_card(
-                    worker_bad, gate, config={'allow_empty_eef_frame_id': True}
+                    worker_bad, gate, config={'allow_empty_eef_frame_id': True, 'debug_torso_target': True}
                 )
                 card_bad.dispatch('pick', {
                     'confirm_motion': True,
@@ -950,46 +1107,6 @@ class DualArmGraspCardTests(unittest.TestCase):
                 self.assertIn('eef_frame_mismatch', ev_bad[-1][2]['error'])
                 self.assertEqual('no_motion', ev_bad[-1][2]['physical_outcome'])
                 self.assertIsNone(gate.owner)
-
-    def test_move_joints_validates_urdf_limits_and_executes_move_components_json(self):
-        worker = SimulatedGraspWorker()
-        gate = MotionGate()
-        card, events, done = self._make_card(worker, gate)
-
-        # Bad arm, wrong length, out-of-URDF-limit shoulder_roll (+0.5 > +0.0698), non-finite, bad duration.
-        for bad in (
-            {'confirm_motion': True, 'arm': 'torso', 'joint_angles': [0.0] * 7},
-            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0] * 6},
-            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]},
-            {'confirm_motion': True, 'arm': 'dual', 'joint_angles': [0.0] * 13},
-            {'confirm_motion': True, 'arm': 'left', 'joint_angles': [0.0] * 7, 'duration_s': 0.1},
-        ):
-            with self.subTest(bad=bad):
-                res = card.dispatch('move_joints', bad)
-                self.assertEqual('error', res['state'])
-        self.assertEqual([], worker.calls)
-        self.assertIsNone(gate.owner)
-
-        # Valid 14-joint dual-arm move_joints dispatches move_components_json mode=1.
-        target14 = [0.0, -0.5, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, -1.0, 0.0, 0.0, 0.0]
-        res = card.dispatch('move_joints', {
-            'confirm_motion': True,
-            'arm': 'dual',
-            'joint_angles': target14,
-            'duration_s': 2.5,
-        })
-        self.assertEqual('running', res['state'])
-        self.assertTrue(done.wait(3.0))
-        _, status, out, _ = events[-1]
-        self.assertEqual('completed', status)
-        self.assertEqual('dual', out['arm'])
-        starts = [p['instruction'] for m, p in worker.calls if m == 'skills.start']
-        self.assertEqual('move_components_json', starts[0]['actionId'])
-        self.assertEqual(['left_arm', 'right_arm'], starts[0]['args']['component_names'])
-        self.assertEqual(1, starts[0]['args']['mode'])
-        self.assertEqual([target14], starts[0]['args']['goals'])
-        self.assertEqual([2.5], starts[0]['args']['durations'])
-        self.assertIsNone(gate.owner)
 
     def test_native_skills_cleans_up_terminal_workflow_once(self):
         from native_skills import NativeSkills

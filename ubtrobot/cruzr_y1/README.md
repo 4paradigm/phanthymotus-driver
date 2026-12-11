@@ -43,13 +43,14 @@
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
-### dual_arm_grasp — 双臂被动夹爪轻力抓取与关节控制（零改动运控板）
+### dual_arm_grasp — 双臂被动夹爪轻力抓取（零改动运控板）
 
-面向 Y1 当前无源平行四连杆被动夹爪（`dual regular clamp`）的轻力抓取与双臂关节控制卡，运动动作（`prepare`、`pick`、`place`、`release`、`move_joints`）须显式传 `confirm_motion=true`，并与 `arm_gesture`/`lifting`/`base_drive`/`controlled_spatial` 共用 `MotionGate`。
+面向 Y1 当前无源平行四连杆被动夹爪（`dual regular clamp`）的轻力抓取卡，对外仅暴露 6 个动作：`prepare`（准备）、`pick`（抓取，必填 `point_x`/`point_y`/`object_width_m`）、`place`（放下，无额外参数，自动使用最近一次 `pick` 抬升高度）、`release`（松手）、`cancel`（停止任务并关闭遥测订阅）、`info`（合并状态查询与视觉反投影，返回双手位姿/受力、任务阶段与最近终态；传入 `point_x`/`point_y` 时附带 `torso` 坐标与 `in_workspace`）。运动动作（`prepare`、`pick`、`place`、`release`）须显式传平台统一的 `confirm_motion=true`，并与 `arm_gesture`/`lifting`/`base_drive`/`controlled_spatial` 共用 `MotionGate`。
 
-- **方案 1 后端（`factory_primitives_v1`，默认）**：零改动运控板，复用原厂内置 `move_components_json`（`mode=3` + `delta` 实现双臂 `torso` 系同步相对位姿移动、`mode=1` + `goals` 实现左 7 / 右 7 / 双臂 14 关节目标角度控制）、`avatar/clamp_avatar_ready`、躯干升降 `lifting` 同步抬升，以及 `avatar/put_bin_down_with_contact_detection`（10 N 接触检测落物 + 下压卸四连杆 + 外翻 30° 脱出 L 型托舌）。后端经 `GraspBackend` 解耦，后续可切换其他后端而不变更卡片接口。
-- **遥测、坐标系校验与视觉反投影**：`start` / `observe` 经原厂 rosbridge 只读订阅 `/mc/manipulation/{left,right}_eef_calibrated/PoseStamped`、`/mc/ft_states/{L,R}_hand_ft` 与 `/mc/manipulation/payload_state`；已在实机运控板日志（`InitDefaultXTorsoEEPubWriters`）核实 `*_eef_calibrated` 为 `X_TorsoEE`（`torso` 系）且原厂未填 `frame_id` 字符串，驱动通过配置 `allow_empty_eef_frame_id: true` 仅放行已验证的空 `frame_id`，任何非空不匹配坐标系或缺失 header 仍直接 fail-closed 拒绝；`pick` 支持直接传 `torso` 坐标或传头部相机归一化坐标 `(point_x, point_y)`（自动处理 640×480 预览补边、16UC1 中值滤波及标定 `head_camera -> torso` 外参）。
-- **轮询力监测与验证边界**：`pick` 启动前及夹紧前重新去皮时均校验腕部估计力绝对幅值，若已有外力达到碰撞阈值（`25 N`）则直接 fail-closed 拒绝运动；运动期间按约 20 Hz 轮询腕部估计力，当相对去皮增力达到轻力阈值（默认 `8 N`、上限 `15 N`）或绝对力/增力任一达到碰撞阈值（`25 N`）时立即向在途原厂技能下发 `skills.stop`；该机制属于软件轮询监测而非板端 500 Hz 实时硬件限力，停机前仍可能存在单周期响应延迟。桌面防撞下限 `table_z_min_m=-0.28 m`；`move_joints` 按本机 URDF 限位逐关节校验。本卡当前尚未完成完整实物抓取验收，因此在仓库默认 `config.yaml` 中保持关闭（`enabled: false`）且未在 `driver.yaml` 对外发布。
+- **方案 1 后端（`factory_primitives_v1`，默认）**：零改动运控板，复用原厂内置 `move_components_json`（`mode=3` + 12 维 `delta` 实现双臂 `torso` 系同步相对位姿移动）、`avatar/clamp_avatar_ready`、躯干升降 `lifting` 同步抬升，以及 `avatar/put_bin_down_with_contact_detection`（10 N 接触检测落物 + 下压卸四连杆 + 外翻 30° 脱出 L 型托舌）。后端经 `GraspBackend` 解耦，后续可切换其他后端而不变更卡片接口。
+- **遥测、坐标系校验与按需启停**：画布 `CanvasCard` 生命周期内部 `start` 仅就绪不提前拉流，遥测由 `info`/`pick` 按需经原厂 rosbridge 只读订阅 `/mc/manipulation/{left,right}_eef_calibrated/PoseStamped`、`/mc/ft_states/{L,R}_hand_ft` 与 `/mc/manipulation/payload_state`，并由 `cancel`（及画布关闭 `stop`）统一关闭订阅。已在实机运控板日志（`InitDefaultXTorsoEEPubWriters`）核实 `*_eef_calibrated` 为 `X_TorsoEE`（`torso` 系）且原厂未填 `frame_id` 字符串，驱动通过 `config.yaml` 中 `allow_empty_eef_frame_id: true` 仅放行已验证的空 `frame_id`，任何非空不匹配坐标系或缺失 header 仍直接 fail-closed 拒绝；视觉反投影自动处理 640×480 预览补边、16UC1 中值滤波及标定 `head_camera -> torso` 外参。
+- **工程调参项与调试入口（配置化）**：`max_force_n`（默认 `8.0 N`，首抓建议调至 `5.0~6.0 N`，硬上限 `max_force_cap_n=15.0 N`）、`lift_height_m`（默认 `0.08 m`，上限 `0.20 m`）、`squeeze_step_m`（默认 `0.025 m`）、`clearance_m`（默认 `0.04 m`）、`table_z_min_m`（默认 `-0.28 m`）、`coordinate_space`（`preview`/`native`）、`place_mode`（`contact`/`release_only`）与 `drop_lift_m`（默认 `null`，自动复用最近一次 `pick` 抬升高度）均收拢到 `config.yaml` 的 `plugins.dual_arm_grasp` 配置段并在初始化时校验上下限，不再暴露到 MCP schema。工程联调如需直接传 `torso` 坐标（`target_x_m`/`target_y_m`/`target_z_m`），可在 `config.yaml` 显式开启 `debug_torso_target: true`（默认 `false`）。
+- **轮询力监测与验证边界**：`pick` 启动前及夹紧前重新去皮时均校验腕部估计力绝对幅值，若已有外力达到碰撞阈值（`collision_abort_n=25 N`）则直接 fail-closed 拒绝运动；运动期间按约 20 Hz 轮询腕部估计力，当相对去皮增力达到轻力阈值或绝对力/增力任一达到碰撞阈值时立即向在途原厂技能下发 `skills.stop`；该机制属于软件轮询监测而非板端 500 Hz 实时硬件限力，停机前仍可能存在单周期响应延迟。本卡当前尚未完成完整实物抓取验收，因此在仓库默认 `config.yaml` 中保持关闭（`enabled: false`）且未在 `driver.yaml` 对外发布。
 
 ### lifting — 与 Panther 参数一致
 

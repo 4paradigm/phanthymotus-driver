@@ -4,27 +4,24 @@ Plan 1 backend (`factory_primitives_v1`) runs strictly on the external Jetson
 with zero modifications to the robot's motion board:
   - Reads calibrated 50 Hz left/right clamp poses and estimated wrist wrenches
     from the existing motion-board rosbridge (`factory_ros.py`).
-  - Optionally deprojects a head RGB-D depth pixel into the torso frame using
-    the unit's calibrated `head_camera -> torso` extrinsics.
-  - Orchestrates factory `Motion` skills (`avatar/clamp_avatar_ready`,
-    `avatar/grip_left_down_json`, `avatar/grip_right_down_json` with nested
-    `trajPoint.RELATIVE`, and `avatar/put_bin_down_with_contact_detection`)
-    plus synchronous torso `lifting` (`joint-torso-lift`) so both clamped hands
-    lift together without tilting the object.
+  - Deprojects a head RGB-D depth pixel into the torso frame using the unit's
+    calibrated `head_camera -> torso` extrinsics (with optional debug torso XYZ
+    input gated behind `debug_torso_target: true` in `config.yaml`).
+  - Orchestrates installed factory `Motion` skills (`avatar/clamp_avatar_ready`,
+    `move_components_json` mode=3 for synchronized dual-arm torso-frame motion,
+    and `avatar/put_bin_down_with_contact_detection`) plus synchronous torso
+    `lifting` (`joint-torso-lift`) so both clamped hands lift together.
 
 The `GraspBackend` abstraction keeps the public card schema, vision geometry,
-safety bounds, and ACP lifecycle independent of the execution primitives so a
-future custom MetaClamp backend can be plugged in without breaking callers.
+safety bounds, and ACP lifecycle independent of the execution primitives.
 """
 from __future__ import annotations
 
 import base64
-import json
 import math
 import struct
 import threading
 import time
-import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
@@ -47,64 +44,6 @@ DEFAULT_WORKSPACE = {
     'z_min_m': -0.28,
     'z_max_m': 0.20,
 }
-
-LEFT_ARM_JOINTS = (
-    'L_shoulder_pitch_joint',
-    'L_shoulder_roll_joint',
-    'L_shoulder_yaw_joint',
-    'L_elbow_roll_joint',
-    'L_elbow_yaw_joint',
-    'L_wrist_roll_joint',
-    'L_wrist_pitch_joint',
-)
-RIGHT_ARM_JOINTS = (
-    'R_shoulder_pitch_joint',
-    'R_shoulder_roll_joint',
-    'R_shoulder_yaw_joint',
-    'R_elbow_roll_joint',
-    'R_elbow_yaw_joint',
-    'R_wrist_roll_joint',
-    'R_wrist_pitch_joint',
-)
-# Verified revolute limits from installed resource/cruzr_y1.urdf (radians).
-DEFAULT_ARM_JOINT_LIMITS = {
-    'L_shoulder_pitch_joint': (-2.8798, 2.8798),
-    'L_shoulder_roll_joint': (-2.9147, 0.0698),
-    'L_shoulder_yaw_joint': (-2.4784, 3.002),
-    'L_elbow_roll_joint': (-1.9722, 1.2392),
-    'L_elbow_yaw_joint': (-2.2951, 2.2951),
-    'L_wrist_roll_joint': (-0.9948, 0.9948),
-    'L_wrist_pitch_joint': (-1.4661, 1.4661),
-    'R_shoulder_pitch_joint': (-2.8798, 2.8798),
-    'R_shoulder_roll_joint': (-2.9147, 0.0698),
-    'R_shoulder_yaw_joint': (-3.002, 2.4784),
-    'R_elbow_roll_joint': (-1.9722, 1.2392),
-    'R_elbow_yaw_joint': (-2.2951, 2.2951),
-    'R_wrist_roll_joint': (-0.9948, 0.9948),
-    'R_wrist_pitch_joint': (-1.4661, 1.4661),
-}
-
-
-def _parse_arm_joint_limits(urdf_source):
-    limits = dict(DEFAULT_ARM_JOINT_LIMITS)
-    if not urdf_source:
-        return limits
-    try:
-        root = ET.fromstring(urdf_source)
-        for joint in root.findall('.//joint'):
-            name = joint.attrib.get('name')
-            if name not in limits:
-                continue
-            lim = joint.find('limit')
-            if lim is None:
-                continue
-            lo = float(lim.attrib['lower'])
-            hi = float(lim.attrib['upper'])
-            if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
-                limits[name] = (lo, hi)
-    except Exception:
-        pass
-    return limits
 
 TERMINAL_SKILL_STATES = ('succeeded', 'failed', 'stopped')
 
@@ -335,20 +274,48 @@ class GraspSafetyLimits:
         if not 0.02 <= self.min_width_m < self.max_width_m <= 0.65:
             raise ValueError('invalid_object_width_bounds')
 
-        self.default_force_n = _require_finite(cfg.get('default_max_force_n', 8.0), 'default_max_force_n')
         self.max_force_cap_n = _require_finite(cfg.get('max_force_cap_n', 15.0), 'max_force_cap_n')
+        raw_force = cfg['max_force_n'] if 'max_force_n' in cfg else cfg.get('default_max_force_n', 8.0)
+        self.max_force_n = _require_finite(raw_force, 'max_force_n')
+        self.default_force_n = self.max_force_n
         self.collision_abort_n = _require_finite(cfg.get('collision_abort_n', 25.0), 'collision_abort_n')
-        if not 2.0 <= self.default_force_n <= self.max_force_cap_n <= 20.0:
+        if not 2.0 <= self.max_force_n <= self.max_force_cap_n <= 20.0:
             raise ValueError('invalid_grasp_force_limits')
         if self.collision_abort_n <= self.max_force_cap_n:
             raise ValueError('collision_abort_must_exceed_max_force_cap')
 
-        self.default_lift_m = _require_finite(cfg.get('default_lift_height_m', 0.08), 'default_lift_height_m')
         self.max_lift_m = _require_finite(cfg.get('max_lift_height_m', 0.20), 'max_lift_height_m')
-        self.default_step_m = _require_finite(cfg.get('default_squeeze_step_m', 0.025), 'default_squeeze_step_m')
-        self.default_clearance_m = _require_finite(cfg.get('default_clearance_m', 0.04), 'default_clearance_m')
+        raw_lift = cfg['lift_height_m'] if 'lift_height_m' in cfg else cfg.get('default_lift_height_m', 0.08)
+        self.lift_height_m = _require_finite(raw_lift, 'lift_height_m')
+        self.default_lift_m = self.lift_height_m
+        if not 0.0 <= self.lift_height_m <= self.max_lift_m:
+            raise ValueError(f'lift_height_out_of_range: {self.lift_height_m} not in [0.0, {self.max_lift_m}]')
+
+        raw_step = cfg['squeeze_step_m'] if 'squeeze_step_m' in cfg else cfg.get('default_squeeze_step_m', 0.025)
+        self.squeeze_step_m = _require_finite(raw_step, 'squeeze_step_m')
+        self.default_step_m = self.squeeze_step_m
+        if not 0.005 <= self.squeeze_step_m <= 0.03:
+            raise ValueError(f'squeeze_step_out_of_range: {self.squeeze_step_m} not in [0.005, 0.03]')
+
+        raw_clearance = cfg['clearance_m'] if 'clearance_m' in cfg else cfg.get('default_clearance_m', 0.04)
+        self.clearance_m = _require_finite(raw_clearance, 'clearance_m')
+        self.default_clearance_m = self.clearance_m
+        if not 0.015 <= self.clearance_m <= 0.10:
+            raise ValueError(f'clearance_out_of_range: {self.clearance_m} not in [0.015, 0.10]')
+
+        self.coordinate_space = str(cfg.get('coordinate_space') or 'preview')
+        if self.coordinate_space not in ('preview', 'native'):
+            raise ValueError('invalid_coordinate_space')
+
+        self.place_mode = str(cfg.get('place_mode') or 'contact')
+        if self.place_mode not in ('contact', 'release_only'):
+            raise ValueError('invalid_place_mode')
+
+        self.drop_lift_m = _optional_finite(cfg, 'drop_lift_m', None)
+        if self.drop_lift_m is not None and not 0.0 <= self.drop_lift_m <= self.max_lift_m:
+            raise ValueError(f'drop_lift_out_of_range: {self.drop_lift_m} not in [0.0, {self.max_lift_m}]')
+
         self.max_single_move_m = _require_finite(cfg.get('max_single_move_m', 0.35), 'max_single_move_m')
-        self.arm_joint_limits = _parse_arm_joint_limits(urdf)
 
         self.lift_low = self.lift_high = None
         self.lift_limit_error = ''
@@ -411,29 +378,6 @@ class GraspSafetyLimits:
             )
         return target
 
-    def validate_arm_joints(self, arm, angles, duration_s):
-        if arm == 'left':
-            names = LEFT_ARM_JOINTS
-        elif arm == 'right':
-            names = RIGHT_ARM_JOINTS
-        elif arm == 'dual':
-            names = LEFT_ARM_JOINTS + RIGHT_ARM_JOINTS
-        else:
-            raise ValueError('invalid_arm_selection: expected left, right, or dual')
-        if not isinstance(angles, (list, tuple)) or len(angles) != len(names):
-            raise ValueError(f'joint_angles_length_mismatch: expected {len(names)} for {arm}')
-        validated = []
-        for name, raw in zip(names, angles):
-            val = _require_finite(raw, name)
-            lo, hi = self.arm_joint_limits[name]
-            if not lo <= val <= hi:
-                raise ValueError(f'joint_angle_out_of_limits: {name}={val:.4f} not in [{lo}, {hi}]')
-            validated.append(val)
-        dur = _require_finite(duration_s, 'duration_s')
-        if not 0.5 <= dur <= 15.0:
-            raise ValueError(f'duration_s_out_of_range: {dur} not in [0.5, 15.0]')
-        return validated, dur
-
     def as_dict(self):
         return {
             'workspace_torso_m': {
@@ -442,9 +386,15 @@ class GraspSafetyLimits:
                 'z': [self.z_min, self.z_max],
             },
             'object_width_m': [self.min_width_m, self.max_width_m],
+            'max_force_n': self.max_force_n,
             'max_force_cap_n': self.max_force_cap_n,
             'collision_abort_n': self.collision_abort_n,
+            'lift_height_m': self.lift_height_m,
             'max_lift_height_m': self.max_lift_m,
+            'squeeze_step_m': self.squeeze_step_m,
+            'clearance_m': self.clearance_m,
+            'coordinate_space': self.coordinate_space,
+            'place_mode': self.place_mode,
             'lift_limits_m': [self.lift_low, self.lift_high],
         }
 
@@ -476,9 +426,6 @@ class GraspBackend:
     def move_dual_hands_relative(
         self, left_dxyz, left_drpy, right_dxyz, right_drpy, prefix, cancel_event, *, duration_s=None, on_poll=None
     ):
-        raise NotImplementedError
-
-    def move_arm_joints(self, arm, joint_angles, duration_s, prefix, cancel_event):
         raise NotImplementedError
 
     def lift_torso_by(self, delta_m, cancel_event):
@@ -625,19 +572,6 @@ class FactoryPrimitiveBackend(GraspBackend):
             self._next_id(prefix, 'move_dual'), self.MOVE_COMPONENTS_ACTION, args, cancel_event, on_poll=on_poll
         )
 
-    def move_arm_joints(self, arm, joint_angles, duration_s, prefix, cancel_event):
-        validated, dur = self.limits.validate_arm_joints(arm, joint_angles, duration_s)
-        components = ['left_arm'] if arm == 'left' else ['right_arm'] if arm == 'right' else ['left_arm', 'right_arm']
-        args = {
-            'component_names': components,
-            'mode': 1,
-            'goals': [validated],
-            'durations': [dur],
-        }
-        return self._run_motion_skill(
-            self._next_id(prefix, f'joints_{arm}'), self.MOVE_COMPONENTS_ACTION, args, cancel_event
-        )
-
     def lift_torso_by(self, delta_m, cancel_event):
         if abs(delta_m) < 1e-4:
             status = self.worker.call('lift.status')
@@ -718,12 +652,21 @@ class DualArmGraspPlugin:
 
     PREFIX = 'dual_arm_grasp'
     NAME = PREFIX
-    MOTION_ACTIONS = ('prepare', 'pick', 'place', 'release', 'move_joints')
+    MOTION_ACTIONS = ('prepare', 'pick', 'place', 'release')
+    CONFIG_ONLY_PARAMS = (
+        'max_force_n',
+        'lift_height_m',
+        'squeeze_step_m',
+        'clearance_m',
+        'table_z_min_m',
+        'coordinate_space',
+        'place_mode',
+        'drop_lift_m',
+    )
     DESCRIPTION = (
-        'Y1 双臂被动夹爪轻力抓取与关节控制卡（零改动运控板：复用原厂 move_components_json 双手同步控制 + '
-        'avatar/clamp_avatar_ready + 躯干升降同步抬升 + 原厂接触检测落物）。'
-        '支持双手同步预接近/轻力夹紧/外翻脱舌，以及左臂 7 / 右臂 7 / 双臂 14 关节目标角度控制；'
-        '支持头部深度反投影或直接躯干坐标，运动中约 20 Hz 轮询腕部估计力并在触发阈值时立即下发 skills.stop。'
+        '控制机器人双臂协同抓取、抬起和放下桌面物体，适用于箱体、笔记本电脑等需要双手夹持的物品。'
+        '抓取时指定画面中物体的位置与宽度，机器人会自动完成双手靠近、轻力夹紧与平稳抬升；'
+        '过程带有受力保护，并支持随时停止、松手或查看双手状态。'
     )
 
     def __init__(self, config, worker, gate, urdf=None, notify=_acp_notify):
@@ -737,6 +680,7 @@ class DualArmGraspPlugin:
         if not self.expected_eef_frame_id:
             raise ValueError('expected_eef_frame_id_must_be_non_empty')
         self.allow_empty_eef_frame_id = bool(self.config.get('allow_empty_eef_frame_id', False))
+        self.debug_torso_target = bool(self.config.get('debug_torso_target', False))
         backend_name = str(self.config.get('backend', FactoryPrimitiveBackend.NAME))
         if backend_name not in BACKENDS:
             raise ValueError('unknown_grasp_backend: ' + backend_name)
@@ -748,7 +692,6 @@ class DualArmGraspPlugin:
         self.active = None
         self.latest = None
         self.telemetry_started = False
-        self.last_observation = None
         self.last_lift_delta_m = 0.0
 
     def get_tool(self):
@@ -757,136 +700,64 @@ class DualArmGraspPlugin:
                 'type': 'number',
                 'minimum': -1.0,
                 'maximum': 1.0,
-                'description': '目标中心在头部相机画面中的归一化 X 坐标 [-1, 1]（左 -1、中 0、右 +1），可直接传 VOP position[0]。与 target_*_m 二选一。',
+                'description': '物体中心在头部画面中的左右位置，范围 -1（最左）到 1（最右），0 为画面正中。',
             },
             'point_y': {
                 'type': 'number',
                 'minimum': -1.0,
                 'maximum': 1.0,
-                'description': '目标中心在头部相机画面中的归一化 Y 坐标 [-1, 1]（上 -1、中 0、下 +1），可直接传 VOP position[1]。与 target_*_m 二选一。',
-            },
-            'coordinate_space': {
-                'type': 'string',
-                'enum': ['preview', 'native'],
-                'default': 'preview',
-                'description': '归一化坐标对应的图像空间：preview 表示 640x480 补边预览图（默认，与 camera 卡一致），native 表示 640x360 原图。',
-            },
-            'target_x_m': {
-                'type': 'number',
-                'description': 'torso 坐标系下目标中心 X（前方，米），范围见安全工作空间。与 point_x/point_y 二选一。',
-            },
-            'target_y_m': {
-                'type': 'number',
-                'description': 'torso 坐标系下目标中心 Y（左侧为正，米），范围见安全工作空间。与 point_x/point_y 二选一。',
-            },
-            'target_z_m': {
-                'type': 'number',
-                'description': 'torso 坐标系下目标中心 Z（上方为正，米），不得低于 table_z_min_m 桌面防撞下限。与 point_x/point_y 二选一。',
+                'description': '物体中心在头部画面中的上下位置，范围 -1（最上）到 1（最下），0 为画面正中。',
             },
             'object_width_m': {
                 'type': 'number',
                 'minimum': self.limits.min_width_m,
                 'maximum': self.limits.max_width_m,
-                'description': '目标物体沿机器人左右（Y）方向的夹持宽度（米），例如 14 寸笔记本约 0.31~0.33 m。',
-            },
-            'max_force_n': {
-                'type': 'number',
-                'minimum': 2.0,
-                'maximum': self.limits.max_force_cap_n,
-                'default': self.limits.default_force_n,
-                'description': '软件轮询轻力夹紧触发阈值（牛顿），默认 8 N，上限 15 N；运动中监测到任一手 Y 向估计力增量达到该值即下发 skills.stop（非板端实时硬限力）。',
-            },
-            'lift_height_m': {
-                'type': 'number',
-                'minimum': 0.0,
-                'maximum': self.limits.max_lift_m,
-                'default': self.limits.default_lift_m,
-                'description': '夹紧后通过躯干升降轴整体同步抬升的高度（米），默认 0.08 m，确保双臂水平同步。',
-            },
-            'squeeze_step_m': {
-                'type': 'number',
-                'minimum': 0.005,
-                'maximum': 0.03,
-                'default': self.limits.default_step_m,
-                'description': '轻力夹紧阶段双手同步单步内收距离（每侧，米），默认 0.025 m。',
-            },
-            'clearance_m': {
-                'type': 'number',
-                'minimum': 0.015,
-                'maximum': 0.10,
-                'default': self.limits.default_clearance_m,
-                'description': '预夹位每侧预留的张开余量（米），默认 0.04 m。',
-            },
-            'table_z_min_m': {
-                'type': 'number',
-                'description': '本次抓取额外收紧的桌面防撞下限 Z（torso 坐标系，米）；只能比默认配置更高，不能放宽。',
-            },
-            'place_mode': {
-                'type': 'string',
-                'enum': ['contact', 'release_only'],
-                'default': 'contact',
-                'description': '放置模式：contact 先降回躯干再调用原厂 10 N 接触检测落物与外翻脱舌；release_only 仅执行原地卸力外翻松爪。',
-            },
-            'drop_lift_m': {
-                'type': 'number',
-                'minimum': 0.0,
-                'maximum': self.limits.max_lift_m,
-                'description': 'place 前躯干下降高度（米）；缺省自动使用最近一次 pick 的抬升高度。',
-            },
-            'arm': {
-                'type': 'string',
-                'enum': ['left', 'right', 'dual'],
-                'default': 'dual',
-                'description': 'move_joints 目标臂：left（左臂 7 关节）、right（右臂 7 关节）或 dual（双臂 14 关节同步）。',
-            },
-            'joint_angles': {
-                'type': 'array',
-                'items': {'type': 'number'},
-                'description': 'move_joints 目标关节角（弧度），left/right 传 7 个数，dual 传 14 个数（先左 7 后右 7，按 URDF 限位校验）。',
-            },
-            'duration_s': {
-                'type': 'number',
-                'minimum': 0.5,
-                'maximum': 15.0,
-                'default': 3.0,
-                'description': 'move_joints 期望运动时长（秒），范围 0.5~15.0，默认 3.0 s。',
+                'description': '物体左右方向的宽度（米），例如 14 寸笔记本约 0.32 米。',
             },
         }
+        pick_params = ['point_x', 'point_y', 'object_width_m']
+        if self.debug_torso_target:
+            properties.update({
+                'target_x_m': {
+                    'type': 'number',
+                    'description': '调试用：目标中心相对机身的前方距离（米）。',
+                },
+                'target_y_m': {
+                    'type': 'number',
+                    'description': '调试用：目标中心相对机身的左右偏移（米，左正右负）。',
+                },
+                'target_z_m': {
+                    'type': 'number',
+                    'description': '调试用：目标中心相对机身的高度偏移（米，上正下负）。',
+                },
+            })
+            pick_params = [
+                'point_x', 'point_y',
+                'target_x_m', 'target_y_m', 'target_z_m',
+                'object_width_m',
+            ]
+
         schema = action_schema(
             {
-                'start': ([], '启动双臂位姿与腕部力估计只读遥测；不触发机械臂运动。'),
-                'observe': (
-                    ['point_x', 'point_y', 'coordinate_space'],
-                    '读取当前双手校准位姿、腕部估计力和头部深度；若提供 point_x/point_y 则额外反投影输出目标 torso 3D 坐标。',
-                ),
-                'prepare': ([], '将双臂移至原厂准备姿态（avatar/clamp_avatar_ready）。'),
+                'prepare': ([], '将双臂移动到抓取前的标准准备姿势。'),
                 'pick': (
-                    [
-                        'point_x', 'point_y', 'coordinate_space',
-                        'target_x_m', 'target_y_m', 'target_z_m',
-                        'object_width_m', 'max_force_n', 'lift_height_m',
-                        'squeeze_step_m', 'clearance_m', 'table_z_min_m',
-                    ],
-                    '执行双臂同步预接近、轻力同步夹紧（默认 8 N 停机）与躯干同步抬升。必须提供 object_width_m，以及 (point_x, point_y) 或 (target_x_m, target_y_m, target_z_m)。',
+                    pick_params,
+                    '根据画面中的物体位置和宽度，双臂协同靠近、轻力夹紧并平稳抬起物体。',
                 ),
-                'place': (
-                    ['place_mode', 'drop_lift_m'],
-                    '将夹持物体放下并脱出被动夹爪：先降回躯干，再执行原厂接触检测落物与外翻 30° 脱舌释放。',
+                'place': ([], '将手中物体平稳降回桌面并松开双手。'),
+                'release': ([], '双手原地外张松开，释放当前夹持的物体。'),
+                'cancel': ([], '立即停止当前抓取动作并关闭状态监测。'),
+                'info': (
+                    ['point_x', 'point_y'],
+                    '查看当前任务状态与双手位置、受力情况；传入画面坐标时同时估算物体空间位置及是否可抓取。',
                 ),
-                'release': ([], '双手同步原地卸力并外翻 30° 外张松开被动夹爪（用于异常后手动/恢复释放）。'),
-                'move_joints': (
-                    ['arm', 'joint_angles', 'duration_s'],
-                    '通过原厂 move_components_json 逐关节控制左臂 7 / 右臂 7 / 双臂 14 关节目标角度（弧度，受 URDF 限位保护）。',
-                ),
-                'action_status': ([], '查询当前抓取任务阶段与最近终态结果。'),
-                'cancel': ([], '中止当前抓取任务，停止在途原厂技能并锁定升降位置（不自动松爪，请检查 holding_object_possible）。'),
-                'stop': ([], '停止当前抓取任务并关闭本卡遥测订阅。'),
-                'info': ([], '读取本卡状态、实时双手位姿/受力遥测、安全限位与后端模式。'),
             },
             properties,
         )
-        schema['x-action-params']['pick']['required'] = ['object_width_m']
-        schema['x-action-params']['move_joints']['required'] = ['arm', 'joint_angles']
+        if self.debug_torso_target:
+            schema['x-action-params']['pick']['required'] = ['object_width_m']
+        else:
+            schema['x-action-params']['pick']['required'] = ['point_x', 'point_y', 'object_width_m']
         _motion_schema(schema, self.MOTION_ACTIONS)
         schema.update({
             'x-resource': ['base', 'torso', 'arm_l', 'arm_r'],
@@ -907,29 +778,53 @@ class DualArmGraspPlugin:
 
     def _safe_telemetry(self):
         try:
+            self._ensure_telemetry()
             return self.worker.call('grasp.telemetry_latest')
         except Exception as exc:
             return {'available': False, 'error': str(exc), 'feeds': {}}
 
     def _ensure_telemetry(self):
-        if not self.telemetry_started:
+        with self.lock:
+            already = self.telemetry_started
+        if not already:
             self.worker.call('grasp.telemetry_start')
-            self.telemetry_started = True
+            with self.lock:
+                self.telemetry_started = True
+
+    def _stop_telemetry(self):
+        with self.lock:
+            started = self.telemetry_started
+        if started:
+            self.worker.call('grasp.telemetry_stop')
+            with self.lock:
+                self.telemetry_started = False
+
+    def _reject_config_only_params(self, args):
+        for key in self.CONFIG_ONLY_PARAMS:
+            if args.get(key) is not None:
+                raise ValueError(f'config_only_parameter_not_allowed: {key}')
 
     def _parse_pick_args(self, args):
+        self._reject_config_only_params(args)
         width_m = _require_finite(args.get('object_width_m'), 'object_width_m')
-        max_force_n = _optional_finite(args, 'max_force_n', self.limits.default_force_n)
-        lift_height_m = _optional_finite(args, 'lift_height_m', self.limits.default_lift_m)
-        step_m = _optional_finite(args, 'squeeze_step_m', self.limits.default_step_m)
-        clearance_m = _optional_finite(args, 'clearance_m', self.limits.default_clearance_m)
-        table_z_min = _optional_finite(args, 'table_z_min_m', None)
+        max_force_n = self.limits.max_force_n
+        lift_height_m = self.limits.lift_height_m
+        step_m = self.limits.squeeze_step_m
+        clearance_m = self.limits.clearance_m
+        coord_space = self.limits.coordinate_space
         self.limits.validate_pick_params(width_m, max_force_n, lift_height_m, step_m, clearance_m)
         self.limits.validate_pre_grasp_span(width_m, clearance_m)
 
         has_visual = args.get('point_x') is not None or args.get('point_y') is not None
         has_direct = any(args.get(k) is not None for k in ('target_x_m', 'target_y_m', 'target_z_m'))
+        if has_direct and not self.debug_torso_target:
+            raise ValueError('debug_torso_target_disabled')
         if has_visual == has_direct:
-            raise ValueError('specify_either_visual_point_or_direct_target_xyz')
+            raise ValueError(
+                'specify_either_visual_point_or_direct_target_xyz'
+                if self.debug_torso_target
+                else 'both_point_x_and_point_y_required'
+            )
 
         if has_visual:
             if args.get('point_x') is None or args.get('point_y') is None:
@@ -938,9 +833,6 @@ class DualArmGraspPlugin:
             py = _require_finite(args.get('point_y'), 'point_y')
             if not (-1.0 <= px <= 1.0 and -1.0 <= py <= 1.0):
                 raise ValueError('normalized_point_out_of_range')
-            coord_space = str(args.get('coordinate_space') or 'preview')
-            if coord_space not in ('preview', 'native'):
-                raise ValueError('invalid_coordinate_space')
             target_spec = {'mode': 'visual', 'point_x': px, 'point_y': py, 'coordinate_space': coord_space}
         else:
             if any(args.get(k) is None for k in ('target_x_m', 'target_y_m', 'target_z_m')):
@@ -948,9 +840,7 @@ class DualArmGraspPlugin:
             tx = _require_finite(args.get('target_x_m'), 'target_x_m')
             ty = _require_finite(args.get('target_y_m'), 'target_y_m')
             tz = _require_finite(args.get('target_z_m'), 'target_z_m')
-            self.limits.validate_pre_grasp_targets(
-                tx, ty, tz, width_m, clearance_m, table_z_min=table_z_min
-            )
+            self.limits.validate_pre_grasp_targets(tx, ty, tz, width_m, clearance_m)
             target_spec = {'mode': 'direct', 'torso_xyz': (tx, ty, tz)}
 
         return {
@@ -960,29 +850,14 @@ class DualArmGraspPlugin:
             'lift_height_m': lift_height_m,
             'squeeze_step_m': step_m,
             'clearance_m': clearance_m,
-            'table_z_min_m': table_z_min,
         }
 
     def _parse_place_args(self, args):
-        mode = str(args.get('place_mode') or 'contact')
-        if mode not in ('contact', 'release_only'):
-            raise ValueError('invalid_place_mode')
-        drop_lift_m = _optional_finite(args, 'drop_lift_m', None)
-        if drop_lift_m is not None and not 0.0 <= drop_lift_m <= self.limits.max_lift_m:
-            raise ValueError(f'drop_lift_out_of_range: {drop_lift_m} not in [0.0, {self.limits.max_lift_m}]')
-        return {'place_mode': mode, 'drop_lift_m': drop_lift_m}
-
-    def _parse_move_joints_args(self, args):
-        arm = str(args.get('arm') or '').strip()
-        raw_angles = args.get('joint_angles')
-        if isinstance(raw_angles, str):
-            try:
-                raw_angles = json.loads(raw_angles)
-            except Exception as exc:
-                raise ValueError('invalid_joint_angles_json') from exc
-        duration_s = _optional_finite(args, 'duration_s', 3.0)
-        angles, dur = self.limits.validate_arm_joints(arm, raw_angles, duration_s)
-        return {'arm': arm, 'joint_angles': angles, 'duration_s': dur}
+        self._reject_config_only_params(args)
+        return {
+            'place_mode': self.limits.place_mode,
+            'drop_lift_m': self.limits.drop_lift_m,
+        }
 
     def dispatch(self, action, args):
         args = args or {}
@@ -1006,13 +881,10 @@ class DualArmGraspPlugin:
                     if task.get('finished') and self.active is task:
                         self.active = None
                         self.gate.release(task['id'])
-            if action == 'stop':
-                try:
-                    if self.telemetry_started:
-                        self.worker.call('grasp.telemetry_stop')
-                        self.telemetry_started = False
-                except Exception as exc:
-                    return {'state': 'error', 'error': str(exc)}
+            try:
+                self._stop_telemetry()
+            except Exception as exc:
+                return {'state': 'error', 'error': str(exc)}
             if task is None:
                 return {'state': 'idle'}
             return {
@@ -1023,66 +895,51 @@ class DualArmGraspPlugin:
                 **stop_info,
             }
 
-        if action == 'action_status':
-            with self.lock:
-                task, latest = self.active, self.latest
-            if task is not None:
-                return {
-                    'state': 'error' if task.get('finished') else 'running',
-                    'action_id': task['id'],
-                    'action': task['action'],
-                    'stage': task.get('stage'),
-                    'last_completed_stage': task.get('last_completed_stage'),
-                    'holding_object_possible': task.get('holding_object_possible', False),
-                }
-            return latest or {'state': 'idle'}
-
+        # Internal CanvasCard lifecycle hook (not exposed in public inputSchema).
+        # Telemetry is started lazily on demand by info/pick.
         if action == 'start':
-            try:
-                self._ensure_telemetry()
-            except Exception as exc:
-                return {'state': 'error', 'error': str(exc)}
-            return {
-                'state': 'ready',
-                'backend': self.backend.NAME,
-                'limits': self.limits.as_dict(),
-                'telemetry': self._safe_telemetry(),
-            }
+            return {'state': 'ready'}
 
         if action == 'info':
+            has_point = args.get('point_x') is not None or args.get('point_y') is not None
+            px = py = None
+            if has_point:
+                try:
+                    if args.get('point_x') is None or args.get('point_y') is None:
+                        raise ValueError('both_point_x_and_point_y_required')
+                    px = _require_finite(args.get('point_x'), 'point_x')
+                    py = _require_finite(args.get('point_y'), 'point_y')
+                    if not (-1.0 <= px <= 1.0 and -1.0 <= py <= 1.0):
+                        raise ValueError('normalized_point_out_of_range')
+                except Exception as exc:
+                    return {'state': 'error', 'error': str(exc)}
+
             with self.lock:
-                task, latest, obs = self.active, self.latest, self.last_observation
-            return {
+                task, latest = self.active, self.latest
+
+            telemetry = self._safe_telemetry()
+            last_res = (latest or {}).get('result') or {}
+            out = {
                 'state': ('error' if task.get('finished') else 'running') if task else 'idle',
                 'backend': self.backend.NAME,
                 'active_action_id': task['id'] if task else None,
+                'action': task['action'] if task else None,
                 'stage': task.get('stage') if task else None,
-                'limits': self.limits.as_dict(),
-                'extrinsics': self.extrinsics,
-                'telemetry': self._safe_telemetry(),
-                'last_observation': obs,
+                'last_completed_stage': task.get('last_completed_stage') if task else None,
+                'holding_object_possible': (
+                    task.get('holding_object_possible', False)
+                    if task is not None
+                    else bool(last_res.get('holding_object_possible', False))
+                ),
+                'telemetry': telemetry,
                 'latest': latest,
+                'limits': self.limits.as_dict(),
             }
-
-        if action == 'observe':
-            try:
-                self._ensure_telemetry()
-                telemetry = self.worker.call('grasp.telemetry_latest')
-                out = {
-                    'ok': True,
-                    'state': 'ready',
-                    'backend': self.backend.NAME,
-                    'telemetry': telemetry,
-                    'limits': self.limits.as_dict(),
-                }
-                has_point = args.get('point_x') is not None or args.get('point_y') is not None
-                if has_point:
-                    if args.get('point_x') is None or args.get('point_y') is None:
-                        raise ValueError('both_point_x_and_point_y_required')
-                    coord_space = str(args.get('coordinate_space') or 'preview')
+            if has_point:
+                try:
                     frame = self.worker.call('grasp.depth_capture', camera_id='camera-head-rgbd', timeout_s=3.0)
                     proj = deproject_depth_point(
-                        frame, args['point_x'], args['point_y'], self.extrinsics, coordinate_space=coord_space
+                        frame, px, py, self.extrinsics, coordinate_space=self.limits.coordinate_space
                     )
                     tx, ty, tz = proj['torso_xyz']
                     in_workspace, workspace_reason = True, ''
@@ -1095,11 +952,9 @@ class DualArmGraspPlugin:
                         'in_workspace': in_workspace,
                         'workspace_reason': workspace_reason,
                     }
-                with self.lock:
-                    self.last_observation = out
-                return out
-            except Exception as exc:
-                return {'state': 'error', 'error': str(exc)}
+                except Exception as exc:
+                    return {'state': 'error', 'error': str(exc)}
+            return out
 
         if action not in self.MOTION_ACTIONS:
             return None
@@ -1113,8 +968,6 @@ class DualArmGraspPlugin:
                 parsed = self._parse_pick_args(args)
             elif action == 'place':
                 parsed = self._parse_place_args(args)
-            elif action == 'move_joints':
-                parsed = self._parse_move_joints_args(args)
         except Exception as exc:
             return {'state': 'error', 'error': str(exc)}
 
@@ -1197,7 +1050,7 @@ class DualArmGraspPlugin:
         else:
             tx, ty, tz = params['target']['torso_xyz']
         left_pre, right_pre = self.limits.validate_pre_grasp_targets(
-            tx, ty, tz, params['object_width_m'], params['clearance_m'], table_z_min=params['table_z_min_m']
+            tx, ty, tz, params['object_width_m'], params['clearance_m']
         )
         self._set_stage(task, 'pre_grasp_approach', completed='resolve_target')
 
@@ -1225,7 +1078,11 @@ class DualArmGraspPlugin:
         approach_abort = {'error': None}
 
         def _watch_approach_collision():
+            if cancel.is_set():
+                return 'cancelled'
             cur_tel = self.worker.call('grasp.telemetry_latest')
+            if cancel.is_set():
+                return 'cancelled'
             err, _, _ = _check_collision_force(
                 _extract_hand_ft(cur_tel, 'left'),
                 _extract_hand_ft(cur_tel, 'right'),
@@ -1273,7 +1130,11 @@ class DualArmGraspPlugin:
         squeeze_steps = 0
 
         def _watch_squeeze_wrench():
+            if cancel.is_set():
+                return 'cancelled'
             cur_tel = self.worker.call('grasp.telemetry_latest')
+            if cancel.is_set():
+                return 'cancelled'
             err, dl, dr = _check_collision_force(
                 _extract_hand_ft(cur_tel, 'left'),
                 _extract_hand_ft(cur_tel, 'right'),
@@ -1303,7 +1164,7 @@ class DualArmGraspPlugin:
             travelled += delta_y
             squeeze_steps += 1
 
-            if not monitor['collision_error'] and not monitor['force_reached']:
+            if not cancel.is_set() and not monitor['collision_error'] and not monitor['force_reached']:
                 _watch_squeeze_wrench()
             if monitor['collision_error']:
                 raise RuntimeError(monitor['collision_error'])
@@ -1461,27 +1322,6 @@ class DualArmGraspPlugin:
                         'steps': out,
                         'release_completed': True,
                         'holding_object_possible': False,
-                    }
-                confirmed_terminal = True
-            elif action == 'move_joints':
-                self._set_stage(task, 'move_joints')
-                with self.lock:
-                    task['motion_started'] = True
-                p = task['params']
-                out = self.backend.move_arm_joints(
-                    p['arm'], p['joint_angles'], p['duration_s'], ident, task['cancelled']
-                )
-                if task['cancelled'].is_set():
-                    status, result = 'cancelled', {'cancelled': True, 'arm': p['arm'], 'motion_result': out}
-                else:
-                    status = 'completed'
-                    result = {
-                        'ok': True,
-                        'backend': self.backend.NAME,
-                        'arm': p['arm'],
-                        'joint_angles': p['joint_angles'],
-                        'duration_s': p['duration_s'],
-                        'motion_result': out,
                     }
                 confirmed_terminal = True
         except Exception as exc:
