@@ -20,6 +20,34 @@ SPEC.loader.exec_module(MODULE)
 
 
 class LocalizationModeManagerTest(unittest.TestCase):
+    def test_mapping_failure_restores_static_even_without_map_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            map_path = root_path / "missing" / "static_map.path"
+            state_path = root_path / "state.json"
+            calls = []
+
+            def systemctl(*args):
+                calls.append(args)
+                if args == ("start", MODULE.MAPPING_UNIT):
+                    raise RuntimeError("mapping failed")
+
+            with patch.object(MODULE, "MAP_PATH_FILE", map_path), \
+                    patch.object(MODULE, "STATE_FILE", state_path), \
+                    patch.object(MODULE, "systemctl", side_effect=systemctl), \
+                    patch.object(MODULE, "wait_active"), \
+                    patch.object(
+                        MODULE, "is_active",
+                        side_effect=lambda unit: unit == MODULE.STATIC_UNIT):
+                with self.assertRaisesRegex(RuntimeError, "previous mode restored"):
+                    MODULE.switch_to_mapping()
+
+            self.assertIn(("stop", MODULE.STATIC_UNIT), calls)
+            self.assertIn(("stop", MODULE.MAPPING_UNIT), calls)
+            self.assertIn(("restart", MODULE.STATIC_UNIT), calls)
+            self.assertEqual(calls.count(("stop", MODULE.STATIC_UNIT)), 1)
+            self.assertIn('"mode": "static"', state_path.read_text())
+
     def test_mapping_failure_restores_previous_static_mode(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)

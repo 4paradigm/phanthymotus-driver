@@ -79,10 +79,13 @@ def switch_to_mapping():
             rollback_error = ''
             try:
                 systemctl('stop', MAPPING_UNIT)
-                if static_was_active and previous_map:
+                if static_was_active:
                     systemctl('restart', STATIC_UNIT)
                     wait_active(STATIC_UNIT)
-                    write_state(mode='static', map_name=previous_map)
+                    if previous_map:
+                        write_state(mode='static', map_name=previous_map)
+                    else:
+                        write_state(mode='static')
                 else:
                     systemctl('stop', STATIC_UNIT)
                     write_state(mode='idle')
