@@ -64,14 +64,15 @@ def _pointcloud_field(msg, field):
                       (msg.row_step, msg.point_step)).ravel()
 
 
-def pack_lidar_cloud(msg):
+def pack_lidar_cloud(msg, *, reject_combined=True):
     """Encode a bounded XYZ sample using the canvas point-cloud wire format."""
     import numpy as np
 
     fields = {field.name: field for field in msg.fields}
     xyz = np.column_stack([_pointcloud_field(msg, fields.get(axis)) for axis in "xyz"])
     valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
-    if (field := fields.get("timestamp")) is not None and field.datatype == 8:
+    field = fields.get("timestamp")
+    if reject_combined and field is not None and field.datatype == 8:
         captured = _pointcloud_field(msg, field)[valid]
         captured = captured[np.isfinite(captured)]
         # Lynx Pro's combined output contains overlapping or consecutive 100 ms sweeps.
@@ -145,8 +146,8 @@ class M20Nodes:
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
-            ("lidar", PointCloud2, "/LIDAR/POINTS", "pointcloud/ros2", 10),
-            ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "pointcloud/ros2", 10),
+            ("lidar", PointCloud2, "/LIDAR/POINTS", "sensor/pointcloud", 2),
+            ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "sensor/pointcloud", 2),
             ("hard_estop", StdMsgInt32, "/HES_STATUS", "data/json", 10),
             ("charge_status", StdStatus, "/CHARGE_STATUS", "data/json", 10),
             ("gps", NavSat, "/GPS", "data/json", 10),
@@ -155,19 +156,17 @@ class M20Nodes:
         if self.is_pro:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
-            pointcloud = self.is_pro and key in LIDAR_CARDS
-            if pointcloud:
-                fmt = "sensor/pointcloud"
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
-            as_json = fmt == "data/json"
-            core_msg_type = String if as_json else msg_type
-            pub = self.core.create_publisher(UInt8MultiArray if pointcloud else core_msg_type,
-                                             core_topic, 1 if pointcloud else depth)
-            callback = self._callback(key, pub, as_json=as_json, string_type=String)
-            if pointcloud:
-                callback = self._lidar_callback(key, pub, UInt8MultiArray)
-                depth = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
+            if fmt == "sensor/pointcloud":
+                pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
+                callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
+                depth = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+            else:
+                as_json = fmt == "data/json"
+                core_msg_type = String if as_json else msg_type
+                pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+                callback = self._callback(key, pub, as_json=as_json, string_type=String)
             self.robot.create_subscription(msg_type, robot_topic, callback, depth)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
@@ -192,7 +191,7 @@ class M20Nodes:
             self.values[key] = value
             self._received_at[key] = received_at
 
-    def _lidar_callback(self, key, publisher, array_type):
+    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
         last_stamp, last_at = 0.0, float("-inf")
 
         def publish(msg):
@@ -204,7 +203,7 @@ class M20Nodes:
             value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
                          point_count=msg.width * msg.height, output_points=0)
             try:
-                packet, output_points = pack_lidar_cloud(msg)
+                packet, output_points = pack_lidar_cloud(msg, reject_combined=reject_combined)
             except ValueError as exc:
                 value["error"] = str(exc)
             else:
@@ -218,13 +217,9 @@ class M20Nodes:
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             received_at = time.monotonic()
-            if key.startswith("lidar"):
-                header = getattr(msg, "header", None)
-                value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
-            else:
-                value = jsonable(msg)
-                if key == "motion_info":
-                    value = _normalize_motion_info(value, time.time())
+            value = jsonable(msg)
+            if key == "motion_info":
+                value = _normalize_motion_info(value, time.time())
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")

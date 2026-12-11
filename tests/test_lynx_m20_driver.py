@@ -373,6 +373,65 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             data=b"".join(struct.pack(endian + "fffd", *point) + bytes(padding) for point in points),
         )
 
+    def test_standard_lidar_streams_bounded_xyz_and_only_keeps_metadata_in_state(self):
+        import os
+
+        class PointCloud2(SimpleNamespace):
+            pass
+
+        class UInt8MultiArray(SimpleNamespace):
+            pass
+
+        robot, core = Mock(), Mock()
+        publishers = {}
+        core.create_publisher.side_effect = lambda _cls, topic, _depth: publishers.setdefault(topic, Mock())
+        drdds_types = "Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus".split()
+        modules = {
+            "drdds.msg": SimpleNamespace(**dict.fromkeys(drdds_types, object)),
+            "nav_msgs.msg": SimpleNamespace(Odometry=object),
+            "sensor_msgs.msg": SimpleNamespace(Imu=object, PointCloud2=PointCloud2),
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=UInt8MultiArray),
+            "rclpy.node": SimpleNamespace(Node=Mock(side_effect=[robot, core])),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1)),
+        }
+        with (patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": ""}),
+              patch.object(m20.threading, "Thread")):
+            os.environ.pop("M20_MODEL_VARIANT", None)
+            state = m20.build_plugins({"basic_server": {"enabled": False}}, "host", Mock())[0]
+
+        definitions = {tool["name"]: tool for tool in state.get_tools()}
+        inputs = {
+            args[1]: args[2] for args, _ in robot.create_subscription.call_args_list
+            if args[0] is PointCloud2
+        }
+        source_count = m20.MAX_LIDAR_POINTS + 1
+        # Standard can use slower scans than the Pro-specific combined-frame check allows.
+        points = [(i, 2, 3, 100 + 0.2 * i / source_count) for i in range(1, source_count + 1)]
+        scan = PointCloud2(**vars(self.cloud(points)))
+        scan.header = SimpleNamespace(frame_id="lidar_link", stamp=SimpleNamespace(sec=100, nanosec=0))
+        for key, robot_topic in (("lidar", "/LIDAR/POINTS"), ("lidar_rear", "/LIDAR/POINTS2")):
+            topic = f"/host/lynx_m20/{key}"
+            output = [{"topic": topic, "format": "sensor/pointcloud"}]
+            self.assertEqual(output, definitions[key]["topic_out"])
+            self.assertEqual(output, state.dispatch("info", {"_tool_name": key})["topic_out"])
+            core.create_publisher.assert_any_call(UInt8MultiArray, topic, 1)
+            inputs[robot_topic](scan)
+            message = publishers[topic].publish.call_args.args[0]
+            self.assertEqual((12, m20.MAX_LIDAR_POINTS), struct.unpack_from("<II", message.data))
+            self.assertEqual(8 + 12 * m20.MAX_LIDAR_POINTS, len(message.data))
+
+        with patch.object(m20.time, "monotonic", return_value=time.monotonic()):
+            snapshot = state.dispatch("read", {"_tool_name": "state"})
+            robot.create_timer.call_args.args[1]()
+        payload = publishers["/host/lynx_m20/state"].publish.call_args.args[0].data
+        self.assertEqual(snapshot, json.loads(payload))
+        self.assertLess(len(payload), 2000)
+        for key in ("lidar", "lidar_rear"):
+            self.assertNotIn("data", snapshot[key])
+            self.assertEqual(source_count, snapshot[key]["point_count"])
+            self.assertEqual(m20.MAX_LIDAR_POINTS, snapshot[key]["output_points"])
+            self.assertEqual("fresh", snapshot["stream_status"][key]["state"])
+
     def test_pack_lidar_reads_padded_big_endian_rows_and_rejects_invalid_fields(self):
         points = [(1, 2, 3, 100.01), (-4, 5, -6, 100.09)]
         cloud = self.cloud(points, endian=">", padding=4)
