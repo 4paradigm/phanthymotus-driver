@@ -1,6 +1,6 @@
 # Q1 视觉导航预检
 
-`q1_navigation_preflight` 用于检查单目视觉导航的输入。连接到同一个 Q1 的三路输出后，通过 `info` 查看各流的状态、距最近样本到达的时间、深度有效像素比例，以及 RGB 与深度的 ROS header 是否匹配。
+`navi_preflight` 用于检查单目视觉导航的输入。连接到同一个 Q1 的三路输出后，通过 `info` 查看各流的状态、距最近样本到达的时间、深度有效像素比例，以及 RGB 与深度的 ROS header 是否匹配。
 
 | 上游卡片 | 端口 |
 | --- | --- |
@@ -9,6 +9,8 @@
 | `loco_state` | `state/odom` |
 
 `streams.*.state` 有四种状态：`waiting` 尚未收到数据，`ok` 近期收到并通过载荷检查，`invalid` 格式或内容无效，`stale` 数据已过期。`arrival_age_ms` 用接收端单调时钟测量。`rgb_depth_header_match` 要求 `frame_id` 与时间戳均相等，以核对深度的源图身份。`camera_intrinsics_declared` 检查 RGB 卡是否提供有效的内参声明。`input_checks_passed` 汇报这些输入检查。
+
+如果画布上已有旧版 `q1_navigation_preflight` 节点，升级镜像后请换成 `navi_preflight` 并重新接入三路输入。
 
 ## 画布预览
 

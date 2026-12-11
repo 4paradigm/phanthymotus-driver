@@ -10,4 +10,4 @@ description: Check Q1 RGB, visual_depth, and odometry inputs for local navigatio
 build_context_extras:
   - ../../common
 cards:
-  - { name: q1_navigation_preflight, type: processor }
+  - { name: navi_preflight, type: processor }

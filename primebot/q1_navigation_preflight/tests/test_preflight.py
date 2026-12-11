@@ -1,12 +1,15 @@
 import json
 import unittest
 import zlib
+from pathlib import Path
 from types import SimpleNamespace
+
+import yaml
 
 from common import camera_info, odom
 from common.vendor_runtime import DriverBundle
 from primebot.q1_navigation_preflight.preflight import (
-    DEPTH_BYTES, DEPTH_FORMAT, NAME, NavigationPreflight, depth_coverage,
+    DEPTH_BYTES, DEPTH_FORMAT, NavigationPreflight, depth_coverage,
 )
 
 RGB = "/primebot_q1/camera_rgb"
@@ -32,7 +35,7 @@ class PreflightTest(unittest.TestCase):
         return kind
 
     def call(self, action, **kwargs):
-        return self.bundle.dispatch(NAME, {"action": action, **kwargs})
+        return self.bundle.dispatch("navi_preflight", {"action": action, **kwargs})
 
     def start(self, **kwargs):
         return self.call("start", input_topic=RGB, input_topics=[ODOM, RGB, DEPTH], **kwargs)
@@ -43,6 +46,13 @@ class PreflightTest(unittest.TestCase):
                                       depth_sec, "optical" if depth_sec else ""))
         self.callbacks["odom"](SimpleNamespace(data=json.dumps(odom.build_sample(
             stamp_ms=int((1000 + self.now) * 1000), twist=[0, 0, None, None, None, 0]))))
+
+    def test_card_name_matches_driver_metadata(self):
+        metadata_path = Path(__file__).resolve().parents[1] / "driver.yaml"
+        metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["cards"], [{"name": "navi_preflight", "type": "processor"}])
+        self.assertEqual([tool["name"] for tool in self.bundle.get_all_tools()], ["navi_preflight"])
+        self.assertEqual(self.bundle.dispatch("navi_preflight", {}), self.call("info"))
 
     def test_current_depth_has_no_rgb_header(self):
         self.assertEqual(self.start()["state"], "running")

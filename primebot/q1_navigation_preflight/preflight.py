@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from common import camera_info, odom
 from common.vendor_runtime import action_schema, tool
 
-NAME = "q1_navigation_preflight"
+NAME = "navi_preflight"
 DEPTH_FORMAT = "16UC1; compressedDepth zlib"
 DEPTH_BYTES = 640 * 480 * 2
 DEPTH_SUFFIX = "/visual_depth"
