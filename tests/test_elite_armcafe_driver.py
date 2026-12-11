@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import sys
 import threading
@@ -73,7 +74,16 @@ class FakeEliteSDK:
     TrajectoryControlAction = FakeTrajectoryControlAction
     FreedriveAction = FakeFreedriveAction
 
-    def __init__(self, *, robot_mode=FakeRobotMode.POWER_OFF, safety_mode=FakeSafetyMode.NORMAL, robot_type="CS612"):
+    def __init__(
+        self,
+        *,
+        robot_mode=FakeRobotMode.POWER_OFF,
+        safety_mode=FakeSafetyMode.NORMAL,
+        robot_type="CS612",
+        auto_complete_trajectory=True,
+        cancel_delay_s=0.0,
+    ):
+        self.trajectory_point_written = threading.Event()
         self.state = {
             "robot_mode": robot_mode,
             "safety_mode": safety_mode,
@@ -83,7 +93,11 @@ class FakeEliteSDK:
             "joints_rad": [0.0, -math.pi / 2, math.pi / 2, 0.0, 0.0, 0.0],
             "tcp_pose": [0.3, 0.1, 0.4, 0.0, 0.0, 0.0],
             "trajectory_points": [],
+            "trajectory_control_actions": [],
+            "idle_calls": 0,
             "freedrive_actions": [],
+            "auto_complete_trajectory": auto_complete_trajectory,
+            "cancel_delay_s": cancel_delay_s,
         }
         outer = self
 
@@ -219,15 +233,20 @@ class FakeEliteSDK:
                 self._cb = cb
 
             def writeTrajectoryControlAction(self, action, count, timeout):
+                if action == FakeTrajectoryControlAction.CANCEL and outer.state["cancel_delay_s"] > 0:
+                    time.sleep(outer.state["cancel_delay_s"])
+                outer.state["trajectory_control_actions"].append(action)
                 return True
 
             def writeTrajectoryPoint(self, point, point_time, blend, is_cartesian):
                 outer.state["trajectory_points"].append((list(point), point_time, blend, is_cartesian))
-                if self._cb is not None:
+                outer.trajectory_point_written.set()
+                if outer.state["auto_complete_trajectory"] and self._cb is not None:
                     self._cb(FakeTrajectoryMotionResult.SUCCESS)
                 return True
 
             def writeIdle(self, timeout):
+                outer.state["idle_calls"] += 1
                 return True
 
             def writeFreedrive(self, action, timeout):
@@ -291,6 +310,8 @@ def test_driver_yaml_and_tool_schemas_contract():
         assert info_after["state"] == expected_start, f"{name}.info returned {info_after['state']!r}, expected {expected_start!r}"
         res_stop = bundle.dispatch(name, {"action": "stop"})
         assert res_stop["state"] == "idle", f"{name}.stop returned {res_stop['state']!r}, expected 'idle'"
+        info_stopped = bundle.dispatch(name, {"action": "info"})
+        assert info_stopped["state"] == "idle", f"{name}.info after stop returned {info_stopped['state']!r}, expected 'idle'"
 
 
 # ── Coffee Client & Plugin Tests ─────────────────────────────────────────────
@@ -853,3 +874,123 @@ def test_arm_plugin_shutdown_stops_running_task_and_handles_failure():
     assert sdk2.state["task_status"] == FakeTaskStatus.PLAYING
     assert ownership2.owner == "arm_control"
     assert arm_client2._dashboard is None
+def test_per_sensor_lifecycle_state_and_publish_isolation():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200", "publish_hz": 0.01}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    class _FakeMsg:
+        def __init__(self):
+            self.data = ""
+
+    class _FakePub:
+        def __init__(self):
+            self.messages = []
+
+        def publish(self, msg):
+            self.messages.append(msg.data)
+
+    pubs = {
+        "joints_skeleton": _FakePub(),
+        "joint_angles": _FakePub(),
+        "robot_state": _FakePub(),
+        "estop": _FakePub(),
+    }
+    arm._msg_type = _FakeMsg
+    arm._publishers = pubs
+
+    # Start joints and wait for the initial telemetry tick (publish_hz=0.01 sleeps 100s after).
+    assert bundle.dispatch("joints", {"action": "start"})["state"] == "running"
+    deadline = time.monotonic() + 2.0
+    while len(pubs["joint_angles"].messages) < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bundle.dispatch("robot_state", {"action": "start"})["state"] == "running"
+    assert bundle.dispatch("estop", {"action": "info"})["state"] == "idle"
+    for pub in pubs.values():
+        pub.messages.clear()
+
+    snap = arm_client.read_snapshot()
+    arm._publish_snapshot(snap)
+    assert len(pubs["joints_skeleton"].messages) == 1
+    assert len(pubs["joint_angles"].messages) == 1
+    assert len(pubs["robot_state"].messages) == 1
+    assert len(pubs["estop"].messages) == 0
+
+    # Stopping joints makes joints idle and halts joints publishing while robot_state stays running.
+    assert bundle.dispatch("joints", {"action": "stop"})["state"] == "idle"
+    assert bundle.dispatch("joints", {"action": "info"})["state"] == "idle"
+    assert bundle.dispatch("joints", {"action": "joints"})["state"] == "idle"
+    assert bundle.dispatch("robot_state", {"action": "info"})["state"] == "running"
+    assert bundle.dispatch("robot_state", {"action": "robot_state"})["state"] == "running"
+
+    arm._publish_snapshot(snap)
+    assert len(pubs["joints_skeleton"].messages) == 1
+    assert len(pubs["joint_angles"].messages) == 1
+    assert len(pubs["robot_state"].messages) == 2
+    assert len(pubs["estop"].messages) == 0
+
+    # Stopping the last active sensor stops the shared telemetry thread.
+    assert bundle.dispatch("robot_state", {"action": "stop"})["state"] == "idle"
+    assert bundle.dispatch("robot_state", {"action": "info"})["state"] == "idle"
+    assert arm._started is False
+
+
+def test_lifecycle_stop_waits_for_trajectory_cancel_before_idle(tmp_path):
+    # 1. arm_control.stop must wait until CANCEL + writeIdle complete and ownership is released.
+    sdk = FakeEliteSDK(
+        robot_mode=FakeRobotMode.RUNNING,
+        auto_complete_trajectory=False,
+        cancel_delay_s=0.05,
+    )
+    cfg = {"arm": {"controller_ip": "192.168.1.200", "teach_data_dir": str(tmp_path)}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([arm])
+
+    assert bundle.dispatch("arm_control", {"action": "start"})["state"] == "ready"
+    res = bundle.dispatch(
+        "arm_control",
+        {"action": "move_j", "j1_deg": 10.0, "move_time": 2.0, "confirm_move": True},
+    )
+    assert res["state"] == "running"
+    assert sdk.trajectory_point_written.wait(timeout=2.0)
+    assert ownership.owner == "arm_control"
+
+    stop_res = bundle.dispatch("arm_control", {"action": "stop"})
+    assert stop_res["state"] == "idle"
+    assert FakeTrajectoryControlAction.CANCEL in sdk.state["trajectory_control_actions"]
+    assert sdk.state["idle_calls"] >= 1
+    assert arm._active_motion_thread is None
+    assert ownership.owner is None
+    assert bundle.dispatch("arm_control", {"action": "info"})["state"] == "idle"
+
+    # 2. teach.stop during replay must also wait for CANCEL + worker completion before returning idle.
+    sdk.trajectory_point_written.clear()
+    sdk.state["trajectory_control_actions"].clear()
+    sdk.state["idle_calls"] = 0
+    traj_file = tmp_path / "demo_cancel.json"
+    traj_file.write_text(
+        json.dumps({"name": "demo_cancel", "points_rad": [[0.0, -1.5, 1.5, 0.0, 0.0, 0.0]]}),
+        encoding="utf-8",
+    )
+
+    assert bundle.dispatch("teach", {"action": "start"})["state"] == "ready"
+    replay_res = bundle.dispatch(
+        "teach",
+        {"action": "replay", "trajectory_name": "demo_cancel", "point_time_s": 1.0, "confirm_move": True},
+    )
+    assert replay_res["state"] == "running"
+    assert sdk.trajectory_point_written.wait(timeout=2.0)
+    assert ownership.owner == "teach"
+
+    teach_stop = bundle.dispatch("teach", {"action": "stop"})
+    assert teach_stop["state"] == "idle"
+    assert FakeTrajectoryControlAction.CANCEL in sdk.state["trajectory_control_actions"]
+    assert sdk.state["idle_calls"] >= 1
+    assert arm._active_motion_thread is None
+    assert ownership.owner is None
+    assert bundle.dispatch("teach", {"action": "info"})["state"] == "idle"

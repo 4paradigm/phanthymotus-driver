@@ -63,6 +63,7 @@ class ArmPlugin:
 
         self._lock = threading.RLock()
         self._started = False
+        self._active_tools: set[str] = set()
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._node = None
@@ -70,6 +71,9 @@ class ArmPlugin:
         self._msg_type = None
 
         self._active_motion_cancel: threading.Event | None = None
+        self._active_motion_thread: threading.Thread | None = None
+        self._active_motion_done: threading.Event | None = None
+        self._active_motion_owner: str | None = None
         self._task_lease: object | None = None
         self._freedrive_active = False
         self._freedrive_cancel: threading.Event | None = None
@@ -315,7 +319,17 @@ class ArmPlugin:
             teach_tool,
         ]
 
-    def start(self) -> None:
+    _SENSOR_TOOLS = ("joints", "robot_state", "estop")
+    _ACTUATOR_TOOLS = ("motor_power", "arm_control", "teach")
+    _LIFECYCLE_TOOLS = _SENSOR_TOOLS + _ACTUATOR_TOOLS
+    _PUBLISHER_TOOL_MAP = {
+        "joints_skeleton": "joints",
+        "joint_angles": "joints",
+        "robot_state": "robot_state",
+        "estop": "estop",
+    }
+
+    def _ensure_telemetry_started(self) -> None:
         with self._lock:
             if self._started:
                 return
@@ -346,6 +360,36 @@ class ArmPlugin:
             )
             self._poll_thread.start()
 
+    def _stop_telemetry_thread(self) -> None:
+        with self._lock:
+            self._started = False
+            self._stop_event.set()
+            thread = self._poll_thread
+            self._poll_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _cancel_and_wait_active_motion(self, *, owner: str | None = None, timeout_s: float = 5.0) -> bool:
+        with self._lock:
+            if owner is not None and self._active_motion_owner not in (None, owner):
+                return False
+            cancel_ev = self._active_motion_cancel
+            thread = self._active_motion_thread
+            done_ev = self._active_motion_done
+            if cancel_ev is not None:
+                cancel_ev.set()
+        if done_ev is not None and thread is not threading.current_thread():
+            if not done_ev.wait(timeout=timeout_s):
+                raise RuntimeError(
+                    f"timed out after {timeout_s:.1f}s waiting for active arm motion cancellation"
+                )
+        return cancel_ev is not None or thread is not None
+
+    def start(self) -> None:
+        with self._lock:
+            self._active_tools.update(self._LIFECYCLE_TOOLS)
+        self._ensure_telemetry_started()
+
     def _release_task_lease(self) -> None:
         with self._lock:
             lease = self._task_lease
@@ -355,30 +399,37 @@ class ArmPlugin:
 
     def stop(self) -> None:
         with self._lock:
-            self._started = False
-            self._stop_event.set()
-            if self._active_motion_cancel is not None:
-                self._active_motion_cancel.set()
+            self._active_tools.clear()
             if self._freedrive_cancel is not None:
                 self._freedrive_cancel.set()
-            thread = self._poll_thread
-            self._poll_thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            freedrive_thread = self._freedrive_thread
+        shutdown_error: Exception | None = None
+        try:
+            self._cancel_and_wait_active_motion()
+        except Exception as exc:
+            shutdown_error = exc
+            print(f"[elite_arm] failed to cancel active motion during shutdown: {exc}", flush=True)
+        if (
+            freedrive_thread is not None
+            and freedrive_thread.is_alive()
+            and freedrive_thread is not threading.current_thread()
+        ):
+            freedrive_thread.join(timeout=2.0)
+        self._stop_telemetry_thread()
         with self._lock:
             has_task_lease = self._task_lease is not None
-        stop_task_error: Exception | None = None
         if has_task_lease:
             try:
                 self.client.stop_task()
             except Exception as exc:
-                stop_task_error = exc
+                if shutdown_error is None:
+                    shutdown_error = exc
                 print(f"[elite_arm] failed to stop active controller task during shutdown: {exc}", flush=True)
             else:
                 self._release_task_lease()
         self.client.disconnect()
-        if stop_task_error is not None:
-            raise stop_task_error
+        if shutdown_error is not None:
+            raise shutdown_error
 
     def response_sent(self, action_id: Any) -> None:
         self.arm_notifier.response_sent(action_id)
@@ -406,7 +457,11 @@ class ArmPlugin:
             "robot_state": self._robot_state_payload(snap),
             "estop": self._estop_payload(snap),
         }
+        with self._lock:
+            active_tools = set(self._active_tools)
         for key, body in payloads.items():
+            if self._PUBLISHER_TOOL_MAP.get(key) not in active_tools:
+                continue
             pub = self._publishers.get(key)
             if pub is not None:
                 try:
@@ -553,11 +608,9 @@ class ArmPlugin:
                 raise ArmBusyError("arm_control already has an active motion")
         lease = self.ownership.acquire("arm_control", reason=action)
         cancel_ev = threading.Event()
+        done_ev = threading.Event()
         action_id = f"armcafe_{action}_{uuid4().hex}"
         admitted = self.arm_notifier.admit(action_id)
-        with self._lock:
-            self._active_motion_cancel = cancel_ev
-
         def _worker() -> None:
             status = "error"
             result: dict[str, Any] = {}
@@ -581,13 +634,23 @@ class ArmPlugin:
                 status = "error"
                 result = {"ok": False, "state": "error", "action": action, "message": str(exc)}
             finally:
+                self.ownership.release(lease)
                 with self._lock:
                     if self._active_motion_cancel is cancel_ev:
                         self._active_motion_cancel = None
-                self.ownership.release(lease)
+                        self._active_motion_thread = None
+                        self._active_motion_done = None
+                        self._active_motion_owner = None
+                done_ev.set()
                 self.arm_notifier.emit(action_id, status, result)
 
-        threading.Thread(target=_worker, daemon=True, name=f"arm_{action}").start()
+        worker_thread = threading.Thread(target=_worker, daemon=True, name=f"arm_{action}")
+        with self._lock:
+            self._active_motion_cancel = cancel_ev
+            self._active_motion_thread = worker_thread
+            self._active_motion_done = done_ev
+            self._active_motion_owner = "arm_control"
+        worker_thread.start()
         return {"state": "running", "action_id": admitted, "action": action}
 
     # -- teach operations -------------------------------------------------------
@@ -706,11 +769,9 @@ class ArmPlugin:
         self.client.require_powered_and_released()
         lease = self.ownership.acquire("teach", reason=f"replay:{name}")
         cancel_ev = threading.Event()
+        done_ev = threading.Event()
         action_id = f"armcafe_replay_{uuid4().hex}"
         admitted = self.teach_notifier.admit(action_id)
-        with self._lock:
-            self._active_motion_cancel = cancel_ev
-
         def _worker() -> None:
             status = "error"
             result: dict[str, Any] = {}
@@ -735,13 +796,23 @@ class ArmPlugin:
                 status = "error"
                 result = {"ok": False, "state": "error", "trajectory_name": name, "message": str(exc)}
             finally:
+                self.ownership.release(lease)
                 with self._lock:
                     if self._active_motion_cancel is cancel_ev:
                         self._active_motion_cancel = None
-                self.ownership.release(lease)
+                        self._active_motion_thread = None
+                        self._active_motion_done = None
+                        self._active_motion_owner = None
+                done_ev.set()
                 self.teach_notifier.emit(action_id, status, result)
 
-        threading.Thread(target=_worker, daemon=True, name="arm_replay").start()
+        worker_thread = threading.Thread(target=_worker, daemon=True, name="arm_replay")
+        with self._lock:
+            self._active_motion_cancel = cancel_ev
+            self._active_motion_thread = worker_thread
+            self._active_motion_done = done_ev
+            self._active_motion_owner = "teach"
+        worker_thread.start()
         return {"state": "running", "action_id": admitted, "trajectory_name": name, "point_count": len(points)}
 
     # -- main dispatch ----------------------------------------------------------
@@ -770,20 +841,24 @@ class ArmPlugin:
             if action == "config":
                 return {"state": "configured", "arm": summary}
 
-        is_sensor = tool_name in ("joints", "robot_state", "estop")
+        is_sensor = tool_name in self._SENSOR_TOOLS
 
         if action == "info":
             active_state = "running" if is_sensor else "ready"
+            with self._lock:
+                is_active = tool_name in self._active_tools
             return {
-                "state": active_state if self._started else "idle",
+                "state": active_state if is_active else "idle",
                 "tool": tool_name,
                 "arm": self.client.config_summary(),
                 "ownership": self.ownership.snapshot(),
             }
 
         if action == "start":
-            self.start()
+            with self._lock:
+                self._active_tools.add(tool_name)
             if is_sensor:
+                self._ensure_telemetry_started()
                 snap = self.client.read_snapshot()
                 payload = (
                     self._joint_angles_payload(snap)
@@ -799,19 +874,22 @@ class ArmPlugin:
             if tool_name == "teach" and self._freedrive_active:
                 self._stop_freedrive({})
             if tool_name in ("arm_control", "teach"):
-                with self._lock:
-                    if self._active_motion_cancel is not None:
-                        self._active_motion_cancel.set()
+                self._cancel_and_wait_active_motion(owner=tool_name)
             if tool_name == "arm_control":
                 with self._lock:
                     has_task_lease = self._task_lease is not None
                 if has_task_lease:
                     self.client.stop_task()
                     self._release_task_lease()
+            with self._lock:
+                self._active_tools.discard(tool_name)
+                stop_poller = not (self._active_tools & set(self._SENSOR_TOOLS)) and self._task_lease is None
+            if stop_poller:
+                self._stop_telemetry_thread()
             return {"state": "idle"}
 
         # Sensors
-        if tool_name in ("joints", "robot_state", "estop"):
+        if tool_name in self._SENSOR_TOOLS:
             if action == tool_name:
                 snap = self.client.read_snapshot()
                 payload = (
@@ -821,7 +899,9 @@ class ArmPlugin:
                     if tool_name == "robot_state"
                     else self._estop_payload(snap)
                 )
-                return {"state": "running" if self._started else "idle", **payload}
+                with self._lock:
+                    is_active = tool_name in self._active_tools
+                return {"state": "running" if is_active else "idle", **payload}
             raise ValueError(f"unsupported {tool_name} action: {action}")
 
         # motor_power
@@ -853,9 +933,8 @@ class ArmPlugin:
             if action in ("move_j", "rel_move_j", "move_l"):
                 return self._start_arm_motion(action, args)
             if action == "stop_motion":
+                self._cancel_and_wait_active_motion()
                 with self._lock:
-                    if self._active_motion_cancel is not None:
-                        self._active_motion_cancel.set()
                     has_task_lease = self._task_lease is not None
                 self.client.stop_motion(require_task_stop=has_task_lease)
                 if has_task_lease:
@@ -938,9 +1017,7 @@ class ArmPlugin:
             if action == "stop_motion":
                 if self._freedrive_active:
                     return self._stop_freedrive(args)
-                with self._lock:
-                    if self._active_motion_cancel is not None:
-                        self._active_motion_cancel.set()
+                self._cancel_and_wait_active_motion(owner="teach")
                 self.client.stop_motion()
                 return {"state": "idle", "stopped": True}
             raise ValueError(f"unsupported teach action: {action}")

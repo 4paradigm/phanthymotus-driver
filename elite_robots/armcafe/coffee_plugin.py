@@ -46,6 +46,7 @@ class CoffeePlugin:
 
         self._lock = threading.RLock()
         self._started = False
+        self._active_tools: set[str] = set()
         self._stop_event = threading.Event()
         # Separate event for active cloud-order workers so card-level stop() (which only
         # pauses background state polling) never drops _active_order or the arm interlock.
@@ -240,7 +241,7 @@ class CoffeePlugin:
         )
         return [coffee_state_tool, coffee_maker_tool]
 
-    def start(self) -> None:
+    def _ensure_poller_started(self) -> None:
         with self._lock:
             if self._started:
                 return
@@ -270,7 +271,7 @@ class CoffeePlugin:
             )
             self._poll_thread.start()
 
-    def stop(self) -> None:
+    def _stop_poller(self) -> None:
         with self._lock:
             self._started = False
             self._stop_event.set()
@@ -278,6 +279,16 @@ class CoffeePlugin:
             self._poll_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+
+    def start(self) -> None:
+        with self._lock:
+            self._active_tools.update(("coffee_state", "coffee_maker"))
+        self._ensure_poller_started()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._active_tools.clear()
+        self._stop_poller()
 
     def response_sent(self, action_id: Any) -> None:
         self.notifier.response_sent(action_id)
@@ -569,19 +580,25 @@ class CoffeePlugin:
 
         if tool_name == "coffee_state":
             if action == "info":
+                with self._lock:
+                    is_active = "coffee_state" in self._active_tools
                 return {
-                    "state": "running" if self._started else "idle",
+                    "state": "running" if is_active else "idle",
                     "tool": "coffee_state",
                     "configured": self.client.configured,
                     "config": self.client.config_summary(),
                     "topics": self._topics["coffee_state"],
                 }
             if action == "start":
-                self.start()
+                with self._lock:
+                    self._active_tools.add("coffee_state")
+                self._ensure_poller_started()
                 snap = self._refresh_state()
                 return {"state": "running", **snap}
             if action == "stop":
-                self.stop()
+                with self._lock:
+                    self._active_tools.discard("coffee_state")
+                self._stop_poller()
                 return {"state": "idle"}
             if action == "status":
                 snap = self._refresh_state()
@@ -590,8 +607,10 @@ class CoffeePlugin:
 
         if tool_name == "coffee_maker":
             if action == "info":
+                with self._lock:
+                    is_active = "coffee_maker" in self._active_tools
                 return {
-                    "state": "ready" if self._started else "idle",
+                    "state": "ready" if is_active else "idle",
                     "tool": "coffee_maker",
                     "configured": self.client.configured,
                     "config": self.client.config_summary(),
@@ -599,10 +618,12 @@ class CoffeePlugin:
                     "ownership": self.ownership.snapshot(),
                 }
             if action == "start":
-                self.start()
+                with self._lock:
+                    self._active_tools.add("coffee_maker")
                 return {"state": "ready", "configured": self.client.configured}
             if action == "stop":
-                self.stop()
+                with self._lock:
+                    self._active_tools.discard("coffee_maker")
                 return {"state": "idle"}
             if action == "equipments":
                 items = self.client.query_equipments(
