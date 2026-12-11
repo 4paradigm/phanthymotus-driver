@@ -147,6 +147,14 @@ plugins:
   vision:
     enabled: true
     source: "slam"           # raw | slam —— slam 为重力对齐的 odom 标准坐标系源
+  # 拍照卡：订阅 vision 卡已转发的双目 JPEG（core 域），不重复订阅 Odin2 原始 topic。
+  # 依赖 camera 卡运行；照片写入宿主机持久目录，Agent Core 可经 /work/resource 读取。
+  vision_capture:
+    enabled: true
+    camera: "left"           # left | right —— 默认拍摄的一路
+    fps: 10                  # 录像帧率 1-15；Odin2 双目实测约 10 fps 以上
+    max_duration_s: 30       # 单段录像上限 1-30 秒
+    output_dir: /opt/phanthy-motus/data/vision_capture
   gait:
     enabled: true
     # Native SDK releases use either rl_basic or walk for basic locomotion.

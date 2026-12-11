@@ -72,7 +72,7 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
 COPY common/ /work/common/
-COPY main.py device.py control.py native_sdk.py virtual_gamepad.py config.yaml driver.yaml controlled_spatial_map.py /work/
+COPY main.py device.py control.py native_sdk.py virtual_gamepad.py vision_capture.py config.yaml driver.yaml controlled_spatial_map.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/
@@ -82,6 +82,18 @@ RUN echo "e634d402feeead175e7a669a77fa8d6aa5770e162fbd3c867503d4897dc2f166  /wor
 # 且避免 ALSA dmix 默认 ~341ms 大缓冲带来的流式播放延迟）
 COPY resource/asound.conf /etc/asound.conf
 COPY deploy/ /deploy/
+
+# FFmpeg CLI + ffprobe: only for vision_capture.record_video (silent H.264 MP4)
+# and on-device validation of the finished file. A separate layer, no
+# recommends, apt lists removed in the same layer. The encoder is exercised
+# here so an image whose ffmpeg cannot write H.264 fails to build instead of
+# failing on the robot.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
+    ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 \
+      -an -c:v libx264 -threads 1 -pix_fmt yuv420p -f mp4 -y /tmp/t800-encoder.mp4 && \
+    ffprobe -v error -show_entries stream=codec_name -of csv=p=0 /tmp/t800-encoder.mp4 | grep -qx h264 && \
+    rm /tmp/t800-encoder.mp4 && \
+    rm -rf /var/lib/apt/lists/*
 RUN . /opt/ros/humble/setup.sh && \
     . /ros_ws/install/setup.sh && \
     . /t800_ws/install/setup.sh && \
