@@ -81,6 +81,8 @@ class BodyMountSource:
             result.update(source='configured_mount' if self._fixed else 'tf',
                           version='configured_mount_v1' if self._fixed else 'capture_tf_v1',
                           epoch=self.epoch, accuracy_validated=False)
+        if self._fixed and result['parent_frame'] == 'base_link':
+            result['origin'] = 'ground_projected'
         if self.fixed_matrix is not None:
             result['matrix'] = deepcopy(self.fixed_matrix)
         return result

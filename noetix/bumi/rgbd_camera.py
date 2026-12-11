@@ -198,8 +198,8 @@ class RgbdCameraPublisher:
         self.body_mount = BodyMountSource(node, self.root,
             body_frame=os.environ.get('CAMERA_BODY_FRAME', 'base_link'),
             camera_frame=lambda: self.frame_id,
-            clock_id=lambda: self.clock_id + '/' + str(self.clocks[0].domain),
-            fixed_matrix=fixed_matrix, numeric_only=True)
+            clock_id=lambda: 'host_realtime',
+            fixed_matrix=fixed_matrix, numeric_only=False)
         self.mount_error = None
         self._reported_mount = None
         self.report(dict(ready=False, camera_info=[], error='awaiting calibrated capture',
@@ -370,8 +370,14 @@ class RgbdCameraPublisher:
             declarations = camera_declarations(
                 self.root, g, self.frame_id, self.clock_id + '/' + domains[0],
                 domains[0], self.clocks[0].offset, source_epoch=self.clock_id)
+            ns = self.root.strip('/').split('/')[0] or 'robot'
             for declaration in declarations:
-                declaration['vendor']['body_mount'] = deepcopy(mount)
+                declaration['vendor'].update(
+                    clock_id='host_realtime',
+                    timestamp_semantics='source_capture_mapped',
+                    clock_reference=dict(domain_id=ns, clock_id='host_realtime', timestamp_basis='host_realtime'),
+                    body_mount=deepcopy(mount),
+                )
             self.report(dict(ready=True, error=None, camera_info=declarations,
                              body_mount_status=mount_status))
             self._reported_mount = deepcopy(mount)

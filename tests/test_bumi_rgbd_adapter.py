@@ -351,7 +351,7 @@ def test_bumi_mount_constructor_uses_existing_node_optical_frame_and_mapped_cloc
     assert args['body_frame'] == expected
     assert args['camera_frame']() == 'robot_rgb_optical'
     publisher.clocks[0].domain = 'hardware_clock'
-    assert args['clock_id']() == publisher.clock_id + '/hardware_clock'
+    assert args['clock_id']() == 'host_realtime'
 
 
 def actual_mount(monkeypatch, path, parent, child, clock, events, **kwargs):
@@ -513,7 +513,12 @@ def test_shared_depth_uses_original_topic_with_no_duplicate_encoder(source):
     rgb, depth = declarations.values()
     assert rgb['K'] == depth['K']
     assert rgb['id'] == depth['id']
-    assert 'clock_id' not in rgb['vendor'] and 'clock_id' not in depth['vendor']
+    assert rgb['vendor']['clock_id'] == 'host_realtime'
+    assert depth['vendor']['clock_id'] == 'host_realtime'
+    assert rgb['vendor']['timestamp_semantics'] == 'source_capture_mapped'
+    assert rgb['vendor']['clock_reference'] == {
+        'domain_id': 'robot', 'clock_id': 'host_realtime', 'timestamp_basis': 'host_realtime',
+    }
 
 
 def test_stopped_card_suppresses_only_its_images_and_restart_uses_next_capture(source):
@@ -755,5 +760,9 @@ def test_camera_declarations_omit_source_clock_and_accuracy_claims(source):
     for d in notices[-1]['camera_info']:
         v = d['vendor']
         assert v['frame_id'] == 'robot_rgb_optical'
+        assert v['clock_id'] == 'host_realtime'
+        assert v['clock_reference'] == {
+            'domain_id': 'robot', 'clock_id': 'host_realtime', 'timestamp_basis': 'host_realtime',
+        }
         assert not {'pose_reference', 'source_id', 'source_epoch', 'clock_mapping_uncertainty_ns',
-                    'clock_mapping_verified', 'clock_reference', 'clock_id'} & v.keys()
+                    'clock_mapping_verified'} & v.keys()
