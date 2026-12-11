@@ -565,7 +565,7 @@ class CoffeePlugin:
         if tool_name == "coffee_state":
             if action == "info":
                 return {
-                    "state": "ok",
+                    "state": "running" if self._started else "idle",
                     "tool": "coffee_state",
                     "configured": self.client.configured,
                     "config": self.client.config_summary(),
@@ -577,7 +577,7 @@ class CoffeePlugin:
                 return {"state": "running", **snap}
             if action == "stop":
                 self.stop()
-                return {"state": "stopped"}
+                return {"state": "idle"}
             if action == "status":
                 snap = self._refresh_state()
                 return {"state": "ok", **snap}
@@ -586,7 +586,7 @@ class CoffeePlugin:
         if tool_name == "coffee_maker":
             if action == "info":
                 return {
-                    "state": "ok",
+                    "state": "ready" if self._started else "idle",
                     "tool": "coffee_maker",
                     "configured": self.client.configured,
                     "config": self.client.config_summary(),
@@ -595,10 +595,10 @@ class CoffeePlugin:
                 }
             if action == "start":
                 self.start()
-                return {"state": "running", "configured": self.client.configured}
+                return {"state": "ready", "configured": self.client.configured}
             if action == "stop":
                 self.stop()
-                return {"state": "stopped"}
+                return {"state": "idle"}
             if action == "equipments":
                 items = self.client.query_equipments(
                     corp_uuid=args.get("corp_uuid"),

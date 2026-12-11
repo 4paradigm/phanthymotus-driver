@@ -70,6 +70,7 @@ class ArmPlugin:
         self._msg_type = None
 
         self._active_motion_cancel: threading.Event | None = None
+        self._task_lease: object | None = None
         self._freedrive_active = False
         self._freedrive_cancel: threading.Event | None = None
         self._freedrive_thread: threading.Thread | None = None
@@ -352,6 +353,13 @@ class ArmPlugin:
             )
             self._poll_thread.start()
 
+    def _release_task_lease(self) -> None:
+        with self._lock:
+            lease = self._task_lease
+            self._task_lease = None
+        if lease is not None:
+            self.ownership.release(lease)
+
     def stop(self) -> None:
         with self._lock:
             self._started = False
@@ -364,6 +372,7 @@ class ArmPlugin:
             self._poll_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        self._release_task_lease()
         self.client.disconnect()
 
     def response_sent(self, action_id: Any) -> None:
@@ -376,6 +385,8 @@ class ArmPlugin:
             if self.client.configured:
                 try:
                     snap = self.client.read_snapshot()
+                    if snap.get("runtime_state") in ("STOPPED", "IDLE", "DISCONNECTED"):
+                        self._release_task_lease()
                     self._publish_snapshot(snap)
                 except Exception:
                     pass
@@ -530,6 +541,11 @@ class ArmPlugin:
         else:
             raise ValueError(f"unsupported motion action: {action}")
 
+        with self._lock:
+            if self._task_lease is not None:
+                raise ArmBusyError("arm_control has an active controller task; call task_stop first")
+            if self._active_motion_cancel is not None:
+                raise ArmBusyError("arm_control already has an active motion")
         lease = self.ownership.acquire("arm_control", reason=action)
         cancel_ev = threading.Event()
         action_id = f"armcafe_{action}_{uuid4().hex}"
@@ -750,9 +766,12 @@ class ArmPlugin:
             if action == "config":
                 return {"state": "configured", "arm": summary}
 
+        is_sensor = tool_name in ("joints", "robot_state", "estop")
+
         if action == "info":
+            active_state = "running" if is_sensor else "ready"
             return {
-                "state": "running" if self._started else "idle",
+                "state": active_state if self._started else "idle",
                 "tool": tool_name,
                 "arm": self.client.config_summary(),
                 "ownership": self.ownership.snapshot(),
@@ -760,7 +779,7 @@ class ArmPlugin:
 
         if action == "start":
             self.start()
-            if tool_name in ("joints", "robot_state", "estop"):
+            if is_sensor:
                 snap = self.client.read_snapshot()
                 payload = (
                     self._joint_angles_payload(snap)
@@ -770,7 +789,7 @@ class ArmPlugin:
                     else self._estop_payload(snap)
                 )
                 return {"state": "running", "topic_out": self._topics[tool_name], **payload}
-            return {"state": "running", "arm": self.client.config_summary()}
+            return {"state": "ready", "arm": self.client.config_summary()}
 
         if action == "stop":
             if tool_name == "teach" and self._freedrive_active:
@@ -779,6 +798,8 @@ class ArmPlugin:
                 with self._lock:
                     if self._active_motion_cancel is not None:
                         self._active_motion_cancel.set()
+            if tool_name == "arm_control":
+                self._release_task_lease()
             return {"state": "idle"}
 
         # Sensors
@@ -827,7 +848,10 @@ class ArmPlugin:
                 with self._lock:
                     if self._active_motion_cancel is not None:
                         self._active_motion_cancel.set()
-                self.client.stop_motion()
+                try:
+                    self.client.stop_motion()
+                finally:
+                    self._release_task_lease()
                 return {"state": "idle", "stopped": True}
             if action == "set_speed_scaling":
                 return {"state": "ok", **self.client.set_speed_scaling(args.get("speed_scaling"))}  # type: ignore[arg-type]
@@ -844,11 +868,30 @@ class ArmPlugin:
                 if args.get("confirm_move") is not True:
                     raise ValueError("confirm_move=true is required for task_play")
                 self._check_coffee_not_busy()
-                return {"state": "running", **self.client.play_task()}
+                with self._lock:
+                    if self._active_motion_cancel is not None:
+                        raise ArmBusyError("arm_control already has an active motion")
+                    existing_lease = self._task_lease
+                lease = existing_lease if existing_lease is not None else self.ownership.acquire("arm_control", reason="task_play")
+                try:
+                    # Re-check coffee busy after acquiring lease to close race window.
+                    self._check_coffee_not_busy()
+                    res = self.client.play_task()
+                except Exception:
+                    if existing_lease is None:
+                        self.ownership.release(lease)
+                    raise
+                with self._lock:
+                    self._task_lease = lease
+                return {"state": "running", **res}
             if action == "task_pause":
                 return {"state": "paused", **self.client.pause_task()}
             if action == "task_stop":
-                return {"state": "idle", **self.client.stop_task()}
+                try:
+                    res = self.client.stop_task()
+                finally:
+                    self._release_task_lease()
+                return {"state": "idle", **res}
             raise ValueError(f"unsupported arm_control action: {action}")
 
         # teach

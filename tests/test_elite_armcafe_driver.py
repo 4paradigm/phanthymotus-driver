@@ -276,16 +276,21 @@ def test_driver_yaml_and_tool_schemas_contract():
     for dangerous in ("motor_power", "arm_control", "teach"):
         assert tool_map[dangerous]["inputSchema"]["x-is-dangerous"] is True
 
-    # Every non-resource card must answer start/stop/info with a dict containing state.
+    # Verify exact lifecycle state contract for sensors vs actuators.
     for name, definition in tool_map.items():
         if definition["type"] == "resource":
             res = bundle.dispatch(name, {})
             assert res["available"] is True
             continue
-        for action in ("info", "start", "stop"):
-            res = bundle.dispatch(name, {"action": action})
-            assert isinstance(res, dict), f"{name}.{action} returned non-dict"
-            assert "state" in res, f"{name}.{action} missing state"
+        expected_start = "running" if definition["type"] == "sensor" else "ready"
+        info_before = bundle.dispatch(name, {"action": "info"})
+        assert isinstance(info_before, dict) and "state" in info_before
+        res_start = bundle.dispatch(name, {"action": "start"})
+        assert res_start["state"] == expected_start, f"{name}.start returned {res_start['state']!r}, expected {expected_start!r}"
+        info_after = bundle.dispatch(name, {"action": "info"})
+        assert info_after["state"] == expected_start, f"{name}.info returned {info_after['state']!r}, expected {expected_start!r}"
+        res_stop = bundle.dispatch(name, {"action": "stop"})
+        assert res_stop["state"] == "idle", f"{name}.stop returned {res_stop['state']!r}, expected 'idle'"
 
 
 # ── Coffee Client & Plugin Tests ─────────────────────────────────────────────
@@ -503,3 +508,43 @@ def test_model_urdf_all_models_and_autodetect():
         root = ET.fromstring(res["urdf"])
         revolute = [j.get("name") for j in root.findall("joint") if j.get("type") == "revolute"]
         assert revolute == list(JOINT_NAMES)
+
+
+def test_task_play_ownership_mutual_exclusion():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership)
+    bundle = DriverBundle([arm])
+
+    # 1. task_play acquires arm_control lease and blocks teach / coffee / concurrent move_j.
+    res_play = bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert res_play["state"] == "running"
+    assert ownership.owner == "arm_control"
+
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("teach", {"action": "start_freedrive", "trajectory_name": "t1", "confirm_move": True})
+    with pytest.raises(ArmBusyError):
+        ownership.acquire("coffee_maker", reason="make")
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+
+    # 2. task_stop releases lease so other cards can acquire.
+    res_stop = bundle.dispatch("arm_control", {"action": "task_stop"})
+    assert res_stop["state"] == "idle"
+    assert ownership.owner is None
+
+    # 3. task_play is rejected while teach or coffee owns the arm.
+    teach_lease = ownership.acquire("teach", reason="freedrive")
+    try:
+        with pytest.raises(ArmBusyError):
+            bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    finally:
+        ownership.release(teach_lease)
+
+    # 4. Failed task_play (e.g. unpowered arm) must not leak the ownership lease.
+    sdk.state["robot_mode"] = FakeRobotMode.POWER_OFF
+    with pytest.raises(ArmPowerRequiredError):
+        bundle.dispatch("arm_control", {"action": "task_play", "confirm_move": True})
+    assert ownership.owner is None

@@ -1,3 +1,1 @@
-PyYAML>=6.0
-# elite_cs_sdk 需从 Elite_Robots_CS_SDK + Elite_Robots_CS_SDK_Python 编译安装 wheel，
-# 未发布至公共 PyPI；参见 Dockerfile 与 README.md。
+PyYAML==6.0.2
