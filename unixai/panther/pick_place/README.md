@@ -1,0 +1,213 @@
+# vision_pick_and_drop（Panther）
+
+Panther Driver 的 ACTUATOR 卡片，接口与 RealMan RM75 的同名卡片一致
+（`realman/rm75_6f_v/pick_place/README.md`）：`observe` 拍一张可用于抓放的 RGB-D 照片，
+`grab_to` 按照片中的目标点搬运，`grab_by` 按照片方向移动指定毫米，`cancel` 中止。
+相机是头部 Orbbec Gemini 2，执行臂默认是右臂和右夹爪（`config.yaml` 的 `side`），
+从正上方竖直抓取。启动、配置和页面刷新不会触发运动。
+
+## 画布数据流
+
+```text
+camera_depth ─────────────────→ vision_pick_and_drop 输入 1：深度图像
+camera_color ─┬───────────────→ vision_pick_and_drop 输入 2：RGB 图像
+              └→ VOP ─────────→ vision_pick_and_drop 输入 3：物品列表
+大模型 ── MCP / ACP ───────────↔ vision_pick_and_drop
+```
+
+RGB 和深度必须是本 Driver 的 `camera_color`、`camera_depth` 输出：两者已由 Driver 配准、
+去畸变到同一个 640×480 针孔相机，内参取自 Driver 自己的 `camera_info` 声明，
+相机位姿按拍摄时刻的 TF 计算（与 `camera/body_mount` 同一规则）。连接其他相机会被拒绝。
+VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片按 `/rgb`、`/depth`、`/objects`
+识别三路输入，不依赖连线顺序。
+
+画布数据在 Agent Core 的 DDS 域（42，Fast DDS），Panther 进程在机器人域 0（CycloneDDS）。
+与 `base_servo` 相同，卡片启动一个子进程在域 42 订阅三路输入，经有界队列转给主进程。
+停止卡片只结束这个子进程，不会停用相机或影响其他订阅者。
+
+## 执行契约
+
+与 RM75 相同：
+
+- `observe`、`grab_to`、`grab_by` 每次都必须显式传 `confirm_motion: true`，否则返回
+  `CONFIRMATION_REQUIRED`，不占用机械臂。
+- 通过检查后立即返回 `state: "running"` 和 `action_id`，后台执行，结束时通过
+  `${AGENT_CORE_URL}/api/acp/complete` 上报 `completed`、`error` 或 `cancelled`。
+  上报使用 Panther Driver 现有的完成通知（与 `arm_control`、`head` 相同）。
+- 输入 Schema 声明 `x-completion.actions` 为三个运动动作、`x-is-dangerous: true`、
+  `x-resource: ["arm_r", "hand_r"]`（左臂时为 `arm_l`、`hand_l`），中断钩子调用 `cancel`。
+- 每张照片只供一次搬运，首次下发设备命令即消费；搬运在规划阶段被拒绝时保留照片，
+  可以修正参数后重试。无照片时返回 `OBSERVATION_REQUIRED`。
+
+## 与 RM75 的差异
+
+| 项目 | RM75 | Panther |
+| --- | --- | --- |
+| 相机 | 腕上 RealSense，SDK 读标定并 `align(color)` | 头部 Orbbec，Driver 已配准，读 Driver 自己的内参 |
+| 坐标 | 固定安装映射 + X/Y 补偿 | 拍摄时刻 TF：`body_link ← 相机光学系`，无需补偿 |
+| 运动 | 控制器笛卡尔 `rm_movel` | 实机 URDF 上的数值 IK + `FollowJointTrajectory` 多点轨迹 |
+| 下降深度 | 配置的固定距离 | 由深度测出物体高度：指尖到顶面下 `grasp_depth_mm`，离桌面至少 10 mm |
+| 夹爪 | 力度寄存器 | 无力控：按测得宽度张开，合到“宽度 − `squeeze_mm`” |
+| 夹到判断 | 不判断（`grasp_checked=false`） | 按手指停住的位置判断 |
+| 观察位 | 每次移到配置关节角 | 可选；为空时不动手臂 |
+
+## observe
+
+1. 配置了 `observation_joints_deg` 时，先占用手臂并移到观察姿态；为空时不动手臂，
+   使用者须保证手臂不挡住桌面。
+2. 等三路输入就绪。头部、手臂各关节变化不超过 0.2°、升降不超过 1 mm 视为静止，
+   否则重新开始静止窗口。静止窗口、VOP 首个在途结果丢弃、RGB-D 0.2 s 内配对的规则与 RM75 相同；
+   时间戳使用相机图像头里的拍摄时间。
+3. 保存一份 RGB、深度、物品列表、内参、拍摄时刻相机位姿、升降高度和底盘里程计位姿，
+   只存在内存里。
+
+第 2 步最多等 `observe_timeout_s`（默认 20 s）。超时返回 `OBSERVATION_TIMEOUT`，结果里的
+`diagnostics` 说明卡在哪一步：
+
+- `window_restarts`：静止窗口被打断的次数，分 `robot_moved`（关节/升降变化超限）、
+  `inputs_not_fresh`、`scene_changed`（画面里有东西在动）；
+- `largest_motion`：每个头部/手臂关节和升降在两次检查之间的最大变化（°/mm），
+  用来判断是真在动还是反馈本身抖动超过 0.2° / 1 mm；
+- `rgb_frames_checked`、`vop_results_after_settle`：静止后检查过的 RGB 帧数和收到的 VOP 结果数；
+- `vop_results_unpaired`：VOP 结果没配上 RGB-D 的原因（0.2 s 内没有 RGB、没有深度、结果已超过 1 s）；
+- 输入一直没就绪时是 `inputs_missing`。
+
+结果包含 `observation_id`、`captured_at`、`width/height`、`objects`、`count`、`objects_timestamp`、
+`synchronization` 和 `camera_pose_source`。`camera_pose_source` 为 `configured_cad_estimate` 时，
+相机到头部的安装偏移还是 CAD 估计，见下文“上机前”。
+
+## 位置坐标
+
+与 RM75 相同：四个位置参数都使用最近一次观察照片的中心归一化坐标 `[-1, 1]`，照片中心 `(0, 0)`，
+X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
+
+`grab_by` 的 `delta_x`、`delta_y` 是桌面上的毫米位移，方向取照片的右方和下方在桌面上的投影：
+头部相机朝前下方看时，**`delta_y` 为正表示向机器人靠近，为负表示远离机器人**；
+`delta_x` 为正表示向照片右方。
+
+`rotation_deg` 可选，表示放置时夹爪绕竖直轴相对抓取时转过的角度，俯视正值顺时针。
+
+## 规划（动作前全部算好）
+
+搬运在发出第一条设备命令之前完成全部计算，任何一项不满足都返回 `code: "REJECTED"`，不运动：
+
+1. 拍照后底盘移动超过 10 mm 或 1°、升降移动超过 3 mm（目标是相对机身测得的）。
+2. 在保存的深度中拟合桌面（RANSAC，法向与竖直夹角不超过 10°）。
+3. 从抓取点向外找连通的、高出桌面的区域作为物体，求俯视轮廓最窄方向作为夹爪闭合方向，
+   得到宽度、长度和高度。物体须高出桌面至少 15 mm、宽度在 3 mm 到“全开宽度 − 10 mm”之间、
+   且与周围物体分开（区域不能伸到 75 mm 选择半径的边界）。
+4. 放置点：`grab_to` 取目标像素射线与桌面的交点，`grab_by` 由抓取中心加位移。放置区域必须在照片内、
+   可见，且除被搬运物体本身外没有高出桌面 15 mm 的东西。
+5. 手指路径：每个夹爪方向都检查两根手指经过的竖直区域（沿闭合方向从开口到开口外加手指厚度，
+   横向为手指宽度，各放宽 4 mm）。抓取时是张开下降的路径，放置时是从夹紧张开到全开的范围。
+   区域里除被搬运物体外有至少 10 个可见深度点高过指尖，就换下一个方向；所有方向都被挡时返回
+   “The open fingers would hit something … mm high beside the object / at the placement”。
+   被高物体挡住、相机看不到的地方无法检查。
+6. 在实机 `/robot_description` 上，从 `body_link` 到夹爪连接件逐段求逆解：预备姿态 → 抓取点上方
+   （关节空间）→ 竖直下降 → 抬起 → 在接近高度直线水平移动 → 竖直下降 → 抬起 → 回预备姿态。
+   直线段每 1～2 cm 一个路点，相邻路点关节跳变超过 0.2 rad 视为需要翻转构型，拒绝。
+   夹爪闭合方向有两个对称解；接近圆形的物体再多试几个方向。
+7. 每个路点都按 Driver 的限位（随包 URDF 与实机 URDF 的交集）检查，速度不超过
+   `arm_control.max_speed_deg_s` 和本卡片的 `joint_speed_deg_s`。
+
+## 搬运流程
+
+1. 移到预备姿态 `ready_joints_deg`。**厂商休息姿态下手太低，张开夹爪会顶到底座**，
+   所以必须先抬臂再开合。
+2. 张开到“物体宽度 + `open_margin_mm`”（不超过全开）。
+3. 移到抓取点上方 `approach_height_mm`，竖直下降。
+4. 夹到“物体宽度 − `squeeze_mm`”对应的位置，等手指停稳；按停住位置判断是否夹到。
+5. 竖直抬起，水平移到放置点上方（可按 `rotation_deg` 转动夹爪），竖直下降到物体底面离桌面
+   `place_release_height_mm`，张开，竖直抬起。
+6. 回预备姿态，合上空夹爪。卡片不负责回到厂商休息姿态（它在 URDF 限位之外）。
+
+整个动作只切换一次控制器（`dual_arm_forward` → 该侧 `joint_trajectory`），结束后恢复。
+动作期间 `arm_control` 不能移动同一手臂；`arm_control` 的 `stop` 和中断也会停止本卡片的轨迹。
+
+## 夹爪
+
+OmniPicker 的命令只有 0（开）～1（合）的位置，没有速度和力；`close` 会以厂商固定的力一直夹紧，
+2026-12-04 测试时 6 cm 的矿泉水瓶被夹扁。本卡片因此按宽度下发位置。位置与开口宽度的关系
+（右夹爪 2026-12-04 实测，全开 97 mm，空夹合到底停在 0.927）：
+
+```text
+width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
+```
+
+曲线穿过 0→97 mm、0.316→73 mm（7.3 cm 硬物）、0.67→27 mm（2.7 cm 硬物）、0.927→0 mm 四个点，
+空夹 `set 0.5`（约 50 mm）目测一致。换夹爪后在 `config.yaml` 的 `gripper_curve` 里重新标定。
+
+夹到判断：下发位置比物体窄，手指被物体挡住时会停在比命令更开的位置；停住位置比命令至少开
+0.012（约 1.5 mm）判为夹到。没夹到且 `abort_on_missed_grasp=true` 时，抬起、张开、回预备姿态、
+合爪，返回 `code: "GRASP_NOT_DETECTED"`。软物体可能被压缩到命令位置而误判，可以关闭该配置。
+
+夹爪反馈在接近全开时有时出现 `-32.7xx`，看起来像厂商节点的数值解码问题（真实值应接近 0），
+尚未与厂商确认。本卡片把 `[-0.1, 1.1]` 以外的反馈当作无效样本忽略，不做改写。
+
+## 结果
+
+成功时 `result` 包含 `pick_pixel`、`place_pixel`（`grab_to`）、`pick_body_mm`、`place_body_mm`、
+`object_width_mm/length_mm/height_mm`、`gripper_open_width_mm`、`gripper_close_width_mm`、
+`grasp`（命令位置、停住位置、`detected`）、`grasp_checked`、`transfer_completed`、`return_completed`、
+`stage`、`last_completed_stage`、`holding_object_possible`、`release_completed`、`recovery_required`、
+`observation` 和 `observation_required`，含义与 RM75 相同。
+
+`recovery_required=true` 表示夹爪里可能还有物体（已闭合、尚未在放置点张开），
+须人工确认并安全处理后再开始新任务，不要直接重新观察或从头重试。
+
+动过手臂的动作（`grab_to`、`grab_by`、配了观察姿态的 `observe`）结束时都会把手臂切回原来的控制器，
+结果里的 `controllers_restored` 表示是否切回成功。切回失败时动作一律按 `error` 结束，`ok=false`，
+`restore_error` 写明原因，照片作废（需要重新 `observe`）；原本成功的动作返回
+`CONTROLLER_RESTORE_FAILED`，原本已失败或已取消的动作保留原来的 `code`、`recovery_required`。
+同时驱动锁住双臂：之后本卡和 `arm_control` 的任何手臂动作都返回 `ARM_CONTROLLER_FAULT`，
+直到人工检查后执行 `arm_control recover`，由驱动把控制器切回并重新读取状态核实无误才解锁。
+`arm_control` 自己的动作切回失败也会同样锁住。
+
+## 配置
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `joint_speed_deg_s` | 15 | 最快关节速度，1～30 °/s，且不超过 `arm_control.max_speed_deg_s` |
+| `linear_speed_mm_s` | 40 | 直线升降和水平搬运速度，5～100 mm/s |
+| `ready_joints_deg` | 空 | 预备姿态 8 个关节角（°）。为空时拒绝搬运（`CONFIG_REQUIRED`） |
+| `observation_joints_deg` | 空 | 观察姿态；为空时 `observe` 不动手臂 |
+| `approach_height_mm` | 100 | 抓取/放置点上方的接近和抬起高度 |
+| `grasp_depth_mm` | 25 | 指尖在物体顶面以下的深度 |
+| `squeeze_mm` | 5 | 夹紧命令比物体窄的毫米数 |
+| `open_margin_mm` | 15 | 下降前张开比物体宽的毫米数 |
+| `place_release_height_mm` | 10 | 放置时物体底面离桌面的高度 |
+| `abort_on_missed_grasp` | true | 没夹到时返回而不继续搬运 |
+| `observe_timeout_s` | 20 | `observe` 等静止 RGB-D 和 VOP 结果的最长时间，5～60 s |
+| `observe_after_transfer` | false | 搬运后是否再拍一张照片（同 RM75） |
+
+`config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
+`tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
+（手指沿闭合方向的厚度和横向宽度，默认 15 / 30 mm，是偏保守的估计），以及两个姿态的默认值。
+
+## 上机前
+
+卡片默认关闭（`config.yaml` 中 `enabled: false`），也不在 `driver.yaml` 中列出，
+以免未经真机验证的运动随镜像发布。测量时只在临时测试容器（`run-pr-image.sh` 启动的）里打开：
+
+```bash
+docker exec embodied-unixai-panther sed -i \
+  '/^  vision_pick_and_drop:/,/enabled:/s/enabled: false/enabled: true/' /work/config.yaml
+docker restart embodied-unixai-panther
+```
+
+以下各项需要在真机上测量，未完成时卡片会拒绝或精度未知：
+
+1. **预备姿态**：用 `arm_control` 低速找一个手抬离底座、夹爪可以安全开合、又不挡头部相机视线的姿态，
+   填入 `ready_joints_deg`。8 个关节都必须在 URDF 限位内（厂商休息姿态的 `joint_ra0` 约 −64°，
+   超出 −39.9° 的下限，不能作为目标）。
+2. **工具点**：确认 `tool_offset_m` 对应两指尖中点：让夹爪悬在已知高度的桌面上方，比较 FK 与实测。
+3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
+   用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
+4. **手指尺寸**：量出指尖附近手指沿闭合方向的厚度和横向宽度，更新 `finger_thickness_mm`、`finger_width_mm`。
+5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
+6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
+
+## 生命周期
+
+`cancel` 中止当前动作：正在执行的轨迹被取消、控制器恢复、不自动松爪。`stop` 中止并停止输入子进程。
+重新观察、配置变化、输入重新绑定或输入来源变化都会使当前照片失效。

@@ -20,6 +20,12 @@ required for discovery.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
+- Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
+  camera and VOP, then picks and places one object top-down with the right arm
+  and gripper. Same MCP/ACP contract as RealMan RM75's card; see
+  [pick_place/README.md](pick_place/README.md). It stays disabled and out of
+  `driver.yaml` until its calibration and a low-speed run pass on the robot;
+  transfers are also refused until a measured `ready_joints_deg` is configured.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -433,6 +439,13 @@ Every move is also held to `max_speed_deg_s` (30°/s by default) on its fastest
 joint: a shorter `duration_s` is lengthened, and the result carries
 `requested_duration_s`. A move that would need more than `max_duration_s` at
 that speed is rejected; split it.
+If an arm action (an `arm_control` move or a card holding the arm, such as
+`vision_pick_and_drop`) cannot switch the controllers back afterwards, the
+driver latches an arm fault: every later arm move or arm claim is rejected with
+`ARM_CONTROLLER_FAULT`, and `info` reports `state: fault` with the error. After
+checking the robot, run `arm_control recover`: it switches the controllers to
+the modes the failed restore owed, reads them back from controller_manager, and
+clears the fault only if they match.
 The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 `shoulder_raise`, `elbow_rot`, `elbow_flex`, and `wrist_1` through `wrist_3`).
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
@@ -442,6 +455,8 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
+- `vision_pick_and_drop`: ready pose, tool point, camera mount, finger size and
+  a low-speed first run need a hardware test before it is enabled.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 
@@ -451,6 +466,7 @@ put the degree range first so narrow cards show the safety limit. The old
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
 python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/tests/test_pick_place.py
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository
