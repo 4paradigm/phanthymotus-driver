@@ -98,10 +98,12 @@ class NavigationPreflight:
         if args is None:
             return self.info()
         topics = resolve_topics(args)
-        declarations = args.get("camera_info") or {}
-        if not isinstance(declarations, dict):
-            raise ValueError("camera_info must be indexed by topic")
-        camera = camera_info.for_topic(declarations.values(), topics["rgb"])
+        declarations = args.get("camera_info")
+        if isinstance(declarations, dict):
+            declarations = declarations.values()
+        elif declarations is not None and not isinstance(declarations, list):
+            raise ValueError("camera_info must be a list or a mapping keyed by topic")
+        camera = camera_info.for_topic(declarations, topics["rgb"])
         with self._lock:
             if self._topics:
                 if topics != self._topics:

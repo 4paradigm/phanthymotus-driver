@@ -52,6 +52,15 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(result["streams"]["depth"]["valid_fraction"], 1.0)
         self.assertEqual(result["blockers"], ["rgb_depth_frame_unverified", "camera_intrinsics_missing"])
 
+    def test_start_accepts_standard_camera_info_list(self):
+        cam = camera_info.build(topic=RGB, id="primebot/q1/rgb", width=640, height=464,
+                                K=[400, 0, 320, 0, 400, 232, 0, 0, 1], source="measured")
+        result = self.start(camera_info=[cam])
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(set(self.callbacks), {"rgb", "depth", "odom"})
+        self.assertTrue(result["camera_intrinsics_declared"])
+        self.assertEqual(result["camera_info_source"], "measured")
+
     def test_only_exact_frame_matches_and_stale_streams_fall_out(self):
         cam = camera_info.build(topic=RGB, id="primebot/q1/rgb", width=1280, height=720,
                                 K=[600, 0, 640, 0, 600, 360, 0, 0, 1], source="measured")
