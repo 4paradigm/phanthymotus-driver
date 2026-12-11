@@ -8,6 +8,8 @@ from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
 
+from common import logsafe
+
 
 class CoreBridge:
     def __init__(self, profile, domain, clock):
@@ -77,6 +79,7 @@ class CoreBridge:
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
+    logsafe.install(check_fd=False)
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     os.environ["ROS_DOMAIN_ID"] = str(domain)
 

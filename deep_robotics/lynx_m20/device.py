@@ -469,7 +469,7 @@ class M20StatePlugin:
                     "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
                 }
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        if action in ("start", "stop"): return {"state": "running" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}

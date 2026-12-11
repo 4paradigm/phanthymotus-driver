@@ -154,7 +154,7 @@ class LynxM20ContractTests(unittest.TestCase):
             tool_def["topic_out"],
         )
 
-    def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
+    def test_continuous_state_stream_lifecycle(self):
         class FakeStateNodes:
             diagnostic_topics = {
                 name: [{"topic": f"/host/lynx_m20/{name}", "format": "data/json"}]
@@ -163,6 +163,7 @@ class LynxM20ContractTests(unittest.TestCase):
             streams = {
                 "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
+                "joints": {"robot_topic": "/JOINTS_DATA", "topic": "/host/lynx_m20/state/joints", "format": "sensor/skeleton"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
             rtsp_streams = {
@@ -175,16 +176,18 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton", "video/h265"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
         for name in static_topics:
-            info = plugin.dispatch("info", {"_tool_name": name})
-            self.assertEqual("ready", info["state"])
-            self.assertEqual(static_topics[name], info["topic_out"])
+            with self.subTest(tool=name):
+                args = {"_tool_name": name}
+                self.assertEqual({"state": "ready", "topic_out": static_topics[name]}, plugin.dispatch("info", args))
+                self.assertEqual("running", plugin.dispatch("start", args)["state"])
+                self.assertEqual("idle", plugin.dispatch("stop", args)["state"])
         self.assertEqual(len(static_topics), len({outputs[0]["topic"] for outputs in static_topics.values()}))
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
@@ -394,6 +397,7 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_container_preserves_repository_depth_for_entrypoint(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
+        self.assertRegex(dockerfile, r"(?m)^ENV .*\bRCUTILS_COLORIZED_OUTPUT=0\b")
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
