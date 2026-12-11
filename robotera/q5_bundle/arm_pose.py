@@ -23,6 +23,14 @@ CARD = "arm_pose"
 CHANNELS = ("left_pose", "right_pose", "head_pose")
 ARM_CHANNELS = ("left_pose", "right_pose")
 FRAME = "base_link"
+DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
+CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
+DEPTH_MAX_AGE_S = 0.5
+CAMERA_SAMPLE_WAIT_S = 2.0
+DEPTH_RECONNECT_AFTER_S = 5.0
+CAMERA_TF_WAIT_S = 0.5
+HEAD_CAMERA_MOUNT = "head_rs_link"
+CAMERA_ROOT = "camera_link"
 ACTION_TIMEOUT_S = 60.0
 SETTLE_TIMEOUT_S = 3.0
 ACP_RESERVE_S = 6.0
@@ -42,15 +50,9 @@ IK_POSITION_TOLERANCE_M = 0.00002
 # Distance from the wrist mounting-face center (*_arm_flange_link) to the vendor
 # virtual point (*_hand_ee_link), measured along the flange +Z axis.
 HAND_EE_OFFSET_M = 0.064
-JOG_AXES = {
-    "forward": (1, 0, 0), "backward": (-1, 0, 0),
-    "left": (0, 1, 0), "right": (0, -1, 0),
-    "up": (0, 0, 1), "down": (0, 0, -1),
-}
-MIN_JOG_DISTANCE_M = 0.001
-MAX_JOG_DISTANCE_M = 0.10
-MAX_JOG_SPEED_M_S = 0.02
-ACTION_FIELDS = {"side", "x", "y", "z", "direction", "distance_m"}
+PALM_OFFSET_M = 0.060
+IMAGE_FIELDS = ("image_x", "image_y")
+ACTION_FIELDS = {"side", "x", "y", "z", *IMAGE_FIELDS, "offset_m"}
 
 
 class InvalidPath(Exception):
@@ -62,6 +64,17 @@ class Waypoint:
     position: tuple[float, float, float]
     orientation: tuple[float, float, float, float]
     joints: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class ImageApproach:
+    surface: np.ndarray
+    direction: np.ndarray
+    min_clearance_m: float
+
+    def palm_clearance(self, position, rotation):
+        palm = np.asarray(position) + PALM_OFFSET_M * rotation[:, 2]
+        return float((palm - self.surface) @ self.direction)
 
 
 def trajectory(start, target, speed, rate, max_step):
@@ -102,6 +115,12 @@ def _valid(pose):
             and math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01))
 
 
+class CameraError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 class MotionError(Exception):
     def __init__(self, code, message, *, details=None):
         super().__init__(message)
@@ -117,6 +136,177 @@ def _hand_ee(pose):
     """Vendor virtual point: mounting face plus HAND_EE_OFFSET_M along flange +Z."""
     offset = _quaternion_matrix(_xyzw(pose)) @ np.array((0.0, 0.0, HAND_EE_OFFSET_M))
     return tuple(a + b for a, b in zip(_xyz(pose), offset))
+
+
+def _transform_camera_point(transform, point):
+    q, t = transform.rotation, transform.translation
+    rotation = (q.x, q.y, q.z, q.w)
+    translation = np.array((t.x, t.y, t.z))
+    if not math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01) or not np.isfinite(translation).all():
+        raise CameraError("CAMERA_TF_UNAVAILABLE", "Invalid camera transform")
+    return _quaternion_matrix(rotation) @ point + translation
+
+
+def _back_project_depth(depth, info, image_x, image_y):
+    """Back-project a VOP color-image point into the color optical frame, in meters.
+
+    VOP uses unitless coordinates in [-1, 1], centered on the image.
+    Image X increases to the right and image Y increases downward.
+    The optical frame starts at the camera's optical center, with X right,
+    Y down and Z forward along the optical axis.
+    """
+    if (not depth.header.frame_id or depth.header.frame_id != info.header.frame_id
+            or (depth.width, depth.height) != (info.width, info.height)):
+        raise CameraError("CAMERA_CALIBRATION", "Aligned depth and camera intrinsics do not match")
+    fx, fy, cx, cy = (info.k[index] for index in (0, 4, 2, 5))
+    if not all(math.isfinite(value) for value in (fx, fy, cx, cy)) or min(fx, fy) <= 0:
+        raise CameraError("CAMERA_CALIBRATION", "Invalid color camera intrinsics")
+    if depth.encoding not in ("16UC1", "mono16") or (
+            min(depth.width, depth.height) <= 0 or depth.step < depth.width * 2
+            or len(depth.data) < depth.step * depth.height):
+        raise CameraError("DEPTH_INVALID", "Expected a 16-bit aligned depth image in millimeters")
+    u = min(round((image_x + 1) * depth.width / 2), depth.width - 1)
+    v = min(round((image_y + 1) * depth.height / 2), depth.height - 1)
+    offset = v * depth.step + u * 2
+    z = int.from_bytes(depth.data[offset:offset + 2], "big" if depth.is_bigendian else "little") / 1000
+    if z <= 0:
+        raise CameraError("DEPTH_INVALID", "The selected image point has no depth measurement")
+    x_distorted, y_distorted = (u - cx) / fx, (v - cy) / fy
+    x, y = x_distorted, y_distorted
+    if any(info.d):
+        if (info.distortion_model != "plumb_bob" or len(info.d) != 5
+                or not all(math.isfinite(value) for value in info.d)):
+            raise CameraError("CAMERA_CALIBRATION", "Unsupported color camera distortion model")
+        k1, k2, p1, p2, k3 = info.d
+        for _ in range(12):
+            r2 = x * x + y * y
+            radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+            dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+            dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+            if math.hypot(x * radial + dx - x_distorted, y * radial + dy - y_distorted) < 1e-7:
+                break
+            if not math.isfinite(radial) or radial <= 0:
+                raise CameraError("CAMERA_CALIBRATION", "Color camera undistortion failed")
+            x, y = (x_distorted - dx) / radial, (y_distorted - dy) / radial
+        else:
+            raise CameraError("CAMERA_CALIBRATION", "Color camera undistortion did not converge")
+    return np.array((x * z, y * z, z)), (u, v)
+
+
+class DepthCamera:
+    """Depth + intrinsics + TF for one camera; owned by one ROS node."""
+
+    def __init__(self, node, depth_max_age_s=DEPTH_MAX_AGE_S):
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo, Image
+        from tf2_ros import Buffer, TransformListener
+
+        self.node = node
+        self._depth_max_age_s = depth_max_age_s
+        self._camera_data = threading.Condition()
+        self._depth = None
+        self._camera_info = None
+        self._image_type = Image
+        self._depth_qos = qos_profile_sensor_data
+        self._depth_subscribed_at = time.monotonic()
+        self._tf = Buffer()
+        self._tf_listener = TransformListener(self._tf, node)
+        self._depth_subscription = node.create_subscription(Image, DEPTH_TOPIC, self._on_depth,
+                                                            qos_profile_sensor_data)
+        node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info, qos_profile_sensor_data)
+
+    def _on_depth(self, depth):
+        with self._camera_data:
+            self._depth = depth, time.monotonic()
+            self._camera_data.notify_all()
+
+    def _on_camera_info(self, info):
+        with self._camera_data:
+            self._camera_info = info
+            self._camera_data.notify_all()
+
+    def _recover_depth_subscription(self, depth_max_age_s):
+        # Called with the camera condition held so concurrent requests share one retry.
+        now = time.monotonic()
+        last_frame = self._depth[1] if self._depth is not None else self._depth_subscribed_at
+        if now - max(last_frame, self._depth_subscribed_at) < max(DEPTH_RECONNECT_AFTER_S, depth_max_age_s):
+            return
+        # Keep the last receive timestamp for diagnostics if the replacement also stalls.
+        self._depth_subscribed_at = now
+        try:
+            replacement = self.node.create_subscription(self._image_type, DEPTH_TOPIC, self._on_depth,
+                                                        self._depth_qos)
+        except Exception as exc:
+            self.node.get_logger().warning(f"Could not recreate aligned depth subscription: {exc}")
+            return
+        self.node.destroy_subscription(self._depth_subscription)
+        self._depth_subscription = replacement
+        self.node.get_logger().info(f"Recreated aligned depth subscription after {now - last_frame:.1f} s without depth")
+
+    def locate(self, x, y):
+        """Return the surface point and color optical origin in base_link."""
+        from rclpy.duration import Duration
+        from rclpy.time import Time
+        from tf2_ros import ExtrapolationException, LookupException, TransformException
+
+        if any(type(value) not in (int, float) or not -1 <= value <= 1 for value in (x, y)):
+            raise CameraError("BAD_ARGUMENT", "Provide image_x and image_y in [-1, 1]")
+        depth_max_age_s = self._depth_max_age_s
+
+        def camera_ready():
+            return (self._depth is not None and self._camera_info is not None
+                    and time.monotonic() - self._depth[1] <= depth_max_age_s)
+
+        with self._camera_data:
+            if not camera_ready():
+                self._recover_depth_subscription(depth_max_age_s)
+            ready = self._camera_data.wait_for(camera_ready, timeout=CAMERA_SAMPLE_WAIT_S)
+            sample, info = self._depth, self._camera_info
+        if not ready:
+            depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
+            self.node.get_logger().warning(
+                f"Could not get camera data: depth age={depth_age}, "
+                f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
+            )
+            raise CameraError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
+        depth = sample[0]
+        stamp = Time.from_msg(depth.header.stamp)
+        if not stamp.nanoseconds:
+            raise CameraError("DEPTH_INVALID", "The depth image has no capture timestamp")
+        point, pixel = _back_project_depth(depth, info, x, y)
+        if not np.isfinite(point).all():
+            raise CameraError("CAMERA_CALIBRATION", "Back-projected camera point is not finite")
+        optical_frame = depth.header.frame_id
+
+        def lookup(target, source):
+            try:
+                return self._tf.lookup_transform(target, source, stamp).transform
+            except (LookupException, ExtrapolationException):
+                # ROS callbacks keep receiving TF on the executor while the MCP request waits.
+                return self._tf.lookup_transform(
+                    target, source, stamp, timeout=Duration(seconds=CAMERA_TF_WAIT_S)).transform
+
+        target, source = CAMERA_ROOT, optical_frame
+        try:
+            camera_from_optical = lookup(target, source)
+            camera_point = _transform_camera_point(camera_from_optical, point)
+            camera_origin = _transform_camera_point(camera_from_optical, np.zeros(3))
+            # Robotera confirmed camera_link and head_rs_link share origin and axes.
+            target, source = FRAME, HEAD_CAMERA_MOUNT
+            base_from_mount = lookup(target, source)
+            position = _transform_camera_point(base_from_mount, camera_point)
+            origin = _transform_camera_point(base_from_mount, camera_origin)
+        except TransformException as exc:
+            self.node.get_logger().warning(
+                f"TF {target} <- {source} at depth stamp {stamp.nanoseconds} ns: {type(exc).__name__}: {exc}",
+            )
+            raise CameraError("CAMERA_TF_UNAVAILABLE", "Camera-to-base_link transform unavailable") from exc
+        if not (np.isfinite(position).all() and np.isfinite(origin).all()):
+            raise CameraError("CAMERA_TF_UNAVAILABLE", "Transformed camera coordinates are not finite")
+        return {"state": "located", "frame_id": FRAME, "point": dict(zip("xyz", map(float, position))),
+                "camera_origin": dict(zip("xyz", map(float, origin))),
+                "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),
+                "depth_stamp_ns": stamp.nanoseconds, "transform_source": "vendor_confirmed_coincident_mount"}
 
 
 class _RosTransport:
@@ -174,6 +364,7 @@ class Plugin:
         self._router = get_router(client, executor)
         self._hardware_enable = config.get("hardware_enable") is True
         self._transport = None
+        self._camera = None
         self._state_lock = threading.Lock()
         self._active = None
         self._cancel = threading.Event()
@@ -187,11 +378,15 @@ class Plugin:
         self._max_step = float(config.get("max_cartesian_step_m", MAX_CARTESIAN_STEP_M))
         self._joint_speed = float(config.get("max_joint_speed_rad_s", MAX_JOINT_SPEED_RAD_S))
         self._tracking_timeout = float(config.get("tracking_timeout_s", 1.0))
+        self._depth_max_age = float(config.get("depth_max_age_s", DEPTH_MAX_AGE_S))
+        self._palm_clearance_m = float(config.get("image_palm_clearance_m", 0.03))
         for name, value in (
             ("max_cartesian_speed_m_s", self._speed),
             ("max_cartesian_step_m", self._max_step),
             ("max_joint_speed_rad_s", self._joint_speed),
             ("tracking_timeout_s", self._tracking_timeout),
+            ("depth_max_age_s", self._depth_max_age),
+            ("image_palm_clearance_m", self._palm_clearance_m),
         ):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"arm_pose {name} must be finite and positive")
@@ -211,13 +406,15 @@ class Plugin:
             "inputSchema": {
                 "type": "object", "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "move", "jog", "pose", "stop", "info"]},
+                               "enum": ["start", "move", "move_to_image", "pose", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
-                    "direction": {"type": "string", "enum": list(JOG_AXES),
-                                  "description": "Direction relative to the Q5 chassis."},
-                    "distance_m": {"type": "number", "minimum": MIN_JOG_DISTANCE_M,
-                                   "maximum": MAX_JOG_DISTANCE_M,
-                                   "description": "Wrist displacement in meters."},
+                    "image_x": {"type": "number", "minimum": -1, "maximum": 1,
+                                "description": "Normalized Q5 color-image coordinate, positive to the right."},
+                    "image_y": {"type": "number", "minimum": -1, "maximum": 1,
+                                "description": "Normalized Q5 color-image coordinate, positive downward."},
+                    "offset_m": {"type": "number", "exclusiveMinimum": 0,
+                                 "default": self._palm_clearance_m + self._tolerance,
+                                 "description": "Optional distance in meters from the surface point toward the camera to the planned palm point."},
                     # Absolute wrist mounting-face target in the URDF chassis frame.
                     # Zero is the base_link origin. Directions are relative to Q5.
                     "x": {"type": "number", "description": "Mounting-face X in base_link (meters), positive forward."},
@@ -227,21 +424,21 @@ class Plugin:
                 "required": ["action"],
                 "additionalProperties": False,
                 "allOf": [{
-                    "if": {"properties": {"action": {"const": "jog"}}},
-                    "then": {"required": ["side", "direction", "distance_m"]},
+                    "if": {"properties": {"action": {"const": "move_to_image"}}},
+                    "then": {"required": ["side", *IMAGE_FIELDS]},
                 }],
                 "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
                     "move": {"params": ["side", "x", "y", "z"],
                              "description": "Move the wrist mounting face to an absolute XYZ target in the Q5 chassis frame."},
-                    "jog": {"params": ["side", "direction", "distance_m"],
-                            "description": "Move the wrist mounting face relative to its current position."},
+                    "move_to_image": {"params": ["side", *IMAGE_FIELDS, "offset_m"],
+                                      "description": "Approach a selected point along the Q5 color camera's viewing ray in a stationary scene."},
                     "pose": {"params": [],
                              "description": "Report the current left/right wrist mounting-face centers in base_link; points.hand_ee is the vendor virtual point."},
                     "stop": {"params": []}, "info": {"params": []},
                 },
-                "x-completion": {"actions": ["move", "jog"], "timeout": ACTION_TIMEOUT_S},
+                "x-completion": {"actions": ["move", "move_to_image"], "timeout": ACTION_TIMEOUT_S},
                 "x-resource": ["arm_l", "arm_r", "waist", "leg"],
             },
         }
@@ -307,23 +504,27 @@ class Plugin:
             if set(args) - ACTION_FIELDS:
                 return _error("BAD_ARGUMENT", "pose takes no arguments")
             return self._poses()
-        if action not in ("move", "jog"):
-            return _error("BAD_ARGUMENT", "Expected start, move, jog, pose, stop or info")
+        if action not in ("move", "move_to_image"):
+            return _error("BAD_ARGUMENT", "Expected start, move, move_to_image, pose, stop or info")
         side = args.get("side")
         if side not in ("left", "right"):
             return _error("BAD_ARGUMENT", "Provide side (left or right)")
         if set(args) - ACTION_FIELDS:
             return _error("BAD_ARGUMENT", "Unexpected arm motion argument")
-        relative = action == "jog"
-        if relative:
-            direction, distance = args.get("direction"), args.get("distance_m")
-            if (not isinstance(direction, str) or direction not in JOG_AXES
-                    or type(distance) not in (int, float)
-                    or not MIN_JOG_DISTANCE_M <= distance <= MAX_JOG_DISTANCE_M):
-                return _error("BAD_ARGUMENT",
-                              f"Provide a chassis direction and distance_m from "
-                              f"{MIN_JOG_DISTANCE_M:g} to {MAX_JOG_DISTANCE_M:g} m")
-            target = tuple(distance * axis for axis in JOG_AXES[direction])
+        image_offset_m = None
+        if action == "move_to_image":
+            target = tuple(args.get(field) for field in IMAGE_FIELDS)
+            if any(type(value) not in (int, float) or not -1 <= value <= 1 for value in target):
+                return _error("BAD_ARGUMENT", "Provide image_x and image_y in [-1, 1]")
+            offset = args.get("offset_m", self._palm_clearance_m + self._tolerance)
+            try:
+                if type(offset) not in (int, float):
+                    raise ValueError
+                image_offset_m = float(offset)
+                if not math.isfinite(image_offset_m) or image_offset_m <= 0:
+                    raise ValueError
+            except (ValueError, OverflowError):
+                return _error("BAD_ARGUMENT", "Provide a finite positive offset_m in meters")
         else:
             try:
                 coordinates = tuple(args[axis] for axis in "xyz")
@@ -345,7 +546,7 @@ class Plugin:
             self._active = action_id
             self._cancel.clear()
             worker = threading.Thread(target=self._move, args=(action_id, f"{side}_pose", target),
-                                      kwargs={"relative": True} if relative else {},
+                                      kwargs={"image_offset_m": image_offset_m},
                                       name="q5_arm_pose_move", daemon=True)
             try:
                 worker.start()
@@ -458,32 +659,70 @@ class Plugin:
                     "residual_m": residual, "frame_id": FRAME}
         return None
 
-    def _move(self, action_id, channel, target, *, relative=False):
+    def _image_location(self, coordinates):
+        try:
+            if self._camera is None:
+                self._camera = DepthCamera(self._transport.node, self._depth_max_age)
+            return self._camera.locate(*coordinates)
+        except ImportError as exc:
+            raise MotionError("DEPTH_UNAVAILABLE", "Q5 camera ROS interfaces unavailable") from exc
+        except CameraError as exc:
+            raise MotionError(exc.code, str(exc)) from exc
+
+    def _move(self, action_id, channel, target, *, image_offset_m=None):
         action_deadline = time.monotonic() + ACTION_TIMEOUT_S
         acquired = False
         status = "error"
+        vision = {}
+        approach = None
         try:
             self._guard()
             self._require_active_motion_manager()
             acquired = self._router.acquire(CARD)
             if not acquired:
                 raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
+            if image_offset_m is not None:
+                location = self._image_location(target)
+                self._guard()
+                vision = {"frame_id": FRAME, "surface_point": location["point"], "offset_m": image_offset_m,
+                          "camera_origin": location["camera_origin"],
+                          "pixel": location["pixel"], "depth_m": location["depth_m"],
+                          "depth_stamp_ns": location["depth_stamp_ns"],
+                          "transform_source": location["transform_source"]}
+                surface = np.asarray([location["point"][axis] for axis in "xyz"])
+                camera_origin = np.asarray([location["camera_origin"][axis] for axis in "xyz"])
             feedback = self._feedback()
             if feedback is None:
                 raise MotionError("NOT_READY", "No fresh valid base_link /get_pose feedback")
-            start = _xyz(getattr(feedback[0], channel))
+            pose = getattr(feedback[0], channel)
+            start = _xyz(pose)
             tolerance = self._tolerance
-            speed = self._speed
-            if relative:
-                # The absolute-move tolerance would swallow small jogs.
-                tolerance = min(tolerance, math.hypot(*target) / 4)
-                speed = min(speed, MAX_JOG_SPEED_M_S)
-                target = tuple(position + delta for position, delta in zip(start, target))
+            if image_offset_m is not None:
+                rotation = _quaternion_matrix(_xyzw(pose))
+                tolerance = min(tolerance, image_offset_m / 2)
+                toward_camera = camera_origin - surface
+                camera_range = math.hypot(*toward_camera)
+                if camera_range <= image_offset_m:
+                    raise MotionError("IMAGE_STANDOFF_UNAVAILABLE", "No room between the surface point and camera")
+                direction = toward_camera / camera_range
+                approach = ImageApproach(surface, direction, image_offset_m - tolerance)
+                palm_target = surface + image_offset_m * direction
+                target = tuple(map(float, palm_target - PALM_OFFSET_M * rotation[:, 2]))
+                vision["palm_target"] = tuple(map(float, palm_target))
+                vision["wrist_target"] = target
             result = self._already_at_target(start, target, tolerance)
+            if result is not None and approach is not None:
+                clearance = approach.palm_clearance(start, rotation)
+                if clearance < approach.min_clearance_m:
+                    result = None
+                else:
+                    result["palm_clearance_estimate_m"] = clearance
             if result is None:
                 self._require_mpc_idle()
                 result = self._follow(channel, target, feedback[0], action_deadline - ACP_RESERVE_S,
-                                      tolerance, speed)
+                                      tolerance, self._speed, approach=approach)
+            if approach is not None:
+                result["wrist_reached"] = result["reached"]
             status = "completed"
         except MotionError as exc:
             result = _error(exc.code, str(exc))
@@ -516,9 +755,9 @@ class Plugin:
                 self._active = None
                 if self._worker is threading.current_thread():
                     self._worker = None
-        notify(action_id, status, result, CARD)
+        notify(action_id, status, {**result, **vision}, CARD)
 
-    def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed):
+    def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed, *, approach=None):
         side = channel.removesuffix("_pose")
         other_side = "right" if side == "left" else "left"
         names = _arm_joint_names(side)
@@ -534,6 +773,10 @@ class Plugin:
         motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
         points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
                             speed=speed, chain=chain)
+        if approach is not None:
+            position, rotation, _ = chain.forward(points[-1].joints)
+            if approach.palm_clearance(position, rotation) < approach.min_clearance_m:
+                raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm clearance is below the requested minimum")
         period = 1.0 / self._rate
         if time.monotonic() + len(points) * period > motion_deadline:
             raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
@@ -555,19 +798,31 @@ class Plugin:
         last_stamp = None
         settled = 0
         residual = math.dist(start, target)
+        clearance = None
         final = points[-1]
         while time.monotonic() < deadline:
             current, _, stamps = self._send(baseline, channel, names, stationary, final, tracking, deadline=deadline,
                                              deadline_code="TIMEOUT")
-            reached = _xyz(getattr(current, channel))
+            pose = getattr(current, channel)
+            reached = _xyz(pose)
             residual = math.dist(reached, target)
+            within_target = residual <= tolerance
+            if approach is not None:
+                clearance = approach.palm_clearance(reached, _quaternion_matrix(_xyzw(pose)))
+                within_target = within_target and clearance >= approach.min_clearance_m
             if stamps != last_stamp:
-                settled = settled + 1 if residual <= tolerance else 0
+                settled = settled + 1 if within_target else 0
                 last_stamp = stamps
                 if settled >= 3:
-                    return {"state": "done", "target": target, "reached": reached,
-                            "residual_m": residual, "frame_id": FRAME}
+                    result = {"state": "done", "target": target, "reached": reached,
+                              "residual_m": residual, "frame_id": FRAME}
+                    if clearance is not None:
+                        result["palm_clearance_estimate_m"] = clearance
+                    return result
             self._cancel.wait(1.0 / self._rate)
+        if approach is not None and clearance is not None and residual <= tolerance and clearance < approach.min_clearance_m:
+            raise MotionError("IMAGE_CLEARANCE_NOT_REACHED", "Measured palm clearance is below the requested minimum",
+                              details={"wrist_reached": reached, "palm_clearance_estimate_m": clearance})
         raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")
 
     def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None,
