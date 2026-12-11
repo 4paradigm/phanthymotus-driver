@@ -4979,12 +4979,17 @@ class AdamDeviceBundle:
     def __init__(self, config: dict, namespace: str, executor, grpc_client,
                  dds_lowstate_sub=None, dds_handstate_sub=None,
                  dds_hand_pub=None, dds_lowcmd_pub=None,
-                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None):
+                 dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None,
+                 *, dds_jog_lowstate_sub=None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
 
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
+        jog_cfg = plugins_cfg.get("arm_jog", {})
+        if jog_cfg.get("enabled", False):
+            from arm_jog import ArmJogPlugin, configured_jog_mode
+            configured_jog_mode(config)
         self._ros2_enabled = bool(
             HAS_ROS2
             and executor is not None
@@ -5098,10 +5103,11 @@ class AdamDeviceBundle:
             from adam_mic import MicPlugin
             self._plugins.append(MicPlugin(mic_cfg, namespace, executor))
 
-        jog_cfg = plugins_cfg.get("arm_jog", {})
         if jog_cfg.get("enabled", False):
-            from arm_jog import ArmJogPlugin
-            self._plugins.append(ArmJogPlugin(jog_cfg, ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS))
+            self._plugins.append(ArmJogPlugin(
+                jog_cfg, ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS,
+                lowstate_subscriber=dds_jog_lowstate_sub, variant=variant,
+            ))
 
         # Build tool map
         for plugin in self._plugins:

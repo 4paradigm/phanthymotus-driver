@@ -4,12 +4,18 @@ from dataclasses import replace
 import json
 import math
 import os
+from pathlib import Path
+import sys
 import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 from arm_jog import ArmJogPlugin, CARD, MockJogDDS, PERIOD_S, PROTOCOL, SPEED_RAD_S
+
+
+ACCEPTANCE_CONFIG = Path(__file__).parent / "deploy" / "arm-jog-read-only.yaml"
 
 
 def adam_joint_definitions():
@@ -266,27 +272,215 @@ class ArmJogTests(unittest.TestCase):
             ArmJogPlugin({"mode": "hardware"}, *adam_joint_definitions())
 
 
-def demo_server(port=0):
+def lowstate(tick, motor_count=31):
+    return SimpleNamespace(tick=tick, mode_pr=1, motor_state=[
+        SimpleNamespace(q=math.radians(index), mode=2, state=index + 100)
+        for index in range(motor_count)
+    ])
+
+
+class FakeLowStateSubscriber:
+    sample = None
+    failure = None
+
+    def Read(self, timeout):
+        if self.failure:
+            raise self.failure
+        return self.sample
+
+
+class ArmJogReadOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1.0
+        self.subscriber = FakeLowStateSubscriber()
+        self.plugin = self.make_plugin(self.subscriber)
+
+    def make_plugin(self, subscriber):
+        plugin = ArmJogPlugin({"mode": "real_read_only"}, *adam_joint_definitions(),
+                              lowstate_subscriber=subscriber, clock=lambda: self.now)
+        with patch("arm_jog.threading.Thread", autospec=True):
+            plugin.start()
+        self.addCleanup(plugin.stop)
+        return plugin
+
+    def info(self, plugin=None):
+        return (plugin or self.plugin).dispatch("info", {})
+
+    def test_real_feedback_uses_full_lowstate_and_exposes_raw_codes(self):
+        self.subscriber.sample = lowstate(539)
+        self.plugin.tick()
+        info = self.info()
+        self.assertEqual(info["mode"], "real_read_only")
+        self.assertEqual(info["control_state"], "READ_ONLY")
+        self.assertEqual(info["control_authority"], "unverified")
+        self.assertEqual(info["device_fault_status"], "unknown")
+        self.assertEqual(info["feedback_source"], "rt/lowstate")
+        self.assertTrue(info["feedback_fresh"])
+        self.assertEqual((info["lowstate_tick"], info["lowstate_mode_pr"]), (539, 1))
+        self.assertAlmostEqual(info["joints"]["left_elbow"]["measured_deg"], 20.0)
+        elbow = info["joints"]["right_elbow"]
+        self.assertAlmostEqual(elbow["measured_deg"], 27.0)
+        self.assertEqual((elbow["motor_mode"], elbow["motor_state"]), (2, 127))
+        self.assertIsNone(elbow["target_deg"])
+        self.assertIsNone(info["fault_code"])
+        self.assertGreater(info["feedback_timestamp_ms"], 0)
+
+    def test_missing_stale_invalid_and_failed_read_never_show_a_simulated_angle(self):
+        missing_reader = self.make_plugin(None)
+        missing_reader.tick()
+        self.assertEqual(self.info(missing_reader)["feedback_error"], "dds_unavailable")
+        self.plugin.tick()
+        self.assertEqual(self.info()["feedback_error"], "feedback_missing")
+        self.subscriber.sample = lowstate(1)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+        self.now += 0.3
+        self.subscriber.sample = None
+        self.plugin.tick()
+        self.assertEqual(self.info()["feedback_error"], "feedback_stale")
+        self.assertIsNone(self.info()["joints"]["right_elbow"]["measured_deg"])
+        for sample in (lowstate(2, 30), lowstate(2, 32)):
+            self.subscriber.sample = sample
+            self.plugin.tick()
+            self.assertEqual(self.info()["feedback_error"], "feedback_invalid")
+        self.subscriber.sample = lowstate(2)
+        self.subscriber.sample.motor_state[0].q = float("nan")
+        self.plugin.tick()
+        self.assertFalse(self.info()["feedback_fresh"])
+        self.subscriber.failure = OSError("fixture read failed")
+        self.plugin.tick()
+        status = self.info()
+        self.assertEqual(status["feedback_error"], "feedback_read_failed")
+        self.assertTrue(all(joint["measured_deg"] is None for joint in status["joints"].values()))
+        self.subscriber.failure = None
+        self.subscriber.sample = lowstate(3)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+
+    def test_duplicate_and_old_tick_cannot_extend_freshness_and_wrap_can_recover(self):
+        for tick in (0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFD):
+            self.subscriber.sample = lowstate(tick)
+            self.plugin.tick()
+            self.now += 0.15
+        self.assertEqual(self.info()["feedback_error"], "feedback_stale")
+        self.assertEqual(self.info()["lowstate_tick"], 0xFFFFFFFE)
+        self.subscriber.sample = lowstate(0)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+        self.assertEqual(self.info()["lowstate_tick"], 0)
+
+    def test_motion_actions_are_rejected_even_with_fresh_feedback(self):
+        self.subscriber.sample = lowstate(1)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+        schema = self.plugin.get_tool()["inputSchema"]["x-workbench"]
+        self.assertEqual(schema["actions"], ["open", "info", "stop"])
+        for action in ("prepare", "jog", "renew", "clear_fault", "stop", "set_mode"):
+            with self.subTest(action=action):
+                reply = self.plugin.dispatch(action, {"session_id": "forged", "delta_deg": 1})
+                self.assertEqual(reply, {"success": False, "code": "read_only"})
+        self.assertFalse(self.info()["busy"])
+
+    def test_late_read_cannot_repopulate_cache_after_stop_and_restart(self):
+        self.subscriber.sample = lowstate(44)
+
+        def stop_and_restart(timeout):
+            self.plugin.dispatch("stop", {})
+            self.assertEqual(self.info()["feedback_error"], "feedback_stopped")
+            self.plugin.dispatch("start", {})
+            return self.subscriber.sample
+
+        with patch.object(self.subscriber, "Read", side_effect=stop_and_restart):
+            self.plugin.tick()
+        self.assertEqual(self.info()["feedback_error"], "feedback_missing")
+        self.subscriber.sample = lowstate(1)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+
+    def test_real_mode_requires_pro_layout(self):
+        with self.assertRaisesRegex(ValueError, "requires Adam Pro"):
+            ArmJogPlugin({"mode": "real_read_only"}, *adam_joint_definitions(), variant="sp")
+
+
+class ArmJogAcceptanceProfileTests(unittest.TestCase):
+    def test_motion_plugins_block_read_only_startup_before_dds(self):
+        from device import AdamDeviceBundle
+        import main
+        import yaml
+
+        config = yaml.safe_load(ACCEPTANCE_CONFIG.read_text(encoding="utf-8"))
+        factory = Mock(side_effect=AssertionError("DDS was initialized"))
+        modules = {"pndbotics_sdk_py.core.channel": SimpleNamespace(ChannelFactoryInitialize=factory)}
+        for name in ("arm", "hand", "loco", "motion", "tracking_motion"):
+            with self.subTest(plugin=name):
+                config["plugins"][name]["enabled"] = True
+                with (
+                    patch.dict(sys.modules, modules),
+                    patch.object(main, "_load_config", return_value=config),
+                    self.assertRaisesRegex(ValueError, f"requires disabling motion plugins: {name}"),
+                ):
+                    main.main()
+                with self.assertRaisesRegex(ValueError, f"requires disabling motion plugins: {name}"):
+                    AdamDeviceBundle(config, "test", None, None, ros2_enabled=False)
+                config["plugins"][name]["enabled"] = False
+        factory.assert_not_called()
+
+    def test_acceptance_config_boot_creates_only_lowstate_subscriber_and_no_grpc(self):
+        import main
+
+        reader = FakeLowStateSubscriber()
+        reader.Init, reader.Close = Mock(), Mock()
+        factory, subscriber, publisher, grpc = Mock(), Mock(return_value=reader), Mock(), Mock()
+        idl = SimpleNamespace(LowState_=object(), LowCmd_=object(), HandState_=object(), HandCmd_=object())
+        modules = {
+            "pndbotics_sdk_py.core.channel": SimpleNamespace(
+                ChannelFactoryInitialize=factory, ChannelSubscriber=subscriber, ChannelPublisher=publisher),
+            "pndbotics_sdk_py.idl.pnd_adam.msg.dds_": idl,
+            "grpc_client": SimpleNamespace(AdamGrpcClient=grpc),
+            "rclpy": None,
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {"CONFIG_PATH": str(ACCEPTANCE_CONFIG)}, clear=True),
+            patch.object(sys, "argv", ["main.py"]),
+            patch.object(main, "_start_registration"),
+            patch.object(main, "_bundle", None),
+            patch.object(main.signal, "signal"),
+            patch.object(main, "ThreadingHTTPServer"),
+        ):
+            main.main()
+            self.assertEqual([tool["name"] for tool in main._bundle.get_all_tools()], [CARD])
+        factory.assert_called_once_with(1, "eno1")
+        subscriber.assert_called_once_with("rt/lowstate", idl.LowState_)
+        publisher.assert_not_called()
+        grpc.assert_not_called()
+        reader.Init.assert_called_once_with()
+        reader.Close.assert_called_once_with()
+
+
+def demo_server(port=0, *, lowstate_subscriber=None):
     """Use the real bundle and MCP handler, with all other plugins disabled."""
     from http.server import ThreadingHTTPServer
-    from pathlib import Path
     from device import AdamDeviceBundle
     import main
     import yaml
 
-    config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text(encoding="utf-8"))
-    config["plugins"] = {
-        key: settings if key == "arm_jog" else {"enabled": False}
-        for key, settings in config["plugins"].items()
-    }
-    bundle = AdamDeviceBundle(config, "adam_jog_demo", None, None, ros2_enabled=False)
+    path = Path(__file__).with_name("config.yaml") if lowstate_subscriber is None else ACCEPTANCE_CONFIG
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if lowstate_subscriber is None:
+        config["plugins"] = {
+            key: settings if key == "arm_jog" else {"enabled": False}
+            for key, settings in config["plugins"].items()
+        }
+    bundle = AdamDeviceBundle(config, "adam_jog_demo", None, None, ros2_enabled=False,
+                              dds_jog_lowstate_sub=lowstate_subscriber)
     server = ThreadingHTTPServer(("127.0.0.1", port), main.make_handler())
     return server, bundle, main
 
 
 class ArmJogMCPTests(unittest.TestCase):
-    def test_default_config_registers_dry_run_workbench_over_mcp(self):
-        server, bundle, main = demo_server()
+    def _check_loopback(self, verify, *, lowstate_subscriber=None):
+        server, bundle, main = demo_server(lowstate_subscriber=lowstate_subscriber)
         with server, patch.object(main, "_bundle", bundle):
             bundle.start_all()
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
@@ -299,31 +493,47 @@ class ArmJogMCPTests(unittest.TestCase):
                     with urlopen(request, timeout=3) as response:
                         return json.load(response)["result"]
 
-                tools = rpc("tools/list", {})["tools"]
-                self.assertEqual([tool["name"] for tool in tools], [CARD])
-                workbench = tools[0]["inputSchema"]["x-workbench"]
-                self.assertEqual(workbench["protocol"], PROTOCOL)
-                self.assertEqual(workbench["entry"], "open")
-                self.assertIn(workbench["entry"], workbench["actions"])
-
-                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": workbench["entry"]}})
-                page = json.loads(reply["content"][0]["text"])
-                self.assertEqual(page["protocol"], PROTOCOL)
-                self.assertIn("离线模拟 / DRY-RUN", page["html"])
-
-                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "info"}})
-                info = json.loads(reply["content"][0]["text"])
-                self.assertEqual(info["mode"], "dry_run")
-                self.assertEqual(info["control_state"], "IDLE")
+                verify(rpc)
             finally:
                 server.shutdown()
                 thread.join()
                 bundle.close_all()
 
+    def test_default_config_registers_dry_run_workbench_over_mcp(self):
+        def verify(rpc):
+            tools = rpc("tools/list", {})["tools"]
+            self.assertEqual([tool["name"] for tool in tools], [CARD])
+            workbench = tools[0]["inputSchema"]["x-workbench"]
+            self.assertEqual(workbench["protocol"], PROTOCOL)
+            self.assertEqual(workbench["entry"], "open")
+            self.assertIn(workbench["entry"], workbench["actions"])
+            reply = rpc("tools/call", {"name": CARD, "arguments": {"action": workbench["entry"]}})
+            page = json.loads(reply["content"][0]["text"])
+            self.assertEqual(page["protocol"], PROTOCOL)
+            self.assertIn("离线模拟 / DRY-RUN", page["html"])
+            reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "info"}})
+            info = json.loads(reply["content"][0]["text"])
+            self.assertEqual(info["mode"], "dry_run")
+            self.assertEqual(info["control_state"], "IDLE")
+
+        self._check_loopback(verify)
+
+    def test_read_only_bundle_guards_direct_mcp_calls(self):
+        def verify(rpc):
+            tool = rpc("tools/list", {})["tools"][0]
+            self.assertEqual(tool["inputSchema"]["x-workbench"]["actions"], ["open", "info", "stop"])
+            reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "prepare"}})
+            self.assertEqual(json.loads(reply["content"][0]["text"])["code"], "read_only")
+            reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "info"}})
+            info = json.loads(reply["content"][0]["text"])
+            self.assertEqual(info["mode"], "real_read_only")
+            self.assertEqual(info["feedback_source"], "rt/lowstate")
+            self.assertIsNone(info["joints"]["right_elbow"]["measured_deg"])
+
+        self._check_loopback(verify, lowstate_subscriber=FakeLowStateSubscriber())
+
 
 if __name__ == "__main__":
-    import sys
-
     if sys.argv[1:] == ["--serve"]:
         server, bundle, main = demo_server(int(os.environ.get("ADAM_JOG_DEMO_PORT", "15723")))
         with server, patch.object(main, "_bundle", bundle):

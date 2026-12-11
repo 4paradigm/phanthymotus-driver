@@ -7,6 +7,7 @@
   :root { font: 15px system-ui, sans-serif; color: #18283a; background: #edf2f7; }
   * { box-sizing: border-box; }
   body { margin: 0; }
+  [hidden] { display: none !important; }
   main { max-width: 54rem; margin: auto; padding: clamp(1rem, 3vw, 2rem); }
   header, .row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
   header { justify-content: space-between; margin-bottom: 1rem; }
@@ -28,34 +29,37 @@
   .hint { margin: .7rem 0 0; font-size: .9rem; }
 </style>
 <main>
-  <header><h1>Adam Pro 双臂点动调试</h1><strong>离线模拟 / DRY-RUN</strong></header>
+  <header><h1>Adam Pro 双臂点动调试</h1><strong id="mode">正在确认反馈模式</strong></header>
   <section aria-label="关节点动">
     <div class="row">
       <label>手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
       <label>关节<select id="joint"></select></label>
-      <label>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1"></label>
+      <label data-dry-run hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1"></label>
     </div>
-    <div class="row controls">
+    <div class="row controls" data-dry-run hidden>
       <button id="minus" type="button" disabled>− 负向点动</button>
       <button id="plus" type="button" disabled>+ 正向点动</button>
     </div>
-    <p class="hint">每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
+    <p class="hint" data-dry-run hidden>每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
   </section>
-  <section class="row" aria-label="控制会话">
+  <section class="row" aria-label="控制会话" data-dry-run hidden>
     <button id="prepare" type="button" disabled>获取模拟控制权</button>
     <button id="stop" type="button" disabled>停止并退出</button>
     <button id="clear_fault" type="button" disabled>清除模拟故障</button>
   </section>
-  <section aria-label="模拟反馈">
+  <section aria-label="关节反馈">
     <dl>
       <dt>控制状态</dt><dd id="state">IDLE</dd>
-      <dt>实测角度（模拟）</dt><dd id="actual">—</dd>
-      <dt>目标角度</dt><dd id="target">—</dd>
-      <dt>关节索引及模拟限位</dt><dd id="limits">—</dd>
-      <dt>反馈更新时间</dt><dd id="timestamp">—</dd>
+      <dt id="actual-label">关节角度</dt><dd id="actual">—</dd>
+      <dt data-dry-run hidden>目标角度</dt><dd id="target" data-dry-run hidden>—</dd>
+      <dt id="limits-label">关节索引</dt><dd id="limits">—</dd>
+      <dt id="timestamp-label">反馈更新时间</dt><dd id="timestamp">—</dd>
       <dt>通信</dt><dd id="connection">等待工作台连接</dd>
       <dt>故障或停止原因</dt><dd id="fault" role="status">—</dd>
+      <dt data-real-feedback hidden>DDS 原始状态</dt><dd id="raw-state" data-real-feedback hidden>—</dd>
     </dl>
+    <p class="hint" data-real-feedback hidden>设备故障状态未知，控制权未验证。</p>
+    <p class="hint">真实运动控制暂不可用，等待安全评审。</p>
   </section>
 </main>
 <script>
@@ -66,6 +70,13 @@
   const side = $('side'), joint = $('joint'), step = $('step');
   const prepare = $('prepare'), stop = $('stop'), clearFault = $('clear_fault');
   const minus = $('minus'), plus = $('plus');
+  const dryControls = document.querySelectorAll('[data-dry-run]');
+  const realTelemetry = document.querySelectorAll('[data-real-feedback]');
+  const readOnlyReasons = {
+    dds_unavailable: '未建立 LowState 订阅', feedback_missing: '未收到有效 LowState',
+    feedback_invalid: 'LowState 帧不完整或字段无效', feedback_stale: 'LowState 已过期',
+    feedback_read_failed: 'LowState 读取失败', feedback_stopped: '已停止读取',
+  };
   const reasons = {
     feedback_missing: '缺少模拟反馈', feedback_invalid: '模拟反馈不完整',
     feedback_stale: '模拟反馈已过期', encoder_fault: '模拟编码器故障',
@@ -96,24 +107,39 @@
 
   function render() {
     renderJoints();
+    const dryRun = status?.mode === 'dry_run';
+    const readOnly = status?.mode === 'real_read_only';
+    const realAvailable = readOnly && connected && status.feedback_fresh;
+    for (const element of dryControls) element.hidden = !dryRun;
+    for (const element of realTelemetry) element.hidden = !readOnly;
+    $('mode').textContent = dryRun ? '离线模拟 / DRY-RUN'
+      : readOnly ? '真机只读 / REAL READ-ONLY' : '正在确认反馈模式';
     const entry = status?.joints[joint.value];
     const angle = value => Number.isFinite(value) ? value.toFixed(2) + '°' : '—';
     $('state').textContent = status?.control_state || 'IDLE';
-    $('actual').textContent = angle(entry?.measured_deg);
+    $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
+    $('actual').textContent = readOnly && !realAvailable ? '不可用' : angle(entry?.measured_deg);
     $('target').textContent = angle(entry?.target_deg);
-    $('limits').textContent = entry ? '#' + entry.index + ' · ' + entry.dry_run_limits_deg.join('° 至 ') + '°' : '—';
+    $('limits-label').textContent = dryRun ? '关节索引及模拟限位' : '关节索引';
+    const index = entry ? '#' + entry.index : '—';
+    $('limits').textContent = entry && dryRun ? index + ' · ' + entry.dry_run_limits_deg.join('° 至 ') + '°' : index;
+    $('timestamp-label').textContent = readOnly ? '主机接收时间' : '反馈更新时间';
     $('timestamp').textContent = status?.feedback_timestamp_ms
-      ? new Date(status.feedback_timestamp_ms).toLocaleTimeString() + (status.feedback_fresh ? ' · 新鲜' : ' · 无效')
+      ? new Date(status.feedback_timestamp_ms).toLocaleTimeString()
+        + (status.feedback_fresh && connected ? ' · 新鲜' : ' · 无效')
       : '—';
+    $('raw-state').textContent = realAvailable && entry
+      ? `rt/lowstate · tick ${status.lowstate_tick} · mode_pr ${status.lowstate_mode_pr} · 电机 mode ${entry.motor_mode} · state ${entry.motor_state}`
+      : '不可用';
     $('connection').textContent = connected ? '已连接' : port ? '通信异常或等待反馈' : '等待工作台连接';
     const detail = status?.fault_code || status?.feedback_error || status?.reason;
-    $('fault').textContent = error || reasons[detail] || detail || '—';
-    prepare.disabled = !connected || Boolean(writeId || stopping || status?.busy)
+    $('fault').textContent = error || (readOnly ? readOnlyReasons[detail] : reasons[detail]) || detail || '—';
+    prepare.disabled = !dryRun || !connected || Boolean(writeId || stopping || status?.busy)
       || status?.control_state !== 'IDLE' || !status.feedback_fresh || status.state !== 'running';
-    clearFault.disabled = !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
-    stop.disabled = stopping || !token;
+    clearFault.disabled = !dryRun || !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
+    stop.disabled = !dryRun || stopping || !token;
     side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
-    minus.disabled = plus.disabled = !connected || Boolean(writeId || stopping) || !token
+    minus.disabled = plus.disabled = !dryRun || !connected || Boolean(writeId || stopping) || !token
       || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
   }
 
@@ -176,6 +202,7 @@
   });
 
   async function mutate(action, args = {}) {
+    if (status?.mode !== 'dry_run') return;
     const epoch = generation;
     const request = rpc(action, args, true);
     render();

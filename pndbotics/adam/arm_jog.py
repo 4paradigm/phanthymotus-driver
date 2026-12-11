@@ -1,4 +1,4 @@
-"""Discrete Adam Pro arm jogging against an in-memory Dry-run transport."""
+"""Adam Pro Dry-run jog controller and read-only LowState workbench."""
 
 from __future__ import annotations
 
@@ -6,16 +6,23 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import secrets
-from sys import float_info
 import threading
 import time
+from typing import Protocol
+
+from arm_jog_feedback import (
+    DOF, FeedbackReadError, FeedbackSource, JointFeedback, LowStateFeedback,
+    complete_positions, finite_number as _finite,
+)
 
 
 CARD = "adam-keyboard-teleop"
 TITLE = "Adam Pro 双臂点动调试"
 PROTOCOL = "motus.workbench/1"
 ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop", "clear_fault")
-DOF = 31
+READ_ONLY_ACTIONS = ("open", "info", "stop")
+DRY_RUN = "dry_run"
+REAL_READ_ONLY = "real_read_only"
 PERIOD_S = 0.02
 FEEDBACK_MAX_AGE_S = 0.25
 LEASE_S = 3.0
@@ -27,13 +34,30 @@ MAX_TRACKING_ERROR = math.radians(3.0)
 SETTLE_SAMPLES = 3
 
 
-def validate_jog_mode(config):
-    if config.get("mode", "dry_run") != "dry_run":
-        raise ValueError(f"{CARD}: only mode=dry_run is supported")
+def validate_jog_mode(config, *, variant="pro"):
+    mode = config.get("mode", DRY_RUN)
+    if mode not in (DRY_RUN, REAL_READ_ONLY):
+        raise ValueError(f"{CARD}: only mode=dry_run or mode=real_read_only is supported")
+    if mode == REAL_READ_ONLY and str(variant).lower() != "pro":
+        raise ValueError(f"{CARD}: real_read_only requires Adam Pro's 31-joint layout")
+    return mode
 
 
-def _finite(value):
-    return type(value) in (float, int) and abs(value) <= float_info.max
+def configured_jog_mode(config):
+    """Validate the workbench profile before any transport is started."""
+    plugins = config.get("plugins", {})
+    jog = plugins.get("arm_jog", {})
+    if not jog.get("enabled", False):
+        return None
+    mode = validate_jog_mode(jog, variant=config.get("variant", "sp"))
+    if mode == REAL_READ_ONLY:
+        motion_defaults = {"arm": True, "hand": True, "loco": True,
+                           "motion": False, "tracking_motion": False}
+        enabled = [name for name, default in motion_defaults.items()
+                   if plugins.get(name, {}).get("enabled", default)]
+        if enabled:
+            raise ValueError(f"{CARD}: real_read_only requires disabling motion plugins: {', '.join(enabled)}")
+    return mode
 
 
 def _approach(current, target, distance):
@@ -41,14 +65,17 @@ def _approach(current, target, distance):
 
 
 @dataclass(frozen=True)
-class MockLowState:
-    q: tuple[float, ...]
-    sequence: int
-    received_at: float
-    timestamp_ms: int
+class MockLowState(JointFeedback):
     developer_mode: bool = True
     encoder_fault: bool = False
     actuator_fault: bool = False
+
+
+class JogActuator(Protocol):
+    def acquire(self, owner: str) -> bool: ...
+    def owns(self, owner: str) -> bool: ...
+    def release(self, owner: str) -> None: ...
+    def write(self, owner: str, positions: tuple[float, ...]) -> bool: ...
 
 
 class MockJogDDS:
@@ -108,16 +135,24 @@ class _Move:
 
 
 class ArmJogPlugin:
-    def __init__(self, config, joint_order, arm_controls, *, mock=None, clock=time.monotonic):
-        validate_jog_mode(config)
+    def __init__(self, config, joint_order, arm_controls, *, mock=None, lowstate_subscriber=None,
+                 variant="pro", clock=time.monotonic):
+        self._mode = validate_jog_mode(config, variant=variant)
         self._joints = {
             key: (label, joint_order.index(name), math.radians(lo), math.radians(hi))
             for key, (label, name, lo, hi) in arm_controls.items()
         }
-        middle = [0.0] * DOF
-        for _, index, lo, hi in self._joints.values():
-            middle[index] = (lo + hi) / 2
-        self._mock = MockJogDDS(middle) if mock is None else mock
+        self._actuator: JogActuator | None = None
+        self._feedback_source: FeedbackSource
+        if self._mode == REAL_READ_ONLY:
+            self._feedback_source = LowStateFeedback(lowstate_subscriber, clock=clock)
+        else:
+            if mock is None:
+                middle = [0.0] * DOF
+                for _, index, lo, hi in self._joints.values():
+                    middle[index] = (lo + hi) / 2
+                mock = MockJogDDS(middle)
+            self._feedback_source = self._actuator = mock
         self._clock = clock
         self._lock = threading.Lock()
         self._lifecycle = threading.Lock()
@@ -129,21 +164,26 @@ class ArmJogPlugin:
         self._deadline = None
         self._sequence = 0
         self._feedback = None
+        self._real_feedback_error = None
+        self._read_epoch = 0
         self._fault_code = None
         self._reason = None
         self._move = None
         self._last_tick = None
 
     def get_tool(self):
+        read_only = self._mode == REAL_READ_ONLY
+        actions = READ_ONLY_ACTIONS if read_only else ACTIONS
         return {
-            "name": CARD, "type": "actuator", "description": f"{TITLE}（Dry-run）",
+            "name": CARD, "type": "actuator",
+            "description": f"{TITLE}（{'Real read-only' if read_only else 'Dry-run'}）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
-                        "type": "string", "enum": [*ACTIONS, "start"],
+                        "type": "string", "enum": [*actions, "start"],
                         "oneOf": [{"const": action, "title": f"打开{TITLE}" if action == "open" else action}
-                                  for action in (*ACTIONS, "start")],
+                                  for action in (*actions, "start")],
                     },
                     "instance_id": {"type": "string"},
                     "session_id": {"type": "string"},
@@ -155,7 +195,7 @@ class ArmJogPlugin:
                 "additionalProperties": False,
                 "x-action-params": {"open": {"params": []}},
                 "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": TITLE,
-                                "actions": list(ACTIONS)},
+                                "actions": list(actions)},
             },
         }
 
@@ -163,10 +203,11 @@ class ArmJogPlugin:
         with self._lifecycle, self._lock:
             if not self._enabled:
                 self._feedback = self._last_tick = None
+                self._real_feedback_error = None
             self._enabled = True
             if self._thread is None:
                 self._shutdown.clear()
-                self._thread = threading.Thread(target=self._run, name="adam_arm_jog_mock", daemon=True)
+                self._thread = threading.Thread(target=self._run, name="adam_arm_jog", daemon=True)
                 self._thread.start()
             return {"state": "running"}
 
@@ -174,6 +215,7 @@ class ArmJogPlugin:
         with self._lifecycle:
             with self._lock:
                 self._enabled = False
+                self._read_epoch += 1
                 self._stop_session("driver_stopped")
                 if self._state == "STOPPING":
                     self._state = "IDLE"
@@ -188,7 +230,7 @@ class ArmJogPlugin:
 
     def _release(self):
         if self._owner is not None:
-            self._mock.release(self._owner)
+            self._actuator.release(self._owner)
         self._owner = self._deadline = self._move = None
 
     def _stop_session(self, reason):
@@ -203,7 +245,7 @@ class ArmJogPlugin:
     def _feedback_problem(self, sample, now):
         if sample is None:
             return "feedback_missing"
-        if not self._complete(sample):
+        if not complete_positions(sample.q):
             return "feedback_invalid"
         if not _finite(sample.received_at) or not 0 <= now - sample.received_at <= FEEDBACK_MAX_AGE_S:
             return "feedback_stale"
@@ -215,13 +257,10 @@ class ArmJogPlugin:
             return "mode_not_ready"
         return None
 
-    @staticmethod
-    def _complete(sample):
-        return sample is not None and len(sample.q) == DOF and all(
-            _finite(q) and math.isfinite(math.degrees(q)) for q in sample.q
-        )
-
     def tick(self):
+        if self._mode == REAL_READ_ONLY:
+            self._read_lowstate()
+            return
         with self._lock:
             now = self._clock()
             dt = 0.0 if self._last_tick is None else min(PERIOD_S, max(0.0, now - self._last_tick))
@@ -230,7 +269,7 @@ class ArmJogPlugin:
                 self._state = "IDLE"
             self._check_session(now)
             try:
-                sample = self._mock.sample(now, dt)
+                sample = self._feedback_source.sample(now, dt)
             except Exception:
                 sample = None
             previous = self._feedback
@@ -242,10 +281,38 @@ class ArmJogPlugin:
             if self._state == "MOVING":
                 self._advance_move(now, dt)
 
+    def _read_lowstate(self):
+        with self._lock:
+            if not self._enabled:
+                return
+            epoch = self._read_epoch
+        # An SDK read must not block MCP info or lifecycle stop.
+        try:
+            sample = self._feedback_source.sample(self._clock(), 0.0)
+            error = None
+        except FeedbackReadError as exc:
+            sample = None
+            error = str(exc)
+        with self._lock:
+            if epoch != self._read_epoch or not self._enabled:
+                return
+            if error:
+                self._real_feedback_error = error
+            if sample is None:
+                return
+            if self._feedback is not None:
+                delta = (sample.sequence - self._feedback.sequence) & 0xFFFFFFFF
+                # A repeated or older tick cannot extend freshness. A uint32
+                # wrap is valid, but an ambiguous device reset needs a restart.
+                if not 0 < delta < 0x80000000:
+                    return
+            self._feedback = sample
+            self._real_feedback_error = None
+
     def _check_session(self, now):
         if self._owner is None:
             return
-        if not self._mock.owns(self._owner):
+        if not self._actuator.owns(self._owner):
             self._fault("authority_lost")
             return
         problem = self._feedback_problem(self._feedback, now)
@@ -280,7 +347,7 @@ class ArmJogPlugin:
         if position == sent:
             return
         try:
-            written = self._mock.write(self._owner, command)
+            written = self._actuator.write(self._owner, command)
         except Exception:
             written = False
         if written is not True:
@@ -291,12 +358,24 @@ class ArmJogPlugin:
 
     def _status(self, now):
         sample = self._feedback
-        is_complete = self._complete(sample)
-        problem = self._feedback_problem(sample, now)
+        read_only = self._mode == REAL_READ_ONLY
+        is_complete = sample is not None and complete_positions(sample.q)
+        if read_only:
+            problem = self._real_feedback_error
+            if not self._enabled:
+                problem = "feedback_stopped"
+            elif not problem:
+                if sample is None:
+                    problem = "feedback_missing"
+                elif not 0 <= now - sample.received_at <= FEEDBACK_MAX_AGE_S:
+                    problem = "feedback_stale"
+        else:
+            problem = self._feedback_problem(sample, now)
         joints = {
             key: {
                 "label": label, "index": index,
-                "measured_deg": math.degrees(sample.q[index]) if is_complete else None,
+                "measured_deg": math.degrees(sample.q[index])
+                if is_complete and (not read_only or not problem) else None,
                 "target_deg": math.degrees(self._move.target_rad) if self._move and self._move.joint == key else None,
                 "dry_run_limits_deg": [round(math.degrees(lo), 4), round(math.degrees(hi), 4)],
             }
@@ -305,14 +384,27 @@ class ArmJogPlugin:
         state = "running" if self._enabled else "idle"
         if self._state in ("FAULT", "STOPPING"):
             state = {"FAULT": "error", "STOPPING": "stopping"}[self._state]
-        return {
-            "success": True, "state": state, "control_state": self._state,
-            "mode": "dry_run", "busy": self._owner is not None or self._state == "STOPPING",
+        status = {
+            "success": True, "state": state,
+            "control_state": "READ_ONLY" if read_only else self._state,
+            "mode": self._mode, "busy": self._owner is not None or self._state == "STOPPING",
             "feedback_fresh": problem is None, "feedback_error": problem,
             "feedback_timestamp_ms": sample.timestamp_ms if is_complete else None,
             "fault_code": self._fault_code, "reason": self._reason, "joints": joints,
             "step_range_deg": [MIN_STEP_DEG, MAX_STEP_DEG],
         }
+        if read_only:
+            status.update(
+                feedback_source="rt/lowstate", control_authority="unverified",
+                device_fault_status="unknown",
+                lowstate_tick=sample.sequence if is_complete else None,
+                lowstate_mode_pr=sample.mode_pr if not problem else None,
+            )
+            for joint in joints.values():
+                index = joint["index"]
+                joint["motor_mode"] = sample.motor_modes[index] if not problem else None
+                joint["motor_state"] = sample.motor_states[index] if not problem else None
+        return status
 
     @staticmethod
     def _reject(code):
@@ -326,6 +418,13 @@ class ArmJogPlugin:
             return self.start()
         with self._lock:
             now = self._clock()
+            if self._mode == REAL_READ_ONLY:
+                if action == "stop" and "session_id" not in args:
+                    self._enabled = False
+                    self._read_epoch += 1
+                elif action != "info":
+                    return self._reject("read_only")
+                return self._status(now)
             self._check_session(now)
             if action == "info":
                 return self._status(now)
@@ -364,7 +463,7 @@ class ArmJogPlugin:
             self._fault(problem)
             return self._reject(problem)
         owner = secrets.token_hex(16)
-        if not self._mock.acquire(owner):
+        if not self._actuator.acquire(owner):
             self._fault("resource_busy")
             return self._reject("resource_busy")
         self._owner, self._deadline, self._sequence = owner, now + LEASE_S, 0

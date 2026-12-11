@@ -95,7 +95,8 @@ plugins:
     # Vendor arm-control example uses 50Hz complete rt/lowcmd packets.
     control_rate_hz: 50
   arm_jog:
-    # Adam Pro dual-arm jog workbench. Only "dry_run" is supported.
+    # "dry_run" simulates jogging. "real_read_only" displays native LowState.
+    # Use deploy/arm-jog-read-only.yaml for the isolated read-only profile.
     enabled: true
     mode: "dry_run"
   waist:

@@ -238,9 +238,10 @@ def main():
 
     cfg           = _load_config()
     jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
+    need_jog_lowstate = False
     if jog_cfg.get("enabled", False):
-        from arm_jog import validate_jog_mode
-        validate_jog_mode(jog_cfg)
+        from arm_jog import REAL_READ_ONLY, configured_jog_mode
+        need_jog_lowstate = configured_jog_mode(cfg) == REAL_READ_ONLY
 
     # Adam exposes its low-state DDS bus on the robot-facing Ethernet NIC.
     # Prefer an explicit CLI override, then deployment environment and config,
@@ -275,6 +276,7 @@ def main():
     # participant conflicts. One shared rt/handstate reader feeds the hand
     # card's get_state action and its partial-command logic.
     dds_lowstate_sub = None
+    dds_jog_lowstate_sub = None
     dds_arm_lowstate_sub = None
     dds_handstate_sub = None
     dds_hand_pub = None
@@ -312,6 +314,11 @@ def main():
                 "rt/lowstate reader",
                 lambda: ChannelSubscriber("rt/lowstate", LowState_),
             )
+        if need_jog_lowstate:
+            dds_jog_lowstate_sub = _init_channel(
+                "rt/lowstate jog read-only reader",
+                lambda: ChannelSubscriber("rt/lowstate", LowState_),
+            )
         # Separate reader: DDS readers consume samples independently, and the
         # arm controller must retain its own startup state for full-body hold.
         if need_arm:
@@ -336,18 +343,20 @@ def main():
     except Exception as exc:
         print(f"[adam] WARNING: DDS channel setup failed: {exc}")
 
-    # gRPC client
-    grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
-    loco_cfg = cfg.get("plugins", {}).get("loco", {})
-    grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
-    if grpc_api != "rl":
-        raise ValueError(
-            "Adam bundle supports the RL gRPC API only; set GRPC_API=rl")
-    grpc_port = int(os.environ.get("GRPC_PORT", cfg.get("grpc_port", 50051)))
-    from grpc_client import AdamGrpcClient
-    grpc_client = AdamGrpcClient(grpc_host, grpc_port)
-    grpc_client.connect()
-    print(f"[adam] gRPC {grpc_api} client → {grpc_host}:{grpc_port}")
+    # The isolated workbench has no controller RPC connection.
+    grpc_client = None
+    if not need_jog_lowstate:
+        grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
+        loco_cfg = cfg.get("plugins", {}).get("loco", {})
+        grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
+        if grpc_api != "rl":
+            raise ValueError(
+                "Adam bundle supports the RL gRPC API only; set GRPC_API=rl")
+        grpc_port = int(os.environ.get("GRPC_PORT", cfg.get("grpc_port", 50051)))
+        from grpc_client import AdamGrpcClient
+        grpc_client = AdamGrpcClient(grpc_host, grpc_port)
+        grpc_client.connect()
+        print(f"[adam] gRPC {grpc_api} client → {grpc_host}:{grpc_port}")
 
     # ROS2 — init after DDS to avoid CycloneDDS participant conflict.
     # The MCP server can still expose DDS-only cards when ROS2 is unavailable.
@@ -380,7 +389,8 @@ def main():
                                dds_handstate_sub=dds_handstate_sub,
                                dds_hand_pub=dds_hand_pub,
                                dds_lowcmd_pub=dds_lowcmd_pub,
-                               ros2_enabled=ros2_enabled)
+                               ros2_enabled=ros2_enabled,
+                               dds_jog_lowstate_sub=dds_jog_lowstate_sub)
     _bundle.start_all()
     print(f"[adam] Bundle loaded ({len(_bundle.get_all_tools())} tools)")
 
@@ -405,7 +415,8 @@ def main():
     def _shutdown(signum, frame):
         print(f"[adam] signal {signum}, shutting down")
         _bundle.stop_all()
-        grpc_client.close()
+        if grpc_client is not None:
+            grpc_client.close()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
@@ -417,6 +428,7 @@ def main():
         _bundle.close_all()
         for label, channel in (
             ("rt/lowstate reader", dds_lowstate_sub),
+            ("rt/lowstate jog read-only reader", dds_jog_lowstate_sub),
             ("rt/lowstate arm reader", dds_arm_lowstate_sub),
             ("rt/lowcmd writer", dds_lowcmd_pub),
             ("rt/handcmd writer", dds_hand_pub),
@@ -426,7 +438,8 @@ def main():
                     channel.Close()
                 except Exception as exc:
                     print(f"[adam] WARNING: DDS channel close failed ({label}): {exc}", flush=True)
-        grpc_client.close()
+        if grpc_client is not None:
+            grpc_client.close()
         if executor is not None:
             executor.shutdown()
         if rclpy is not None:
