@@ -297,19 +297,15 @@ class Plugin:
         self._mode = plugin_config.get("mode", "shadow")
         if self._mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
-        # live 不是“改个 mode 就开”：300ms 三个时间常量在真机 latency/stop
-        # 标定前只是占位默认。必须同时显式允许 live，并声明时间边界已标定，
-        # 否则构造即失败（fail-closed），不允许操作员带着未标定的安全边界上真机。
-        self._live_enabled = bool(plugin_config.get("live_enabled", False))
-        self._timing_calibrated = bool(plugin_config.get("timing_calibrated", False))
-        if self._mode == "live" and not (self._live_enabled and self._timing_calibrated):
+        # 本 PR 只发 shadow。live 需要真机实测的端到端 latency、排队分布和
+        # stop 行为来定 watchdog/ttl/观测年龄；在拿到这些数据前，live 不是
+        # 一个配置项，而是结构性不可用：只要 mode=live 就直接失败。
+        if self._mode != "shadow":
             raise ValueError(
-                "live_requires_live_enabled_and_calibrated_timing")
-        self._watchdog_ms = int(plugin_config.get("watchdog_ms", WATCHDOG_MS))
-        self._live_ttl_ms = int(plugin_config.get("ttl_ms", LIVE_TTL_MS))
-        self._max_obs_age_ms = int(plugin_config.get("max_obs_age_ms", MAX_OBS_AGE_MS))
-        if min(self._watchdog_ms, self._live_ttl_ms, self._max_obs_age_ms) <= 0:
-            raise ValueError("invalid_live_timing")
+                "live_unavailable_pending_hardware_latency_stop_calibration")
+        self._watchdog_ms = WATCHDOG_MS
+        self._live_ttl_ms = LIVE_TTL_MS
+        self._max_obs_age_ms = MAX_OBS_AGE_MS
         scale = float(plugin_config.get("position_scale", 0.5))
         if not 0 < scale <= 1:
             raise ValueError("invalid_position_scale")
@@ -382,9 +378,7 @@ class Plugin:
                 print(f"[teleop_control] live guard unavailable: {exc}", flush=True)
 
     def _time_basis(self):
-        return ("measured_hardware_latency_stop"
-                if self._timing_calibrated
-                else "placeholder_pending_hardware_latency_stop_calibration")
+        return "shadow_only_no_live_output"
 
     def _build_descriptor(self):
         lower = list(self._arms["left"].lower) + list(self._arms["right"].lower)
@@ -419,7 +413,7 @@ class Plugin:
     def get_tool(self):
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
-            "description": "Q5 双臂遥操：PICO 输入帧经相对映射+逆解驱动双臂。先 start，再 calibrate 确认基准，之后逐帧 submit_frame。默认 shadow 只算不发；live 需同时配置 live_enabled=true、timing_calibrated=true 并按真机实测填写时间边界，否则卡片 fail-closed。live 输出经 ControlSink 限速/限位/看门狗，切 live 前确认运动空间无人无障碍。",
+            "description": "Q5 双臂遥操（当前仅 shadow）：PICO 输入帧经相对映射+逆解计算双臂目标，先 start，再 calibrate 确认基准，之后逐帧 submit_frame。只计算、不向 Q5 下发任何运动命令；live 路径在真机 latency/stop 标定完成前结构性不可用。",
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
@@ -433,12 +427,6 @@ class Plugin:
                     "submit_frame": {"params": ["frame"]},
                     "stop": {"params": []},
                     "info": {"params": []},
-                },
-                "x-completion": {
-                    # live 厂商位置直控准备是十几秒长动作，走后台 worker 并经
-                    # ACP 回 completion；shadow 标定为纯数值同步，不在此列。
-                    "actions": ["calibrate"],
-                    "timeout": 60,
                 },
             },
         }
@@ -806,6 +794,8 @@ class Plugin:
             robot_poses = self._robot_anchor_poses(snap)
             self._mapping.calibrate(frame, robot_poses)
             self._calibrated = True
+            self._calib_state = "ready"
+            self._calib_error = None
         return {"ok": True, "state": "calibrated"}
 
     def submit_frame(self, frame):
@@ -883,11 +873,8 @@ class Plugin:
             "ok": True,
             "state": ("active" if self._started else "idle"),
             "mode": self._mode, "calibrated": self._calibrated,
-            "live_enabled": self._live_enabled,
-            "timing_calibrated": self._timing_calibrated,
-            "watchdog_ms": self._watchdog_ms,
-            "ttl_ms": self._live_ttl_ms,
-            "max_obs_age_ms": self._max_obs_age_ms,
+            "live_available": False,
+            "live_blocked_reason": "pending_hardware_latency_stop_calibration",
             "calibration_state": state,
             "calibration_error": self._calib_error,
             "calibration_action_id": self._calib_action_id,

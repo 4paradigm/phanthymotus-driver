@@ -148,9 +148,10 @@ class _FakePreparer:
 
 
 def _live_async_plugin(preparer):
-    plugin = Plugin({"mode": "live", "live_enabled": True,
-                     "timing_calibrated": True, "position_scale": 0.5}, "", None,
-                     LiveReadyClient(False))
+    # 生产只允许 shadow；测试用强制模式覆盖 live 内部路径。
+    plugin = Plugin({"mode": "shadow", "position_scale": 0.5}, "", None,
+                    LiveReadyClient(False))
+    plugin._mode = "live"
     _arm_test_clock(plugin)
     plugin.begin_session()
     plugin._source_auth = SourceAuthenticator(
@@ -390,9 +391,10 @@ def t_watchdog():
 
 def _live_plugin_ready():
     """无 rclpy 下构造已校准、sink 已 rebase 的 live plugin。"""
-    plugin = Plugin({"mode": "live", "live_enabled": True,
-                     "timing_calibrated": True, "position_scale": 0.5}, "", None,
+    # 生产只允许 shadow；测试用强制模式覆盖 live 内部路径。
+    plugin = Plugin({"mode": "shadow", "position_scale": 0.5}, "", None,
                     MockClient(False))
+    plugin._mode = "live"
     _arm_test_clock(plugin)
     plugin.begin_session()  # 创建 ControlSink
     # 注入已配对、不强制签名的准入器，隔离 live fail-closed 配置要求。
@@ -773,30 +775,22 @@ def t_watchdog_hold_publishes_current_pose():
     assert published == []
 
 
-# live 不能只靠改 mode 打开：必须显式授权并声明时间边界已标定
+# 本 PR 只发 shadow：mode=live 结构性不可用
 def t_live_mode_alone_rejected():
     try:
         Plugin({"mode": "live"}, "", None, MockClient(False))
-        raise AssertionError("mode=live without live_enabled must fail closed")
+        raise AssertionError("mode=live must fail closed in shadow-only PR")
     except ValueError as exc:
-        assert "live_requires" in str(exc)
-
-
-def t_live_timing_uncalibrated_rejected():
-    try:
-        Plugin({"mode": "live", "live_enabled": True}, "", None,
-               MockClient(False))
-        raise AssertionError("mode=live without timing_calibrated must fail closed")
-    except ValueError as exc:
-        assert "live_requires" in str(exc)
+        assert "live_unavailable" in str(exc)
 
 
 # live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
 def t_live_unconfigured_rejects_direct():
-    plugin = Plugin({"mode": "live", "live_enabled": True,
-                     "timing_calibrated": True}, "", None, MockClient(False))
+    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
+    plugin._mode = "live"
     _arm_test_clock(plugin)
-    assert plugin._source_auth is not None  # live 始终实例化准入器
+    plugin._source_auth = SourceAuthenticator(
+        allowed_device_id=None, pairing_secret=None, require_signature=True)
     r = plugin.dispatch("submit_frame", {"frame": make_frame(1, 1_000_000_000)})
     assert r.get("ok") is False
     assert "not_configured" in r.get("message", "")
@@ -891,12 +885,13 @@ def t_info_exposes_descriptor():
 
 
 # descriptor 声明 calibrate 为异步 completion 动作，供 Agent Core 等待终态回执
-def t_descriptor_declares_completion():
-    plugin = _live_plugin_ready()
+def t_shadow_descriptor_no_completion():
+    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
     schema = plugin.get_tool()["inputSchema"]
-    completion = schema["x-completion"]
-    assert "calibrate" in completion["actions"]
-    assert completion["timeout"] > 0
+    assert "x-completion" not in schema
+    info = plugin.info()
+    assert info["live_available"] is False
+    assert "pending" in info["live_blocked_reason"]
 
 
 # 同一毫秒内生成两个校准 action_id 也必须唯一，避免新 pending 与旧 completion 错配
@@ -1218,7 +1213,7 @@ CASES = [
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
-    ("descriptor 声明 completion 动作", t_descriptor_declares_completion),
+    ("shadow descriptor 不声明 completion", t_shadow_descriptor_no_completion),
     ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),
@@ -1234,7 +1229,6 @@ CASES = [
     ("live 未配置仍 fail-closed", t_bridge_live_unconfigured_fail_closed),
     ("shadow 配白名单仍校验来源", t_bridge_shadow_configured_attaches_auth),
     ("live 模式单独开启 fail-closed", t_live_mode_alone_rejected),
-    ("live 时间未标定 fail-closed", t_live_timing_uncalibrated_rejected),
     ("旧校准 worker 不能标新会话 ready", t_stale_calibration_cannot_mark_new_session_ready),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]

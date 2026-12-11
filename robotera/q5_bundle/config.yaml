@@ -146,16 +146,9 @@ plugins:
     enabled: true
   teleop_control:
     enabled: true
-    # shadow=只算不发（默认）；确认安全后再切 live 经 /wr1_controller/commands 下发
+    # 本 PR 仅 shadow：只算不发。live 需要真机 latency/stop 实测标定，
+    # 标定完成前 mode 配成 live 会在构造时 fail-closed。
     mode: "shadow"
-    # live 不能只靠改 mode 打开：必须同时把 live_enabled 与 timing_calibrated
-    # 设为 true，并按真机 latency/stop 实测结果填写下面三个时间边界。
-    # 未标定前保持 false，卡片会在构造时 fail-closed。
-    live_enabled: false
-    timing_calibrated: false
-    watchdog_ms: 300
-    ttl_ms: 300
-    max_obs_age_ms: 300
     position_scale: 0.5
     # 配对源准入：填入配对设备的 device_id（配对证书 SHA256），bridge 只接受该源；
     # live 另需经 Q5_TELEOP_PAIRING_SECRET 注入密钥，逐帧校验 HMAC 签名。
