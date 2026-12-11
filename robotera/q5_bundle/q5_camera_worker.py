@@ -8,6 +8,8 @@ import queue
 import threading
 import time
 
+import camera_specs
+
 
 class CameraWorker:
     """Keep camera subscriptions/NumPy work out of the Q5 control process."""
@@ -24,7 +26,20 @@ class CameraWorker:
         # adding a separate raw ROS subscription.
         self._latest_frames = {}
         self._frame_sequences = {}
+        self._latest_camera_info = None
+        self._color_profile = str(
+            (((configs or {}).get("plugins") or {}).get("camera_rgb") or {})
+            .get("remote_start", {})
+            .get("color_profile") or ""
+        )
         self._frame_ready = threading.Condition()
+
+    def latest_camera_info(self) -> dict | None:
+        with self._frame_ready:
+            return dict(self._latest_camera_info) if self._latest_camera_info else None
+
+    def color_profile(self) -> str:
+        return self._color_profile
 
     def start(self):
         if self._running:
@@ -53,8 +68,16 @@ class CameraWorker:
                 frame = self._media.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(frame, dict) and frame.get("kind"):
-                newest[frame["kind"]] = frame
+            if not isinstance(frame, dict) or not frame.get("kind"):
+                continue
+            if frame.get("kind") == "camera_info":
+                intrinsics = frame.get("intrinsics")
+                if isinstance(intrinsics, dict):
+                    with self._frame_ready:
+                        self._latest_camera_info = dict(intrinsics)
+                        self._frame_ready.notify_all()
+                continue
+            newest[frame["kind"]] = frame
         for frame in newest.values():
             kind = frame["kind"]
             with self._frame_ready:
@@ -136,9 +159,23 @@ class CameraProxy:
         elif action == "stop":
             self.stop()
         if action in ("start", "stop", "info"):
-            return {"state": "running" if self._running else "idle",
-                    "worker": "q5_camera_worker",
-                    "topic_out": [{"topic": self._topic, "format": self._format}]}
+            result = {
+                "state": "running" if self._running else "idle",
+                "worker": "q5_camera_worker",
+                "topic_out": [{"topic": self._topic, "format": self._format}],
+            }
+            if self._kind in ("rgb", "depth"):
+                card = "camera_rgb" if self._kind == "rgb" else "camera_depth"
+                declarations = camera_specs.declare(
+                    card,
+                    self._topic,
+                    self._format,
+                    intrinsics=self._worker.latest_camera_info(),
+                    color_profile=self._worker.color_profile(),
+                )
+                if declarations:
+                    result["camera_info"] = declarations
+            return result
         return None
 
 
