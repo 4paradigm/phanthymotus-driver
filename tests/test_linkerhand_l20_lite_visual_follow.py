@@ -331,3 +331,8 @@ def test_malformed_hand_keypoints_are_rejected_without_raising(bad):
     assert not plugin.accept(data)                      # no exception escapes the callback
     assert plugin._streams and plugin._last_error == ""  # streams and torque path intact
     assert stream["input_error"] or stream["hand_error"]; stream["last_command_monotonic"] = 0; assert plugin.accept(payload(curled=True)) and client.writes
+def test_invisible_bound_hand_with_malformed_other_slice_is_rejected_safely():
+    plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client
+    data = payload(visible=False); data["persons"][0]["keypoints"][17] = 5   # left slice malformed
+    assert not plugin.accept(data)                       # diagnostic parse must not raise
+    assert plugin._streams and stream["hand_error"] and client.torques; stream["last_command_monotonic"] = 0; assert plugin.accept(payload(curled=True)) and client.writes

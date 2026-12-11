@@ -408,7 +408,9 @@ class VisualFollowPlugin:
             try: side_flexions = pose2d_flexions(kps, side, min_visibility=self.min_hand_visibility)
             except (ValueError, TypeError, IndexError, OverflowError): side_flexions = {}
             if not side_flexions:
-                other_side = "left" if side == "right" else "right"; other = "visible" if pose2d_flexions(kps, other_side, min_visibility=self.min_hand_visibility) else "not visible"
+                other_side = "left" if side == "right" else "right"
+                try: other = "visible" if pose2d_flexions(kps, other_side, min_visibility=self.min_hand_visibility) else "not visible"
+                except (ValueError, TypeError, IndexError, OverflowError): other = "malformed or not visible"
                 stream.update(hand_error=f"bound {side} hand not visible (other hand {other}; check bound_side/hands/visibility)", input_error=""); self._reject(stream["hand_error"]); continue
             values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
