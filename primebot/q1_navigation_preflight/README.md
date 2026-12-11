@@ -10,6 +10,10 @@
 
 `streams.*.state` 有四种状态：`waiting` 尚未收到数据，`ok` 近期收到并通过载荷检查，`invalid` 格式或内容无效，`stale` 数据已过期。`arrival_age_ms` 用接收端单调时钟测量。`rgb_depth_header_match` 要求 `frame_id` 与时间戳均相等，以核对深度的源图身份。`camera_intrinsics_declared` 检查 RGB 卡是否提供有效的内参声明。`input_checks_passed` 汇报这些输入检查。
 
+## 监控面板
+
+启动包含 `navi_preflight` 的画布后，在 DATA STREAMS 中打开 `navi_preflight` 面板并切到「最新」。卡片每秒向 `/primebot_q1/navi_preflight` 发布一条 `data/json` 状态。面板显示 `input_checks_passed`、`blockers`、三路各自的状态和样本年龄，以及深度有效像素比例。停止卡片后，状态会更新为 `idle`，三路数据回到 `waiting`。
+
 如果画布上已有旧版 `q1_navigation_preflight` 节点，升级镜像后请换成 `navi_preflight` 并重新接入三路输入。
 
 ## 画布预览

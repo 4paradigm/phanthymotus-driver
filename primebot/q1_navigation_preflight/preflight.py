@@ -13,6 +13,8 @@ from common import camera_info, odom
 from common.vendor_runtime import action_schema, tool
 
 NAME = "navi_preflight"
+STATUS_TOPIC = "/primebot_q1/navi_preflight"
+STATUS_PORT = {"topic": STATUS_TOPIC, "format": "data/json", "desc": "Q1 导航预检状态"}
 DEPTH_FORMAT = "16UC1; compressedDepth zlib"
 DEPTH_BYTES = 640 * 480 * 2
 DEPTH_SUFFIX = "/visual_depth"
@@ -82,6 +84,7 @@ class NavigationPreflight:
     def get_tool(self):
         return tool(NAME, "processor", "检查 Q1 视觉导航输入：RGB、单目深度和里程计。",
                     action_schema({"info": ([], "查看导航预检状态")}, {}),
+                    topic_out=[STATUS_PORT.copy()],
                     topic_in=[{"format": fmt, "desc": desc} for fmt, desc in zip(
                         FORMATS.values(), ("Q1 RGB 相机", "同一相机的 visual_depth 深度图", "Q1 loco_state 里程计"))])
 
@@ -179,6 +182,24 @@ class NavigationPreflight:
 
     def info(self):
         with self._lock:
+            return {
+                **self._diagnostics(),
+                "topic_in": [{"topic": topic, "format": FORMATS[kind]} for kind, topic in self._topics.items()],
+                "topic_out": [STATUS_PORT.copy()],
+            }
+
+    def monitor_status(self):
+        status = self._diagnostics()
+        streams = status.pop("streams")
+        # Put each stream at the top level so the dashboard's one-level
+        # JSON renderer displays its status and age in separate cells.
+        for kind, stream in streams.items():
+            status[kind] = {key: stream[key] for key in ("state", "arrival_age_ms", "error")}
+        status["depth"]["valid_fraction"] = streams["depth"].get("valid_fraction")
+        return status
+
+    def _diagnostics(self):
+        with self._lock:
             now = self._clock()
             streams = {}
             for kind, limit in (("rgb", 1.0), ("depth", 2.0), ("odom", 1.0)):
@@ -204,11 +225,10 @@ class NavigationPreflight:
                 blockers.append("camera_intrinsics_missing")
             return {
                 "state": "running" if self._topics else "idle",
-                "topic_in": [{"topic": topic, "format": FORMATS[kind]} for kind, topic in self._topics.items()],
-                "streams": streams,
+                "input_checks_passed": not blockers,
+                "blockers": blockers,
                 "rgb_depth_header_match": paired,
                 "camera_intrinsics_declared": intrinsics_declared,
                 "camera_info_source": source,
-                "input_checks_passed": not blockers,
-                "blockers": blockers,
+                "streams": streams,
             }

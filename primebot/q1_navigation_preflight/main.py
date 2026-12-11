@@ -1,12 +1,13 @@
 """Single-domain Q1 diagnostics using the shared driver MCP runtime."""
 
+import json
 import signal
 import threading
 from http.server import ThreadingHTTPServer
 
 from common import logsafe
 from common.vendor_runtime import DriverBundle, make_handler, start_registration
-from primebot.q1_navigation_preflight.preflight import NavigationPreflight
+from primebot.q1_navigation_preflight.preflight import STATUS_TOPIC, NavigationPreflight
 
 DRIVER_ID = "primebot-q1-navigation-preflight"
 PORT = 15785
@@ -32,7 +33,14 @@ def main():
         message = String if kind == "odom" else CompressedImage
         return node.create_subscription(message, topic, callback, qos)
 
-    bundle = DriverBundle([NavigationPreflight(subscribe, node.destroy_subscription)])
+    card = NavigationPreflight(subscribe, node.destroy_subscription)
+    publisher = node.create_publisher(String, STATUS_TOPIC, 1)
+
+    def publish_status():
+        publisher.publish(String(data=json.dumps(card.monitor_status(), ensure_ascii=False)))
+
+    node.create_timer(1.0, publish_status)
+    bundle = DriverBundle([card])
     with ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(lambda: bundle, DRIVER_ID, DRIVER_ID)) as server:
         worker = threading.Thread(target=executor.spin, name="ros2", daemon=True)
         worker.start()

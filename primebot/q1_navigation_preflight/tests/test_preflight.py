@@ -54,6 +54,44 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in self.bundle.get_all_tools()], ["navi_preflight"])
         self.assertEqual(self.bundle.dispatch("navi_preflight", {}), self.call("info"))
 
+    def test_monitor_topic_is_advertised_in_tool_and_info(self):
+        port, = self.bundle.get_all_tools()[0]["topic_out"]
+        self.assertEqual((port["topic"], port["format"]),
+                         ("/primebot_q1/navi_preflight", "data/json"))
+        self.assertEqual(self.call("info")["topic_out"], [port])
+        self.assertEqual(self.start()["topic_out"], [port])
+
+    def test_monitor_reports_current_checks_and_clears_stopped_values(self):
+        cam = camera_info.build(topic=RGB, id="primebot/q1/rgb", width=640, height=464,
+                                K=[400, 0, 320, 0, 400, 232, 0, 0, 1], source="measured")
+        self.start(camera_info=[cam])
+        waiting = self.card.monitor_status()
+        self.assertEqual(waiting["rgb"]["state"], "waiting")
+        self.assertIsNone(waiting["depth"]["valid_fraction"])
+
+        self.feed(depth_sec=1003)
+        snapshot = json.loads(json.dumps(self.card.monitor_status()))
+        for field in ("state", "input_checks_passed", "blockers", "rgb_depth_header_match",
+                      "camera_intrinsics_declared", "camera_info_source"):
+            self.assertEqual(snapshot[field], self.call("info")[field])
+        self.assertTrue(snapshot["input_checks_passed"])
+        self.assertEqual(snapshot["blockers"], [])
+        self.assertEqual([snapshot[kind]["state"] for kind in ("rgb", "depth", "odom")],
+                         ["ok", "ok", "ok"])
+        self.assertEqual(snapshot["depth"]["arrival_age_ms"], 0)
+        self.assertEqual(snapshot["depth"]["valid_fraction"], 1.0)
+
+        self.now += 2.1
+        stale = self.card.monitor_status()
+        self.assertFalse(stale["input_checks_passed"])
+        self.assertEqual(stale["depth"]["state"], "stale")
+        self.assertIn("depth:stale", stale["blockers"])
+        self.call("stop")
+        idle = self.card.monitor_status()
+        self.assertEqual(idle["state"], "idle")
+        self.assertEqual(idle["depth"], waiting["depth"])
+        self.assertFalse(idle["input_checks_passed"])
+
     def test_current_depth_has_no_rgb_header(self):
         self.assertEqual(self.start()["state"], "running")
         self.feed()
