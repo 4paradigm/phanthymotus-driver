@@ -17,7 +17,8 @@ class KuavoTeleopPlugin:
                  bundle=None, executor_factory=None):
         plugin_cfg = plugin_cfg or {}
         self.mode = plugin_cfg.get("mode", "preview")
-        self.session = session or PreviewSession()
+        self.session = session or PreviewSession(
+            require_chord=bool((plugin_cfg.get("live") or {}).get("require_chord", True)))
         self.ros2 = ros2
         self._bus_factory = bus_factory
         self._bundle = bundle

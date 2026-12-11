@@ -217,6 +217,28 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.session.anchor)
         self.assertIsNone(self.session.preview)
 
+    def test_chord_can_be_disabled_for_a_plain_double_grip(self):
+        from kuavo_teleop.offline import sample, VirtualClock
+        clock = VirtualClock()
+        session = PreviewSession(clock=clock, clock_id="offline-demo", require_chord=False)
+        session.start("/teleop/command")
+        seq = 0
+
+        def send(grip=0.):
+            nonlocal seq
+            seq += 1
+            clock.now += 33_000_000
+            frame = sample(seq, clock.now, grip=grip)
+            frame["received_monotonic_ns"] = clock.now
+            return session.receive(frame)
+
+        send()
+        session.calibrate()
+        send()
+        send(grip=1.)
+        session.step()
+        self.assertTrue(session.engaged)
+
     def test_slow_frames_do_not_clear_the_release_edge(self):
         self.engage()
         self.send(grip=0.)

@@ -38,12 +38,13 @@ def validate_topic(topic):
 
 
 class PreviewSession:
-    def __init__(self, *, clock=time.monotonic_ns, clock_id=None, model=None):
+    def __init__(self, *, clock=time.monotonic_ns, clock_id=None, model=None, require_chord=True):
         self.clock, self.clock_id = clock, clock_id or host_clock_id()
         self.model = model or PreviewModel()
         self.baseline_provider = None
         self.execution_status = None
         self.lock = threading.RLock()
+        self.require_chord = bool(require_chord)
         self.server_epoch = uuid.uuid4().hex
         self.feedback_sequence = self.mapping_epoch = self.run_id = 0
         self.running = False
@@ -250,10 +251,12 @@ class PreviewSession:
                                    ("head_reference", "left", "right"))
                     self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
                 return
-            if self.anchor is None or self._button is not None or self._must_release_buttons:
+            if self.anchor is None or self._button is not None:
+                return
+            if self._must_release_buttons and self.require_chord:
                 return
             frame = self.latest
-            if all(frame[s]["grip"] >= .5 for s in SIDES) and self.release_seen:
+            if all(frame[s]["grip"] >= .5 for s in SIDES) and (self.release_seen or not self.require_chord):
                 self.engaged = True
                 self.release_seen = False
             if not self.engaged:
@@ -329,6 +332,9 @@ class PreviewSession:
                     "actuation_enabled": False, "input_topic": self.input_topic,
                     "input_fresh": self.running and self._fresh(), "mapped": self.anchor is not None,
                     "release_seen": self.release_seen, "must_release_buttons": self._must_release_buttons,
+                    "require_chord": self.require_chord,
+                    "grips": ({s: round(self.latest[s]["grip"], 3) for s in SIDES}
+                              if self.latest is not None else None),
                     "preview_engaged": self.engaged, "mapping_epoch": self.mapping_epoch,
                     "accepted_inputs": self.accepted, "rejected_inputs": self.rejected,
                     "last_error": self.last_error, "model": self.model.description(),
