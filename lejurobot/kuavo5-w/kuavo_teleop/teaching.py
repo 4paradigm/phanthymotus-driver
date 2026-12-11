@@ -102,6 +102,12 @@ class KuavoTeachingPlugin:
     def dispatch(self, action, args):
         try:
             args = args or {}
+            if action == "start":
+                self.start()
+                return {"state": "ready"}
+            if action == "stop":
+                self.stop()
+                return {"state": "idle"}
             if action == "info":
                 result = {"recording": self.recorder.status() if self.recorder else None,
                           "playback": self._player.status() if self._player else {"state": "idle"},

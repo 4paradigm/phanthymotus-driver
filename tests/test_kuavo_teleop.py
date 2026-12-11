@@ -501,6 +501,8 @@ class TeachingCardTest(unittest.TestCase):
             plugin, bundle = self.make(folder)
             self.assertIn("teaching", plugin.get_tool()["name"])
             self.assertEqual(plugin.dispatch("info", {})["recordings"], [])
+            self.assertEqual(plugin.dispatch("start", {})["state"], "ready")
+            self.assertEqual(plugin.dispatch("stop", {})["state"], "idle")
             self.assertTrue(plugin.dispatch("record_start", {})["recording"])
             plugin.recorder.append([0.1] * 14, [0.0, 0.0])
             plugin.recorder.append([0.2] * 14, [0.0, 0.0])
