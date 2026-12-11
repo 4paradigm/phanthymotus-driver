@@ -66,14 +66,14 @@ def rig(monkeypatch):
             plugin._interlocks = SimpleNamespace(idle=lambda now: True, poll=lambda now: None, blocking_fault=None)
         return plugin
 
-    def tick(plugin, values=None, *, seq=1, age_ms=0, obs_age_ms=0, dt=0.06, ttl_ms=100):
+    def tick(plugin, values=None, *, seq=1, age_ms=0, obs_age_ms=0, dt=0.06):
         clock.mono += dt
         clock.wall += dt
         if values is not None:
             now = int(clock.wall * 1000)
             message = {
                 "schema": "motus.control/1", "mode": "twist", "dof": 6, "values": values,
-                "seq": seq, "ttl_ms": ttl_ms, "source": "test",
+                "seq": seq, "ttl_ms": 100, "source": "test",
                 "stamp_ms": now - age_ms,
             }
             if obs_age_ms is not None:
@@ -177,11 +177,11 @@ def test_ten_hertz_integrates_elapsed_time_and_zero_axis_stays_anchored(rig):
     plugin = rig.make(False)
     assert plugin.dispatch("start", {})["ok"]
     for seq in range(1, 4):
-        rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.1], seq=seq, dt=0.1, ttl_ms=200)
+        rig.tick(plugin, [0, 0, 0, 0, 0.1, 0.1], seq=seq, dt=0.1)
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.1425)
-    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=4, dt=0.1, ttl_ms=200)
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=4, dt=0.1)
     rig.joints["neck_pitch_joint"] += 0.02
-    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=5, dt=0.1, ttl_ms=200)
+    rig.tick(plugin, [0, 0, 0, 0, 0, 0.1], seq=5, dt=0.1)
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(0.12)
 
 
