@@ -7,7 +7,7 @@ from modbus_client import JOINT_COUNT
 from modbus_device import L20LiteConnection, confirm_motion_ok
 from pose2d_flexions import HAND_SLICES, pose2d_flexions
 PREFIX = "hand-imitate"; logger = logging.getLogger("linkerhand.l20_lite.hand_imitate")
-POSE_INPUT_CONTRACT = {"id": "motus.pose2d.timestamped/1", "format": "sensor/pose2d", "required": ["persons", "timestamp"], "timestamp": "finite positive Unix capture seconds; same host clock", "hands": "59 keypoints: body17, left21, right21; visible bound hand required", "validation": "live sample required before execute/resume energizes; no receive-time fallback"}
+POSE_INPUT_CONTRACT = {"id": "motus.pose2d.timestamped/1", "format": "sensor/pose2d", "required": ["persons", "timestamp"], "timestamp": "finite positive Unix capture seconds; same host clock", "hands": "59 keypoints: body17, left21, right21; a visible bound hand gates motion, not energizing", "visibility": "checked per frame; invisible hand means no position command", "validation": "recent timestamped sample required before energizing; no receive-time fallback"}
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
     "limits": {"lower": [0.0] * 5, "upper": [1.0] * 5, "max_delta_per_step": [1.0] * 5},

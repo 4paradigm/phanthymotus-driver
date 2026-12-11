@@ -300,6 +300,7 @@ def test_deployed_speed_vector_is_unchanged_and_contract_is_declared():
     import yaml
     cfg = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]; plugin = make_plugin(**cfg); running(plugin); assert plugin._connections["card"]._client.speeds[-1] == [118,117,255,255,255,255,255,255,255,146]
     declared = plugin.get_tool()["topic_in"][0]["contract"]; assert declared["id"] == "motus.pose2d.timestamped/1" and declared["required"] == ["persons", "timestamp"]
+    assert "not energizing" in declared["hands"] and "no position command" in declared["visibility"]
 def test_invisible_bound_hand_still_energizes_but_writes_nothing():
     plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False, timestamp=time.time())); info = plugin.dispatch("info", {})
     assert info["input_error"] == "" and "not visible" in info["hand_error"]; result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "running" and result["energized"] is True and client.torques[-1] == [100] * 10
