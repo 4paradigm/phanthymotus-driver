@@ -27,3 +27,6 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+weight_sensor:
+  enabled: false
