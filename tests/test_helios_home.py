@@ -812,7 +812,9 @@ def test_reverse_align_hard_distance_bound(monkeypatch):
     assert result["distance_m"] <= 0.2 + 1e-6
     # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
     assert result["duration_s"] < 3.0
-    assert worker.nav.commands and all(v < 0 for v in worker.nav.commands)
+    # Reverse commands are negative; a zero-speed stop is appended at release.
+    assert worker.nav.commands and all(v <= 0 for v in worker.nav.commands)
+    assert worker.nav.commands[-1] == 0.0
 
 
 def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
@@ -950,6 +952,47 @@ def test_reverse_align_respects_near_expired_budget():
         max_duration=20.0, tick=0.01))
     assert result["duration_s"] < 0.5
     assert len(worker.nav.commands) <= 6
+
+
+def test_reverse_align_fails_when_zero_speed_unconfirmed():
+    """Unconfirmed zero-speed/release must fail the charge, not report done."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 1.0, "y": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.zero_calls = 0
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True  # release OK, but zero-speed will fail
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            if twist.linear.x == 0.0:
+                self.zero_calls += 1
+            return {"err_code": 9, "err_message": "speed rejected"} if twist.linear.x == 0.0 else True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    worker._latest_alignment = lambda max_age_s=0.5: None  # immediate stop
+    job = {"cancel": threading.Event()}
+    with pytest.raises(RuntimeError, match="stop not confirmed"):
+        asyncio.run(worker._reverse_align(job, 10.0, max_distance=0.3))
+    assert worker.nav.zero_calls >= 3
 
 
 def test_charge_rejects_bad_coarse_distance():

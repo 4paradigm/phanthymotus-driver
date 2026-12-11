@@ -427,6 +427,8 @@ class Worker:
         travelled = 0.0
         corrections = 0
         reason = "corridor_lost"
+        stop_confirmed = False
+        release_confirmed = False
         try:
             while time.monotonic() - started < max_duration:
                 if job["cancel"].is_set():
@@ -463,10 +465,31 @@ class Worker:
                 travelled += abs(reverse_speed) * (now - last)
                 last = now
         finally:
+            # Order matters: command zero speed and confirm before releasing SDK
+            # control.  Otherwise the chassis may keep executing the last
+            # reverse velocity after we hand control back (safety issue).
             try:
-                nav.async_close_third_speed_ctrl()
+                zero = nav.Twist()
+                zero.linear.x = 0.0
+                zero.linear.y = 0.0
+                zero.angular.z = 0.0
+                for _ in range(3):
+                    if not _task_error(nav.async_send_third_expected_speed(zero),
+                                       "VMR zero-speed"):
+                        stop_confirmed = True
+                        break
+                    await asyncio.sleep(0.05)
             except Exception:
-                pass
+                stop_confirmed = False
+            try:
+                closed = nav.async_close_third_speed_ctrl()
+                release_confirmed = not _task_error(closed, "VMR release speed ctrl")
+            except Exception:
+                release_confirmed = False
+        if not (stop_confirmed and release_confirmed):
+            raise RuntimeError(
+                "VMR coarse reverse stop not confirmed "
+                f"(zero={stop_confirmed}, release={release_confirmed})")
         return {"state": "completed", "corrections": corrections,
                 "distance_m": round(travelled, 3), "reason": reason,
                 "duration_s": round(time.monotonic() - started, 2)}
