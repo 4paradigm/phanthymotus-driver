@@ -7,7 +7,9 @@ import logging
 import time
 from pathlib import Path
 from threading import Event, Lock, Thread
+from uuid import uuid4
 
+from common.snapshot_archive import CompletionGate, acp_notify
 from common.teleop_contract import COMMAND_FORMAT, COMMAND_TOPIC, MAX_WIRE_BYTES, validate_input
 from common.vendor_runtime import action_schema, tool
 from teleop_motion import INPUT_AGE_NS
@@ -16,6 +18,13 @@ from teleop_motion import INPUT_AGE_NS
 LOGGER = logging.getLogger(__name__)
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 STATUS_INTERVAL_S = 0.05
+REPLAY_TIMEOUT_S = 90.0
+REPLAY_COMPLETION_TIMEOUT_S = 105
+
+
+class _AdmittedReplay(str):
+    __slots__ = ()
+    response_mark = "a3_replay_admitted"
 
 
 class _InputSession:
@@ -48,7 +57,7 @@ class _InputSession:
 
 class TeleopControlPlugin:
     def __init__(self, core, msg_type, namespace, *, motion_factory, trajectory_store,
-                 clock_ns=time.monotonic_ns, clock_id=None):
+                 clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify):
         self._core = core
         self._msg_type = msg_type
         self._clock_ns = clock_ns
@@ -70,6 +79,9 @@ class TeleopControlPlugin:
         self._generation = 0
         self._pending_recordings = []
         self._last_recording = None
+        self._last_action = None
+        self._completion_gate = CompletionGate()
+        self._notify = notify
 
     def get_tool(self):
         schema = action_schema({
@@ -86,6 +98,7 @@ class TeleopControlPlugin:
         for action in ("inspect", "play"):
             schema["x-action-params"][action]["required"] = ["filename"]
         schema["x-resource"] = ["arm_l", "arm_r"]
+        schema["x-completion"] = {"actions": ["play"], "timeout": REPLAY_COMPLETION_TIMEOUT_S}
         return tool(
             "teleop_control", "actuator",
             "A3 Ultra 双臂实时遥操。松开双握把，长按 X+A 确认，松键后双握接通。"
@@ -172,7 +185,7 @@ class TeleopControlPlugin:
                 filename = args.get("filename")
                 return self._trajectory_store.inspect(filename)
             elif action == "play":
-                self._play(args.get("filename"))
+                return self._play(args.get("filename"))
             elif action != "info":
                 return None
         except (OSError, RuntimeError, ValueError) as exc:
@@ -182,6 +195,8 @@ class TeleopControlPlugin:
             status["state"] = "ready"
         if action == "info":
             status["last_recording"] = self._last_recording
+            with self._state_lock:
+                status["last_action"] = self._last_action
         return {**status, "topic_out": self.get_tool()["topic_out"]}
 
     def _check_replay_idle(self):
@@ -204,6 +219,38 @@ class TeleopControlPlugin:
             self._shutdown_locked()
             self._ensure_publisher()
             self._open_locked(motion)
+            action_id = f"a3_replay_{uuid4().hex}"
+            self._completion_gate.open(action_id)
+            with self._state_lock:
+                self._last_action = {"action_id": action_id, "status": "running", "filename": filename}
+            try:
+                Thread(target=self._finish_replay, args=(action_id, motion, filename),
+                       name="a3-replay-completion", daemon=True).start()
+            except RuntimeError:
+                self._completion_gate.close(action_id)
+                self._shutdown_locked()
+                with self._state_lock:
+                    self._last_action = None
+                raise
+        return {"state": "running", "status": "running", "action_id": _AdmittedReplay(action_id)}
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _AdmittedReplay):
+            self._completion_gate.release(str(action_id))
+
+    def _finish_replay(self, action_id, motion, filename):
+        if not motion.wait_replay(REPLAY_TIMEOUT_S):
+            motion.stop(reason="replay_timeout")
+        snapshot = motion.status()
+        reason = snapshot["reason"]
+        status = {"replay_completed": "completed", "stopped": "cancelled"}.get(reason, "error")
+        result = {"filename": filename, "frames": snapshot["replay"]["frame"], "reason": reason}
+        with self._state_lock:
+            if self._last_action is not None and self._last_action["action_id"] == action_id:
+                self._last_action = {"action_id": action_id, "status": status, "result": result}
+        if not self._completion_gate.wait(action_id, 2.0):
+            LOGGER.warning("轨迹复现响应未确认，继续上报终态：%s", action_id)
+        self._notify(action_id, status, result, "teleop_control", retries=2)
 
     def _start_session(self, input_topic):
         if input_topic != COMMAND_TOPIC:
@@ -300,5 +347,5 @@ class TeleopControlPlugin:
                     if motion is not None:
                         self._motion_fault = "status_publish_failed"
                 if motion is not None:
-                    motion.stop()
+                    motion.stop(reason="status_publish_failed")
                 return

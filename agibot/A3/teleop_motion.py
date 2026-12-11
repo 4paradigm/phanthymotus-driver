@@ -115,12 +115,16 @@ class ArmFollower:
             self.stop()
             raise
 
-    def stop(self):
+    def stop(self, *, reason="stopped"):
         with self._lock:
             self._stop.set()
-            self._inhibit("stopped")
+            if self._replay is None or self._replay.active:
+                self._inhibit(reason)
         for thread in self._threads:
             thread.join()
+
+    def wait_replay(self, timeout):
+        return self._stop.wait(timeout)
 
     def _inhibit(self, reason, *, keep_confirmation=False):
         if self._capture is not None and self._capture.frames:

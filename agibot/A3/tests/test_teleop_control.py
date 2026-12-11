@@ -31,6 +31,8 @@ class TeleopControlTest(unittest.TestCase):
         self.motion.status.return_value = {"active": False, "reason": "waiting_baseline_confirmation"}
         self.motion.take_recording.return_value = None
         self.factory = Mock(return_value=self.motion)
+        self.notified = Event()
+        self.notify = Mock(side_effect=lambda *args, **kwargs: self.notified.set())
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = TrajectoryStore(
@@ -40,7 +42,7 @@ class TeleopControlTest(unittest.TestCase):
         )
         self.plugin = TeleopControlPlugin(
             self.core, SimpleNamespace, "a3_test", motion_factory=self.factory,
-            trajectory_store=self.store, clock_ns=lambda: self.now, clock_id="local-boot",
+            trajectory_store=self.store, clock_ns=lambda: self.now, clock_id="local-boot", notify=self.notify,
         )
         self.addCleanup(self.plugin.stop)
         self.bundle = DriverBundle({"teleop_control": self.plugin})
@@ -119,10 +121,11 @@ class TeleopControlTest(unittest.TestCase):
 
     def test_losing_status_publisher_stops_motion(self):
         stopped = Event()
-        self.motion.stop.side_effect = stopped.set
+        self.motion.stop.side_effect = lambda **_: stopped.set()
         self.core.create_publisher.return_value.publish.side_effect = RuntimeError("DDS 写入失败")
         self.connect()
         self.assertTrue(stopped.wait(1))
+        self.motion.stop.assert_called_once_with(reason="status_publish_failed")
         self.assertEqual(self.dispatch("info")["reason"], "status_publish_failed")
 
     def test_record_and_replay_use_persistent_files_and_exclude_live_motion(self):
@@ -146,13 +149,65 @@ class TeleopControlTest(unittest.TestCase):
         replay = Mock()
         replay.status.return_value = {"active": False, "reason": "moving_to_start", "replay": {"active": True}}
         replay.take_recording.return_value = None
+        cancelled = Event()
+        replay.wait_replay.side_effect = cancelled.wait
+
+        def stop_replay():
+            replay.status.return_value = {"active": False, "reason": "stopped",
+                                          "replay": {"active": False, "frame": 0}}
+            cancelled.set()
+
+        replay.stop.side_effect = stop_replay
         self.factory.return_value = replay
-        self.assertEqual(self.dispatch("play", filename=capture.filename)["state"], "running")
+        accepted = self.dispatch("play", filename=capture.filename)
+        self.assertEqual(accepted["state"], "running")
+        self.bundle.action_response_sent(accepted["action_id"])
         self.core.create_subscription.assert_called_once()
         replay.prepare_replay.assert_called_once_with(capture.filename, [(0, (0., 0.)), (10_000_000, (0.003, -0.003))])
         self.assertEqual(self.connect()["error"], "replay_active")
         self.assertEqual(self.dispatch("stop")["state"], "idle")
         replay.stop.assert_called_once()
+        self.assertTrue(self.notified.wait(1))
+        self.notify.assert_called_once_with(accepted["action_id"], "cancelled",
+            {"filename": capture.filename, "frames": 0, "reason": "stopped"}, "teleop_control", retries=2)
+
+    def test_replay_reports_completed_or_error_after_mcp_admission(self):
+        card, = self.bundle.get_all_tools()
+        self.assertEqual(card["inputSchema"]["x-completion"]["actions"], ["play"])
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        action_ids = set()
+        for reason, expected in (("replay_completed", "completed"), ("emergency_stop_active", "error")):
+            with self.subTest(reason=reason):
+                self.notified.clear()
+                self.notify.reset_mock()
+                replay = Mock()
+                replay.take_recording.return_value = None
+                replay.status.return_value = {"active": False, "reason": reason,
+                                              "replay": {"active": False, "frame": 2}}
+                self.factory.return_value = replay
+                motion_finished = Event()
+
+                def finish(_):
+                    motion_finished.set()
+                    return True
+
+                replay.wait_replay.side_effect = finish
+                result = self.dispatch("play", filename=capture.filename)
+                self.assertEqual(result["status"], "running")
+                action_id = result["action_id"]
+                self.assertNotIn(action_id, action_ids)
+                action_ids.add(action_id)
+                self.assertTrue(motion_finished.wait(1))
+                self.notify.assert_not_called()
+                self.bundle.action_response_sent(action_id)
+                self.assertTrue(self.notified.wait(1))
+                self.notify.assert_called_once_with(action_id, expected,
+                    {"filename": capture.filename, "frames": 2, "reason": reason}, "teleop_control", retries=2)
+                self.assertEqual(self.dispatch("info")["last_action"]["status"], expected)
 
     def test_failed_save_can_be_retried_and_modified_files_cannot_play(self):
         self.connect()
