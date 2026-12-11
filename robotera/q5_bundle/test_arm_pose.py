@@ -180,6 +180,16 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
+    def test_start_collects_camera_data_before_any_visual_action(self):
+        card = arm_pose.make_plugin({}, "", object(), self.client)
+        transport = SimpleNamespace(node=Mock())
+        with (patch.object(arm_pose, "_RosTransport", return_value=transport),
+              patch.object(arm_pose, "DepthCamera") as camera):
+            self.assertEqual(card.start(), {"state": "ready"})
+            self.assertEqual(card.start(), {"state": "ready"})
+        camera.assert_called_once_with(transport.node, arm_pose.DEPTH_MAX_AGE_S)
+        self.assertIs(card._camera, camera.return_value)
+
     def test_rejects_invalid_arguments(self):
         card = self.start_card(hardware_enable=True)
         for invalid in ({"x": float("nan")}, {"z": True}, {"side": "head"}, {"extra": 1}, {"confirm": False}):

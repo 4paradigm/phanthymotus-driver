@@ -45,7 +45,7 @@ STOP_JOIN_TIMEOUT_S = 1.0
 NON_TARGET_POSITION_LIMIT_M = 0.02
 NON_TARGET_JOINT_LIMIT_RAD = 0.02
 FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint")
-IK_PREFLIGHT_TIMEOUT_S = 5.0
+IK_PREFLIGHT_TIMEOUT_S = 10.0
 IK_POSITION_TOLERANCE_M = 0.00002
 # Distance from the wrist mounting-face center (*_arm_flange_link) to the vendor
 # virtual point (*_hand_ee_link), measured along the flange +Z axis.
@@ -245,34 +245,54 @@ class DepthCamera:
 
     def locate(self, x, y):
         """Return the surface point and color optical origin in base_link."""
-        from rclpy.duration import Duration
         from rclpy.time import Time
-        from tf2_ros import ExtrapolationException, LookupException, TransformException
+        from tf2_ros import ExtrapolationException
 
         if any(type(value) not in (int, float) or not -1 <= value <= 1 for value in (x, y)):
             raise CameraError("BAD_ARGUMENT", "Provide image_x and image_y in [-1, 1]")
         depth_max_age_s = self._depth_max_age_s
+        deadline = time.monotonic() + CAMERA_SAMPLE_WAIT_S
+        previous_stamp_ns = None
+        tf_error = None
 
         def camera_ready():
             return (self._depth is not None and self._camera_info is not None
-                    and time.monotonic() - self._depth[1] <= depth_max_age_s)
+                    and time.monotonic() - self._depth[1] <= depth_max_age_s
+                    and (previous_stamp_ns is None
+                         or Time.from_msg(self._depth[0].header.stamp).nanoseconds > previous_stamp_ns))
 
-        with self._camera_data:
-            if not camera_ready():
-                self._recover_depth_subscription(depth_max_age_s)
-            ready = self._camera_data.wait_for(camera_ready, timeout=CAMERA_SAMPLE_WAIT_S)
-            sample, info = self._depth, self._camera_info
-        if not ready:
-            depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
-            self.node.get_logger().warning(
-                f"Could not get camera data: depth age={depth_age}, "
-                f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
-            )
-            raise CameraError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
-        depth = sample[0]
-        stamp = Time.from_msg(depth.header.stamp)
-        if not stamp.nanoseconds:
-            raise CameraError("DEPTH_INVALID", "The depth image has no capture timestamp")
+        while True:
+            with self._camera_data:
+                if tf_error is None and not camera_ready():
+                    self._recover_depth_subscription(depth_max_age_s)
+                ready = self._camera_data.wait_for(camera_ready, timeout=max(0.0, deadline - time.monotonic()))
+                sample, info = self._depth, self._camera_info
+            if not ready:
+                if tf_error is not None:
+                    raise tf_error
+                depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
+                self.node.get_logger().warning(
+                    f"Could not get camera data: depth age={depth_age}, "
+                    f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
+                )
+                raise CameraError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
+            depth = sample[0]
+            stamp = Time.from_msg(depth.header.stamp)
+            if not stamp.nanoseconds:
+                raise CameraError("DEPTH_INVALID", "The depth image has no capture timestamp")
+            try:
+                return self._locate_frame(depth, info, x, y, stamp)
+            except CameraError as exc:
+                if not isinstance(exc.__cause__, ExtrapolationException) or time.monotonic() >= deadline:
+                    raise
+                # The TF buffer may have started after this depth frame was captured.
+                previous_stamp_ns = stamp.nanoseconds
+                tf_error = exc
+
+    def _locate_frame(self, depth, info, x, y, stamp):
+        from rclpy.duration import Duration
+        from tf2_ros import ExtrapolationException, LookupException, TransformException
+
         point, pixel = _back_project_depth(depth, info, x, y)
         if not np.isfinite(point).all():
             raise CameraError("CAMERA_CALIBRATION", "Back-projected camera point is not finite")
@@ -451,6 +471,13 @@ class Plugin:
                     self._transport = _RosTransport(self._executor, self._on_feedback)
                 except ImportError:
                     pass
+                node = getattr(self._transport, "node", None)
+                if node is not None:
+                    try:
+                        # Start collecting TF before the first image-guided request.
+                        self._camera = DepthCamera(node, self._depth_max_age)
+                    except Exception as exc:
+                        node.get_logger().warning(f"Could not initialize arm_pose camera: {exc}")
             return {"state": "ready" if self._transport is not None else "unavailable"}
 
     def stop(self):
