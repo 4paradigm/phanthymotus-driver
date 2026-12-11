@@ -386,6 +386,7 @@ class HeadServoPlugin:
 
     def _config(self, args: dict) -> dict:
         with self._lock:
+            was_dry_run = self._dry_run
             err = self._apply_config(args)
             if err:
                 return {"state": "error", "error": err}
@@ -394,6 +395,12 @@ class HeadServoPlugin:
                     self._sink.reconfigure(self._parsed_descriptor)
                 except ValueError as exc:
                     return {"state": "error", "error": str(exc)}
+            if was_dry_run and not self._dry_run:
+                self._target_rad = None
+                self._last_apply_at = None
+                self._moving_cmd = False
+                if self._sink is not None:
+                    self._sink.rebase([0.0] * 6)
         return self._info()
 
     def _start(self, args: dict) -> dict:
@@ -422,6 +429,7 @@ class HeadServoPlugin:
             self._sink = ControlSink(
                 self._parsed_descriptor, self._apply,
                 on_watchdog=self._hold, on_abort=self._hold)
+            self._sink.rebase([0.0] * 6)
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -504,6 +512,8 @@ class HeadServoPlugin:
             self._target_rad = None
             self._moving_cmd = False
             self._last_apply_at = None
+            if self._sink is not None:
+                self._sink.rebase([0.0] * 6)
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -727,6 +737,14 @@ class HeadServoPlugin:
         wz = float(values[5])
         self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
 
+        err = self._safety_check(now)
+        if err:
+            self._last_error = err
+            self._last = {"verdict": "BLOCKED", "reason": err}
+            if not self._dry_run:
+                self._counts["publish_errors"] += 1
+            return
+
         if self._dry_run:
             if self._holding_state == "watchdog_hold":
                 self._holding_state = ""
@@ -734,17 +752,10 @@ class HeadServoPlugin:
                     "resumed_from_watchdog",
                     "fresh command received after watchdog hold",
                 )
-            self._integrate_target(wy, wz, now, require_status=False)
+            self._integrate_target(wy, wz, now, require_status=True)
             self._counts["dry_run_commands"] += 1
             self._last_error = ""
             self._last = {"verdict": "DRY_RUN", "reason": ""}
-            return
-
-        err = self._safety_check(now)
-        if err:
-            self._last_error = err
-            self._last = {"verdict": "BLOCKED", "reason": err}
-            self._counts["publish_errors"] += 1
             return
 
         target = self._integrate_target(wy, wz, now, require_status=True)

@@ -3402,7 +3402,8 @@ class HeadGesturePlugin:
 
         def _worker(cancel_event: threading.Event):
             for yaw, pitch, roll, delay in frames:
-                if cancel_event.is_set():
+                owner_busy = getattr(self, "_head_owner_busy", None)
+                if cancel_event.is_set() or (owner_busy is not None and owner_busy()):
                     return
                 result = self._publish_pose(yaw, pitch, roll, speed)
                 if "error" in result or cancel_event.wait(max(0.15, delay)):

@@ -113,6 +113,8 @@ def test_descriptor_and_tool_contract():
 
 def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
     plugin = _make_plugin(dry_run=True)
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
     sink = ControlSink(plugin._parsed_descriptor, plugin._apply,
                        on_watchdog=plugin._hold, on_abort=plugin._hold)
 
@@ -547,6 +549,8 @@ def test_unthrottled_resume_and_watchdog_transition_announcements(monkeypatch, c
 def test_live_config_reconfigures_sink_preserving_seq_and_step_clamp(monkeypatch):
     # expected_hz=15, angular_accel=3.0 => max_delta_per_step = 0.2 rad/s.
     plugin = _make_plugin(dry_run=True, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
     monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
 
@@ -725,4 +729,133 @@ def test_head_servo_fails_closed_when_power_status_missing_or_stale(monkeypatch)
     assert len(published) == 1
     assert plugin._last["verdict"] == "BLOCKED"
     assert HS.POWER_STATUS_TOPIC in plugin._last["reason"]
+    plugin.stop()
+
+
+def test_dry_run_enforces_safety_gate_without_publishing(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [300.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+    plugin = _make_plugin(dry_run=True)
+    plugin._cmd_pub = pub
+
+    # Missing power/head status -> dry_run still reports BLOCKED instead of DRY_RUN.
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert plugin._counts["dry_run_commands"] == 0
+    assert len(published) == 0
+
+    # Estop active -> still BLOCKED in dry_run.
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg(estop=True))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert plugin._last["verdict"] == "BLOCKED"
+    assert "emergency stop" in plugin._last["reason"]
+    assert plugin._counts["dry_run_commands"] == 0
+
+    # Healthy power + head status -> dry_run accepts without publishing hardware command.
+    plugin._on_power_status(_power_msg(estop=False, power_on=True))
+    plugin._apply([0.0, 0.0, 0.0, 0.0, 0.2, 0.2])
+    assert plugin._last["verdict"] == "DRY_RUN"
+    assert plugin._counts["dry_run_commands"] == 1
+    assert len(published) == 0
+    plugin.stop()
+
+
+def test_gesture_to_head_servo_ownership_transition(monkeypatch):
+    import threading
+    from main import TianyiDeviceBundle
+
+    bundle = object.__new__(TianyiDeviceBundle)
+    bundle._base_owner = ""
+    bundle._base_command_lock = threading.Lock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._loco_servo = None
+
+    active_flag = [True]
+
+    class FakeSequence:
+        def is_active(self):
+            return active_flag[0]
+
+        def cancel(self):
+            active_flag[0] = False
+            return True
+
+    gesture = types.SimpleNamespace(_sequence=FakeSequence())
+    bundle._head_gesture = gesture
+
+    servo = _make_plugin(dry_run=True)
+    servo._conflict = bundle._head_motion_problem
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+    bundle._head_servo = servo
+    gesture._head_owner_busy = servo.reserves_head
+
+    def fake_dispatch(tool, args):
+        if tool == "head_servo":
+            return servo.dispatch(args.get("action", ""), args)
+        if tool == "head_gesture" and args.get("action") == "cancel":
+            gesture._sequence.cancel()
+            return {"state": "idle"}
+        return {"state": "ok"}
+
+    bundle._dispatch = fake_dispatch
+
+    # 1) While head_gesture is active, head_servo.start is rejected.
+    blocked = bundle.dispatch("head_servo", {"action": "start"})
+    assert blocked["state"] == "error"
+    assert "head_gesture" in blocked["error"]
+    assert not gesture._head_owner_busy()
+
+    # 2) Cancel gesture -> head_servo.start succeeds and claims ownership.
+    bundle.dispatch("head_gesture", {"action": "cancel"})
+    started = bundle.dispatch("head_servo", {"action": "start"})
+    assert started["state"] == "running"
+    assert gesture._head_owner_busy() is True
+
+    # 3) While head_servo owns the head, head_gesture.nod is rejected.
+    denied = bundle.dispatch("head_gesture", {"action": "nod"})
+    assert denied["state"] == "error"
+    assert denied["owner"] == "head_servo"
+    servo.stop()
+
+
+def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [400.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+    # 15 Hz, angular_accel=3.0 => max_delta_per_step = 0.2 rad/s.
+    plugin = _make_plugin(dry_run=True, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    plugin._cmd_pub = pub
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+
+    # First command after start jumping to wz=1.0 must be clamped from 0.0 to 0.2 rad/s.
+    res1 = plugin._sink.submit(_twist_msg(0.0, 1.0, seq=1))
+    assert res1.applied
+    assert plugin._last_command[5] == pytest.approx(0.2, abs=1e-4)
+    assert plugin._target_rad is not None
+
+    # Live switch dry_run True -> False must re-anchor _target_rad/_last_apply_at and rebase velocity to 0.
+    cfg_res = plugin.dispatch("config", {"dry_run": False})
+    assert cfg_res["state"] == "running"
+    assert plugin._target_rad is None
+    assert plugin._last_apply_at is None
+
+    # Next command starts cleanly from current feedback (yaw=0.10) with velocity clamped from 0 to 0.2.
+    now[0] += 0.1
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.10))
+    plugin._on_power_status(_power_msg())
+    res2 = plugin._sink.submit(_twist_msg(0.0, 1.0, seq=2))
+    assert res2.applied
+    assert plugin._last_command[5] == pytest.approx(0.2, abs=1e-4)
+    assert len(published) == 1
+    by_id = {c.name: c for c in published[-1].cmds}
+    # Feedback yaw=0.10 + 0.2 rad/s * (1/15 s) ≈ 0.1133 rad.
+    assert by_id[3].pos == pytest.approx(0.10 + 0.2 / 15.0, abs=1e-3)
     plugin.stop()

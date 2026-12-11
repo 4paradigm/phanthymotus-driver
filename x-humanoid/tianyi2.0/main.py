@@ -529,6 +529,8 @@ class TianyiDeviceBundle:
             self._head_servo = HeadServoPlugin(
                 plugins_cfg["head_servo"], namespace, ros2,
                 conflict=self._head_motion_problem)
+            if self._head_gesture is not None:
+                self._head_gesture._head_owner_busy = self._head_servo.reserves_head
             self._plugins.append(self._head_servo)
             print("[bundle] HeadServoPlugin loaded")
 
