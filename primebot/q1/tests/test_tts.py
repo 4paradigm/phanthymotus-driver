@@ -1,4 +1,5 @@
 """TTS contract, real-terminal correlation, RPC failures and shared-link isolation."""
+import json
 import sys
 import time
 import multiprocessing as mp
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
 from tts import DOMAIN, NativeTtsCard, SERVICES, SpeechAction, TtsSession
+from tts_outcome_bridge import Outcomes, RETENTION_S, follow_agent, read_records
 from loco import LocoCard
 
 
@@ -68,6 +70,70 @@ def test_terminal(env, code, expected):
             s.playing["owned"] = (writer, 0)
             s.tick()
             assert reader.recv()["state"] == "failed"
+
+
+@pytest.mark.parametrize("kind,state", [(0, "completed"), (1, "stopped")])
+def test_native_outcome_after_link_outage(env, kind, state):
+    session, clients, _ = env
+    session.sdk_completion = True
+    session.node.count_publishers.return_value = 1
+    trace = "q1-tts-" + "a" * 32
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        item = begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
+        clients["speak"].call_async.assert_not_called()
+        session.observe_outcomes(N(data="{}"))
+        session.tick()
+        clients["speak"].call_async.assert_called_once()
+        item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
+                                   tts_resp=N(is_success=True, trace_id=trace)))
+        session.tick()
+        session.observe(N(domain=DOMAIN, trace_id=trace, tts_status=N(value=4), error_message=""))
+        assert not reader.poll()
+
+        binding = (f"[2026-12-11 19:57:34.801765][Info][5050][audio.cpp:876] "
+                   f"AudioSDK playback terminal accepted: run_id=run:abcd-1 session_id=playback:abcd-10 "
+                   f"trace_id={trace}_15PzB0MTAKhetz9bod1BMgV input_kind=0 kind={kind} active_matches=true").encode()
+        reason = "<none>" if kind == 0 else "0"
+        diagnostic = json.dumps({"instance": "q1", "category": "diagnostic", "message":
+                                 f"run=1; severity=0; kind=1; playback terminal: session_id=playback:abcd-10, "
+                                 f"kind={kind}, accepted_bytes=115200, actual_sink=speaker, "
+                                 f"stop_reason={reason}, error=<none>"}).encode()
+        outcomes = Outcomes("q1")
+        assert outcomes.update([binding], [diagnostic.replace(b'"q1"', b'"other"')], 10) == {}
+        assert outcomes.update([], [diagnostic], 11) == {trace: state}
+        session.node.count_publishers.return_value = 0
+        retained = N(data=json.dumps(outcomes.update([], [], 51)))
+        session.observe_outcomes(retained)
+        assert not reader.poll()
+
+        session.node.count_publishers.return_value = 1
+        session.observe_outcomes(retained)
+        assert reader.poll()
+        result = reader.recv()
+        assert result["state"] == state and result["execution_confirmed"] is True
+        assert result["trace_id"] == trace and trace not in session.playing
+        session.observe_outcomes(retained)  # repeated snapshots have no recipient
+        assert outcomes.update([], [], 11 + RETENTION_S + 1) == {}
+
+
+def test_outcome_reader_waits_for_complete_record_and_follows_rotation(tmp_path):
+    path = tmp_path / "agent.log"
+    path.write_bytes(b"first\npar")
+    stream = path.open("rb")
+    try:
+        assert read_records(stream) == [b"first"]
+        assert read_records(stream) == ()
+        path.rename(tmp_path / "agent.log_1")
+        with (tmp_path / "agent.log_1").open("ab") as old:
+            old.write(b"tial\n")
+        path.write_bytes(b"next\n")
+        stream, records = follow_agent(stream, path)
+        assert records == [b"partial"]
+        stream, records = follow_agent(stream, path)
+        assert records == [b"next"]
+    finally:
+        stream.close()
 
 
 def test_rpc_and_interrupt(env):

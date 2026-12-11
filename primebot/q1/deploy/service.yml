@@ -13,6 +13,7 @@ primebot-q1:
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
+    Q1_TTS_AUDIO_SDK: "${Q1_TTS_AUDIO_SDK:-0}"
   restart: always
   logging:
     driver: local

@@ -181,6 +181,21 @@ ERROR fails, and so does NOT_INQUE (the firmware refused to queue it). No status
 120 s is an error, never a success. Requests are never retried automatically. The extra
 firmware interfaces this needs are in [`tts_interfaces/`](tts_interfaces/README.md).
 
+### Q1 firmware release-v1.2.1.18
+
+This firmware reports both normal completion and interruption as STOP. For a
+controlled test, run `tts_outcome_bridge.py` as the Q1 controller's `run` user with
+ROS Humble and the controller's aimdk interface workspace sourced. Start the
+matching driver image with `Q1_TTS_AUDIO_SDK=1`. The bridge uses the native AudioSDK
+terminal event and the agent's matching playback session to identify the phrase.
+It publishes retained results every 250 ms so a driver that rejoins DDS can
+receive outcomes for actions it still tracks. Results are retained for 180 s.
+
+In this mode the bridge must be online when starting new speech. The 120 s action
+deadline still applies, and a driver or bridge restart may lose pending actions.
+Use this bridge for a test session. It stops at 32 MiB of AudioSDK diagnostics
+and closes its capture on normal shutdown. Stop it with Ctrl+C after the test.
+
 ## Tests
 
 The unit tests, including the microphone capture and lifecycle tests, need no ROS and run

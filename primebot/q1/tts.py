@@ -6,6 +6,8 @@ clients. A spoken sentence is tagged with our own trace id and domain, and its
 ACP completion is sent only when the firmware reports a terminal state for that
 trace on ``/interaction/tts_status``. Acceptance of ``PlayTts`` is not playback.
 """
+import json
+import os
 import threading
 import time
 from contextlib import ExitStack, suppress
@@ -25,6 +27,8 @@ PRIORITY_LEVEL = 6
 # queue the sentence, so it will never play and no other terminal state follows.
 TERMINAL = {3: "completed", 4: "stopped", 5: "failed", 7: "failed"}
 STOPPING = ("interrupt", "interrupt_all")
+COMPLETION_TOPIC = "/motus/q1/tts_outcomes"
+COMPLETION_STALE_S = 2
 
 
 def failure(code, message, uncertain=False, **extra):
@@ -148,6 +152,11 @@ class TtsSession:
         self.playing = {}   # trace -> (completion writer, expiry)
         self.clients = {action: node.create_client(getattr(srv, name), "/aimdk_5Fmsgs/srv/" + name)
                         for action, name in SERVICES.items()}
+        self.sdk_completion = os.environ.get("Q1_TTS_AUDIO_SDK") == "1"
+        self.outcomes_seen = float("-inf")
+        if self.sdk_completion:
+            from std_msgs.msg import String
+            node.create_subscription(String, COMPLETION_TOPIC, self.observe_outcomes, 1)
         node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
 
     # -- playback --------------------------------------------------------------
@@ -161,8 +170,21 @@ class TtsSession:
 
     def observe(self, msg):
         state = TERMINAL.get(msg.tts_status.value)
-        if msg.domain == DOMAIN and state:
+        if msg.domain == DOMAIN and state and (not self.sdk_completion or state == "failed"):
             self.ended(msg.trace_id, state, msg.error_message)
+
+    def observe_outcomes(self, msg):
+        try:
+            outcomes = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(outcomes, dict) or self.node.count_publishers(COMPLETION_TOPIC) != 1:
+            return
+        self.outcomes_seen = time.monotonic()
+        for trace in self.playing.keys() & outcomes.keys():
+            state = outcomes[trace]
+            if state in ("completed", "stopped"):
+                self.ended(trace, state)
 
     def close(self):
         for trace in list(self.playing):
@@ -236,8 +258,13 @@ class TtsSession:
         client = self.clients[action]
         if not client.service_is_ready():
             return
-        if action == "speak" and not self.node.count_publishers("/interaction/tts_status"):
-            return   # without status events the sentence could never complete
+        if action == "speak":
+            if self.sdk_completion:
+                if (now - self.outcomes_seen > COMPLETION_STALE_S or
+                        self.node.count_publishers(COMPLETION_TOPIC) != 1):
+                    return
+            elif not self.node.count_publishers("/interaction/tts_status"):
+                return   # without status events the sentence could never complete
         request = client.srv_type.Request()
         header = request.header if action in ("speak", "interrupt") else request.request
         header.header.stamp = self.node.get_clock().now().to_msg()
