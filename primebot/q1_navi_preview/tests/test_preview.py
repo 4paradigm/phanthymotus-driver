@@ -1,5 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
+import zlib
 
 import yaml
 
@@ -10,16 +17,49 @@ from primebot.q1_navi_preview.preview import (
     VIEW_TOPIC,
     NavigationPreview,
 )
+from primebot.q1_navi_preview.vendor.plugins.navi import depth, plugin, view
+
+
+RGB_TOPIC = "/primebot_q1/camera_rgb"
+OBJECTS_TOPIC = RGB_TOPIC + "/objects"
+DEPTH_TOPIC = RGB_TOPIC + "/visual_depth"
+
+
+def depth_message():
+    millimetres = (2000).to_bytes(2, "little") * (depth.WIDTH * depth.HEIGHT)
+    return SimpleNamespace(data=zlib.compress(millimetres))
 
 
 class NavigationPreviewTest(unittest.TestCase):
     def setUp(self):
-        self.preview = NavigationPreview(executor=None)
+        self.executor = Mock()
+        self.preview = NavigationPreview(self.executor)
+        self.nodes = []
+        self.node_factory = Mock(side_effect=self.make_node)
+        ros_modules = patch.dict(sys.modules, {
+            "rclpy.node": SimpleNamespace(Node=self.node_factory),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=SimpleNamespace),
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
+        })
+        sensor_qos = patch.object(plugin, "_sensor_qos", return_value=object())
+        for patcher in (ros_modules, sensor_qos):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.bundle = DriverBundle([self.preview])
         self.addCleanup(self.bundle.stop_all)
 
     def call(self, action, **args):
         return self.bundle.dispatch("navi", {"action": action, **args})
+
+    def make_node(self, name):
+        node = Mock(name=name)
+        node.get_topic_names_and_types.return_value = []
+        node.create_publisher.side_effect = lambda _, topic, _qos: Mock(name=topic)
+        self.nodes.append(node)
+        return node
+
+    def start_preview(self):
+        return self.call("start", input_topics=[RGB_TOPIC, OBJECTS_TOPIC, DEPTH_TOPIC])
 
     def test_only_advertises_preview_streams(self):
         definition, = self.bundle.get_all_tools()
@@ -39,6 +79,7 @@ class NavigationPreviewTest(unittest.TestCase):
         response = self.call("start", control_interface={"mode": "twist"})
         self.assertEqual(response["state"], "error")
         self.assertEqual(self.call("info")["state"], "idle")
+        self.node_factory.assert_not_called()
 
     def test_planned_twist_uses_preview_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]
@@ -55,6 +96,147 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(self.preview._role_of(rgb), "image")
         self.assertEqual(self.preview._role_of(rgb + "/objects"), "objects")
         self.assertEqual(self.preview._role_of(rgb + "/visual_depth"), "depth_map")
+
+    def test_stop_joins_view_worker_and_releases_ros_resources_before_restart(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        node = self.nodes[0]
+        worker = self.preview._view_thread
+        view_publisher = self.preview._view_publisher
+        stop_event = self.preview._view_stop
+        entered_render = threading.Event()
+        release_render = threading.Event()
+        self.assertTrue(worker.is_alive())
+
+        def render(**_kwargs):
+            entered_render.set()
+            if not release_render.wait(5):
+                raise TimeoutError("test did not release the renderer")
+            return object()
+
+        resources_at_destroy = []
+        node.destroy_node.side_effect = lambda: resources_at_destroy.append(
+            (worker.is_alive(), self.preview._view_publisher)
+        )
+        with (
+            patch.object(view, "render", side_effect=render),
+            patch.object(view, "encode", return_value=b"jpeg"),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            try:
+                self.preview._tick()
+                self.assertTrue(entered_render.wait(2))
+                stopped = pool.submit(self.call, "stop")
+                self.assertTrue(stop_event.wait(2))
+                self.assertFalse(stopped.done())
+                node.destroy_node.assert_not_called()
+                self.assertEqual(self.start_preview()["state"], "error")
+                self.node_factory.assert_called_once()
+            finally:
+                release_render.set()
+            self.assertEqual(stopped.result(timeout=2), {"state": "idle"})
+            self.assertEqual(self.call("info")["state"], "idle")
+
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.preview._view_thread)
+        self.assertIsNone(self.preview._view_queue)
+        self.assertIsNone(self.preview._view_publisher)
+        view_publisher.publish.assert_not_called()
+        node.destroy_timer.assert_called_once_with(node.create_timer.return_value)
+        self.executor.remove_node.assert_called_once_with(node)
+        node.destroy_node.assert_called_once()
+        self.assertEqual(resources_at_destroy, [(False, None)])
+
+        self.assertEqual(self.start_preview()["state"], "running")
+        restarted = self.preview._view_thread
+        self.assertIsNot(restarted, worker)
+        self.assertTrue(restarted.is_alive())
+        new_publisher = self.preview._view_publisher
+        self.assertIsNot(new_publisher, view_publisher)
+        frame_published = threading.Event()
+        new_publisher.publish.side_effect = lambda _message: frame_published.set()
+        with patch.object(view, "render"), patch.object(view, "encode", return_value=b"jpeg"):
+            self.preview._tick()
+            self.assertTrue(frame_published.wait(2))
+        self.bundle.stop_all()
+        self.assertFalse(restarted.is_alive())
+        self.assertIsNone(self.preview._view_publisher)
+        self.nodes[1].destroy_node.assert_called_once()
+
+    def test_stop_cancels_start_and_leaves_cleanup_to_the_start_call(self):
+        entered_bind = threading.Event()
+        release_bind = threading.Event()
+        original_bind = self.preview._bind_inputs
+
+        def bind(*args):
+            entered_bind.set()
+            if not release_bind.wait(5):
+                raise TimeoutError("test did not release input binding")
+            return original_bind(*args)
+
+        with patch.object(self.preview, "_bind_inputs", side_effect=bind):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                started = pool.submit(self.start_preview)
+                try:
+                    self.assertTrue(entered_bind.wait(2))
+                    worker = self.preview._view_thread
+                    self.assertEqual(self.call("stop"), {"state": "idle"})
+                    self.nodes[0].destroy_node.assert_not_called()
+                    self.assertEqual(self.start_preview()["state"], "error")
+                finally:
+                    release_bind.set()
+                self.assertEqual(started.result(timeout=2)["state"], "idle")
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.preview._view_publisher)
+        self.nodes[0].destroy_node.assert_called_once()
+        self.assertEqual(self.start_preview()["state"], "running")
+
+    def test_failed_start_also_cleans_view_worker(self):
+        workers = []
+
+        def fail_binding(*_args):
+            workers.append(self.preview._view_thread)
+            raise RuntimeError("mock subscription failure")
+
+        with patch.object(self.preview, "_bind_inputs", side_effect=fail_binding):
+            response = self.start_preview()
+        self.assertEqual(response["state"], "error")
+        self.assertIn("mock subscription failure", response["message"])
+        self.assertFalse(workers[0].is_alive())
+        self.assertIsNone(self.preview._view_publisher)
+        self.nodes[0].destroy_node.assert_called_once()
+        self.assertEqual(self.call("info")["state"], "idle")
+
+    def test_malformed_depth_keeps_last_valid_sample_and_timestamp(self):
+        self.preview._on_depth_map(depth_message())
+        last_depth = self.preview._depth_map
+        last_ms = self.preview._depth_ms
+        self.assertEqual(float(last_depth[0, 0]), 2.0)
+
+        for payload in (b"not zlib", zlib.compress(b"short depth map")):
+            with self.subTest(payload=payload):
+                self.preview._on_depth_map(SimpleNamespace(data=payload))
+                self.assertIs(self.preview._depth_map, last_depth)
+                self.assertEqual(self.preview._depth_ms, last_ms)
+                self.assertIn("深度图解码失败", self.call("info")["error"])
+
+    def test_stale_observations_do_not_publish_planned_twist(self):
+        self.preview._view_hz = 0
+        self.assertEqual(self.start_preview()["state"], "running")
+        self.preview._state.target = "door"
+        self.preview._state.missing_frames = self.preview._config.lost_frames
+        clock = SimpleNamespace(time=Mock(return_value=100.0), monotonic=time.monotonic)
+        with patch.object(plugin, "time", clock):
+            self.preview._on_string("objects", SimpleNamespace(data='{"objects": []}'))
+            self.preview._on_depth_map(depth_message())
+            self.preview._tick()
+            publisher = self.preview._publisher
+            publisher.publish.assert_called_once()
+            publisher.reset_mock()
+
+            clock.time.return_value += self.preview._config.max_obs_age_ms / 1000 + 0.1
+            self.preview._tick()
+            publisher.publish.assert_not_called()
+            self.assertEqual(self.call("info")["last"]["status"], "blind")
 
 
 if __name__ == "__main__":

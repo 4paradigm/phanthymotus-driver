@@ -143,6 +143,7 @@ class NaviPlugin:
         self._timer = None
         self._running = False
         self._starting = False
+        self._stopping = False
         self._start_cancelled = False
         self._paused = False
         self._rate_hz = 10.0
@@ -391,21 +392,31 @@ class NaviPlugin:
 
     def _start(self, args: dict):
         with self._lock:
+            if self._stopping:
+                return self._error("卡片正在停止，请稍后再启动")
             if self._running or self._starting:
                 return self._error("already running")
             self._starting = True
             self._start_cancelled = False
         try:
             result = self._start_impl(args)
-            with self._lock:
-                cancelled = self._start_cancelled
-            if cancelled:
-                self._unwind()
-                return {"state": "idle", "message": "启动已取消"}
-            return result
+        except Exception as error:                            # noqa: BLE001
+            self._unwind()
+            result = self._error(f"启动失败：{error}")
         finally:
             with self._lock:
-                self._starting = False
+                cancelled = self._start_cancelled
+                if not cancelled:
+                    self._starting = False
+            if cancelled:
+                try:
+                    self._unwind()
+                finally:
+                    with self._lock:
+                        self._starting = False
+        if cancelled:
+            return {"state": "idle", "message": "启动已取消"}
+        return result
 
     def _start_impl(self, args: dict):
         # No downstream is **not** a reason to refuse starting.
@@ -472,15 +483,10 @@ class NaviPlugin:
             self._state = policy_mod.State()
             self._running = True
 
-        try:
-            self._open_publisher()
-            binding, problem = self._bind_inputs(
-                self._node, inputs, args.get("camera_info"),
-                args.get("input_bindings"),
-            )
-        except Exception as error:                            # noqa: BLE001
-            self._unwind()
-            return self._error(f"启动失败：{error}")
+        self._open_publisher()
+        binding, problem = self._bind_inputs(
+            self._node, inputs, args.get("camera_info"), args.get("input_bindings"),
+        )
 
         if problem:
             self._unwind()
@@ -814,42 +820,51 @@ class NaviPlugin:
     def _stop(self, *, cancel_start=True):
         with self._lock:
             if self._starting and cancel_start:
+                # The start call owns the partially constructed ROS resources.
                 self._start_cancelled = True
+                return {"state": "idle"}
             if not self._running:
                 return {"state": "idle"}
             self._running = False
+            self._stopping = True
             self._paused = False
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
             self._publisher = None
 
-        self._cancel_pending_depth_bind(node)
-        if timer is not None and node is not None:
-            try:
-                node.destroy_timer(timer)
-            except Exception:                                 # noqa: BLE001
-                pass
-        if node is not None:
-            try:
-                if self._executor is not None:
-                    self._executor.remove_node(node)
-            except Exception:                                 # noqa: BLE001
-                pass
-            try:
-                node.destroy_node()
-            except Exception:                                 # noqa: BLE001
-                pass
-        return {"state": "stopped"}
+        try:
+            self._stop_view_thread()
+            self._cancel_pending_depth_bind(node)
+            if timer is not None and node is not None:
+                try:
+                    node.destroy_timer(timer)
+                except Exception:                             # noqa: BLE001
+                    pass
+            if node is not None:
+                try:
+                    if self._executor is not None:
+                        self._executor.remove_node(node)
+                except Exception:                             # noqa: BLE001
+                    pass
+                try:
+                    node.destroy_node()
+                except Exception:                             # noqa: BLE001
+                    pass
+        finally:
+            with self._lock:
+                self._stopping = False
+        return {"state": "idle"}
 
     def _unwind(self):
-        self._stop_view_thread()
         self._stop(cancel_start=False)
 
     def _stop_view_thread(self):
         self._view_stop.set()
-        thread, self._view_thread = self._view_thread, None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        if self._view_thread is not None:
+            # A render in progress must leave before its ROS publisher is destroyed.
+            self._view_thread.join()
+        self._view_thread = None
+        self._view_publisher = None
         self._view_queue = None
 
     def _config_action(self, args: dict):
@@ -1437,19 +1452,22 @@ class NaviPlugin:
         from std_msgs.msg import String
 
         node = Node(f"navi_{abs(hash(self._topic)) % 100000}")
+        with self._lock:
+            self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
         if self._view_hz > 0:
             self._view_publisher = node.create_publisher(
                 CompressedImage, self._view_topic, 2)
             self._view_queue = queue.Queue(maxsize=1)
+            self._view_next_at = 0.0
+            self._view_failed = False
             self._view_stop = threading.Event()
-            self._view_thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._view_worker, daemon=True, name="navi_view")
-            self._view_thread.start()
+            thread.start()
+            self._view_thread = thread
         self._timer = node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
         self._executor.add_node(node)
-        with self._lock:
-            self._node = node
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
@@ -1580,12 +1598,9 @@ class NaviPlugin:
                 self._last_error = f"{type(error).__name__}: {error}"
                 log.warning("navi tick failed: %s", error)
                 return
-        # **Before the early return, not after it.** The tick publishes nothing
-        # when the decision is to publish nothing — blind, searching, arrived,
-        # refused — and those are exactly the moments somebody wants the picture
-        # for. Drawing only while commands flow would make the overlay go dark
-        # precisely when the robot stops explaining itself.
-        self._publish_view()
+            # Queue the overlay even when the decision yields no plan. Keeping
+            # the snapshot under the lifecycle lock prevents enqueue during stop.
+            self._publish_view()
 
         self._maybe_complete()
 
@@ -1673,7 +1688,8 @@ class NaviPlugin:
                 message = CompressedImage()
                 message.format = "jpeg"
                 message.data = view_mod.encode(frame)
-                publisher.publish(message)
+                if not self._view_stop.is_set():
+                    publisher.publish(message)
             except Exception as error:                        # noqa: BLE001
                 if not self._view_failed:
                     self._view_failed = True
