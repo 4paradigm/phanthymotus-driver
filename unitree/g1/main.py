@@ -87,6 +87,16 @@ class G1DeviceBundle:
         self._plugins: list = []
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
+        pointing_cfg = plugins_cfg.get('g1_directional_pointing', {})
+        self._directional_monitor = None
+        self._directional_pointing = None
+        if pointing_cfg.get('enabled', False):
+            if (not plugins_cfg.get('arm', {}).get('enabled', False)
+                    or not plugins_cfg.get('loco', {}).get('enabled', False)
+                    or not cfg.get('teleop_control', {}).get('enabled', False)):
+                raise ValueError('g1_directional_pointing requires arm, loco and shared teleop_control')
+            if any(plugins_cfg.get(name, {}).get('enabled', False) for name in ('servo', 'servo_eef')):
+                raise ValueError('g1_directional_pointing cannot coexist with independent servo/servo_eef writers')
         self._low_state = None
         if plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
             from low_state import LowStateSource
@@ -210,6 +220,37 @@ class G1DeviceBundle:
             from teaching import teaching_plugin
             self._plugins.append(teaching_plugin(control))
 
+        if pointing_cfg.get('enabled', False):
+            from directional_pointing import DirectionalPointing
+            from directional_backend import DirectionalBackend
+            from directional_stationary import DirectionalStationaryGuard, create_stationary_node
+            guard = DirectionalStationaryGuard(self._low_state, pointing_cfg.get('stationary', {}))
+            backend = DirectionalBackend(motion, stationary=guard.check, config=pointing_cfg,
+                                         stationary_while_owned=guard.check_execution)
+            def directional_base_available():
+                relative = getattr(self, '_point_card', None)
+                try:
+                    if relative is not None:
+                        return not (relative.busy or relative.faulted) and relative.can_start().get('available') is True
+                    if smart_motion is not None:
+                        return smart_motion.get_state().get('base_available') is True
+                    return loco_client.MotionIdle().get('available') is True
+                except Exception:
+                    return False
+
+            card = DirectionalPointing(backend, notify=_loco_acp_notify, base_available=directional_base_available)
+            monitor = create_stationary_node(namespace, guard)
+            try:
+                executor.add_node(monitor)
+            except Exception:
+                guard.close()
+                monitor.destroy_node()
+                raise
+            self._directional_monitor = (guard, monitor, executor)
+            self._directional_pointing = card
+            self._plugins.append(card)
+            print('[bundle] DirectionalPointing loaded (shared arm executor)')
+
         # servo 默认**关闭**，和 arm 不同。arm 放的是厂商预设手势，经过内置控制器；
         # servo 直接往 rt/arm_sdk 写关节指令，是这个驱动第一次驱动电机本身。
         # 一个默认开启的执行器卡片，等于容器一重启就可以被 start —— 开关留给人。
@@ -325,11 +366,19 @@ class G1DeviceBundle:
             p for p in self._plugins if getattr(p, "PREFIX", "") == "vision_capture"]
         other_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") != "vision_capture"]
-        # Stop the direct closed-loop task before other base plugins.
-        point_plugins = [p for p in other_plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
+        # Finish direct tasks before tearing down their shared control owners.
+        point_plugins = [p for p in other_plugins if getattr(p, "PREFIX", "") in
+                         ("loco_relative_move", "g1_directional_pointing")]
         remaining_plugins = [p for p in other_plugins if p not in point_plugins]
         for p in capture_plugins + point_plugins + remaining_plugins:
             p.stop()
+        monitor = getattr(self, '_directional_monitor', None)
+        if monitor is not None:
+            guard, node, executor = monitor
+            guard.close()
+            executor.remove_node(node)
+            node.destroy_node()
+            self._directional_monitor = None
         # Keep feedback alive until every control owner has completed its stop.
         if self._low_state is not None:
             self._low_state.stop()
@@ -353,15 +402,24 @@ class G1DeviceBundle:
                         return p.dispatch(tool_name, args)
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name  # let multi-tool plugins know which tool was called
+                    if tool_name == "g1_directional_pointing":
+                        # Preserve scoped stop failures and this card's asynchronous
+                        # lifecycle acknowledgements, including during handback.
+                        return p.dispatch(action, args)
                     point = getattr(self, "_point_card", None)
                     resource = tool_def.get("inputSchema", {}).get("x-resource")
                     is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
-                    if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
-                        result = point.dispatch_base(p, action, args)
+                    base_call = (is_base or interrupts_motion) and tool_def["type"] == "actuator"
+                    dispatch = p.dispatch
+                    if base_call and point and tool_name != "loco_relative_move":
+                        dispatch = lambda verb, params: point.dispatch_base(p, verb, params)
+                    directional = getattr(self, '_directional_pointing', None)
+                    if base_call and directional is not None:
+                        result = directional.dispatch_base(dispatch, action, args)
                     else:
-                        result = p.dispatch(action, args)
+                        result = dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
