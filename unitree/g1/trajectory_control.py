@@ -9,6 +9,7 @@ import threading
 import time
 
 from common.motion.protocol import envelope
+from playback_speed import ReplayTempo, recording_speed_bounds, validate_speed_scale
 from trajectory import Recorder, list_recordings, read_recording
 
 
@@ -23,6 +24,7 @@ class TrajectoryControl:
         self.recorder = self.thread = None
         self.cancel = threading.Event()
         self.last_action = None
+        self.tempo = None
 
     @property
     def busy(self):
@@ -81,7 +83,11 @@ class TrajectoryControl:
         step = max(1, (len(frames)+179)//180)
         sampled = frames[::step]
         if sampled[-1] is not frames[-1]: sampled.append(frames[-1])
+        bounds = recording_speed_bounds(recording, self.arm.velocity)
         return {**{k: recording[k] for k in ('filename', 'sha256', 'binding', 'joint_names', 'duration_seconds')},
+                'speed_adjustable': bounds is not None,
+                'min_speed_scale': bounds[0] if bounds else 1.,
+                'max_speed_scale': min(ReplayTempo.MAX_SCALE, bounds[1]) if bounds else 1.,
                 'frames': len(frames), 'complete': True,
                 'preview': [{'t': f['t_ns']/1e9, 'kind': f['kind'], 'target_q': f['target_q'],
                              'feedback_q': f['feedback_q']} for f in sampled]}
@@ -110,6 +116,7 @@ class TrajectoryControl:
     def play(self, args):
         # Never turn an older client's explicit dry run into motion.
         if args.get('execute') is False: raise ValueError('use_inspect_before_replay')
+        initial_scale = validate_speed_scale(args.get('speed_scale', 1.))
         with self.lock:
             self._idle()
             generation = self.control._generation
@@ -126,6 +133,12 @@ class TrajectoryControl:
             self._check_binding(recording)
             if args.get('expected_sha256', recording['sha256']) != recording['sha256']:
                 raise ValueError('recording_changed_after_preview')
+            bounds = recording_speed_bounds(recording, self.arm.velocity)
+            if bounds is not None:
+                recording['min_speed_scale'], recording['max_speed_scale'] = bounds
+            elif initial_scale != 1.:
+                raise ValueError('recording_speed_not_adjustable')
+            recording['initial_speed_scale'] = initial_scale
             if recording['frames'][0]['kind'] != 'target': raise ValueError('recording_initial_target_missing')
             ident = secrets.token_hex(16)
             with self.control._lock:
@@ -135,7 +148,8 @@ class TrajectoryControl:
                 self.control._generation += 1
                 self.cancel.clear()
                 self.last_action = {'action_id': ident, 'status': 'running', 'phase': 'moving_to_start', 'result': {}}
-                self.thread = threading.Thread(target=self._run, args=(ident, recording), name='g1-replay', daemon=True)
+                self.thread = threading.Thread(target=self._run, args=(ident, recording),
+                                               name='g1-replay', daemon=True)
                 self.thread.start()
             return {'action_id': ident, 'status': 'running'}
 
@@ -149,9 +163,9 @@ class TrajectoryControl:
                     raise ValueError('replay_interrupted')
                 self.arm._fresh()
                 self.arm.replay_deadline_ns = now+200_000_000
-            remaining = (deadline-now)/1e9
+            remaining = deadline(now) if callable(deadline) else (deadline - now) / 1e9
             if remaining <= 0: return
-            self.cancel.wait(min(.02, remaining))
+            self.cancel.wait(min(.02, max(1e-9, remaining)))
 
     def _send_frame(self, frame, seq):
         now = self.control.clock()
@@ -187,12 +201,22 @@ class TrajectoryControl:
             claimed = self.arm.dispatch('claim', {})
             if claimed.get('error'): raise ValueError(claimed['error'])
             next_seq = self._move_to_start(recording)
-            self.last_action['phase'] = 'replaying'
-            start = self.control.clock()+50_000_000
+            with self.control._lock:
+                start = self.control.clock() + 50_000_000
+                maximum = recording.get('max_speed_scale')
+                self.tempo = (ReplayTempo(start - 50_000_000, maximum,
+                                         min_scale=recording.get('min_speed_scale', ReplayTempo.MIN_SCALE),
+                                         initial_scale=recording.get('initial_speed_scale', 1.))
+                              if maximum is not None else None)
+                self.last_action['phase'] = 'replaying'
+            tempo = self.tempo
             frames = recording['frames']
             for index, frame in enumerate(frames):
                 seq = next_seq+index
-                self._wait_until(start+frame['t_ns'])
+                if tempo:
+                    self._wait_until(lambda now: tempo.seconds_until(frame['t_ns'], now))
+                else:
+                    self._wait_until(start + frame['t_ns'])
                 if frame['kind'] == 'hold':
                     self.arm.hold('replay_pause')
                     continue
@@ -203,10 +227,30 @@ class TrajectoryControl:
                 # Recheck after waiting: a late wakeup must not send obsolete targets.
                 if (frame['kind'] == 'target' and index+1 < len(frames)
                         and frames[index+1]['kind'] == 'target'
-                        and start+frames[index+1]['t_ns'] <= self.control.clock()):
+                        and frames[index+1]['t_ns'] <= (
+                            tempo.position(self.control.clock()) if tempo else self.control.clock() - start)):
                     continue
+                if tempo:
+                    # A late frame or compressed schedule must still respect
+                    # the speed limit measured from the previous actual write.
+                    # The arm's own thread stores last_q and last_emit in
+                    # separate assignments, so read them together under its
+                    # lock: a new last_q beside an older last_emit shortens this
+                    # wait. On the servo_position replay path this is the
+                    # only velocity limit left: arm_stream writes a recorded
+                    # target through unclamped and skips the envelope proof.
+                    with self.arm.lock:
+                        last_q, last_emit = list(self.arm.last_q), self.arm.last_emit
+                        velocity = self.arm.velocity
+                    delta = max(abs(a - b) for a, b in zip(frame['target_q'], last_q))
+                    earliest = last_emit + math.ceil(delta / velocity * 1e9)
+                    if earliest > self.control.clock():
+                        self._wait_until(earliest)
                 self._send_frame(frame, seq)
-            self._wait_until(start+recording['duration_ns'])
+            if tempo:
+                self._wait_until(lambda now: tempo.seconds_until(recording['duration_ns'], now))
+            else:
+                self._wait_until(start + recording['duration_ns'])
             status = 'completed'
             trajectory_completed = True
             result = {'filename': recording['filename'], 'sha256': recording['sha256'], 'frames': len(recording['frames'])}
@@ -215,7 +259,9 @@ class TrajectoryControl:
             result = {'reason': str(exc)}
         finally:
             result['trajectory_completed'] = trajectory_completed
-            self.last_action.update(phase='releasing', result=copy.deepcopy(result))
+            with self.control._lock:
+                self.tempo = None
+                self.last_action.update(phase='releasing', result=copy.deepcopy(result))
             try:
                 stopped = self.control._stop_motion(replay_completion=True)
                 result['stop'] = stopped
@@ -235,6 +281,24 @@ class TrajectoryControl:
 
     def stop(self):
         self.cancel.set()
+
+    def speed_status(self):
+        with self.control._lock:
+            if self.tempo is None or self.cancel.is_set():
+                return {'active': False}
+            return {'active': True, 'action_id': self.last_action['action_id'],
+                    **self.tempo.status(self.control.clock())}
+
+    def set_speed(self, requested, *, expected_action_id=None):
+        validate_speed_scale(requested)
+        with self.control._lock:
+            if expected_action_id is not None and (not self.last_action
+                    or self.last_action['action_id'] != expected_action_id):
+                raise ValueError('teaching_replay_changed')
+            if self.tempo is None or self.cancel.is_set():
+                raise ValueError('no_adjustable_replay')
+            return {'active': True, 'action_id': self.last_action['action_id'],
+                    'requested_speed_scale': requested, **self.tempo.set_speed(requested, self.control.clock)}
 
     def dispatch(self, action, args):
         if action == 'record_start': return self.record_start()
