@@ -537,6 +537,14 @@ class DriverContractTests(unittest.TestCase):
                 for plugin in self.bundle.plugins:
                     if plugin.PREFIX == 'base_drive':
                         continue  # Explicit start now prepares the chassis.
+                    if plugin.PREFIX == 'teleop_control':
+                        # A stream consumer needs a connected input. Missing
+                        # routing must fail without waiting for the robot lock.
+                        result = self.call(plugin.PREFIX, 'start')
+                        self.assertEqual(result['state'], 'error')
+                        self.assertIn('input_topic', result['error'])
+                        self.assertEqual(self.call(plugin.PREFIX, 'stop')['state'], 'idle')
+                        continue
                     self.assertEqual(self.call(plugin.PREFIX, 'start'), {'state': 'ready'})
                     self.assertEqual(self.call(plugin.PREFIX, 'stop'), {'state': 'idle'})
             self.assertTrue(thread.is_alive())
@@ -545,6 +553,25 @@ class DriverContractTests(unittest.TestCase):
         finally:
             release.set()
             thread.join(1)
+
+    def test_teleop_binding_and_bundle_shutdown_do_not_call_robot_control(self):
+        plugin = next(p for p in self.bundle.plugins if p.PREFIX == 'teleop_control')
+        buses = []
+        class Bus:
+            def __init__(self, *args):
+                self.closed = False
+                buses.append(self)
+            def start(self): pass
+            def status(self): return {'state': 'running'}
+            def close(self): self.closed = True
+        plugin._bus_factory = Bus
+        self.assertEqual(self.call('teleop_control', 'start', input_topic='/teleop/command')['state'], 'ready')
+        self.assertTrue(plugin.session.running)
+        self.bundle.close()
+        self.assertFalse(plugin.session.running)
+        self.assertTrue(buses[0].closed)
+        self.assertEqual(self.ros.published, [])
+        self.assertEqual(self.ros.sent_services, [])
 
     def test_lifecycle_stop_keeps_active_action_tracked_until_explicit_interrupt(self):
         action = self.call('arm', 'set_pose', frame='world', left_position=[0, .4, 0],
