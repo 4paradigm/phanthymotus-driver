@@ -200,14 +200,15 @@ class BodyMount:
     def publish(self, header):
         from tf.transformations import quaternion_matrix
         r = self.rospy
-        packet = dict(schema='motus.camera_mount/1', parent_frame='base_link', child_frame=header.frame_id,
+        packet = dict(schema='motus.camera_mount/1', parent_frame='base_link', origin='ground_projected',
+                      child_frame=header.frame_id,
                       mode='dynamic', length_unit='m', transform_direction='body_from_camera',
                       source='runtime_urdf_measured_joints_and_sdk_tf', version='kuavo_v63_model_v1',
                       epoch=self.epoch, stamp_ns=header.stamp.to_nsec(), stamp_source='measurement',
                       clock_id='orbbec_head_system_ros_header', accuracy_validated=False,
                       provenance={'mount':'Gemini335L CAD depth origin matched to live head_camera_depth',
                           'joint_time':'controller_ros_read_completion; interpolated; not calibrated acquisition',
-                          'body_alignment':'vendor base_link convention; not installation-calibrated',
+                          'body_alignment':'vendor ground-projected base_link convention; not installation-calibrated',
                           'clock_mapping_verified':False})
         try:
             with self.lock:

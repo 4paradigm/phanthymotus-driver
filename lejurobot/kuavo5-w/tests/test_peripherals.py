@@ -238,6 +238,7 @@ class PeripheryTests(unittest.TestCase):
 
     def test_mount_requires_numeric_rigid_capture_transform_and_active_camera(self):
         packet = dict(schema='motus.camera_mount/1', parent_frame='base_link',
+                      origin='ground_projected',
                       child_frame='camera_head_color_optical_frame',stamp_ns=123,
                       status='available', matrix=[[1,0,0,.1],[0,1,0,0],[0,0,1,1.4],[0,0,0,1]])
         self.periphery._on_mount({'data':json.dumps(packet)})
@@ -247,12 +248,18 @@ class PeripheryTests(unittest.TestCase):
         self.assertEqual(json.loads(self.periphery._mount_pub.messages[-1].data), packet)
         declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
         self.assertEqual(declaration['status'],'available')
+        self.assertEqual(declaration['origin'],'ground_projected')
         self.assertFalse(declaration['accuracy_validated'])
+        bad_origin = dict(packet, origin='pelvis')
+        self.periphery._on_mount({'data':json.dumps(bad_origin)})
+        declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
+        self.assertEqual(declaration['status'],'unavailable')
+        self.periphery._on_mount({'data':json.dumps(packet)})
         packet['matrix'][0][0]=2
         self.periphery._on_mount({'data':json.dumps(packet)})
         declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
         self.assertEqual(declaration['status'],'unavailable')
-        self.assertEqual(len(self.periphery._mount_pub.messages),1)
+        self.assertEqual(len(self.periphery._mount_pub.messages),2)
 
     def test_depth_alias_preserves_bytes_capture_header_and_lifecycle(self):
         self.periphery.dispatch('camera_depth', 'start')
