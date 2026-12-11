@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from .model import DEFAULT_MODEL_NAME, JOINT_LIMITS_DEG, JOINT_NAMES
+    from .model import DEFAULT_MODEL_NAME, JOINT_NAMES
 else:
-    from model import DEFAULT_MODEL_NAME, JOINT_LIMITS_DEG, JOINT_NAMES
+    from model import DEFAULT_MODEL_NAME, JOINT_NAMES
 
 ESTOP_SAFETY_MODES = {
     "SYSTEM_EMERGENCY_STOP",
@@ -62,6 +62,8 @@ class ArmClient:
     def __init__(self, config: dict[str, Any] | None = None, *, sdk: Any = None):
         cfg = (config or {}).get("arm", config or {})
         self._lock = threading.RLock()
+        self._connect_lock = threading.Lock()
+        self._config_epoch = 0
         self._sdk = sdk
 
         self.controller_ip = (os.environ.get("ELITE_CONTROLLER_IP") or str(cfg.get("controller_ip", ""))).strip()
@@ -100,9 +102,10 @@ class ArmClient:
             return self._detected_robot_type
 
     def _get_sdk(self) -> Any:
-        if self._sdk is None:
-            self._sdk = _load_sdk()
-        return self._sdk
+        with self._lock:
+            if self._sdk is None:
+                self._sdk = _load_sdk()
+            return self._sdk
 
     def reconfigure(
         self,
@@ -128,9 +131,9 @@ class ArmClient:
                 self.model_name = str(model_name).strip()
             if headless_mode is not None:
                 self.headless_mode = bool(headless_mode)
-            if changed:
-                self.disconnect()
-            return self.config_summary()
+        if changed:
+            self.disconnect()
+        return self.config_summary()
 
     def config_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -146,88 +149,153 @@ class ArmClient:
                 "last_error": self._last_error,
             }
 
+    @staticmethod
+    def _safe_close(handle: Any, method: str) -> None:
+        if handle is None:
+            return
+        try:
+            getattr(handle, method)()
+        except Exception:
+            pass
+
     def connect(self) -> bool:
-        with self._lock:
-            if not self.controller_ip:
-                self._connected = False
-                return False
+        with self._connect_lock:
+            with self._lock:
+                if not self.controller_ip:
+                    self._connected = False
+                    return False
+                epoch = self._config_epoch
+                controller_ip = self.controller_ip
+                dashboard_port = self.dashboard_port
+                rtsi_freq = self.rtsi_frequency_hz
+                output_recipe = self.output_recipe_path
+                input_recipe = self.input_recipe_path
+                need_dash = self._dashboard is None
+                need_rtsi = self._rtsi is None
             sdk = self._get_sdk()
-            if self._dashboard is None:
+
+            if need_dash:
                 dash = sdk.DashboardClientInterface()
-                if not dash.connect(self.controller_ip, self.dashboard_port):
-                    self._last_error = f"Dashboard connect failed (port {self.dashboard_port})"
-                    raise RuntimeError(self._last_error)
-                self._dashboard = dash
+                if not dash.connect(controller_ip, dashboard_port):
+                    err = f"Dashboard connect failed (port {dashboard_port})"
+                    with self._lock:
+                        self._last_error = err
+                    raise RuntimeError(err)
                 try:
-                    self._detected_robot_type = str(dash.robotType())
+                    detected = str(dash.robotType())
                 except Exception:
-                    self._detected_robot_type = None
-            if self._rtsi is None:
-                rtsi = sdk.RtsiIOInterface(
-                    self.output_recipe_path,
-                    self.input_recipe_path,
-                    self.rtsi_frequency_hz,
-                )
-                if not rtsi.connect(self.controller_ip):
-                    self._last_error = "RTSI connect failed (port 30004)"
-                    raise RuntimeError(self._last_error)
-                self._rtsi = rtsi
-            self._connected = True
-            self._last_error = None
-            return True
+                    detected = None
+                with self._lock:
+                    if self._config_epoch != epoch:
+                        stale = dash
+                        dash = None
+                    else:
+                        stale = None
+                        self._dashboard = dash
+                        self._detected_robot_type = detected
+                if stale is not None:
+                    self._safe_close(stale, "disconnect")
+                    return False
+
+            if need_rtsi:
+                rtsi = sdk.RtsiIOInterface(output_recipe, input_recipe, rtsi_freq)
+                if not rtsi.connect(controller_ip):
+                    err = "RTSI connect failed (port 30004)"
+                    with self._lock:
+                        self._last_error = err
+                    raise RuntimeError(err)
+                with self._lock:
+                    if self._config_epoch != epoch:
+                        stale_rtsi = rtsi
+                    else:
+                        stale_rtsi = None
+                        self._rtsi = rtsi
+                if stale_rtsi is not None:
+                    self._safe_close(stale_rtsi, "disconnect")
+                    return False
+
+            with self._lock:
+                if self._config_epoch != epoch:
+                    return False
+                self._connected = True
+                self._last_error = None
+                return True
 
     def disconnect(self) -> None:
         with self._lock:
-            if self._driver is not None:
-                try:
-                    self._driver.stopControl()
-                except Exception:
-                    pass
-                self._driver = None
-            if self._rtsi is not None:
-                try:
-                    self._rtsi.disconnect()
-                except Exception:
-                    pass
-                self._rtsi = None
-            if self._dashboard is not None:
-                try:
-                    self._dashboard.disconnect()
-                except Exception:
-                    pass
-                self._dashboard = None
+            self._config_epoch += 1
+            driver = self._driver
+            rtsi = self._rtsi
+            dash = self._dashboard
+            self._driver = None
+            self._rtsi = None
+            self._dashboard = None
             self._connected = False
+        self._safe_close(driver, "stopControl")
+        self._safe_close(rtsi, "disconnect")
+        self._safe_close(dash, "disconnect")
 
     def _ensure_dashboard(self) -> Any:
         with self._lock:
             if not self.controller_ip:
                 raise ArmNotConfiguredError("arm.controller_ip is not configured")
+            if self._dashboard is not None:
+                return self._dashboard
+        self.connect()
+        with self._lock:
             if self._dashboard is None:
-                self.connect()
+                raise RuntimeError("Dashboard client is not connected")
             return self._dashboard
 
     def _ensure_driver(self) -> Any:
         with self._lock:
             if not self.controller_ip:
                 raise ArmNotConfiguredError("arm.controller_ip is not configured")
+            existing = self._driver
+        if existing is not None and existing.isRobotConnected():
+            return existing
+
+        with self._connect_lock:
+            with self._lock:
+                if not self.controller_ip:
+                    raise ArmNotConfiguredError("arm.controller_ip is not configured")
+                epoch = self._config_epoch
+                controller_ip = self.controller_ip
+                local_ip = self.local_ip
+                headless_mode = self.headless_mode
+                timeout_s = self.connect_timeout_s
+                driver = self._driver
             sdk = self._get_sdk()
-            if self._driver is None:
+            if driver is None:
                 cfg = sdk.EliteDriverConfig()
-                cfg.robot_ip = self.controller_ip
-                cfg.local_ip = self.local_ip
-                cfg.headless_mode = self.headless_mode
+                cfg.robot_ip = controller_ip
+                cfg.local_ip = local_ip
+                cfg.headless_mode = headless_mode
                 pkg_dir = Path(getattr(sdk, "__file__", "")).parent if getattr(sdk, "__file__", None) else None
                 if pkg_dir is not None and (pkg_dir / "external_control.script").exists():
                     cfg.script_file_path = str(pkg_dir / "external_control.script")
-                self._driver = sdk.EliteDriver(cfg)
-            if self.headless_mode and not self._driver.isRobotConnected():
-                self._driver.sendExternalControlScript()
-                deadline = time.time() + self.connect_timeout_s
-                while not self._driver.isRobotConnected() and time.time() < deadline:
+                driver = sdk.EliteDriver(cfg)
+                with self._lock:
+                    if self._config_epoch != epoch:
+                        stale_driver = driver
+                        driver = None
+                    else:
+                        stale_driver = None
+                        self._driver = driver
+                if stale_driver is not None:
+                    self._safe_close(stale_driver, "stopControl")
+                    raise RuntimeError("ArmClient disconnected during driver initialization")
+            if headless_mode and not driver.isRobotConnected():
+                driver.sendExternalControlScript()
+                deadline = time.time() + timeout_s
+                while not driver.isRobotConnected() and time.time() < deadline:
+                    with self._lock:
+                        if self._config_epoch != epoch:
+                            raise RuntimeError("ArmClient disconnected while waiting for external control")
                     time.sleep(0.05)
-            if not self._driver.isRobotConnected():
+            if not driver.isRobotConnected():
                 raise RuntimeError("EliteDriver external control script is not connected")
-            return self._driver
+            return driver
 
     def read_snapshot(self) -> dict[str, Any]:
         """Read joint telemetry, robot/safety state and estop flags from RTSI/Dashboard."""
@@ -259,10 +327,16 @@ class ArmClient:
                     "protective_stop": False,
                     "detected_robot_type": self._detected_robot_type,
                 }
-            if not self._connected:
-                self.connect()
+            connected = self._connected
             rtsi = self._rtsi
             dash = self._dashboard
+            detected_type = self._detected_robot_type
+        if not connected:
+            self.connect()
+            with self._lock:
+                rtsi = self._rtsi
+                dash = self._dashboard
+                detected_type = self._detected_robot_type
 
         q_rad = list(rtsi.getActualJointPositions()) if rtsi is not None else [0.0] * 6
         qd_rad = list(rtsi.getActualJointVelocity()) if rtsi is not None else [0.0] * 6
@@ -304,7 +378,7 @@ class ArmClient:
             "robot_current": robot_current,
             "estop_active": safety_status in ESTOP_SAFETY_MODES,
             "protective_stop": safety_status in PROTECTIVE_SAFETY_MODES,
-            "detected_robot_type": self._detected_robot_type,
+            "detected_robot_type": detected_type,
         }
 
     def require_powered_and_released(self) -> dict[str, Any]:
@@ -327,15 +401,13 @@ class ArmClient:
 
     def power_on(self) -> dict[str, Any]:
         dash = self._ensure_dashboard()
-        ok = bool(dash.powerOn())
-        if not ok:
+        if not bool(dash.powerOn()):
             raise RuntimeError("Dashboard powerOn() returned False")
         return {"ok": True, "robot_mode": _enum_name(dash.robotMode()), "safety_status": _enum_name(dash.safetyMode())}
 
     def brake_release(self) -> dict[str, Any]:
         dash = self._ensure_dashboard()
-        ok = bool(dash.brakeRelease())
-        if not ok:
+        if not bool(dash.brakeRelease()):
             raise RuntimeError("Dashboard brakeRelease() returned False")
         return {"ok": True, "robot_mode": _enum_name(dash.robotMode()), "safety_status": _enum_name(dash.safetyMode())}
 
@@ -349,8 +421,7 @@ class ArmClient:
 
     def power_off(self) -> dict[str, Any]:
         dash = self._ensure_dashboard()
-        ok = bool(dash.powerOff())
-        if not ok:
+        if not bool(dash.powerOff()):
             raise RuntimeError("Dashboard powerOff() returned False")
         return {"ok": True, "robot_mode": _enum_name(dash.robotMode()), "safety_status": _enum_name(dash.safetyMode())}
 
@@ -360,8 +431,7 @@ class ArmClient:
         if scaling_pct is None or not (1.0 <= float(scaling_pct) <= 100.0):
             raise ValueError("speed_scaling must be within [1, 100]")
         dash = self._ensure_dashboard()
-        ok = bool(dash.setSpeedScaling(int(round(float(scaling_pct)))))
-        if not ok:
+        if not bool(dash.setSpeedScaling(int(round(float(scaling_pct))))):
             raise RuntimeError("Dashboard setSpeedScaling() returned False")
         return {"ok": True, "speed_scaling": float(dash.speedScaling())}
 
@@ -401,15 +471,23 @@ class ArmClient:
             raise RuntimeError("Dashboard stopProgram() returned False")
         return {"ok": True, "task_status": _enum_name(dash.getTaskStatus())}
 
+    def _cancel_trajectory(self, driver: Any, sdk: Any | None = None) -> None:
+        sdk = sdk or self._get_sdk()
+        driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.CANCEL, 0, 200)
+        driver.writeIdle(0)
+
     def stop_motion(self, *, require_task_stop: bool = False) -> dict[str, Any]:
         sdk = self._get_sdk()
-        if self._driver is not None:
+        with self._lock:
+            driver = self._driver
+            dash = self._dashboard
+        if driver is not None:
             try:
-                self._driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.CANCEL, 0, 200)
-                self._driver.writeIdle(0)
+                self._cancel_trajectory(driver, sdk)
             except Exception:
                 pass
-        dash = self._ensure_dashboard() if require_task_stop else self._dashboard
+        if require_task_stop and dash is None:
+            dash = self._ensure_dashboard()
         if dash is not None:
             if not dash.stopProgram():
                 raise RuntimeError("Dashboard stopProgram() returned False")
@@ -439,8 +517,7 @@ class ArmClient:
 
         for pt in points:
             if cancel_event is not None and cancel_event.is_set():
-                driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.CANCEL, 0, 200)
-                driver.writeIdle(0)
+                self._cancel_trajectory(driver, sdk)
                 return {"ok": False, "cancelled": True, "result": "CANCELED"}
             if not driver.writeTrajectoryPoint(pt, float(point_time_s), float(blend_radius), bool(is_cartesian)):
                 raise RuntimeError("failed to write trajectory point")
@@ -449,12 +526,10 @@ class ArmClient:
         deadline = time.time() + max(self.motion_timeout_s, float(point_time_s) * len(points) + 10.0)
         while not done_future.done():
             if cancel_event is not None and cancel_event.is_set():
-                driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.CANCEL, 0, 200)
-                driver.writeIdle(0)
+                self._cancel_trajectory(driver, sdk)
                 return {"ok": False, "cancelled": True, "result": "CANCELED"}
             if time.time() >= deadline:
-                driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.CANCEL, 0, 200)
-                driver.writeIdle(0)
+                self._cancel_trajectory(driver, sdk)
                 raise TimeoutError("trajectory execution timed out")
             driver.writeTrajectoryControlAction(sdk.TrajectoryControlAction.NOOP, 0, 200)
             time.sleep(0.01)
@@ -475,11 +550,15 @@ class ArmClient:
 
     def keepalive_freedrive(self) -> None:
         sdk = self._get_sdk()
-        if self._driver is not None:
-            self._driver.writeFreedrive(sdk.FreedriveAction.FREEDRIVE_NOOP, 100)
+        with self._lock:
+            driver = self._driver
+        if driver is not None:
+            driver.writeFreedrive(sdk.FreedriveAction.FREEDRIVE_NOOP, 100)
 
     def stop_freedrive(self) -> None:
         sdk = self._get_sdk()
-        if self._driver is not None:
-            self._driver.writeFreedrive(sdk.FreedriveAction.FREEDRIVE_END, 100)
-            self._driver.writeIdle(0)
+        with self._lock:
+            driver = self._driver
+        if driver is not None:
+            driver.writeFreedrive(sdk.FreedriveAction.FREEDRIVE_END, 100)
+            driver.writeIdle(0)

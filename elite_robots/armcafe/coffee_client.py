@@ -71,6 +71,8 @@ class CoffeeApiClient:
     ):
         cfg = (config or {}).get("coffee", config or {})
         self._lock = threading.RLock()
+        self._auth_lock = threading.Lock()
+        self._cred_epoch = 0
         self._requester = requester
         self._clock = clock
 
@@ -131,6 +133,7 @@ class CoffeeApiClient:
             if lang is not None and str(lang).strip():
                 self.lang = str(lang).strip()
             if creds_changed:
+                self._cred_epoch += 1
                 self._token = ""
                 self._mobile = ""
                 self._token_expires_at = 0.0
@@ -149,9 +152,12 @@ class CoffeeApiClient:
             }
 
     def _http_post(self, path: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
+        with self._lock:
+            base_url = self.base_url
+            timeout_s = self.timeout_s
+        url = f"{base_url}{path}"
         if self._requester is not None:
-            return self._requester(url, payload, headers, self.timeout_s)
+            return self._requester(url, payload, headers, timeout_s)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = Request(
             url,
@@ -160,7 +166,7 @@ class CoffeeApiClient:
             method="POST",
         )
         try:
-            with urlopen(req, timeout=self.timeout_s) as resp:
+            with urlopen(req, timeout=timeout_s) as resp:
                 raw = resp.read().decode("utf-8")
         except HTTPError as exc:
             detail = ""
@@ -181,18 +187,28 @@ class CoffeeApiClient:
 
     def login(self, *, force: bool = False) -> dict[str, Any]:
         with self._lock:
-            now = self._clock()
-            if not force and self._token and now < self._token_expires_at - 60.0:
+            if not force and self._token and self._clock() < self._token_expires_at - 60.0:
                 return {
                     "token": self._token,
                     "corpUUID": self.corp_uuid,
                     "mobile": self._mobile,
                 }
-            if not self.account or not self.password:
-                raise CoffeeApiError("coffee.account and coffee.password are required to authenticate")
+        with self._auth_lock:
+            with self._lock:
+                if not force and self._token and self._clock() < self._token_expires_at - 60.0:
+                    return {
+                        "token": self._token,
+                        "corpUUID": self.corp_uuid,
+                        "mobile": self._mobile,
+                    }
+                if not self.account or not self.password:
+                    raise CoffeeApiError("coffee.account and coffee.password are required to authenticate")
+                account = self.account
+                password = self.password
+                epoch = self._cred_epoch
             data = self._http_post(
                 "/user/auth/login",
-                {"account": self.account, "password": self.password},
+                {"account": account, "password": password},
                 {},
             )
             if data.get("code") != 200:
@@ -205,19 +221,23 @@ class CoffeeApiClient:
             token = str(result.get("token", "")).strip()
             if not token:
                 raise CoffeeApiError("login response missing result.token", payload=data)
-            self._token = token
-            self._mobile = str(result.get("mobile", "")).strip()
-            if not self.corp_uuid and result.get("corpUUID"):
-                self.corp_uuid = str(result["corpUUID"]).strip()
             expire_s = float(result.get("expire", 86400) or 86400)
-            self._token_expires_at = self._clock() + max(60.0, expire_s)
+            with self._lock:
+                if self._cred_epoch == epoch:
+                    self._token = token
+                    self._mobile = str(result.get("mobile", "")).strip()
+                    if not self.corp_uuid and result.get("corpUUID"):
+                        self.corp_uuid = str(result["corpUUID"]).strip()
+                    self._token_expires_at = self._clock() + max(60.0, expire_s)
             return result
 
     def _call(self, path: str, payload: dict[str, Any], *, sign: bool = True) -> dict[str, Any]:
         for attempt in range(2):
             with self._lock:
-                if not self._token or self._clock() >= self._token_expires_at - 60.0:
-                    self.login(force=False)
+                need_login = not self._token or self._clock() >= self._token_expires_at - 60.0
+            if need_login:
+                self.login(force=False)
+            with self._lock:
                 token = self._token
                 secret = self._mobile
             body = dict(payload)
@@ -244,17 +264,26 @@ class CoffeeApiClient:
         with self._lock:
             corp = (corp_uuid if corp_uuid is not None else self.corp_uuid).strip()
             eq_id = int(equipment_id) if equipment_id is not None else int(self.equipment_id)
-        if not corp:
+        if not corp and self.configured:
             # Attempt login once to populate corpUUID from account profile.
-            if self.configured:
-                self.login(force=False)
-                with self._lock:
-                    corp = self.corp_uuid.strip()
+            self.login(force=False)
+            with self._lock:
+                corp = self.corp_uuid.strip()
         if not corp:
             raise CoffeeApiError("corp_uuid is required (configure coffee.corp_uuid or log in first)")
         if eq_id <= 0:
             raise CoffeeApiError("equipment_id must be a positive integer")
         return corp, eq_id
+
+    @staticmethod
+    def _extract_list(result: Any) -> list[dict[str, Any]]:
+        if isinstance(result, list):
+            return result
+        if isinstance(result, dict):
+            for key in ("list", "records", "rows"):
+                if isinstance(result.get(key), list):
+                    return result[key]
+        return []
 
     def query_equipments(
         self,
@@ -282,14 +311,7 @@ class CoffeeApiClient:
             },
             sign=True,
         )
-        result = data.get("result")
-        if isinstance(result, list):
-            return result
-        if isinstance(result, dict):
-            for key in ("list", "records", "rows"):
-                if isinstance(result.get(key), list):
-                    return result[key]
-        return []
+        return self._extract_list(data.get("result"))
 
     def query_menu(
         self,
@@ -304,14 +326,7 @@ class CoffeeApiClient:
             {"corpUUID": corp, "equipmentId": eq_id, "state": int(state)},
             sign=True,
         )
-        result = data.get("result")
-        if isinstance(result, list):
-            return result
-        if isinstance(result, dict):
-            for key in ("list", "records", "rows"):
-                if isinstance(result.get(key), list):
-                    return result[key]
-        return []
+        return self._extract_list(data.get("result"))
 
     def is_busy(
         self,

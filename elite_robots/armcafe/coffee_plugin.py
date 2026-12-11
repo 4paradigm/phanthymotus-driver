@@ -10,9 +10,14 @@ from typing import Any, Callable
 
 from common.vendor_runtime import action_schema, tool
 
-from elite_robots.armcafe.coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
-from elite_robots.armcafe.completion import AcpNotifier
-from elite_robots.armcafe.ownership import ArmOwnership
+if __package__:
+    from .coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
+    from .completion import AcpNotifier
+    from .ownership import ArmOwnership
+else:
+    from coffee_client import BUSY_STATUS_DESCRIPTIONS, CoffeeApiClient, CoffeeApiError
+    from completion import AcpNotifier
+    from ownership import ArmOwnership
 
 TERMINAL_FAILURE_STATES = {"FAIL", "FAILED", "ERROR", "CANCEL", "CANCELED", "CANCELLED", "ABORTED"}
 
@@ -52,6 +57,7 @@ class CoffeePlugin:
         # pauses background state polling) never drops _active_order or the arm interlock.
         self._order_shutdown_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
+        self._order_thread: threading.Thread | None = None
         self._node = None
         self._publisher = None
         self._msg_type = None
@@ -73,6 +79,18 @@ class CoffeePlugin:
             ],
         }
 
+    @staticmethod
+    def _unknown_busy_state(exc: Exception) -> dict[str, Any]:
+        return {
+            "status": 500,
+            "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
+            "busy": False,
+            "idle": False,
+            "online": False,
+            "unknown": True,
+            "message": str(exc),
+        }
+
     def is_machine_busy(self) -> tuple[bool, str]:
         """Return (busy, reason) for cross-channel arm safety gating.
 
@@ -88,17 +106,8 @@ class CoffeePlugin:
             try:
                 busy = self.client.is_busy()
             except Exception as exc:
-                err_state = {
-                    "status": 500,
-                    "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
-                    "busy": False,
-                    "idle": False,
-                    "online": False,
-                    "unknown": True,
-                    "message": str(exc),
-                }
                 with self._lock:
-                    self._last_busy = err_state
+                    self._last_busy = self._unknown_busy_state(exc)
                 return True, f"coffee machine status unknown (isBusy check failed: {exc})"
             with self._lock:
                 self._last_busy = busy
@@ -315,13 +324,18 @@ class CoffeePlugin:
 
     def start(self) -> None:
         with self._lock:
+            self._order_shutdown_event.clear()
             self._active_tools.update(("coffee_state", "coffee_maker"))
         self._ensure_poller_started()
 
     def stop(self) -> None:
         with self._lock:
             self._active_tools.clear()
+            self._order_shutdown_event.set()
+            order_thread = self._order_thread
         self._stop_poller()
+        if order_thread is not None and order_thread.is_alive() and order_thread is not threading.current_thread():
+            order_thread.join(timeout=2.0)
 
     def response_sent(self, action_id: Any) -> None:
         self.notifier.response_sent(action_id)
@@ -369,15 +383,7 @@ class CoffeePlugin:
                     self._last_busy = busy
             except Exception as exc:
                 with self._lock:
-                    self._last_busy = {
-                        "status": 500,
-                        "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
-                        "busy": False,
-                        "idle": False,
-                        "online": False,
-                        "unknown": True,
-                        "message": str(exc),
-                    }
+                    self._last_busy = self._unknown_busy_state(exc)
         payload = self._state_payload()
         self._publish_state(payload)
         return payload
@@ -572,10 +578,16 @@ class CoffeePlugin:
                             finished["error"] = error_msg
                         self._last_order = finished
                         self._active_order = None
+                        if self._order_thread is threading.current_thread():
+                            self._order_thread = None
                     self.ownership.release(lease)
                     self.notifier.emit(action_id, final_status, result_payload)
 
-            threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}").start()
+            order_thread = threading.Thread(target=worker, daemon=True, name=f"coffee_{action_id}")
+            with self._lock:
+                self._order_shutdown_event.clear()
+                self._order_thread = order_thread
+            order_thread.start()
             return {
                 "state": "running",
                 "action_id": admitted,

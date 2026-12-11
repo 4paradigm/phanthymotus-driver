@@ -1230,3 +1230,179 @@ def test_coffee_busy_check_failure_blocks_arm_motion_until_idle():
     move_res = bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
     assert move_res["state"] == "running"
     arm.stop()
+
+
+def test_stop_motion_still_stops_controller_when_cancel_wait_times_out():
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200"}}
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([arm])
+
+    # Pre-connect dashboard & driver so stop_motion can hit both.
+    arm_client.connect()
+    arm_client._ensure_driver()
+    stop_calls: list[bool] = []
+    real_stop_motion = arm_client.stop_motion
+
+    def tracking_stop_motion(*, require_task_stop: bool = False):
+        stop_calls.append(require_task_stop)
+        return real_stop_motion(require_task_stop=require_task_stop)
+
+    arm_client.stop_motion = tracking_stop_motion
+    arm._cancel_and_wait_active_motion = lambda **_: (_ for _ in ()).throw(RuntimeError("timed out waiting for cancel"))
+
+    with pytest.raises(RuntimeError, match="timed out waiting for cancel"):
+        bundle.dispatch("arm_control", {"action": "stop_motion"})
+    assert stop_calls == [False]
+    with pytest.raises(RuntimeError, match="timed out waiting for cancel"):
+        arm.stop()
+    assert stop_calls == [False, False]
+
+
+def test_connect_and_login_do_not_block_config_summary_or_disconnect():
+    # 1. Slow ArmClient.connect() must not block config_summary() or disconnect().
+    enter_connect = threading.Event()
+    release_connect = threading.Event()
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    orig_dash_cls = sdk.DashboardClientInterface
+
+    def slow_dash_factory():
+        dash = orig_dash_cls()
+        orig_connect = dash.connect
+
+        def slow_connect(ip, port=29999):
+            enter_connect.set()
+            release_connect.wait(timeout=5.0)
+            return orig_connect(ip, port)
+
+        dash.connect = slow_connect
+        return dash
+
+    sdk.DashboardClientInterface = slow_dash_factory
+    arm_client = ArmClient({"arm": {"controller_ip": "192.168.1.200"}}, sdk=sdk)
+    t_arm = threading.Thread(target=arm_client.connect, daemon=True)
+    t_arm.start()
+    assert enter_connect.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    summary = arm_client.config_summary()
+    arm_client.disconnect()
+    elapsed = time.monotonic() - t0
+    assert summary["configured"] is True
+    assert elapsed < 0.5
+    release_connect.set()
+    t_arm.join(timeout=2.0)
+
+    # 2. Slow CoffeeApiClient.login() must not block config_summary().
+    enter_login = threading.Event()
+    release_login = threading.Event()
+
+    def slow_requester(url, payload, headers, timeout):
+        enter_login.set()
+        release_login.wait(timeout=5.0)
+        return {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "139", "expire": 3600}}
+
+    coffee_client = CoffeeApiClient(
+        {"coffee": {"account": "u", "password": "p", "equipment_id": 81}},
+        requester=slow_requester,
+    )
+    t_coffee = threading.Thread(target=coffee_client.login, daemon=True)
+    t_coffee.start()
+    assert enter_login.wait(timeout=2.0)
+
+    t1 = time.monotonic()
+    c_summary = coffee_client.config_summary()
+    c_elapsed = time.monotonic() - t1
+    assert c_summary["configured"] is True
+    assert c_elapsed < 0.5
+    release_login.set()
+    t_coffee.join(timeout=2.0)
+
+
+def test_coffee_plugin_shutdown_stops_active_order_worker():
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "139", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            return {"code": 200, "result": {"status": 200}}
+        if url.endswith("/armbot/armCafe/makeConfig/queryList"):
+            return {"code": 200, "result": [{"makeConfigId": 1, "mcUUID": "mc-1", "goodsName": "美式", "price": 1.0}]}
+        if url.endswith("/order/place/create"):
+            return {"code": 200, "result": {"orderCode": "ORD-STOP", "orderUUID": "u-stop", "items": [{"otdUUID": "otd-1", "makeConfigId": 1}]}}
+        if url.endswith("/order/place/otdstatus"):
+            return {"code": 200, "result": {"makeState": "MAKING"}}
+        return {"code": 200, "result": {}}
+
+    completions: list[tuple[str, str, dict]] = []
+    done_ev = threading.Event()
+
+    def on_notify(action_id, status, result):
+        completions.append((action_id, status, result))
+        done_ev.set()
+
+    cfg = {
+        "coffee": {
+            "account": "u",
+            "password": "p",
+            "equipment_id": 81,
+            "order_poll_interval_s": 5.0,
+            "poll_interval_s": 60.0,
+        }
+    }
+    ownership = ArmOwnership()
+    coffee = CoffeePlugin(cfg, client=CoffeeApiClient(cfg, requester=fake_requester), ownership=ownership, notify=on_notify)
+    bundle = DriverBundle([coffee])
+
+    res = bundle.dispatch(
+        "coffee_maker",
+        {"action": "make", "items": [{"makeConfigId": 1, "goodsName": "美式", "count": 1, "sum": 1.0}]},
+    )
+    assert res["state"] == "running"
+    coffee.response_sent(res["action_id"])
+    assert ownership.owner == "coffee_maker"
+
+    # Process-level CoffeePlugin.stop() must wake and exit the active order worker promptly.
+    t0 = time.monotonic()
+    coffee.stop()
+    assert done_ev.wait(timeout=2.0)
+    assert time.monotonic() - t0 < 2.0
+    assert completions[0][1] == "cancelled"
+    assert ownership.owner is None
+
+
+def test_post_acquire_coffee_busy_race_blocks_arm_motion_and_releases_lease(tmp_path):
+    # Simulate coffee_busy_check returning idle before acquire, then busy right after acquire.
+    calls = [0]
+
+    def race_busy_check():
+        calls[0] += 1
+        if calls[0] % 2 == 1:
+            return False, ""
+        return True, "coffee order started concurrently"
+
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {"arm": {"controller_ip": "192.168.1.200", "teach_data_dir": str(tmp_path)}}
+    ownership = ArmOwnership()
+    arm = ArmPlugin(cfg, client=ArmClient(cfg, sdk=sdk), ownership=ownership, coffee_busy_check=race_busy_check)
+    bundle = DriverBundle([arm])
+
+    # Prepare a trajectory for replay test.
+    (tmp_path / "demo.json").write_text(
+        json.dumps({"name": "demo", "points_rad": [[0.0] * 6]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ArmBusyError, match="coffee order started concurrently"):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+    assert ownership.owner is None
+
+    with pytest.raises(ArmBusyError, match="coffee order started concurrently"):
+        bundle.dispatch("teach", {"action": "start_freedrive", "trajectory_name": "t1", "confirm_move": True})
+    assert ownership.owner is None
+
+    with pytest.raises(ArmBusyError, match="coffee order started concurrently"):
+        bundle.dispatch("teach", {"action": "replay", "trajectory_name": "demo", "confirm_move": True})
+    assert ownership.owner is None
+    arm.stop()

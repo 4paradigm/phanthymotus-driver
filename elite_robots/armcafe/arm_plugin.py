@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -26,6 +27,23 @@ else:
     from ownership import ArmBusyError, ArmOwnership
 
 _TRAJ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+@dataclass
+class _ActiveMotion:
+    cancel: threading.Event
+    thread: threading.Thread
+    done: threading.Event
+    owner: str
+
+
+@dataclass
+class _FreedriveSession:
+    name: str
+    cancel: threading.Event
+    lease: object
+    thread: threading.Thread | None = None
+    points: list[list[float]] = field(default_factory=list)
 
 
 class ArmPlugin:
@@ -70,17 +88,9 @@ class ArmPlugin:
         self._publishers: dict[str, Any] = {}
         self._msg_type = None
 
-        self._active_motion_cancel: threading.Event | None = None
-        self._active_motion_thread: threading.Thread | None = None
-        self._active_motion_done: threading.Event | None = None
-        self._active_motion_owner: str | None = None
+        self._active_motion: _ActiveMotion | None = None
         self._task_lease: object | None = None
-        self._freedrive_active = False
-        self._freedrive_cancel: threading.Event | None = None
-        self._freedrive_thread: threading.Thread | None = None
-        self._freedrive_lease: object | None = None
-        self._freedrive_points: list[list[float]] = []
-        self._freedrive_name: str = ""
+        self._freedrive: _FreedriveSession | None = None
 
         self._topics = {
             "joints": [
@@ -94,6 +104,16 @@ class ArmPlugin:
                 {"topic": f"/{self._namespace}/state/estop", "format": "data/json"},
             ],
         }
+
+    @property
+    def _active_motion_thread(self) -> threading.Thread | None:
+        with self._lock:
+            return self._active_motion.thread if self._active_motion is not None else None
+
+    @property
+    def _freedrive_active(self) -> bool:
+        with self._lock:
+            return self._freedrive is not None
 
     def _check_coffee_not_busy(self) -> None:
         if self._coffee_busy_check is None:
@@ -371,19 +391,18 @@ class ArmPlugin:
 
     def _cancel_and_wait_active_motion(self, *, owner: str | None = None, timeout_s: float = 5.0) -> bool:
         with self._lock:
-            if owner is not None and self._active_motion_owner not in (None, owner):
+            motion = self._active_motion
+            if motion is None:
                 return False
-            cancel_ev = self._active_motion_cancel
-            thread = self._active_motion_thread
-            done_ev = self._active_motion_done
-            if cancel_ev is not None:
-                cancel_ev.set()
-        if done_ev is not None and thread is not threading.current_thread():
-            if not done_ev.wait(timeout=timeout_s):
+            if owner is not None and motion.owner != owner:
+                return False
+            motion.cancel.set()
+        if motion.thread is not threading.current_thread():
+            if not motion.done.wait(timeout=timeout_s):
                 raise RuntimeError(
                     f"timed out after {timeout_s:.1f}s waiting for active arm motion cancellation"
                 )
-        return cancel_ev is not None or thread is not None
+        return True
 
     def start(self) -> None:
         with self._lock:
@@ -400,17 +419,17 @@ class ArmPlugin:
     def stop(self) -> None:
         with self._lock:
             self._active_tools.clear()
-            has_freedrive = (
-                self._freedrive_active
-                or self._freedrive_lease is not None
-                or self._freedrive_thread is not None
-            )
+            has_freedrive = self._freedrive is not None
         shutdown_error: Exception | None = None
         try:
             self._cancel_and_wait_active_motion()
         except Exception as exc:
             shutdown_error = exc
             print(f"[elite_arm] failed to cancel active motion during shutdown: {exc}", flush=True)
+            try:
+                self.client.stop_motion()
+            except Exception:
+                pass
         if has_freedrive:
             try:
                 self._stop_freedrive({})
@@ -528,7 +547,107 @@ class ArmPlugin:
             "safety_status": snap["safety_status"],
         }
 
-    # -- arm_control async motion -----------------------------------------------
+    def _sensor_payload(self, tool_name: str, snap: dict[str, Any]) -> dict[str, Any]:
+        if tool_name == "joints":
+            return self._joint_angles_payload(snap)
+        if tool_name == "robot_state":
+            return self._robot_state_payload(snap)
+        return self._estop_payload(snap)
+
+    # -- unified safety gate & async trajectory execution -----------------------
+
+    def _acquire_arm_gate(
+        self,
+        owner: str,
+        reason: str,
+        *,
+        confirm: Any,
+        confirm_msg: str,
+        require_power: bool = True,
+        allow_existing_task_lease: bool = False,
+    ) -> tuple[object, dict[str, Any] | None, bool]:
+        if confirm is not True:
+            raise ValueError(confirm_msg)
+        self._check_coffee_not_busy()
+        with self._lock:
+            if self._active_motion is not None:
+                raise ArmBusyError(f"{self._active_motion.owner} already has an active motion")
+            if self._task_lease is not None and not allow_existing_task_lease:
+                raise ArmBusyError("arm_control has an active controller task; call task_stop first")
+            existing_lease = self._task_lease if allow_existing_task_lease else None
+        acquired_new = existing_lease is None
+        lease = self.ownership.acquire(owner, reason=reason) if acquired_new else existing_lease
+        try:
+            # Re-check coffee busy after acquiring lease to close race window.
+            self._check_coffee_not_busy()
+            snap = self.client.require_powered_and_released() if require_power else None
+        except Exception:
+            if acquired_new:
+                self.ownership.release(lease)
+            raise
+        return lease, snap, acquired_new
+
+    def _launch_trajectory_action(
+        self,
+        *,
+        owner: str,
+        thread_name: str,
+        action_id_prefix: str,
+        notifier: AcpNotifier,
+        lease: object,
+        points: list[list[float]],
+        point_time_s: float,
+        blend_radius: float = 0.0,
+        is_cartesian: bool = False,
+        result_base: dict[str, Any],
+        response_extra: dict[str, Any],
+    ) -> dict[str, Any]:
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        action_id = f"{action_id_prefix}_{uuid4().hex}"
+        admitted = notifier.admit(action_id)
+
+        def _worker() -> None:
+            status = "error"
+            result: dict[str, Any] = {}
+            try:
+                res = self.client.execute_trajectory(
+                    points,
+                    point_time_s,
+                    blend_radius=blend_radius,
+                    is_cartesian=is_cartesian,
+                    cancel_event=cancel_ev,
+                )
+                if res.get("ok"):
+                    status = "completed"
+                    result = {"ok": True, "state": "completed", **result_base, "detail": res}
+                elif res.get("cancelled"):
+                    status = "cancelled"
+                    result = {"ok": False, "state": "cancelled", **result_base, "detail": res}
+                else:
+                    status = "error"
+                    result = {"ok": False, "state": "error", **result_base, "detail": res}
+            except Exception as exc:
+                status = "error"
+                result = {"ok": False, "state": "error", **result_base, "message": str(exc)}
+            finally:
+                self.ownership.release(lease)
+                with self._lock:
+                    if self._active_motion is not None and self._active_motion.cancel is cancel_ev:
+                        self._active_motion = None
+                done_ev.set()
+                notifier.emit(action_id, status, result)
+
+        worker_thread = threading.Thread(target=_worker, daemon=True, name=thread_name)
+        with self._lock:
+            self._active_motion = _ActiveMotion(
+                cancel=cancel_ev,
+                thread=worker_thread,
+                done=done_ev,
+                owner=owner,
+            )
+        worker_thread.start()
+        return {"state": "running", "action_id": admitted, **response_extra}
 
     def _validate_move_time(self, args: dict[str, Any]) -> float:
         move_time = float(args.get("move_time_s", 3.0))
@@ -537,124 +656,95 @@ class ArmPlugin:
         return move_time
 
     def _start_arm_motion(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        if action not in ("move_j", "rel_move_j", "move_l"):
+            raise ValueError(f"unsupported motion action: {action}")
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required for arm motion")
         move_time = self._validate_move_time(args)
-        self._check_coffee_not_busy()
-        snap = self.client.require_powered_and_released()
 
-        is_cartesian = False
-        if action == "move_j":
-            current_deg = list(snap["q_actual_deg"])
-            target_deg: list[float] = []
-            any_specified = False
-            for i, (lo, hi) in enumerate(JOINT_LIMITS_DEG, 1):
-                key = f"j{i}_deg"
-                if key in args and args[key] is not None:
-                    val = float(args[key])
-                    any_specified = True
-                else:
-                    val = float(current_deg[i - 1])
-                if not (lo <= val <= hi):
-                    raise ValueError(f"{key}={val} out of joint limit [{lo:g}, {hi:g}]")
-                target_deg.append(val)
-            if not any_specified:
-                raise ValueError("move_j requires at least one of j1_deg..j6_deg")
-            point = [math.radians(v) for v in target_deg]
-        elif action == "rel_move_j":
-            current_deg = list(snap["q_actual_deg"])
-            target_deg = []
-            any_specified = False
-            for i, (lo, hi) in enumerate(JOINT_LIMITS_DEG, 1):
-                key = f"j{i}_offset_deg"
-                offset = float(args[key]) if (key in args and args[key] is not None) else 0.0
-                if key in args and args[key] is not None:
-                    any_specified = True
-                val = float(current_deg[i - 1]) + offset
-                if not (lo <= val <= hi):
-                    raise ValueError(f"j{i} target {val:.2f} deg out of joint limit [{lo:g}, {hi:g}]")
-                target_deg.append(val)
-            if not any_specified:
-                raise ValueError("rel_move_j requires at least one of j1_offset_deg..j6_offset_deg")
-            point = [math.radians(v) for v in target_deg]
-        elif action == "move_l":
-            is_cartesian = True
-            cur_tcp = list(snap["tcp_pose"])
-            bounds = [
-                ("x_m", -1.8, 1.8),
-                ("y_m", -1.8, 1.8),
-                ("z_m", -1.0, 2.0),
-                ("rx_rad", -3.1416, 3.1416),
-                ("ry_rad", -3.1416, 3.1416),
-                ("rz_rad", -3.1416, 3.1416),
-            ]
-            point = []
-            any_specified = False
-            for idx, (key, lo, hi) in enumerate(bounds):
-                if key in args and args[key] is not None:
-                    val = float(args[key])
-                    any_specified = True
-                else:
-                    val = float(cur_tcp[idx])
-                if not (lo <= val <= hi):
-                    raise ValueError(f"{key}={val} out of limit [{lo}, {hi}]")
-                point.append(val)
-            if not any_specified:
-                raise ValueError("move_l requires at least one TCP coordinate parameter")
-        else:
-            raise ValueError(f"unsupported motion action: {action}")
+        lease, snap, _ = self._acquire_arm_gate(
+            "arm_control",
+            action,
+            confirm=True,
+            confirm_msg="confirm_move=true is required for arm motion",
+            require_power=True,
+        )
+        assert snap is not None
+        try:
+            is_cartesian = False
+            if action == "move_j":
+                current_deg = list(snap["q_actual_deg"])
+                target_deg: list[float] = []
+                any_specified = False
+                for i, (lo, hi) in enumerate(JOINT_LIMITS_DEG, 1):
+                    key = f"j{i}_deg"
+                    if key in args and args[key] is not None:
+                        val = float(args[key])
+                        any_specified = True
+                    else:
+                        val = float(current_deg[i - 1])
+                    if not (lo <= val <= hi):
+                        raise ValueError(f"{key}={val} out of joint limit [{lo:g}, {hi:g}]")
+                    target_deg.append(val)
+                if not any_specified:
+                    raise ValueError("move_j requires at least one of j1_deg..j6_deg")
+                point = [math.radians(v) for v in target_deg]
+            elif action == "rel_move_j":
+                current_deg = list(snap["q_actual_deg"])
+                target_deg = []
+                any_specified = False
+                for i, (lo, hi) in enumerate(JOINT_LIMITS_DEG, 1):
+                    key = f"j{i}_offset_deg"
+                    offset = float(args[key]) if (key in args and args[key] is not None) else 0.0
+                    if key in args and args[key] is not None:
+                        any_specified = True
+                    val = float(current_deg[i - 1]) + offset
+                    if not (lo <= val <= hi):
+                        raise ValueError(f"j{i} target {val:.2f} deg out of joint limit [{lo:g}, {hi:g}]")
+                    target_deg.append(val)
+                if not any_specified:
+                    raise ValueError("rel_move_j requires at least one of j1_offset_deg..j6_offset_deg")
+                point = [math.radians(v) for v in target_deg]
+            else:
+                is_cartesian = True
+                cur_tcp = list(snap["tcp_pose"])
+                bounds = [
+                    ("x_m", -1.8, 1.8),
+                    ("y_m", -1.8, 1.8),
+                    ("z_m", -1.0, 2.0),
+                    ("rx_rad", -3.1416, 3.1416),
+                    ("ry_rad", -3.1416, 3.1416),
+                    ("rz_rad", -3.1416, 3.1416),
+                ]
+                point = []
+                any_specified = False
+                for idx, (key, lo, hi) in enumerate(bounds):
+                    if key in args and args[key] is not None:
+                        val = float(args[key])
+                        any_specified = True
+                    else:
+                        val = float(cur_tcp[idx])
+                    if not (lo <= val <= hi):
+                        raise ValueError(f"{key}={val} out of limit [{lo}, {hi}]")
+                    point.append(val)
+                if not any_specified:
+                    raise ValueError("move_l requires at least one TCP coordinate parameter")
+        except Exception:
+            self.ownership.release(lease)
+            raise
 
-        with self._lock:
-            if self._task_lease is not None:
-                raise ArmBusyError("arm_control has an active controller task; call task_stop first")
-            if self._active_motion_cancel is not None:
-                raise ArmBusyError("arm_control already has an active motion")
-        lease = self.ownership.acquire("arm_control", reason=action)
-        cancel_ev = threading.Event()
-        done_ev = threading.Event()
-        action_id = f"armcafe_{action}_{uuid4().hex}"
-        admitted = self.arm_notifier.admit(action_id)
-        def _worker() -> None:
-            status = "error"
-            result: dict[str, Any] = {}
-            try:
-                res = self.client.execute_trajectory(
-                    [point],
-                    move_time,
-                    is_cartesian=is_cartesian,
-                    cancel_event=cancel_ev,
-                )
-                if res.get("ok"):
-                    status = "completed"
-                    result = {"ok": True, "state": "completed", "action": action, "detail": res}
-                elif res.get("cancelled"):
-                    status = "cancelled"
-                    result = {"ok": False, "state": "cancelled", "action": action, "detail": res}
-                else:
-                    status = "error"
-                    result = {"ok": False, "state": "error", "action": action, "detail": res}
-            except Exception as exc:
-                status = "error"
-                result = {"ok": False, "state": "error", "action": action, "message": str(exc)}
-            finally:
-                self.ownership.release(lease)
-                with self._lock:
-                    if self._active_motion_cancel is cancel_ev:
-                        self._active_motion_cancel = None
-                        self._active_motion_thread = None
-                        self._active_motion_done = None
-                        self._active_motion_owner = None
-                done_ev.set()
-                self.arm_notifier.emit(action_id, status, result)
-
-        worker_thread = threading.Thread(target=_worker, daemon=True, name=f"arm_{action}")
-        with self._lock:
-            self._active_motion_cancel = cancel_ev
-            self._active_motion_thread = worker_thread
-            self._active_motion_done = done_ev
-            self._active_motion_owner = "arm_control"
-        worker_thread.start()
-        return {"state": "running", "action_id": admitted, "action": action}
+        return self._launch_trajectory_action(
+            owner="arm_control",
+            thread_name=f"arm_{action}",
+            action_id_prefix=f"armcafe_{action}",
+            notifier=self.arm_notifier,
+            lease=lease,
+            points=[point],
+            point_time_s=move_time,
+            is_cartesian=is_cartesian,
+            result_base={"action": action},
+            response_extra={"action": action},
+        )
 
     # -- teach operations -------------------------------------------------------
 
@@ -669,19 +759,17 @@ class ArmPlugin:
         if args.get("confirm_move") is not True:
             raise ValueError("confirm_move=true is required to start freedrive")
         name = self._validate_traj_name(args.get("trajectory_name") or f"traj_{int(time.time())}")
-        self._check_coffee_not_busy()
-        self.client.require_powered_and_released()
-
-        lease = self.ownership.acquire("teach", reason="freedrive")
+        lease, _, _ = self._acquire_arm_gate(
+            "teach",
+            "freedrive",
+            confirm=True,
+            confirm_msg="confirm_move=true is required to start freedrive",
+            require_power=True,
+        )
         try:
             self.client.start_freedrive()
             cancel_ev = threading.Event()
-            with self._lock:
-                self._freedrive_active = True
-                self._freedrive_cancel = cancel_ev
-                self._freedrive_lease = lease
-                self._freedrive_points = []
-                self._freedrive_name = name
+            session = _FreedriveSession(name=name, cancel=cancel_ev, lease=lease)
 
             def _sample_loop() -> None:
                 period = 1.0 / self._freedrive_sample_hz
@@ -691,14 +779,15 @@ class ArmPlugin:
                         self.client.keepalive_freedrive()
                         snap = self.client.read_snapshot()
                         with self._lock:
-                            self._freedrive_points.append(list(snap["q_actual_rad"]))
+                            session.points.append(list(snap["q_actual_rad"]))
                     except Exception:
                         break
                     cancel_ev.wait(period)
 
             thread = threading.Thread(target=_sample_loop, daemon=True, name="elite_freedrive")
+            session.thread = thread
             with self._lock:
-                self._freedrive_thread = thread
+                self._freedrive = session
             thread.start()
             return {"state": "recording", "trajectory_name": name}
         except Exception:
@@ -707,30 +796,24 @@ class ArmPlugin:
 
     def _stop_freedrive(self, args: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            active = self._freedrive_active
-            cancel_ev = self._freedrive_cancel
-            thread = self._freedrive_thread
-            lease = self._freedrive_lease
-            default_name = self._freedrive_name
-        if cancel_ev is not None:
-            cancel_ev.set()
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            session = self._freedrive
+        if session is not None:
+            session.cancel.set()
+            if session.thread is not None and session.thread.is_alive() and session.thread is not threading.current_thread():
+                session.thread.join(timeout=2.0)
         # Keep active state and ownership lease intact until controller confirms freedrive ended.
         self.client.stop_freedrive()
         with self._lock:
-            self._freedrive_active = False
-            self._freedrive_cancel = None
-            self._freedrive_thread = None
-            self._freedrive_lease = None
-        if lease is not None:
-            self.ownership.release(lease)
-        if not active:
+            if self._freedrive is session:
+                self._freedrive = None
+        if session is not None:
+            self.ownership.release(session.lease)
+        else:
             return {"state": "idle", "saved": False}
-        name = self._validate_traj_name(args.get("trajectory_name") or default_name)
+        name = self._validate_traj_name(args.get("trajectory_name") or session.name)
         with self._lock:
-            points = list(self._freedrive_points)
-            self._freedrive_points = []
+            points = list(session.points)
+            session.points.clear()
         self._teach_dir.mkdir(parents=True, exist_ok=True)
         path = self._teach_dir / f"{name}.json"
         path.write_text(
@@ -768,55 +851,26 @@ class ArmPlugin:
         if not points:
             raise ValueError(f"trajectory {name} has no recorded points")
 
-        self._check_coffee_not_busy()
-        self.client.require_powered_and_released()
-        lease = self.ownership.acquire("teach", reason=f"replay:{name}")
-        cancel_ev = threading.Event()
-        done_ev = threading.Event()
-        action_id = f"armcafe_replay_{uuid4().hex}"
-        admitted = self.teach_notifier.admit(action_id)
-        def _worker() -> None:
-            status = "error"
-            result: dict[str, Any] = {}
-            try:
-                res = self.client.execute_trajectory(
-                    points,
-                    point_time_s,
-                    blend_radius=blend_radius,
-                    is_cartesian=False,
-                    cancel_event=cancel_ev,
-                )
-                if res.get("ok"):
-                    status = "completed"
-                    result = {"ok": True, "state": "completed", "trajectory_name": name, "point_count": len(points)}
-                elif res.get("cancelled"):
-                    status = "cancelled"
-                    result = {"ok": False, "state": "cancelled", "trajectory_name": name}
-                else:
-                    status = "error"
-                    result = {"ok": False, "state": "error", "trajectory_name": name, "detail": res}
-            except Exception as exc:
-                status = "error"
-                result = {"ok": False, "state": "error", "trajectory_name": name, "message": str(exc)}
-            finally:
-                self.ownership.release(lease)
-                with self._lock:
-                    if self._active_motion_cancel is cancel_ev:
-                        self._active_motion_cancel = None
-                        self._active_motion_thread = None
-                        self._active_motion_done = None
-                        self._active_motion_owner = None
-                done_ev.set()
-                self.teach_notifier.emit(action_id, status, result)
-
-        worker_thread = threading.Thread(target=_worker, daemon=True, name="arm_replay")
-        with self._lock:
-            self._active_motion_cancel = cancel_ev
-            self._active_motion_thread = worker_thread
-            self._active_motion_done = done_ev
-            self._active_motion_owner = "teach"
-        worker_thread.start()
-        return {"state": "running", "action_id": admitted, "trajectory_name": name, "point_count": len(points)}
+        lease, _, _ = self._acquire_arm_gate(
+            "teach",
+            f"replay:{name}",
+            confirm=True,
+            confirm_msg="confirm_move=true is required to replay trajectory",
+            require_power=True,
+        )
+        return self._launch_trajectory_action(
+            owner="teach",
+            thread_name="arm_replay",
+            action_id_prefix="armcafe_replay",
+            notifier=self.teach_notifier,
+            lease=lease,
+            points=points,
+            point_time_s=point_time_s,
+            blend_radius=blend_radius,
+            is_cartesian=False,
+            result_base={"trajectory_name": name, "point_count": len(points)},
+            response_extra={"trajectory_name": name, "point_count": len(points)},
+        )
 
     # -- main dispatch ----------------------------------------------------------
 
@@ -863,27 +917,31 @@ class ArmPlugin:
             if is_sensor:
                 self._ensure_telemetry_started()
                 snap = self.client.read_snapshot()
-                payload = (
-                    self._joint_angles_payload(snap)
-                    if tool_name == "joints"
-                    else self._robot_state_payload(snap)
-                    if tool_name == "robot_state"
-                    else self._estop_payload(snap)
-                )
+                payload = self._sensor_payload(tool_name, snap)
                 return {"state": "running", "topic_out": self._topics[tool_name], **payload}
             return {"state": "ready", "arm": self.client.config_summary()}
 
         if action == "stop":
             if tool_name == "teach" and self._freedrive_active:
                 self._stop_freedrive({})
+            cancel_err: Exception | None = None
             if tool_name in ("arm_control", "teach"):
-                self._cancel_and_wait_active_motion(owner=tool_name)
+                try:
+                    self._cancel_and_wait_active_motion(owner=tool_name)
+                except Exception as exc:
+                    cancel_err = exc
+                    try:
+                        self.client.stop_motion()
+                    except Exception:
+                        pass
             if tool_name == "arm_control":
                 with self._lock:
                     has_task_lease = self._task_lease is not None
                 if has_task_lease:
                     self.client.stop_task()
                     self._release_task_lease()
+            if cancel_err is not None:
+                raise cancel_err
             with self._lock:
                 self._active_tools.discard(tool_name)
                 stop_poller = not (self._active_tools & set(self._SENSOR_TOOLS)) and self._task_lease is None
@@ -895,13 +953,7 @@ class ArmPlugin:
         if tool_name in self._SENSOR_TOOLS:
             if action == tool_name:
                 snap = self.client.read_snapshot()
-                payload = (
-                    self._joint_angles_payload(snap)
-                    if tool_name == "joints"
-                    else self._robot_state_payload(snap)
-                    if tool_name == "robot_state"
-                    else self._estop_payload(snap)
-                )
+                payload = self._sensor_payload(tool_name, snap)
                 with self._lock:
                     is_active = tool_name in self._active_tools
                 return {"state": "running" if is_active else "idle", **payload}
@@ -936,27 +988,28 @@ class ArmPlugin:
             if action in ("move_j", "rel_move_j", "move_l"):
                 return self._start_arm_motion(action, args)
             if action == "stop_motion":
-                self._cancel_and_wait_active_motion()
+                cancel_err: Exception | None = None
+                try:
+                    self._cancel_and_wait_active_motion()
+                except Exception as exc:
+                    cancel_err = exc
                 with self._lock:
                     has_task_lease = self._task_lease is not None
                 self.client.stop_motion(require_task_stop=has_task_lease)
                 if has_task_lease:
                     self._release_task_lease()
+                if cancel_err is not None:
+                    raise cancel_err
                 return {"state": "idle", "stopped": True}
             if action == "set_speed_scaling":
-                if args.get("confirm_move") is not True:
-                    raise ValueError("confirm_move=true is required for set_speed_scaling")
-                self._check_coffee_not_busy()
-                with self._lock:
-                    if self._active_motion_cancel is not None:
-                        raise ArmBusyError("arm_control already has an active motion")
-                    if self._task_lease is not None:
-                        raise ArmBusyError("arm_control already has an active controller task")
-                    lease = self.ownership.acquire("arm_control", reason="set_speed_scaling")
+                lease, _, _ = self._acquire_arm_gate(
+                    "arm_control",
+                    "set_speed_scaling",
+                    confirm=args.get("confirm_move"),
+                    confirm_msg="confirm_move=true is required for set_speed_scaling",
+                    require_power=True,
+                )
                 try:
-                    # Re-check coffee busy after acquiring lease to close race window.
-                    self._check_coffee_not_busy()
-                    self.client.require_powered_and_released()
                     return {"state": "ok", **self.client.set_speed_scaling(args.get("speed_scaling"))}  # type: ignore[arg-type]
                 finally:
                     self.ownership.release(lease)
@@ -970,20 +1023,18 @@ class ArmPlugin:
                     raise ValueError("task_path is required")
                 return {"state": "ok", **self.client.load_task(task_path)}
             if action == "task_play":
-                if args.get("confirm_move") is not True:
-                    raise ValueError("confirm_move=true is required for task_play")
-                self._check_coffee_not_busy()
-                with self._lock:
-                    if self._active_motion_cancel is not None:
-                        raise ArmBusyError("arm_control already has an active motion")
-                    existing_lease = self._task_lease
-                lease = existing_lease if existing_lease is not None else self.ownership.acquire("arm_control", reason="task_play")
+                lease, _, acquired_new = self._acquire_arm_gate(
+                    "arm_control",
+                    "task_play",
+                    confirm=args.get("confirm_move"),
+                    confirm_msg="confirm_move=true is required for task_play",
+                    require_power=False,
+                    allow_existing_task_lease=True,
+                )
                 try:
-                    # Re-check coffee busy after acquiring lease to close race window.
-                    self._check_coffee_not_busy()
                     res = self.client.play_task()
                 except Exception:
-                    if existing_lease is None:
+                    if acquired_new:
                         self.ownership.release(lease)
                     raise
                 with self._lock:
@@ -1020,8 +1071,14 @@ class ArmPlugin:
             if action == "stop_motion":
                 if self._freedrive_active:
                     return self._stop_freedrive(args)
-                self._cancel_and_wait_active_motion(owner="teach")
+                cancel_err: Exception | None = None
+                try:
+                    self._cancel_and_wait_active_motion(owner="teach")
+                except Exception as exc:
+                    cancel_err = exc
                 self.client.stop_motion()
+                if cancel_err is not None:
+                    raise cancel_err
                 return {"state": "idle", "stopped": True}
             raise ValueError(f"unsupported teach action: {action}")
 
