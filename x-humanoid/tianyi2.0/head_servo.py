@@ -259,8 +259,8 @@ class HeadServoPlugin:
                 },
             },
             "topic_in": [{
-                "format": "control/velocity",
-                "desc": "motus.control/1 twist 速度流（使用 wy 俯仰与 wz 偏航）",
+                "format": "control/head_velocity",
+                "desc": "motus.control/1 twist 头部角速度流（使用 wy 俯仰与 wz 偏航）",
             }],
             "configSchema": {
                 "type": "object",
