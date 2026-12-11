@@ -12,6 +12,7 @@ import time
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
 from .model import ARM_NAMES, BODY_NAMES, HEAD_NAMES, PreviewModel, SIDES
+from .teach import Recorder
 
 ARM_TOPIC = '/kuavo_arm_traj'
 HEAD_TOPIC = '/robot_head_motion_data'
@@ -64,6 +65,7 @@ class LiveExecutor:
         self._measured = []
         self._measurement_ns = None
         self._faulted = False
+        self.recorder = Recorder(cfg.get('recording_dir') or None)
 
     def _snapshot(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
@@ -253,6 +255,8 @@ class LiveExecutor:
                     self.bundle.state.motion_blocked = True
                     self.bundle.state.motion_send_uncertain = True
                     raise
+                if self.recorder.status()['recording']:
+                    self.recorder.append(arms, head)
                 self._last, self._last_head, self._last_mono = arms, head, now
                 self._measured = [model.forward(s, q[4+i*7:11+i*7])[1] for i, s in enumerate(SIDES)]
                 self._measurement_ns = snapshot['capture_ns']

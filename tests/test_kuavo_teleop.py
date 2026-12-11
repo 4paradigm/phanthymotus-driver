@@ -422,6 +422,57 @@ class OrientationFallbackTest(unittest.TestCase):
         self.assertTrue(session.preview["orientation_fallback"])
 
 
+class RecordingTest(unittest.TestCase):
+    def test_roundtrip_writes_frames_and_completes_atomically(self):
+        import tempfile
+        from kuavo_teleop.teach import Recorder, list_recordings, read_recording
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({"model_sha256": "abc"})
+            for i in range(5):
+                rec.append([0.01 * i] * 14, [0.0, 0.0])
+            summary = rec.stop()
+            self.assertFalse(summary["error"])
+            self.assertEqual(summary["frames"], 5)
+            items = list_recordings(folder)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0]["complete"])
+            header, frames = read_recording(folder + "/" + summary["file"])
+            self.assertEqual(header["model_sha256"], "abc")
+            self.assertEqual(len(frames), 5)
+            self.assertAlmostEqual(frames[2]["arms"][0], 0.02)
+
+    def test_recorder_rejects_bad_frames_without_corrupting_the_file(self):
+        import tempfile
+        from kuavo_teleop.teach import Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.0] * 13, [0.0, 0.0])
+            self.assertIn("14", rec.status()["error"])
+            summary = rec.stop()
+            self.assertFalse(summary["file"])
+            self.assertTrue(summary["error"])
+
+    def test_player_clamps_the_first_frame_to_the_measured_pose(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([1.5] * 14, [0.0, 0.0])
+            rec.append([1.5] * 14, [0.0, 0.0])
+            name = rec.stop()["file"]
+            bundle = FakeBundle([0.] * 20)
+            player = Player(bundle, folder)
+            player.play(name, speed=2.)
+            player._thread.join(5)
+            first = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][0]
+            self.assertLessEqual(abs(math.radians(first[2]["position"][0])), .25 + 1e-6)
+            self.assertFalse(bundle.tracker.active)
+            self.assertIsNone(player.status()["error"])
+
+
 class ModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -691,6 +742,9 @@ class FakeSensors:
                  + list(HEAD_NAMES))
         return {"q": list(self.q), "captured_at": time.monotonic(), "capture_ns": time.monotonic_ns(),
                 "urdf": URDF_TEXT, "joint_names": names, "model_sha256": "test-sha"}
+
+    def joint_positions(self):
+        return (list(self.q), time.monotonic(), time.monotonic_ns())
 
     def validate_joint_target(self, card, target):
         if len(target) != 14:

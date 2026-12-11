@@ -179,6 +179,28 @@ docker run --rm -it --network host --read-only --tmpfs /tmp \
 缺少连线时报错。重复启动同一输入幂等，更换输入先 stop。
 不要同时运行独立预览入口和 Canvas 控制卡，否则 PICO 会收到两个反馈来源。
 
+## 录制与回放
+
+`record_start` 开始录制，`record_stop` 结束并落盘。录的是**实际下发的关节指令**
+（双臂 14 维 + 头部 2 维，弧度），不是实测反馈，所以回放复现的是操作者的指令路径。
+
+- 文件：`/config/kuavo5w/teleop_recordings/kuavo5w-<id>.jsonl`（可用
+  `live.recording_dir` 改目录），写完才原子重命名，中途失败留 `.partial`
+- 上限：20000 帧或 64 MB；时间戳必须单调
+- `recordings` 列出已录文件；`play` 回放（`file`、可选 `speed` 0.1–2）
+
+回放规则：
+
+| 项 | 行为 |
+| --- | --- |
+| 前提 | 机器人必须先 `prepare`；遥操正在接通时拒绝回放（`stop_teleop_grips_before_playback`） |
+| 首帧 | 夹紧到实测姿态 ±0.25 rad，避免开机就跳 |
+| 每帧 | 关节限位校验，头部再夹到 ±30°/±25° |
+| 控制权 | 占用 `arms`/`head`/`lower_body`/`base` 四个通道，结束自动交还 |
+| 停止 | `play_stop` 或任一租约被抢占；停止只保证停止发指令 |
+
+回放和遥操不会同时运行：同一时刻只能有一个指令源。
+
 ## 代码入口
 
 | 文件 | 职责 |
