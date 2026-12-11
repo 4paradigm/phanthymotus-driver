@@ -190,6 +190,7 @@ class G1LocoServoPlugin:
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
         self._watchdog_held = False
+        self._apply_rejected_posture = False
         self._sdk_err_streak = 0
         self._stop_err_streak = 0
         self._fsm_problem = ""
@@ -651,19 +652,30 @@ class G1LocoServoPlugin:
                     self._hold()
                 self._rebase_zero()
                 return
+        with self._lock:
+            self._apply_rejected_posture = False
         outcome = sink.submit(command)
         need_rebase = False
         with self._lock:
-            self._last_command = {
-                "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
-                "reason": outcome.reason,
-                "at": time.time(),
-            }
-            if not outcome.applied:
-                self._refused += 1
-            elif self._fsm_problem and not self._dry_run:
+            if self._apply_rejected_posture:
+                self._apply_rejected_posture = False
                 need_rebase = True
+                self._last_command = {
+                    "verdict": "REFUSED",
+                    "reason": self._fsm_problem or "posture rejected",
+                    "at": time.time(),
+                }
+            else:
+                self._last_command = {
+                    "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
+                    "reason": outcome.reason,
+                    "at": time.time(),
+                }
+                if not outcome.applied:
+                    self._refused += 1
         if need_rebase:
+            # Post-submit rebase guarantees ControlSink's _last_values is reset
+            # to zero even if FSM flipped between pre-submit check and _apply().
             self._rebase_zero()
 
     def _tick(self):
@@ -744,6 +756,7 @@ class G1LocoServoPlugin:
         if problem:
             with self._lock:
                 self._refused += 1
+                self._apply_rejected_posture = True
                 need_brake = self._active_motion
                 self._active_motion = False
             if need_brake:

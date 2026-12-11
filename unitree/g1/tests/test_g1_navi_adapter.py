@@ -678,6 +678,49 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 5)
         self.assertAlmostEqual(client.vel_calls[-1][0], 0.15)
 
+    def test_mid_submit_fsm_flip_rebases_slew_baseline_to_zero(self):
+        """Deterministic regression test: FSM is valid during _on_message()
+        pre-check, then flips invalid before _apply() runs inside submit();
+        post-submit rebase must clear the committed baseline so recovery ramps
+        from 0.0 -> 0.15 m/s."""
+        client = _FakeLocoClient()
+        fsm_reads = [0]
+        flip_on_read = [None]
+        fsm = {"fsm_id": 500, "ts": time.time()}
+
+        def reading_fsm():
+            fsm_reads[0] += 1
+            if flip_on_read[0] is not None and fsm_reads[0] == flip_on_read[0]:
+                fsm["fsm_id"] = 1
+            return fsm
+
+        servo = _TestableServo(
+            {"dry_run": False},
+            "ubuntu", _FakeExecutor(), client, reading_fsm,
+        )
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "ready",
+        )
+        for seq, vx in enumerate((0.15, 0.30, 0.45, 0.60), start=500):
+            servo._on_message(self._make_cmd(seq, vx=vx, wz=0.0))
+        self.assertAlmostEqual(client.vel_calls[-1][0], 0.60)
+
+        # Next _on_message reads FSM twice: pre-check (valid 500) then _apply() (flips to 1).
+        flip_on_read[0] = fsm_reads[0] + 2
+        stops_before = client.stop_calls
+        servo._on_message(self._make_cmd(504, vx=0.60, wz=0.0))
+        self.assertEqual(len(client.vel_calls), 4)
+        self.assertEqual(client.stop_calls, stops_before + 1)
+        self.assertEqual(servo._info()["last"]["verdict"], "REFUSED")
+
+        # FSM recovers -> next 0.60 m/s command MUST be clamped from zero (0.15 m/s).
+        flip_on_read[0] = None
+        fsm["fsm_id"] = 500
+        servo._on_message(self._make_cmd(505, vx=0.60, wz=0.0))
+        self.assertEqual(len(client.vel_calls), 5)
+        self.assertAlmostEqual(client.vel_calls[-1][0], 0.15)
+
 
 class TestErrorLogThrottling(unittest.TestCase):
     def test_camera_worker_error_throttle_logs_transition_and_samples(self):
