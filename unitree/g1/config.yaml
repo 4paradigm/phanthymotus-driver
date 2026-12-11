@@ -13,6 +13,20 @@ plugins:
     enabled: true
   loco:
     enabled: true
+    # Verified on G1 hardware (25s turn +86.4deg & 1.27m walk, 497.4Hz rt/odommodestate):
+    # BODY RMSE = 0.033 m/s vs WORLD RMSE = 0.277 m/s; wz integral +86.3deg vs IMU +86.4deg.
+    rotate_world_velocity: false
+  loco_servo:
+    enabled: true
+    expected_hz: 10
+    cmd_duration_s: 0.5
+    min_vx: 0.15
+    min_wz: 0.25
+    footprint_half_width: 0.30
+    footprint_source: measured
+    dry_run: true
+    rotate_only: false
+    require_standing: true
   loco_relative_move:
     enabled: true
     # Closed-loop speed caps; requires only the loco_state publisher.
@@ -90,6 +104,18 @@ plugins:
     enabled: true
   camera:
     enabled: true
+    align_depth_to_color: true
+    # Calibrated & verified on G1 D435i (tilted fully back, aligned to color):
+    # RANSAC floor fit (27,594 inliers, std=7.9mm): z=1.284m (tape 1.30m), pitch=+7.99deg, roll=-0.98deg.
+    # Live Navi view check: flat floor cleanly filtered; person at 2.0m clear, 1.5m yellow, 1.0m red.
+    body_mount:
+      x: -0.03
+      y: 0.0
+      z: 1.285
+      pitch_deg: 8.0
+      roll_deg: -1.0
+      yaw_deg: 0.0
+      accuracy_validated: true
   vision_capture:
     enabled: true
     # The existing host bind mount preserves captures across container updates.
