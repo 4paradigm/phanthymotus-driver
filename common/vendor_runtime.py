@@ -99,6 +99,8 @@ class DualDomainROS2:
             self.rclpy.shutdown(context=self.ctx_robot)
         if self.ctx_core is not None and self.rclpy.ok(context=self.ctx_core):
             self.rclpy.shutdown(context=self.ctx_core)
+        for thread in self._threads:
+            thread.join(timeout=1)
 
 
 def jsonable(value: Any) -> Any:
@@ -429,7 +431,6 @@ def run_driver(
     ros2.start_spin()
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
-    start_registration(port, config, driver_id)
     server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
     stopping = threading.Event()
 
@@ -438,12 +439,13 @@ def run_driver(
             return
         stopping.set()
         print(f"[bundle] signal {signum}; stopping", flush=True)
-        bundle.stop_all()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     try:
+        # Agent Core can probe MCP as soon as it receives the registration.
+        start_registration(port, config, driver_id)
         server.serve_forever()
     finally:
         bundle.stop_all()

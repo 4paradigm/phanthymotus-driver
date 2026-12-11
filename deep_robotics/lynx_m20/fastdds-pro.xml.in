@@ -1,0 +1,30 @@
+<dds xmlns="http://www.eprosima.com">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>m20_pro_udp</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList><address>127.0.0.1</address><address>@ROBOT_IPV4@</address></interfaceWhiteList>
+        <sendBufferSize>8388608</sendBufferSize>
+        <receiveBufferSize>8388608</receiveBufferSize>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="m20_pro" is_default_profile="true">
+      <rtps>
+        <defaultUnicastLocatorList>
+          <locator><udpv4><address>127.0.0.1</address></udpv4></locator>
+          <locator><udpv4><address>@ROBOT_IPV4@</address></udpv4></locator>
+        </defaultUnicastLocatorList>
+        <builtin>
+          <metatrafficUnicastLocatorList>
+            <locator><udpv4><address>127.0.0.1</address></udpv4></locator>
+            <locator><udpv4><address>@ROBOT_IPV4@</address></udpv4></locator>
+          </metatrafficUnicastLocatorList>
+          <metatrafficMulticastLocatorList><locator><udpv4><address>239.255.0.1</address></udpv4></locator></metatrafficMulticastLocatorList>
+        </builtin>
+        <userTransports><transport_id>m20_pro_udp</transport_id></userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>
