@@ -148,7 +148,8 @@ class Plugin:
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": "Q5 连续头部角速度控制，接收 wy（俯仰，下为正）和 wz（偏航，左为正）。默认空跑。",
-            "topic_in": [{"format": "control/velocity", "desc": "motus.control/1 六轴 twist"}],
+            "topic_in": [{"format": "control/velocity",
+                          "desc": "motus.control/1 六轴 twist，须携带 Unix 毫秒观测时间戳 obs_stamp_ms"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -227,7 +228,7 @@ class Plugin:
         sink = ControlSink(
             self._descriptor, self._apply, on_watchdog=self._watchdog, on_abort=self._watchdog,
             max_ttl_ms=WATCHDOG_MS, future_tolerance_ms=100, min_stamp_ms=int(time.time() * 1000),
-            require_live_lease=True,
+            require_observation=True, require_live_lease=True,
         )
         sink.rebase([0.0] * 6)
         if not self._dry_run:

@@ -66,15 +66,19 @@ def rig(monkeypatch):
             plugin._interlocks = SimpleNamespace(idle=lambda now: True, poll=lambda now: None, blocking_fault=None)
         return plugin
 
-    def tick(plugin, values=None, *, seq=1, age_ms=0, dt=0.06):
+    def tick(plugin, values=None, *, seq=1, age_ms=0, obs_age_ms=0, dt=0.06):
         clock.mono += dt
         clock.wall += dt
         if values is not None:
-            bridge.inbox.append(json.dumps({
+            now = int(clock.wall * 1000)
+            message = {
                 "schema": "motus.control/1", "mode": "twist", "dof": 6, "values": values,
                 "seq": seq, "ttl_ms": 100, "source": "test",
-                "stamp_ms": int(clock.wall * 1000) - age_ms,
-            }))
+                "stamp_ms": now - age_ms,
+            }
+            if obs_age_ms is not None:
+                message["obs_stamp_ms"] = now - obs_age_ms
+            bridge.inbox.append(json.dumps(message))
         plugin._poll()
 
     return SimpleNamespace(make=make, tick=tick, router=router, joints=joints, robot=robot,
@@ -118,6 +122,28 @@ def test_hardware_uses_both_neck_joints_and_holds_on_zero_and_watchdog(rig):
     assert rig.router.messages[-1]["neck_pitch_joint"] == pytest.approx(rig.joints["neck_pitch_joint"] + 0.0025)
     assert plugin.dispatch("pause", {})["state"] == "paused"
     assert rig.router.owner is None and rig.bridge.configured[-1] == (None, None)
+
+
+@pytest.mark.parametrize(("observation_age", "verdict", "reason"), [
+    (None, "rejected", "obs_stamp_ms"),
+    (head_servo.MAX_OBS_AGE_MS + 1, "dropped", "observation"),
+])
+def test_fresh_command_with_invalid_observation_cannot_move_the_head(rig, observation_age, verdict, reason):
+    plugin = rig.make(False)
+    assert plugin.dispatch("start", {})["ok"]
+    move = [0, 0, 0, 0, 0, 0.1]
+
+    rig.tick(plugin, move, obs_age_ms=observation_age)
+
+    info = plugin.dispatch("info", {})
+    assert info["last_verdict"] == verdict
+    assert reason in info["reason"]
+    assert rig.router.messages == []
+    rig.tick(plugin, move, seq=2)
+    assert len(rig.router.messages) == 1
+    rig.tick(plugin, [0] * 6, seq=3)
+    assert rig.router.messages[-1] == rig.joints
+    assert plugin.dispatch("info", {})["hold_status"] == "sent"
 
 
 def test_start_and_resume_enforce_mpc_and_ownership(rig):
@@ -280,7 +306,8 @@ def test_zero_has_priority_but_must_pass_the_sink(rig, zeros):
         inbox.put(session, json.dumps({
             "schema": "motus.control/1", "mode": "twist", "dof": 6,
             "source": "test", "seq": seq, "ttl_ms": 200,
-            "stamp_ms": int(rig.clock.wall * 1000) - age_ms, "values": values,
+            "stamp_ms": int(rig.clock.wall * 1000) - age_ms,
+            "obs_stamp_ms": int(rig.clock.wall * 1000), "values": values,
         }))
 
     move = [0, 0, 0, 0, 0, 0.1]
