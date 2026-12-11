@@ -553,6 +553,8 @@ class T800DeviceBundle:
     def _action_touches_head(tool_name: str, action: str, args: dict) -> bool:
         if tool_name == "head":
             return action in ("nod", "shake", "look", "rotate_to", "reset")
+        if tool_name == "dance":
+            return action == "play"
         if tool_name == "gesture":
             return action in ("play", "sequence")
         if tool_name == "motion_recorder":
@@ -611,14 +613,17 @@ class T800DeviceBundle:
 
     def _head_motion_problem(self) -> str:
         instances = getattr(self, "_head_instances", {})
-        for key in ("head", "gesture", "motion_recorder"):
+        for key in ("head", "dance", "gesture", "motion_recorder"):
             plugin = instances.get(key)
-            if plugin is not None and callable(getattr(plugin, "motion_active", None)):
-                if plugin.motion_active():
-                    return (
-                        f"{key} is currently active; stop {key} before "
-                        "starting/resuming head_servo"
-                    )
+            if (
+                plugin is not None
+                and callable(getattr(plugin, "motion_active", None))
+                and plugin.motion_active()
+            ):
+                return (
+                    f"{key} is currently active; stop {key} before "
+                    "starting/resuming head_servo"
+                )
         joint_plan = instances.get("joint_plan")
         if joint_plan is not None and callable(getattr(joint_plan, "head_status", None)):
             owner = (joint_plan.head_status() or {}).get("owner")

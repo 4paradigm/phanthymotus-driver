@@ -1193,6 +1193,165 @@ def test_head_servo_arbitration_blocks_on_real_joint_override_and_bridge_streams
         servo.stop()
 
 
+def test_head_servo_arbitration_blocks_dance_in_both_directions(monkeypatch):
+    """Regression: whole-body dance and head_servo must arbitrate head ownership both ways."""
+    rclpy_mod = types.ModuleType("rclpy")
+    rclpy_mod.__path__ = []
+    exec_mod = types.ModuleType("rclpy.executors")
+    ctx_mod = types.ModuleType("rclpy.context")
+    ctx_mod.Context = object
+    node_mod = types.ModuleType("rclpy.node")
+    node_mod.Node = object
+    qos_mod = types.ModuleType("rclpy.qos")
+    qos_mod.QoSProfile = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    qos_mod.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1, RELIABLE=2)
+    qos_mod.HistoryPolicy = types.SimpleNamespace(KEEP_LAST=1)
+    qos_mod.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
+    rclpy_mod.executors = exec_mod
+    rclpy_mod.context = ctx_mod
+    rclpy_mod.node = node_mod
+    rclpy_mod.qos = qos_mod
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.context", ctx_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.node", node_mod)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", qos_mod)
+
+    std_pkg = types.ModuleType("std_msgs")
+    std_pkg.__path__ = []
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = object
+    std_msg.UInt8MultiArray = object
+    std_pkg.msg = std_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    sys.modules.pop("main", None)
+    MAIN = importlib.import_module("main")
+    sys.modules.pop("device", None)
+    DEVICE = importlib.import_module("device")
+
+    class FakeMotionState:
+        def __init__(self, current="dance", available=None):
+            self.current = current
+            self.available = list(available or ["pd_stand", "dance", "lower_body_balance"])
+
+        def current_motion(self):
+            return self.current, list(self.available)
+
+    class FakeMotionMode:
+        def __init__(self, state):
+            self._state = state
+            self._last_confirmed_mode = None
+            self._config = {"control": {"mode_transition_timeout_sec": 5.0}}
+            self.requests = []
+            self.dispatches = []
+            self.reject_next = False
+
+        def dispatch(self, action, args):
+            self.dispatches.append((action, dict(args)))
+            if action == "stand":
+                self._state.current = "pd_stand"
+                self._last_confirmed_mode = "stand"
+                return {"state": "completed", "action": "stand", "current": "pd_stand"}
+            return {"state": "rejected", "error": f"unsupported {action}"}
+
+        def request_target(self, target, args, *, expected_actions=None):
+            self.requests.append((target, dict(args), expected_actions))
+            if self.reject_next:
+                self.reject_next = False
+                return {"state": "rejected", "error": "no available transition", "current": self._state.current}
+            if not args.get("wait", True):
+                return {"state": "requested", "target": target, "current": self._state.current}
+            self._state.current = target
+            return {"state": "completed", "target": target, "current": target}
+
+    motion_state = FakeMotionState(current="dance")
+    motion_mode = FakeMotionMode(motion_state)
+    dance_plugin = DEVICE.DancePlugin(motion_mode, motion_state)
+
+    bundle = object.__new__(MAIN.T800DeviceBundle)
+    bundle._motion_events = None
+    bundle._motion_interrupt_group = None
+    bundle._head_command_lock = threading.RLock()
+
+    servo = HS.HeadServoPlugin(
+        {"dry_run": True},
+        "ubuntu",
+        ros2=types.SimpleNamespace(),
+        state=FakeState(),
+        conflict=bundle._head_motion_problem,
+    )
+    monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
+
+    bundle._head_servo = servo
+    bundle._head_instances = {"dance": dance_plugin}
+    bundle._active_plugins = [dance_plugin, servo]
+
+    try:
+        # 1) Active firmware dance state blocks head_servo.start.
+        assert dance_plugin.motion_active() is True
+        blocked_start = bundle.dispatch("head_servo", {"action": "start"})
+        assert blocked_start["state"] == "error"
+        assert "dance" in blocked_start["error"]
+        assert not servo.reserves_head()
+
+        # 2) Once dance finishes, head_servo starts and blocks dance.play.
+        motion_state.current = "lower_body_balance"
+        assert dance_plugin.motion_active() is False
+        started = bundle.dispatch("head_servo", {"action": "start"})
+        assert started["state"] == "running"
+        assert servo.reserves_head()
+
+        denied_play = bundle.dispatch("dance", {"action": "play", "name": "dance"})
+        assert denied_play["state"] == "error"
+        assert denied_play["owner"] == "head_servo"
+        assert motion_mode.requests == []
+
+        # Read-only and stop_dance actions remain allowed while head_servo runs.
+        assert bundle.dispatch("dance", {"action": "status"})["state"] == "idle"
+        assert bundle.dispatch("dance", {"action": "list"})["state"] == "ready"
+        assert bundle.dispatch("dance", {"action": "stop_dance"})["state"] == "completed"
+
+        # 3) Pause head_servo, launch async dance.play(wait=False): even before firmware
+        #    reports current="dance", dance.motion_active() must remain True and block resume.
+        assert bundle.dispatch("head_servo", {"action": "pause"})["state"] == "paused"
+        assert not servo.reserves_head()
+        motion_state.current = "pd_stand"
+        req = bundle.dispatch("dance", {"action": "play", "name": "dance", "wait": False})
+        assert req["state"] == "requested"
+        assert dance_plugin.motion_active() is True
+
+        blocked_resume = bundle.dispatch("head_servo", {"action": "resume"})
+        assert blocked_resume["state"] == "error"
+        assert "dance" in blocked_resume["error"]
+
+        # Firmware enters dance then exits back to lower_body_balance -> settling clears.
+        motion_state.current = "dance"
+        assert dance_plugin.motion_active() is True
+        motion_state.current = "lower_body_balance"
+        assert dance_plugin.motion_active() is False
+
+        # Rejected dance.play must not falsely latch motion_active().
+        motion_state.current = "pd_stand"
+        motion_mode.reject_next = True
+        rejected_play = bundle.dispatch("dance", {"action": "play", "name": "dance", "wait": False})
+        assert rejected_play["state"] == "rejected"
+        assert dance_plugin.motion_active() is False
+
+        # Async dance cleared explicitly by stop_dance also allows head_servo.resume.
+        assert bundle.dispatch("dance", {"action": "play", "name": "dance", "wait": False})["state"] == "requested"
+        assert dance_plugin.motion_active() is True
+        assert bundle.dispatch("dance", {"action": "stop_dance"})["state"] == "completed"
+        assert dance_plugin.motion_active() is False
+
+        resumed = bundle.dispatch("head_servo", {"action": "resume"})
+        assert resumed["state"] == "running"
+    finally:
+        servo.stop()
+
+
 def test_driver_metadata_config_and_dockerfile_include_head_servo():
     assert "name: head_servo" in (DRIVER / "driver.yaml").read_text(encoding="utf-8")
     assert "head_servo:" in (DRIVER / "config.yaml").read_text(encoding="utf-8")

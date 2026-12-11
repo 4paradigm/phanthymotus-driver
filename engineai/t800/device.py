@@ -3422,6 +3422,37 @@ class DancePlugin:
     def __init__(self, motion_mode: SafeMotionModePlugin, state: StatePlugin):
         self._motion_mode = motion_mode
         self._state = state
+        self._lock = threading.RLock()
+        self._active_calls = 0
+        self._pending_until = 0.0
+        self._saw_dance_after_request = False
+
+    @staticmethod
+    def _is_dance_state(current: str) -> bool:
+        lowered = str(current or "").strip().lower()
+        return bool(lowered) and (
+            "dance" in lowered or _motion_mode_action(lowered) == "dance"
+        )
+
+    def motion_active(self) -> bool:
+        """Return True while dance is running, transitioning, or settling."""
+        with self._lock:
+            if self._active_calls > 0:
+                return True
+        current, _ = self._state.current_motion()
+        in_dance = self._is_dance_state(current)
+        with self._lock:
+            if in_dance:
+                if self._pending_until > 0.0:
+                    self._saw_dance_after_request = True
+                return True
+            if self._pending_until > 0.0:
+                if self._saw_dance_after_request or time.monotonic() >= self._pending_until:
+                    self._pending_until = 0.0
+                    self._saw_dance_after_request = False
+                    return False
+                return True
+            return False
 
     def get_tool(self) -> dict:
         return {
@@ -3469,20 +3500,59 @@ class DancePlugin:
             return {"state": "idle"}
         if action == "play":
             target = str(args.get("name", "dance"))
-            current_action = _safe_motion_mode_action(current, available, self._motion_mode._last_confirmed_mode)
-            steps: list[dict] = []
-            if current_action != "stand":
-                stand = self._motion_mode.dispatch("stand", dict(args))
-                steps.append(stand)
-                if stand.get("state") != "completed":
-                    return {**stand, "dance_target": target, "steps": steps}
-            dance = self._motion_mode.request_target(target, dict(args), expected_actions={"dance"})
-            steps.append(dance)
-            return {**dance, "steps": steps}
+            with self._lock:
+                self._active_calls += 1
+            try:
+                current_action = _safe_motion_mode_action(
+                    current, available, self._motion_mode._last_confirmed_mode
+                )
+                steps: list[dict] = []
+                if current_action != "stand":
+                    stand = self._motion_mode.dispatch("stand", dict(args))
+                    steps.append(stand)
+                    if stand.get("state") != "completed":
+                        return {**stand, "dance_target": target, "steps": steps}
+                dance = self._motion_mode.request_target(
+                    target, dict(args), expected_actions={"dance"}
+                )
+                steps.append(dance)
+                if dance.get("state") in ("requested", "timeout"):
+                    cfg = getattr(self._motion_mode, "_config", None) or {}
+                    default_timeout = cfg.get("control", {}).get(
+                        "mode_transition_timeout_sec", 5.0
+                    )
+                    raw_timeout = args.get("timeout_sec")
+                    try:
+                        timeout = float(default_timeout if raw_timeout is None else raw_timeout)
+                    except (TypeError, ValueError):
+                        timeout = 5.0
+                    settle_sec = max(1.0, min(timeout, 30.0)) if math.isfinite(timeout) else 5.0
+                    with self._lock:
+                        self._pending_until = time.monotonic() + settle_sec
+                        self._saw_dance_after_request = False
+                elif dance.get("state") == "completed":
+                    with self._lock:
+                        self._pending_until = 0.0
+                        self._saw_dance_after_request = False
+                return {**dance, "steps": steps}
+            finally:
+                with self._lock:
+                    self._active_calls = max(0, self._active_calls - 1)
         if action == "stop_dance":
             forwarded = dict(args)
             forwarded.pop("target", None)
-            return self._motion_mode.dispatch("stand", forwarded)
+            with self._lock:
+                self._active_calls += 1
+            try:
+                result = self._motion_mode.dispatch("stand", forwarded)
+                if isinstance(result, dict) and result.get("state") == "completed":
+                    with self._lock:
+                        self._pending_until = 0.0
+                        self._saw_dance_after_request = False
+                return result
+            finally:
+                with self._lock:
+                    self._active_calls = max(0, self._active_calls - 1)
         return {"error": f"unknown dance action: {action}"}
 
 
