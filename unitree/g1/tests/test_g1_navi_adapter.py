@@ -495,6 +495,35 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertIsNone(servo._sub_node)
         self.assertEqual(servo._info()["state"], "idle")
 
+    def test_zero_command_stops_immediately_without_slew_clamp(self):
+        """Regression test: after high nonzero vx (0.6 m/s), a single valid
+        zero twist command must bypass max_delta_per_step and call StopMove()
+        immediately without issuing another SetVelocity()."""
+        client = _FakeLocoClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": False},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+        self.assertTrue(servo._descriptor.zero_immediate)
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "running",
+        )
+
+        # Ramp up to full vx=0.6 m/s in 4 valid steps (0.15 -> 0.30 -> 0.45 -> 0.60)
+        for seq, vx in enumerate((0.15, 0.30, 0.45, 0.60), start=1):
+            servo._on_message(self._make_cmd(seq, vx=vx, wz=0.0))
+        self.assertEqual(len(client.vel_calls), 4)
+        self.assertAlmostEqual(client.vel_calls[-1][0], 0.60)
+
+        # One valid zero command must stop immediately (no ramped SetVelocity(0.45, ...))
+        stops_before = client.stop_calls
+        servo._on_message(self._make_cmd(5, vx=0.0, wz=0.0))
+        self.assertEqual(len(client.vel_calls), 4)
+        self.assertEqual(client.stop_calls, stops_before + 1)
+        self.assertEqual(servo._info()["last_twist"], [0.0, 0.0, 0.0])
+
     def test_base_arbitration_blocks_start_and_resume_when_loco_busy(self):
         client = _FakeLocoClient()
         base_state = {"available": False, "reason": "底盘正在执行显式移动（move）"}

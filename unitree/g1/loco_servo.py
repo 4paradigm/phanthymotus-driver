@@ -89,6 +89,9 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
                 0.0, 0.0, 0.0,
                 min(DEFAULT_MIN_WZ_MOVING, float(min_wz)),
             ],
+            # Explicit zero on any velocity axis must bypass max_delta_per_step
+            # slew clamping so a single stop command brakes immediately.
+            "zero_immediate": True,
         },
         "footprint": {
             "shape": "box",
@@ -328,6 +331,7 @@ class G1LocoServoPlugin:
         if need_stop:
             # Switching live -> dry_run while running should actively brake first.
             self._hold(force_live=True)
+            self._rebase_zero()
         return changed
 
     def _status_summary(self) -> dict:
@@ -416,6 +420,7 @@ class G1LocoServoPlugin:
                 apply=self._apply,
                 on_watchdog=self._on_watchdog,
                 on_abort=self._on_abort,
+                hold_on_command_expiry=True,
             )
             try:
                 self._open(topic)
@@ -463,6 +468,7 @@ class G1LocoServoPlugin:
                 self._epoch += 1
         if halted:
             self._hold()
+            self._rebase_zero()
         self._publish_state()
         return {
             **self._status_summary(),
@@ -570,6 +576,7 @@ class G1LocoServoPlugin:
         except (ValueError, TypeError):
             return
         outcome = sink.submit(command)
+        need_rebase = False
         with self._lock:
             self._last_command = {
                 "verdict": str(getattr(outcome.verdict, "name", outcome.verdict)),
@@ -578,6 +585,10 @@ class G1LocoServoPlugin:
             }
             if not outcome.applied:
                 self._refused += 1
+            elif self._fsm_problem and not self._dry_run:
+                need_rebase = True
+        if need_rebase:
+            self._rebase_zero()
 
     def _tick(self):
         with self._lock:
@@ -586,11 +597,23 @@ class G1LocoServoPlugin:
             sink.tick()
         self._publish_state()
 
+    def _rebase_zero(self):
+        """Reset ControlSink slew baseline to zero after a confirmed hold (outside submit)."""
+        with self._lock:
+            sink = self._sink
+        if sink is not None:
+            try:
+                sink.rebase((0.0,) * 6)
+            except Exception:
+                pass
+
     def _on_watchdog(self):
         self._hold()
+        self._rebase_zero()
 
     def _on_abort(self, _reason: str = ""):
         self._hold()
+        self._rebase_zero()
 
     # ── FSM admission & serialized SDK dispatch ──────────────────────────────
 
