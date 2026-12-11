@@ -349,6 +349,14 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertGreaterEqual(raw["limits"]["max_delta_per_step"][5], 0.30)
         self.assertEqual(desc.dof, 6)
 
+        # Verify SI acceleration / expected_hz derivation (when deadband floor is below accel/hz)
+        raw_5hz = loco_servo.build_descriptor(expected_hz=5.0, min_vx=0.05, min_wz=0.05)
+        raw_10hz = loco_servo.build_descriptor(expected_hz=10.0, min_vx=0.05, min_wz=0.05)
+        self.assertAlmostEqual(raw_5hz["limits"]["max_delta_per_step"][0], loco_servo.VX_ACCEL_MPS2 / 5.0)
+        self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][0], loco_servo.VX_ACCEL_MPS2 / 10.0)
+        self.assertAlmostEqual(raw_5hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 5.0)
+        self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 10.0)
+
     def test_dry_run_default_and_live_safety_gates(self):
         client = _FakeLocoClient()
         fsm = {"fsm_id": 500, "ts": time.time()}
@@ -610,6 +618,34 @@ class TestG1LocoServo(unittest.TestCase):
         base_state["available"] = True
         res4 = servo.dispatch("resume", {})
         self.assertEqual(res4["state"], "running")
+
+    def test_watchdog_recovery_announces_resume_once(self):
+        """Regression test: after a watchdog hold, the first subsequent live
+        velocity command must emit a one-time unthrottled resume announcement."""
+        import contextlib
+        import io
+
+        client = _FakeLocoClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": False},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "ready",
+        )
+        servo._on_message(self._make_cmd(300, vx=0.15, wz=0.0))
+        servo._on_watchdog()
+        self.assertTrue(servo._watchdog_held)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            servo._on_message(self._make_cmd(301, vx=0.15, wz=0.0))
+            servo._on_message(self._make_cmd(302, vx=0.15, wz=0.0))
+        out = buf.getvalue()
+        self.assertFalse(servo._watchdog_held)
+        self.assertEqual(out.count("resuming live motion after watchdog/abort hold"), 1)
 
 
 class TestErrorLogThrottling(unittest.TestCase):

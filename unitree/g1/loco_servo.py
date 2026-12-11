@@ -43,9 +43,11 @@ FOOTPRINT_HALF_WIDTH_M = 0.27
 FOOTPRINT_HALF_LENGTH_M = 0.12
 FOOTPRINT_HEIGHT_M = 1.32
 
-VX_ACCEL = 0.15
-VY_ACCEL = 0.10
-WZ_ACCEL = 0.25
+# SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
+# build_descriptor() to obtain per-step deltas (floored at standstill deadband).
+VX_ACCEL_MPS2 = 1.5
+VY_ACCEL_MPS2 = 1.0
+WZ_ACCEL_RADPS2 = 2.5
 PINNED_ACCEL = 1e-6
 
 DEFAULT_MIN_VX = 0.15
@@ -56,9 +58,10 @@ DEFAULT_MIN_VY_MOVING = 0.10
 DEFAULT_MIN_WZ_MOVING = 0.10
 
 
-def _step_limit(accel: float, floor: float) -> float:
-    """Never clamp a step finer than the standstill deadband (avoids dead-time lurch)."""
-    return max(float(accel), float(floor))
+def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
+    """Convert SI acceleration to per-step delta at expected_hz, floored at deadband."""
+    per_step = float(accel_per_s2) / float(expected_hz)
+    return max(per_step, float(floor))
 
 
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
@@ -67,6 +70,8 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
                      footprint_half_width: float = FOOTPRINT_HALF_WIDTH_M,
                      footprint_source: str = "measured") -> dict:
     """Authoritative motus.control/1 descriptor for Unitree G1 base twist."""
+    if not math.isfinite(expected_hz) or expected_hz <= 0.0:
+        raise ValueError(f"expected_hz must be positive, got {expected_hz}")
     return {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -77,10 +82,10 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ, *,
             "lower": [-0.5, -0.3, 0.0, 0.0, 0.0, -1.0],
             "upper": [0.6, 0.3, 0.0, 0.0, 0.0, 1.0],
             "max_delta_per_step": [
-                _step_limit(VX_ACCEL, min_vx),
-                _step_limit(VY_ACCEL, DEFAULT_MIN_VY),
+                _step_limit(VX_ACCEL_MPS2, expected_hz, min_vx),
+                _step_limit(VY_ACCEL_MPS2, expected_hz, DEFAULT_MIN_VY),
                 PINNED_ACCEL, PINNED_ACCEL, PINNED_ACCEL,
-                _step_limit(WZ_ACCEL, min_wz),
+                _step_limit(WZ_ACCEL_RADPS2, expected_hz, min_wz),
             ],
             "min_magnitude": [float(min_vx), DEFAULT_MIN_VY, 0.0, 0.0, 0.0, float(min_wz)],
             "min_magnitude_moving": [
@@ -184,6 +189,7 @@ class G1LocoServoPlugin:
         self._last_command: dict | None = None
         self._last_twist: tuple[float, float, float] | None = None
         self._active_motion = False
+        self._watchdog_held = False
         self._sdk_err_streak = 0
         self._stop_err_streak = 0
         self._fsm_problem = ""
@@ -457,6 +463,7 @@ class G1LocoServoPlugin:
             self._epoch += 1
             self._input_topic = topic
             self._paused = False
+            self._watchdog_held = False
             self._sink = ControlSink(
                 self._descriptor,
                 apply=self._apply,
@@ -532,6 +539,7 @@ class G1LocoServoPlugin:
                 return {"state": "idle"}
             self._running = False
             self._paused = False
+            self._watchdog_held = False
             self._epoch += 1
             self._sink = None
             node, ticker = self._sub_node, self._ticker
@@ -659,10 +667,14 @@ class G1LocoServoPlugin:
                 pass
 
     def _on_watchdog(self):
+        with self._lock:
+            self._watchdog_held = True
         self._hold()
         self._rebase_zero()
 
     def _on_abort(self, _reason: str = ""):
+        with self._lock:
+            self._watchdog_held = True
         self._hold()
         self._rebase_zero()
 
@@ -723,9 +735,21 @@ class G1LocoServoPlugin:
 
         with self._sdk_lock:
             # Re-verify epoch inside SDK lock so a stale Move can never run after StopMove.
+            resuming_from_hold = False
             with self._lock:
                 if self._shutdown or not self._running or self._paused or self._epoch != epoch or self._dry_run:
                     return
+                if self._watchdog_held and not (abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) <= 1e-6):
+                    self._watchdog_held = False
+                    resuming_from_hold = True
+            if resuming_from_hold:
+                # Continuous-control contract: announce recovery from a watchdog/abort hold
+                # before the first subsequent live velocity command moves the chassis.
+                print(
+                    f"[loco_servo] resuming live motion after watchdog/abort hold "
+                    f"(vx={vx:+.2f}, vy={vy:+.2f}, wz={wz:+.2f})",
+                    flush=True,
+                )
             try:
                 if abs(vx) <= 1e-6 and abs(vy) <= 1e-6 and abs(wz) <= 1e-6:
                     ret = self._client.StopMove()
