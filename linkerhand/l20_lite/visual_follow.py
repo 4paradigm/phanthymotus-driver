@@ -6,7 +6,7 @@ from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT
 from modbus_device import L20LiteConnection, confirm_motion_ok
 from pose2d_flexions import HAND_SLICES, pose2d_flexions
-PREFIX = "hand-imitate"; logger = logging.getLogger("linkerhand.l20_lite.hand_imitate")
+PREFIX = "hand_imitate"; logger = logging.getLogger("linkerhand.l20_lite.hand_imitate")
 POSE_INPUT_CONTRACT = {"id": "motus.pose2d.timestamped/1", "format": "sensor/pose2d", "required": ["persons", "timestamp"], "timestamp": "finite positive Unix capture seconds; same host clock", "hands": "59 keypoints: body17, left21, right21; a visible bound hand gates motion, not energizing", "visibility": "checked per frame; invisible hand means no position command", "validation": "recent timestamped sample required before energizing; no receive-time fallback"}
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
@@ -125,7 +125,7 @@ class VisualFollowPlugin:
             {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认为 true 才可运动；点 start(execute) 或 resume 时需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
-        schema["properties"]["action"].update({"title": "hand-imitate", "enum": ["execute", "pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "start"), ("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
+        schema["properties"]["action"].update({"title": "hand_imitate", "enum": ["execute", "pause", "resume", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "start"), ("pause", "pause"), ("resume", "resume"), ("stop", "stop"), ("info", "info"), ("config", "config"))]})
         schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [True, False], "description": "确认为 true 才可运动；点 start(execute) 或 resume 时需要"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：订阅带时间戳的 pose2d 骨架（pose 需开 hands），计算五指弯曲量，按已标定姿态映射到 L20 Lite 关节；确认后运动，丢失数据自动松手。",

@@ -76,7 +76,7 @@ def test_pose2d_visibility_channel_uses_mean_threshold():
     for point in points: point[2] = 0.0
     assert pose2d_flexions(body + points + points, "right") == {}
 def test_schema_declares_pose2d_stream_and_single_motion_gate():
-    tool = make_plugin().get_tool(); assert tool["name"] == "hand-imitate" and tool["type"] == "actuator"; assert tool["topic_in"][0]["format"] == "sensor/pose2d"; assert tool["inputSchema"]["x-is-dangerous"] is True; assert tool["multiInstance"] is True
+    tool = make_plugin().get_tool(); assert tool["name"] == "hand_imitate" and tool["type"] == "actuator"; assert tool["topic_in"][0]["format"] == "sensor/pose2d"; assert tool["inputSchema"]["x-is-dangerous"] is True; assert tool["multiInstance"] is True
     assert tool["configSchema"]["properties"]["bound_side"]["scope"] == "instance"; enum = tool["inputSchema"]["properties"]["action"]["enum"]; assert {"stop", "pause", "resume", "info", "config"} <= set(enum)
     assert enum[0] == "execute" and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; options = [a for a in enum if a not in {"start", "stop", "info", "config"}]
     titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}; assert [titles[a] for a in options] == ["start", "pause", "resume"]; assert "start" not in enum and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [True, False]; assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
@@ -258,7 +258,7 @@ def test_primary_hand_preempts_servo_and_blocks_restart_until_completion(monkeyp
 def test_real_gesture_preempts_and_excludes_primary_hand(monkeypatch):
     import modbus_device as md
     from common.vendor_runtime import load_config
-    cfg = load_config(str(WORK / "main.py")); plugins = md.build_plugins(cfg, "", None); hand, gesture, plugin = [next(p for p in plugins if p.PREFIX == name) for name in ("hand", "hand_gesture", "hand-imitate")]
+    cfg = load_config(str(WORK / "main.py")); plugins = md.build_plugins(cfg, "", None); hand, gesture, plugin = [next(p for p in plugins if p.PREFIX == name) for name in ("hand", "hand_gesture", "hand_imitate")]
     monkeypatch.setattr(hand, "_discover", lambda: {"right": "/dev/fake"}); running(plugin); monkeypatch.setattr(gesture, "_prepare", lambda *args: {}); monkeypatch.setattr(threading.Thread, "start", lambda self: None)
     assert gesture.dispatch("ok_gesture", {"confirm_motion": True})["state"] == "running"; assert plugin._streams["card"]["paused"] and plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"
     with pytest.raises(RuntimeError): hand.dispatch("open", {"confirm_motion": True})
