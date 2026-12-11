@@ -298,6 +298,7 @@ class Plugin:
     def __init__(self, plugin_config, namespace, executor, client):
         if not _NUMPY_OK:
             self._available = False
+            self._binding = None
             return
         self._available = True
         self._client = client
@@ -359,6 +360,7 @@ class Plugin:
         self._seq = 0
         self._generation = 0
         self._operator = None
+        self._binding = None
         self._closed = threading.Event()
         self._watchdog_held = False
         self._escalated = False
@@ -506,18 +508,26 @@ class Plugin:
         return raw, parse_descriptor(raw)
 
     def get_tool(self):
+        usage_guide = {"type": "string", "title": "使用说明（固定，无需配置）",
+                       "enum": ["无需配置"], "default": "无需配置",
+                       "scope": "instance"}
+        command_topic = (self._binding or {}).get("command_topic", COMMAND_TOPIC)
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
             "description": "Q5 双臂遥操（当前仅 shadow）：PICO 输入帧经相对映射+逆解计算双臂目标，先 start，再 calibrate 确认基准，之后逐帧 submit_frame。只计算、不向 Q5 下发任何运动命令；live 路径在真机 latency/stop 标定完成前结构性不可用。",
+            "configSchema": {"type": "object", "additionalProperties": False,
+                             "properties": {"usage_guide": usage_guide}},
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
                     "action": {"type": "string", "enum": [
                         "start", "calibrate", "submit_frame", "stop", "info"]},
+                    "input_topic": {"type": "string"},
                     "frame": {"type": "object", "description": "PICO 输入帧：head_reference/left/right，各含 tracked、position、orientation_xyzw"},
                 },
+                "x-resource": ["arm_l", "arm_r"],
                 "x-action-params": {
-                    "start": {"params": []},
+                    "start": {"params": ["input_topic"]},
                     "calibrate": {"params": ["frame"]},
                     "submit_frame": {"params": ["frame"]},
                     "stop": {"params": []},
@@ -527,7 +537,7 @@ class Plugin:
             # Canvas needs the same port metadata G1 advertises: without it the
             # PICO output port and this card's command input cannot be wired.
             "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT,
-                          "topic": COMMAND_TOPIC}],
+                          "topic": command_topic}],
             "topic_out": [{"port_id": "state", "format": FEEDBACK_FORMAT,
                            "topic": STATE_TOPIC}],
         }
@@ -721,9 +731,11 @@ class Plugin:
         return {"ok": True, "state": "ready" if self._started else "idle",
                 "mode": self._mode, "started": self._started}
 
-    def begin_session(self):
+    def begin_session(self, args=None):
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
+        args = args or {}
+        input_topic = args.get("input_topic") or COMMAND_TOPIC
         with self._lock:
             old_calib = self._calib_thread
             # 使旧 worker 的这一代失效；即使它还在厂商准备中，也不能再写
@@ -760,6 +772,8 @@ class Plugin:
             self._operator = f"op-{uuid.uuid4().hex}"
             self._closed.clear()
             self._generation += 1
+            self._binding = {"command_topic": input_topic,
+                             "feedback_topic": STATE_TOPIC}
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
@@ -998,6 +1012,7 @@ class Plugin:
             "sink_counters": (dict(self._sink.counters)
                                if self._sink is not None else {}),
             "router": self._router.status() if self._available else None,
+            "binding": self._binding,
             **{k: self.get_tool()[k] for k in ("topic_in", "topic_out")},
         }
 
@@ -1016,6 +1031,7 @@ class Plugin:
             self._generation += 1
             self._closed.set()
             self._operator = None
+            self._binding = None
             if getattr(self.executor, "record_sink", None) is not None:
                 self.executor.record_sink = None
             self.trajectory.stop()
@@ -1040,7 +1056,7 @@ class Plugin:
     def dispatch(self, action, args):
         try:
             if action == "start":
-                return self.begin_session()
+                return self.begin_session(args)
             if action == "calibrate":
                 return self.calibrate(args.get("frame"))
             if action == "submit_frame":

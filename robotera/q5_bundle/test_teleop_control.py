@@ -935,6 +935,25 @@ def t_tool_exposes_teleop_ports():
     info = plugin.info()
     assert info["topic_in"] == tool["topic_in"]
     assert info["topic_out"] == tool["topic_out"]
+    # 与 G1 对齐的外壳：固定说明页 + 双臂资源 + input_topic 绑定字段
+    guide = tool["configSchema"]["properties"]["usage_guide"]
+    assert guide["default"] == "无需配置" and guide["scope"] == "instance"
+    schema = tool["inputSchema"]
+    assert schema["x-resource"] == ["arm_l", "arm_r"]
+    assert "input_topic" in schema["properties"]
+    assert schema["x-action-params"]["start"]["params"] == ["input_topic"]
+
+
+def t_start_binding_input_topic():
+    plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
+    plugin.dispatch("start", {"input_topic": "/custom/cmd"})
+    assert plugin._binding["command_topic"] == "/custom/cmd"
+    info = plugin.info()
+    assert info["binding"]["command_topic"] == "/custom/cmd"
+    assert info["topic_in"][0]["topic"] == "/custom/cmd"
+    plugin.stop()
+    assert plugin._binding is None
+    assert plugin.get_tool()["topic_in"][0]["topic"] == "/teleop/command"
 
 
 def t_shadow_descriptor_no_completion():
@@ -1286,6 +1305,7 @@ CASES = [
     ("live 模式单独开启 fail-closed", t_live_mode_alone_rejected),
     ("旧校准 worker 不能标新会话 ready", t_stale_calibration_cannot_mark_new_session_ready),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
+    ("start 按 input_topic 建立话题绑定", t_start_binding_input_topic),
 ]
 
 for name, fn in CASES:
