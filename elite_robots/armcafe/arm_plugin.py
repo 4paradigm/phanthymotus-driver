@@ -712,19 +712,19 @@ class ArmPlugin:
             thread = self._freedrive_thread
             lease = self._freedrive_lease
             default_name = self._freedrive_name
-            self._freedrive_active = False
-            self._freedrive_cancel = None
-            self._freedrive_thread = None
-            self._freedrive_lease = None
         if cancel_ev is not None:
             cancel_ev.set()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        try:
-            self.client.stop_freedrive()
-        finally:
-            if lease is not None:
-                self.ownership.release(lease)
+        # Keep active state and ownership lease intact until controller confirms freedrive ended.
+        self.client.stop_freedrive()
+        with self._lock:
+            self._freedrive_active = False
+            self._freedrive_cancel = None
+            self._freedrive_thread = None
+            self._freedrive_lease = None
+        if lease is not None:
+            self.ownership.release(lease)
         if not active:
             return {"state": "idle", "saved": False}
         name = self._validate_traj_name(args.get("trajectory_name") or default_name)

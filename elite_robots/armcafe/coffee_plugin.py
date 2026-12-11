@@ -74,13 +74,46 @@ class CoffeePlugin:
         }
 
     def is_machine_busy(self) -> tuple[bool, str]:
-        """Return (busy, reason) for cross-channel arm safety gating."""
+        """Return (busy, reason) for cross-channel arm safety gating.
+
+        When coffee credentials are configured, performs a fresh cloud isBusy
+        check and fails closed unless the machine explicitly reports idle (200).
+        """
         with self._lock:
             if self._active_order is not None:
                 code = self._active_order.get("order_code") or self._active_order.get("action_id") or "active"
                 return True, f"active coffee order {code} in progress"
-            if self._last_busy.get("busy") or self._last_busy.get("status") == 423:
-                return True, f"coffee machine reports isBusy={self._last_busy.get('status', 423)}"
+            last_busy = dict(self._last_busy)
+        if self.client.configured:
+            try:
+                busy = self.client.is_busy()
+            except Exception as exc:
+                err_state = {
+                    "status": 500,
+                    "status_label": BUSY_STATUS_DESCRIPTIONS.get(500, "error"),
+                    "busy": False,
+                    "idle": False,
+                    "online": False,
+                    "unknown": True,
+                    "message": str(exc),
+                }
+                with self._lock:
+                    self._last_busy = err_state
+                return True, f"coffee machine status unknown (isBusy check failed: {exc})"
+            with self._lock:
+                self._last_busy = busy
+            if busy.get("busy") or busy.get("status") == 423:
+                return True, f"coffee machine reports isBusy={busy.get('status', 423)}"
+            if not busy.get("idle") or busy.get("status") != 200:
+                return True, (
+                    f"coffee machine not confirmed idle: "
+                    f"status={busy.get('status')} ({busy.get('status_label', 'unknown')})"
+                )
+            return False, ""
+        if last_busy.get("busy") or last_busy.get("status") == 423:
+            return True, f"coffee machine reports isBusy={last_busy.get('status', 423)}"
+        if last_busy.get("unknown") or last_busy.get("status") == 500:
+            return True, f"coffee machine status unknown (status={last_busy.get('status')})"
         return False, ""
 
     def get_tools(self) -> list[dict[str, Any]]:
@@ -342,6 +375,7 @@ class CoffeePlugin:
                         "busy": False,
                         "idle": False,
                         "online": False,
+                        "unknown": True,
                         "message": str(exc),
                     }
         payload = self._state_payload()

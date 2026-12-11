@@ -1137,3 +1137,96 @@ def test_sensitive_fields_redacted_in_mcp_responses():
     finally:
         arm.stop()
         coffee.stop()
+
+
+def test_stop_freedrive_failure_retains_lease_and_blocks_motion(tmp_path):
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    cfg = {
+        "arm": {
+            "controller_ip": "192.168.1.200",
+            "teach_data_dir": str(tmp_path),
+            "freedrive_sample_hz": 50.0,
+        }
+    }
+    ownership = ArmOwnership()
+    arm_client = ArmClient(cfg, sdk=sdk)
+    arm = ArmPlugin(cfg, client=arm_client, ownership=ownership, notify=lambda *_: None)
+    bundle = DriverBundle([arm])
+
+    res = bundle.dispatch(
+        "teach",
+        {"action": "start_freedrive", "trajectory_name": "fail_stop_demo", "confirm_move": True},
+    )
+    assert res["state"] == "recording"
+    assert ownership.owner == "teach"
+
+    real_stop_freedrive = arm_client.stop_freedrive
+    should_fail = [True]
+
+    def flaky_stop_freedrive():
+        if should_fail[0]:
+            raise RuntimeError("FREEDRIVE_END transport error")
+        return real_stop_freedrive()
+
+    arm_client.stop_freedrive = flaky_stop_freedrive
+
+    # Failed stop_freedrive must keep active state + ownership lease and block any new motion.
+    with pytest.raises(RuntimeError, match="FREEDRIVE_END transport error"):
+        bundle.dispatch("teach", {"action": "stop_freedrive"})
+    assert ownership.owner == "teach"
+    assert arm._freedrive_active is True
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+
+    # Once controller confirms stop_freedrive on retry, lease is released and motion is admitted.
+    should_fail[0] = False
+    retry_res = bundle.dispatch("teach", {"action": "stop_freedrive"})
+    assert retry_res["state"] == "idle"
+    assert retry_res["saved"] is True
+    assert ownership.owner is None
+    assert arm._freedrive_active is False
+    move_res = bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+    assert move_res["state"] == "running"
+    arm.stop()
+
+
+def test_coffee_busy_check_failure_blocks_arm_motion_until_idle():
+    cloud_down = [True]
+
+    def fake_requester(url, payload, headers, timeout):
+        if url.endswith("/user/auth/login"):
+            return {"code": 200, "result": {"token": "t1", "corpUUID": "c1", "mobile": "13900000000", "expire": 86400}}
+        if url.endswith("/order/place/isBusy"):
+            if cloud_down[0]:
+                raise CoffeeApiError("cloud network timeout", code=500)
+            return {"code": 200, "result": {"status": 200}}
+        return {"code": 200, "result": {}}
+
+    cfg = {
+        "coffee": {"account": "u", "password": "p", "equipment_id": 81, "poll_interval_s": 60.0},
+        "arm": {"controller_ip": "192.168.1.200"},
+    }
+    ownership = ArmOwnership()
+    coffee_client = CoffeeApiClient(cfg, requester=fake_requester)
+    coffee = CoffeePlugin(cfg, client=coffee_client, ownership=ownership, notify=lambda *_: None)
+    sdk = FakeEliteSDK(robot_mode=FakeRobotMode.RUNNING)
+    arm = ArmPlugin(cfg, client=ArmClient(cfg, sdk=sdk), ownership=ownership, coffee_busy_check=coffee.is_machine_busy)
+    bundle = DriverBundle([coffee, arm])
+
+    # Even after coffee_state.status records status=500, arm motion must fail closed.
+    status_res = bundle.dispatch("coffee_state", {"action": "status"})
+    assert status_res["machine"]["status"] == 500
+    assert status_res["machine"]["idle"] is False
+    assert status_res["machine"]["unknown"] is True
+    busy, reason = coffee.is_machine_busy()
+    assert busy is True
+    assert "unknown" in reason or "failed" in reason
+    with pytest.raises(ArmBusyError):
+        bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+
+    # Once the cloud API recovers and reports idle (200), arm motion is permitted again.
+    cloud_down[0] = False
+    assert coffee.is_machine_busy()[0] is False
+    move_res = bundle.dispatch("arm_control", {"action": "move_j", "j1_deg": 5.0, "confirm_move": True})
+    assert move_res["state"] == "running"
+    arm.stop()
