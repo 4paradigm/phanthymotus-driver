@@ -436,14 +436,15 @@ class Plugin:
         """
         cancelled = True  # default: cancelled on any error/exception
         acquired = False
+        error = "unexpected_failure"
         try:
-            previous_positions = dict(self._hold_current())  # start from current pose
-
             # Acquire the router once for the entire gesture so no other body
             # card can interleave commands between frames.
             acquired = self._router.acquire(CARD)
             if not acquired:
+                error = "COMMAND_IN_PROGRESS"
                 return
+            previous_positions = dict(self._hold_current())  # start from current pose
 
             for frame_deg, hold_s, transition_ratio in frames:
                 if stop_event.is_set():
@@ -513,7 +514,7 @@ class Plugin:
             # ACP completion callback
             if action_id:
                 if cancelled and not stop_event.is_set():
-                    _acp_notify(action_id, "error", {"gesture": gesture, "error": "unexpected_failure"}, CARD)
+                    _acp_notify(action_id, "error", {"gesture": gesture, "error": error}, CARD)
                 elif stop_event.is_set():
                     _acp_notify(action_id, "cancelled", {"gesture": gesture, "side": side}, CARD)
                 else:
@@ -531,15 +532,19 @@ class Plugin:
         with self._lock:
             stop_event = self._stop_event
             motion_thread = self._motion_thread
-            self._stop_event = None
-            self._motion_thread = None
 
         if stop_event is not None:
             stop_event.set()
         if motion_thread is not None and motion_thread is not threading.current_thread():
             motion_thread.join(timeout=1.0)
 
-        held = self._hold_current()
+        held = False
+        owner = f"{CARD}:stop:{threading.get_ident()}"
+        if self._router.acquire(owner):
+            try:
+                held = bool(self._hold_current())
+            finally:
+                self._router.release(owner)
         self._status = {"state": "stopped", "gesture": self._status.get("gesture"),
                         "updated_at_ms": int(time.time() * 1000), "reason": reason}
         return {"ok": True, "state": "stopped", "reason": reason,
@@ -588,6 +593,8 @@ class Plugin:
             frames = [(_NEUTRAL_DEG, 1.0, 1.0)]
             stop_event = threading.Event()
             with self._lock:
+                if self._motion_thread is not None and self._motion_thread.is_alive():
+                    return _failure("MOTION_IN_PROGRESS", "The previous arm gesture is still stopping")
                 self._stop_event = stop_event
                 self._motion_thread = threading.Thread(
                     target=self._run_move,
@@ -623,12 +630,6 @@ class Plugin:
         if isinstance(check, dict):
             return check
 
-        # Check for concurrent motion
-        with self._lock:
-            if self._motion_thread is not None and self._motion_thread.is_alive():
-                return _failure("MOTION_IN_PROGRESS",
-                                "An arm gesture is already active; call cancel before starting another")
-
         # Build frames
         frames = _build_frames(action, cycles)
 
@@ -649,6 +650,9 @@ class Plugin:
         # Start motion thread
         stop_event = threading.Event()
         with self._lock:
+            if self._motion_thread is not None and self._motion_thread.is_alive():
+                return _failure("MOTION_IN_PROGRESS",
+                                "An arm gesture is already active; call cancel before starting another")
             self._stop_event = stop_event
             self._motion_thread = threading.Thread(
                 target=self._run_move,
