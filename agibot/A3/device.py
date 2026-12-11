@@ -101,10 +101,10 @@ def _imu_quaternion(value):
             return None
         orientation = value.get("orientation") or {}
         candidate = [float(orientation[key]) for key in ("w", "x", "y", "z")]
-        norm = math.sqrt(sum(component * component for component in candidate))
+        norm = math.hypot(*candidate)
     except (KeyError, TypeError, ValueError):
         return None
-    if not all(math.isfinite(component) for component in candidate) or norm <= 1e-6:
+    if not math.isfinite(norm) or norm <= 1e-6:
         return None
     return [component / norm for component in candidate]
 
@@ -367,6 +367,7 @@ CAMERA_TOPICS = {
 # is inconsistent — the raw sensor_msgs/Image feeds are mirrored and re-encoded instead
 # (JPEG for RGB, zlib uint16 for depth; see _encode_rgb/_encode_depth below).
 
+HAL_CAPTURE_TOPIC = "/audiohal/audio/capture"
 RESOURCE_DIR = Path(__file__).with_name("resource")
 
 
@@ -395,20 +396,32 @@ def _a3_urdf_root():
     return root
 
 
+_SKELETON_JOINT_INDICES = None
+
+
 def _skeleton_joint_indices() -> dict[str, int]:
     """Return stable indices for the A3 URDF's kinematic joints.
 
     The robot also reports sensor mounts and implementation-only fields in
     some JointState groups.  Those must not be assigned arbitrary stream-order
     indices: the canvas uses ``idx`` to look up the URDF joint transform.
+
+    The packaged URDF never changes at runtime, so the result is computed once.
+    ``_publish_joint_streams`` calls this for every joint packet and pelvis IMU
+    sample; parsing both URDF files each time cost milliseconds per sample.
+    Callers must treat the returned mapping as immutable.
     """
+    global _SKELETON_JOINT_INDICES
+    if _SKELETON_JOINT_INDICES is not None:
+        return _SKELETON_JOINT_INDICES
     try:
         root = _a3_urdf_root()
     except (OSError, ET.ParseError):
+        # Not cached: a later call may succeed.
         return {}
     # Keep the original URDF element index.  The canvas model indexes joints
     # using the complete XML order, including fixed joints between actuators.
-    return {
+    _SKELETON_JOINT_INDICES = {
         joint.get("name"): index
         for index, joint in enumerate(root.findall("joint"))
         if joint.get("name") and (
@@ -416,6 +429,7 @@ def _skeleton_joint_indices() -> dict[str, int]:
             or "_hand_joint" in (joint.get("name") or "")
         )
     }
+    return _SKELETON_JOINT_INDICES
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +709,7 @@ class A3Nodes:
                               "ext_mic": queue.Queue(maxsize=8)}
         self._audio_threads = {}
         self._audio_thread_lock = threading.Lock()
-        # In-process taps for consumers that need the same paced PCM without a
+        # In-process taps for consumers that need HAL capture PCM without a
         # second DDS subscription (the recorder hit a real-machine discovery
         # gap on /agibot_a3/mic/audio while the camera topic worked).
         self._audio_taps = set()
@@ -828,18 +842,7 @@ class A3Nodes:
                     interval = 300 if self._jazzy_relay and key.startswith("camera_") else 1000
                     if count == 1 or count % interval == 0:
                         print(f"[media] received={count} key={key} topic={robot_topic}", flush=True)
-                if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
-                    with self._joint_cache_lock:
-                        self._joint_cache[key] = jsonable(msg)
-                        self._publish_joint_streams()
-                elif key in ("imu_pelvis", "imu_torso"):
-                    self._publish_imu_streams(key, jsonable(msg))
-                    # The IMU quaternion is the root orientation in the
-                    # skeleton contract. Re-emit the aggregate pose whenever
-                    # IMU data changes, otherwise the model stays at the
-                    # orientation captured when the last joint packet arrived.
-                    self._publish_joint_streams()
-                elif key in ("battery", "estop"):
+                if key in ("battery", "estop"):
                     count = self._media_received.get(key, 0) + 1
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
@@ -903,6 +906,14 @@ class A3Nodes:
                     pub.publish(output)
                     with self.lock:
                         self.values[key] = value
+                    if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
+                        with self._joint_cache_lock:
+                            self._joint_cache[key] = value
+                            self._publish_joint_streams()
+                    elif key in ("imu_pelvis", "imu_torso"):
+                        self._publish_imu_streams()
+                        if key == "imu_pelvis":
+                            self._publish_joint_streams()
                 else:
                     pub.publish(msg)
 
@@ -1048,27 +1059,32 @@ class A3Nodes:
             self._slow_state_timer = self.robot.create_timer(1.0, self._republish_slow_states)
 
         self.audio_topics = {}
+        self.hal_capture_audio_topic = None
         self._audio_publishers = {}
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
-            # This A3 firmware has no writer on /agent/process_audio_output;
-            # its live capture endpoint is /audiohal/audio/capture.  Keep the
-            # external card on its own route rather than duplicating internal
-            # microphone audio into it.
-            for key, topic in (("mic", "/audiohal/audio/capture"),
-                               ("ext_mic", "/agent/audio/data/external")):
+            # Map raw capture sources to cards here; each card keeps its own
+            # output topic and audio processing pipeline.  With this mapping
+            # the mic card was reported to receive audio on a real A3 (#524);
+            # the ext_mic source has not been checked on hardware.  Swapping
+            # the two is invisible to the card catalogue, so a test pins the
+            # mapping: change both together, and only after a hardware check.
+            for key, topic in (("mic", "/agent/audio/data/external"),
+                               ("ext_mic", HAL_CAPTURE_TOPIC)):
                 core_topic = _core_topic(namespace, f"{key}/audio")
+                if topic == HAL_CAPTURE_TOPIC:
+                    self.hal_capture_audio_topic = core_topic
                 pub = self.core.create_publisher(AudioChunk, core_topic, 5)
                 self._audio_publishers[key] = pub
+                def on_capture(msg, pub=pub, key=key, topic=topic):
+                    self._publish_audio(pub, key, topic, msg)
+
+                node = self.media_robot or self.robot
                 try:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._audio_callback_group)
+                    node.create_subscription(AudioCapture, topic, on_capture, audio_qos,
+                                             callback_group=self._audio_callback_group)
                 except TypeError:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos)
+                    node.create_subscription(AudioCapture, topic, on_capture, audio_qos)
                 self.audio_topics[key] = {"robot_topic": topic, "topic": core_topic,
                                           "format": "audio/pcm-16k"}
 
@@ -1182,16 +1198,8 @@ class A3Nodes:
             output.data = json.dumps(value, ensure_ascii=False)
             pub.publish(output)
 
-    def _audio_chunk(self, msg):
-        out = self._AudioChunk()
-        # Match phanthymotus/deploy/ros-base/audio_msgs exactly.  Agent Core
-        # resolves audio/pcm-16k to that AudioChunk type, which includes a
-        # std_msgs/Header; omitting it gives the bridge a different ROS type
-        # hash even though the publisher appears in logs.
-        # AudioCapture timestamps describe capture time and can arrive in
-        # bursts after a relay backlog.  Reusing them makes the frontend
-        # treat freshly published chunks as stale/future audio.  The paced
-        # publisher stamps each chunk at publication time instead.
+    def _publish_audio(self, publisher, key, topic, msg):
+        """Feed the HAL recorder tap and the corresponding live audio card."""
         payload = getattr(msg, "data", None)
         if hasattr(payload, "data"):
             payload = payload.data
@@ -1204,9 +1212,11 @@ class A3Nodes:
         except (TypeError, ValueError):
             payload = b""
         payload = self._normalize_audio_payload(msg, payload)
-        out.format = "audio/pcm-16k"
-        out.data = list(payload)
-        return out
+        if topic == HAL_CAPTURE_TOPIC and payload:
+            # SetMicSource selects the input on this HAL stream. Record before
+            # the live ASR queue drops or paces frames, preserving capture time.
+            self._fanout_audio_tap(self._capture_stamp_ns(msg) or time.time_ns(), payload)
+        self._queue_audio_payload(publisher, key, payload)
 
     @staticmethod
     def _normalize_audio_payload(msg, payload):
@@ -1253,12 +1263,6 @@ class A3Nodes:
             payload = struct.pack("<%dh" % len(resampled), *resampled)
         return payload
 
-    def _publish_audio(self, publisher, key, msg):
-        """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
-        chunk = self._audio_chunk(msg)
-        payload = bytes(getattr(chunk, "data", ()))
-        self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
-
     @staticmethod
     def _capture_stamp_ns(msg):
         """AudioCapture's capture stamp in nanoseconds, or None when unset.
@@ -1293,19 +1297,13 @@ class A3Nodes:
         if publisher is not None:
             self._queue_audio_payload(publisher, key, payload)
 
-    def _queue_audio_payload(self, publisher, key, payload, stamp_ns=None):
+    def _queue_audio_payload(self, publisher, key, payload):
         """Queue already-normalized mono 16 kHz PCM with bounded latency."""
         if not payload:
             return
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
-        if key == "mic":
-            # Recording needs every sample, so tap the raw capture payload
-            # before the bounded buffer below drops old audio for live ASR.
-            # Prefer the HAL capture stamp so the tap shares the camera clock;
-            # only fall back to the wall clock when the message carries none.
-            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
             buffer = self._audio_buffers.setdefault(key, bytearray())
             buffer.extend(payload)
@@ -1372,7 +1370,7 @@ class A3Nodes:
                 next_deadline = now
 
     def register_audio_tap(self):
-        """Return a bounded queue of the same paced 32 ms PCM frames.
+        """Return a bounded queue of timestamped PCM from HAL capture.
 
         The recorder consumes this in-process stream instead of subscribing to
         the bridge-published topic, which it cannot discover on the real robot.
@@ -1935,7 +1933,7 @@ class A3Nodes:
                                "dq": velocity * multiplier, "tau": 0.0})
                 seen.add(mimic)
         output = self._String()
-        imu_quat = _imu_quaternion(self.values.get("imu_pelvis") or {})
+        imu_quat = _imu_quaternion(self.snapshot("imu_pelvis"))
         output.data = json.dumps({"format": "sensor/skeleton", "available": bool(joints),
                                   "fresh": bool(joints), "complete": len(seen) == len(model_indices),
                                   "coverage": len(seen), "joint_count": len(joints),
@@ -1944,11 +1942,10 @@ class A3Nodes:
                                   "joints": joints}, ensure_ascii=False)
         self._joint_skeleton_pub.publish(output)
 
-    def _publish_imu_streams(self, key, value):
-        self.values[key] = value
+    def _publish_imu_streams(self):
         payload = {"available": False}
         for prefix, key in (("pelvis", "imu_pelvis"), ("torso", "imu_torso")):
-            value = self.values.get(key, {})
+            value = self.snapshot(key)
             if not isinstance(value, dict) or not value:
                 continue
             payload["available"] = True
@@ -1959,7 +1956,14 @@ class A3Nodes:
                 payload[f"{prefix}_stamp_nanosec"] = stamp.get("nanosec", 0)
             if header.get("frame_id"):
                 payload[f"{prefix}_frame_id"] = header["frame_id"]
+            # Same validity rule as the skeleton's imu_quat: do not present a
+            # placeholder quaternion (covariance[0] == -1, zero norm, NaN) as
+            # a measured attitude.
+            orientation_available = _imu_quaternion(value) is not None
+            payload[f"{prefix}_orientation_available"] = orientation_available
             for field in ("orientation", "angular_velocity", "linear_acceleration"):
+                if field == "orientation" and not orientation_available:
+                    continue
                 vector = value.get(field) or {}
                 for axis in ("x", "y", "z", "w"):
                     if axis in vector:

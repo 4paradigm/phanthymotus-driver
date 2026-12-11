@@ -194,9 +194,7 @@ class VisionCapturePlugin:
         # 接线错误要炸在构建时：没有帧缓存就不可能拍照。
         self._frames = nodes.latest_frames
         self._frames.register(FRAME_KEY, jpeg=True)
-        # 录像音频走 device 的进程内 tap：A3 的 mic 音频经过独立 bridge 进程，
-        # 录像节点在真机上发现不到那个发布端（相机同桥接可见）。tap 的是同一批
-        # 已解码、已 pacing 的 32 ms 帧。
+        # 录像直接读取 HAL 采集的 PCM 和采集时间戳，避免经过实时语音的缓冲队列。
         self._audio_tap_register = getattr(nodes, "register_audio_tap", None)
         self._audio_tap_unregister = getattr(nodes, "unregister_audio_tap", None)
         # 拾音源 RPC：内置/外置麦走同一个 HAL capture，只有切 mic_source 才能
@@ -239,7 +237,8 @@ class VisionCapturePlugin:
         self._executor = executor
         namespace = getattr(nodes, "namespace", "agibot_a3")
         self._camera_topic = _core_topic(namespace, FRAME_KEY)
-        self._audio_topic = _core_topic(namespace, "mic/audio")
+        self._audio_topic = (getattr(nodes, "hal_capture_audio_topic", None)
+                             or _core_topic(namespace, "mic/audio"))
 
     # -- tool card --
 
