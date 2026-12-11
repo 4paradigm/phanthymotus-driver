@@ -14,7 +14,7 @@ COPY modbus_client.py /work/modbus_client.py
 COPY modbus_device.py /work/modbus_device.py
 COPY lite_tactile.py /work/lite_tactile.py
 COPY gesture_device.py /work/gesture_device.py
-COPY visual_follow.py /work/visual_follow.py
+COPY hand_imitate.py /work/hand_imitate.py
 COPY pose2d_flexions.py /work/pose2d_flexions.py
 COPY config.yaml   /work/config.yaml
 COPY deploy/       /deploy/

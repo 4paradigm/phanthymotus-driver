@@ -53,20 +53,32 @@ fresh frame resumes. This is not a latch and does not require a card rebuild.
 Residual risk: grip force persists until release; physical stop remains primary.
 5000 ms is configurable only for a deployment that justifies it, not the default.
 Defaults: speed 110, multiplier 3.0, torque 100, max_hz 20, max_step 128,
-observation budget 500 ms, future tolerance 50 ms, watchdog 1000 ms. Speed,
-calibration, four-finger mapping and force settings are unchanged by compression.
-**110 is the base-setting cap, not a final safe-speed cap.** Current110×3.0 sends four fingers at255, thumb root/sway/roll at118/117/146.
-The operator requests this satisfactory profile unchanged; tests lock its exact vector. This installation-specific choice is not certification of protocol255 safety.
-No new safety measurement is claimed. Base/protocol caps and gear factors are unchanged; uncalibrated installations must not infer safety from255.
+observation budget 500 ms, future tolerance 50 ms, watchdog 1000 ms.
+
+**110 is the base-setting cap, not a final safe-speed cap.** The current
+110 x 3.0 sends the four fingers at 255 and the thumb root/sway/roll at
+118/117/146. The operator requests this profile unchanged and the tests lock
+its exact vector, but that is a choice for this installation, not a
+certification that protocol value 255 is safe. No new safety measurement is
+claimed here: an uncalibrated installation must not infer safety from 255.
 
 ### Dependency and image-size cost
 
-The **whole PR** changes Dockerfile (required COPYs), driver.yaml (metadata) and requirements (`numpy==1.26.4`);
-later safety/formatting commits add no infrastructure changes. DDS/logging are unchanged. NumPy is not free:
-release.261207.2134373's requirements layer is 17,236,917 compressed bytes
-(pyserial + NumPy), total compressed layers 278,932,281 bytes; neither is a
-NumPy-only delta or unpacked size. Scalar math is possible, but replacing float32 norms/dots/clipping may change calibrated rounding.
-Keep verified geometry for this PR; a NumPy-free version needs separate numerical/hardware validation and maintainer approval of the image-cost trade-off.
+`pose2d_flexions.py` needs NumPy, so the image carries `numpy==1.26.4`, and
+that is not free: in `release.261207.2134373` the requirements layer is
+17,236,917 compressed bytes for pyserial plus NumPy, against 278,932,281
+compressed bytes of layers in total. Neither figure is a NumPy-only delta or
+an unpacked size. Scalar math would remove the dependency, but replacing the
+float32 norms, dot products and clipping can change the calibrated rounding,
+so a NumPy-free version needs its own numerical and hardware validation plus
+a maintainer decision on the image-size trade-off.
+
+### Config key
+
+The deployment key is the card name: `plugins.hand_imitate` in `config.yaml`,
+`hand_imitate` in `driver.yaml`, `hand_imitate.py` as the module. The open/fist
+calibration is anchored to the `hand` card's, so a recalibration is edited in
+one place and both cards follow it.
 
 This is the active PhanthyMotus driver for the L20 Lite connected through a
 USB-RS485 adapter. It uses Modbus RTU at 115200 baud, 8N1. The configured
