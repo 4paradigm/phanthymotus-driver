@@ -40,6 +40,19 @@ class CardTest(unittest.TestCase):
             for _ in range(4):
                 self.assertIsNone(metrics.snapshot()["interfaces"]["eth0"]["rx_rate_bps"])
 
+    def test_down_interface_without_carrier_is_not_measured(self):
+        from network_status import NetworkMetrics
+        def frame(state):
+            return {"interfaces": {"dummy0": {"rx_bytes": 0, "tx_bytes": 0,
+                    "ifindex": 2, "carrier": None, "operstate": state}}}
+        with patch("network_status.snapshot", side_effect=[
+                frame("up"), frame("down"), frame("down"), frame("up"), frame("up")]), patch(
+                "network_status.time.monotonic", side_effect=[1, 2, 3, 4, 5]):
+            metrics = NetworkMetrics()
+            for _ in range(4):
+                self.assertIsNone(metrics.snapshot()["interfaces"]["dummy0"]["rx_rate_bps"])
+            self.assertEqual(0, metrics.snapshot()["interfaces"]["dummy0"]["rx_rate_bps"])
+
     def test_real_stream_contract(self):
         import threading
         from common.vendor_runtime import DriverBundle

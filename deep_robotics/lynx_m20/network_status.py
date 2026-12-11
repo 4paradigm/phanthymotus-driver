@@ -54,7 +54,9 @@ class NetworkMetrics:
             current[name] = dict(iface)
             comparable = (old is not None and interval is not None and interval > 0
                           and old.get("ifindex") == iface.get("ifindex")
-                          and old.get("carrier") != 0 and iface.get("carrier") != 0)
+                          and old.get("carrier") != 0 and iface.get("carrier") != 0
+                          and old.get("operstate") not in ("down", "lowerlayerdown", "notpresent")
+                          and iface.get("operstate") not in ("down", "lowerlayerdown", "notpresent"))
             for direction in ("rx", "tx"):
                 field = direction + "_bytes"
                 before = old.get(field) if comparable else None
