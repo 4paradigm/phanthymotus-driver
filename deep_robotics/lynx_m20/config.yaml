@@ -5,7 +5,7 @@ model_variant: "standard"
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
-  core_domain_id: 42
+  core_domain_id: null  # Domain 42 is owned by the spawned Core worker.
   robot_interface: "eth0"
 basic_server:
   enabled: true
@@ -13,7 +13,16 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+battery:
+  stale_after_s: 3.0
+  max_integration_gap_s: 2.5
+  average_window_s: 180.0
+  # Enable each gate only after verifying the corresponding hardware semantics.
+  discharge_current_sign: null
+  combine_pack_power: false
+  remaining_energy_model: null
 topics:
+  battery: "/BATTERY_DATA"
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"
   gait: "/GAIT"

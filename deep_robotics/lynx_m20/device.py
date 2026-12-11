@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
-from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
+from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+from deep_robotics.lynx_m20.domain_bridge import CORE_DOMAIN, CORE_PROFILE, CoreBridge, CoreBridgeError
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -17,25 +20,15 @@ MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4,
 
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
-        from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
-        from nav_msgs.msg import Odometry
-        from sensor_msgs.msg import Imu, PointCloud2
-        from std_msgs.msg import String
         from rclpy.node import Node
 
+        if ros2.ctx_core is not None or ros2.ctx_robot.get_domain_id() == CORE_DOMAIN:
+            raise ValueError("M20 requires ros.core_domain_id: null and a separate robot DDS domain")
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
-        ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
-        topics = config.get("topics", {})
-        self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
-        self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
-        self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
-        self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
@@ -47,7 +40,6 @@ class M20Nodes:
         self._motion_command = None
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
-        self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
         self._active_motion = None
         self._last_motion_state = None
@@ -61,8 +53,29 @@ class M20Nodes:
             daemon=True,
             name="m20-motion-stream",
         )
+        self.core = None
+        try:
+            self.core = CoreBridge(self.robot, os.environ.get("M20_CORE_FASTDDS_PROFILE", CORE_PROFILE))
+            self._setup_topics(config.get("topics", {}), namespace)
+            ros2.executor_robot.add_node(self.robot)
+        except BaseException:
+            self.robot.destroy_node()
+            if self.core is not None:
+                self.core.close()
+            raise
         self._motion_thread.start()
 
+    def _setup_topics(self, topics, namespace):
+        from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
+        from nav_msgs.msg import Odometry
+        from sensor_msgs.msg import Imu, PointCloud2
+        from std_msgs.msg import String
+
+        self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
+        self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
+        self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
+        self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
+        self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50, ordered=True)
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
@@ -101,9 +114,9 @@ class M20Nodes:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
                 output.data = json.dumps(value, ensure_ascii=False)
-                publisher.publish(output)
             else:
-                publisher.publish(msg)
+                output = msg
+            self._publish_core(publisher, output)
             with self.lock:
                 self.values[key] = value
             if key == "motion_info":
@@ -120,14 +133,22 @@ class M20Nodes:
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
 
+    @staticmethod
+    def _publish_core(publisher, message):
+        try:
+            publisher.publish(message)
+        except CoreBridgeError:
+            # Core backpressure or failure must not interrupt robot callbacks or commands.
+            pass
+
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
         with self._event_lock:
             self._motion_event_seq += 1
-            sequence = self._motion_event_seq
-        payload = {"event": event, "seq": sequence, "timestamp": time.time(), **data}
-        msg = String(); msg.data = json.dumps(payload, ensure_ascii=False)
-        self.motion_event_pub.publish(msg)
+            payload = {"event": event, "seq": self._motion_event_seq, "timestamp": time.time(), **data}
+            msg = String()
+            msg.data = json.dumps(payload, ensure_ascii=False)
+            self._publish_core(self.motion_event_pub, msg)
         return payload
 
     def _header(self, msg):
@@ -286,6 +307,8 @@ class M20Nodes:
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            if self._motion_shutdown:
+                return
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
             if command:
@@ -315,16 +338,24 @@ class M20Nodes:
     def snapshot(self):
         with self.lock: values = dict(self.values)
         values["basic_server"] = self.native.snapshot()
+        values["core_ipc_dropped"] = self.core.drop_counts()
         return values
 
     def close(self):
-        self.stop_velocity(reason="driver_shutdown")
-        with self._motion_condition:
-            self._motion_shutdown = True
-            self._motion_condition.notify_all()
-        if self._motion_thread.is_alive():
+        if self._motion_shutdown:
+            return
+        try:
+            self.stop_velocity(reason="driver_shutdown")
+        finally:
+            with self._motion_condition:
+                self._motion_shutdown = True
+                self._motion_condition.notify_all()
             self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+            try:
+                self.native.close()
+                self.robot.destroy_node()
+            finally:
+                self.core.close()
 
 
 class M20StatePlugin:
@@ -548,6 +579,9 @@ class M20ProNavigationPlugin:
 
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    plugins = [
+        M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
+        M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20BatteryPlugin(nodes, config, namespace),
+    ]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
