@@ -238,7 +238,9 @@ def test_relay_and_undock_require_confirmation(home):
     result = plugin.dispatch("undock", {
         "distance_m": 0.3, "angle_deg": 180, "confirm_move": True,
     })
-    assert result["state"] == "completed"
+    assert result["state"] == "running"
+    assert isinstance(result["action_id"], str) and result["action_id"].startswith("rokae_undock_")
+    assert fake.undocked == (0.3, 180)
 
 
 def test_go_home_rejects_unavailable_charger_telemetry(home):
@@ -333,6 +335,21 @@ def test_undock_rejects_motor_disabled(home):
     with pytest.raises(RuntimeError, match="motor_enable=0"):
         plugin.dispatch("undock", {"confirm_move": True})
     assert fake.undocked is None
+
+
+def test_undock_reports_completion_via_action_id(home):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    result = plugin.dispatch("undock", {
+        "distance_m": 0.4, "angle_deg": 180, "confirm_move": True,
+    })
+    assert result["state"] == "running"
+    aid = result["action_id"]
+    assert getattr(type(aid), "response_mark", False) is True
+    assert done.wait(3)
+    assert received[-1][0] == str(aid)
+    assert received[-1][1] == "completed"
+    assert plugin.dispatch("status", {})["active_job"] is False
 
 
 def test_completion_timeout_covers_max_go_home(home):

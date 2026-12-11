@@ -67,6 +67,7 @@ class HomeCard:
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
+        self._simple_actions = {}
         self._accepting = True
         self._available = False
         self._start_error = None
@@ -113,7 +114,9 @@ class HomeCard:
         # charge in the worker, then adds charge-confirmation telemetry.  The
         # completion deadline must cover that total plus the ACP delivery margin.
         schema["x-completion"] = {
-            "actions": ["go_home"],
+            "actions": ["go_home", "undock"],
+            # go_home shares one <=1800 s budget + confirm; undock is bounded
+            # by the worker at 45 s.  Cover both with a generous single value.
             "timeout": int(_MAX_GO_HOME_TIMEOUT + self.charge_confirm_timeout + 30),
         }
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel", "params": {}}}
@@ -448,6 +451,10 @@ class HomeCard:
             job = self._job
         if job is not None and job["action_id"] == action_id:
             job["response_sent"].set()
+            return
+        entry = self._simple_actions.get(str(action_id))
+        if entry is not None:
+            entry["response_sent"].set()
 
     def _confirm_cancel(self, job_id, *, attempts=5, delay=0.2):
         """Retry VMR cancel until the stop is confirmed (bounded)."""
@@ -517,7 +524,32 @@ class HomeCard:
         self._require_motor_enabled()
         _, snapshot = self._map_and_snapshot()
         self._require_localization(snapshot)
-        return {"state": "completed", "result": self.client.undock(distance, angle)}
+        # undock can block up to 45 s in the worker; run it off the request
+        # thread and report completion through ACP like go_home, so Core keeps
+        # the base resource pending and can track a real action id.
+        action_id = f"rokae_undock_{uuid4().hex}"
+        entry = {"action_id": action_id, "cancel": threading.Event(),
+                 "response_sent": threading.Event()}
+        with self._lock:
+            if self._pool is None:
+                raise RuntimeError("home card is not started")
+            self._simple_actions[action_id] = entry
+
+        def run():
+            status, result = "completed", {}
+            try:
+                result = {"result": self.client.undock(distance, angle)}
+            except Exception as exc:
+                status = "error"
+                result = {"error": str(exc) or type(exc).__name__}
+            if self.notify is None:
+                entry["response_sent"].wait(10)
+            with self._lock:
+                self._simple_actions.pop(action_id, None)
+            self._deliver(action_id, status, result)
+
+        self._pool.submit(run)
+        return {"state": "running", "action_id": _MarkedActionId(action_id)}
 
     def _cancel(self):
         with self._lock:
