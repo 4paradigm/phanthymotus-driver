@@ -124,6 +124,14 @@ def switch_to_static(map_name):
             try:
                 if mapping_was_active:
                     systemctl('stop', STATIC_UNIT)
+                    if previous_path:
+                        MAP_PATH_FILE.write_text(
+                            previous_path + '\n', encoding='utf-8')
+                    else:
+                        try:
+                            MAP_PATH_FILE.unlink()
+                        except FileNotFoundError:
+                            pass
                     systemctl('start', MAPPING_UNIT)
                     wait_active(MAPPING_UNIT)
                     write_state(mode='mapping')

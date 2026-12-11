@@ -88,6 +88,37 @@ class LocalizationModeManagerTest(unittest.TestCase):
             self.assertIn('"mode": "static"', state_path.read_text())
             self.assertIn('"map_name": "old"', state_path.read_text())
 
+    def test_mapping_to_static_failure_restores_previous_map_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            old_map = root_path / "maps" / "old" / "old.yaml"
+            new_map = root_path / "maps" / "new" / "new.yaml"
+            old_map.parent.mkdir(parents=True)
+            new_map.parent.mkdir(parents=True)
+            old_map.write_text("image: old.pgm\n")
+            new_map.write_text("image: new.pgm\n")
+            map_path = root_path / "static_map.path"
+            map_path.write_text(str(old_map) + "\n")
+            state_path = root_path / "state.json"
+
+            def systemctl(*args):
+                if args == ("restart", MODULE.STATIC_UNIT):
+                    raise RuntimeError("static failed")
+
+            with patch.object(MODULE, "MAPS_DIR", root_path / "maps"), \
+                    patch.object(MODULE, "MAP_PATH_FILE", map_path), \
+                    patch.object(MODULE, "STATE_FILE", state_path), \
+                    patch.object(MODULE, "systemctl", side_effect=systemctl), \
+                    patch.object(MODULE, "wait_active"), \
+                    patch.object(
+                        MODULE, "is_active",
+                        side_effect=lambda unit: unit == MODULE.MAPPING_UNIT):
+                with self.assertRaisesRegex(RuntimeError, "previous mode restored"):
+                    MODULE.switch_to_static("new")
+
+            self.assertEqual(map_path.read_text().strip(), str(old_map))
+            self.assertIn('"mode": "mapping"', state_path.read_text())
+
     def test_idle_static_failure_restores_previous_map_path(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
