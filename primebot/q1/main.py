@@ -1,21 +1,28 @@
 """Motus MCP entry point for the PrimeBot Q1 Explorer."""
+from functools import partial
+
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
 from expression import ExpressionCard
 from joints import JointsCard
 from mic import MicCard
 from preset_postures import PresetPosturesCard
-from vendor_link import VendorLink
+from loco import LocoCard
+from loco_state import LocoStateCard
+from vendor_link import VendorLink, run_link
 
 def build_plugins(config, namespace, ros):
-    domain = config["ros"]["robot_domain_id"]
-    link = VendorLink(domain)
+    state = LocoStateCard(namespace, ros)
+    link = VendorLink(config["ros"]["robot_domain_id"],
+                      target=partial(run_link, loco_state_output=state.samples, locomotion=True))
     return [
+        state,
         BatteryCard(namespace, ros, link),
         PresetPosturesCard(link),
         MicCard.from_ros(namespace, ros, config.get("mic", {})),
-        JointsCard(namespace, ros, domain),
-        ExpressionCard(domain),
+        LocoCard(link),
+        JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
+        ExpressionCard(config["ros"]["robot_domain_id"]),
     ]
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 
 ## 工具与归属
 
-- 默认机载入口保留 main 已有的 battery、姿态预设与麦克风插件，上游实现不作修改；新增 joints、model、expression。
+- 默认入口保留 upstream 的 battery、姿态预设、麦克风与 locomotion 卡；新增 joints、model、expression。
 - Jetson 专用入口提供 joints、其配套 model 资源及 expression，不注册 battery。
 - 本次验收对象仅为 joints 与 expression。model 为 joints 骨架渲染所需资源，不作为独立贡献申报。官方 URDF 由操作者安装，不随代码或镜像分发。
 

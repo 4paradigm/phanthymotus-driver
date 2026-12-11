@@ -6,7 +6,7 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — battery telemetry, factory presets, microphone, live 22-joint skeleton and screen expressions
+description: PrimeBot Q1 Explorer Bundle — battery, presets, microphone, locomotion, live 22-joint skeleton and screen expressions
 build_context_extras:
   - ../../common
 cards:
@@ -16,3 +16,6 @@ cards:
   - { name: joints, type: sensor }
   - { name: model, type: resource }
   - { name: expression, type: actuator }
+  - { name: loco_state, type: sensor }
+  - { name: loco, type: actuator }
+  - { name: loco_relative_move, type: actuator }

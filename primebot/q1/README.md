@@ -23,6 +23,16 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Walking state and odometry
+
+Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
+and the latest walking mode, switch readiness, movement, fall and lift flags.
+The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
+`motus.odom/1` stream is `/primebot_q1/state/odom` (`state/odom`) and carries native
+`odom → base_link` measurements. The two sources are checked independently for
+freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
+with `loco_state` and reconnect its display stream.
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
@@ -63,11 +73,34 @@ animation (`DEFAULT_POS` with interrupt) or leaves the mimic mode a routine runs
 not an emergency stop and the firmware may refuse it. With no motion of this card running it
 sends nothing.
 
+## Locomotion
+
+The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Agent-dispatched actions that need the same base wait for completion.
+
+| Card | Action | Input and result |
+|---|---|---|
+| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and `duration` (0.1–5 s). After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
+| `loco_relative_move` | `move_distance` | `x_m` forward, `y_m` left, relative to the starting pose. Negative values move backward or right. Both axes can be set for diagonal travel while holding the starting heading. Straight forward travel (`x_m > 0`, `y_m = 0`) supports 0.30–1.00 m. Other translation targets support 0.10–1.00 m. |
+| `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
+
+Closed-loop translation reports per-axis error and Euclidean endpoint error (`position_error_m`). Both translation cards also report the first braking zero and the distance traveled before standstill when fresh odometry is available. For pure forward and backward targets, the closed-loop card uses recent stopping distances from the same direction to decide when to brake. Rotation reports signed angular error and the optional torso IMU comparison. See the [motion limits and field procedure](移动控制验证事项.md).
+
+### Check or stop a move from the canvas
+
+While a motion is running, select `status` or `stop_move` on either Q1 locomotion card and click **Execute**. Both cards control the same base. The canvas calls the local driver directly through `POST /api/mcp/{mcp_id}/call`, so these controls are available while Agent Core is waiting for the original motion. Use the ID of the registered **PrimeBot Q1 Explorer Bundle** for `{mcp_id}`.
+
+| Control | JSON request body | Expected result during motion |
+|---|---|---|
+| Read status | `{"tool":"loco","arguments":{"action":"status"}}` | `busy: true` and the current motion phase |
+| Request a stop | `{"tool":"loco_relative_move","arguments":{"action":"stop_move"}}` | `state: "stopping"`, followed by a terminal result |
+
+After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile and serves both cards: BMS readings, motion-control state and the SDK services. The
+profile for battery, walking state, and commands from the preset and locomotion cards. The
 driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
@@ -175,7 +208,7 @@ Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overl
 
 ## Integrated expression card
 
-This branch integrates the joints work from #687 and expression work from #688 for joint acceptance. The default entry keeps the upstream battery, preset-posture and microphone plugins unchanged, then adds joints (with its model resource) and expression. Upstream `battery.py`, `mic.py`, `preset_postures.py`, `preset_robot.py`, `sdk_network.py`, `vendor_link.py` and their tests are not modified. The model resource is a supporting dependency for rendering joints, not a separate acceptance claim; no URDF or mesh is bundled.
+This branch integrates the joints work from #687 and expression work from #688 for joint acceptance. The default entry keeps the upstream battery, preset-posture, microphone and locomotion plugins, then adds joints (with its model resource) and expression. Upstream implementations are retained. The model resource is a supporting dependency for rendering joints, not a separate acceptance claim; no URDF or mesh is bundled.
 
 `expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
 
