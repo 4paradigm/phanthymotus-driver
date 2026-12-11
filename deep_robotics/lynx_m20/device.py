@@ -64,15 +64,19 @@ def _pointcloud_field(msg, field):
                       (msg.row_step, msg.point_step)).ravel()
 
 
-def pack_lidar_cloud(msg, cutoff, captured):
+def pack_lidar_cloud(msg):
     """Encode a bounded XYZ sample using the canvas point-cloud wire format."""
     import numpy as np
 
     fields = {field.name: field for field in msg.fields}
     xyz = np.column_stack([_pointcloud_field(msg, fields.get(axis)) for axis in "xyz"])
     valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
-    if cutoff is not None:
-        valid &= captured >= cutoff
+    if (field := fields.get("timestamp")) is not None and field.datatype == 8:
+        captured = _pointcloud_field(msg, field)[valid]
+        captured = captured[np.isfinite(captured)]
+        # Lynx Pro's combined output contains overlapping or consecutive 100 ms sweeps.
+        if captured.size and ((captured[1:] < captured[:-1] - 0.025).any() or np.ptp(captured) > 0.15):
+            raise ValueError("combined LiDAR cloud: enable send_separately on the robot")
     xyz = xyz[valid]
     count = min(len(xyz), MAX_LIDAR_POINTS)
     if not count:
@@ -80,43 +84,6 @@ def pack_lidar_cloud(msg, cutoff, captured):
     if len(xyz) > count:
         xyz = xyz[np.arange(count) * len(xyz) // count]
     return struct.pack("<II", 12, count) + xyz.astype("<f4", copy=False).tobytes(), count
-
-
-def select_lidar_scans(publish):
-    import numpy as np
-
-    last_pair = time.monotonic()
-    last_stamp, last_at = 0.0, float("-inf")
-
-    def receive(msg):
-        nonlocal last_pair, last_stamp, last_at
-        received = time.monotonic()
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        if stamp and stamp <= last_stamp + 0.005 and received - last_at < STREAM_STALE_AFTER_S:
-            return
-        captured = cutoff = None
-        field = next((field for field in msg.fields if field.name == "timestamp" and field.datatype == 8), None)
-        if field is not None:
-            try:
-                captured = _pointcloud_field(msg, field)
-            except ValueError:
-                pass
-            else:
-                # Both sensors may be packed in time order or as overlapping sweeps.
-                latest = np.fmax.reduce(captured, initial=-np.inf)
-                earliest = np.fmin.reduce(captured, initial=np.inf)
-                two_sweeps = 0.15 < latest - earliest < 0.25
-                overlapping = (captured[1:] < captured[:-1] - 0.025).any()
-                if overlapping or two_sweeps:
-                    last_pair = received
-                    if overlapping and two_sweeps:
-                        cutoff = latest - 0.1
-                elif received - last_pair < 1:
-                    return
-        if publish(msg, cutoff, captured, received):
-            last_stamp, last_at = stamp, received
-
-    return receive
 
 
 class M20Nodes:
@@ -226,22 +193,27 @@ class M20Nodes:
             self._received_at[key] = received_at
 
     def _lidar_callback(self, key, publisher, array_type):
-        def publish(msg, cutoff, captured, received_at):
+        last_stamp, last_at = 0.0, float("-inf")
+
+        def publish(msg):
+            nonlocal last_stamp, last_at
+            received_at = time.monotonic()
+            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            if stamp and stamp <= last_stamp + 0.005 and received_at - last_at < STREAM_STALE_AFTER_S:
+                return
             value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
                          point_count=msg.width * msg.height, output_points=0)
             try:
-                packet, output_points = pack_lidar_cloud(msg, cutoff, captured)
+                packet, output_points = pack_lidar_cloud(msg)
             except ValueError as exc:
                 value["error"] = str(exc)
             else:
                 publisher.publish(array_type(data=array("B", packet)))
                 value["output_points"] = output_points
+                last_stamp, last_at = stamp, received_at
             self._record_stream(key, value, received_at)
-            return value["output_points"] > 0
 
-        if key == "lidar":
-            return select_lidar_scans(publish)
-        return lambda msg: publish(msg, None, None, time.monotonic())
+        return publish
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
