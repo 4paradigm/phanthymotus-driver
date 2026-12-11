@@ -7,13 +7,25 @@ import os
 import time
 from threading import Lock
 
-# Freshness policy and vendor topic names live in joints_dual, which both the
-# reader process and this card read, so the two cannot drift apart.
-from joints_dual import (IMU_STALE_AFTER, IMU_TOPIC, JOINT_TOPIC, read_dual,
-                         stamp_problem)
-
 INTERVAL = 0.05
 STALE_AFTER = 1.0
+STAMP_STALE_AFTER = 1.5
+STAMP_MAX_FUTURE = 5.0
+IMU_STALE_AFTER = 0.5
+JOINT_TOPIC = os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state")
+IMU_TOPIC = os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state")
+
+
+def stamp_problem(data, now_wall):
+    if not isinstance(data, dict) or not data.get("stamp_valid", False):
+        return None, "invalid source stamp"
+    stamp = data.get("stamp") or {}
+    age = now_wall - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
+    if age < -STAMP_MAX_FUTURE:
+        return age, "source stamp is in the future"
+    if age > STAMP_STALE_AFTER:
+        return age, "stale source stamp"
+    return age, None
 
 def decode_orientation(msg):
     """Return a normalized body-to-reference quaternion, in renderer wxyz order."""
@@ -91,6 +103,12 @@ def decode_joints(msg, expected):
             "stamp_valid": sec > 0 and 0 <= nanosec < 1_000_000_000,
             "frame_id": msg.header.frame_id}
 
+
+def read_joints(domain, output, stopping, expected):
+    from joints_reader import read_ros2
+    return read_ros2(domain, output, stopping, expected)
+
+
 class JointsCard:
     PREFIX = "joints"
 
@@ -109,7 +127,7 @@ class JointsCard:
         ctx = multiprocessing.get_context("spawn")
         self.receiver, self.sender = ctx.Pipe(duplex=False)
         self.stopping = ctx.Event()
-        self.reader = ctx.Process(target=read_dual,
+        self.reader = ctx.Process(target=read_joints,
                                   args=(robot_domain, self.sender, self.stopping, self.expected))
         self.lock = Lock()
         self.sample = None

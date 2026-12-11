@@ -1,6 +1,6 @@
 # Jetson joints + expression 集成部署
 
-本分支整合 #687 与 #688，供两张卡共同验收。此阶段仅提交 PR 与构建镜像，未部署此集成版本。
+本分支整合 #687 与 #688，供两张卡共同验收。本 ROS 2-only 修订尚未部署。
 
 ## 工具与归属
 
@@ -10,9 +10,9 @@
 
 ## 网络与数据前提
 
-Jetson 与 Q1 不共享 iceoryx。专用 Compose 强制 `Q1_JOINT_TRANSPORT=ros2`，不挂载 /tmp、不共享 PID/IPC。Q1 必须通过受支持的遥测出口或只读桥接发布 JointStateArray 与 Imu，且与 Jetson 时钟同步。无源数据时应显示 waiting/stale，不冒充实时。
+关节卡只使用 ROS 2，不包含 iceoryx reader 或双传输仲裁。Q1 必须通过受支持的遥测出口或只读桥接发布 JointStateArray 与 Imu，且与 Jetson 时钟同步。无源数据时显示 waiting/stale，不冒充实时。
 
-Core DDS 固定挂载 `/opt/phanthy-motus/dds-local.xml`。机器人网络 profile 单独通过 `Q1_ROBOT_DDS` 挂载并供 `Q1_FASTDDS_PROFILE` 使用，不替换 Core 的回环隔离配置。
+Core DDS 固定挂载 `/opt/phanthy-motus/dds-local.xml`。SDK worker 根据 `Q1_ROBOT_IP` 生成仅绑定直连有线网卡的 profile，不替换 Core 的回环隔离配置。
 
 ## 配置
 
@@ -21,7 +21,7 @@ Core DDS 固定挂载 `/opt/phanthy-motus/dds-local.xml`。机器人网络 profi
 ```dotenv
 Q1_IMAGE=填入本集成分支构建的镜像
 AGENT_CORE_URL=https://127.0.0.1:15678
-Q1_ROBOT_DDS=/Jetson实际路径/robot-dds.xml
+Q1_ROBOT_IP=10.1.1.100
 Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
 ```
 
@@ -36,7 +36,7 @@ docker compose --env-file .env -f compose.jetson.yaml config
 docker compose --env-file .env -f compose.jetson.yaml up -d
 ```
 
-容器名固定 embodied-primebot-q1，同机部署前须协调该名字的现有使用者。Core 与 Driver 默认同机，注册地址使用 localhost；跨主机 Core 需另行配置注册地址、鉴权和数据域。
+SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接口；不要挂载任意机器人 profile 覆盖此检查。Core DDS 仍使用固定的本地回环 profile。容器名固定 embodied-primebot-q1，同机部署前须协调该名字的现有使用者。Core 与 Driver 默认同机，注册地址使用 localhost；跨主机 Core 需另行配置注册地址、鉴权和数据域。
 
 ## 验收
 

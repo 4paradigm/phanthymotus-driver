@@ -1,4 +1,4 @@
-"""Exercise the reader's import contract without ROS or hardware."""
+"""Exercise the ROS 2 reader's wired-profile contract without hardware."""
 import os
 import sys
 import types
@@ -12,12 +12,12 @@ HERE = Path(__file__).resolve().parent.parent
 class ReaderStartup(unittest.TestCase):
     def test_reader_calls_shared_dds_setup(self):
         import inspect
-        import joints_dual
-        self.assertTrue(callable(getattr(joints_dual, 'configure_robot_dds', None)))
-        self.assertIn('configure_robot_dds', inspect.getsource(joints_dual.read_dual))
+        import joints_reader
+        self.assertIn('vendor_node', inspect.getsource(joints_reader.read_ros2))
+        self.assertIn('with vendor_node(', inspect.getsource(joints_reader.read_ros2))
 
     def test_configure_helper_sets_profiles_with_stubbed_ament(self):
-        import joints_dual
+        import sdk_network
         share = types.ModuleType('ament_index_python.packages')
         share.get_package_share_directory = lambda name: '/stub/' + name
         ament = types.ModuleType('ament_index_python')
@@ -27,7 +27,7 @@ class ReaderStartup(unittest.TestCase):
         sys.modules['ament_index_python'] = ament
         sys.modules['ament_index_python.packages'] = share
         try:
-            with joints_dual.configure_robot_dds() as profile:
+            with sdk_network.configure_robot_dds() as profile:
                 self.assertTrue(profile.endswith('aimdk_msgs/config/fastdds_profiles.xml'))
                 self.assertEqual(os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'], profile)
                 self.assertEqual(os.environ['FASTDDS_DEFAULT_PROFILES_FILE'], profile)
@@ -43,7 +43,7 @@ class ReaderStartup(unittest.TestCase):
 
     def test_robot_ip_selects_generated_direct_link_profile(self):
         import sdk_network
-        import joints_dual
+        import sdk_network
         share = types.ModuleType('ament_index_python.packages')
         share.get_package_share_directory = lambda name: '/stub/' + name
         ament = types.ModuleType('ament_index_python')
@@ -59,7 +59,7 @@ class ReaderStartup(unittest.TestCase):
             with patch.object(sdk_network, 'wired_endpoint', return_value=('eth9', '10.1.1.99')), \
                  patch.object(sdk_network, 'write_wired_profile',
                               side_effect=lambda default, local, output: Path(output).write_text('wired')):
-                with joints_dual.configure_robot_dds() as profile:
+                with sdk_network.configure_robot_dds() as profile:
                     self.assertIn('q1-dds-', profile)
                     self.assertEqual(os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'], profile)
         finally:

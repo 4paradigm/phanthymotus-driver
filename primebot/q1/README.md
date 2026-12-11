@@ -159,29 +159,19 @@ Read-only 22-joint skeleton stream. The `model` resource serves only kinematics 
 - Each frame carries `q` (rad), `dq`, `tau`, coil/motor temperature, source stamp, `source_age_s`, transport and `waiting/live/stale/error`. A frame is `live` only when the received sample and the vendor header stamp are both fresh (stamp ≤ 1.5 s old); zero/invalid stamps and republished old frames are rejected with joints withheld.
 - Body attitude: the card reads the raw IMU itself and attaches a normalized wxyz quaternion, so no extra IMU card or canvas wiring is needed.
 
-### Dual transport
+### ROS 2 source
 
-Official high-level control publishes joint/IMU on iceoryx; low-level development mode publishes the same data on ROS 2. Both are listened to and the freshest source whose vendor stamp is fresh wins; a source repeating an old stamp is ignored while a healthy source exists. A failed iceoryx reader is retried every 30 s. `Q1_JOINT_TRANSPORT=iceoryx|ros2` forces one path for debugging. `Q1_JOINT_TOPIC` and `Q1_IMU_TOPIC` apply to both transports: the reader binary receives them on its command line, percent-encoded the way AimRT names an iceoryx channel.
+The joints card uses ROS 2 only. It subscribes to `JointStateArray` and `Imu` on the configured vendor topics. On an external Jetson Orin, Q1 must expose these topics through its supported network interface or a read-only bridge; this driver does not read Q1 shared memory. `Q1_JOINT_TOPIC` and `Q1_IMU_TOPIC` override the topics. The SDK profile is selected by `Q1_ROBOT_IP` and restricted to the direct wired interface; a wireless or gateway route is rejected.
 
 ### Runtime and build
 
-The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the read-only model directory `/opt/phanthy-motus/models/q1`. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only the four iceoryx libraries the reader resolves (binding_c, posh, hoofs, platform) and the message install; cmake files and RouDi/gateway/introspection variants are removed **in the builder stage**, before the artefacts are copied across — deleting them in a later layer would leave the bytes in the image and only add a whiteout.
-
-### Image size
-
-Measured on a Q1 (byte sizes from `docker image inspect`):
-
-- pinned `ros-base`: 735,832,807 (~702 MiB)
-- expression build without iceoryx: 746,918,145 (~712 MiB)
-- this joints build: 750,361,357 (~716 MiB)
-
-The joints-specific delta over the expression build is about 3.4 MB: the iceoryx runtime libraries, the reader binary and the extra runtime packages. The message workspace is shared with the battery/expression build. Compilers, headers and source trees stay in the builder stage.
+The container needs host networking, the canonical read-only Core DDS profile, and the operator-provided read-only model directory `/opt/phanthy-motus/models/q1`. The Dockerfile uses the repository's standard ROS base, builds the official `aimdk_msgs` workspace plus the motion messages, and keeps the operator's URDF and meshes outside the image.
 
 ### Verification
 
-Offline tests cover joints, dual transport, deployment, reader startup, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. Prior Q1 on-device result: `state=live`, 22 joints, `transport=iceoryx`, IMU live, source age ~0.14 s. These are earlier individual-card results, not validation of this integrated image.
+Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. Prior Orin on-device result: `state=live`, 22 joints, `transport=ros2`, IMU live. Re-run hardware acceptance after each integrated image build.
 
-Not verified yet: the ROS 2 path under low-level development mode on this firmware; elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
+Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
 
 ## Integrated expression card
 
@@ -189,19 +179,8 @@ This branch integrates the joints work from #687 and expression work from #688 f
 
 `expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
 
-The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. `HOME=/tmp` and `ROS_LOG_DIR=/tmp/q1-ros-log` keep ROS logging writable for deployment UID 1000, whose image account has no home directory. The canonical Core DDS bind mount remains fixed; a separate robot profile is configured via `Q1_FASTDDS_PROFILE`.
+The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. SDK workers select a direct-wired DDS profile from `Q1_ROBOT_IP`; the Core process keeps the fixed loopback DDS profile. The model bind mount is read-only.
 
-The integrated image has not been deployed or accepted. Building this branch does not update any running robot container.
+Building this branch does not update any running robot container.
 
-The pinned `ros-base` digest (`sha256:82d45949...`) is exactly what `ros-base:latest` resolved to when this branch was prepared (verified against the registry manifest), so pinning changes reproducibility, not the base revision or image size.
-
-### Integrated image size
-
-Measured from the registry manifest for `release.261208.d05a922` (the build of this branch): the sum of compressed layer sizes is 264,048,960 bytes (~252 MiB); config digest `sha256:fbeb3cbaef62b57929615984789afdece694b3f57ae9412f6a7604f33e93c077`. This is the transfer size, and it was measured before the iceoryx prune moved into the builder stage, so the next build should be at or below it. The uncompressed `docker image inspect` size should be recorded on a reachable board; the earlier joints/expression numbers above remain the uncompressed reference points. Reproduce with:
-
-```bash
-TOKEN=$(curl -s 'https://bj-warehouse.tencentcloudcr.com/service/token?service=harbor-registry&scope=repository:phanthy-motus/drivers/primebot/q1:pull' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-curl -s -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-  https://bj-warehouse.tencentcloudcr.com/v2/phanthy-motus/drivers/primebot/q1/manifests/release.261208.d05a922 \
-  | python3 -c 'import sys,json;d=json.load(sys.stdin);print(sum(l["size"] for l in d["layers"]))'
-```
+The pinned `ros-base` digest (`sha256:82d45949...`) is exactly what `ros-base:latest` resolved to when this branch was prepared (verified against the registry manifest), so pinning changes reproducibility, not the base revision.
