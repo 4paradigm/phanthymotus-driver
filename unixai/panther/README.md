@@ -453,7 +453,9 @@ horizontal slices); radar and combined-eye mounts use documented cross-model
 mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.03`, a
 command is refused when a checked pair is closer than the configured margin or
 a wheel mesh drops below `floor_z_m` (0 m in `base_link`). The gate checks
-arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and wheel-vs-floor;
+arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, arms and grippers
+against the fixed base and rear column, and wheel-vs-floor. The reported box
+clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. It can
 be disabled with `plugins.collision.enabled: false`.
 

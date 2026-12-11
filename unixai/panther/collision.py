@@ -281,29 +281,24 @@ def _box_box(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tup
     for i in range(3):
         axes.append((rot_a[0][i], rot_a[1][i], rot_a[2][i]))
         axes.append((rot_b[0][i], rot_b[1][i], rot_b[2][i]))
-    axes.append(_cross((rot_a[0][0], rot_a[1][0], rot_a[2][0]), (rot_b[0][0], rot_b[1][0], rot_b[2][0])))
-    axes.append(_cross((rot_a[0][1], rot_a[1][1], rot_a[2][1]), (rot_b[0][1], rot_b[1][1], rot_b[2][1])))
-    axes.append(_cross((rot_a[0][2], rot_a[1][2], rot_a[2][2]), (rot_b[0][2], rot_b[1][2], rot_b[2][2])))
+    axes.extend(_cross(a, b) for a in zip(*rot_a) for b in zip(*rot_b))
 
-    corners_a = _box_corners(prim_a.hx, prim_a.hy, prim_a.hz, rot_a)
-    corners_b = _box_corners(prim_b.hx, prim_b.hy, prim_b.hz, rot_b)
-    best = float("inf")
+    half_a = (prim_a.hx, prim_a.hy, prim_a.hz)
+    half_b = (prim_b.hx, prim_b.hy, prim_b.hz)
+    delta = tuple(b-a for a, b in zip(center_a, center_b))
+    best = -math.inf
     for ax in axes:
-        if sum(value * value for value in ax) < 1e-12:
+        length = math.sqrt(sum(value * value for value in ax))
+        if length < 1e-9:
             # Cross products of parallel box axes are zero and do not define
             # a separating direction.
             continue
-        na = max(sum(c[i] * ax[i] for i in range(3)) for c in corners_a)
-        na -= min(sum(c[i] * ax[i] for i in range(3)) for c in corners_a)
-        nb = max(sum(c[i] * ax[i] for i in range(3)) for c in corners_b)
-        nb -= min(sum(c[i] * ax[i] for i in range(3)) for c in corners_b)
-        ca = sum(center_a[i] * ax[i] for i in range(3))
-        cb = sum(center_b[i] * ax[i] for i in range(3))
-        d = abs(ca - cb)
-        if d > na + nb:
-            return d - (na + nb)
-        best = min(best, na + nb - d)
-    return -best
+        ax = _scale(ax, 1 / length)
+        radius_a = sum(h * abs(p) for h, p in zip(half_a, _matvecT(rot_a, ax)))
+        radius_b = sum(h * abs(p) for h, p in zip(half_b, _matvecT(rot_b, ax)))
+        distance = abs(sum(d * v for d, v in zip(delta, ax)))
+        best = max(best, distance - radius_a - radius_b)
+    return best  # Conservative lower bound on clearance from the separating axes.
 
 
 def _pair_distance(prim_a: Primitive, center_a: Tuple[float, float, float], rot_a: Tuple[Tuple[float, float, float], ...],
@@ -531,6 +526,14 @@ class PantherCollision:
                     self.moveable_pairs.append((a, b))
 
         grippers = [n for n in names if n.startswith("link_lf") or n.startswith("link_rf")]
+        if self.mesh_boxes:
+            grippers.extend(n for n in ("left_connector", "right_connector") if n in self.mesh_boxes)
+            for n in arm_names + grippers:
+                self.moveable_pairs.append((n, "base_link"))
+            for a in grippers:
+                if a.startswith("link_lf") or a == "left_connector":
+                    self.moveable_pairs.extend((a, b) for b in grippers
+                                               if b.startswith("link_rf") or b == "right_connector")
         for g in grippers:
             for a in arm_names:
                 if g != a:
@@ -593,6 +596,7 @@ class PantherCollision:
     def check_state(self, joints: JointMap, lifting_m: float) -> Optional[List[Dict]]:
         """Return None if clear; otherwise list of violation dicts."""
         pose = self.pose(joints, lifting_m)
+        world_boxes = {name: self._world_mesh_boxes(pose, name) for name in self.mesh_boxes}
         violations: List[Dict] = []
         for a, b in self.moveable_pairs:
             if a not in pose or b not in pose:
@@ -618,7 +622,7 @@ class PantherCollision:
                     # Adjacent housings overlap by design; pairwise box bounds
                     # are particularly conservative around shared joints.
                     continue
-                a_boxes, b_boxes = self._world_mesh_boxes(pose, a), self._world_mesh_boxes(pose, b)
+                a_boxes, b_boxes = world_boxes.get(a, ()), world_boxes.get(b, ())
                 if not a_boxes or not b_boxes:
                     continue
                 best = min(_pair_distance(pa, ca, ra, pb, cb, rb)
@@ -648,7 +652,7 @@ class PantherCollision:
                 continue
             if self.mesh_boxes:
                 bottoms = []
-                for prim, center, rot in self._world_mesh_boxes(pose, name):
+                for prim, center, rot in world_boxes.get(name, ()):
                     q = _matvecT(rot, (0, 0, 1))
                     bottoms.append(center[2] - (prim.hx*abs(q[0]) + prim.hy*abs(q[1]) + prim.hz*abs(q[2])))
                 if not bottoms:

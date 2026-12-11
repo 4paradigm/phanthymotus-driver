@@ -86,21 +86,28 @@ def test_rotated_capsule_uses_world_center_and_orientation():
 def test_parallel_box_distance_skips_degenerate_cross_axes():
     box = Primitive("box", hx=0.5, hy=0.5, hz=0.5)
     identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-    assert _pair_distance(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(0.2)
+    assert _pair_distance(box, (0, 0, 0), identity, box, (2.2, 0, 0), identity) == pytest.approx(1.2)
 
 
 def test_neutral_pose_clear():
-    """Neutral pose should report no collisions."""
-    checker = _checker()
+    """At high lift, neutral arms clear the fixed base at the runtime margin."""
+    checker = _checker(clearance_m=0.03)
     violations = checker.check_state(
         {
             "joint_la0": 0.0, "joint_la1": 0.0, "joint_la2": 0.0, "joint_la3": 0.0,
             "joint_ra0": 0.0, "joint_ra1": 0.0, "joint_ra2": 0.0, "joint_ra3": 0.0,
             "joint_ra4": 0.0, "joint_ra5": 0.0, "joint_ra6": 0.0, "joint_ra7": 0.0,
         },
-        0.5,
+        0.8,
     )
     assert violations is None, violations
+
+
+def test_lift_path_checks_fixed_base_clearance():
+    checker = _checker(clearance_m=0.03)
+    joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
+    with pytest.raises(ValueError, match="base_link"):
+        checker.check_path(joints, 0.8, [{"lifting_m": 0.5}])
 
 
 def test_folded_arm_detected():
@@ -144,8 +151,8 @@ def test_check_path_interpolates():
         {
             **dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
         },
-        0.5,
-        [{"joints": {"joint_ra4": math.radians(5)}, "lifting_m": 0.5}],
+        0.8,
+        [{"joints": {"joint_ra4": math.radians(5)}, "lifting_m": 0.8}],
     )
 
 
@@ -155,7 +162,7 @@ def test_check_path_rejects_colliding():
     with pytest.raises(ValueError, match="collision"):
         checker.check_path(
             dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
-            0.5,
+            0.8,
             [
                 {
                     "joints": {
@@ -164,7 +171,7 @@ def test_check_path_rejects_colliding():
                         "joint_ra4": math.radians(150),
                         "joint_ra5": math.radians(150),
                     },
-                    "lifting_m": 0.5,
+                    "lifting_m": 0.8,
                 },
             ],
         )

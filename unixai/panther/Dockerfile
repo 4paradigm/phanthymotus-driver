@@ -70,7 +70,7 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py config.yaml driver.yaml /work/
 COPY resource/panther.urdf /work/resource/panther.urdf
-COPY panther-mesh-box-model.urdf /work/panther-mesh-box-model.urdf
+COPY collision.py panther-mesh-box-model.urdf /work/
 COPY panther-mesh-box-model.json /work/panther-mesh-box-model.json
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh
