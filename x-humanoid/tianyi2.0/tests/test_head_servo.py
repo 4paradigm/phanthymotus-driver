@@ -655,13 +655,35 @@ def test_watchdog_pause_and_stop_publish_feedback_anchored_hold(monkeypatch):
 
 
 def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
+    import struct
     from test_camera_lifecycle import _Ros2, device as DEV
 
     assert DEV.LaserScanPlugin.PREFIX == "laser_scan"
     slamtec = types.SimpleNamespace(get_laser_scan=lambda: None)
     plugin = DEV.LaserScanPlugin({}, "nvidia_desktop", _Ros2(), slamtec)
 
+    tool = plugin.get_tool()
+    assert [t["format"] for t in tool["topic_out"]] == ["sensor/pointcloud", "data/json"]
+    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan/points"
+    assert tool["topic_out"][1]["topic"] == "/nvidia_desktop/state/laser_scan"
+
+    packed = plugin._pack_pointcloud([
+        {"angle": 0.0, "distance": 2.0, "valid": True},
+        {"angle": math.pi / 2, "distance": 1.5, "valid": True},
+        {"angle": 0.5, "distance": 1.0, "valid": False},
+    ])
+    step, count = struct.unpack_from("<II", packed, 0)
+    assert (step, count) == (16, 2)
+    x0, y0, z0, i0 = struct.unpack_from("<ffff", packed, 8)
+    x1, y1, z1, i1 = struct.unpack_from("<ffff", packed, 24)
+    assert math.isclose(x0, 2.0, abs_tol=1e-5) and math.isclose(y0, 0.0, abs_tol=1e-5)
+    assert (z0, i0) == (0.0, 0.0)
+    assert math.isclose(x1, 0.0, abs_tol=1e-5) and math.isclose(y1, 1.5, abs_tol=1e-5)
+    assert (z1, i1) == (0.0, 0.0)
+
     assert plugin.dispatch("unknown_verb", {}) is None
-    assert plugin.dispatch("info", {})["state"] == "idle"
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "idle"
+    assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud", "data/json"]
     assert plugin.dispatch("start", {})["state"] == "running"
     assert plugin.dispatch("stop", {})["state"] == "idle"
