@@ -26,7 +26,7 @@ FRAME = "base_link"
 DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
 CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
 DEPTH_MAX_AGE_S = 0.5
-CAMERA_SAMPLE_WAIT_S = 2.0
+CAMERA_SAMPLE_WAIT_S = 4.0
 DEPTH_RECONNECT_AFTER_S = 5.0
 CAMERA_TF_WAIT_S = 0.5
 HEAD_CAMERA_MOUNT = "head_rs_link"
@@ -196,13 +196,14 @@ def _back_project_depth(depth, info, image_x, image_y):
 class DepthCamera:
     """Depth + intrinsics + TF for one camera; owned by one ROS node."""
 
-    def __init__(self, node, depth_max_age_s=DEPTH_MAX_AGE_S):
+    def __init__(self, node, depth_max_age_s=DEPTH_MAX_AGE_S, *, cancel_event=None):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
         from tf2_ros import Buffer, TransformListener
 
         self.node = node
         self._depth_max_age_s = depth_max_age_s
+        self._cancel = cancel_event if cancel_event is not None else threading.Event()
         self._camera_data = threading.Condition()
         self._depth = None
         self._camera_info = None
@@ -223,6 +224,10 @@ class DepthCamera:
     def _on_camera_info(self, info):
         with self._camera_data:
             self._camera_info = info
+            self._camera_data.notify_all()
+
+    def wake(self):
+        with self._camera_data:
             self._camera_data.notify_all()
 
     def _recover_depth_subscription(self, depth_max_age_s):
@@ -263,9 +268,12 @@ class DepthCamera:
 
         while True:
             with self._camera_data:
-                if tf_error is None and not camera_ready():
+                if not self._cancel.is_set() and tf_error is None and not camera_ready():
                     self._recover_depth_subscription(depth_max_age_s)
-                ready = self._camera_data.wait_for(camera_ready, timeout=max(0.0, deadline - time.monotonic()))
+                ready = self._camera_data.wait_for(lambda: self._cancel.is_set() or camera_ready(),
+                                                   timeout=max(0.0, deadline - time.monotonic()))
+                if self._cancel.is_set():
+                    raise CameraError("CANCELLED", "Move cancelled while waiting for camera data")
                 sample, info = self._depth, self._camera_info
             if not ready:
                 if tf_error is not None:
@@ -475,7 +483,7 @@ class Plugin:
                 if node is not None:
                     try:
                         # Start collecting TF before the first image-guided request.
-                        self._camera = DepthCamera(node, self._depth_max_age)
+                        self._camera = DepthCamera(node, self._depth_max_age, cancel_event=self._cancel)
                     except Exception as exc:
                         node.get_logger().warning(f"Could not initialize arm_pose camera: {exc}")
             return {"state": "ready" if self._transport is not None else "unavailable"}
@@ -484,6 +492,9 @@ class Plugin:
         with self._state_lock:
             self._cancel.set()
             worker = self._worker
+            camera = self._camera
+        if camera is not None:
+            camera.wake()
         # The worker publishes a current-position hold before it releases the
         # body-command lease, so wait for it instead of reporting idle while the
         # controller may still travel to the last setpoint.
@@ -689,7 +700,7 @@ class Plugin:
     def _image_location(self, coordinates):
         try:
             if self._camera is None:
-                self._camera = DepthCamera(self._transport.node, self._depth_max_age)
+                self._camera = DepthCamera(self._transport.node, self._depth_max_age, cancel_event=self._cancel)
             return self._camera.locate(*coordinates)
         except ImportError as exc:
             raise MotionError("DEPTH_UNAVAILABLE", "Q5 camera ROS interfaces unavailable") from exc
@@ -867,6 +878,7 @@ class Plugin:
             motion_deadline = now + ACTION_TIMEOUT_S - SETTLE_TIMEOUT_S - ACP_RESERVE_S
         deadline = min(now + IK_PREFLIGHT_TIMEOUT_S, motion_deadline)
         speed = self._speed if speed is None else speed
+        progress = {}
         try:
             self._guard()
             frame_budget = math.floor((motion_deadline - time.monotonic()) * self._rate)
@@ -876,11 +888,21 @@ class Plugin:
             retimed_points = []
             checked_points(chain, start, quaternion, points, self._rate, self._joint_speed, deadline,
                            joint_samples=samples, retimed_points=retimed_points,
-                           frame_budget=frame_budget, guard=self._guard)
+                           frame_budget=frame_budget, guard=self._guard, progress=progress)
             return [Waypoint(point, (), tuple(float(v) for v in values))
                     for point, values in zip(retimed_points, samples, strict=True)]
         except PlanningTimeout as exc:
-            raise MotionError("PLANNING_TIMEOUT", str(exc)) from exc
+            details = {
+                "frame_id": FRAME, "side": channel.removesuffix("_pose"),
+                **progress,
+                "start_m": start, "target_m": target, "published_frames": 0,
+                "planning_elapsed_s": round(time.monotonic() - now, 3),
+                "start_orientation_xyzw": quaternion,
+                "start_joint_positions_rad": {
+                    name: float(chain.joints[name]) for name in (*FIXED_BODY_JOINTS, *chain.names)
+                },
+            }
+            raise MotionError("PLANNING_TIMEOUT", str(exc), details=details) from exc
         except StepRateExceeded as exc:
             raise MotionError("IK_PATH_UNRESOLVED", str(exc)) from exc
         except WaypointJump as exc:
@@ -1184,7 +1206,7 @@ class FlangeChain:
 
 def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline, *,
                    joint_samples=None, diagnose=True, retimed_points=None,
-                   frame_budget=None, guard=None):
+                   frame_budget=None, guard=None, progress=None):
     """Validate the path, optionally adding frames wherever the arm needs more time."""
     orientation = _quaternion_matrix(quaternion)
     point, rotation, _ = chain.forward(chain.initial)
@@ -1203,6 +1225,10 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
         if guard is not None:
             guard()
         index, target = pending.popleft()
+        if progress is not None:
+            progress.update(nominal_waypoint=index, nominal_waypoints=len(points),
+                            solved_frames=accepted, subdivisions=accepted + 1 + len(pending) - len(points),
+                            last_solved_m=previous, next_setpoint_m=target)
         try:
             new_values = chain.solve(target, values, deadline, max_delta=step_budget)
         except InvalidPath as exc:

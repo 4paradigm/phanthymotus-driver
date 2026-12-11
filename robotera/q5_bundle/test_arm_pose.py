@@ -187,7 +187,7 @@ class ArmPoseTests(unittest.TestCase):
               patch.object(arm_pose, "DepthCamera") as camera):
             self.assertEqual(card.start(), {"state": "ready"})
             self.assertEqual(card.start(), {"state": "ready"})
-        camera.assert_called_once_with(transport.node, arm_pose.DEPTH_MAX_AGE_S)
+        camera.assert_called_once_with(transport.node, arm_pose.DEPTH_MAX_AGE_S, cancel_event=card._cancel)
         self.assertIs(card._camera, camera.return_value)
 
     def test_rejects_invalid_arguments(self):
@@ -226,6 +226,30 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual((status, result["error_code"]), ("error", "TARGET_IK_FAILED"))
         self.assertEqual(self.mpc.requests, ["query"])
         self.assertEqual(self.mpc.commands, [])
+
+    def test_ik_timeout_reports_progress_and_start_state_without_commands(self):
+        card = self.start_card(hardware_enable=True)
+        solve = arm_pose.FlangeChain.solve
+        attempted = []
+
+        def timeout_on_second_waypoint(chain, target, seed, deadline, *, max_delta=None):
+            attempted.append(target)
+            if len(attempted) == 2:
+                raise arm_pose.PlanningTimeout("Flange IK exceeded the preflight time budget")
+            return solve(chain, target, seed, deadline, max_delta=max_delta)
+
+        with patch.object(arm_pose.FlangeChain, "solve", timeout_on_second_waypoint):
+            status, result = self.run_move(card)
+        self.assertEqual((status, result["error_code"]), ("error", "PLANNING_TIMEOUT"))
+        details = result["details"]
+        self.assertEqual(details["published_frames"], 0)
+        self.assertEqual(details["nominal_waypoint"], 2)
+        self.assertEqual(details["solved_frames"], 1)
+        self.assertEqual(details["last_solved_m"], attempted[0])
+        self.assertEqual(details["next_setpoint_m"], attempted[1])
+        self.assertEqual(details["start_joint_positions_rad"]["right_arm_yaw_joint"],
+                         START_JOINTS["right_arm_yaw_joint"])
+        card._router.publish.assert_not_called()
 
     def test_unsolved_target_diagnostic_reports_endpoint_status(self):
         card = self.start_card()
@@ -387,12 +411,13 @@ class ArmPoseTests(unittest.TestCase):
         card._router.publish.assert_not_called()
 
         def cancel_locate(*coordinates):
-            card._cancel.set()
+            card.stop()
             return location
 
         card._camera.locate.side_effect = cancel_locate
         status, result = self.run_move(card, image_xy=(0.2, -0.1))
         self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
+        card._camera.wake.assert_called_once()
         card._router.publish.assert_not_called()
 
     def test_pose_reports_both_wrist_mounting_faces_without_motion(self):
