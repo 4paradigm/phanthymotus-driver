@@ -47,7 +47,8 @@ class _InputSession:
         if self.source is not None and source != self.source:
             raise ValueError("input_source_changed")
         if self.epoch is not None:
-            if epoch[0] < self.epoch[0] or epoch[1] < self.epoch[1]:
+            # 新连接可以从较小的跟踪空间编号重新开始。
+            if epoch < self.epoch:
                 raise ValueError("input_epoch_outdated")
             if (epoch == self.epoch and sequence <= self.sequence) or received_at < self.received_at:
                 raise ValueError("input_out_of_order")

@@ -135,10 +135,13 @@ class TrajectoryStore:
         if not isinstance(filename, str) or not RECORDING_NAME.fullmatch(filename):
             raise ValueError("invalid_trajectory_filename")
         fd = os.open(self.directory / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("invalid_trajectory_file")
-            raw = handle.read(MAX_BYTES + 1)
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(MAX_BYTES + 1)
+        finally:
+            os.close(fd)
         if len(raw) > MAX_BYTES:
             raise ValueError("trajectory_file_too_large")
         value = json.loads(raw)

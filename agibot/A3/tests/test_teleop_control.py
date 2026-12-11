@@ -121,6 +121,20 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.send(callback=old_callback)["reason"], "waiting_input")
         self.motion.observe.assert_called_once()
 
+    def test_pico_reconnect_accepts_reset_space_and_sequence_but_rejects_old_frames(self):
+        self.connect()
+        self.assertEqual(self.send(connection_epoch=1, space_epoch=5, sequence=100)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=0, sequence=0)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=1, space_epoch=6, sequence=101)["reason"],
+                         "input_epoch_outdated")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=1, sequence=1)["reason"],
+                         "waiting_baseline_confirmation")
+        self.assertEqual(self.send(connection_epoch=2, space_epoch=0, sequence=2)["reason"],
+                         "input_epoch_outdated")
+        self.assertEqual(self.motion.observe.call_count, 3)
+
     def test_losing_status_publisher_stops_motion(self):
         stopped = Event()
         self.motion.stop.side_effect = lambda **_: stopped.set()
@@ -279,6 +293,22 @@ class TeleopControlTest(unittest.TestCase):
         path.write_text(json.dumps(file))
         self.assertEqual(self.dispatch("play", filename=capture.filename)["error"], "trajectory_joint_excursion")
         self.factory.assert_not_called()
+
+    def test_trajectory_store_rejects_symlink_and_non_regular_files(self):
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (0.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        link = self.store.directory / Capture().filename
+        link.symlink_to(self.store.directory / capture.filename)
+        directory = self.store.directory / Capture().filename
+        directory.mkdir()
+        self.assertEqual(self.store.names(), [capture.filename])
+        with self.assertRaises(OSError):
+            self.store.load(link.name)
+        with self.assertRaisesRegex(ValueError, "invalid_trajectory_file"):
+            self.store.load(directory.name)
 
 
 if __name__ == "__main__":
