@@ -26,9 +26,12 @@ def env():
         c.srv_type = kinds[action]
         c.service_is_ready.return_value, c.call_async.side_effect = True, lambda _: Future()
     modules = {"aimdk_msgs": N(srv=N(**{SERVICES[a]: k for a, k in kinds.items()})),
-               "aimdk_msgs.msg": N(TtsStatus=object), "rclpy.qos": N(qos_profile_sensor_data=None)}
+               "aimdk_msgs.msg": N(TtsStatus=object), "rclpy.qos": N(qos_profile_sensor_data=None),
+               "std_msgs.msg": N(String=object)}
     with patch.dict(sys.modules, modules):
         session = TtsSession(node, replies.append)
+    node.count_publishers.return_value = 1
+    session.observe_outcomes(N(data="{}"))
     yield session, clients, replies
     session.close()
 
@@ -49,14 +52,14 @@ def test_validation(action, args):
         NativeTtsCard(Mock()).dispatch(action, args)
 
 
-@pytest.mark.parametrize("code,expected", [(3, "completed"), (4, "stopped"), (5, "failed"), (7, "failed"), (6, None)])
+@pytest.mark.parametrize("code,expected", [(3, None), (4, None), (5, "failed"), (7, "failed"), (6, None)])
 def test_terminal(env, code, expected):
     s, clients, replies = env
     reader, writer = mp.Pipe(duplex=False)
     with reader, writer:
         begin(env, args={"text": "x", "_trace": "owned", "_completion": writer})
         for domain, trace in (("other", "owned"), (DOMAIN, "other")):
-            s.observe(N(domain=domain, trace_id=trace, tts_status=N(value=3), error_message=""))
+            s.observe(N(domain=domain, trace_id=trace, tts_status=N(value=7), error_message=""))
             assert not reader.poll()
         if code == 4:
             stop = begin(env, "interrupt", {"trace_id": "owned"}, rid="stop")
@@ -75,20 +78,17 @@ def test_terminal(env, code, expected):
 @pytest.mark.parametrize("kind,state", [(0, "completed"), (1, "stopped")])
 def test_native_outcome_after_link_outage(env, kind, state):
     session, clients, _ = env
-    session.sdk_completion = True
-    session.node.count_publishers.return_value = 1
     trace = "q1-tts-" + "a" * 32
     reader, writer = mp.Pipe(duplex=False)
     with reader, writer:
         item = begin(env, args={"text": "test", "_trace": trace, "_completion": writer})
-        clients["speak"].call_async.assert_not_called()
-        session.observe_outcomes(N(data="{}"))
-        session.tick()
         clients["speak"].call_async.assert_called_once()
         item["future"].set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
                                    tts_resp=N(is_success=True, trace_id=trace)))
         session.tick()
         session.observe(N(domain=DOMAIN, trace_id=trace, tts_status=N(value=4), error_message=""))
+        session.observe(N(domain="", trace_id=trace + "_15PzB0MTAKhetz9bod1BMgV",
+                          tts_status=N(value=4), error_message=""))
         assert not reader.poll()
 
         binding = (f"[2026-12-11 19:57:34.801765][Info][5050][audio.cpp:876] "
@@ -115,6 +115,17 @@ def test_native_outcome_after_link_outage(env, kind, state):
         assert result["trace_id"] == trace and trace not in session.playing
         session.observe_outcomes(retained)  # repeated snapshots have no recipient
         assert outcomes.update([], [], 11 + RETENTION_S + 1) == {}
+
+
+def test_missing_outcome_service_rejects_speech_before_vendor_send(env):
+    session, clients, replies = env
+    session.node.count_publishers.return_value = 0
+    waiting = begin(env)
+    assert waiting["future"] is None
+    waiting["until"] = 0
+    session.tick()
+    assert replies[-1][2]["error"] == "completion_unavailable"
+    clients["speak"].call_async.assert_not_called()
 
 
 def test_outcome_reader_waits_for_complete_record_and_follows_rotation(tmp_path):
@@ -164,7 +175,7 @@ def test_sentence_stop_preserves_other_playback(env, ready):
         begin(env, "interrupt", {"trace_id": "one"}, rid="stop-one")
         if ready:
             assert clients["interrupt"].call_async.call_args.args[0].trace_id == "one"
-            s.observe(N(domain=DOMAIN, trace_id="one", tts_status=N(value=4), error_message=""))
+            s.observe_outcomes(N(data='{"one": "stopped"}'))
         assert readers["one"].poll() and not readers["two"].poll() and "two" in s.playing
         begin(env, "interrupt_all", rid="stop-all")
         if ready:

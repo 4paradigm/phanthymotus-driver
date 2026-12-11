@@ -178,26 +178,37 @@ on the canvas.
 `on_notify` speaks, `on_interrupt_speak` and `on_interrupt_all` call `interrupt_all`. Only
 sentences this card started are ever stopped.
 
-A `speak` reply only means the firmware accepted the sentence. Its ACP event follows the
-firmware's status for that trace on `/interaction/tts_status`: END completes, STOP cancels,
-ERROR fails, and so does NOT_INQUE (the firmware refused to queue it). No status within
-120 s is an error, never a success. Requests are never retried automatically. The extra
-firmware interfaces this needs are in [`tts_interfaces/`](tts_interfaces/README.md).
+A `speak` reply confirms firmware acceptance. The Q1 AudioSDK outcome service
+identifies completion and interruption by playback session and trace. Firmware
+`release-v1.2.1.18` reports both as STOP on the raw status topic. The driver
+uses that topic only for trace-matched ERROR and NOT_INQUE failures. Requests
+are never retried. An action with no result within 120 s reports an error.
 
-### Q1 firmware release-v1.2.1.18
+### Install the required outcome service
 
-This firmware reports both normal completion and interruption as STOP. For a
-controlled test, run `tts_outcome_bridge.py` as the Q1 controller's `run` user with
-ROS Humble and the controller's aimdk interface workspace sourced. Start the
-matching driver image with `Q1_TTS_AUDIO_SDK=1`. The bridge uses the native AudioSDK
-terminal event and the agent's matching playback session to identify the phrase.
-It publishes retained results every 250 ms so a driver that rejoins DDS can
-receive outcomes for actions it still tracks. Results are retained for 180 s.
+Firmware `release-v1.2.1.18` (`545ff518`) is supported. Extract the outcome
+service from `/deploy/q1-tts/` in the candidate image, or use the two files
+from the matching source revision:
 
-In this mode the bridge must be online when starting new speech. The 120 s action
-deadline still applies, and a driver or bridge restart may lose pending actions.
-Use this bridge for a test session. It stops at 32 MiB of AudioSDK diagnostics
-and closes its capture on normal shutdown. Stop it with Ctrl+C after the test.
+- [`tts_outcome_bridge.py`](tts_outcome_bridge.py)
+- [`motus-q1-tts-outcomes.service`](deploy/motus-q1-tts-outcomes.service)
+
+Place both files on the Q1 controller. As its `run` user, from that directory:
+
+```bash
+install -D -m 0644 tts_outcome_bridge.py ~/.local/libexec/motus-q1/tts_outcome_bridge.py
+install -D -m 0644 motus-q1-tts-outcomes.service ~/.config/systemd/user/motus-q1-tts-outcomes.service
+systemctl --user daemon-reload
+systemctl --user enable --now motus-q1-tts-outcomes.service
+systemctl --user status motus-q1-tts-outcomes.service
+```
+
+Deploy the Q1 driver image normally. Speech requires a fresh result-service
+heartbeat and is rejected before calling the firmware if the service is
+unavailable. Volume remains available. The service publishes results for
+180 s so a driver that reconnects before its action deadline can recover them.
+It rotates diagnostic captures at 32 MiB and retains results across rotations.
+Restarting either process can lose pending actions.
 
 ## Photos and video with `vision_capture`
 

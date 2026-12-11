@@ -1,0 +1,14 @@
+[Unit]
+Description=Motus Q1 native speech outcomes
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -c '. /opt/ros/humble/setup.bash && . /robot/software/interface/setup.bash && exec /usr/bin/python3 -u "%h/.local/libexec/motus-q1/tts_outcome_bridge.py"'
+Environment=ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

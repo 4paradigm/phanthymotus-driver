@@ -5,8 +5,8 @@ import socket
 import tempfile
 import time
 from collections import defaultdict, deque
-from contextlib import contextmanager, suppress
-from os import fstat
+from contextlib import ExitStack, contextmanager, suppress
+from os import fstat, getuid
 from pathlib import Path
 
 TOPIC = "/motus/q1/tts_outcomes"
@@ -92,7 +92,7 @@ def follow_agent(stream, path):
 
 @contextmanager
 def capture(directory):
-    hub, = Path("/run/user/1000/audiosdk/v1/hubs").glob("*.sock")
+    hub, = Path(f"/run/user/{getuid()}/audiosdk/v1/hubs").glob("*.sock")
 
     def query(command):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
@@ -116,8 +116,7 @@ def capture(directory):
         path = Path(reply.removeprefix("OK started path="))
         if path.parent != Path(directory):
             raise RuntimeError("AudioSDK returned an unexpected diagnostic path")
-        with path.open("rb") as diagnostic:
-            yield instance, diagnostic, status
+        yield instance, path, status
     finally:
         if query("STOP " + instance) != "OK stopped":
             raise RuntimeError("Could not close this AudioSDK diagnostic capture")
@@ -138,27 +137,28 @@ def main():
     node = rclpy.create_node("motus_q1_tts_outcome_bridge")
     publisher = node.create_publisher(String, TOPIC, 1)
     try:
-        with tempfile.TemporaryDirectory(prefix="q1-tts-outcomes-") as directory:
-            with capture(directory) as (instance, diagnostic, status):
-                outcomes = Outcomes(instance)
-                next_check = 0.0
-
-                def publish():
-                    nonlocal stream, next_check
-                    now = time.monotonic()
-                    if now >= next_check:
-                        if "logging=on" not in status():
-                            raise RuntimeError("Q1 AudioSDK capture is no longer running")
-                        next_check = now + 1
-                    if fstat(diagnostic.fileno()).st_size >= DIAGNOSTIC_LIMIT:
-                        raise RuntimeError("Q1 AudioSDK capture reached 32 MiB; stop and start a new session")
+        outcomes = None
+        while rclpy.ok():
+            with tempfile.TemporaryDirectory(prefix="q1-tts-outcomes-") as directory, ExitStack() as logs:
+                with capture(directory) as (instance, path, status):
+                    if outcomes is None or outcomes.instance != instance:
+                        outcomes = Outcomes(instance)
+                    diagnostic = logs.enter_context(path.open("rb"))
+                    next_check = 0.0
+                    while rclpy.ok() and fstat(diagnostic.fileno()).st_size < DIAGNOSTIC_LIMIT:
+                        now = time.monotonic()
+                        if now >= next_check:
+                            if "logging=on" not in status():
+                                raise RuntimeError("Q1 AudioSDK capture is no longer running")
+                            next_check = now + 1
+                        stream, bindings = follow_agent(stream, agent_path)
+                        results = outcomes.update(bindings, read_records(diagnostic), now)
+                        publisher.publish(String(data=json.dumps(results)))
+                        rclpy.spin_once(node, timeout_sec=0.25)
+                # STOP flushes the previous capture. Keep its last callbacks before rotating.
+                while records := read_records(diagnostic):
                     stream, bindings = follow_agent(stream, agent_path)
-                    results = outcomes.update(bindings, read_records(diagnostic), now)
-                    publisher.publish(String(data=json.dumps(results)))
-
-                node.create_timer(0.25, publish)
-                print("Q1 native TTS outcomes ready", flush=True)
-                rclpy.spin(node)
+                    outcomes.update(bindings, records, time.monotonic())
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

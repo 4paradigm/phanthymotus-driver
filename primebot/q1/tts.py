@@ -2,12 +2,10 @@
 
 ``NativeTtsCard`` runs in the driver process and validates calls; ``TtsSession``
 runs in the vendor-link child, next to the motion session, and owns the ROS
-clients. A spoken sentence is tagged with our own trace id and domain, and its
-ACP completion is sent only when the firmware reports a terminal state for that
-trace on ``/interaction/tts_status``. Acceptance of ``PlayTts`` is not playback.
+clients. The AudioSDK outcome service confirms playback completion or interruption
+for each trace. The firmware status topic supplies trace-matched failures.
 """
 import json
-import os
 import threading
 import time
 from contextlib import ExitStack, suppress
@@ -23,9 +21,9 @@ PLAYBACK_TIMEOUT_S = 120      # no terminal event by then: report an error, neve
 REQUEST_TIMEOUT_S = 13
 MAX_PLAYING = 16
 PRIORITY_LEVEL = 6
-# TtsStatusType (tts_interfaces/msg). NOT_INQUE means the firmware refused to
-# queue the sentence, so it will never play and no other terminal state follows.
-TERMINAL = {3: "completed", 4: "stopped", 5: "failed", 7: "failed"}
+# ERROR and NOT_INQUE are failures when the firmware echoes our domain and trace.
+# The raw topic collapses successful playback and interruption into STOP.
+FAILURE_STATES = (5, 7)
 STOPPING = ("interrupt", "interrupt_all")
 COMPLETION_TOPIC = "/motus/q1/tts_outcomes"
 COMPLETION_STALE_S = 2
@@ -147,16 +145,14 @@ class TtsSession:
         from aimdk_msgs import srv
         from aimdk_msgs.msg import TtsStatus
         from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
         self.node, self.send = node, send
         self.pending = {}   # rid -> {"action", "args", "future", "deadline", "until"}
         self.playing = {}   # trace -> (completion writer, expiry)
         self.clients = {action: node.create_client(getattr(srv, name), "/aimdk_5Fmsgs/srv/" + name)
                         for action, name in SERVICES.items()}
-        self.sdk_completion = os.environ.get("Q1_TTS_AUDIO_SDK") == "1"
         self.outcomes_seen = float("-inf")
-        if self.sdk_completion:
-            from std_msgs.msg import String
-            node.create_subscription(String, COMPLETION_TOPIC, self.observe_outcomes, 1)
+        node.create_subscription(String, COMPLETION_TOPIC, self.observe_outcomes, 1)
         node.create_subscription(TtsStatus, "/interaction/tts_status", self.observe, qos_profile_sensor_data)
 
     # -- playback --------------------------------------------------------------
@@ -169,9 +165,8 @@ class TtsSession:
                              "execution_confirmed": state in ("completed", "stopped")})
 
     def observe(self, msg):
-        state = TERMINAL.get(msg.tts_status.value)
-        if msg.domain == DOMAIN and state and (not self.sdk_completion or state == "failed"):
-            self.ended(msg.trace_id, state, msg.error_message)
+        if msg.domain == DOMAIN and msg.tts_status.value in FAILURE_STATES:
+            self.ended(msg.trace_id, "failed", msg.error_message)
 
     def observe_outcomes(self, msg):
         try:
@@ -185,6 +180,10 @@ class TtsSession:
             state = outcomes[trace]
             if state in ("completed", "stopped"):
                 self.ended(trace, state)
+
+    def outcomes_ready(self, now):
+        return (now - self.outcomes_seen <= COMPLETION_STALE_S and
+                self.node.count_publishers(COMPLETION_TOPIC) == 1)
 
     def close(self):
         for trace in list(self.playing):
@@ -241,8 +240,12 @@ class TtsSession:
         for rid, item in list(self.pending.items()):
             if now >= item["until"]:
                 sent = item["future"] is not None
-                self.finish(rid, failure("response_timeout" if sent else "service_unavailable",
-                                         "厂家服务超时，不自动重试", sent))
+                if not sent and item["action"] == "speak" and not self.outcomes_ready(now):
+                    result = failure("completion_unavailable", "Q1 原生播报终态服务未就绪，本次未发送")
+                else:
+                    result = failure("response_timeout" if sent else "service_unavailable",
+                                     "厂家服务超时，不自动重试", sent)
+                self.finish(rid, result)
                 continue
             try:
                 if item["future"] is None:
@@ -258,13 +261,8 @@ class TtsSession:
         client = self.clients[action]
         if not client.service_is_ready():
             return
-        if action == "speak":
-            if self.sdk_completion:
-                if (now - self.outcomes_seen > COMPLETION_STALE_S or
-                        self.node.count_publishers(COMPLETION_TOPIC) != 1):
-                    return
-            elif not self.node.count_publishers("/interaction/tts_status"):
-                return   # without status events the sentence could never complete
+        if action == "speak" and not self.outcomes_ready(now):
+            return
         request = client.srv_type.Request()
         header = request.header if action in ("speak", "interrupt") else request.request
         header.header.stamp = self.node.get_clock().now().to_msg()
