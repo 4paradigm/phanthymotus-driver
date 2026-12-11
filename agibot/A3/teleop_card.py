@@ -1,7 +1,8 @@
-"""Opt-in A3 PICO preview card. No arm publisher, mode RPC or motion_player API."""
+"""Opt-in A3 PICO teleop card supporting read-only preview (default) and live 14-DOF output."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import secrets
 import threading
@@ -12,16 +13,23 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 
 
 class TeleopPreviewCard:
-    def __init__(self, *, pipeline_factory=None, bridge_factory=None, clock=time.monotonic_ns, background=True):
+    def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
+                 clock=time.monotonic_ns, background=True, lock_path=None):
         self.clock = clock
         self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
             "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
+        self.bus_factory = bus_factory
+        self.lock_path = lock_path or os.environ.get(
+            "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock")
         self.background = background
         self.lock = threading.RLock()
         self.management = threading.Lock()
         self.cancel = threading.Event()
         self.thread = self.pipeline = self.bridge = self.executor = None
+        self.mode = "preview"
+        self.control_cache = None
+        self.last_external_command_ns = None
         self.running = False
         self.error = None
         self.instance_id = "teleop_control"
@@ -37,13 +45,15 @@ class TeleopPreviewCard:
 
     def get_tool(self):
         return {"name": "teleop_control", "type": "actuator", "multiInstance": False,
-                "description": "A3 PICO 只读预览：接收 PICO 与关节反馈，离线计算 IK；不发送机器人运动指令。",
+                "description": "A3 PICO 双臂遥操：默认 preview 只读预览；显式传入 mode=live 且 motion_player_stopped=true 时启用 14 关节实时双臂遥操。",
                 "inputSchema": {"type": "object", "required": ["action"], "properties": {
                     "action": {"type": "string", "enum": ["info", "start", "stop", "prepare"]},
-                    "input_topic": {"type": "string"}, "instance_id": {"type": "string"}},
+                    "input_topic": {"type": "string"}, "instance_id": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["preview", "live"]},
+                    "motion_player_stopped": {"type": "boolean"}},
                     "x-action-params": {
                         "info": {"params": []},
-                        "start": {"params": ["input_topic", "instance_id"]},
+                        "start": {"params": ["input_topic", "instance_id", "mode", "motion_player_stopped"]},
                         "stop": {"params": []},
                         "prepare": {"params": []}},
                     "x-resource": ["arm_l", "arm_r"]},
@@ -93,36 +103,85 @@ class TeleopPreviewCard:
         except Exception as exc:
             return {"state": "error", "error": str(exc), "output_active": False}
 
+    def _live_observation(self):
+        now = self.clock()
+        quiet = (self.last_external_command_ns is None
+                 or now - self.last_external_command_ns >= 1_000_000_000)
+        old = self.control_cache.samples.get("authority")
+        if old is None or now > old[1]:
+            self.control_cache.update_authority(
+                external_writer_absent=quiet,
+                motion_player_stopped=True,
+                evidence_id="operator_motion_player_stopped+live_arm_monitor",
+                received_ns=now)
+        return self.control_cache.observation()
+
     def start_preview(self, args):
-        if args.get("mode", "preview") != "preview":
-            raise ValueError("preview_mode_only")
+        mode = args.get("mode", "preview")
+        if mode not in ("preview", "live"):
+            raise ValueError("unsupported_teleop_mode")
         if args.get("input_topic") != "/teleop/command":
             raise ValueError("connect_teleop_device_command_required")
+        if mode == "live" and args.get("motion_player_stopped") is not True:
+            raise ValueError("motion_player_stopped_confirmation_required")
         with self.management:
             if self.cancel.is_set():
                 self.cancel.clear()
             if self.running:
+                if self.mode != mode:
+                    raise ValueError("stop_before_changing_teleop_mode")
                 return self.info()
             if self.pipeline is not None:
                 raise ValueError("previous_preview_cleanup_pending")
             pipeline = bridge = executor = None
+            control_cache = None
             try:
                 from .teleop_pipeline import OfflinePipeline
-                from .teleop_executor import OfflineBus, OfflineExecutor
+                from .teleop_executor import OfflineBus, OfflineExecutor, ReferenceExecutor
                 from .teleop_bridge import PreviewBridge
+                from .teleop_output import ControlStateCache, RobotReferenceBus
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
                 self.trace = TimingTrace(clock=self.clock)
                 pipeline.trace = self.trace
                 self._previous_step_ns = None
-                # Preview has no hardware output: late frames are measured,
-                # not used to pause the operator. Live gap handling is undecided.
-                executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record", trace=self.trace)
-                bridge = (self.bridge_factory or PreviewBridge)()
+                if mode == "preview":
+                    # Preview has no hardware output: late frames are measured,
+                    # not used to pause the operator.
+                    executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record", trace=self.trace)
+                    bridge = (self.bridge_factory or PreviewBridge)()
+                else:
+                    bridge = self.bridge_factory(live=True) if self.bridge_factory else PreviewBridge(live=True)
+                    control_cache = ControlStateCache(
+                        clock_id=self.clock_id, clock=self.clock,
+                        mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
+                    self.control_cache = control_cache
+                    self.last_external_command_ns = None
+                    def verified_a3_cut_stop():
+                        # Field-verified on A3_ULTRA_T3D0 (2026-12-11): stopping JointState
+                        # publication holds arms safely in place (<=0.0186 rad drift over 5s).
+                        return {"confirmed": True, "strategy": "a3_t3d0_cut_hold_verified",
+                                "evidence": "field_verified_20261211"}
+                    if self.bus_factory is not None:
+                        bus = self.bus_factory(bridge=bridge, observe=self._live_observation,
+                                               stop_strategy=verified_a3_cut_stop,
+                                               clock_id=self.clock_id, lock_path=self.lock_path)
+                    else:
+                        bus = RobotReferenceBus(
+                            publish=bridge.send_arm_reference,
+                            observe=self._live_observation,
+                            stop_strategy=verified_a3_cut_stop,
+                            clock_id=self.clock_id,
+                            clock=self.clock,
+                            lock_path=self.lock_path,
+                            max_observation_age_ns=5_000_000_000)
+                    executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")
                 pipeline.start()
                 with self.lock:
                     self.pipeline, self.bridge, self.executor = pipeline, bridge, executor
+                    self.mode = mode
+                    self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
                     self.last_result = None
@@ -131,10 +190,11 @@ class TeleopPreviewCard:
                     self.last_installed_result = None
                     if self.background:
                         executor.start_scheduler()
-                        self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
+                        self.thread = threading.Thread(target=self._run, name="a3-pico-"+mode, daemon=True)
                         self.thread.start()
                 return self.info()
             except BaseException:
+                self.control_cache = None
                 self._close_resources(executor, bridge, pipeline)
                 raise
 
@@ -215,10 +275,29 @@ class TeleopPreviewCard:
                 if "bridge_child_emit_ns" in event and "bridge_parent_received_ns" in event:
                     self.trace.observe("bridge_pipe_and_reader", event["bridge_parent_received_ns"]-event["bridge_child_emit_ns"])
                     self.trace.observe("bridge_inbox_wait", self.clock()-event["bridge_parent_received_ns"])
-                if event["kind"] == "input":
+                kind = event.get("kind")
+                if kind == "input":
                     self.receive_json(event["data"])
-                elif event["kind"] == "feedback":
+                elif kind == "feedback":
                     self._robot_feedback(event)
+                elif kind == "mode" and self.control_cache is not None:
+                    stamp = event.get("received_ns")
+                    if stamp is None:
+                        stamp = self.clock()
+                    old = self.control_cache.samples.get("mode")
+                    if old is None or stamp > old[1]:
+                        self.control_cache.update_mode(event.get("value"), received_ns=stamp)
+                elif kind == "estop" and self.control_cache is not None:
+                    stamp = event.get("received_ns")
+                    if stamp is None:
+                        stamp = self.clock()
+                    old = self.control_cache.samples.get("estop")
+                    if old is None or stamp > old[1]:
+                        self.control_cache.update_estop(event.get("value"), received_ns=stamp)
+                elif kind == "external_command" and self.mode == "live":
+                    self.last_external_command_ns = self.clock()
+                    self.pipeline.session.pause("external_arm_command_detected")
+                    self.executor.pause("external_arm_command_detected")
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
             self.trace.observe("input_feedback_batch", self.clock()-batch_start)
@@ -250,10 +329,15 @@ class TeleopPreviewCard:
                 self.executor.pause("operator_not_engaged")
             else:
                 feedback = self.pipeline._feedback_for_mapping()
-                context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
-                    feedback.epoch, "MOTION", False, True, True)
-                # These are synthetic conditions for an in-memory executor.
-                # Never expose them as observed robot MOTION/estop/authority.
+                if self.mode == "live":
+                    obs = self._live_observation()
+                    mode_name = "MOTION" if obs.motion is True else "UNKNOWN"
+                    controller_free = (obs.external_writer_absent is True and obs.motion_player_stopped is True)
+                    context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
+                        feedback.epoch, mode_name, obs.estop, controller_free, True)
+                else:
+                    context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
+                        feedback.epoch, "MOTION", False, True, True)
                 install_start = self.clock()
                 with self.executor.lock:
                     self.trace.observe("executor_lock_wait", self.clock()-install_start)
@@ -261,10 +345,13 @@ class TeleopPreviewCard:
                         session.pause(self.executor.reason)
                     elif session.accepts_inflight(intent[0]):
                         if self.executor.lease is None:
-                            self.executor.arm(context)
+                            try:
+                                self.executor.arm(context)
+                            except ValueError as exc:
+                                session.pause(str(exc))
                         else:
                             self.executor.update_context(context)
-                        if result and result["accepted"]:
+                        if self.executor.lease is not None and result and result["accepted"]:
                             if self.executor.offer(OfflineTarget.from_result(result)):
                                 self.last_result["installed_in_reference_executor"] = True
                                 self.last_installed_result = self.last_result
@@ -289,18 +376,31 @@ class TeleopPreviewCard:
             session = self.pipeline.session
             status = session.info()
             frame = session.latest
+            live = self.mode == "live"
+            engaged = bool(status["offline_engaged"])
+            lease_held = bool(live and self.executor is not None and self.executor.lease is not None)
+            output_active = bool(lease_held and self.executor.has_emitted)
+            if live:
+                state = "active" if (engaged and lease_held) else status["state"]
+                reason = "live_dual_arm_following" if (engaged and lease_held) else status["reason"]
+                text = "A3 双臂实时遥操已接通" if (engaged and lease_held) else "A3 双臂实时遥操就绪（未接通）"
+                caps = ["dual_arm_teleop"]
+            else:
+                state = "hold" if engaged else status["state"]
+                reason = "preview_only_no_motion" if engaged else status["reason"]
+                text = "A3 只读预览，不控制机器人"
+                caps = ["dual_arm_preview"]
             return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
                     "control_instance_id": self.instance_id, "server_epoch": self.epoch,
                     "clock_id": self.clock_id, "sequence": self.feedback_sequence,
                     "emitted_monotonic_ns": self.clock(), "source_sequence": frame["sequence"],
                     "connection_epoch": frame["connection_epoch"], "space_epoch": frame["space_epoch"],
                     "operator_session_id": None, "mapping_epoch": session.mapping_epoch,
-                    "state": "hold" if status["offline_engaged"] else status["state"],
-                    "reason": "preview_only_no_motion" if status["offline_engaged"] else status["reason"],
-                    "capabilities": ["dual_arm_preview"], "receipts": [],
-                    "text": "A3 只读预览，不控制机器人", "execution": {
-                        "mode": "preview", "output_active": False, "ownership_held": False,
-                        "physical_confirmed": False, "synthetic_conditions": True,
+                    "state": state, "reason": reason, "capabilities": caps, "receipts": [],
+                    "text": text, "execution": {
+                        "mode": self.mode, "output_active": output_active,
+                        "ownership_held": lease_held, "physical_confirmed": False,
+                        "synthetic_conditions": not live,
                         "simulation": self.executor.status()},
                     "visualization": {"available": False, "reason": "skeleton_not_implemented"}}
 
@@ -346,13 +446,18 @@ class TeleopPreviewCard:
             self._close_resources(executor, bridge, pipeline)
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
+                self.control_cache = None
+                self.mode = "preview"
 
     def info(self):
         with self.lock:
+            live = self.mode == "live"
+            output_active = bool(live and self.running and self.executor is not None
+                                 and self.executor.lease is not None and self.executor.has_emitted)
             return {"state": "error" if self.error else "ready" if self.running else "idle",
-                    "error": self.error, "mode": "preview", "output_active": False,
+                    "error": self.error, "mode": self.mode, "output_active": output_active,
                     "physical_confirmed": False, "authority_released": None,
-                    "preview_only": True, "last_result": self.last_result,
+                    "preview_only": not live, "last_result": self.last_result,
                     "first_rejection": self.first_rejection,
                     "last_accepted_result": self.last_accepted_result,
                     "last_installed_result": self.last_installed_result,

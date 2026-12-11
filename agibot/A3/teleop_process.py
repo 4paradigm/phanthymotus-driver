@@ -65,8 +65,11 @@ class TeleopProcessCard:
                 if self.cancel.is_set():
                     raise ValueError("coordinator_start_cancelled")
                 self.epoch = secrets.token_hex(16)
+                env = dict(os.environ)
+                if self.plugin_config.get("arm_output_lock"):
+                    env["A3_OUTPUT_LOCK_PATH"] = str(self.plugin_config["arm_output_lock"])
                 self.process = subprocess.Popen([*command, str(child.fileno())],
-                    pass_fds=(child.fileno(),), start_new_session=True,
+                    pass_fds=(child.fileno(),), start_new_session=True, env=env,
                     stdin=subprocess.DEVNULL, stdout=None, stderr=None)
                 self.channel = parent
             child.close()
@@ -125,8 +128,10 @@ class TeleopProcessCard:
         with self.lock:
             try:
                 if action == "start":
-                    if args.get("input_topic") != "/teleop/command" or args.get("mode", "preview") != "preview":
+                    if args.get("input_topic") != "/teleop/command" or args.get("mode", "preview") not in ("preview", "live"):
                         raise ValueError("preview_command_connection_required")
+                    if args.get("mode") == "live" and args.get("motion_player_stopped") is not True:
+                        raise ValueError("motion_player_stopped_confirmation_required")
                     if self.process is None:
                         self.cancel.clear()
                         self.error = None

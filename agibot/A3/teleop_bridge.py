@@ -1,5 +1,8 @@
-"""Isolated ROS preview bridge. Robot domain only subscribes; never publishes.
+"""Isolated ROS bridge for A3 PICO teleop.
 
+In preview mode (default), robot domain only subscribes and never publishes.
+In live mode (explicit opt-in), robot_live child subscribes arm/waist/estop/command,
+polls MDU GetAction at <=0.25 Hz, and publishes validated 14-DOF JointState frames.
 Core input FIFO is bounded; overflow latches a fault rather than dropping a
 release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
 """
@@ -14,10 +17,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_kinematics import finite_vector
+from .teleop_output import RosJointReferenceWriter, decode_emergency
 
 
 class JointSamples:
@@ -84,10 +89,14 @@ def core_environment(profile):
 
 
 class PreviewBridge:
-    def __init__(self, profile="/opt/phanthy-motus/dds-local.xml"):
+    def __init__(self, profile="/opt/phanthy-motus/dds-local.xml", *, live=False, robot_profile=None):
+        self.live = bool(live)
         self.lock = threading.Lock()
+        self.arm_write_lock = threading.Lock()
         self.events = deque(maxlen=128)
         self.latest_feedback = None
+        self.latest_mode = None
+        self.latest_estop = None
         self.pending_state = queue.Queue(maxsize=1)
         self.fault = None
         self.closed = threading.Event()
@@ -96,13 +105,18 @@ class PreviewBridge:
         self.protocol_streams = []
         self.ready = set()
         self.sequence = 0
+        robot_role = "robot_live" if self.live else "robot"
         try:
-            for role in ("core", "robot"):
+            for role in ("core", robot_role):
                 env = core_environment(profile) if role == "core" else dict(os.environ)
-                if role == "robot":
+                if role != "core":
                     env.update(ROS_DOMAIN_ID="232", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                                ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811",
                                ROS_SUPER_CLIENT="TRUE", ROS_LOCALHOST_ONLY="0")
+                    if self.live:
+                        candidate = robot_profile or env.get("FASTRTPS_DEFAULT_PROFILES_FILE") or "/opt/phanthy-motus/data/a3-relay/dds-profile.xml"
+                        if candidate and Path(candidate).is_file():
+                            env["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(candidate)
                 parent_channel, child_channel = socket.socketpair()
                 try:
                     child = subprocess.Popen(python_command()+["-m", "agibot.A3.teleop_bridge", role,
@@ -147,10 +161,14 @@ class PreviewBridge:
                 with self.lock:
                     if value.get("kind") == "ready":
                         self.ready.add(role)
-                    elif value.get("kind") == "feedback" and role == "robot":
+                    elif value.get("kind") == "feedback" and role in ("robot", "robot_live"):
                         self.sequence += 1
                         value.update(sequence=self.sequence)
                         self.latest_feedback = value
+                    elif value.get("kind") == "mode" and role == "robot_live":
+                        self.latest_mode = value
+                    elif value.get("kind") == "estop" and role == "robot_live":
+                        self.latest_estop = value
                     else:
                         if len(self.events) == self.events.maxlen:
                             raise ValueError("preview_input_overflow")
@@ -169,7 +187,30 @@ class PreviewBridge:
             if self.latest_feedback:
                 events.insert(0, self.latest_feedback)
                 self.latest_feedback = None
+            if self.latest_estop:
+                events.insert(0, self.latest_estop)
+                self.latest_estop = None
+            if self.latest_mode:
+                events.insert(0, self.latest_mode)
+                self.latest_mode = None
             return events
+
+    def send_arm_reference(self, names, positions, velocities, efforts):
+        if not self.live:
+            raise ValueError("live_mode_required_for_arm_output")
+        self.check()
+        payload = json.dumps({
+            "kind": "arm_command",
+            "names": list(names),
+            "positions": list(positions),
+            "velocities": list(velocities),
+            "efforts": list(efforts),
+        }, allow_nan=False, separators=(",", ":")) + "\n"
+        with self.arm_write_lock:
+            if self.closed.is_set() or len(self.children) < 2 or self.children[1].poll() is not None:
+                raise ValueError("robot_live_bridge_unavailable")
+            self.children[1].stdin.write(payload)
+            self.children[1].stdin.flush()
 
     def publish(self, feedback):
         self.check()
@@ -235,7 +276,7 @@ def serve(role, protocol):
     from std_msgs.msg import String
     from sensor_msgs.msg import JointState
     rclpy.init()
-    node = Node("a3_teleop_preview_"+role)
+    node = Node("a3_teleop_"+("live" if role == "robot_live" else "preview_"+role))
     output_lock = threading.Lock()
     def emit(value):
         with output_lock:
@@ -246,6 +287,7 @@ def serve(role, protocol):
             protocol.sendall(encoded.encode("utf-8"))
     subscriptions = []
     stop = threading.Event()
+    live_writer = None
     if role == "core":
         qos = QoSProfile(depth=16, reliability=ReliabilityPolicy.RELIABLE)
         def command(msg):
@@ -285,14 +327,65 @@ def serve(role, protocol):
         for name in ("arm", "waist"):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
+        if role == "robot_live":
+            from ros2_plugin_proto.msg import RosMsgWrapper
+            own_frame_id = f"motus_teleop_live_{os.getpid()}"
+            live_writer = RosJointReferenceWriter(node, JointState)
+            raw_publish = live_writer.publisher.publish
+            def stamped_publish(msg):
+                msg.header.frame_id = own_frame_id
+                raw_publish(msg)
+            live_writer.publisher.publish = stamped_publish
+            def on_estop(msg):
+                now = time.monotonic_ns()
+                try:
+                    emit({"kind": "estop", "value": decode_emergency(msg), "received_ns": now})
+                except Exception as exc:
+                    emit({"kind": "fault", "reason": "estop_decode: "+str(exc)})
+            subscriptions.append(node.create_subscription(RosMsgWrapper,
+                "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", on_estop, qos))
+            def on_arm_command(msg):
+                if getattr(getattr(msg, "header", None), "frame_id", None) != own_frame_id:
+                    emit({"kind": "external_command", "topic": "/motion/control/arm_joint_command",
+                          "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
+            subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
+                on_arm_command, qos))
+            def mode_poll():
+                while not stop.is_set():
+                    started = time.monotonic_ns()
+                    request = urllib.request.Request(
+                        "http://10.42.10.12:56322/rpc/aimdk.protocol.MotionControlActionService/GetAction",
+                        data=b"{}", headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=1.) as response:
+                            payload = json.load(response)
+                        emit({"kind": "mode", "value": payload, "received_ns": started})
+                    except Exception as exc:
+                        emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
+                    stop.wait(4.)  # Stay below the 5s bus observation age cap.
+            threading.Thread(target=mode_poll, daemon=True).start()
+            def arm_reader():
+                while not stop.is_set():
+                    line = sys.stdin.readline(131073)
+                    if not line:
+                        return
+                    try:
+                        cmd = json.loads(line)
+                        if cmd.get("kind") == "arm_command":
+                            live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
+                    except Exception as exc:
+                        emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
+                        return
+            threading.Thread(target=arm_reader, daemon=True).start()
     emit({"kind": "ready"})
     next_publish = 0.
+    period = .01 if role == "robot_live" else 1/30
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.005)
             if time.monotonic() < next_publish:
                 continue
-            next_publish = time.monotonic()+1/30
+            next_publish = time.monotonic()+period
             if role == "core":
                 try:
                     value = states.get_nowait()
@@ -307,6 +400,11 @@ def serve(role, protocol):
                     emit(snapshot)
     finally:
         stop.set()
+        if live_writer is not None:
+            try:
+                live_writer.close()
+            except Exception:
+                pass
         node.destroy_node()
         rclpy.shutdown()
 

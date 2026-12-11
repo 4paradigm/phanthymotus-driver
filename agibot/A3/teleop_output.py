@@ -17,6 +17,36 @@ import time
 from .teleop_kinematics import JOINT_NAMES, POSITION_LIMITS, finite_vector
 
 
+def wrapper_bytes(data):
+    """Normalize ROS byte[] representations, matching A3Nodes._wrapper_bytes."""
+    if isinstance(data, (list, tuple)):
+        return b"".join(bytes([part]) if type(part) is int else bytes(part) for part in data)
+    return bytes(data)
+
+
+def decode_emergency(msg):
+    """Decode AimDK EmergencyStateChannel protobuf wrapper with explicit switch defaults."""
+    if getattr(msg, "serialization_type", None) != "pb":
+        raise ValueError("protobuf_emergency_wrapper_required")
+    from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel
+    from google.protobuf.json_format import MessageToDict
+    parsed = EmergencyStateChannel()
+    parsed.ParseFromString(wrapper_bytes(msg.data))
+    payload = MessageToDict(parsed, preserving_proto_field_name=True)
+    data = parsed.data
+    required = ("wired_emergency_stop", "wireless_emergency_stop", "software_emergency_stop")
+    value = payload.setdefault("data", {})
+    for key in required:
+        if key not in data.DESCRIPTOR.fields_by_name:
+            raise ValueError("emergency_schema_missing_switch")
+        value[key] = bool(getattr(data, key))
+    field = data.DESCRIPTOR.fields_by_name.get("reason")
+    if field is None or field.enum_type is None:
+        raise ValueError("emergency_schema_missing_reason")
+    value["reason"] = field.enum_type.values_by_number[int(data.reason)].name
+    return payload
+
+
 class ArmLease:
     """Cross-process advisory lease. All Motus arm writers must participate.
 

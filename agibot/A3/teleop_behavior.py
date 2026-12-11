@@ -72,16 +72,60 @@ def decode_emergency(msg):
     return payload
 
 
+def subscribe_pnc_monitor(node, get_message, qos, journal, state):
+    """Observe traffic with official ABI type support, without guessing fields.
+
+    raw=True avoids decoding version-specific PD arrays. Missing support is
+    still a hard output prerequisite, not a silent fallback to no monitoring.
+    """
+    kind = get_message("joint_msgs/msg/JointCommand")
+    def observe(raw):
+        state["last_external_command_ns"] = time.monotonic_ns()
+        journal.write("observed_external_pnc_command", serialized_bytes=len(raw))
+    return node.create_subscription(kind, "/motion/control/pnc/arm_joint_command",
+                                     observe, qos, raw=True)
+
+
+def subscribe_decoded(node, kind, topic, callback, qos, deserialize):
+    """Use the verified raw receive path; decode only inside the Python callback."""
+    def receive(raw):
+        callback(deserialize(raw, kind))
+    return node.create_subscription(kind, topic, receive, qos, raw=True)
+
+
+def command_graph(node, own_node_name):
+    """Conservative veto only: graph silence does not establish authority."""
+    endpoints = []
+    for topic in ("/motion/control/arm_joint_command", "/motion/control/pnc/arm_joint_command"):
+        for endpoint in node.get_publishers_info_by_topic(topic):
+            if endpoint.node_name != own_node_name:
+                endpoints.append({"topic": topic, "node_name": endpoint.node_name,
+                                  "node_namespace": endpoint.node_namespace})
+    return {"received_ns": time.monotonic_ns(), "external_endpoints": endpoints}
+
+
+def command_graph_clear(snapshot, now):
+    graph = snapshot.get("command_graph")
+    return bool(graph and 0 <= now-graph["received_ns"] <= 1_000_000_000
+                and not graph["external_endpoints"])
+
+
 def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
+    import faulthandler
+    faulthandler.enable(all_threads=True)
     from common import logsafe
     logsafe.install(check_fd=False)
     journal = None
     node = None
+    thread = None
+    mode_stop = threading.Event()
+    subscriptions = []
     try:
         robot_environment(profile)
         import rclpy
         from rclpy.node import Node
         from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from rclpy.serialization import deserialize_message
         from sensor_msgs.msg import JointState
         from ros2_plugin_proto.msg import RosMsgWrapper
         from rosidl_runtime_py.utilities import get_message
@@ -92,7 +136,6 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
                  "last_external_command_ns": None, "pnc_monitor": False,
                  "recorder_started_ns": time.monotonic_ns(), "published_ns": 0}
         lock = threading.Lock()
-        mode_stop = threading.Event()
         def mode_poll():
             while not mode_stop.is_set():
                 started = time.monotonic_ns()
@@ -107,11 +150,10 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
                     value = {"value": {}, "received_ns": started, "error": str(exc)}
                 with lock:
                     state["mode"] = value
-                mode_stop.wait(5.)  # No high-frequency state RPC.
+                mode_stop.wait(4.)  # Stay below the 5s bus observation age cap.
         thread = threading.Thread(target=mode_poll, daemon=True)
         thread.start()
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        subscriptions = []
         def joint(msg, group):
             value = {"received_ns": time.monotonic_ns(), "source_stamp_ns":
                 msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec,
@@ -126,8 +168,8 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
                     state["fatal"] = "arm_source_clock_regressed"
                 state["arm"] = value
         for group in ("arm", "waist", "hand"):
-            subscriptions.append(node.create_subscription(JointState, f"/motion/control/{group}_joint_state",
-                lambda msg, group=group: joint(msg, group), qos))
+            subscriptions.append(subscribe_decoded(node, JointState, f"/motion/control/{group}_joint_state",
+                lambda msg, group=group: joint(msg, group), qos, deserialize_message))
         def emergency(msg):
             now = time.monotonic_ns()
             try:
@@ -136,28 +178,31 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
                 journal.write("estop", value=payload)
             except Exception as exc:
                 state["fatal"] = "estop_decode: "+str(exc)
-        subscriptions.append(node.create_subscription(RosMsgWrapper,
-            "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", emergency, qos))
+        subscriptions.append(subscribe_decoded(node, RosMsgWrapper,
+            "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel", emergency, qos, deserialize_message))
         def command(msg, topic):
             own = topic.endswith("/arm_joint_command") and msg.header.frame_id == own_frame_id
             journal.write("observed_command", topic=topic, own=own,
                 frame_id=msg.header.frame_id, names=list(msg.name), positions=list(msg.position))
             if not own:
                 state["last_external_command_ns"] = time.monotonic_ns()
-        subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
-            lambda msg: command(msg, "/motion/control/arm_joint_command"), qos))
+        subscriptions.append(subscribe_decoded(node, JointState, "/motion/control/arm_joint_command",
+            lambda msg: command(msg, "/motion/control/arm_joint_command"), qos, deserialize_message))
         try:
-            pnc_type = get_message("joint_msgs/msg/JointCommand")
-            subscriptions.append(node.create_subscription(pnc_type, "/motion/control/pnc/arm_joint_command",
-                lambda msg: command(msg, "/motion/control/pnc/arm_joint_command"), qos))
+            subscriptions.append(subscribe_pnc_monitor(node, get_message, qos, journal, state))
             state["pnc_monitor"] = True
         except Exception as exc:
             journal.write("pnc_monitor_unavailable", error=str(exc))
         until = time.monotonic()+max_seconds
         last_mode_logged = None
+        last_graph_ns = 0
         while not finish.is_set() and time.monotonic() < until:
             rclpy.spin_once(node, timeout_sec=.005)
             now = time.monotonic_ns()
+            if now-last_graph_ns >= 500_000_000:
+                state["command_graph"] = command_graph(node, "a3_behavior_experimental_sender")
+                journal.write("command_graph", **state["command_graph"])
+                last_graph_ns = now
             with lock:
                 mode_value = state["mode"]
             if mode_value and mode_value["received_ns"] != last_mode_logged:
@@ -176,8 +221,6 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
                 except queue.Full:
                     pass
         journal.write("recorder_end")
-        mode_stop.set()
-        thread.join(1.2)
     except BaseException as exc:
         try:
             status.put({"fatal": "recorder_failed: "+str(exc)}, timeout=.1)
@@ -185,10 +228,26 @@ def recorder(status, finish, directory, profile, own_frame_id, max_seconds):
             pass
         raise
     finally:
+        mode_stop.set()
+        if thread is not None:
+            thread.join(2.)
+            if thread.is_alive():
+                raise RuntimeError("mode_poll_thread_did_not_stop")
         if node:
+            journal.write("recorder_cleanup", stage="subscriptions_begin")
+            while subscriptions:
+                subscription = subscriptions.pop()
+                node.destroy_subscription(subscription)
+                del subscription
+            journal.write("recorder_cleanup", stage="subscriptions_done")
+            journal.write("recorder_cleanup", stage="destroy_node_begin")
             node.destroy_node()
+            journal.write("recorder_cleanup", stage="destroy_node_done")
+            journal.write("recorder_cleanup", stage="shutdown_begin")
             rclpy.shutdown()
+            journal.write("recorder_cleanup", stage="shutdown_done")
         if journal:
+            journal.write("recorder_cleanup_complete")
             journal.close()
 
 
@@ -207,6 +266,8 @@ class Experiment:
         self.sequence = 0
         self.cut_done = False
         self.expire_ns = None
+        self.phase = "not_started"
+        self.end_reason = None
 
     def context(self, snapshot):
         arm = snapshot.get("arm")
@@ -230,6 +291,7 @@ class Experiment:
         self.executor.arm(context)  # Actual bus checks real observations.
         self.initial = self.target = context.joints
         self.expire_ns = self.clock()+round(seconds*1e9)
+        self.phase = "same_pose_reference"
 
     def move(self, name, offset):
         if self.initial is None or self.cut_done:
@@ -241,11 +303,13 @@ class Experiment:
         q = list(self.initial)
         q[index] += offset
         self.target = tuple(q)
+        self.phase = "single_joint_reference"
 
     def hold(self):
         if self.initial is None or self.cut_done or not self.executor.has_emitted:
             raise ValueError("successful_output_required")
         self.target = tuple(self.executor.reference)
+        self.phase = "last_reference_hold"
 
     def tick(self, snapshot):
         if self.initial is None or self.cut_done:
@@ -264,10 +328,31 @@ class Experiment:
         self.executor.tick()
         if self.executor.state == "fault":
             self.cut_done = True
+            self.end_reason = self.executor.reason
+            self.phase = "software_output_stopped_physical_unknown"
 
     def cut(self, reason="manual_cut"):
+        if self.cut_done:
+            return
         self.cut_done = True
+        self.end_reason = reason
+        self.phase = "software_output_stopped_physical_unknown"
         self.executor.pause(reason)
+
+    def status(self):
+        return {"phase": self.phase, "end_reason": self.end_reason,
+                "remaining_budget_ms": max(0., (self.expire_ns-self.clock())/1e6) if self.expire_ns else None,
+                "physical_stop_verified": False, "executor": self.executor.status()}
+
+
+def record_recorder_exit(summary, exitcode):
+    """A failed independent recorder invalidates the run, including its tail."""
+    summary["recorder_exitcode"] = exitcode
+    if exitcode != 0:
+        reason = f"independent_recorder_exitcode_{exitcode}"
+        summary["recorder_error"] = reason
+        if summary.get("error") is None:
+            summary["error"] = reason
 
 
 def main():
@@ -338,6 +423,8 @@ def main():
                 time.sleep(.02)
         else:
             # Only import/init sender ROS after explicit live experiment selection.
+            if not snapshot["pnc_monitor"]:
+                raise ValueError("official_pnc_type_support_required_no_output_started")
             robot_environment(args.profile)
             import rclpy
             from rclpy.node import Node
@@ -354,9 +441,9 @@ def main():
                         method(sample["value"], received_ns=sample["received_ns"])
                 now = time.monotonic_ns()
                 last_external = snapshot["last_external_command_ns"] or snapshot["recorder_started_ns"]
-                quiet = now-last_external >= 1_000_000_000 and snapshot["pnc_monitor"]
+                quiet = (now-last_external >= 1_000_000_000 and snapshot["pnc_monitor"])
                 cache.update_authority(external_writer_absent=quiet, motion_player_stopped=True,
-                    evidence_id="operator_player_stopped+observed_command_quiet", received_ns=now)
+                    evidence_id="operator_player_stopped+observed_command_quiet+graph_recorded", received_ns=now)
                 return cache.observation()
             writer = RosJointReferenceWriter(node, JointState)
             original_publisher = writer.publisher
@@ -364,18 +451,21 @@ def main():
             def publish(msg):
                 msg.header.frame_id = frame_id
                 requested = time.monotonic_ns()
-                commands.write("reference_write_requested", names=msg.name, positions=msg.position,
-                               velocity=msg.velocity, effort=msg.effort)
+                names, positions = list(msg.name), list(msg.position)
+                velocity, effort = list(msg.velocity), list(msg.effort)
+                commands.write("reference_write_requested", names=names, positions=positions,
+                               velocity=velocity, effort=effort)
                 original_publish(msg)
                 commands.write("reference_write_returned", request_ns=requested,
-                    names=msg.name, positions=msg.position, velocity=msg.velocity, effort=msg.effort)
+                    names=names, positions=positions, velocity=velocity, effort=effort)
             writer.publisher = type("JournalPublisher", (), {"publish": staticmethod(publish)})()
             def unverified_stop():
                 events.write("writes_cut_physical_result_unknown")
                 return {"confirmed": False, "reason": "experimental_cut_not_verified_stop"}
             bus = RobotReferenceBus(publish=writer, observe=observation, stop_strategy=unverified_stop,
-                clock_id=boot, lock_path="/opt/phanthy-motus/data/a3-arm-output.lock",
-                max_observation_age_ns=6_000_000_000)
+                clock_id=boot, lock_path=os.environ.get(
+                    "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock"),
+                max_observation_age_ns=5_000_000_000)
             experiment = Experiment(bus=bus, observation=observation, clock_id=boot)
             print("EXPERIMENT: no verified stop. Commands: START, MOVE <joint> <offset_rad>, HOLD, CUT, STATUS, QUIT.", flush=True)
             print(f"After START, writes are cut at {args.seconds}s unless CUT occurs first. Independent recorder continues.", flush=True)
@@ -400,7 +490,7 @@ def main():
                         experiment.cut()
                         deadline = time.monotonic()+5
                     elif parts == ["STATUS"]:
-                        print(json.dumps(experiment.executor.status(), ensure_ascii=False), flush=True)
+                        print(json.dumps(experiment.status(), ensure_ascii=False), flush=True)
                     elif parts == ["QUIT"]:
                         if experiment.initial is not None and not experiment.cut_done:
                             raise ValueError("cut_required_before_quit")
@@ -415,6 +505,7 @@ def main():
                     if experiment.cut_done:
                         break
             summary["executor"] = experiment.executor.status()
+            summary["experiment"] = experiment.status()
     except BaseException as exc:
         summary["error"] = type(exc).__name__+": "+str(exc)
         try:
@@ -425,6 +516,7 @@ def main():
         if experiment and experiment.initial is not None:
             experiment.cut("experiment_exit")
             summary["executor"] = experiment.executor.status()
+            summary["experiment"] = experiment.status()
         # No new references during this observation tail, recorder stays alive.
         print("Writes ended/never started. Observe robot; independent recorder keeps 5s tail. Physical stop UNKNOWN.", flush=True)
         time.sleep(5)
@@ -434,7 +526,7 @@ def main():
             observer.terminate()
             observer.join(2)
             summary["recorder_forced_exit"] = True
-        summary["recorder_exitcode"] = observer.exitcode
+        record_recorder_exit(summary, observer.exitcode)
         summary["latest_observation"] = latest
         if writer and original_publisher is not None:
             # Destroy the actual ROS publisher, not the journalling facade.

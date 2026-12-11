@@ -2,6 +2,12 @@
 
 ## 范围
 
+默认Docker构建现在选择最后的production阶段；明确列出预览运行模块，不复制teleop_behavior/probe/evidence。实际行为试验可通过同一Dockerfile的 `--target engineering` 工程阶段提供，默认只显示帮助。工程镜像须单独构建、标记和批准，不能把bot默认生产镜像当作仍带行为工具的旧版本运行。
+
+也可通过独立的 `engineering/Dockerfile` 基于已经验证的本次 production 镜像构建工程镜像，无需重装运行依赖。构建、无网络类型预检与 ADU 短只读命令见 [engineering/README.md](engineering/README.md)。
+
+工程入口engineering/run_behavior.sh先查现有官方joint_msgs类型支持，缺失时仅查只读挂载的/opt/agibot及/agibot-devkit内ament索引并加载已有local_setup；不安装宿主包、不猜JointCommand字段。若Python/ROS ABI不兼容或不存在该包，退出42，不能声称依赖已自动修好。PD监视使用官方消息类型的raw=True订阅，仅记录消息到达/序列化长度，不解包版本相关数组；未建监视不准实际输出。宿主官方类型支持仍需在同一工程镜像一次验证，属于环境前提，不再重复PICO模拟测试。
+
 `teleop_control` 当前只接收 PICO 输入、订阅双臂/腰部反馈并计算 IK。机器人域子进程不创建发布器，不切换运控模式，不启动或停止 motion_player。输出参考只记录到内存，头显反馈明确为 preview/hold。
 
 本版本没有 A3 骨架绘制、真实双臂控制或示教录制回放。已有 A3 其他卡片保持原行为，因此请仅手动连接本次测试需要的卡片。

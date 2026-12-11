@@ -1,0 +1,9 @@
+# Context: engineering source bundle root plus official-joint-msgs/ from ADU.
+ARG A3_ENGINEERING_IMAGE=a3-pico-engineering:local
+FROM ${A3_ENGINEERING_IMAGE}
+COPY official-joint-msgs/ /tmp/a3_joint_msgs_ws/src/joint_msgs/
+COPY agibot/A3/engineering/joint_msgs.CMakeLists.txt /tmp/a3_joint_msgs_ws/src/joint_msgs/CMakeLists.txt
+COPY agibot/A3/engineering/run_behavior.sh /work/agibot/A3/engineering/run_behavior.sh
+RUN /bin/bash -c 'set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; cd /tmp/a3_joint_msgs_ws; sha256sum src/joint_msgs/package.xml src/joint_msgs/msg/*.msg > official-source.sha256; colcon build --packages-select joint_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release; source install/setup.bash; python3 -c '\''from rosidl_runtime_py.utilities import get_message; from rclpy.type_support import check_for_type_support; from rclpy.serialization import serialize_message, deserialize_message; kind=get_message("joint_msgs/msg/JointCommand"); check_for_type_support(kind); sample=deserialize_message(serialize_message(kind()), kind); print("joint_msgs Humble native type support and empty-message roundtrip passed")'\''; rm -rf build log src'
+ENTRYPOINT ["/bin/bash", "/work/agibot/A3/engineering/run_behavior.sh"]
+CMD ["--help"]

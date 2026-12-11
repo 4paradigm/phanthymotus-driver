@@ -1,4 +1,5 @@
 """Numerical image smoke-check and packaging contracts; no Docker required."""
+import ast
 import json
 from pathlib import Path
 import sys
@@ -27,7 +28,7 @@ class ImageTests(unittest.TestCase):
 
     def test_image_runs_selfcheck_after_modules_and_model_are_copied(self):
         dockerfile = (A3/"Dockerfile").read_text()
-        self.assertLess(dockerfile.index("COPY teleop_*.py"), dockerfile.index("teleop_selfcheck --image"))
+        self.assertLess(dockerfile.index("COPY teleop_bridge.py"), dockerfile.index("teleop_selfcheck --image"))
         self.assertLess(dockerfile.index("COPY resource/"), dockerfile.index("teleop_selfcheck --image"))
         self.assertIn("--only-binary=:all:", dockerfile)
         self.assertIn("python3 -m pip check", dockerfile)
@@ -40,6 +41,30 @@ class ImageTests(unittest.TestCase):
         self.assertIn("numpy==2.2.6", lines)
         self.assertIn("pin==3.4.0", lines)
         self.assertFalse(any("casadi" in line for line in lines))
+
+    def test_default_image_excludes_engineering_entry_points(self):
+        source = (A3/"Dockerfile").read_text()
+        runtime, rest = source.split("FROM runtime AS engineering", 1)
+        engineering, production = rest.split("FROM runtime AS production", 1)
+        self.assertNotIn("COPY teleop_*.py", runtime)
+        for name in ("teleop_behavior.py", "teleop_probe.py", "teleop_evidence.py"):
+            self.assertNotIn(name, runtime)
+            self.assertIn(name, engineering)
+            self.assertNotIn(name, production)
+        self.assertIn("engineering/run_behavior.sh", engineering)
+        self.assertIn("main.py", production)
+
+    def test_runtime_copies_all_relative_teleop_dependencies(self):
+        source = (A3/"Dockerfile").read_text().split("FROM runtime AS engineering", 1)[0]
+        copied = {word for line in source.splitlines() if line.startswith("COPY ")
+                  for word in line.split()[1:-1] if word.startswith("teleop_")}
+        for filename in copied:
+            tree = ast.parse((A3/filename).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    if node.module.startswith("teleop_"):
+                        self.assertIn(node.module+".py", copied,
+                                      f"{filename} imports omitted runtime module {node.module}")
 
 
 if __name__ == "__main__":

@@ -115,7 +115,7 @@ plugins:
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   teleop_control:
     enabled: true
-    # Preview only: no robot commands, no mode changes, no motion_player changes.
+    # Defaults to preview (read-only); live 14-DOF output requires explicit mode=live and motion_player_stopped=true.
   hand_control:
     enabled: true
   head_control:
