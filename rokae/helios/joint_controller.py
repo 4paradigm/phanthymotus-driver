@@ -1,0 +1,544 @@
+"""Helios single-arm waypoint backend over the iNex HMI control session."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import aiohttp
+
+from .feedback import GROUPS, validate_url
+from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, finite
+
+
+PARTS = {"left": 1, "right": 2}
+#: Host artefacts the native motion backend needs, mounted read-only by
+#: `deploy/service.yml`. Both are optional at deployment: a host without them
+#: brings up every other card and `arm_control` says which one is missing,
+#: instead of the whole container failing to start on a missing bind source.
+INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
+INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
+SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
+TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
+STATIONARY_SAMPLES = 3
+START_READY_TIMEOUT_S = 2.0
+LEASE_HEARTBEAT_S = 0.4
+
+
+def _integer(value, name):
+    if type(value) is not int:
+        raise RuntimeError(f"invalid iNex {name}")
+    return value
+
+
+def _vector(values):
+    if not isinstance(values, list) or len(values) != 7 or not all(map(finite, values)):
+        raise RuntimeError("invalid iNex seven-axis data")
+    return values
+
+
+def missing_motion_artifacts():
+    """Name the host artefacts motion needs and does not have, for `info()`.
+
+    A deployment reports this instead of refusing to start: the vendor SDK and
+    the machine ID belong to the robot, not to the image, so a Helios host or
+    test rig without them must still run joints, cameras, depth and odometry.
+    """
+    missing = []
+    if not (INEX_SDK_DIR / "env.sh").is_file():
+        missing.append(f"iNex SDK ({INEX_SDK_DIR}/env.sh)")
+    if not INEX_MACHINE_ID_FILE.is_file():
+        missing.append(f"machine ID ({INEX_MACHINE_ID_FILE})")
+    certificate = os.environ.get("AGENT_CORE_CA_CERT")
+    if not certificate or not Path(certificate).is_file():
+        missing.append(f"Agent Core certificate ({certificate or 'AGENT_CORE_CA_CERT unset'})")
+    return missing
+
+
+class InexSession:
+    def __init__(self, side):
+        self.part = PARTS[side]
+        self.group = side + "_arm"
+        self.socket = None
+        self.client = None
+        self.lock = asyncio.Lock()
+        self.messages = {}
+        self.serial = self.sequence = 0
+        self.task = None
+        self.phase = None
+        self.observed_running = False
+        self.owned = False
+        self.keepalive = None
+        self.lease_error = None
+        self.lease_renewed_at = 0.0
+        self.native = None
+        self.native_reader = self.native_writer = None
+
+    async def open_native(self, url, side):
+        self.require_lease()
+        root = INEX_SDK_DIR
+        missing = missing_motion_artifacts()
+        if missing:
+            raise RuntimeError("native motion needs host artefacts that are not mounted: "
+                               + ", ".join(missing))
+        host = urlsplit(url).hostname
+        host = f"[{host}]" if ":" in host else host
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.native = await asyncio.create_subprocess_exec(
+                    "/bin/bash", "-c",
+                    'source "$1/env.sh" && exec "$2" -u -m rokae.helios.inex_sdk_worker "$3" "$4" "$5"',
+                    "helios-joint-sdk", str(root), sys.executable, side, host, str(child.fileno()),
+                    stdin=asyncio.subprocess.DEVNULL, pass_fds=(child.fileno(),),
+                )
+            self.native_reader, self.native_writer = await asyncio.open_connection(sock=parent)
+        except BaseException:
+            parent.close()
+            raise
+        if (await self._native_reply()).get("ready") is not True:
+            raise RuntimeError("native iNex SDK worker not ready")
+
+    async def _native_reply(self):
+        try:
+            line = await asyncio.wait_for(self.native_reader.readline(), 4)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if self.native.returncode is None:
+                self.native.kill()
+            raise
+        if not line:
+            raise RuntimeError("native iNex SDK worker exited before replying")
+        message = json.loads(line)
+        if "error" in message:
+            raise RuntimeError(message["error"])
+        return message
+
+    async def renew_lease(self):
+        heartbeat = await self.rpc("session/heartbeat", {})
+        if heartbeat.get("ok") is False or heartbeat.get("mine") is False:
+            self.owned = False
+            raise RuntimeError("cannot verify iNex control lease")
+        await self._confirm_lease()
+        self.lease_renewed_at = time.monotonic()
+
+    async def _confirm_lease(self):
+        status = await self.rpc("session/status", {})
+        if status.get("mine") is not True:
+            self.owned = False
+            raise RuntimeError("cannot verify iNex control lease")
+
+    async def _native_command(self, action, args, *, phase=None, cancel=None):
+        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
+        await self.renew_lease()
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("motion interrupted")
+        if phase is not None:
+            # A failed write or a missing acknowledgement can leave a queue.
+            self.phase = phase
+        self.native_writer.write(request)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
+        result = (await self._native_reply())["result"]
+        if action in ("start", "resume"):
+            # The SDK reply can arrive with pre-start feedback still buffered
+            # on the WebSocket. Consume earlier frames before sampling again.
+            await self._confirm_lease()
+        return result
+
+    async def open(self, url):
+        self.client = aiohttp.ClientSession()
+        self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
+        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
+        await self.ready_feedback(lease=False)
+        reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
+        if reply.get("mine") is not True:
+            raise RuntimeError("iNex control is already owned")
+        self.owned = True
+        self.lease_renewed_at = time.monotonic()
+        await self.ready_feedback()
+        self.keepalive = asyncio.create_task(self.heartbeat())
+
+    async def close(self):
+        if self.native_writer is not None:
+            self.native_writer.close()
+        if self.native is not None:
+            try:
+                await asyncio.wait_for(self.native.wait(), 1)
+            except asyncio.TimeoutError:
+                self.native.kill()
+                await self.native.wait()
+        if self.keepalive is not None:
+            self.keepalive.cancel()
+            await asyncio.gather(self.keepalive, return_exceptions=True)
+        if self.client is not None:
+            try:
+                if self.owned:
+                    # The HMI can retain an orphaned lease after a disconnect.
+                    # A release notification can arrive before the RPC reply.
+                    self.owned = False
+                    await self.rpc("session/release", {}, lease=False)
+                    status = await self.rpc("session/status", {}, lease=False)
+                    if status.get("mine") is not False:
+                        raise RuntimeError("cannot confirm iNex control lease was released")
+            finally:
+                try:
+                    if self.socket is not None:
+                        await asyncio.wait_for(self.socket.close(), 1)
+                except asyncio.TimeoutError:
+                    pass
+                finally:
+                    await self.client.close()
+
+    async def heartbeat(self):
+        try:
+            while True:
+                await asyncio.sleep(LEASE_HEARTBEAT_S)
+                async with self.lock:
+                    await self.renew_lease()
+        except Exception as exc:
+            self.owned = False
+            self.lease_error = str(exc)
+
+    async def receive(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("waiting for iNex reply or feedback")
+        msg = await self.socket.receive_json(timeout=remaining)
+        if not isinstance(msg, dict):
+            raise RuntimeError("invalid iNex message")
+        method, data = msg.get("method"), msg.get("params")
+        if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
+            self.owned = False
+            raise RuntimeError("iNex control lease was lost")
+        if method in TOPICS:
+            if not isinstance(data, dict):
+                raise RuntimeError(f"invalid iNex {method} feedback")
+            self.messages[method] = (time.monotonic(), data)
+            if method == JOINT:
+                self.sequence += 1
+            if method == PLAN and self.phase == "running":
+                plan = data.get(self.group, {})
+                if isinstance(plan, dict) and plan.get("plan_mode") == 3 and plan.get("planner_state") == 1:
+                    self.observed_running = True
+        return msg
+
+    def require_lease(self):
+        if not self.owned:
+            raise RuntimeError(self.lease_error or "iNex control lease is not held")
+
+    async def rpc(self, method, params, *, lease=True):
+        if lease:
+            self.require_lease()
+        self.serial += 1
+        request_id = self.serial
+        await asyncio.wait_for(self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
+                                                      "method": method, "params": params}), 1)
+        deadline = time.monotonic() + 2
+        while True:
+            msg = await self.receive(deadline)
+            if type(msg.get("id")) is not int or msg["id"] != request_id:
+                continue
+            reply = msg.get("result")
+            if msg.get("error") is not None or not isinstance(reply, dict):
+                raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
+            for field in ("status", "reject_reason", "error_code"):
+                if field in reply and _integer(reply[field], field) != 0:
+                    raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
+            # The HMI lease messages use mine; motion messages must provide
+            # an explicit success code, not just a JSON-RPC result object.
+            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
+                fields = ", ".join(sorted(reply)[:12]) or "none"
+                raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
+            return reply
+
+    async def sample(self, *, deadline=math.inf):
+        baseline = time.monotonic()
+        deadline = min(deadline, baseline + 1.5)
+        while any(self.messages.get(topic, (0,))[0] < baseline for topic in TOPICS):
+            await self.receive(deadline)
+        stamp = min(self.messages[topic][0] for topic in TOPICS)
+        sys, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
+        selected = plan.get(self.group)
+        if not isinstance(selected, dict):
+            raise RuntimeError("missing selected-arm planner feedback")
+        planner = _integer(selected.get("planner_state"), "planner state")
+        system = _integer(sys.get("state"), "system state")
+        active = _integer(plan.get("global_active"), "global activity")
+        powered = _integer(sys.get("powered_mask"), "powered mask") & (1 << (self.part - 1))
+        emergency = _integer(estop.get("estop_active"), "emergency stop")
+        angles, speeds = (tuple(map(math.degrees, _vector(joints.get(key, {}).get(self.group))))
+                          for key in ("pos", "vel"))
+        if emergency or not powered or planner == 4 or system not in (1, 2):
+            state = "fault"
+        elif planner in (1, 2) or active or system == 2:
+            state = "running"
+        elif planner in (0, 3):
+            state = "paused" if self.phase == "paused" else "idle"
+        else:
+            raise RuntimeError("unknown iNex planner state")
+        task = self.task if state != "idle" or self.observed_running else None
+        reasons = []
+        if emergency:
+            reasons.append(f"emergency stop is active ({emergency})")
+        if not powered:
+            reasons.append(f"selected {self.group} is not powered (powered_mask={sys['powered_mask']})")
+        if system != 1:
+            reasons.append(f"system is not READY (state={system})")
+        if active or planner not in (0, 3):
+            reasons.append(f"planner is not idle (global_active={active}, {self.group}.planner_state={planner})")
+        return Feedback(self.sequence, stamp, angles, speeds, state, task, "; ".join(reasons) or None)
+
+    async def ready_feedback(self, *, lease=True):
+        deadline = time.monotonic() + START_READY_TIMEOUT_S
+        previous_sequence = self.sequence
+        stable = 0
+        last_excess = None
+        while (now := time.monotonic()) < deadline:
+            if lease:
+                self.require_lease()
+                # The normal heartbeat shares the socket lock with readiness checks.
+                if now - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                    await asyncio.wait_for(self.renew_lease(), deadline - now)
+            try:
+                sample = await self.sample(deadline=deadline)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                if time.monotonic() < deadline:
+                    raise RuntimeError("fresh iNex joint and safety feedback unavailable") from exc
+                break
+            if sample.not_ready:
+                raise RuntimeError(sample.not_ready)
+            if sample.state != "idle":
+                raise RuntimeError(f"{self.group} is not idle in iNex")
+            if time.monotonic() >= deadline:
+                break
+            if sample.sequence != previous_sequence + 1:
+                stable = 0
+            previous_sequence = sample.sequence
+            axis, peak = max(enumerate(map(abs, sample.velocities_deg_s), 1), key=lambda item: item[1])
+            if peak > STATIONARY_SPEED_DEG_S:
+                stable = 0
+                last_excess = f"Last excess was J{axis} at {peak:.3f} deg/s"
+            else:
+                stable += 1
+                if stable == STATIONARY_SAMPLES:
+                    return sample
+        details = f". {last_excess}" if last_excess else ""
+        raise TimeoutError(
+            f"{self.group} did not report {STATIONARY_SAMPLES} consecutive stationary samples "
+            f"at or below {STATIONARY_SPEED_DEG_S:g} deg/s within {START_READY_TIMEOUT_S:g} s{details}"
+        )
+
+    async def feedback(self):
+        self.require_lease()
+        return await self.sample()
+
+    async def completion_feedback(self):
+        sample = await self.feedback()
+        if self.native is None or self.phase != "running" or sample.state != "idle":
+            return sample
+
+        # HMI can report idle with the pre-move angles while a native path runs.
+        plan = await self._native_command("query", ())
+        planner = _integer(plan.get("planner_state"), "native planner state")
+        active = _integer(plan.get("global_active"), "native global activity")
+        if planner == 4:
+            raise RuntimeError(f"iNex native planner reported a fault for {self.group} ({plan['last_fault']})")
+        if planner in (1, 2) or active:
+            self.observed_running = self.observed_running or planner in (1, 2)
+            return replace(sample, state="running", motion_id=self.task)
+        if planner not in (0, 3):
+            raise RuntimeError("unknown native iNex planner state")
+
+        # Use joint feedback collected after the controller confirms idle.
+        await self._confirm_lease()
+        return await self.feedback()
+
+    async def soft_limits(self, target_side=None):
+        part = self.part if target_side is None else PARTS[target_side]
+        result = await self.rpc("robot/get_soft_limits", {"part": part})
+        if _integer(result.get("n"), "soft limit axis count") != 7:
+            raise RuntimeError("invalid iNex soft limit count")
+        return tuple(zip(_vector(result.get("q_min_deg")), _vector(result.get("q_max_deg"))))
+
+    async def move(self, target, velocity, cancel=None):
+        try:
+            await self.ready_feedback()
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("motion interrupted")
+            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
+            if self.native is None:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("motion interrupted")
+                self.phase = "queue_only"
+                await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
+                                                               "waypoints": [{"joints": list(target), "blend_deg": 0}]})
+            else:
+                await self._native_command("load", (target, velocity / 100), phase="queue_only", cancel=cancel)
+        except Exception as exc:
+            if self.phase is None:
+                raise MotionNotSubmitted(str(exc) or type(exc).__name__) from exc
+            raise
+        await self.ready_feedback()
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("motion interrupted")
+        self.task = uuid4().hex  # locally correlated with one leased, single-arm queue
+        self.observed_running = False
+        if self.native is None:
+            self.phase = "running"
+            reply = await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
+        else:
+            reply = await self._native_command("start", (), phase="running", cancel=cancel)
+        if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
+            self.observed_running = True
+        return self.task
+
+    async def pause(self):
+        if self.phase != "running" or not self.observed_running or self.task is None:
+            raise RuntimeError("no confirmed iNex waypoint path is running")
+        await self.halt()
+        self.phase = "paused"
+
+    async def halt(self):
+        if self.native is None:
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        else:
+            await self._native_command("halt", ())
+
+    async def resume(self):
+        if self.phase != "paused" or self.task is None:
+            raise RuntimeError("no paused iNex waypoint path")
+        self.phase, self.observed_running = "running", False
+        reply = (await self.rpc("robot/resume_joint_waypoint_path", {"part": self.part})
+                 if self.native is None else await self._native_command("resume", ()))
+        if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
+            self.observed_running = True
+        return self.task
+
+    async def stop(self):
+        self.require_lease()
+        if self.phase is None:
+            return
+        if self.phase != "queue_only":
+            # A submitted start could have taken effect even if its reply was lost.
+            self.phase = "stopping"
+            await self.halt()
+            deadline = time.monotonic() + 4
+            while True:
+                sample = await self.feedback()
+                if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("iNex halt did not reach standstill before cancel")
+            self.phase = "queue_only"
+        # Loading never starts motion. Cancel the selected queue without halting
+        # a move we never started, including when the load acknowledgement is lost.
+        if self.native is None:
+            await self.rpc("plan/cancel", {"part": self.part})
+        else:
+            await self._native_command("cancel", ())
+            plan = await self._native_command("query", ())
+            if plan.get("queue_is_cleared") is not True:
+                raise RuntimeError("native iNex cancel accepted but selected arm queue was not confirmed empty")
+        self.phase = self.task = None
+        self.observed_running = False
+
+
+class InexJointController:
+    """Synchronous JointController API, with an event loop for the held lease."""
+
+    def __init__(self, url):
+        self.url = validate_url(url)
+        self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION", "1") == "1"
+        self._session = self._loop = self._thread = self._side = None
+
+    def motion_artifacts(self):
+        """Host artefacts this backend is missing; empty when motion can run."""
+        return [] if not self.native else missing_motion_artifacts()
+
+    def acquire(self, side):
+        if self._session is not None:
+            raise RuntimeError("iNex session already in use")
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
+        self._thread.start()
+        self._side = side
+
+        async def open_session():
+            self._session = InexSession(side)
+            await self._session.open(self.url)
+            if self.native:
+                async with self._session.lock:
+                    await self._session.open_native(self.url, side)
+
+        try:
+            self._wait(open_session(), 17)
+        except Exception as exc:
+            try:
+                self.release(side)
+            except Exception as release_error:
+                raise exc from release_error
+            raise
+
+    def _wait(self, coroutine, timeout):
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def _call(self, side, name, *args, timeout=6):
+        if side != self._side or self._session is None:
+            raise RuntimeError("selected arm does not hold the iNex session")
+
+        async def invoke():
+            async with self._session.lock:
+                return await getattr(self._session, name)(*args)
+
+        return self._wait(invoke(), timeout)
+
+    def feedback(self, side):
+        return self._call(side, "feedback")
+
+    def completion_feedback(self, side):
+        return self._call(side, "completion_feedback")
+
+    def ready_feedback(self, side):
+        return self._call(side, "ready_feedback")
+
+    def soft_limits(self, side, target_side=None):
+        return self._call(side, "soft_limits", target_side)
+
+    def move(self, side, target, velocity, cancel=None):
+        return self._call(side, "move", target, velocity, cancel, timeout=18)
+
+    def pause(self, side):
+        self._call(side, "pause")
+
+    def resume(self, side):
+        return self._call(side, "resume")
+
+    def stop(self, side):
+        self._call(side, "stop", timeout=30 if self.native else 15)
+
+    def release(self, side):
+        if side != self._side:
+            raise RuntimeError("cannot release a different iNex arm session")
+        try:
+            if self._session is not None:
+                self._wait(self._session.close(), 10)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(timeout=3)
+            if not self._thread.is_alive():
+                self._loop.close()
+            self._session = self._loop = self._thread = self._side = None
