@@ -1,5 +1,8 @@
 # PrimeBot Q1 Explorer Bundle
 
+Running the joints and expression cards from a separate Jetson, beside a stock Core, is
+documented in [JETSON.md](JETSON.md).
+
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
 publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
@@ -182,6 +185,21 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Photos and video with `vision_capture`
+
+Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame
+from the head camera's RTSP stream and returns the saved JPEG. `record_video` records
+1–60 s (default 5 s) of MP4 and reports the file through ACP when it is finished;
+`stop` cancels it and keeps no partial file. Files go to
+`/opt/phanthy-motus/data/vision_capture/{photos,videos}` on the host, and each result
+carries the `channel_reply_path` Agent Core uses to send it.
+
+The stream defaults to the Q1 board's local
+`rtsp://127.0.0.1:2554/live_head_monocular_centra`; when the driver runs on an Orin, set
+`Q1_VISION_RTSP_URL` to the Q1's wired RTSP address. Recordings include a mono AAC
+track from the onboard microphone when `Q1_MIC_PULSE_SERVER` is set (`include_audio`,
+default true) and are video-only otherwise.
+
 ## Tests
 
 The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
@@ -204,3 +222,37 @@ docker run --rm --network none \
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
+
+## joints card
+
+Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.
+
+- `joints` publishes `sensor/skeleton` at 20 Hz on `/primebot_q1/state/joints`. Joints are matched by name; `idx` is the position in the full kinematic joint list (fixed joints included, e.g. `right_shoulder_pitch_joint` = 19).
+- Each frame carries `q` (rad), `dq`, `tau`, coil/motor temperature, source stamp, `source_age_s`, transport and `waiting/live/stale/error`. A frame is `live` only when the received sample and the vendor header stamp are both fresh (stamp ≤ 1.5 s old); zero/invalid stamps and republished old frames are rejected with joints withheld.
+- Body attitude: the card reads the raw IMU itself and attaches a normalized wxyz quaternion, so no extra IMU card or canvas wiring is needed.
+
+### ROS 2 source
+
+The joints card uses ROS 2 only. It subscribes to `JointStateArray` and `Imu` on the configured vendor topics. On an external Jetson Orin, Q1 must expose these topics through its supported network interface or a read-only bridge; this driver does not read Q1 shared memory. `Q1_JOINT_TOPIC` and `Q1_IMU_TOPIC` override the topics. The SDK profile is selected by `Q1_ROBOT_IP` and restricted to the direct wired interface; a wireless or gateway route is rejected.
+
+### Runtime and build
+
+The container needs host networking, the canonical read-only Core DDS profile, and the operator-provided read-only model directory `/opt/phanthy-motus/models/q1`. The Dockerfile uses the repository's standard ROS base, builds the official `aimdk_msgs` workspace plus the motion messages, and keeps the operator's URDF and meshes outside the image.
+
+### Verification
+
+Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
+
+Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
+
+## Integrated expression card
+
+This branch integrates the joints work from #687 and expression work from #688 for joint acceptance. The default entry keeps the upstream battery, preset-posture, microphone and locomotion plugins, then adds joints (with its model resource) and expression. Upstream implementations are retained. The model resource is a supporting dependency for rendering joints, not a separate acceptance claim; no URDF or mesh is bundled.
+
+`expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
+
+The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. SDK workers select a direct-wired DDS profile from `Q1_ROBOT_IP`; the Core process keeps the fixed loopback DDS profile. The model bind mount is read-only.
+
+Building this branch does not update any running robot container.
+
+The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
