@@ -647,6 +647,37 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertFalse(servo._watchdog_held)
         self.assertEqual(out.count("resuming live motion after watchdog/abort hold"), 1)
 
+    def test_posture_rejection_rebases_slew_baseline_before_recovery(self):
+        """Regression test: moving at 0.6 m/s -> one invalid-FSM command brakes
+        and rebases to zero -> valid-FSM recovery command at 0.6 m/s must be
+        slew-clamped from zero (0.15 m/s), never jumping straight to 0.6 m/s."""
+        client = _FakeLocoClient()
+        fsm = {"fsm_id": 500, "ts": time.time()}
+        servo = _TestableServo(
+            {"dry_run": False},
+            "ubuntu", _FakeExecutor(), client, lambda: fsm,
+        )
+        self.assertEqual(
+            servo.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"],
+            "ready",
+        )
+        for seq, vx in enumerate((0.15, 0.30, 0.45, 0.60), start=400):
+            servo._on_message(self._make_cmd(seq, vx=vx, wz=0.0))
+        self.assertAlmostEqual(client.vel_calls[-1][0], 0.60)
+
+        # Invalid FSM brakes once and never commits 0.60 as the sink baseline.
+        stops_before = client.stop_calls
+        fsm["fsm_id"] = 1
+        servo._on_message(self._make_cmd(404, vx=0.60, wz=0.0))
+        self.assertEqual(client.stop_calls, stops_before + 1)
+        self.assertEqual(len(client.vel_calls), 4)
+
+        # Once FSM recovers, a 0.60 m/s command must ramp from 0.0 -> 0.15 m/s.
+        fsm["fsm_id"] = 500
+        servo._on_message(self._make_cmd(405, vx=0.60, wz=0.0))
+        self.assertEqual(len(client.vel_calls), 5)
+        self.assertAlmostEqual(client.vel_calls[-1][0], 0.15)
+
 
 class TestErrorLogThrottling(unittest.TestCase):
     def test_camera_worker_error_throttle_logs_transition_and_samples(self):

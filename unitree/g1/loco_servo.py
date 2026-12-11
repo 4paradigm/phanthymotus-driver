@@ -628,12 +628,29 @@ class G1LocoServoPlugin:
     def _on_message(self, message):
         with self._lock:
             sink = self._sink
+            dry_run = self._dry_run
             if self._shutdown or not self._running or self._paused or sink is None:
                 return
         try:
             command = json.loads(message.data)
         except (ValueError, TypeError):
             return
+        if not dry_run:
+            problem = self._posture_problem()
+            if problem:
+                with self._lock:
+                    self._refused += 1
+                    self._last_command = {
+                        "verdict": "REFUSED",
+                        "reason": problem,
+                        "at": time.time(),
+                    }
+                    need_brake = self._active_motion
+                    self._active_motion = False
+                if need_brake:
+                    self._hold()
+                self._rebase_zero()
+                return
         outcome = sink.submit(command)
         need_rebase = False
         with self._lock:
