@@ -8,6 +8,7 @@ import threading
 import time
 
 from basic_server import BasicServerClient
+from gps import GPSStatus
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -40,6 +41,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self.gps_status = GPSStatus(config.get("gps_verified_fix_qualities", []))
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -91,6 +93,12 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            if key == "gps":
+                sample = self.gps_status.update(jsonable(msg))
+                output = string_type()
+                output.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
+                publisher.publish(output)
+                return
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
@@ -314,6 +322,8 @@ class M20Nodes:
 
     def snapshot(self):
         with self.lock: values = dict(self.values)
+        if "gps" in self.streams:
+            values["gps"] = self.gps_status.snapshot()
         values["basic_server"] = self.native.snapshot()
         return values
 
@@ -345,6 +355,14 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "gps" and name in self.nodes.streams:
+            if action == "stop": return {"state": "idle", "shared_sampling": True}
+            if action not in ("info", "start", "gps"): return None
+            stream = self.nodes.streams[name]
+            sample = self.nodes.gps_status.snapshot()
+            return {"state": "ready" if sample["data_status"] == "fresh" else "waiting",
+                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "robot_topic": stream["robot_topic"], "shared_sampling": True, **sample}
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
