@@ -859,3 +859,53 @@ def test_start_seeds_zero_velocity_baseline_and_dry_run_toggle_reanchors(monkeyp
     # Feedback yaw=0.10 + 0.2 rad/s * (1/15 s) ≈ 0.1133 rad.
     assert by_id[3].pos == pytest.approx(0.10 + 0.2 / 15.0, abs=1e-3)
     plugin.stop()
+
+
+def test_command_ttl_expiry_triggers_feedback_anchored_hold_before_watchdog(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now_s = [500.0]
+    wall_ms = [1_700_000_000_000]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now_s[0])
+
+    plugin = _make_plugin(dry_run=False, expected_hz=15.0, max_wy=0.6, max_wz=1.0)
+    plugin._cmd_pub = pub
+    plugin._running = True
+    plugin._paused = False
+    plugin._sink = ControlSink(
+        plugin._parsed_descriptor, plugin._apply,
+        on_watchdog=plugin._hold, on_abort=plugin._hold,
+        clock=lambda: int(now_s[0] * 1000),
+        wall_clock=lambda: wall_ms[0],
+    )
+    plugin._sink.rebase([0.0] * 6)
+
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.10))
+    plugin._on_power_status(_power_msg())
+
+    msg = _twist_msg(0.0, 0.2, seq=1)
+    msg["stamp_ms"] = wall_ms[0]
+    msg["obs_stamp_ms"] = wall_ms[0]
+    msg["ttl_ms"] = 100
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
+    assert len(published) == 1
+    assert plugin._command_expires_ms == int(now_s[0] * 1000) + 100
+
+    # Advance 150 ms (past ttl_ms=100, well before watchdog_ms=500): head moved to yaw=0.11.
+    now_s[0] += 0.15
+    wall_ms[0] += 150
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.11))
+    plugin._on_power_status(_power_msg())
+    plugin._tick()
+
+    # Feedback-anchored hold published at actual yaw=0.11 with reason "ttl_expiry hold".
+    assert len(published) == 2
+    by_id = {c.name: c for c in published[-1].cmds}
+    assert by_id[3].pos == pytest.approx(0.11, abs=1e-4)
+    assert plugin._last["verdict"] == "HOLD"
+    assert "ttl_expiry" in plugin._last["reason"]
+
+    # Another tick before watchdog must NOT spam duplicate holds.
+    now_s[0] += 0.05
+    plugin._tick()
+    assert len(published) == 2
+    plugin.stop()

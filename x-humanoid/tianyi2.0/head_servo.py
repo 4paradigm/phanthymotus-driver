@@ -199,6 +199,7 @@ class HeadServoPlugin:
 
         self._target_rad: dict[int, float] | None = None
         self._moving_cmd = False
+        self._command_expires_ms: float | None = None
         self._last_apply_at: float | None = None
         self._last_command: list[float] = [0.0] * 6
         self._last: dict | None = None
@@ -399,6 +400,7 @@ class HeadServoPlugin:
                 self._target_rad = None
                 self._last_apply_at = None
                 self._moving_cmd = False
+                self._command_expires_ms = None
                 if self._sink is not None:
                     self._sink.rebase([0.0] * 6)
         return self._info()
@@ -436,6 +438,7 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._moving_cmd = False
+            self._command_expires_ms = None
             self._last_apply_at = None
             self._last_command = [0.0] * 6
             self._last = None
@@ -511,6 +514,7 @@ class HeadServoPlugin:
             self._holding_state = ""
             self._target_rad = None
             self._moving_cmd = False
+            self._command_expires_ms = None
             self._last_apply_at = None
             if self._sink is not None:
                 self._sink.rebase([0.0] * 6)
@@ -697,6 +701,7 @@ class HeadServoPlugin:
             outcome = sink.submit(payload)
             if outcome.applied:
                 self._counts["accepted"] += 1
+                self._command_expires_ms = outcome.expires_at_ms if self._moving_cmd else None
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
                 self._last = {"verdict": "DROPPED", "reason": outcome.reason or ""}
@@ -711,6 +716,11 @@ class HeadServoPlugin:
             sink = self._sink
             if sink is None or not self._running or self._paused:
                 return
+            if (self._command_expires_ms is not None
+                    and sink._clock() >= self._command_expires_ms):
+                self._command_expires_ms = None
+                self._hold(source="ttl_expiry")
+                sink.rebase([0.0] * 6)
             sink.tick()
 
     def _safety_check(self, now: float) -> str | None:
@@ -882,6 +892,7 @@ class HeadServoPlugin:
         """Watchdog / pause / stop hold: anchor target to current feedback and publish hold."""
         self._counts["holds"] += 1
         self._moving_cmd = False
+        self._command_expires_ms = None
         self._last_command = [0.0] * 6
         self._last_apply_at = None
         has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
