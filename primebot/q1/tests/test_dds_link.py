@@ -3,11 +3,13 @@
 Runs inside the driver image (needs the compiled aimdk_msgs):
     Q1_RUN_DDS_TESTS=1 python3 /work/primebot/q1/tests/test_dds_link.py
 """
+import json
 import os
 import sys
 import threading
 import time
 import unittest
+from multiprocessing import Pipe
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -15,6 +17,86 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(os.environ.get("Q1_RUN_DDS_TESTS") == "1", "requires the Q1 driver image")
 class DdsLinkTest(unittest.TestCase):
+    def test_native_speech_requires_authoritative_outcomes(self):
+        import rclpy
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import qos_profile_sensor_data
+        from aimdk_msgs.msg import TtsStatus
+        from aimdk_msgs.srv import PlayTts
+        from std_msgs.msg import String
+        from tts import COMPLETION_TOPIC, DOMAIN, TtsSession
+
+        rclpy.init(domain_id=93)
+        firmware = rclpy.create_node("q1_fake_tts")
+        driver = rclpy.create_node("q1_tts_client")
+        executor = SingleThreadedExecutor()
+        executor.add_node(firmware)
+        executor.add_node(driver)
+        calls, replies, raw_states = [], [], []
+
+        class ObservedTtsSession(TtsSession):
+            def observe(self, msg):
+                super().observe(msg)
+                raw_states.append(msg.trace_id)
+
+        session = ObservedTtsSession(driver, replies.append)
+
+        def play(request, response):
+            calls.append(request.tts_req.trace_id)
+            response.tts_resp.is_success = True
+            response.tts_resp.trace_id = request.tts_req.trace_id
+            return response
+
+        def wait(check):
+            deadline = time.monotonic() + 4
+            while not check():
+                self.assertLess(time.monotonic(), deadline, "DDS callback timed out")
+                executor.spin_once(timeout_sec=0.05)
+
+        firmware.create_service(PlayTts, "/aimdk_5Fmsgs/srv/PlayTts", play)
+        status = firmware.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
+        try:
+            self.assertTrue(session.clients["speak"].wait_for_service(timeout_sec=4))
+            session.handle("offline", ("speak", {"text": "test"}), time.monotonic() + 0.1)
+            session.tick()
+            self.assertIsNone(session.pending["offline"]["future"])
+            time.sleep(0.12)
+            session.tick()
+            self.assertEqual(replies[-1][2]["error"], "completion_unavailable")
+            self.assertEqual(calls, [])
+
+            outcomes = firmware.create_publisher(String, COMPLETION_TOPIC, 1)
+            wait(lambda: outcomes.get_subscription_count() == status.get_subscription_count() == 1)
+            for state in ("completed", "stopped"):
+                trace = f"test-{state}"
+                reader, writer = Pipe(duplex=False)
+                with reader, writer:
+                    outcomes.publish(String(data="{}"))
+                    wait(lambda: session.outcomes_ready(time.monotonic()))
+                    session.handle(trace, ("speak", {"text": "test", "_trace": trace,
+                                                   "_completion": writer}), time.monotonic() + 4)
+
+                    def answered():
+                        session.tick()
+                        return trace not in session.pending
+
+                    wait(answered)
+                    self.assertTrue(replies[-1][2]["accepted"])
+                    raw = TtsStatus(domain=DOMAIN, trace_id=trace)
+                    raw.tts_status.value = 4  # v1.2.1.18 uses STOP for either outcome
+                    status.publish(raw)
+                    wait(lambda: trace in raw_states)
+                    self.assertFalse(reader.poll())
+                    outcomes.publish(String(data=json.dumps({trace: state})))
+                    wait(reader.poll)
+                    self.assertEqual(reader.recv()["state"], state)
+        finally:
+            session.close()
+            executor.shutdown()
+            driver.destroy_node()
+            firmware.destroy_node()
+            rclpy.shutdown()
+
     def test_motions_finish_on_robot_state_and_can_be_interrupted(self):
         import rclpy
         from rclpy.qos import qos_profile_sensor_data

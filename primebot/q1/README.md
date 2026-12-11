@@ -161,6 +161,63 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Native speech with `tts`
+
+`tts` speaks through the Q1's own TTS service over the same vendor link as the other cards;
+it needs no speaker card and no perception TTS. Add **PrimeBot Q1 Explorer Bundle → tts**
+on the canvas.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `speak` | `text`, `interrupt` (default `false`) | accepted by the firmware; ACP completes when the sentence ends |
+| `interrupt` | `trace_id` from a `speak` reply | stops that sentence |
+| `interrupt_all` | — | stops every sentence this card started |
+| `get_volume` / `set_volume` | `volume` 0–100 | volume read back from the firmware |
+
+`interrupt: true` lets the new sentence pre-empt an earlier one of the same priority.
+`on_notify` speaks, `on_interrupt_speak` and `on_interrupt_all` call `interrupt_all`. Only
+sentences this card started are ever stopped.
+
+A `speak` reply confirms firmware acceptance. The Q1 AudioSDK outcome service
+identifies completion and interruption by playback session and trace. Firmware
+`release-v1.2.1.18` reports both as STOP on the raw status topic. The driver
+uses that topic only for trace-matched ERROR and NOT_INQUE failures. Requests
+are never retried. An action with no result within 120 s reports an error.
+
+### Install the required outcome service
+
+Firmware `release-v1.2.1.18` (`545ff518`) is supported. The driver and Core
+stay on the Orin. For automatic setup with Try it or a regular deployment,
+provide an authorized Q1 SSH identity on the Orin:
+
+- Place `id_ed25519` and a verified `known_hosts` in
+  `/opt/phanthy-motus/q1-tts-ssh` (override with `Q1_TTS_SSH_AUTH_DIR`).
+  Keep the private key on the Orin with mode `0600`. Grant the corresponding
+  public key access on the Q1.
+- Use `Q1_ROBOT_IP` for the controller address and `Q1_TTS_SSH_USER` for its
+  AudioSDK user (defaults to `run`). This account needs its systemd user bus
+  and access to the local AudioSDK socket.
+
+On the first `speak`, the driver checks the service over SSH and installs
+or starts it on the Q1 if necessary. It reuses an active service with matching
+files. Automatic setup does not enable it at controller boot. Try it's
+`--down` stops the Orin container, while the controller service continues
+running. The driver waits for a fresh DDS heartbeat before sending the OEM
+playback request. A previously installed service also works without SSH
+credentials. To install manually, copy the three files from the image's
+`/deploy/q1-tts/` to the controller and run the following as the AudioSDK user
+from that directory.
+
+```bash
+bash install_tts_outcomes.sh
+```
+
+If the outcome service is unavailable, speech returns `completion_unavailable`
+before sending to the firmware. Volume remains available. The service publishes results for
+180 s so a driver that reconnects before its action deadline can recover them.
+It rotates diagnostic captures at 32 MiB and retains results across rotations.
+Restarting either process can lose pending actions.
+
 ## Photos and video with `vision_capture`
 
 Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame

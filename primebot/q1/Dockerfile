@@ -11,17 +11,21 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
     python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
 COPY motion_msgs/*.msg src/aimdk_msgs/msg/
+COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
+COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-RUN if ! command -v ffmpeg >/dev/null; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v ffmpeg >/dev/null || ! command -v ssh >/dev/null; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg openssh-client && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
+COPY tts_outcome_bridge.py deploy/motus-q1-tts-outcomes.service deploy/install_tts_outcomes.sh /deploy/q1-tts/
 COPY common/ common/
 COPY main.py battery.py loco_state.py loco.py motion.py relative_motion.py acp.py \
-     vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py \
+     vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py tts.py tts_bootstrap.py \
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
+RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from std_msgs.msg import String; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus, String)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
 RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
