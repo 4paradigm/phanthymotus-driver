@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import queue
 import sys
 import threading
 import time
@@ -27,6 +29,7 @@ def load(name, path):
 
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
+domain_bridge = load("lynx_m20_domain_bridge_contract", DRIVER / "domain_bridge.py")
 
 
 class FakeNative:
@@ -219,6 +222,100 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(["motion_started", "motion_updated", "motion_stopped", "gait_changed"],
                          [message["event"] for message in messages])
         self.assertEqual([1, 2, 3, 4], [message["seq"] for message in messages])
+
+    def test_core_bridge_keeps_event_fifo_bounded_and_state_latest_only(self):
+        class FakeMessage:
+            pass
+
+        class FakeContext:
+            def __init__(self):
+                self.queues = []
+
+            def Queue(self, maxsize):
+                pending = queue.Queue(maxsize=maxsize)
+                self.queues.append(pending)
+                return pending
+
+        bridge = object.__new__(domain_bridge.CoreBridge)
+        bridge._context = FakeContext()
+        bridge._stop = SimpleNamespace(is_set=lambda: False)
+        bridge._lanes = []
+
+        serialization = SimpleNamespace(serialize_message=lambda message: message)
+        with patch.dict(sys.modules, {
+            "rclpy": SimpleNamespace(),
+            "rclpy.serialization": serialization,
+        }):
+            state_pub = bridge.create_publisher(FakeMessage, "/MOTION_STATE", 8)
+            event_pub = bridge.create_publisher(FakeMessage, "/MOTION_INFO", 2, latest_only=False)
+            state_pub.publish("state-old")
+            state_pub.publish("state-new")
+            event_pub.publish("motion_state_changed:0->1")
+            event_pub.publish("gait_changed:0->2")
+            event_pub.publish("motion_state_changed:1->0")
+
+        state_pending, _, _, state_event_depth = bridge._lanes[0]
+        event_pending, _, _, event_depth = bridge._lanes[1]
+        self.assertIsNone(state_event_depth)
+        self.assertEqual(2, event_depth)
+        self.assertEqual(1, state_pending.maxsize)
+        self.assertEqual(2, event_pending.maxsize)
+        self.assertEqual("state-new", state_pending.get_nowait())
+        self.assertEqual(
+            ["motion_state_changed:0->1", "gait_changed:0->2"],
+            [event_pending.get_nowait(), event_pending.get_nowait()],
+        )
+        with self.assertRaises(queue.Empty):
+            event_pending.get_nowait()
+
+    def test_core_publish_child_installs_logsafe_before_ros_initialization(self):
+        trace = []
+
+        class Stop:
+            def __init__(self):
+                self.wait_calls = 0
+
+            def is_set(self):
+                return self.wait_calls > 0
+
+            def wait(self, _timeout):
+                self.wait_calls += 1
+
+        class Ready:
+            def set(self):
+                trace.append("ready")
+
+        class FakeNode:
+            def __init__(self, name):
+                trace.append(("node", name))
+
+            def destroy_node(self):
+                trace.append("destroy")
+
+        logsafe = SimpleNamespace(install=lambda: trace.append("logsafe"))
+        rclpy = SimpleNamespace(
+            init=lambda **kwargs: trace.append(("rclpy.init", kwargs)),
+            ok=lambda: False,
+            shutdown=lambda: trace.append("rclpy.shutdown"),
+        )
+        modules = {
+            "common": SimpleNamespace(logsafe=logsafe),
+            "common.logsafe": logsafe,
+            "rclpy": rclpy,
+            "rclpy.node": SimpleNamespace(Node=FakeNode),
+            "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=SimpleNamespace(depth=10)),
+            "rclpy.serialization": SimpleNamespace(deserialize_message=lambda data, msg_type: data),
+            "rosidl_runtime_py": SimpleNamespace(),
+            "rosidl_runtime_py.utilities": SimpleNamespace(get_message=lambda name: object),
+        }
+        with patch.dict(os.environ, {}, clear=False), patch.dict(sys.modules, modules):
+            domain_bridge._publish_core("/tmp/m20-fastdds.xml", 17, [], Stop(), Ready())
+
+        self.assertEqual("logsafe", trace[0])
+        self.assertEqual("rclpy.init", trace[1][0])
+        self.assertEqual(("node", "lynx_m20_driver_core"), trace[2])
+        self.assertEqual("ready", trace[3])
+        self.assertEqual("destroy", trace[4])
 
     def test_motion_feedback_first_sample_sets_baseline_and_zero_is_a_real_transition(self):
         nodes = object.__new__(m20.M20Nodes)

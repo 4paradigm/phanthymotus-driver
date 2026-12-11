@@ -76,7 +76,12 @@ class M20Nodes:
         self._motion_command = None
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
-        self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
+        if self.core_bridge is not None:
+            self.motion_event_pub = self.core_bridge.create_publisher(
+                String, self.motion_event_topic, 50, latest_only=False,
+            )
+        else:
+            self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
         self._last_motion_event_at = None
         self._active_motion = None
