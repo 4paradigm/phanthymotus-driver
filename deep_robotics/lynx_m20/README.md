@@ -32,6 +32,12 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 状态与事件卡
+
+- `hard_estop`、`charge_status`、`gps` 在画布以 1 Hz 发布当前样本和接收状态。急停使用可靠的持久订阅获取机器人保留值。GOS 没有可用 DDS 样本时，使用已连接的 `basic_server` 心跳收到的近期主动上报（`1002:6` 的急停和充电状态，`1002:5` 的 GPS）。`source` 指明实际来源，`publisher_count` 指 DDS 发布端数量。
+- 充电主动上报只有状态，故障码显示为 `null`。GPS 未定位时，画布经纬度显示为 `null`，查询结果中的 `sample` 保留机器人原始字段。缺少样本或连续数据过期时，监控流只显示数据状态。
+- `motion_events` 沿用 G1 的事件格式和 M20 的 `event` 字段。静止时也会周期发布 `motion_feedback`，内容来自真实的 `/MOTION_INFO`。首次采样建立状态和步态基线，后续真实变化才生成事件。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
@@ -39,5 +45,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
 ## 验证状态
+
+镜像将 `deploy/service.yml` 打包为 `/deploy/service.yml`，供 Motus 画布部署和 PR Bot 的 `run-pr-image.sh` 使用。服务默认启动 M20 Pro，注册 Sensor 和 Actuator 卡。标准版机器可设置 `M20_MODEL_VARIANT=standard`。机身 DDS 使用通往 `basic_server` 的本机网卡，画布 DDS 由独立进程使用宿主机的 loopback 配置。
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。

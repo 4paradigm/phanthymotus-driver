@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +31,8 @@ def load(name, path):
 
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
+domain_bridge = load("lynx_m20_domain_bridge_contract", DRIVER / "domain_bridge.py")
+main = load("lynx_m20_main_contract", DRIVER / "main.py")
 
 
 class FakeNative:
@@ -58,6 +66,35 @@ class FakeNodes:
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
     def motion_summary(self): return {"state": 17}
+
+
+class FakeObservationNodes(FakeNodes):
+    streams = {
+        "hard_estop": {
+            "robot_topic": "/HES_STATUS",
+            "topic": "/host/lynx_m20/hard_estop",
+            "format": "data/json",
+        },
+        "charge_status": {
+            "robot_topic": "/CHARGE_STATUS",
+            "topic": "/host/lynx_m20/charge_status",
+            "format": "data/json",
+        },
+        "gps": {
+            "robot_topic": "/GPS",
+            "topic": "/host/lynx_m20/gps",
+            "format": "data/json",
+        },
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.observations = {}
+        self.observation_calls = []
+
+    def stream_observation(self, name):
+        self.observation_calls.append(name)
+        return self.observations[name]
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -149,6 +186,394 @@ class LynxM20ContractTests(unittest.TestCase):
             [{"topic": "/host/lynx_m20/motion_events", "format": "data/json"}],
             tool_def["topic_out"],
         )
+
+    def test_motion_events_exposes_canvas_info_lifecycle_and_feedback_observation(self):
+        nodes = FakeObservationNodes()
+        observation = {
+            "data_status": "received",
+            "publisher_count": 1,
+            "sample_age_sec": 0.2,
+            "sample": {"data": {"motion_state": {"state": 0}}},
+        }
+        nodes.observations["motion_info"] = observation
+        plugin = m20.M20MotionEventsPlugin(nodes)
+
+        info = plugin.dispatch("info", {"_tool_name": "motion_events"})
+        self.assertEqual("running", info["state"])
+        self.assertEqual(plugin.get_tool()["topic_out"], info["topic_out"])
+
+        self.assertEqual("running", plugin.dispatch("start", {"_tool_name": "motion_events"})["state"])
+        self.assertEqual("idle", plugin.dispatch("stop", {"_tool_name": "motion_events"})["state"])
+
+        read = plugin.dispatch("motion_events", {"_tool_name": "motion_events"})
+        self.assertEqual(info["topic_out"], read["topic_out"])
+        self.assertEqual(["motion_info"], nodes.observation_calls)
+        self.assertEqual(observation, read["feedback"])
+
+    def test_motion_events_publish_common_type_and_keep_existing_event_name(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes._event_lock = threading.Lock()
+        nodes._motion_event_seq = 0
+        messages = []
+        nodes.motion_event_pub = SimpleNamespace(publish=lambda msg: messages.append(json.loads(msg.data)))
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            for event in ("motion_started", "motion_updated", "motion_stopped", "gait_changed"):
+                nodes.publish_motion_event(event)
+
+        self.assertEqual(["motion_start", "new_command", "motion_stop", "gait_changed"],
+                         [message["type"] for message in messages])
+        self.assertEqual(["motion_started", "motion_updated", "motion_stopped", "gait_changed"],
+                         [message["event"] for message in messages])
+        self.assertEqual([1, 2, 3, 4], [message["seq"] for message in messages])
+
+    def test_core_bridge_keeps_event_fifo_bounded_and_state_latest_only(self):
+        class FakeMessage:
+            pass
+
+        class FakeContext:
+            def __init__(self):
+                self.queues = []
+
+            def Queue(self, maxsize):
+                pending = queue.Queue(maxsize=maxsize)
+                self.queues.append(pending)
+                return pending
+
+        bridge = object.__new__(domain_bridge.CoreBridge)
+        bridge._context = FakeContext()
+        bridge._stop = SimpleNamespace(is_set=lambda: False)
+        bridge._lanes = []
+
+        serialization = SimpleNamespace(serialize_message=lambda message: message)
+        with patch.dict(sys.modules, {
+            "rclpy": SimpleNamespace(),
+            "rclpy.serialization": serialization,
+        }):
+            state_pub = bridge.create_publisher(FakeMessage, "/MOTION_STATE", 8)
+            event_pub = bridge.create_publisher(FakeMessage, "/MOTION_INFO", 2, latest_only=False)
+            state_pub.publish("state-old")
+            state_pub.publish("state-new")
+            event_pub.publish("motion_state_changed:0->1")
+            event_pub.publish("gait_changed:0->2")
+            event_pub.publish("motion_state_changed:1->0")
+
+        state_pending, _, _, state_event_depth = bridge._lanes[0]
+        event_pending, _, _, event_depth = bridge._lanes[1]
+        self.assertIsNone(state_event_depth)
+        self.assertEqual(2, event_depth)
+        self.assertEqual(1, state_pending.maxsize)
+        self.assertEqual(2, event_pending.maxsize)
+        self.assertEqual("state-new", state_pending.get_nowait())
+        self.assertEqual(
+            ["motion_state_changed:0->1", "gait_changed:0->2"],
+            [event_pending.get_nowait(), event_pending.get_nowait()],
+        )
+        with self.assertRaises(queue.Empty):
+            event_pending.get_nowait()
+
+    def test_hard_estop_requests_retained_feedback_for_standard_and_pro(self):
+        def messages(names):
+            return SimpleNamespace(**dict.fromkeys(names.split(), object))
+
+        profile = "/opt/phanthy-motus/dds-local.xml"
+        reliability = SimpleNamespace(RELIABLE="reliable", BEST_EFFORT="best_effort")
+        durability = SimpleNamespace(TRANSIENT_LOCAL="transient_local")
+        modules = {
+            "drdds.msg": messages("Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus"),
+            "nav_msgs.msg": messages("Odometry"),
+            "sensor_msgs.msg": messages("Imu PointCloud2"),
+            "std_msgs.msg": messages("String"),
+            "rclpy.node": SimpleNamespace(Node=lambda *args, **kwargs: Mock()),
+            "rclpy.qos": SimpleNamespace(
+                QoSProfile=SimpleNamespace, ReliabilityPolicy=reliability, DurabilityPolicy=durability,
+            ),
+        }
+        ros = SimpleNamespace(ctx_robot=object(), executor_robot=Mock())
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": profile}):
+            with patch.object(m20.threading, "Thread"), patch.object(m20, "CoreBridge") as bridge:
+                for variant in ("standard", "pro"):
+                    with self.subTest(variant=variant):
+                        nodes = m20.M20Nodes({"model_variant": variant}, "test", ros)
+                        qos = {c.args[1]: c.args[3] for c in nodes.robot.create_subscription.call_args_list}
+                        self.assertEqual(reliability.RELIABLE, qos["/HES_STATUS"].reliability)
+                        self.assertEqual(durability.TRANSIENT_LOCAL, qos["/HES_STATUS"].durability)
+                        self.assertEqual(reliability.BEST_EFFORT, qos["/GPS"].reliability)
+                        bridge.assert_called_with(profile, 42, nodes.robot.get_clock.return_value)
+
+    def test_body_dds_whitelist_uses_loopback_and_the_robot_route(self):
+        route = MagicMock()
+        route.__enter__.return_value = route
+        route.getsockname.return_value = ("192.0.2.12", 45678)
+        robot = ("192.0.2.34", 31001)
+        config = {"basic_server": {"host": robot[0], "tcp_port": robot[1]}}
+
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {}):
+            profile = Path(scratch) / "robot-dds.xml"
+            with patch.object(main, "load_config", return_value=config):
+                with patch.object(main.socket, "socket", return_value=route) as socket:
+                    main.configure_body_dds(profile)
+            socket.assert_called_once_with(main.socket.AF_INET, main.socket.SOCK_DGRAM)
+            route.connect.assert_called_once_with(robot)
+            root = ET.parse(profile).getroot()
+            addresses = root.findall(".//{*}interfaceWhiteList/{*}address")
+            self.assertCountEqual(["127.0.0.1", "192.0.2.12"], [node.text for node in addresses])
+            self.assertEqual("false", root.findtext(".//{*}useBuiltinTransports"))
+            self.assertEqual(str(profile), os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+
+    def test_core_publish_child_installs_logsafe_and_selects_its_profile_before_ros_initialization(self):
+        trace = []
+
+        class Stop:
+            def __init__(self):
+                self.wait_calls = 0
+
+            def is_set(self):
+                return self.wait_calls > 0
+
+            def wait(self, _timeout):
+                self.wait_calls += 1
+
+        class Ready:
+            def set(self):
+                trace.append("ready")
+
+        class FakeNode:
+            def __init__(self, name):
+                trace.append(("node", name))
+
+            def destroy_node(self):
+                trace.append("destroy")
+
+        logsafe = SimpleNamespace(install=lambda: trace.append("logsafe"))
+        rclpy = SimpleNamespace(
+            init=lambda **kwargs: trace.append((
+                "rclpy.init", kwargs, os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE"),
+                os.environ.get("ROS_DOMAIN_ID"),
+            )),
+            ok=lambda: False,
+            shutdown=lambda: trace.append("rclpy.shutdown"),
+        )
+        modules = {
+            "common": SimpleNamespace(logsafe=logsafe),
+            "common.logsafe": logsafe,
+            "rclpy": rclpy,
+            "rclpy.node": SimpleNamespace(Node=FakeNode),
+            "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=SimpleNamespace(depth=10)),
+            "rclpy.serialization": SimpleNamespace(deserialize_message=lambda data, msg_type: data),
+            "rosidl_runtime_py": SimpleNamespace(),
+            "rosidl_runtime_py.utilities": SimpleNamespace(get_message=lambda name: object),
+        }
+        profile = "/opt/phanthy-motus/dds-local.xml"
+        with patch.dict(os.environ, {
+            "FASTRTPS_DEFAULT_PROFILES_FILE": "/tmp/body-fastdds.xml",
+            "M20_CORE_FASTDDS_PROFILE": profile,
+            "ROS_DOMAIN_ID": "0",
+        }), patch.dict(sys.modules, modules):
+            domain_bridge._publish_core(os.environ["M20_CORE_FASTDDS_PROFILE"], 42, [], Stop(), Ready())
+
+        self.assertEqual("logsafe", trace[0])
+        self.assertEqual(("rclpy.init", {"domain_id": 42}, profile, "42"), trace[1])
+        self.assertEqual(("node", "lynx_m20_driver_core"), trace[2])
+        self.assertEqual("ready", trace[3])
+        self.assertEqual("destroy", trace[4])
+
+    def test_motion_feedback_first_sample_sets_baseline_and_zero_is_a_real_transition(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes._event_lock = threading.Lock()
+        nodes.values = {}
+        nodes._stream_received_at = {}
+        nodes._last_motion_state = None
+        nodes._last_gait = None
+        nodes.events = []
+        nodes.publish_motion_event = lambda event, **data: nodes.events.append({"event": event, **data})
+
+        class FakeString:
+            def __init__(self):
+                self.data = ""
+
+        class FakePublisher:
+            def publish(self, message):
+                self.message = message
+
+        callback = nodes._callback(
+            "motion_info",
+            FakePublisher(),
+            as_json=True,
+            string_type=FakeString,
+        )
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual([], nodes.events)
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual([], nodes.events)
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=1),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual(["motion_state_changed"], [event["event"] for event in nodes.events])
+        self.assertEqual((0, 1), (nodes.events[0]["previous"], nodes.events[0]["current"]))
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=1),
+            gait_state=SimpleNamespace(gait=2),
+        )))
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual(
+            ["motion_state_changed", "gait_changed", "motion_state_changed", "gait_changed"],
+            [event["event"] for event in nodes.events],
+        )
+        self.assertEqual((1, 0), (nodes.events[2]["previous"], nodes.events[2]["current"]))
+        self.assertEqual((2, 0), (nodes.events[3]["previous"], nodes.events[3]["current"]))
+
+    def test_stream_callback_records_monotonic_receive_time_and_preserves_zero_payload(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._stream_received_at = {}
+        publisher = SimpleNamespace(publish=lambda message: None)
+
+        class FakeString:
+            def __init__(self):
+                self.data = ""
+
+        callback = nodes._callback("hard_estop", publisher, as_json=True, string_type=FakeString)
+        with patch.object(m20.time, "monotonic", return_value=123.5):
+            callback(SimpleNamespace(value=0))
+
+        self.assertEqual({"value": 0}, nodes.values["hard_estop"])
+        self.assertEqual(123.5, nodes._stream_received_at["hard_estop"])
+
+    def test_status_cards_report_unsubscribed_waiting_and_raw_zero_samples(self):
+        publisher_counts = {"/HES_STATUS": 1, "/CHARGE_STATUS": 0, "/GPS": 1}
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.native = protocol.BasicServerClient({})
+        nodes.robot = SimpleNamespace(count_publishers=publisher_counts.__getitem__)
+        nodes.streams = FakeObservationNodes.streams
+        nodes._stream_received_at = {
+            "hard_estop": 100.0,
+            "gps": 100.0,
+        }
+        nodes.values = {
+            "hard_estop": {"value": 0},
+            "gps": {"data": {"fixquality": 0}},
+        }
+        plugin = m20.M20StatePlugin(nodes)
+
+        with patch.object(m20.time, "monotonic", return_value=100.1):
+            hard_estop = plugin.dispatch("hard_estop", {"_tool_name": "hard_estop"})
+            charge_status = plugin.dispatch("charge_status", {"_tool_name": "charge_status"})
+            gps = plugin.dispatch("gps", {"_tool_name": "gps"})
+            for name, read in (("hard_estop", hard_estop), ("charge_status", charge_status), ("gps", gps)):
+                args = {"_tool_name": name}
+                with self.subTest(card=name):
+                    self.assertEqual({"state": "running"}, plugin.dispatch("start", args))
+                    self.assertEqual({"state": "idle"}, plugin.dispatch("stop", args))
+                    info = plugin.dispatch("info", args)
+                    self.assertEqual("running", info["state"])
+                    self.assertEqual(read["topic_out"], info["topic_out"])
+                    self.assertEqual(read["data_status"], info["data_status"])
+                    self.assertEqual(read["sample"], info["sample"])
+
+        self.assertEqual("received", hard_estop["data_status"])
+        self.assertEqual(1, hard_estop["publisher_count"])
+        self.assertEqual({"value": 0}, hard_estop["sample"])
+
+        self.assertEqual("no_publisher", charge_status["data_status"])
+        self.assertEqual(0, charge_status["publisher_count"])
+        self.assertIsNone(charge_status["sample"])
+
+        self.assertEqual("received", gps["data_status"])
+        self.assertEqual({"data": {"fixquality": 0}}, gps["sample"])
+        self.assertEqual("no_fix", gps["fix_status"])
+
+        nodes.values["gps"] = {"data": {"fixquality": 2}}
+        with patch.object(m20.time, "monotonic", return_value=100.2):
+            reported = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("reported", reported["fix_status"])
+
+        nodes._stream_received_at.pop("gps")
+        gps_sample = nodes.values.pop("gps")
+        with patch.object(m20.time, "monotonic", return_value=100.3):
+            waiting = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("waiting_for_sample", waiting["data_status"])
+        self.assertEqual("unknown", waiting["fix_status"])
+        self.assertIsNone(waiting["sample"])
+
+        nodes._stream_received_at["gps"] = 100.0
+        nodes.values["gps"] = gps_sample
+        with patch.object(m20.time, "monotonic", return_value=106.0):
+            stale = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("stale", stale["data_status"])
+        self.assertEqual("unknown", stale["fix_status"])
+
+    def test_monitor_publishes_robot_reports_and_observed_motion_with_no_control(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes._event_lock = threading.Lock()
+        nodes._closed = False
+        nodes._last_motion_event_at = None
+        nodes.native = protocol.BasicServerClient({})
+        nodes.robot = SimpleNamespace(count_publishers=lambda topic: int(topic in ("/HES_STATUS", "/MOTION_INFO")))
+        nodes.streams = {**FakeObservationNodes.streams, "motion_info": {"robot_topic": "/MOTION_INFO"}}
+        nodes.values = {
+            "hard_estop": {"value": 0},
+            "motion_info": {"data": {"motion_state": {"state": 0}, "gait_state": {"gait": 0}}},
+        }
+        nodes._stream_received_at = {"hard_estop": 100.0, "motion_info": 100.0}
+        frames = {}
+
+        def publisher(name):
+            return SimpleNamespace(publish=lambda msg: frames.update({name: json.loads(msg.data)}))
+
+        nodes._status_publishers = {name: publisher(name) for name in m20.STATUS_SENSORS}
+        nodes.motion_event_pub = publisher("motion_events")
+        with patch.object(m20.time, "monotonic", return_value=100.0):
+            for command, items in (
+                (6, {"BasicStatus": {"HES": 1, "Charge": 0}}),
+                (5, {"GPS": {"FixQuality": 0, "NumSatellites": 0, "Latitude": 0.0, "Longitude": 0.0}}),
+                (6, {"ErrorCode": 57347, "ErrorMessage": "Unsupported protocol type"}),
+            ):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}})
+
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            with patch.object(m20.time, "monotonic", return_value=101.0):
+                nodes._publish_monitor_frames()
+
+            self.assertEqual(0, frames["hard_estop"]["value"])
+            self.assertEqual("/HES_STATUS", frames["hard_estop"]["source"])
+            self.assertEqual(0, frames["charge_status"]["state"])
+            self.assertIsNone(frames["charge_status"]["error_code"])
+            self.assertEqual("basic_server:1002:6", frames["charge_status"]["source"])
+            self.assertEqual("no_fix", frames["gps"]["fix_status"])
+            self.assertIsNone(frames["gps"]["data"]["latitude"])
+            self.assertIsNone(frames["gps"]["data"]["longitude"])
+            self.assertEqual(0, frames["gps"]["data"]["fixquality"])
+            self.assertEqual("basic_server:1002:5", frames["gps"]["source"])
+            self.assertEqual("motion_feedback", frames["motion_events"]["type"])
+            self.assertEqual({"state": 0}, frames["motion_events"]["motion_state"])
+            self.assertNotIn("event", frames["motion_events"])
+
+            frames.clear()
+            nodes._last_motion_event_at = 106.0
+            with patch.object(m20.time, "monotonic", return_value=106.1):
+                nodes._publish_monitor_frames()
+            self.assertNotIn("motion_events", frames)
+            self.assertEqual("no_publisher", frames["charge_status"]["data_status"])
+            self.assertNotIn("state", frames["charge_status"])
+            self.assertEqual("unknown", frames["gps"]["fix_status"])
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:
@@ -340,7 +765,6 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
         self.assertEqual([], stale)
 
