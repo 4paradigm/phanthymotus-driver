@@ -9,8 +9,7 @@ from contextlib import ExitStack
 from unittest.mock import Mock, patch
 import pytest
 sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 3)]
-from tts import DOMAIN, NativeTtsCard, SERVICES, TtsSession
-from acp import LocoAction
+from tts import DOMAIN, NativeTtsCard, SERVICES, SpeechAction, TtsSession
 from loco import LocoCard
 
 
@@ -48,7 +47,7 @@ def test_validation(action, args):
         NativeTtsCard(Mock()).dispatch(action, args)
 
 
-@pytest.mark.parametrize("code,expected", [(3, "completed"), (4, "stopped"), (5, "failed"), (7, None)])
+@pytest.mark.parametrize("code,expected", [(3, "completed"), (4, "stopped"), (5, "failed"), (7, "failed"), (6, None)])
 def test_terminal(env, code, expected):
     s, clients, replies = env
     reader, writer = mp.Pipe(duplex=False)
@@ -123,7 +122,7 @@ def test_contract_lifecycle_and_acp():
     card.start()
     with patch("acp.Thread") as thread:
         action = card.dispatch("speak", {"text": "x"})["action_id"]
-        assert isinstance(action, LocoAction)
+        assert isinstance(action, SpeechAction)
         LocoCard(link).response_sent(action)
         thread.assert_not_called()
         card.response_sent(action)

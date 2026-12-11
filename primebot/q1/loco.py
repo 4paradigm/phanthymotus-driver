@@ -79,7 +79,7 @@ class LocoCard:
         pass
 
     def response_sent(self, action_id):
-        if isinstance(action_id, LocoAction) and action_id.completion[2] in ("loco", RELATIVE_TOOL):
+        if isinstance(action_id, LocoAction):
             action_id.notify_completion()
 
     def dispatch(self, action, args):

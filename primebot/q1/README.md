@@ -158,6 +158,29 @@ Speak into the onboard microphone and confirm that `asr` transcribes the utteran
 Stop the card and check that `info` reports `idle`. Card registration alone does not
 start the microphone.
 
+## Native speech with `tts`
+
+`tts` speaks through the Q1's own TTS service over the same vendor link as the other cards;
+it needs no speaker card and no perception TTS. Add **PrimeBot Q1 Explorer Bundle → tts**
+on the canvas.
+
+| Action | Arguments | Result |
+| --- | --- | --- |
+| `speak` | `text`, `interrupt` (default `false`) | accepted by the firmware; ACP completes when the sentence ends |
+| `interrupt` | `trace_id` from a `speak` reply | stops that sentence |
+| `interrupt_all` | — | stops every sentence this card started |
+| `get_volume` / `set_volume` | `volume` 0–100 | volume read back from the firmware |
+
+`interrupt: true` lets the new sentence pre-empt an earlier one of the same priority.
+`on_notify` speaks, `on_interrupt_speak` and `on_interrupt_all` call `interrupt_all`. Only
+sentences this card started are ever stopped.
+
+A `speak` reply only means the firmware accepted the sentence. Its ACP event follows the
+firmware's status for that trace on `/interaction/tts_status`: END completes, STOP cancels,
+ERROR fails, and so does NOT_INQUE (the firmware refused to queue it). No status within
+120 s is an error, never a success. Requests are never retried automatically. The extra
+firmware interfaces this needs are in [`tts_interfaces/`](tts_interfaces/README.md).
+
 ## Tests
 
 The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
@@ -180,5 +203,3 @@ docker run --rm --network none \
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```
-
-Native TTS: `tts` provides speak/get_volume/set_volume, interrupt(trace_id) for one owned utterance, and interrupt_all() for all owned utterances (also bound to speech/all hooks). It shares VendorLink and reports real trace-matched terminal states via ACP. See [firmware interfaces](tts_interfaces/README.md).

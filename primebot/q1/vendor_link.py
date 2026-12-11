@@ -116,7 +116,7 @@ class LinkSession:
 def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=False):
     from common import logsafe
     logsafe.install(check_fd=False)
-    motion = None
+    motion = speech = None
     from sdk_network import vendor_node
     try:
         try:
@@ -205,7 +205,7 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, locomotion=Fals
                 rclpy.spin_once(node, timeout_sec=.02 if locomotion else .05)
                 session.tick()
         finally:
-            if 'speech' in locals():
+            if speech is not None:
                 speech.close()
             if motion is not None:
                 motion.close()

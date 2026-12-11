@@ -30,10 +30,15 @@ def _report_completion(receiver, action_id, tool_name, action):
         print(f"[loco] ACP {action_id}: {exc}", flush=True)
 
 
-class LocoAction(str):
-    """Hold the terminal result until the runtime writes the acceptance reply."""
+class PipeAction(str):
+    """An accepted action whose terminal result arrives on *receiver*.
 
-    response_mark = "q1_loco_accepted"
+    The runtime hands the action_id back through ``response_sent`` once the MCP
+    reply carrying it is written; only then may the ACP event be sent. Each card
+    subclasses it so its ``response_sent`` recognises only its own actions.
+    """
+
+    response_mark = "q1_action_accepted"
 
     def __new__(cls, action_id, receiver, tool_name, action):
         value = super().__new__(cls, action_id)
@@ -45,3 +50,7 @@ class LocoAction(str):
             Thread(target=_report_completion, args=self.completion, daemon=False).start()
         except RuntimeError:
             _report_completion(*self.completion)
+
+
+class LocoAction(PipeAction):
+    """A locomotion action (``loco`` or ``loco_relative_move``)."""
