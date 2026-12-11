@@ -206,34 +206,106 @@ cards; external vendor/remote-control publishers remain separate authorities.
 ## Controlled mapping and navigation
 
 `controlled_spatial` is a new independent card; existing body, camera and lidar
-cards retain their behavior. It uses the already-running vendor ROS services:
-`/unix_slam/reset`, `set_localization_mode`, `save_map`, `load_map`,
-`get_map_list`, `delete_map`, and Nav2 `/navigate_to_pose`. It does not launch
-another navigation stack or change controller parameters.
+cards retain their behavior. Native map I/O uses `/unix_slam/reset`,
+`set_localization_mode`, `save_map`, `load_map`, `get_map_list` and
+`delete_map`. With `static_map_mode` enabled, a host mode manager switches
+between on-demand SLAM and the fixed `map_server` + AMCL chain. The card does
+not launch Nav2 or change controller parameters. Map lifecycle transitions are
+asynchronous: `start_mapping`, `stop_mapping`, `load_map` and `unload_map`
+return `executing` with an `action_id`, publish progress through `info`, and
+finish through `x-completion` only after the host localization transition and
+the required pose checks complete.
 
 - `start_mapping(map_name)`: require fresh `/scan` input, reject existing
-  names, reset SLAM and enable mapping. Drive manually using the remote control.
+  names, stop AMCL, start on-demand SLAM and enable mapping. Scan and local
+  name validation happen before the host mode switch, and a later transition
+  failure restores the previous static localization mode. Drive manually using
+  the remote control.
 - `tag_place(name, description)`, `list_tags`, `untag_place(name)`: store
   map-specific semantic tags with fresh map-frame position and yaw (radians).
 - `stop_mapping`: save the native pose graph and map, archive native files and
-  a display occupancy grid, then switch to localization. Failed operations
-  retain an error rather than report a successful save.
-- `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`: unload the active chassis map before deleting it, while preserving map-scoped
-  tags, wait for a fresh pose after loading, and reject deletion of the active
-  map or a map not managed by this card.
+  a display occupancy grid, generate map-server PGM/YAML when the vendor omits
+  them, then switch back to the fixed map and AMCL. Completion waits for the
+  static map and verifies AMCL at the mapping-end pose. A saved map whose AMCL
+  seed does not settle returns `localizing`, not `saved/completed`.
+- `list_maps`, `load_map(map_name)`, `unload_map()`, `delete_map(map_name)`:
+  preserve map-scoped tags, reject deletion of the active map, and delete the
+  archived and native files directly when static localization is active.
+  `load_map` prefers the map's `p0` tag, otherwise uses the saved mapping-start
+  pose; it remains `localizing` until fresh TF agrees with that seed.
+- `save_route(route_name, points)`, `list_routes`, `delete_route`: store an
+  ordered bidirectional tag sequence. Only `is_corner` points are mandatory
+  turns; ordinary points are not forced stops. `pass_through` requests a
+  traversed intermediate point without a terminal stop.
+- `save_route_simple(route_name, ordered_tags, is_corner, pass_through)`:
+  the same route format with three comma-separated text rows. For example:
+  `ordered_tags="p0,p1,p2,p3"`, `is_corner="p2"`,
+  `pass_through="p1"`.
+- `start_route(route_name, start_tag, target_tag)`: infer route direction and
+  execute corner segments in order. Reverse travel uses the same route.
 - `navigate_to_tag(tag_name)`, `navigate_to_pose(x, y, yaw)`: require a loaded
-  map, fresh localization and live scans. Tag names match exactly. Nav2 terminal
-  results determine completion; timeout requests cancellation and retains
-  ownership until Nav2 confirms termination.
+  map, fresh localization and live scans. Both actions force Nav2 navigation;
+  `start_route` remains the custom straight-line route executor. Before a Nav2
+  goal can move the base, the card requests a position path from
+  `GridBased_SmacPlanner2D_Planner` with a neutral start yaw and checks the
+  path against a `0.65 × 0.65 m` square envelope. The position planner uses a
+  conservative `0.46 m` circular approximation, while the path and rotation
+  validation uses the square envelope. Unknown, lethal, or configured high-cost
+  cells reject that candidate before any velocity is
+  published. An unsafe candidate is replanned up to five times; the action
+  returns an error only after every candidate is unsafe. Path planning itself
+  never uses the current heading, and the first significant path segment sets
+  the yaw that RotationShim aligns to before forward travel. In Nav2 mode,
+  `/local_costmap/costmap_raw` is checked inside a forward rectangle from the
+  front edge to 1.5 m and within the configured half-width. The Panther square
+  planning envelope is a 0.65 m square, so the local gate uses
+  `front_edge_m: 0.325` and `half_width_m: 0.325`. A detected obstacle
+  cancels the current FollowPath goal, holds for 5 seconds, then replans and
+  validates before sending a new FollowPath goal. The policy keeps five
+  attempts per obstacle episode and remains in a
+  safe waiting state rather than reporting a terminal error while blocked.
+  The validated oriented path is sent directly to `FollowPath`; Nav2 does not
+  plan a second path between validation and execution. Each retry clears stale
+  costmap data, plans a fresh path, validates it, and only then sends
+  `FollowPath`. The position planner has `allow_unknown: false`, and both
+  costmaps keep `track_unknown_space: true`, so unknown space cannot become a
+  free-space shortcut. A successful start escape also returns to this planning
+  gate instead of bypassing it.
+  If Nav2 reports a lethal start while the raw footprint is clear, it first
+  compares left and right side clearance and performs a bounded lateral nudge
+  toward the clearer side. It then rotates toward the target path. If that
+  still leaves the start lethal, it falls back to a 360-degree scan in
+  15-degree steps and prefers a full-step-clear heading closest to the path.
+  Motion is limited to `0.05 m/s` and `0.20 rad/s` for at most 5 seconds. It
+  never backs up; any raw-collision or map-data failure returns to waiting.
+  When the global costmap reaches cost 95 within the current heading lookahead,
+  the Nav2 speed limiter publishes a 38% speed limit, which is about `0.15 m/s`
+  for the configured `0.40 m/s` maximum speed. This limiter does not change the
+  custom straight executor.
+  Timeout requests cancellation and retains ownership until the selected
+  executor terminates. The straight executor resolves `/cmd_vel` or
+  `/cmd_vel_teleop` through the Panther base-device subscriber check and
+  refuses to arm if neither route is connected; it does not publish to
+  `/cmd_vel_nav`.
 - `stop_nav`: cancel the owned navigation goal, including a goal still being
   accepted. Interrupt hooks share the existing `base` resource.
-- `stop`: release the card's ROS node and scan relay once Nav2 has confirmed
-  that any owned goal has ended. If cancellation is still pending, retry after
-  it finishes. During mapping, use `stop_mapping` to save the active session
-  before stopping the card. `start` recreates the node. Reload the map to
-  verify localization before navigating again.
+- `stop`: release the card's ROS node and scan relay once the selected Nav2 or
+  straight executor has confirmed that any owned goal has ended. If
+  cancellation is still pending, retry after it finishes. During mapping, use
+  `stop_mapping` to save the active session before stopping the card. `start`
+  recreates the node. Reload the map to verify localization before navigating
+  again.
 - `info` / `get_pose`: expose mapping, localization, scan freshness and
   navigation status. No stale pose is used for tagging or navigation.
+
+Static-map mode also requires the host-side EKF, AMCL, map-server and mode
+manager units documented in [`deploy/localization/README.md`](deploy/localization/README.md).
+Those units are packaged in the image for installation. The card sends mode
+switches to the host manager, but it does not install the units. Load the
+selected map through the card and wait for `localization_verified=true` before
+enabling navigation. The localization seed is published only after
+`/initialpose` has an AMCL subscriber, so a fast map-server start cannot race
+ahead of the localization process.
 
 Navigation completion verifies Agent Core over HTTPS. For the default loopback
 endpoint, the driver trusts the self-signed certificate at
@@ -261,10 +333,12 @@ The development robot has one observed live lidar topic, `/lidar_front/scan`.
 The vendor defaults start a dual-lidar merger that waits for an absent rear
 input (`rear_missing`), so `/scan` and consequently SLAM have no data.
 `controlled_spatial.single_lidar_topic` explicitly selects the live sensor and
-relays its `LaserScan` to the vendor `/scan` input. `self_filter_box_m` uses the
-TF at scan time to identify chassis returns in `base_link`. Those rays become
-invalid (`NaN`). The sensor frame, timestamps and beam geometry are preserved
-for the vendor SLAM node. `info` shows the number of filtered returns.
+relays its `LaserScan` to the vendor `/scan` input. `self_filter_boxes_m` uses
+the TF at scan time to identify robot-owned returns in `base_link`, including
+the folded arms without blanking the center corridor. Those rays become
+invalid (`NaN`). The legacy `self_filter_box_m` remains accepted as one
+rectangle. The sensor frame, timestamps and beam geometry are preserved for
+the vendor SLAM node. `info` shows the number of filtered returns.
 If the vendor merger starts publishing real merged scans, the relay yields.
 Set this setting to `""` on a verified dual-lidar model with working native
 fusion. A second USB serial interface is not evidence of a second physical
@@ -368,8 +442,8 @@ for these concrete runtime paths:
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
 | `ros-humble-nav-msgs` | `nav_msgs/msg/Odometry` on `/odom` | Required for measured body velocity and pose |
-| `ros-humble-nav2-msgs` | `NavigateToPose` action for `controlled_spatial` | Panther navigation runtime dependency |
-| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator is active | Explicit dependency already present in the tested driver image |
+| `ros-humble-nav2-msgs` | `ComputePathToPose`, `FollowPath`, and costmap messages for `controlled_spatial` | Panther navigation runtime dependency |
+| `ros-humble-lifecycle-msgs` | Vendor Nav2 lifecycle support in the deployed host stack | Keep the host Nav2 dependency available |
 | `ros-humble-std-srvs` | Vendor SLAM `Trigger` / `SetBool` services | Panther mapping/localization runtime dependency |
 | `ros-humble-tf2-ros` | Capture-time camera/IMU transforms and map-frame localization | Panther TF runtime dependency |
 | `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo` | Panther controller-timeout verification dependency |

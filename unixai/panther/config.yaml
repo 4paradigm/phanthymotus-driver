@@ -158,16 +158,95 @@ plugins:
 
   controlled_spatial:
     enabled: true
+    static_map_mode: true
+    static_map_name: panther_3f_corridorj_ekf_20261209
+    compute_path_action: "/compute_path_to_pose"
+    follow_path_action: "/follow_path"
+    follow_path_controller_id: ""
+    follow_path_goal_checker_id: ""
+    follow_path_progress_checker_id: ""
+    # Single mode switch: false = Nav2, true = straight-line navigation.
+    straight_nav_enabled: true
+    straight_nav_cmd_topic: "/cmd_vel"
+    straight_nav_local_override_enabled: true
+    straight_nav_obstacle_lookahead_m: 1.5
+    # Short, bounded side-step only after a persistent block. Invisible glass
+    # still requires a site-specific acceptance test before routine delivery use.
+    straight_nav_obstacle_probe_enabled: true
+    straight_nav_obstacle_probe_attempt_limit: 2
+    straight_nav_obstacle_probe_after_s: 3.0
+    straight_nav_obstacle_probe_angle_deg: 30.0
+    straight_nav_obstacle_probe_nudge_m: 0.35
+    straight_nav_obstacle_probe_hold_m: 0.65
+    straight_nav_obstacle_probe_search_max_m: 1.2
+    straight_nav_obstacle_probe_speed_mps: 0.12
+    straight_nav_obstacle_probe_max_heading_error_deg: 10.0
+    straight_nav_obstacle_probe_max_cross_track_m: 0.08
+    straight_nav_local_costmap_timeout_s: 1.2
+    straight_nav_max_global_cost: 95
+    straight_nav_max_local_cost: 90
+    straight_nav_max_cross_track_m: 0.18
+    straight_nav_approach_decel_mps2: 0.12
+    straight_nav_approach_min_speed_mps: 0.08
+    straight_nav_tracking_lookahead_m: 0.65
+    straight_nav_tracking_heading_gain: 0.9
+    straight_nav_tracking_yaw_damping_gain: 0.25
+    straight_nav_tracking_min_angular_speed_radps: 0.03
+    straight_nav_final_settle_s: 0.8
+    straight_nav_cross_track_retry_limit: 5
+    straight_nav_linear_speed_mps: 0.40
+    straight_nav_angular_speed_radps: 0.60
+    straight_nav_route_timeout_s: 600
+    straight_nav_route_start_tolerance_m: 1.5
+    # Nav2-only forward gate: wait briefly for a person in the actual travel
+    # corridor before allowing MPPI to plan a detour.
+    nav2_obstacle_gate:
+      enabled: true
+      front_edge_m: 0.325
+      lookahead_m: 1.50
+      half_width_m: 0.325
+      hold_s: 5.0
+      clear_reset_s: 2.0
+      cost_threshold: 90
+      max_attempts: 5
+      escape_cost_threshold: 95
+      escape_scan_step_deg: 15.0
+      escape_shift_m: 0.15
+      escape_step_m: 0.30
+      escape_speed_mps: 0.05
+      escape_angular_radps: 0.20
+      escape_max_s: 5.0
+    nav2_path_preflight:
+      enabled: true
+      planner_id: "GridBased_SmacPlanner2D_Planner"
+      max_attempts: 5
+      retry_hold_s: 1.0
+      request_timeout_s: 5.0
+      cost_threshold: 95
+      clearance_margin_m: 0.0
+      sample_step_m: 0.05
+      rotation_step_deg: 5.0
+    nav2_speed_limit:
+      enabled: true
+      cost_threshold: 95
+      speed_limit_mps: 0.15
+      max_speed_mps: 0.40
+      lookahead_m: 1.50
+      topic: speed_limit
     # This robot has one active lidar. Preserve its frame and timestamp when
     # feeding the vendor SLAM/Nav2 /scan input; do not wait for a rear sensor.
     # Set to "" on dual-lidar variants whose native merger already works.
     single_lidar_topic: "/lidar_front/scan"
     base_frame: "base_link"
-    # Box in base_link x/y, covering the self returns seen in all 26 saved
-    # scans of test. Ray frame and time stay intact for SLAM's own TF lookup.
-    self_filter_box_m: [-0.15, 0.15, -0.14, 0.14]
+    # Base-frame x/y regions owned by the robot. Keep the center corridor
+    # unfiltered while covering the folded arms on both sides.
+    self_filter_boxes_m:
+      - [-0.15, 0.15, -0.14, 0.14]
+      - [0.10, 0.38, 0.16, 0.38]
+      - [0.10, 0.38, -0.38, -0.16]
     require_origin_localization: true
-    navigator_state_service: "/bt_navigator/get_state"
+    localization_ready_timeout_s: 30.0
+    localization_settle_timeout_s: 10.0
     native_slam_pcd_dir: "/opt/phanthy-motus/data/maps"
     native_slam_db_path: "/opt/phanthy-motus/data/controlled_spatial.db"
     vendor_map_dir: "/home/unix_ai/map_dir"
