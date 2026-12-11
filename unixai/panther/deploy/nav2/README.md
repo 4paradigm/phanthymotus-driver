@@ -73,6 +73,21 @@ python3 deploy/nav2/apply_no_reverse_policy.py \
   --behavior-tree /opt/ros/humble/share/unix_nav2_bt_navigator/behavior_trees/navigate_w_recovery_and_replanning_only_if_path_becomes_invalid_undock.xml
 ```
 
+The normal host-localization installer can apply this policy as part of its
+explicit deployment workflow:
+
+```bash
+sudo bash ../localization/install_host_localization.sh \
+  --map-name <map_name> \
+  --lidar-mode front \
+  --apply-nav2-policy
+```
+
+The installer refuses to proceed unless `--apply-nav2-policy` or
+`--skip-nav2-policy` is chosen explicitly. The apply path dry-runs this script
+first and writes backups under
+`/home/unix_ai/panther_runtime_backups/nav2_policy_<timestamp>/`.
+
 Apply with a fresh backup directory:
 
 ```bash

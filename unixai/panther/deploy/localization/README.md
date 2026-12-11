@@ -17,7 +17,9 @@ container entrypoint. Install them from a cloned repository on the robot:
 
 ```bash
 cd unixai/panther/deploy/localization
-sudo bash ./install_host_localization.sh --map-name panther_3f_corridorj_ekf_20261209
+sudo bash ./install_host_localization.sh \
+  --map-name panther_3f_corridorj_ekf_20261209 \
+  --apply-nav2-policy
 ```
 
 The default installation matches the single-front-lidar Panther:
@@ -25,7 +27,8 @@ The default installation matches the single-front-lidar Panther:
 ```bash
 sudo bash ./install_host_localization.sh \
   --map-name <map_name> \
-  --lidar-mode front
+  --lidar-mode front \
+  --apply-nav2-policy
 ```
 
 For a dual-lidar Panther, opt in explicitly:
@@ -33,7 +36,8 @@ For a dual-lidar Panther, opt in explicitly:
 ```bash
 sudo bash ./install_host_localization.sh \
   --map-name <map_name> \
-  --lidar-mode dual
+  --lidar-mode dual \
+  --apply-nav2-policy
 ```
 
 The selected mode is written to
@@ -58,8 +62,36 @@ The installer:
 - overrides `slam.service` to a foreground launcher with
   `Type=simple`, failure restart and control-group cleanup
 - backs up replaced files with a `.bak.<timestamp>` suffix
-- enables, but does not start, the services
+- enables, but does not start, the EKF, static localization, and mode-manager services
+- installs but explicitly disables `panther-mapping-slam.service`; the mode
+  manager starts it only when `start_mapping` requests mapping mode
 - writes `static_map.path` for the selected map
+- requires an explicit Nav2 policy choice on every installation:
+  `--apply-nav2-policy` applies the reviewed policy with a separate backup
+  directory, while `--skip-nav2-policy` intentionally leaves vendor Nav2 files
+  unchanged
+
+Mapping SLAM is intentionally not enabled at boot. Static AMCL and mapping SLAM
+are mutually exclusive, and mapping is an on-demand operation owned by
+`panther-localization-mode-manager.service`. If the manager is unavailable,
+`start_mapping` remains unavailable until the manager is started; this is a
+fail-closed behavior rather than an implicit static-to-mapping transition.
+The installer changes boot enablement only; it does not stop an already active
+mapping process.
+
+The Nav2 policy is applied by the same installer only when requested:
+
+```bash
+sudo bash ./install_host_localization.sh \
+  --map-name <map_name> \
+  --lidar-mode front \
+  --apply-nav2-policy
+```
+
+The installer dry-runs the policy patch first, then applies it with a backup
+under `/home/unix_ai/panther_runtime_backups/nav2_policy_<timestamp>/`.
+`--skip-nav2-policy` is an explicit acknowledgement that the vendor Nav2
+configuration remains unchanged and must not be described as policy-hardened.
 
 Use `--skip-slam-start` only when the robot's vendor `slam_start.sh` must
 remain unchanged and it already contains `slam:=false`. The installer refuses

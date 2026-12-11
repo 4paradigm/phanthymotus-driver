@@ -12,12 +12,23 @@ STAMP=$(date +%Y%m%d_%H%M%S)
 MAP_NAME=
 LIDAR_MODE=front
 INSTALL_SLAM_START=true
+NAV2_POLICY_ACTION=
+NAV2_PARAMS_FILE=/opt/ros/humble/share/unix_nav_bringup/params/mh3_nav2_params_scan.yaml
+NAV2_BEHAVIOR_TREE=/opt/ros/humble/share/unix_nav2_bt_navigator/behavior_trees/navigate_w_recovery_and_replanning_only_if_path_becomes_invalid_undock.xml
+NAV2_POLICY_SCRIPT="${SCRIPT_DIR}/../nav2/apply_no_reverse_policy.py"
+NAV2_BACKUP_ROOT=/home/unix_ai/panther_runtime_backups
 
 usage() {
     cat <<'EOF'
 Usage:
-  sudo ./install_host_localization.sh --map-name <map_name> [--lidar-mode front|dual]
-  sudo ./install_host_localization.sh --map-name <map_name> [--lidar-mode front|dual] --skip-slam-start
+  sudo ./install_host_localization.sh --map-name <map_name> [--lidar-mode front|dual] \
+    (--apply-nav2-policy | --skip-nav2-policy) [--skip-slam-start]
+
+Options:
+  --apply-nav2-policy       Apply and back up the required Nav2 policy files.
+  --skip-nav2-policy        Explicitly leave vendor Nav2 policy unchanged.
+  --nav2-params-file PATH   Override the Nav2 parameter file.
+  --nav2-behavior-tree PATH Override the Nav2 behavior tree.
 
 The map must already exist at:
   /opt/phanthy-motus/data/maps/<map_name>/<map_name>.yaml
@@ -52,6 +63,24 @@ while [[ $# -gt 0 ]]; do
             LIDAR_MODE=$2
             shift 2
             ;;
+        --apply-nav2-policy)
+            NAV2_POLICY_ACTION=apply
+            shift
+            ;;
+        --skip-nav2-policy)
+            NAV2_POLICY_ACTION=skip
+            shift
+            ;;
+        --nav2-params-file)
+            [[ $# -ge 2 ]] || fail "--nav2-params-file requires a path"
+            NAV2_PARAMS_FILE=$2
+            shift 2
+            ;;
+        --nav2-behavior-tree)
+            [[ $# -ge 2 ]] || fail "--nav2-behavior-tree requires a path"
+            NAV2_BEHAVIOR_TREE=$2
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -68,8 +97,22 @@ done
     fail "map name contains unsupported characters"
 [[ "$LIDAR_MODE" == "front" || "$LIDAR_MODE" == "dual" ]] || \
     fail "--lidar-mode must be front or dual"
+[[ "$NAV2_POLICY_ACTION" == "apply" || "$NAV2_POLICY_ACTION" == "skip" ]] || \
+    fail "choose --apply-nav2-policy or --skip-nav2-policy explicitly"
 [[ -f "${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml" ]] || \
     fail "map manifest not found: ${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml"
+
+if [[ "$NAV2_POLICY_ACTION" == apply ]]; then
+    [[ -f "$NAV2_POLICY_SCRIPT" ]] || \
+        fail "Nav2 policy script not found: ${NAV2_POLICY_SCRIPT}"
+    [[ -f "$NAV2_PARAMS_FILE" ]] || \
+        fail "Nav2 parameters not found: ${NAV2_PARAMS_FILE}"
+    [[ -f "$NAV2_BEHAVIOR_TREE" ]] || \
+        fail "Nav2 behavior tree not found: ${NAV2_BEHAVIOR_TREE}"
+    python3 "$NAV2_POLICY_SCRIPT" \
+        --params-file "$NAV2_PARAMS_FILE" \
+        --behavior-tree "$NAV2_BEHAVIOR_TREE" >/dev/null
+fi
 
 if [[ "$INSTALL_SLAM_START" == false ]]; then
     [[ -f /opt/unix/scripts/slam_start.sh ]] || \
@@ -152,9 +195,26 @@ systemctl daemon-reload
 systemctl enable panther-ekf.service
 systemctl enable panther-localization-mode-manager.service
 systemctl enable panther-static-localization.service
+systemctl disable panther-mapping-slam.service
+
+if [[ "$NAV2_POLICY_ACTION" == apply ]]; then
+    NAV2_BACKUP_DIR="${NAV2_BACKUP_ROOT}/nav2_policy_${STAMP}"
+    python3 "$NAV2_POLICY_SCRIPT" \
+        --params-file "$NAV2_PARAMS_FILE" \
+        --behavior-tree "$NAV2_BEHAVIOR_TREE" \
+        --backup-dir "$NAV2_BACKUP_DIR" \
+        --apply
+fi
 
 echo "[panther-localization] Installed host localization assets."
 echo "[panther-localization] Static map: ${MAP_ROOT}/${MAP_NAME}/${MAP_NAME}.yaml"
 echo "[panther-localization] Lidar mode: ${LIDAR_MODE}"
+echo "[panther-localization] Mapping SLAM is installed but disabled; the mode manager starts it on demand."
+if [[ "$NAV2_POLICY_ACTION" == apply ]]; then
+    echo "[panther-localization] Nav2 policy applied; backup: ${NAV2_BACKUP_DIR}"
+    echo "[panther-localization] Restart the vendor Nav2 launch before relying on the policy."
+else
+    echo "[panther-localization] Nav2 policy was explicitly skipped; vendor settings remain unchanged."
+fi
 echo "[panther-localization] Services were enabled but not started."
 echo "[panther-localization] Review the unit files, then start them explicitly."

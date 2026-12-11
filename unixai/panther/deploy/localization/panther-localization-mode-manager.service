@@ -1,6 +1,7 @@
 [Unit]
 Description=Panther localization mode manager
-After=network.target
+Wants=panther-ekf.service
+After=network.target panther-ekf.service
 
 [Service]
 Type=simple

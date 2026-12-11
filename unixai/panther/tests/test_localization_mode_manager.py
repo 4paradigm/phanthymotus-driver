@@ -117,6 +117,21 @@ class LocalizationModeManagerTest(unittest.TestCase):
             self.assertEqual(map_path.read_text().strip(), str(old_map))
             self.assertIn('"mode": "idle"', state_path.read_text())
 
+    def test_host_installer_requires_explicit_nav2_policy_and_disables_mapping_boot(self):
+        deploy_dir = MODULE_PATH.parent
+        installer = (deploy_dir / "install_host_localization.sh").read_text(
+            encoding="utf-8")
+        manager_unit = (
+            deploy_dir / "panther-localization-mode-manager.service"
+        ).read_text(encoding="utf-8")
+        self.assertIn("--apply-nav2-policy", installer)
+        self.assertIn("--skip-nav2-policy", installer)
+        self.assertIn("--backup-dir", installer)
+        self.assertIn("systemctl disable panther-mapping-slam.service", installer)
+        self.assertNotIn("systemctl enable panther-mapping-slam.service", installer)
+        self.assertIn("Wants=panther-ekf.service", manager_unit)
+        self.assertIn("After=network.target panther-ekf.service", manager_unit)
+
 
 if __name__ == "__main__":
     unittest.main()
