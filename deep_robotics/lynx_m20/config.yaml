@@ -27,3 +27,11 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+mapping:
+  enabled: false
+  allow_control: false
+  host: null
+  user: user
+  identity_file: /run/secrets/m20_nos_ssh_key
+  known_hosts_file: /run/secrets/m20_nos_known_hosts
