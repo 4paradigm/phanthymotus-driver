@@ -202,7 +202,7 @@ The container needs host networking, the canonical read-only Core DDS profile, a
 
 ### Verification
 
-Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. Prior Orin on-device result: `state=live`, 22 joints, `transport=ros2`, IMU live. Re-run hardware acceptance after each integrated image build.
+Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
 
 Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
 
@@ -216,4 +216,4 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 
 Building this branch does not update any running robot container.
 
-The pinned `ros-base` digest (`sha256:82d45949...`) is exactly what `ros-base:latest` resolved to when this branch was prepared (verified against the registry manifest), so pinning changes reproducibility, not the base revision.
+The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.

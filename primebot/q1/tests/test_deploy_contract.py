@@ -8,6 +8,7 @@ HERE = Path(__file__).resolve().parent.parent
 class DeployContract(unittest.TestCase):
     def check(self, text):
         for needle in ('network_mode: host', 'Q1_ROBOT_IP:',
+                       'HOME: /tmp', 'ROS_LOG_DIR: /tmp/q1-ros-log',
                        '/opt/phanthy-motus/dds-local.xml',
                        '/opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro',
                        ):
