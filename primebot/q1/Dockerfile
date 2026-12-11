@@ -26,7 +26,7 @@ RUN apt-get update && \
 COPY --from=interface-builder /q1_ws/install/ /q1_ws/install/
 COPY deploy/ /deploy/
 COPY common/ common/
-COPY main.py battery.py vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py speaker.py pulse_playback.py volume_rpc.py config.yaml /work/primebot/q1/
+COPY main.py battery.py loco_state.py loco.py motion.py relative_motion.py acp.py vendor_link.py sdk_network.py preset_postures.py preset_robot.py mic.py speaker.py pulse_playback.py volume_rpc.py config.yaml /work/primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN command -v parec >/dev/null && command -v pactl >/dev/null \
     && /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libpulse.so.0')" \
