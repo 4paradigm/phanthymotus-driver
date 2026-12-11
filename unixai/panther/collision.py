@@ -570,7 +570,10 @@ class PantherCollision:
                 if not b.startswith("link_head"):
                     self.moveable_pairs.append((g, b))
 
-        self.ground_links = [(n, "wheel") for n in wheel_names] + [("base_link", "base")]
+        if self.mesh_boxes:
+            self.ground_links = [(n, "arm") for n in arm_names + grippers if n in self.mesh_boxes]
+        else:
+            self.ground_links = [(n, "wheel") for n in wheel_names] + [("base_link", "base")]
 
     # ------------------------------------------------------------------
     # Forward kinematics
@@ -669,13 +672,7 @@ class PantherCollision:
                     "type": f"{self.nodes[a].prim.kind}/{self.nodes[b].prim.kind}",
                     "distance_m": round(dist, 4),
                 })
-        ground_links = self.ground_links
-        if self.mesh_boxes:
-            # The base STL contains the entire fixed assembly, including the
-            # rear column. Check floor contact for wheels and all lift descendants.
-            ground_links = [(name, "wheel") for name, _ in self.ground_links if name != "base_link"]
-            ground_links += [(name, "lift") for name in world_boxes if name in self.lift_links]
-        for name, kind in ground_links:
+        for name, _ in self.ground_links:
             if name not in pose:
                 continue
             if self.mesh_boxes:
@@ -686,8 +683,7 @@ class PantherCollision:
                 if not bottoms:
                     continue
                 bottom = min(bottoms)
-                threshold = self.floor_z + (self.clearance if kind == "lift" else -self.floor_tolerance)
-                if bottom < threshold:
+                if bottom < self.floor_z:
                     violations.append({"pair": (f"{name}::ground", "floor"),
                                        "type": "box/floor",
                                        "distance_m": round(bottom-self.floor_z, 4)})

@@ -183,12 +183,22 @@ def test_arm_toward_body_detected():
     assert violations is not None, violations
 
 
-def test_ground_clearance_checked():
-    """Ground clearance should be checked for wheel links."""
-    checker = _checker(floor_z_m=100.0)  # floor way below wheels
-    violations = checker.check_state({}, 0.5)
-    assert violations is not None
-    assert any("::ground" in v["pair"][0] for v in violations)
+@pytest.mark.parametrize("bottom, expect_floor_hit", [(-0.001, True), (0.0, False), (0.005, False)])
+def test_ground_checks_arm_penetration_without_pair_clearance(monkeypatch, bottom, expect_floor_hit):
+    checker = _checker()
+    box = Primitive("box", hx=0.02, hy=0.02, hz=0.02)
+    identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    checker.mesh_boxes = {"link_la7": [box], "body_link": [box], "base_link": [box]}
+    checker.moveable_pairs = []
+
+    def world_boxes(_pose, name):
+        z = bottom + box.hz if name == "link_la7" else -1.0
+        return [(box, (0, 0, z), identity)] if name in checker.mesh_boxes else []
+
+    monkeypatch.setattr(checker, "_world_mesh_boxes", world_boxes)
+    violations = checker.check_state({}, 0.5) or []
+    assert [v["pair"] for v in violations] == (
+        [("link_la7::ground", "floor")] if expect_floor_hit else [])
 
 
 def test_check_path_interpolates():

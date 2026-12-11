@@ -456,12 +456,10 @@ collision model rejects motion rather than falling back to inertial estimates.
 The boxes conservatively bound STL geometry (the base is split into 100 mm
 horizontal slices); radar and combined-eye mounts use documented cross-model
 mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.01`, a
-lift command is refused when a checked pair falls below the margin or a box
-on the lifting assembly comes within that margin of `floor_z_m` (0 m in
-`base_link` by default). Wheels retain a contact tolerance at the floor. The gate checks
-arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, arms and grippers
-against the fixed base and rear column, and wheels and lift descendants
-against the floor. The reported box
+lift command is refused when a checked pair falls below the margin or an arm,
+wrist, or gripper box extends below `floor_z_m` (0 m in `base_link` by default).
+The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
+arms and grippers against the fixed base and rear column. The reported box
 clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. It can
 be disabled with `plugins.collision.enabled: false`.
