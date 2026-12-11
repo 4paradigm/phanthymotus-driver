@@ -116,21 +116,33 @@ def vendor_profile(default_profile):
 
 
 @contextmanager
-def vendor_node(name, domain):
-    """Keep the selected Fast DDS profile alive for this process's ROS participant.
+def configure_robot_dds():
+    """Select the direct-wired vendor profile for this process.
 
-    Fast DDS profiles are process-wide, so this runs only in the vendor link
-    process, never in the driver process that talks to Core on domain 42.
+    Fast DDS profiles are process-wide, so every caller must be a dedicated
+    worker process on the robot network — never the driver process that talks
+    to Core on domain 42. The yielded scope must outlive rclpy.init() and the
+    node, because a generated profile lives in a temporary directory.
     """
     from ament_index_python.packages import get_package_share_directory
-    import rclpy
 
     default = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
     with vendor_profile(default) as profile:
         for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
             os.environ[key] = profile
+        # A wired robot link is not localhost; a stale ROS_LOCALHOST_ONLY=1 in
+        # the environment would silently hide every vendor topic.
         if os.environ.get("Q1_ROBOT_IP"):
             os.environ["ROS_LOCALHOST_ONLY"] = "0"
+        yield profile
+
+
+@contextmanager
+def vendor_node(name, domain):
+    """A ROS node on the robot network, under the wired vendor profile."""
+    import rclpy
+
+    with configure_robot_dds():
         rclpy.init(domain_id=domain)
         try:
             node = rclpy.create_node(name, start_parameter_services=False)
