@@ -11,6 +11,22 @@ plugins:
     enabled: true
   loco:
     enabled: true
+  loco_relative_move:
+    enabled: true
+    # Closed-loop relative move ported from G1; requires loco (loco_state publisher).
+    translation_speed: 0.3
+    min_translation_speed: 0.2
+    rotation_speed: 0.5
+    min_rotation_speed: 0.3
+    allowed_modes: [0, 1, 3]  # rt/sportmodestate mode: 0=idle, 1=balance, 3=locomotion.
+    safety:
+      feedback_timeout_s: 0.5
+      tilt_threshold_deg: 25
+      tilt_stop_deg: 35
+      tilt_hold_s: 0.15
+      speed_factor: 1.5
+      speed_margin_m_s: 0.1
+      yaw_margin_rad_s: 0.2
   obstacles_avoid:
     enabled: true
   camera:
