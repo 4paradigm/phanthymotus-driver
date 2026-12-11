@@ -302,6 +302,7 @@ class LynxM20ContractTests(unittest.TestCase):
         publisher_counts = {"/HES_STATUS": 1, "/CHARGE_STATUS": 0, "/GPS": 1}
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
+        nodes.native = protocol.BasicServerClient({})
         nodes.robot = SimpleNamespace(count_publishers=publisher_counts.__getitem__)
         nodes.streams = FakeObservationNodes.streams
         nodes._stream_received_at = {
@@ -360,6 +361,62 @@ class LynxM20ContractTests(unittest.TestCase):
             stale = plugin.dispatch("gps", {"_tool_name": "gps"})
         self.assertEqual("stale", stale["data_status"])
         self.assertEqual("unknown", stale["fix_status"])
+
+    def test_monitor_publishes_robot_reports_and_observed_motion_with_no_control(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes._event_lock = threading.Lock()
+        nodes._closed = False
+        nodes._last_motion_event_at = None
+        nodes.native = protocol.BasicServerClient({})
+        nodes.robot = SimpleNamespace(count_publishers=lambda topic: int(topic in ("/HES_STATUS", "/MOTION_INFO")))
+        nodes.streams = {**FakeObservationNodes.streams, "motion_info": {"robot_topic": "/MOTION_INFO"}}
+        nodes.values = {
+            "hard_estop": {"value": 0},
+            "motion_info": {"data": {"motion_state": {"state": 0}, "gait_state": {"gait": 0}}},
+        }
+        nodes._stream_received_at = {"hard_estop": 100.0, "motion_info": 100.0}
+        frames = {}
+
+        def publisher(name):
+            return SimpleNamespace(publish=lambda msg: frames.update({name: json.loads(msg.data)}))
+
+        nodes._status_publishers = {name: publisher(name) for name in m20.STATUS_SENSORS}
+        nodes.motion_event_pub = publisher("motion_events")
+        with patch.object(m20.time, "monotonic", return_value=100.0):
+            for command, items in (
+                (6, {"BasicStatus": {"HES": 1, "Charge": 0}}),
+                (5, {"GPS": {"FixQuality": 0, "NumSatellites": 0, "Latitude": 0.0, "Longitude": 0.0}}),
+                (6, {"ErrorCode": 57347, "ErrorMessage": "Unsupported protocol type"}),
+            ):
+                nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": command, "Items": items}})
+
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}):
+            with patch.object(m20.time, "monotonic", return_value=101.0):
+                nodes._publish_monitor_frames()
+
+            self.assertEqual(0, frames["hard_estop"]["value"])
+            self.assertEqual("/HES_STATUS", frames["hard_estop"]["source"])
+            self.assertEqual(0, frames["charge_status"]["state"])
+            self.assertIsNone(frames["charge_status"]["error_code"])
+            self.assertEqual("basic_server:1002:6", frames["charge_status"]["source"])
+            self.assertEqual("no_fix", frames["gps"]["fix_status"])
+            self.assertIsNone(frames["gps"]["data"]["latitude"])
+            self.assertIsNone(frames["gps"]["data"]["longitude"])
+            self.assertEqual(0, frames["gps"]["data"]["fixquality"])
+            self.assertEqual("basic_server:1002:5", frames["gps"]["source"])
+            self.assertEqual("motion_feedback", frames["motion_events"]["type"])
+            self.assertEqual({"state": 0}, frames["motion_events"]["motion_state"])
+            self.assertNotIn("event", frames["motion_events"])
+
+            frames.clear()
+            nodes._last_motion_event_at = 106.0
+            with patch.object(m20.time, "monotonic", return_value=106.1):
+                nodes._publish_monitor_frames()
+            self.assertNotIn("motion_events", frames)
+            self.assertEqual("no_publisher", frames["charge_status"]["data_status"])
+            self.assertNotIn("state", frames["charge_status"])
+            self.assertEqual("unknown", frames["gps"]["fix_status"])
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:

@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._status_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -106,9 +107,21 @@ class BasicServerClient:
 
     def _remember(self, payload: dict) -> None:
         body = payload.get("PatrolDevice", {})
-        key = f"{body.get('Type')}:{body.get('Command')}"
+        message_type, command = body.get("Type"), body.get("Command")
+        key = f"{message_type}:{command}"
+        items = body.get("Items")
+        status_key = {5: "GPS", 6: "BasicStatus"}.get(command)
         with self._state_lock:
             self.latest[key] = payload
+            if message_type == 1002 and status_key and isinstance(items, dict):
+                status = items.get(status_key)
+                if isinstance(status, dict) and not items.get("ErrorCode"):
+                    self._status_reports[command] = (time.monotonic(), status)
+
+    def status_report(self, command: int):
+        """Return the latest valid status report and its local receive time."""
+        with self._state_lock:
+            return self._status_reports.get(command)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -162,6 +175,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._status_reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:

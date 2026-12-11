@@ -20,8 +20,12 @@ STATUS_SENSORS = {
     "charge_status": "山猫 M20 自动充电状态及故障码（需配备充电组件）",
     "gps": "山猫 M20 GNSS 状态流（经纬度、定位质量、卫星数，需配备 GNSS 模块）",
 }
-CONTINUOUS_STATUS_SOURCES = {"gps", "motion_info"}
+CONTINUOUS_STATUS_SOURCES = {"charge_status", "gps", "motion_info"}
 STATUS_MAX_AGE_SEC = 5.0
+NATIVE_GPS_FIELDS = (
+    "Latitude", "Longitude", "Speed", "Course", "FixQuality", "NumSatellites",
+    "Altitude", "HDOP", "VDOP", "PDOP", "VisibleSatellites",
+)
 MOTION_EVENT_TYPES = {
     "motion_started": "motion_start",
     "motion_updated": "new_command",
@@ -36,7 +40,7 @@ class M20Nodes:
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String
         from rclpy.node import Node
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -64,6 +68,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._stream_received_at = {}
+        self._status_publishers = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -73,6 +78,7 @@ class M20Nodes:
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
+        self._last_motion_event_at = None
         self._active_motion = None
         self._last_motion_state = None
         self._last_gait = None
@@ -105,10 +111,15 @@ class M20Nodes:
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
-            subscription_qos = (
-                QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
-                if key in STATUS_SENSORS else depth
-            )
+            subscription_qos = depth
+            if key in STATUS_SENSORS:
+                self._status_publishers[key] = pub
+                subscription_qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+            if key == "hard_estop" and self.is_pro:
+                subscription_qos = QoSProfile(
+                    depth=depth, reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                )
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
@@ -116,6 +127,7 @@ class M20Nodes:
                 subscription_qos,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+        self._monitor_timer = self.robot.create_timer(1.0, self._publish_monitor_frames)
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -124,14 +136,15 @@ class M20Nodes:
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
                 value = jsonable(msg)
-            if as_json:
-                if string_type is None:
-                    raise RuntimeError("JSON state streams require std_msgs/msg/String")
-                output = string_type()
-                output.data = json.dumps(value, ensure_ascii=False)
-                publisher.publish(output)
-            else:
-                publisher.publish(msg)
+            if key not in ("charge_status", "gps"):
+                if as_json:
+                    if string_type is None:
+                        raise RuntimeError("JSON state streams require std_msgs/msg/String")
+                    output = string_type()
+                    output.data = json.dumps(value, ensure_ascii=False)
+                    publisher.publish(output)
+                else:
+                    publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
                 if key in STATUS_SENSORS or key in CONTINUOUS_STATUS_SOURCES:
@@ -154,7 +167,8 @@ class M20Nodes:
 
     def stream_observation(self, key):
         """Report source discovery and the latest sample actually received."""
-        publisher_count = self.robot.count_publishers(self.streams[key]["robot_topic"])
+        robot_topic = self.streams[key]["robot_topic"]
+        publisher_count = self.robot.count_publishers(robot_topic)
         with self.lock:
             received_at = self._stream_received_at.get(key)
             sample = self.values.get(key)
@@ -167,8 +181,15 @@ class M20Nodes:
             status = "stale"
         else:
             status = "received"
+        source = robot_topic if received_at is not None else None
+        if key in STATUS_SENSORS and status != "received":
+            native = self._native_status_sample(key)
+            if native is not None:
+                source, age, sample = native
+                status = "received"
         observation = {
             "data_status": status,
+            "source": source,
             "publisher_count": publisher_count,
             "sample_age_sec": round(age, 3) if age is not None else None,
             "sample": sample,
@@ -181,6 +202,48 @@ class M20Nodes:
             elif isinstance(quality, int) and quality > 0:
                 observation["fix_status"] = "reported"
         return observation
+
+    def _native_status_sample(self, key):
+        command = 5 if key == "gps" else 6
+        report = self.native.status_report(command)
+        if report is None:
+            return None
+        received_at, fields = report
+        age = time.monotonic() - received_at
+        if age > STATUS_MAX_AGE_SEC:
+            return None
+        if key == "gps":
+            if type(fields.get("FixQuality")) is not int:
+                return None
+            sample = {"data": {name.lower(): fields[name] for name in NATIVE_GPS_FIELDS if name in fields}}
+        elif key == "hard_estop" and fields.get("HES") in (0, 1):
+            sample = {"value": fields["HES"]}
+        elif key == "charge_status" and type(fields.get("Charge")) is int:
+            sample = {"state": fields["Charge"], "error_code": None}
+        else:
+            return None
+        return f"basic_server:1002:{command}", age, sample
+
+    def _publish_monitor_frames(self):
+        from std_msgs.msg import String
+
+        if self._closed:
+            return
+        for key, publisher in self._status_publishers.items():
+            observation = self.stream_observation(key)
+            sample = observation.pop("sample")
+            fields = dict(sample) if observation["data_status"] == "received" else {}
+            if key == "gps" and observation["fix_status"] != "reported" and "data" in fields:
+                fields["data"] = {**fields["data"], "latitude": None, "longitude": None}
+            publisher.publish(String(data=json.dumps({**fields, **observation}, ensure_ascii=False)))
+
+        feedback = self.stream_observation("motion_info")
+        sample = feedback.pop("sample")
+        motion = sample.get("data", {}) if feedback["data_status"] == "received" else {}
+        payload = {"type": "motion_feedback", **motion, **feedback}
+        with self._event_lock:
+            if self._last_motion_event_at is None or time.monotonic() - self._last_motion_event_at >= 1.0:
+                self.motion_event_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -196,6 +259,7 @@ class M20Nodes:
             msg = String()
             msg.data = json.dumps(payload, ensure_ascii=False)
             self.motion_event_pub.publish(msg)
+            self._last_motion_event_at = time.monotonic()
         return payload
 
     def _header(self, msg):
@@ -389,6 +453,7 @@ class M20Nodes:
         if self._closed:
             return
         self._closed = True
+        self._monitor_timer.cancel()
         self.stop_velocity(reason="driver_shutdown")
         with self._motion_condition:
             self._motion_shutdown = True

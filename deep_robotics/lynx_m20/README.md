@@ -34,9 +34,9 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 状态与事件卡
 
-- `hard_estop`、`charge_status`、`gps` 从机器人 DDS 域订阅对应话题，沿用 A3 急停和电池卡的 `data/json` 查看方式，保留原始消息字段。直接查询或调用 `info` 可看到 `publisher_count`、`sample_age_sec` 和最近收到的 `sample`。`data_status` 区分未发现发布端、等待首帧、已收样本和连续数据过期。没有收到过数据时，`sample` 为 `null`。
-- 急停状态保留厂商的 `value`，充电状态保留 `state` 与 `error_code`。这两路状态可能长时间不变，样本年龄用于告知最近的接收时间。GPS 额外报告 `fix_status`，区分明确未定位、源端报告了定位质量和当前未知。`gps` 与 `motion_events` 的运动反馈超过 5 秒未更新时标为过期。
-- `motion_events` 的 `info` 返回画布订阅所需的 `topic_out`。事件沿用 G1 的 `type` 和 `timestamp` 字段，共用 `motion_start`、`new_command`、`motion_stop` 三种类型，同时保留 M20 原来的 `event` 字段。第一次收到运动反馈时记录状态和步态基线，后续发生变化时发送事件。直接查询可看到原始运动反馈及其接收状态。
+- `hard_estop`、`charge_status`、`gps` 在画布以 1 Hz 发布当前样本和接收状态。急停使用可靠的持久订阅获取机器人保留值。GOS 没有可用 DDS 样本时，使用已连接的 `basic_server` 心跳收到的近期主动上报（`1002:6` 的急停和充电状态，`1002:5` 的 GPS）。`source` 指明实际来源，`publisher_count` 指 DDS 发布端数量。
+- 充电主动上报只有状态，故障码显示为 `null`。GPS 未定位时，画布经纬度显示为 `null`，查询结果中的 `sample` 保留机器人原始字段。缺少样本或连续数据过期时，监控流只显示数据状态。
+- `motion_events` 沿用 G1 的事件格式和 M20 的 `event` 字段。静止时也会周期发布 `motion_feedback`，内容来自真实的 `/MOTION_INFO`。首次采样建立状态和步态基线，后续真实变化才生成事件。
 
 ## 型号边界
 
