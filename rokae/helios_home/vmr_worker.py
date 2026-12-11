@@ -315,14 +315,20 @@ class Worker:
     def _configure_avoidance(self, stop_dist, slow_dist):
         """Apply runtime obstacle-avoidance distances before any motion."""
         applied = {}
+        # Stopping/slowdown distances are safety controls: an SDK rejection
+        # must abort before any motion, never proceed with avoidance disabled.
         if stop_dist is not None:
             if not _finite(stop_dist) or stop_dist < 0.01:
                 raise ValueError("stop_dist must be >= 0.01 m")
-            applied["stop_dist"] = bool(self.nav.set_stop_dist(float(stop_dist)))
+            if not self.nav.set_stop_dist(float(stop_dist)):
+                raise RuntimeError("VMR rejected stop_dist; aborting charge")
+            applied["stop_dist"] = True
         if slow_dist is not None:
             if not _finite(slow_dist) or (slow_dist != -1 and slow_dist < 0):
                 raise ValueError("slow_dist must be -1 or >= 0")
-            applied["slow_dist"] = bool(self.nav.set_slow_dist(float(slow_dist)))
+            if not self.nav.set_slow_dist(float(slow_dist)):
+                raise RuntimeError("VMR rejected slow_dist; aborting charge")
+            applied["slow_dist"] = True
         return applied
 
     def charge(self, args):

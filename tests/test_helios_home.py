@@ -633,6 +633,23 @@ def test_worker_configure_avoidance_applies_distances():
     with pytest.raises(ValueError, match="stop_dist"):
         worker._configure_avoidance(0, None)
 
+    # An SDK rejection of either safety distance must abort, not be reported.
+    class RejectStop(Nav):
+        def set_stop_dist(self, v):
+            return False
+
+    worker.nav = RejectStop()
+    with pytest.raises(RuntimeError, match="stop_dist"):
+        worker._configure_avoidance(0.35, None)
+
+    class RejectSlow(Nav):
+        def set_slow_dist(self, v):
+            return False
+
+    worker.nav = RejectSlow()
+    with pytest.raises(RuntimeError, match="slow_dist"):
+        worker._configure_avoidance(None, 0.8)
+
 
 def test_worker_snapshot_reports_sensor_channels():
     from rokae.helios_home.vmr_worker import Worker
