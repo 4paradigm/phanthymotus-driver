@@ -460,18 +460,20 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
             with self.subTest(timestamps=timestamps), self.assertRaisesRegex(ValueError, "combined LiDAR cloud"):
                 m20.pack_lidar_cloud(self.cloud([(i, 0, 0, stamp) for i, stamp in enumerate(timestamps, 1)]))
 
-    def test_pro_startup_keeps_robot_and_mounted_core_profiles_separate(self):
+    def test_deployed_variants_keep_robot_and_mounted_core_profiles_separate(self):
         import os
         from tempfile import TemporaryDirectory
         from xml.etree import ElementTree as ET
 
         entrypoint = load("lynx_m20_entrypoint", DRIVER / "main.py")
         bridge = load("lynx_m20_core_bridge", DRIVER / "domain_bridge.py")
-        for subnet in ("10.21.31", "10.21.33"):
-            with self.subTest(subnet=subnet), TemporaryDirectory() as scratch:
+        for variant, subnet in (("standard", "10.21.31"), ("pro", "10.21.31"), ("pro", "10.21.33")):
+            with self.subTest(variant=variant, subnet=subnet), TemporaryDirectory() as scratch:
                 core = Path(scratch) / "core.xml"
                 core.write_text("<dds/>", encoding="utf-8")
-                env = {"M20_MODEL_VARIANT": "pro", "M20_CORE_FASTDDS_PROFILE": str(core)}
+                env = {"M20_CORE_FASTDDS_PROFILE": str(core)}
+                if variant == "pro":
+                    env["M20_MODEL_VARIANT"] = "pro"
                 config = {"basic_server": {"host": f"{subnet}.103"}}
                 with (patch.dict(os.environ, env, clear=True),
                       patch.object(entrypoint, "load_config", return_value=config),

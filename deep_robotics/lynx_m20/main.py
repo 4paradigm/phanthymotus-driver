@@ -44,14 +44,14 @@ def configure_robot_dds(config, directory):
     profile = directory / "robot-fastdds.xml"
     profile.write_text(template.replace("@ROBOT_IPV4@", str(address)), encoding="utf-8")
     os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
-    print(f"[ros2] M20 Pro robot Fast DDS address {address}", flush=True)
+    print(f"[ros2] M20 robot Fast DDS address {address}", flush=True)
 
 
 def main():
     config = load_config(__file__)
     variant = os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))
     with TemporaryDirectory(prefix="lynx-m20-") as scratch:
-        if str(variant).lower() == "pro":
+        if str(variant).lower() == "pro" or os.environ.get("M20_CORE_FASTDDS_PROFILE"):
             configure_robot_dds(config, Path(scratch))
         run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins)
 

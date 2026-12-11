@@ -25,7 +25,7 @@ Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10
 
 ## 已实现接口
 
-Pro 启动时按到 `basic_server.host` 的 IPv4 路由选取 DDS 源地址。多网卡部署也可在 `ros.robot_dds_address` 指定宿主机上已配置的机器人侧 IPv4 地址。Agent Core 仍使用单独挂载的回环配置。
+Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由选取机器人侧 DDS 源地址。多网卡部署也可在 `ros.robot_dds_address` 指定宿主机上已配置的机器人侧 IPv4 地址。Agent Core 使用单独挂载的回环配置。
 
 Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 HTTP 端口再注册。退出时由同一处停止插件，回收 M20 的 DDS 发布进程，再关闭 ROS 上下文并等待执行器线程退出。
 
