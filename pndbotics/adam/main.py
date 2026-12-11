@@ -237,6 +237,11 @@ def main():
     global _bundle
 
     cfg           = _load_config()
+    jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
+    if jog_cfg.get("enabled", False):
+        from arm_jog import validate_jog_mode
+        validate_jog_mode(jog_cfg)
+
     # Adam exposes its low-state DDS bus on the robot-facing Ethernet NIC.
     # Prefer an explicit CLI override, then deployment environment and config,
     # instead of letting

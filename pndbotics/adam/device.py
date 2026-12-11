@@ -5098,6 +5098,11 @@ class AdamDeviceBundle:
             from adam_mic import MicPlugin
             self._plugins.append(MicPlugin(mic_cfg, namespace, executor))
 
+        jog_cfg = plugins_cfg.get("arm_jog", {})
+        if jog_cfg.get("enabled", False):
+            from arm_jog import ArmJogPlugin
+            self._plugins.append(ArmJogPlugin(jog_cfg, ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS))
+
         # Build tool map
         for plugin in self._plugins:
             if hasattr(plugin, "get_tools"):

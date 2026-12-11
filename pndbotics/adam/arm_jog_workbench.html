@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adam Pro 双臂点动调试</title>
+<style>
+  :root { font: 15px system-ui, sans-serif; color: #18283a; background: #edf2f7; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 54rem; margin: auto; padding: clamp(1rem, 3vw, 2rem); }
+  header, .row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+  header { justify-content: space-between; margin-bottom: 1rem; }
+  h1 { font-size: 1.5rem; margin: 0; }
+  strong { background: #fce9be; color: #664100; padding: .35rem .65rem; border-radius: .35rem; }
+  section { padding: 1rem; border: 1px solid #cbd7e5; background: white; border-radius: .6rem; margin-bottom: .75rem; }
+  label { display: grid; gap: .3rem; }
+  button, input, select { font: inherit; color: inherit; background: white; padding: .5rem .7rem; border: 1px solid #afbfce; border-radius: .35rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #1958a6; outline-offset: 2px; }
+  #prepare { background: #1557a3; border-color: #1557a3; color: white; }
+  #stop { color: #a12323; border-color: #cf8e8e; }
+  #step { width: 6rem; }
+  .controls { margin-top: .85rem; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: 0; }
+  dt, .hint { color: #54657a; }
+  dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .hint { margin: .7rem 0 0; font-size: .9rem; }
+</style>
+<main>
+  <header><h1>Adam Pro 双臂点动调试</h1><strong>离线模拟 / DRY-RUN</strong></header>
+  <section aria-label="关节点动">
+    <div class="row">
+      <label>手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
+      <label>关节<select id="joint"></select></label>
+      <label>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1"></label>
+    </div>
+    <div class="row controls">
+      <button id="minus" type="button" disabled>− 负向点动</button>
+      <button id="plus" type="button" disabled>+ 正向点动</button>
+    </div>
+    <p class="hint">每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
+  </section>
+  <section class="row" aria-label="控制会话">
+    <button id="prepare" type="button" disabled>获取模拟控制权</button>
+    <button id="stop" type="button" disabled>停止并退出</button>
+    <button id="clear_fault" type="button" disabled>清除模拟故障</button>
+  </section>
+  <section aria-label="模拟反馈">
+    <dl>
+      <dt>控制状态</dt><dd id="state">IDLE</dd>
+      <dt>实测角度（模拟）</dt><dd id="actual">—</dd>
+      <dt>目标角度</dt><dd id="target">—</dd>
+      <dt>关节索引及模拟限位</dt><dd id="limits">—</dd>
+      <dt>反馈更新时间</dt><dd id="timestamp">—</dd>
+      <dt>通信</dt><dd id="connection">等待工作台连接</dd>
+      <dt>故障或停止原因</dt><dd id="fault" role="status">—</dd>
+    </dl>
+  </section>
+</main>
+<script>
+(() => {
+  'use strict';
+  const PROTOCOL = 'motus.workbench/1';
+  const $ = id => document.getElementById(id);
+  const side = $('side'), joint = $('joint'), step = $('step');
+  const prepare = $('prepare'), stop = $('stop'), clearFault = $('clear_fault');
+  const minus = $('minus'), plus = $('plus');
+  const reasons = {
+    feedback_missing: '缺少模拟反馈', feedback_invalid: '模拟反馈不完整',
+    feedback_stale: '模拟反馈已过期', encoder_fault: '模拟编码器故障',
+    actuator_fault: '模拟执行器故障', mode_not_ready: '模拟控制模式未就绪',
+    tracking_error: '模拟反馈偏离指令', motion_timeout: '未收到到位反馈',
+    write_failed: 'Mock 发布失败', authority_lost: '模拟控制权已丢失',
+    resource_busy: '模拟全身控制资源已被占用', invalid_session: '会话已失效',
+    joint_limit: '请求超出模拟关节限位', step_out_of_range: '步长超出允许范围',
+    not_idle: '卡片尚未准备好或已被占用', not_ready: '当前状态不允许点动',
+    session_timeout: '会话已超时', operator_stop: '操作者已停止',
+    card_stopped: '画布已停止', measured_target_reached: '模拟反馈确认到位',
+  };
+  const pending = new Map();
+  let port, status, token, writeId;
+  let id = 0, seq = 0, revision = 0, nextRenew = 0;
+  let error = '', connected = false, polling = false, stopping = false;
+  let generation = 0;
+
+  function renderJoints() {
+    const choices = Object.entries(status?.joints || {})
+      .filter(([key]) => key.startsWith(side.value + '_'))
+      .sort((a, b) => a[1].index - b[1].index);
+    if (choices.map(([key]) => key).join() === Array.from(joint.options, option => option.value).join()) return;
+    const axis = joint.value.replace(/^(left|right)_/, '') || 'elbow';
+    joint.replaceChildren(...choices.map(([key, entry]) => new Option(entry.label, key)));
+    if (choices.some(([key]) => key === side.value + '_' + axis)) joint.value = side.value + '_' + axis;
+  }
+
+  function render() {
+    renderJoints();
+    const entry = status?.joints[joint.value];
+    const angle = value => Number.isFinite(value) ? value.toFixed(2) + '°' : '—';
+    $('state').textContent = status?.control_state || 'IDLE';
+    $('actual').textContent = angle(entry?.measured_deg);
+    $('target').textContent = angle(entry?.target_deg);
+    $('limits').textContent = entry ? '#' + entry.index + ' · ' + entry.dry_run_limits_deg.join('° 至 ') + '°' : '—';
+    $('timestamp').textContent = status?.feedback_timestamp_ms
+      ? new Date(status.feedback_timestamp_ms).toLocaleTimeString() + (status.feedback_fresh ? ' · 新鲜' : ' · 无效')
+      : '—';
+    $('connection').textContent = connected ? '已连接' : port ? '通信异常或等待反馈' : '等待工作台连接';
+    const detail = status?.fault_code || status?.feedback_error || status?.reason;
+    $('fault').textContent = error || reasons[detail] || detail || '—';
+    prepare.disabled = !connected || Boolean(writeId || stopping || status?.busy)
+      || status?.control_state !== 'IDLE' || !status.feedback_fresh || status.state !== 'running';
+    clearFault.disabled = !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
+    stop.disabled = stopping || !token;
+    side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
+    minus.disabled = plus.disabled = !connected || Boolean(writeId || stopping) || !token
+      || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
+  }
+
+  function rpc(action, args = {}, write = false) {
+    return new Promise((resolve, reject) => {
+      const requestId = String(++id);
+      if (write) {
+        if (writeId) return reject(new Error('上一项写操作仍在处理'));
+        writeId = requestId;
+        revision++;
+      }
+      const item = {resolve, reject, action, timedOut: false};
+      item.timer = setTimeout(() => {
+        item.timedOut = true;
+        if (!write) pending.delete(requestId);
+        reject(new Error('工作台请求超时'));
+      }, 1400);
+      pending.set(requestId, item);
+      try {
+        port.postMessage({id: requestId, method: 'call', args: {action, ...args}});
+      } catch (failure) {
+        clearTimeout(item.timer);
+        pending.delete(requestId);
+        if (requestId === writeId) writeId = undefined;
+        reject(failure);
+      }
+    });
+  }
+
+  function accept(result) {
+    if (result?.success !== true || !result.joints) {
+      throw new Error(reasons[result?.code] || result?.code || '无效的工作台响应');
+    }
+    status = result;
+    connected = true;
+  }
+
+  window.addEventListener('message', event => {
+    if (port || event.source !== parent || event.data?.protocol !== PROTOCOL || !event.ports[0]) return;
+    port = event.ports[0];
+    port.onmessage = ({data}) => {
+      const item = pending.get(data?.id);
+      if (!item) return;
+      clearTimeout(item.timer);
+      pending.delete(data.id);
+      if (data.id === writeId) writeId = undefined;
+      if (item.timedOut) {
+        if (item.action === 'prepare' && data.result?.session_id) {
+          rpc('stop', {session_id: data.result.session_id}).catch(() => {});
+        }
+        render();
+      } else if (data.error) {
+        item.reject(new Error(data.error));
+      } else {
+        item.resolve(data.result);
+      }
+    };
+    port.onmessageerror = () => disconnect(new Error('无法读取工作台消息'));
+    poll();
+  });
+
+  async function mutate(action, args = {}) {
+    const epoch = generation;
+    const request = rpc(action, args, true);
+    render();
+    try {
+      const result = await request;
+      if (epoch !== generation) {
+        if (action === 'prepare' && result?.session_id) {
+          await rpc('stop', {session_id: result.session_id});
+        }
+        return;
+      }
+      if (result?.success === false) {
+        error = reasons[result.code] || result.code;
+        if (result.code === 'invalid_session') token = undefined;
+        return;
+      }
+      accept(result);
+      error = '';
+      if (action === 'prepare') {
+        token = result.session_id;
+        seq = 0;
+        nextRenew = performance.now() + 750;
+      }
+    } catch (failure) {
+      if (epoch === generation) disconnect(failure);
+    } finally {
+      render();
+    }
+  }
+
+  async function halt() {
+    generation++;
+    revision++;
+    const owned = token;
+    token = undefined;
+    if (!owned) return;
+    stopping = true;
+    render();
+    try {
+      const result = await rpc('stop', {session_id: owned});
+      if (result?.code !== 'invalid_session') accept(result);
+    } catch (failure) {
+      connected = false;
+      error = failure.message + '，等待会话超时';
+    } finally {
+      stopping = false;
+      render();
+    }
+  }
+
+  function disconnect(failure) {
+    connected = false;
+    error = failure.message;
+    halt();
+    render();
+  }
+
+  async function poll() {
+    if (!port || polling || document.hidden) return;
+    polling = true;
+    const before = revision;
+    try {
+      const result = await rpc('info');
+      if (before !== revision) return;
+      accept(result);
+      if (!result.busy) token = undefined;
+      if (token && !writeId && performance.now() >= nextRenew) {
+        nextRenew = performance.now() + 750;
+        await mutate('renew', {session_id: token});
+      }
+    } catch (failure) {
+      if (before === revision) disconnect(failure);
+    } finally {
+      polling = false;
+      render();
+    }
+  }
+
+  function jog(sign) {
+    if (!step.reportValidity()) return;
+    mutate('jog', {session_id: token, seq: ++seq, joint: joint.value, delta_deg: sign * step.valueAsNumber});
+  }
+
+  prepare.addEventListener('click', () => mutate('prepare'));
+  stop.addEventListener('click', halt);
+  clearFault.addEventListener('click', () => mutate('clear_fault'));
+  minus.addEventListener('click', () => jog(-1));
+  plus.addEventListener('click', () => jog(1));
+  side.addEventListener('change', render);
+  joint.addEventListener('change', render);
+  window.addEventListener('pagehide', halt);
+  document.addEventListener('visibilitychange', () => document.hidden ? halt() : poll());
+  setInterval(poll, 230);
+})();
+</script>
+</html>

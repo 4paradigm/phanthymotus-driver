@@ -94,6 +94,10 @@ plugins:
     enabled: true
     # Vendor arm-control example uses 50Hz complete rt/lowcmd packets.
     control_rate_hz: 50
+  arm_jog:
+    # Opt-in Adam Pro dual-arm jog prototype. Only "dry_run" is supported.
+    enabled: false
+    mode: "dry_run"
   waist:
     enabled: true
   head:
