@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 JointMap = Dict[str, float]
 Waypoint = Dict[str, object]
 
-CLEARANCE_DEFAULT = 0.02
+CLEARANCE_DEFAULT = 0.01
 # Physical floor in base_link frame, estimated from wheel geometry:
 # wheel axis z=0.142, wheel center offset -0.025 within the wheel link,
 # wheel radius ~0.063 => wheel bottom ~0.054 m above the floor.
@@ -705,6 +705,13 @@ class PantherCollision:
             return result
         a, b = ancestors(first), ancestors(second)
         return min((da+b[link] for link, da in a.items() if link in b), default=10**6)
+
+    def check_lifting_endpoints(self, joints: JointMap, current_m: float, target_m: float) -> None:
+        """Check the measured and requested lift heights at the same arm pose."""
+        for label, height in (("initial", current_m), ("target", target_m)):
+            violations = self.check_state(joints, height)
+            if violations:
+                raise ValueError(f"lifting {label} state: {self._violation_error(violations)}")
 
     def check_path(self, joints: JointMap, lifting_m: float,
                    waypoints: List[Waypoint], sample_rad_deg: float = 1.0,

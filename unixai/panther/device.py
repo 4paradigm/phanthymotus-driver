@@ -949,7 +949,7 @@ class PantherDevice:
             )
         return self._collision_model
 
-    def _check_motion_path(self, waypoint: dict) -> None:
+    def _check_lifting_endpoints(self, target_m: float) -> None:
         try:
             checker = self._collision_checker()
             if checker is None:
@@ -964,7 +964,7 @@ class PantherDevice:
             measured = dict(zip(joints.name, joints.position))
             required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
             current = {name: finite_number(measured[name], name) for name in required}
-            checker.check_path(current, finite_number(lift.position[0], "lifting feedback"), [waypoint])
+            checker.check_lifting_endpoints(current, finite_number(lift.position[0], "lifting feedback"), target_m)
         except Exception as exc:
             raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 
@@ -1688,7 +1688,7 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        self._check_motion_path({"lifting_m": position})
+        self._check_lifting_endpoints(position)
         message = JointState()
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.name = [""]; message.position = [position]

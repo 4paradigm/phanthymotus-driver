@@ -110,6 +110,29 @@ def test_lift_path_checks_fixed_base_clearance():
         checker.check_path(joints, 0.8, [{"lifting_m": 0.5}])
 
 
+@pytest.mark.parametrize("blocked_height, expected_checks", [(None, [0.8, 0.5]), (0.8, [0.8]), (0.5, [0.8, 0.5])])
+def test_lifting_checks_only_endpoints(monkeypatch, blocked_height, expected_checks):
+    checker = _checker()
+    assert checker.clearance == 0.01
+    joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
+    checked = []
+
+    def check(pose, height):
+        assert pose == joints
+        checked.append(height)
+        if height == blocked_height:
+            return [{"pair": ("link_lf01", "base_link"), "distance_m": 0.005}]
+
+    monkeypatch.setattr(checker, "check_state", check)
+    if blocked_height is None:
+        checker.check_lifting_endpoints(joints, 0.8, 0.5)
+    else:
+        label = "initial" if blocked_height == 0.8 else "target"
+        with pytest.raises(ValueError, match=f"lifting {label} state.*collision clearance"):
+            checker.check_lifting_endpoints(joints, 0.8, 0.5)
+    assert checked == expected_checks
+
+
 def test_folded_arm_detected():
     """Folded arm configuration should detect collision."""
     checker = _checker()

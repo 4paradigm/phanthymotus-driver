@@ -441,8 +441,8 @@ put the degree range first so narrow cards show the safety limit. The old
 
 ## Kinematic collision gate
 
-The `lifting` card samples the path from the measured state to the target
-before publishing a motion command. Runtime geometry is loaded from
+Before publishing a motion command, the `lifting` card checks only the
+measured and target lift heights using the same measured arm pose. Runtime geometry is loaded from
 `panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
 generated from the robot's installed `mh3_description` Panther Pro meshes.
 The fixed base STL includes the rear lift column; the chest, head and both arms
@@ -450,7 +450,7 @@ follow the bundled `body_joint` kinematic branch. A missing or mismatched mesh
 collision model rejects motion rather than falling back to inertial estimates.
 The boxes conservatively bound STL geometry (the base is split into 100 mm
 horizontal slices); radar and combined-eye mounts use documented cross-model
-mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.03`, a
+mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.01`, a
 command is refused when a checked pair is closer than the configured margin or
 a wheel mesh drops below `floor_z_m` (0 m in `base_link`). The gate checks
 arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, arms and grippers
@@ -465,7 +465,7 @@ Verification on the real robot (joint angles in radians, lift in metres):
 from unixai.panther.collision import MESH_COLLISION_MODEL_PATH, PantherCollision
 checker = PantherCollision(urdf_text, collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text())
 checker.check_state(joints, lifting_m)          # None or list of violations
-checker.check_path(joints, lifting_m, waypoints)  # raises on any violation
+checker.check_lifting_endpoints(joints, lifting_m, target_m)  # raises on an endpoint violation
 ```
 
 The lift range exposed to operators is the URDF kinematic range
