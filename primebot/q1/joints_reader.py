@@ -3,6 +3,25 @@ import time
 
 from joints import decode_joints, decode_orientation
 
+# A decode failure is a property of the stream, not of one frame: a vendor
+# publishing a joint outside the expected set fails every frame at the vendor's
+# rate. Report the first one at once, then coalesce repeats of the same text.
+ERROR_INTERVAL = 0.5
+RECONNECT_WAIT = 5
+
+
+def error_reporter(output, interval=ERROR_INTERVAL):
+    """Forward the first failure at once, then coalesce repeats of the same text."""
+    reported = {"text": None, "at": 0.}
+
+    def report(now, text):
+        if text == reported["text"] and now - reported["at"] < interval:
+            return
+        reported.update(text=text, at=now)
+        output.send((now, None, text))
+
+    return report
+
 
 def read_ros2(domain, output, stopping, expected):
     from common import logsafe
@@ -15,6 +34,7 @@ def read_ros2(domain, output, stopping, expected):
     import joints
 
     attitude = {"sample": None}
+    report = error_reporter(output)
 
     def on_imu(msg):
         attitude["sample"] = (time.monotonic(), decode_orientation(msg))
@@ -24,7 +44,7 @@ def read_ros2(domain, output, stopping, expected):
         try:
             data = decode_joints(msg, expected)
         except ValueError as exc:
-            output.send((now, None, str(exc)))
+            report(now, str(exc))
             return
         sample = attitude["sample"]
         data["_attitude"] = ({"received": sample[0], "quat": sample[1]} if sample else None)
@@ -43,7 +63,7 @@ def read_ros2(domain, output, stopping, expected):
                         rclpy.spin_once(node, timeout_sec=0.05)
                 return
             except Exception as exc:
-                output.send((time.monotonic(), None, str(exc)))
-                stopping.wait(5)
+                report(time.monotonic(), str(exc))
+                stopping.wait(RECONNECT_WAIT)
     finally:
         output.close()
