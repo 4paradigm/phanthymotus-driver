@@ -5,6 +5,7 @@ primebot-q1:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
+    - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture
   environment:
     # Q1 Explorer commissioning values from the Orin straight-line trials.
     Q1_FORWARD_COAST_M: "0.1423"
@@ -15,6 +16,7 @@ primebot-q1:
     Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
     Q1_MIC_PULSE_SERVER: "${Q1_MIC_PULSE_SERVER:-}"
     Q1_MIC_SOURCE: "${Q1_MIC_SOURCE:-}"
+    Q1_VISION_RTSP_URL: "${Q1_VISION_RTSP_URL:-}"
   restart: always
   logging:
     driver: local
