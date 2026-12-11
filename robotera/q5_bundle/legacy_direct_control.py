@@ -177,7 +177,11 @@ class PositionControlPreparer:
                       "message": getattr(response, "message", "timeout") if response else "timeout"})
         return None if success else self._failure("ACTIVATE_FAILED", "Q5 activation failed", steps=steps)
 
-    def _prepare(self):
+    @staticmethod
+    def _cancelled(cancel_event):
+        return cancel_event is not None and cancel_event.is_set()
+
+    def _prepare(self, cancel_event=None):
         with self._prepare_lock:
             if self._prepared and bool(getattr(self._client, "q5_position_control_prepared", False)):
                 return {"ok": True, "state": "active", "position_control_prepared": True,
@@ -185,12 +189,18 @@ class PositionControlPreparer:
             steps = []
             self._prepared = False
             self._client.q5_position_control_prepared = False
+            if self._cancelled(cancel_event):
+                return self._failure("PREPARE_CANCELLED", "Q5 position preparation cancelled", steps=steps)
             error = self._to_ready(steps)
             if error:
                 return error
+            if self._cancelled(cancel_event):
+                return self._failure("PREPARE_CANCELLED", "Q5 position preparation cancelled", steps=steps)
             if not self._actions.wait_for_server(timeout_sec=5.0):
                 return self._failure("SIMPLE_ACTIONS_UNAVAILABLE", "Q5 /simple_actions is unavailable", steps=steps)
             for name in ("initpose_handsdown", "lift_up"):
+                if self._cancelled(cancel_event):
+                    return self._failure("PREPARE_CANCELLED", "Q5 position preparation cancelled", steps=steps)
                 goal = SimpleActions.Goal()
                 goal.action_name, goal.time_cost = name, 4.0
                 handle = self._wait_future(self._actions.send_goal_async(goal), 8.0)
@@ -200,9 +210,19 @@ class PositionControlPreparer:
                               "message": getattr(result.result, "message", "timeout") if result else "timeout"})
                 if not success:
                     return self._failure("SIMPLE_ACTION_FAILED", f"Q5 action {name} failed", steps=steps)
+                if self._cancelled(cancel_event):
+                    # 已经发出的厂商动作无法凭空撤销；不再进入下一阶段/ACTIVE。
+                    return self._failure(
+                        "PREPARE_CANCELLED",
+                        "cancelled after vendor action; not starting next phase",
+                        steps=steps)
+            if self._cancelled(cancel_event):
+                return self._failure("PREPARE_CANCELLED", "Q5 position preparation cancelled", steps=steps)
             error = self._to_active(steps)
             if error:
                 return error
+            if self._cancelled(cancel_event):
+                return self._failure("PREPARE_CANCELLED", "Q5 position preparation cancelled", steps=steps)
             self._client.q5_position_control_prepared = True
             self._prepared = True
             return {"ok": True, "state": "active", "position_control_prepared": True, "steps": steps}

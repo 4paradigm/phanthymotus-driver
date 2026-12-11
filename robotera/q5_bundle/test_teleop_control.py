@@ -136,15 +136,19 @@ class _FakePreparer:
         self._prepare_fn = prepare
         self.calls = 0
 
-    def _prepare(self):
+    def _prepare(self, cancel_event=None):
         self.calls += 1
         if self._prepare_fn is not None:
-            return self._prepare_fn()
+            try:
+                return self._prepare_fn(cancel_event)
+            except TypeError:
+                return self._prepare_fn()
         return {"ok": True, "state": "active"}
 
 
 def _live_async_plugin(preparer):
-    plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
+    plugin = Plugin({"mode": "live", "live_enabled": True,
+                     "timing_calibrated": True, "position_scale": 0.5}, "", None,
                      LiveReadyClient(False))
     _arm_test_clock(plugin)
     plugin.begin_session()
@@ -385,7 +389,8 @@ def t_watchdog():
 
 def _live_plugin_ready():
     """无 rclpy 下构造已校准、sink 已 rebase 的 live plugin。"""
-    plugin = Plugin({"mode": "live", "position_scale": 0.5}, "", None,
+    plugin = Plugin({"mode": "live", "live_enabled": True,
+                     "timing_calibrated": True, "position_scale": 0.5}, "", None,
                     MockClient(False))
     _arm_test_clock(plugin)
     plugin.begin_session()  # 创建 ControlSink
@@ -767,9 +772,28 @@ def t_watchdog_hold_publishes_current_pose():
     assert published == []
 
 
+# live 不能只靠改 mode 打开：必须显式授权并声明时间边界已标定
+def t_live_mode_alone_rejected():
+    try:
+        Plugin({"mode": "live"}, "", None, MockClient(False))
+        raise AssertionError("mode=live without live_enabled must fail closed")
+    except ValueError as exc:
+        assert "live_requires" in str(exc)
+
+
+def t_live_timing_uncalibrated_rejected():
+    try:
+        Plugin({"mode": "live", "live_enabled": True}, "", None,
+               MockClient(False))
+        raise AssertionError("mode=live without timing_calibrated must fail closed")
+    except ValueError as exc:
+        assert "live_requires" in str(exc)
+
+
 # live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
 def t_live_unconfigured_rejects_direct():
-    plugin = Plugin({"mode": "live"}, "", None, MockClient(False))
+    plugin = Plugin({"mode": "live", "live_enabled": True,
+                     "timing_calibrated": True}, "", None, MockClient(False))
     _arm_test_clock(plugin)
     assert plugin._source_auth is not None  # live 始终实例化准入器
     r = plugin.dispatch("submit_frame", {"frame": make_frame(1, 1_000_000_000)})
@@ -911,6 +935,21 @@ def t_live_calibrate_failed():
     assert plugin._completions[0][1] == "error"
 
 
+# 厂商准备阶段返回 PREPARE_CANCELLED：不得标 ready，也不得回 completed
+def t_live_prepare_cancelled_not_ready():
+    def cancelled(cancel_event=None):
+        return {"ok": False, "code": "PREPARE_CANCELLED"}
+
+    plugin = _live_async_plugin(_FakePreparer(cancelled))
+    plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert _join_calib_worker(plugin), "calibration worker deadlocked"
+    info = plugin.info()
+    assert info["calibration_state"] == "failed"
+    assert "calibration_cancelled" in (info["calibration_error"] or "")
+    assert info["calibrated"] is False
+    assert plugin._completions and plugin._completions[0][1] == "cancelled"
+
+
 # preparing 中重复校准被去重，不另起 worker
 def t_live_calibrate_busy():
     release = threading.Event()
@@ -935,7 +974,7 @@ def t_live_calibrate_busy():
 def t_live_calib_cancelled_inside_lock():
     plugin = _live_async_plugin(_FakePreparer())
 
-    def prepare_then_stop():
+    def prepare_then_stop(cancel_event=None):
         # 模拟厂商准备刚返回、进入锁内基准标定前收到 stop。
         plugin._calib_stop.set()
         return {"ok": True}
@@ -950,7 +989,7 @@ def t_live_calib_cancelled_inside_lock():
     assert plugin._completions and plugin._completions[0][1] == "cancelled"
 
 
-# stop 取消进行中的校准：状态回 idle，不残留就绪标记
+# stop 取消进行中的校准：worker 未退出前只能报 stopping，不能谎报 idle
 def t_live_calibrate_stop_cancels():
     release = threading.Event()
 
@@ -960,11 +999,39 @@ def t_live_calibrate_stop_cancels():
 
     plugin = _live_async_plugin(_FakePreparer(slow_prepare))
     plugin.calibrate(make_frame(1, 1_000_000_000))
-    plugin.stop()
+    r = plugin.stop()
+    assert r["state"] == "stopping", r
     info = plugin.info()
-    assert info["calibration_state"] == "idle"
+    assert info["calibration_state"] == "stopping"
     assert not info["calibrated"]
+    # worker 退出后再 stop 才允许回到 idle
     release.set()
+    assert _join_calib_worker(plugin), "calibration worker deadlocked"
+    r2 = plugin.stop()
+    assert r2["state"] == "idle", r2
+    assert plugin.info()["calibration_state"] == "idle"
+
+
+# 旧校准 worker 未退出时拒绝新 start；退出后旧 worker 不得把新会话标成 ready
+def t_stale_calibration_cannot_mark_new_session_ready():
+    release = threading.Event()
+
+    def slow_prepare():
+        release.wait(timeout=2.0)
+        return {"ok": True}
+
+    plugin = _live_async_plugin(_FakePreparer(slow_prepare))
+    plugin.calibrate(make_frame(1, 1_000_000_000))
+    r = plugin.begin_session()
+    assert r.get("ok") is False, r
+    assert r.get("code") == "CALIBRATION_STILL_STOPPING", r
+    release.set()
+    assert _join_calib_worker(plugin), "old calibration worker deadlocked"
+    assert plugin.info()["calibrated"] is False
+    # 旧 worker 的代次已失效，不能把当前会话标成 ready
+    assert plugin.info()["calibration_state"] != "ready"
+    # 旧 worker 退出后允许重新 start
+    assert plugin.begin_session().get("ok") is True
 
 
 # bridge：异步校准 preparing 不被误判 rejected，info 回写 ready 后才就绪
@@ -1144,6 +1211,7 @@ CASES = [
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),
     ("live 校准后台异步就绪", t_live_calibrate_async),
     ("后台准备失败不落就绪", t_live_calibrate_failed),
+    ("准备阶段取消不落就绪", t_live_prepare_cancelled_not_ready),
     ("校准中重复提交去重", t_live_calibrate_busy),
     ("锁内取消不死锁", t_live_calib_cancelled_inside_lock),
     ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
@@ -1152,6 +1220,9 @@ CASES = [
     ("默认 shadow 未配置不挂准入", t_bridge_shadow_unconfigured_passes),
     ("live 未配置仍 fail-closed", t_bridge_live_unconfigured_fail_closed),
     ("shadow 配白名单仍校验来源", t_bridge_shadow_configured_attaches_auth),
+    ("live 模式单独开启 fail-closed", t_live_mode_alone_rejected),
+    ("live 时间未标定 fail-closed", t_live_timing_uncalibrated_rejected),
+    ("旧校准 worker 不能标新会话 ready", t_stale_calibration_cannot_mark_new_session_ready),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
 ]
 

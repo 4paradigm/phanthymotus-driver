@@ -296,6 +296,19 @@ class Plugin:
         self._mode = plugin_config.get("mode", "shadow")
         if self._mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
+        # live 不是“改个 mode 就开”：300ms 三个时间常量在真机 latency/stop
+        # 标定前只是占位默认。必须同时显式允许 live，并声明时间边界已标定，
+        # 否则构造即失败（fail-closed），不允许操作员带着未标定的安全边界上真机。
+        self._live_enabled = bool(plugin_config.get("live_enabled", False))
+        self._timing_calibrated = bool(plugin_config.get("timing_calibrated", False))
+        if self._mode == "live" and not (self._live_enabled and self._timing_calibrated):
+            raise ValueError(
+                "live_requires_live_enabled_and_calibrated_timing")
+        self._watchdog_ms = int(plugin_config.get("watchdog_ms", WATCHDOG_MS))
+        self._live_ttl_ms = int(plugin_config.get("ttl_ms", LIVE_TTL_MS))
+        self._max_obs_age_ms = int(plugin_config.get("max_obs_age_ms", MAX_OBS_AGE_MS))
+        if min(self._watchdog_ms, self._live_ttl_ms, self._max_obs_age_ms) <= 0:
+            raise ValueError("invalid_live_timing")
         scale = float(plugin_config.get("position_scale", 0.5))
         if not 0 < scale <= 1:
             raise ValueError("invalid_position_scale")
@@ -322,7 +335,11 @@ class Plugin:
         self._calib_error = None
         self._calib_thread = None
         self._calib_action_id = None
+        # 每次校准使用独立的 cancel event + generation。旧 worker 即使还卡在
+        # 厂商准备里，也只会看到自己那一代的 event；新会话不会把旧 worker 的
+        # 取消标志清掉，旧 worker 也不能再写新会话的 calibration/session 状态。
         self._calib_stop = threading.Event()
+        self._calib_generation = 0
         self._frames = 0
         self._seq = 0
         self._watchdog_held = False
@@ -363,6 +380,11 @@ class Plugin:
             except Exception as exc:  # pragma: no cover - STUB 无 rclpy
                 print(f"[teleop_control] live guard unavailable: {exc}", flush=True)
 
+    def _time_basis(self):
+        return ("measured_hardware_latency_stop"
+                if self._timing_calibrated
+                else "placeholder_pending_hardware_latency_stop_calibration")
+
     def _build_descriptor(self):
         lower = list(self._arms["left"].lower) + list(self._arms["right"].lower)
         upper = list(self._arms["left"].upper) + list(self._arms["right"].upper)
@@ -386,9 +408,9 @@ class Plugin:
                 "max_delta_per_step": [MAX_STEP_RAD] * 14,
             },
             "rate": {"max_hz": 50, "expected_hz": 30,
-                     "watchdog_ms": WATCHDOG_MS,
-                     "max_obs_age_ms": MAX_OBS_AGE_MS,
-                     "time_basis": "placeholder_pending_hardware_latency_stop_calibration"},
+                     "watchdog_ms": self._watchdog_ms,
+                     "max_obs_age_ms": self._max_obs_age_ms,
+                     "time_basis": self._time_basis()},
             "force_torque": None,
         }
         return raw, parse_descriptor(raw)
@@ -396,7 +418,7 @@ class Plugin:
     def get_tool(self):
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
-            "description": "Q5 双臂遥操：PICO 输入帧经相对映射+逆解驱动双臂。先 start，再 calibrate 确认基准，之后逐帧 submit_frame。默认 shadow 只算不发；live 输出经 ControlSink 限速/限位/看门狗，切 live 前确认运动空间无人无障碍。",
+            "description": "Q5 双臂遥操：PICO 输入帧经相对映射+逆解驱动双臂。先 start，再 calibrate 确认基准，之后逐帧 submit_frame。默认 shadow 只算不发；live 需同时配置 live_enabled=true、timing_calibrated=true 并按真机实测填写时间边界，否则卡片 fail-closed。live 输出经 ControlSink 限速/限位/看门狗，切 live 前确认运动空间无人无障碍。",
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
@@ -495,10 +517,15 @@ class Plugin:
             poses.append((p, R_to_quat(R)))
         return poses
 
-    def _ensure_live_ready(self):
+    def _ensure_live_ready(self, cancel_event=None):
         if self._preparer is None:
             raise ValueError("live_preparer_unavailable")
-        prepared = self._preparer._prepare()
+        # 把取消令牌传入厂商准备序列，让它在阶段之间尽早退出；已经发出的
+        # 厂商动作无法凭空撤销，所以 stop() 在 worker 真正结束前不会宣称 idle。
+        prepared = self._preparer._prepare(cancel_event=cancel_event)
+        if (isinstance(prepared, dict)
+                and prepared.get("code") == "PREPARE_CANCELLED"):
+            raise ValueError("calibration_cancelled")
         if not (isinstance(prepared, dict) and prepared.get("ok")):
             raise ValueError("position_control_prepare_failed")
         ready, _status = q5_is_control_ready(self._client)
@@ -607,10 +634,25 @@ class Plugin:
     def begin_session(self):
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
-        self._calib_stop.set()
-        old_calib = self._calib_thread
+        with self._lock:
+            old_calib = self._calib_thread
+            # 使旧 worker 的这一代失效；即使它还在厂商准备中，也不能再写
+            # 新会话的 calibration/session 状态。新事件在下面成功 start 后建立。
+            self._calib_generation += 1
+            self._calib_stop.set()
         if old_calib is not None and old_calib is not threading.current_thread():
             old_calib.join(timeout=1.0)
+        if old_calib is not None and old_calib.is_alive():
+            # 厂商准备序列无法被强行打断时，拒绝假装新会话已经建立。
+            with self._lock:
+                self._calib_state = "stopping"
+                self._started = False
+                self._calibrated = False
+                if self._available:
+                    self._router.release(CARD)
+            return _failure(
+                "CALIBRATION_STILL_STOPPING",
+                "上一次校准仍在停止厂商准备序列，请等 worker 退出后再 start")
         with self._lock:
             self._started = True
             self._calibrated = False
@@ -624,6 +666,7 @@ class Plugin:
             self._calib_error = None
             self._calib_thread = None
             self._calib_action_id = None
+            self._calib_stop = threading.Event()
             if self._mode == "live" and self._sink is None:
                 self._sink = ControlSink(
                     self._descriptor, self._apply,
@@ -635,42 +678,51 @@ class Plugin:
         return {"ok": True, "state": "ready",
                 "reason": "waiting_calibration", "mode": self._mode}
 
-    def _finish_calib(self, state, error):
+    def _finish_calib(self, state, error, generation):
         with self._lock:
+            # 只有当前代 worker 能写状态；旧代 worker 即使完成/失败，也不得把
+            # 新会话标成 ready，或把新会话的错误覆盖掉。
+            if generation != self._calib_generation:
+                return
             self._calib_state = state
             self._calib_error = error
             self._calibrated = (state == "ready")
 
-    def _notify_calib_completion(self, state, error):
+    def _notify_calib_completion(self, state, error, action_id):
         """长校准动作终态经 ACP 回 Agent Core（无 action_id 的同步 shadow 不回）。"""
-        action_id = self._calib_action_id
         if not action_id:
             return
         if state == "ready":
             status = "completed"
-        elif error == "calibration_cancelled":
+        elif error and "calibration_cancelled" in error:
             status = "cancelled"
         else:
             status = "error"
         self._notify_completion(action_id, status,
                     {"calibration_state": state, "error": error}, CARD)
 
-    def _run_calibration(self, frame):
+    def _calib_is_current(self, generation, cancel_event):
+        return (generation == self._calib_generation
+                and not cancel_event.is_set()
+                and self._started)
+
+    def _run_calibration(self, frame, generation, cancel_event, action_id):
         """后台 worker：先跑厂商长动作准备，再基于新鲜反馈落基准。
 
+        每次校准持有自己的 generation + cancel_event：stop/新 start 只取消
+        对应代，不会把新代的事件清掉，也不会让旧 worker 改写新会话状态。
         准备阶段不持有 _lock，避免十几秒的厂商序列卡住 info/tick/提交；
-        基准标定与 sink rebase 在锁内完成。stop 经 _calib_stop 取消，
-        取消/失败都不会把半成品标成 ready。注意 _lock 不可重入，锁内
+        基准标定与 sink rebase 在锁内完成。注意 _lock 不可重入，锁内
         不得再调用 _finish_calib（否则同一线程二次 acquire 自死锁）。
         终态在 finally 收口：落状态后经 ACP 回 completion。
         """
         state, error = "failed", "calibration_failed"
         try:
-            if self._calib_stop.is_set():
+            if not self._calib_is_current(generation, cancel_event):
                 state, error = "failed", "calibration_cancelled"
                 return
-            self._ensure_live_ready()
-            if self._calib_stop.is_set():
+            self._ensure_live_ready(cancel_event)
+            if not self._calib_is_current(generation, cancel_event):
                 state, error = "failed", "calibration_cancelled"
                 return
             snap = self._client.snapshot()
@@ -679,7 +731,7 @@ class Plugin:
                 return
             cancelled = False
             with self._lock:
-                if self._calib_stop.is_set():
+                if not self._calib_is_current(generation, cancel_event):
                     cancelled = True
                 else:
                     robot_poses = self._robot_anchor_poses(snap)
@@ -695,8 +747,8 @@ class Plugin:
         except Exception as exc:  # noqa: BLE001 - 后台线程不允许抛出未捕获异常
             state, error = "failed", f"{type(exc).__name__}: {exc}"
         finally:
-            self._finish_calib(state, error)
-            self._notify_calib_completion(state, error)
+            self._finish_calib(state, error, generation)
+            self._notify_calib_completion(state, error, action_id)
 
     def _begin_live_calibration(self, frame):
         with self._lock:
@@ -704,16 +756,24 @@ class Plugin:
                 return {"ok": True, "state": "preparing",
                         "reason": "calibration_in_progress",
                         "action_id": self._calib_action_id}
+            if self._calib_state == "stopping":
+                return _failure(
+                    "CALIBRATION_STILL_STOPPING",
+                    "上一次校准仍在停止厂商准备序列，请稍后再 calibrate")
             if self._calib_state == "ready":
                 return {"ok": True, "state": "calibrated"}
             action_id = f"teleop_control_calibrate_{int(time.time() * 1000)}"
+            self._calib_generation += 1
+            generation = self._calib_generation
+            cancel_event = threading.Event()
+            self._calib_stop = cancel_event
             self._calib_action_id = action_id
             self._calib_state = "preparing"
             self._calib_error = None
             self._calibrated = False
-            self._calib_stop.clear()
             self._calib_thread = threading.Thread(
-                target=self._run_calibration, args=(frame,),
+                target=self._run_calibration,
+                args=(frame, generation, cancel_event, action_id),
                 daemon=True, name="q5-teleop-calib")
             self._calib_thread.start()
         return {"ok": True, "state": "preparing",
@@ -788,7 +848,7 @@ class Plugin:
                     "dof": 14, "source": CARD, "seq": self._seq,
                     "stamp_ms": int(self._wall_now_ms()),
                     "obs_stamp_ms": obs_ms,
-                    "ttl_ms": LIVE_TTL_MS, "values": values14,
+                    "ttl_ms": self._live_ttl_ms, "values": values14,
                 }
                 outcome = self._sink.submit(message)
                 result["sink_verdict"] = outcome.verdict.value
@@ -807,14 +867,24 @@ class Plugin:
         return {"ok": True, **result}
 
     def info(self):
+        thread = self._calib_thread
+        state = self._calib_state
+        if state == "stopping" and (thread is None or not thread.is_alive()):
+            state = "idle"
         return {
             "ok": True,
             "state": ("active" if self._started else "idle"),
             "mode": self._mode, "calibrated": self._calibrated,
-            "calibration_state": self._calib_state,
+            "live_enabled": self._live_enabled,
+            "timing_calibrated": self._timing_calibrated,
+            "watchdog_ms": self._watchdog_ms,
+            "ttl_ms": self._live_ttl_ms,
+            "max_obs_age_ms": self._max_obs_age_ms,
+            "calibration_state": state,
             "calibration_error": self._calib_error,
             "calibration_action_id": self._calib_action_id,
-            "time_basis": "placeholder_pending_hardware_latency_stop_calibration",
+            "calibration_thread_alive": bool(thread is not None and thread.is_alive()),
+            "time_basis": self._time_basis(),
             "frames_processed": self._frames,
             "watchdog_held": self._watchdog_held,
             "escalated": self._escalated,
@@ -826,23 +896,33 @@ class Plugin:
         }
 
     def stop(self):
-        self._calib_stop.set()
-        calib_thread = self._calib_thread
-        if calib_thread is not None and calib_thread is not threading.current_thread():
-            calib_thread.join(timeout=1.0)
         with self._lock:
-            if self._available:
-                self._router.release(CARD)
+            # 先让当前代 worker 看到取消，并立即停止接收新帧/释放命令租约；
+            # 但厂商准备序列可能已经发出动作，worker 未退出前不能宣称 idle。
+            self._calib_stop.set()
+            calib_thread = self._calib_thread
             self._started = False
             self._calibrated = False
-            self._calib_state = "idle"
-            self._calib_error = None
-            self._calib_thread = None
-            self._calib_action_id = None
             self._watchdog_held = False
             self._escalated = False
             self._input_identity = None
             self._input_sequence = -1
+            if self._available:
+                self._router.release(CARD)
+        if calib_thread is not None and calib_thread is not threading.current_thread():
+            calib_thread.join(timeout=1.0)
+        with self._lock:
+            if calib_thread is not None and calib_thread.is_alive():
+                # 不谎报 stop 完成：worker 还在等厂商动作/服务返回，状态保持
+                # stopping，后续 stop/info 可继续观察；旧 worker 已因 generation
+                # 失效，不会把当前会话标成 ready。
+                self._calib_state = "stopping"
+                return {"ok": True, "state": "stopping",
+                        "reason": "calibration_still_running"}
+            self._calib_state = "idle"
+            self._calib_error = None
+            self._calib_thread = None
+            self._calib_action_id = None
         return {"ok": True, "state": "idle"}
 
     def dispatch(self, action, args):
