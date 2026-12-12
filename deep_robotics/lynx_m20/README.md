@@ -50,15 +50,20 @@ Read Linux procfs CPU delta, memory, thermal zones, root filesystem capacity and
 The live DDS stream intentionally uses a compact flat view for the existing Canvas renderer: `cpu_usage_pct`, `mem_used_pct`, `mem_used_gib`, `mem_total_gib`, `disk_used_pct`, `disk_used_gib`, `disk_total_gib`, `max_temp_c`, `soc_temp_c`, `gpu_temp_c`, `npu_temp_c`, and `pwm_raw` (not RPM). Memory/disk capacities use GiB (2^30 bytes). Temperatures are measured zones, not inferred CPU readings. Missing measurements are null, including error samples, and AOS/NOS remain unknown. MCP `query` and `info` preserve the original full-precision raw schema (byte counts and all thermal zones). The stream keeps its topic, data/json format, and lifecycle but changes its payload from nested raw diagnostics to flat display fields. Consumers needing the raw diagnostics should use MCP. No Core/front-end changes.
 
 
-## 热成像抓拍及断线恢复
+## 热像预览与抓拍
 
-独立 RTSP 预览仍为 5fps/宽640 JPEG；新增 snapshot，通过配置已核实热通道主码流的 GET /ISAPI/Streaming/channels/{id}/picture，输出原始 JPEG 至 /<namespace>/lynx_m20/thermal_camera/snapshot，回报实际 SOF 尺寸，最大8MiB；不改变配置，不从伪彩色推算温度。ffmpeg TCP socket timeout、退出后最多三次重连，stop 取消重试并回收进程；无帧以 ready=false 表示。实际热抓拍通道/分辨率、认证与 Core/Canvas 待验收。
-
-2026-12-12 实机只读复核：channel 201 的原生 1920×1080 JPEG 视觉确认为热像，TCP RTSP 成功解码一帧；配置已选 201，Card 仍默认禁用。共享 ISAPI 客户端使用设备证书/CN 完整 TLS 校验，预览/抓拍 Topic 在 Core DDS Bridge 启动前注册。连续流、官方镜像和 Core/Canvas 尚未验收。
-
-镜像显式安装 FFmpeg，因为实时预览直接运行该程序；这会增加组件镜像体积，安装保持 `--no-install-recommends` 并清除 apt 列表。原生抓拍不依赖 FFmpeg。
-
+- Card 默认禁用；经批准挂载设备凭据和证书后，显式启用 `thermal_camera.enabled`。
+- 预览循环从已验证的通道 201 原生 JPEG 接口读取新帧并发布到现有 `image/jpeg` Topic；没有携带凭据的 RTSP URL 或 FFmpeg 子进程。实际帧率取决于设备响应，连续三次失败后停止，`stop` 等待线程退出。
+- `snapshot` 单独获取一张原生 JPEG，检查最大 8 MiB 与 SOF 尺寸，发布到 `/snapshot`；不把灰度热图或叠字当测温矩阵。
+- HTTPS 通过只读挂载的设备证书与证书 CN 校验，凭据不进入进程参数。真机短时 Card 预览取得三张不同的 1920×1080 热像帧、正确停止并完成独立抓拍；正式镜像、MCP/Core/Canvas 和人工验收仍待做。
 
 ## network_status
 
 Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
+
+
+## Optional HIKMICRO deployment files
+
+The standard `service.yml` does not enable any HIKMICRO hardware. The image also ships `/deploy/hikvision.override.yml` as an explicit Compose override for an approved HIKMICRO deployment. Supply absolute paths to three existing host files using `M20_HIKVISION_CREDENTIAL_FILE` (credential JSON), `M20_HIKVISION_CA_FILE` (device certificate) and `M20_HIKVISION_CONFIG_FILE` (complete Driver YAML based on this image's config). All mounts are read-only and missing files are not silently created. The override sets `CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` and Pro model selection; preserve the standard DDS service configuration. Enable only the Card being tested in that complete YAML; keep PTZ controls disabled until onsite safety checks pass. No credential values belong in Git, PR descriptions or shell arguments.
+
+Use this override only through the approved Compose/Dashboard route. The local container workbench currently preserves existing mounts but rejects arbitrary `CONFIG_PATH` overrides; merely switching the image in that tool does not apply this optional file. Workbench support for this exact reviewed override must be added before using that path for HIKMICRO acceptance. Do not hand-edit company-generated Compose files. With the process-isolated bridge enabled, the parent runtime skips Core-domain participant creation; only the spawned child uses the fleet loopback profile.
