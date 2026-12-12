@@ -46,7 +46,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 Read actual PTZ channel position status; no unverified movement.
 
-Hikvision documented PTZStatus interface. Actual channel, unit scale and stop/limits must be verified before pan/tilt/zoom actions; current card is read-only.
+Hikvision documented PTZStatus interface. Position reading belongs to the separate ptz_state Card; actual control channel, unit scale and stop/limits must be verified before pan/tilt/zoom actions.
 
 Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
 
@@ -54,4 +54,6 @@ Default disabled; configure and enable after verifying actual source. Driver/Can
 
 #766 为 Actuator，状态读取迁入独立 ptz_state。默认禁用；仅经现场核实独占控制、设备 momentary 限时语义、速度限幅和停止能力后设置相应配置，所有非零控制需 confirm=true。move/zoom 使用设备端 100–1000ms 限时脉冲并在 finally 请求零速度；move_to 使用实际 absoluteEx/capabilities 与安装范围双重校验，查询目标反馈，超时/异常/完成后请求停止。停止回执不证明物理停稳，停止失败锁定新控制直到显式停止回执，HTTP 超时不是硬件停止保证。绝对定位目标反馈仅代表原生报告值，实际尺度、限位/失联停止、外部控制仲裁待现场验证。预置位/对焦/巡航未开放。
 
-协议：海康开放平台《云台和跟随定位》absoluteEx 和旧 ISAPI momentary/continuous 互操作契约；本机尚未认证，不能以通用文档代替实际支持证明。
+协议：海康开放平台《云台和跟随定位》absoluteEx 和旧 ISAPI momentary/continuous 互操作契约；本机只读认证已通过，但控制语义不能以通用文档代替实际验证。
+
+2026-12-12：设备 Digest 与 HTTPS 证书/CN 已通过只读接口验证；本卡仍默认禁用，控制 channel、安装限位、独占权、限时/停止及物理反馈均未验证，未发送控制命令。仅在现场安全准入后进行运动验收。
