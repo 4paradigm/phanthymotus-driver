@@ -23,6 +23,10 @@ class StateTest(unittest.TestCase):
         with patch("optional_query.json_publisher",return_value=publish):
             card=build(None,"test",{"enabled":True,"channel_id":1,"frequency_hz":10})
         card.client=client
+        idle_info=card.dispatch("info",{})
+        self.assertEqual("idle",idle_info["stream_state"])
+        self.assertEqual([{"topic":"/test/lynx_m20/ptz_state","format":"data/json"}],idle_info["topic_out"])
+        client.request.assert_not_called()
         bundle=DriverBundle([card])
         self.addCleanup(bundle.stop_all)
         bundle.start_all()
@@ -67,7 +71,8 @@ class StateTest(unittest.TestCase):
         self.assertEqual("fresh",p.dispatch("query",{})["data_status"])
         c.request.assert_called_once_with("/ISAPI/PTZCtrl/channels/1/status")
         c.request.side_effect=OSError()
-        self.assertEqual("unavailable",p.dispatch("info",{})["data_status"])
+        self.assertEqual("idle",p.dispatch("info",{})["stream_state"])
+        c.request.assert_called_once()
     def test_error_and_duplicate_fields(self):
         for raw in (b"<bad",b"<ResponseStatus/>",b"<PTZStatus><azimuth>1</azimuth></PTZStatus>",
                     b"<PTZStatus><azimuth>1</azimuth><azimuth>2</azimuth></PTZStatus>"):

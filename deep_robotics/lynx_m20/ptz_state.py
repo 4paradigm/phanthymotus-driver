@@ -31,6 +31,15 @@ class PTZState(QueryCard):
         publish_sample = self._publish
         self._publish = lambda sample: publish_sample(stream_sample(sample))
 
+    def info(self):
+        # Canvas asks for info when placing a card. An idle status must not poll
+        # the device; only the explicit query action performs an idle read.
+        if not self._running():
+            return {"state":"idle","available":False,"running":False,
+                    "stream_state":"idle","latest":None,
+                    "topic_out":self.get_tool()["topic_out"]}
+        return super().info()
+
     def _read_status(self):
         try:
             ch = positive_id(self.cfg.get("channel_id"))
