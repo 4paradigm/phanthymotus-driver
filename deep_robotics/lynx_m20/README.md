@@ -56,6 +56,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 
 2026-12-12 实机只读复核：channel 201 的原生 1920×1080 JPEG 视觉确认为热像，TCP RTSP 成功解码一帧；配置已选 201，Card 仍默认禁用。共享 ISAPI 客户端使用设备证书/CN 完整 TLS 校验，预览/抓拍 Topic 在 Core DDS Bridge 启动前注册。连续流、官方镜像和 Core/Canvas 尚未验收。
 
+镜像显式安装 FFmpeg，因为实时预览直接运行该程序；这会增加组件镜像体积，安装保持 `--no-install-recommends` 并清除 apt 列表。原生抓拍不依赖 FFmpeg。
+
 
 ## network_status
 
