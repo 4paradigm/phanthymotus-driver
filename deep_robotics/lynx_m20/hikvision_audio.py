@@ -12,7 +12,23 @@ import struct
 import threading
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from requests.adapters import HTTPAdapter
+
+
+class DeviceTLSAdapter(HTTPAdapter):
+    """Verify the mounted device certificate against its certificate CN."""
+
+    def __init__(self, server_name):
+        self.server_name = server_name
+        super().__init__()
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host, options = super().build_connection_pool_key_attributes(request, verify, cert)
+        options["server_hostname"] = self.server_name
+        options["assert_hostname"] = self.server_name
+        return host, options
 
 from audio_common import FRAME_BYTES
 
@@ -72,10 +88,10 @@ class HikvisionTransport:
     def _session(self):
         import requests
         from requests.auth import HTTPDigestAuth
-        secret_file = Path(self.config.get("credential_file") or "/run/secrets/m20_hikvision.json")
-        if not secret_file.is_absolute() or not secret_file.resolve().is_relative_to(Path("/run/secrets").resolve()):
+        secret_file = PurePosixPath(self.config.get("credential_file") or "/run/secrets/m20_hikvision.json")
+        if not secret_file.is_absolute() or secret_file.parent != PurePosixPath("/run/secrets"):
             raise ValueError("credential_file must be in /run/secrets")
-        with secret_file.open("rb") as handle:
+        with Path(str(secret_file)).open("rb") as handle:
             raw = handle.read(8193)
         if len(raw) > 8192:
             raise ValueError("invalid credential file")
@@ -86,6 +102,16 @@ class HikvisionTransport:
         session = requests.Session()
         session.trust_env = False
         session.auth = HTTPDigestAuth(*values)
+        if self.config.get("scheme", "https") == "https":
+            ca_file = PurePosixPath(self.config.get("tls_ca_file") or "")
+            name = self.config.get("tls_server_name")
+            if (not ca_file.is_absolute() or ca_file.parent != PurePosixPath("/run/secrets")
+                    or not isinstance(name, str) or not name or len(name) > 253
+                    or any(char in name for char in "/\\:@?#")):
+                raise ValueError("HTTPS requires mounted device certificate and TLS name")
+            session.verify = str(ca_file)
+            host = str(ipaddress.IPv4Address(self.config.get("host", "10.21.31.64")))
+            session.mount(f"https://{host}/", DeviceTLSAdapter(name))
         return session
 
     def _request(self, session, method, path, **kwargs):
@@ -197,9 +223,8 @@ class HikvisionTransport:
                     yield frame()
                     deadline = max(deadline + .02, time.monotonic())
             request = requests.Request("PUT", self.base + CHANNEL + "/audioData", data=frames(),
-                                       headers={"Content-Type": "application/octet-stream", "Content-Length": "0"})
+                                       headers={"Content-Type": "application/octet-stream"})
             prepared = session.prepare_request(request)
-            prepared.headers.pop("Transfer-Encoding", None)
             try:
                 with session.send(prepared, timeout=(2, 3), allow_redirects=False, stream=True) as response:
                     if response.status_code != 200:

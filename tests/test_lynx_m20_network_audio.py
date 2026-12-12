@@ -144,6 +144,70 @@ class FailureTests(unittest.TestCase):
         self.assertIsNone(t.original)
 
 class TransportTests(unittest.TestCase):
+    def test_chunked_put_delivers_audio_bytes_to_http_server(self):
+        import http.server, threading, requests
+        from hikvision_audio import HikvisionTransport
+        received=[]
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                self.connection.settimeout(2)
+                received.append((self.headers.get("Transfer-Encoding"),self.headers.get("Content-Length")))
+                body=bytearray()
+                while True:
+                    size=int(self.rfile.readline().strip(),16)
+                    if size==0:
+                        self.rfile.readline()
+                        break
+                    body.extend(self.rfile.read(size))
+                    self.rfile.read(2)
+                received.append(bytes(body))
+                self.send_response(200)
+                self.end_headers()
+            def log_message(self,*args):
+                pass
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        worker=threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        try:
+            t=HikvisionTransport({})
+            t.base=f"http://127.0.0.1:{server.server_port}"
+            t._session=lambda:requests.Session()
+            primed=Mock()
+            primed.__enter__=Mock(return_value=primed)
+            primed.__exit__=Mock(return_value=False)
+            primed.status_code=200
+            t._request=Mock(return_value=primed)
+            stop=threading.Event()
+            sent=0
+            def frame():
+                nonlocal sent
+                sent+=1
+                if sent>=3:stop.set()
+                return bytes([sent])*160
+            self.assertEqual("http_200",t.transmit(stop,frame))
+            self.assertEqual(("chunked",None),received[0])
+            self.assertEqual(bytes([1])*160+bytes([2])*160+bytes([3])*160,received[1])
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(2)
+    def test_https_session_uses_mounted_ca_and_device_cn(self):
+        import io, requests
+        from unittest.mock import patch
+        from hikvision_audio import HikvisionTransport, DeviceTLSAdapter
+        cfg={"host":"10.21.31.64","scheme":"https","credential_file":"/run/secrets/m20_hikvision.json",
+             "tls_ca_file":"/run/secrets/m20_hikvision_device_cert.pem",
+             "tls_server_name":"f74c63dd8978f53f1d0e7766cc6c7a5d"}
+        with patch("hikvision_audio.Path.open",return_value=io.BytesIO(b'{"username":"u","password":"p"}')):
+            session=HikvisionTransport(cfg)._session()
+        self.assertEqual(cfg["tls_ca_file"],session.verify)
+        adapter=session.get_adapter("https://10.21.31.64/ISAPI/System/deviceInfo")
+        self.assertIsInstance(adapter,DeviceTLSAdapter)
+        request=requests.Request("GET","https://10.21.31.64/ISAPI/System/deviceInfo").prepare()
+        _,options=adapter.build_connection_pool_key_attributes(request,session.verify)
+        self.assertEqual(cfg["tls_server_name"],options["server_hostname"])
+        self.assertEqual(cfg["tls_server_name"],options["assert_hostname"])
+        session.close()
     def test_streamed_put_contract_and_requested_stop(self):
         import threading, requests
         from hikvision_audio import HikvisionTransport
@@ -159,8 +223,8 @@ class TransportTests(unittest.TestCase):
         stop=threading.Event()
         def send(prepared,**kwargs):
             self.assertEqual("PUT",prepared.method)
-            self.assertEqual("0",prepared.headers["Content-Length"])
-            self.assertNotIn("Transfer-Encoding",prepared.headers)
+            self.assertNotIn("Content-Length",prepared.headers)
+            self.assertEqual("chunked",prepared.headers["Transfer-Encoding"])
             it=iter(prepared.body)
             self.assertEqual(bytes([255])*160,next(it))
             stop.set()

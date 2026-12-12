@@ -55,3 +55,5 @@ Never put credential values in Git. Audio starts only after an explicit MCP
 start action; stop releases the direction and closes/restores the last session.
 The other audio card is delivered separately and uses the same shared backend.
 Local tests do not establish production image or physical audio acceptance.
+
+HIKMICRO HTTPS now requires the same mounted device certificate and certificate CN as the camera/PTZ cards (`/run/secrets/m20_hikvision_device_cert.pem`); certificate chain and hostname checks remain enabled. Speaker PUT uses standard HTTP chunked framing, replacing the earlier zero-length declaration; the revised framing still requires physical playback verification on this exact image. The component installs `requests` from `requirements.txt`, ALSA utilities for its optional ALSA backend and the shared `AudioChunk` message package. These dependencies increase the component image; apt uses `--no-install-recommends`, and source/build/log artifacts are removed after the ROS install tree is produced.
