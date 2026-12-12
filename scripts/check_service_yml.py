@@ -182,7 +182,7 @@ def main(argv):
 
     failed = gaps = 0
     for path in paths:
-        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root)
+        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root).replace(os.sep, '/')
         try:
             bad, notes = check(path, driver)
         except Exception as exc:                      # noqa: BLE001 — report, keep going
