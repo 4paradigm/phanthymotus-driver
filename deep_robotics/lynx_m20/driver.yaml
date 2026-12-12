@@ -20,7 +20,6 @@ cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
   - { name: imu,                   type: sensor }
-  - { name: microphone, type: sensor }
   - { name: lidar,                 type: sensor }
   - { name: lidar_rear,            type: sensor }
   - { name: hard_estop,            type: sensor }
@@ -37,5 +36,6 @@ cards:
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
+  - { name: microphone, type: sensor }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }

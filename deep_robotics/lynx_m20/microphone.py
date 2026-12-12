@@ -16,6 +16,13 @@ class MicrophonePlugin:
         self.last_frame_at = None
         self.error = None
 
+    def prepare_core(self):
+        # Register a publisher lane before the isolated DDS bridge is started.
+        # No microphone capture or network device access happens here.
+        if self.cfg.get("enabled") is True and self.publisher is None:
+            from audio_msgs.msg import AudioChunk
+            self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 4)
+
     def get_tool(self):
         return tool("microphone", "sensor", "Optional configured ALSA microphone; capture starts only on explicit start.", action_schema({"start":([], "Start capture"),"stop":([], "Stop capture"),"info":([], "Capture status")},{}), topic_out=[{"topic":self.topic,"format":FORMAT,"message_type":MESSAGE_TYPE}])
 
@@ -91,3 +98,49 @@ class MicrophonePlugin:
             if action == "stop": return self.stop()
             if action in ("info","microphone"): return self._info()
         return None
+
+
+class HikvisionMicrophonePlugin(MicrophonePlugin):
+    """Existing microphone Card contract with the shared HIKMICRO backend."""
+
+    def __init__(self, nodes, namespace, cfg, audio):
+        super().__init__(nodes, namespace, cfg)
+        self.audio = audio
+
+    def get_tool(self):
+        result = super().get_tool()
+        result["description"] = "Opt-in HIKMICRO microphone; publishes Core PCM only after explicit capture start."
+        return result
+
+    def _info(self):
+        result = self.audio.info("rx")
+        return {**result, "capture_timestamp_trusted": False,
+                "last_error": self.error or result["last_error"],
+                "topic_out": self.get_tool()["topic_out"]}
+
+    def _open(self):
+        if self.cfg.get("enabled") is not True:
+            return {"state": "error", "error": "microphone disabled; explicit authorization required"}
+        if self._info()["state"] in ("starting", "running"):
+            return self._info()
+        self.error = None
+        try:
+            from audio_msgs.msg import AudioChunk
+            if self.publisher is None:
+                self.publisher = self.nodes.core.create_publisher(AudioChunk, self.topic, 4)
+            def publish(data):
+                msg = AudioChunk()
+                now = time.time_ns()
+                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(now, 1_000_000_000)
+                msg.format, msg.data = FORMAT, data
+                self.publisher.publish(msg)
+            self.audio.start("rx", publish)
+            return self._info()
+        except Exception as exc:
+            self.error = type(exc).__name__
+            return {**self._info(), "state": "error"}
+
+    def stop(self):
+        with self.lock:
+            result = self.audio.stop("rx")
+            return {**self._info(), "state": result["state"]}

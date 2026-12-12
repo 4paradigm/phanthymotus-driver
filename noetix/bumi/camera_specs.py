@@ -204,7 +204,184 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     }
 
 
-def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> list:
+# Measured camera-to-body transform (10 deg downward pitch, 0.9 m height above
+# the ground-projected base_link origin), translation in metres and rotation in
+# xyzw. Optical +Z maps to [cos(10 deg), 0, -sin(10 deg)].
+DEFAULT_CAMERA_TO_BODY = {
+    "translation": [0.0, 0.0, 0.9],
+    "quaternion": [-0.54167522, 0.54167522, -0.454519478, 0.454519478],
+}
+
+
+def _convert_frame(frame, clock_map, received_ns: int) -> int:
+    """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns."""
+    source_ms = float(frame.get_timestamp())
+    domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+    return clock_map.convert(source_ms, domain, received_ns)
+
+
+def map_frame_stamp_ns(frame, clock_map, received_ns: int) -> int | None:
+    """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns.
+
+    Reuses `visual_odometry_contract.ClockMap` so the public `camera`/`depth`
+    topics honestly satisfy `timestamp_semantics: "source_capture_mapped"`.
+    Returns `None` if the frame's source timestamp or domain is invalid,
+    duplicated, out of order, or drifted (never resets the offset to relabel
+    an offending frame with arrival time).
+
+    A loop publishing frames wants `CaptureClock` instead: a bare `ClockMap`
+    never recovers from a fault that invalidates the mapping itself.
+    """
+    try:
+        return _convert_frame(frame, clock_map, received_ns)
+    except Exception:
+        return None
+
+
+class CaptureClock:
+    """One stream's `ClockMap`, with the recovery and accounting a loop needs.
+
+    `ClockMap` keeps its domain and offset after a failed conversion, which is
+    right for one bad frame and wrong for a fault that invalidates the mapping:
+    a timestamp domain that changes (librealsense falls back to `system_time`
+    when frame metadata is unavailable, and a USB re-enumeration restarts the
+    device clock) or a hardware-clock offset that has drifted past the
+    transport window makes **every later frame** fail the same way. Dropping
+    those frames silently left the public `camera`/`depth` topics dead for good
+    while the capture loop still counted frames at full rate and `info()` still
+    said `running` -- no publisher, no error, nothing in any log.
+
+    `visual_inputs.py` already handles this for the odometry branch by building
+    a fresh `ClockMap` and rotating its epoch. This does the same for the public
+    streams, but only after `_MAX_CONSECUTIVE_DROPS` frames in a row, so a
+    single late frame is dropped (and not used to re-estimate the offset, which
+    would bake its transport delay into every stamp afterwards).
+    """
+
+    #: Faults that invalidate the mapping, not just the frame that hit them.
+    _MAPPING_FAULTS = ("domain changed", "clock reset", "drift", "transport delay")
+    #: ~1/3 s at 30 Hz: long enough that one jittered frame never re-anchors.
+    _MAX_CONSECUTIVE_DROPS = 10
+
+    def __init__(self, name: str):
+        from visual_odometry_contract import ClockMap
+
+        self._new_map = ClockMap
+        self.name = name
+        self._map = ClockMap()
+        self.dropped = 0
+        self.consecutive = 0
+        self.re_anchors = 0
+        self.last_reason: str | None = None
+
+    @property
+    def offset(self):
+        return self._map.offset
+
+    def adopt_offset(self, other: "CaptureClock") -> None:
+        """Anchor this stream on another's offset, as `visual_inputs` does.
+
+        Both streams come out of one frameset, so anchoring each on its own
+        first frame would erase their real relative skew and replace it with a
+        constant bias between the two published topics.
+        """
+        if self._map.offset is None and other.offset is not None:
+            self._map.offset = other.offset
+
+    def map(self, frame, received_ns: int):
+        """Return `(stamp_ns, None)`, or `(None, reason)` for a dropped frame."""
+        try:
+            stamp_ns = _convert_frame(frame, self._map, received_ns)
+        except Exception as exc:                              # noqa: BLE001
+            reason = " ".join(str(exc).split())[:200]
+            self.dropped += 1
+            self.consecutive += 1
+            self.last_reason = reason
+            if (self.consecutive >= self._MAX_CONSECUTIVE_DROPS
+                    and any(fault in reason for fault in self._MAPPING_FAULTS)):
+                self._map = self._new_map()
+                self.re_anchors += 1
+                self.consecutive = 0
+            return None, reason
+        self.consecutive = 0
+        return stamp_ns, None
+
+
+def _rigid_matrix_from_pose(pose: dict) -> list[list[float]] | None:
+    """Convert {translation: [x,y,z], quaternion: [x,y,z,w]} into a rigid 4x4."""
+    if not isinstance(pose, dict):
+        return None
+    t = pose.get("translation")
+    q = pose.get("quaternion")
+    if (not isinstance(t, (list, tuple)) or len(t) != 3
+            or not isinstance(q, (list, tuple)) or len(q) != 4):
+        return None
+    try:
+        tx, ty, tz = (float(v) for v in t)
+        qx, qy, qz, qw = (float(v) for v in q)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (tx, ty, tz, qx, qy, qz, qw)):
+        return None
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isclose(norm, 1.0, rel_tol=0.0, abs_tol=1e-4):
+        return None
+    x, y, z, w = qx / norm, qy / norm, qz / norm, qw / norm
+    return [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), tx],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), ty],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def build_static_body_mount(
+    namespace: str,
+    mount_config: dict | None = None,
+    *,
+    body_frame: str = "base_link",
+    epoch: str = "configured_mount_v1",
+) -> dict | None:
+    """Build a static `motus.camera_mount/1` declaration for Navi 3D projection."""
+    ns = (namespace or "").strip("/")
+    if not ns:
+        return None
+    pose = DEFAULT_CAMERA_TO_BODY if mount_config is None else mount_config
+    matrix = _rigid_matrix_from_pose(pose)
+    if matrix is None:
+        return None
+    mount = {
+        "schema": "motus.camera_mount/1",
+        "topic": f"/{ns}/camera/body_mount",
+        "parent_frame": body_frame,
+        "child_frame": f"{ns}_rgb_optical",
+        "mode": "static",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "source": "configured_mount",
+        "version": "configured_mount_v1",
+        "epoch": epoch,
+        "status": "available",
+        "reason": None,
+        "accuracy_validated": False,
+        "matrix": matrix,
+    }
+    if body_frame == "base_link":
+        mount["origin"] = "ground_projected"
+    return mount
+
+
+def declare(
+    tool_name: str,
+    topic: str,
+    fmt: str,
+    intrinsics: dict = None,
+    *,
+    namespace: str | None = None,
+    mount_config: dict | None = None,
+    body_frame: str = "base_link",
+    epoch: str | None = None,
+) -> list:
     """This port's optics, for the camera tool's `info()`.
 
     A declaration, not runtime state — answerable whether or not the camera is
@@ -226,13 +403,34 @@ def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> li
         "half_fov_v_rad": spec.get("half_fov_v_rad"),
         "source": spec.get("source", "unknown"),
         "measured_on": spec.get("measured_on", ""),
-        "vendor": spec.get("vendor"),
+        "vendor": dict(spec.get("vendor") or {}),
     }
     stream = (intrinsics or {}).get(_STREAM_OF_TOOL.get(tool_name, ""))
     if isinstance(stream, dict):
         runtime = _from_intrinsics(spec, stream)
         if runtime:
             fields.update(runtime)
+
+    ns = (namespace or "").strip("/")
+    if ns:
+        mount = build_static_body_mount(
+            ns, mount_config, body_frame=body_frame,
+            epoch=epoch or "configured_mount_v1",
+        )
+        vendor = dict(fields.get("vendor") or {})
+        vendor.update(
+            frame_id=f"{ns}_rgb_optical",
+            clock_id="host_realtime",
+            timestamp_semantics="source_capture_mapped",
+            clock_reference={
+                "domain_id": ns,
+                "clock_id": "host_realtime",
+                "timestamp_basis": "host_realtime",
+            },
+        )
+        if mount is not None:
+            vendor["body_mount"] = mount
+        fields["vendor"] = vendor
 
     return [build(topic=topic, format=fmt, id=spec["id"],
                   pipeline=spec.get("pipeline") or [spec["id"]], **fields)]

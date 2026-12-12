@@ -44,4 +44,14 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## Optional microphone
 
-Uses the existing Core audio/pcm-16k contract (audio_msgs/AudioChunk, 16 kHz mono S16_LE) with an explicitly configured local ALSA device. No audio is started at bundle boot. No device is assumed, no mixer or host settings are changed, and no audio is saved by the driver. Enable only after verifying the actual hardware, host access and permissions. Start explicitly to capture and publish PCM; stop releases capture. The timestamps are driver reception times, not trusted hardware acquisition timestamps. Offline tests are not physical audio verification.
+Uses the existing Core audio/pcm-16k (AudioChunk, mono S16_LE, 16 kHz).
+ALSA remains the default, and this card is disabled until explicitly enabled.
+For verified M20 Pro HIKMICRO deployments, choose audio.backend=hikvision with
+the approved isolated network, exclusive device audio access and a read-only
+credential mount at /run/secrets/m20_hikvision.json. Use the existing CONFIG_PATH
+deployment mechanism with the complete configuration, including model_variant:
+pro. For HTTP, explicitly set allow_http=true; HTTPS verification stays enabled.
+Never put credential values in Git. Audio starts only after an explicit MCP
+start action; stop releases the direction and closes/restores the last session.
+The other audio card is delivered separately and uses the same shared backend.
+Local tests do not establish production image or physical audio acceptance.
