@@ -63,7 +63,7 @@ class CardTest(unittest.TestCase):
         self.assertEqual("error",result[0]["state"])
     def test_actuator_registration(self):
         self.assertEqual("actuator",build(None,"test",{}).get_tool()["type"])
-        self.assertIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
     def test_default_and_invalid_no_writes(self):
         client=Mock()
         p=PTZControl({},client)

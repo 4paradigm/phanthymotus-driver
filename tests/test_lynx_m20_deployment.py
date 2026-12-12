@@ -71,6 +71,30 @@ class DeploymentTest(unittest.TestCase):
                 entry.main()
             run.assert_not_called()
 
+    def test_bridge_mode_does_not_create_parent_core_participant(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), patch.object(entry, "configure_body_dds") as body, patch.object(entry, "run_driver") as run:
+            profile = Path(directory) / "core.xml"
+            profile.write_text("<dds/>")
+            os.environ["M20_CORE_FASTDDS_PROFILE"] = str(profile)
+            entry.main()
+            body.assert_called_once()
+            self.assertIsNone(run.call_args.kwargs["core_domain_override"])
+
+    def test_runtime_override_omits_parent_core_participant(self):
+        from common import vendor_runtime as runtime
+        config = {"mcp_port": 15716, "ros": {"robot_domain_id": 0, "core_domain_id": 42}}
+        with patch.object(runtime, "load_config", return_value=config), \
+             patch.object(runtime, "resolve_namespace", return_value="test"), \
+             patch.object(runtime, "configure_cyclonedds", return_value="eth0"), \
+             patch.object(runtime, "DualDomainROS2") as ros, \
+             patch.object(runtime, "DriverBundle"), \
+             patch.object(runtime, "start_registration"), \
+             patch.object(runtime, "ThreadingHTTPServer"), \
+             patch.object(runtime, "make_handler"), \
+             patch.object(runtime.signal, "signal"):
+            runtime.run_driver(__file__, "test", "test", lambda *_: [], core_domain_override=None)
+        ros.assert_called_once_with(0, None)
+
     def test_bridge_starts_before_bundle_registration(self):
         from device import build_plugins
         from types import SimpleNamespace
