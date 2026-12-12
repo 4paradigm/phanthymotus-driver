@@ -8,6 +8,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import queue
+import ssl
 import struct
 import threading
 import time
@@ -22,12 +23,17 @@ class DeviceTLSAdapter(HTTPAdapter):
 
     def __init__(self, server_name):
         self.server_name = server_name
+        self.device_context = ssl.create_default_context()
+        # This verified device uses a CN-only certificate. urllib3 otherwise
+        # refuses commonName fallback even when an explicit CN is supplied.
+        self.device_context.hostname_checks_common_name = True
         super().__init__()
 
     def build_connection_pool_key_attributes(self, request, verify, cert=None):
         host, options = super().build_connection_pool_key_attributes(request, verify, cert)
         options["server_hostname"] = self.server_name
         options["assert_hostname"] = self.server_name
+        options["ssl_context"] = self.device_context
         return host, options
 
 from audio_common import FRAME_BYTES

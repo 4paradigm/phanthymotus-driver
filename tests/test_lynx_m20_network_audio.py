@@ -207,6 +207,9 @@ class TransportTests(unittest.TestCase):
         _,options=adapter.build_connection_pool_key_attributes(request,session.verify)
         self.assertEqual(cfg["tls_server_name"],options["server_hostname"])
         self.assertEqual(cfg["tls_server_name"],options["assert_hostname"])
+        import ssl
+        self.assertTrue(options["ssl_context"].hostname_checks_common_name)
+        self.assertEqual(ssl.CERT_REQUIRED,options["ssl_context"].verify_mode)
         session.close()
     def test_streamed_put_contract_and_requested_stop(self):
         import threading, requests
