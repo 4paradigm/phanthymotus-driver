@@ -23,12 +23,14 @@ def parse_status(raw):
 
 
 class PTZState:
+    PREFIX = "ptz_state"
+
     def __init__(self, cfg, client=None):
         self.cfg, self.client = cfg, client or Client(cfg)
         self.lock = threading.Lock()
 
     def get_tool(self):
-        return tool("ptz_state", "sensor", "Read-only PTZ feedback; raw angles/zoom until verified",
+        return tool(self.PREFIX, "sensor", "Read-only PTZ feedback; raw angles/zoom until verified",
                     action_schema({"query":([], "Read current position")}, {}))
 
     def start(self): pass
@@ -37,10 +39,12 @@ class PTZState:
     def dispatch(self, action, args):
         if action == "stop":
             return self.stop()
-        if action not in ("start","info","query","ptz_state"):
+        if action not in ("start","info","query",self.PREFIX):
             return None
         if self.cfg.get("enabled") is not True:
             return {"state":"error","data_status":"unavailable","error":"disabled"}
+        if action == "start":
+            return {"state":"running"}
         with self.lock:
             try:
                 ch = positive_id(self.cfg.get("channel_id"))

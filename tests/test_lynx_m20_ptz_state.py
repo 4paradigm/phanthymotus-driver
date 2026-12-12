@@ -15,8 +15,11 @@ class StateTest(unittest.TestCase):
     def test_query_read_only(self):
         c=Mock();c.request.return_value=RAW
         p=PTZState({"enabled":True,"channel_id":1},c)
+        self.assertEqual("ptz_state",p.PREFIX)
         self.assertEqual("sensor",p.get_tool()["type"])
         self.assertEqual("ptz_state",p.get_tool()["name"])
+        self.assertEqual("running",p.dispatch("start",{})["state"])
+        c.request.assert_not_called()
         self.assertEqual("fresh",p.dispatch("query",{})["data_status"])
         c.request.assert_called_once_with("/ISAPI/PTZCtrl/channels/1/status")
         c.request.side_effect=OSError()
