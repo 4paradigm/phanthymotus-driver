@@ -2007,10 +2007,20 @@ class A3Nodes:
             self._AudioPlayback, "/audiohal/audio/playback", 10)
 
         def callback(msg):
+            # AudioPlayback carries `info` (AudioInfo) and `data` (AudioData, whose
+            # own `data` is the uint8[]), not a bare byte array: assigning the
+            # chunk's bytes to `out.data` raised "The 'data' field must be a sub
+            # message of type 'AudioData'" on every chunk and nothing played. The
+            # input is the Core audio contract, mono 16 kHz S16LE; the format
+            # strings are the vendor's own (AudioInfo.msg: "S16LE", "pcm").
             out = self._AudioPlayback()
             if hasattr(out, "stamps") and hasattr(msg, "header"):
                 out.stamps = msg.header.stamp
-            out.data = msg.data
+            out.info.channels = 1
+            out.info.sample_rate = 16000
+            out.info.sample_format = "S16LE"
+            out.info.coding_format = "pcm"
+            out.data.data = array("B", bytes(msg.data))
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
             self.speaker_pub.publish(out)
