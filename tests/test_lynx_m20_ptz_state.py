@@ -1,4 +1,4 @@
-import sys,unittest,ssl
+import sys,unittest,ssl,threading
 from pathlib import Path
 from unittest.mock import Mock, patch
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
@@ -7,6 +7,52 @@ from ptz_state import build,parse_status,PTZState
 from hikvision_client import Client
 RAW=b"<PTZStatus><AbsoluteHigh><azimuth>30</azimuth><elevation>4</elevation><absoluteZoom>10</absoluteZoom></AbsoluteHigh></PTZStatus>"
 class StateTest(unittest.TestCase):
+    def setUp(self):
+        publisher=patch("optional_query.json_publisher",return_value=lambda sample:None)
+        publisher.start()
+        self.addCleanup(publisher.stop)
+
+    def test_stream_lifecycle_has_topic_and_clears_failed_sample(self):
+        from common.vendor_runtime import DriverBundle
+        samples=[]
+        received=threading.Event()
+        def publish(sample):
+            samples.append(sample)
+            received.set()
+        client=Mock();client.request.return_value=RAW
+        with patch("optional_query.json_publisher",return_value=publish):
+            card=build(None,"test",{"enabled":True,"channel_id":1,"frequency_hz":10})
+        card.client=client
+        bundle=DriverBundle([card])
+        self.addCleanup(bundle.stop_all)
+        bundle.start_all()
+        self.assertFalse(received.wait(.05))
+        client.request.assert_not_called()
+        self.assertEqual([{"topic":"/test/lynx_m20/ptz_state","format":"data/json"}],card.get_tool()["topic_out"])
+        self.assertEqual("running",card.dispatch("start",{})["state"])
+        self.assertTrue(received.wait(1))
+        self.assertEqual("fresh",samples[-1]["data_status"])
+        self.assertEqual(30,samples[-1]["raw_azimuth"])
+        self.assertIsNone(samples[-1]["pan_deg"])
+        client.request.side_effect=OSError("source disconnected")
+        received.clear()
+        self.assertTrue(received.wait(1))
+        self.assertEqual("unavailable",samples[-1]["data_status"])
+        self.assertIsNone(samples[-1]["raw_azimuth"])
+        self.assertIsNone(samples[-1]["raw_status"])
+        self.assertEqual("idle",card.dispatch("stop",{})["state"])
+        before=len(samples)
+        received.clear()
+        self.assertFalse(received.wait(.2))
+        self.assertEqual(before,len(samples))
+        client.request.side_effect=None
+        self.assertEqual("fresh",card.dispatch("query",{})["data_status"])
+        self.assertEqual("running",card.dispatch("start",{})["state"])
+        self.assertTrue(received.wait(1))
+        self.assertTrue(card.dispatch("info",{})["running"])
+        self.assertTrue(all(call.args==("/ISAPI/PTZCtrl/channels/1/status",) and not call.kwargs
+                            for call in client.request.call_args_list))
+
     def test_raw_only(self):
         s=parse_status(RAW)
         self.assertEqual({"azimuth":30.,"elevation":4.,"absoluteZoom":10.},s["raw_status"])
@@ -18,8 +64,6 @@ class StateTest(unittest.TestCase):
         self.assertEqual("ptz_state",p.PREFIX)
         self.assertEqual("sensor",p.get_tool()["type"])
         self.assertEqual("ptz_state",p.get_tool()["name"])
-        self.assertEqual("running",p.dispatch("start",{})["state"])
-        c.request.assert_not_called()
         self.assertEqual("fresh",p.dispatch("query",{})["data_status"])
         c.request.assert_called_once_with("/ISAPI/PTZCtrl/channels/1/status")
         c.request.side_effect=OSError()

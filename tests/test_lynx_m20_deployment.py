@@ -125,6 +125,29 @@ class DeploymentTest(unittest.TestCase):
                               call.create_publisher(msg.String, "/test/lynx_m20/network_status", 10),
                               call.start()], bridge.method_calls)
 
+    def test_ptz_status_topic_prepared_without_boot_sampling(self):
+        from device import build_plugins
+        from types import SimpleNamespace, ModuleType
+        from unittest.mock import call
+        std=ModuleType("std_msgs")
+        msg=ModuleType("std_msgs.msg")
+        msg.String=type("String",(),{"data":""})
+        std.msg=msg
+        bridge=Mock()
+        nodes=SimpleNamespace(is_pro=True,streams={},rtsp_streams={},
+            motion_event_topic="/test/events",core_bridge=bridge,core=bridge)
+        config={"model_variant":"pro","host_health":{"enabled":False},
+                "network_status":{"enabled":False},"ptz_state":{"enabled":True,"channel_id":1}}
+        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}), \
+             patch.dict(os.environ,{},clear=True),patch("device.M20Nodes",return_value=nodes), \
+             patch("hikvision_client.Client.request") as get:
+            plugins=build_plugins(config,"test",None)
+            card=next(plugin for plugin in plugins if getattr(plugin,"PREFIX",None)=="ptz_state")
+            card.start()
+        self.assertEqual([call.create_publisher(msg.String,"/test/lynx_m20/ptz_state",10),
+                          call.start()],bridge.method_calls)
+        get.assert_not_called()
+
     def test_child_uses_core_profile_and_preserves_publisher_qos(self):
         from domain_bridge import _publish_core
         from queue import Queue

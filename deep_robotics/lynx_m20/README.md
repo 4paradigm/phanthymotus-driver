@@ -51,7 +51,9 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 
 ## 云台状态（ptz_state）
 
-独立只读 Sensor；按需 GET `/ISAPI/PTZCtrl/channels/{id}/status`，返回原始位置与接收时间，不复用过期值。当前只读 channel 1 已在真机验证；角度尺度、光学倍率、运动状态和预置位仍未知，标准字段保持 null。失败标 unavailable，不发送 PUT。Card 默认禁用；启用前必须通过公司批准的只读挂载提供设备认证文件与证书。客户端连接设备 IP，以设备证书 CN 验证 TLS 身份，保留证书链及主机名校验。
+独立只读 Sensor；`query` 按需 GET `/ISAPI/PTZCtrl/channels/{id}/status`，`start` 默认每秒采样并发布 `/{namespace}/lynx_m20/ptz_state`（`data/json`）。`stop` 停止发布，`info` 返回流状态与最新样本；Driver 初始化不自动采样，重复 start 不创建第二个线程，停止后仍可 query 和重启。数据流复用 host_health/network_status 的 optional_query 生命周期与 DDS 发布通道，publisher 在 CoreBridge 启动前注册。
+
+查询保留原始 `raw_status` 及 `received_at_ms`；连续流另外输出便于现有 Canvas 显示的 `raw_azimuth`、`raw_elevation`、`raw_absolute_zoom`，均为设备原始单位。原始0/0/10不能用来推断度数、真实倍率或运动状态。当前只读 channel 1 已在真机验证；角度尺度、光学倍率、运动状态和预置位仍未知，相应标准字段保持 null。失败帧标记 unavailable 并清空原始/换算字段，不把上次成功值保留为新鲜数据。Card不发送PUT；HTTPS保持设备证书/CN验证。启用及认证挂载沿用下方部署机制。
 
 ## network_status
 
