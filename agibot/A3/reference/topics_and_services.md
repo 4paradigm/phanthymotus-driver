@@ -12,7 +12,7 @@ and noetix/bumi: `lidar_cloud` (g1), `battery`/`estop` (tianyi2.0/q5_bundle),
 `loco` (noetix/bumi 腿式同款 — 轮式底盘卡才叫 base_drive/chassis_raw，A3 是
 双足人形), `arm_control`/`hand_control`/`head_control`/
 `waist_control` (tianyi2.0/q5_bundle style). The `resource_list` card is
-dissolved into `list` actions on the play cards; `arm_compliance` is absorbed
+dissolved into `list` actions on the cards for each resource type; `arm_compliance` is absorbed
 by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
 events, no raw mic stream — useless without audio access).
 
@@ -103,9 +103,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | AgentControlService@HDU:59301 | SetVoiceEnable / GetVoiceEnable | `interaction` | |
 | AgentControlService@HDU:59301 | SetAgentPropertiesRequest | `interaction` (`mode_*`) | properties `{"2": "normal"\|"only_voice"}` — needs reboot |
 | HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 2026-12-02 实测：在 56666（与音量同一端口），59301 返回 404；0=internal, 1=external |
-| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
-| HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
+| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores at most the configured limit (hard maximum 70). |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | Each card queries its resource type. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
