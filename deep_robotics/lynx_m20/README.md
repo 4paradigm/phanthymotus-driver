@@ -45,3 +45,5 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 云台状态（ptz_state）
 
 独立只读 Sensor；按需 GET /ISAPI/PTZCtrl/channels/{id}/status，返回实际原始位置与接收时间；每次重新查询，不复用过期值。角度尺度、光学倍率、运动状态、预置位尚未验证，标准字段 null，失败标 unavailable。无任何 PUT，默认禁用；与 ptz 共用 hikvision_client.py，状态卡不占控制权。
+
+启用前需将设备专属自签名 HTTPS 证书只读挂载到 `/run/secrets/m20_hikvision_device_cert.pem`，并按公司 Secret 流程挂载认证文件。客户端连接设备 IP，并以证书 CN 验证 TLS 身份；保持证书链与主机名校验。当前证书 SHA-256 指纹与设备身份核对记录保存在本地项目 evidence 中。默认保持 `ptz_state.enabled: false`，明确选定 PTZ channel 后再启用。

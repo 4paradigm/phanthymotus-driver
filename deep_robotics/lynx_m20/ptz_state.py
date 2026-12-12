@@ -15,8 +15,8 @@ def parse_status(raw):
             if name in values:
                 raise ValueError("duplicate PTZ status field")
             values[name] = float(n.text)
-    if not values or not all(math.isfinite(v) for v in values.values()):
-        raise ValueError("no finite PTZ fields")
+    if set(values) != {"azimuth", "elevation", "absoluteZoom"} or not all(math.isfinite(v) for v in values.values()):
+        raise ValueError("incomplete or non-finite PTZ status")
     return {"raw_status": values, "pan_deg": None, "tilt_deg": None,
             "zoom_ratio": None, "moving": None, "preset_id": None,
             "units_verified": False, "source": "ISAPI PTZStatus"}
