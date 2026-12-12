@@ -35,4 +35,5 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: host_health, type: sensor }
+  - { name: network_status, type: sensor }
   - { name: ptz_state, type: sensor }

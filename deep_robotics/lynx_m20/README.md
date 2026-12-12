@@ -52,3 +52,7 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 ## 云台状态（ptz_state）
 
 独立只读 Sensor；按需 GET `/ISAPI/PTZCtrl/channels/{id}/status`，返回原始位置与接收时间，不复用过期值。当前只读 channel 1 已在真机验证；角度尺度、光学倍率、运动状态和预置位仍未知，标准字段保持 null。失败标 unavailable，不发送 PUT。Card 默认禁用；启用前必须通过公司批准的只读挂载提供设备认证文件与证书。客户端连接设备 IP，以设备证书 CN 验证 TLS 身份，保留证书链及主机名校验。
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。

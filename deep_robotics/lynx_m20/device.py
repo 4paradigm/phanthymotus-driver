@@ -573,6 +573,10 @@ def build_plugins(config, namespace, ros2):
     if host_health_cfg["enabled"] is True:
         from host_health import build as build_host_health
         plugins.append(build_host_health(nodes, namespace, host_health_cfg))
+    network_cfg = {"enabled": True, **config.get("network_status", {})}
+    if network_cfg["enabled"] is True:
+        from network_status import build as build_network_status
+        plugins.append(build_network_status(nodes, namespace, network_cfg))
     if config.get("ptz_state", {}).get("enabled") is True:
         from ptz_state import build as build_ptz_state
         plugins.append(build_ptz_state(nodes, namespace, config["ptz_state"]))
