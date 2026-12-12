@@ -34,10 +34,36 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 型号边界
 
-默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+部署环境变量 `M20_MODEL_VARIANT` 优先于 YAML 的 `model_variant`；公共镜像保留 `standard` 默认值。M20 Pro 真机部署应明确设置 `M20_MODEL_VARIANT=pro`，使里程计、导航及设备注册名称与实际型号一致。非法型号值会在硬件节点初始化前报错，不静默降级。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+机器人已到位。2026-12-11 在 M20 Pro GOS 对 `host_health` 候选代码完成隔离式只读真机验证：真实 procfs/sysfs/rootfs 指标、临时 MCP query/start/stop/restart，以及 Core 跨容器 DDS 数据流通过；共收到 7 帧，停止期间 0 帧。该测试未切换正式镜像，生产 MCP 当前仍未注册本轮候选 `host_health`；官方镜像、生产 MCP 与 Dashboard/Canvas 验收仍待完成。其他 Fast DDS 状态机、速度方向、选配件、充电及 Pro 导航仍需各自独立真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## host_health
+
+Registered by default, including when an older configuration omits the `host_health` section. Set `host_health.enabled: false` to disable the card explicitly. Use the `query` action to read current metrics.
+
+Read Linux procfs CPU delta, memory, thermal zones, root filesystem capacity and raw fan PWM on demand and in the periodic data stream. `pwm_raw` is read only from the container-visible `/sys/class/hwmon`; only the single `pwmfan` device's `pwm1` (0–255) is accepted. The GOS Driver container exposes `/sys` as a read-only sysfs mount; the Card never writes PWM or fan-control attributes. Missing, invalid or ambiguous values are null. It is not RPM, and no fan control is exposed. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.
+The live DDS stream intentionally uses a compact flat view for the existing Canvas renderer: `cpu_usage_pct`, `mem_used_pct`, `mem_used_gib`, `mem_total_gib`, `disk_used_pct`, `disk_used_gib`, `disk_total_gib`, `max_temp_c`, `soc_temp_c`, `gpu_temp_c`, `npu_temp_c`, and `pwm_raw` (not RPM). Memory/disk capacities use GiB (2^30 bytes). Temperatures are measured zones, not inferred CPU readings. Missing measurements are null, including error samples, and AOS/NOS remain unknown. MCP `query` and `info` preserve the original full-precision raw schema (byte counts and all thermal zones). The stream keeps its topic, data/json format, and lifecycle but changes its payload from nested raw diagnostics to flat display fields. Consumers needing the raw diagnostics should use MCP. No Core/front-end changes.
+
+## 云台状态（ptz_state）
+
+独立只读 Sensor；`query` 按需 GET `/ISAPI/PTZCtrl/channels/{id}/status`，`start` 默认每秒采样并发布 `/{namespace}/lynx_m20/ptz_state`（`data/json`）。`stop` 停止发布，`info` 返回流状态与最新样本；Driver 初始化不自动采样，重复 start 不创建第二个线程，停止后仍可 query 和重启。数据流复用 host_health/network_status 的 optional_query 生命周期与 DDS 发布通道，publisher 在 CoreBridge 启动前注册。
+
+查询保留原始 `raw_status` 及 `received_at_ms`；连续流另外输出便于现有 Canvas 显示的 `raw_azimuth`、`raw_elevation`、`raw_absolute_zoom`，均为设备原始单位。原始0/0/10不能用来推断度数、真实倍率或运动状态。当前只读 channel 1 已在真机验证；角度尺度、光学倍率、运动状态和预置位仍未知，相应标准字段保持 null。失败帧标记 unavailable 并清空原始/换算字段，不把上次成功值保留为新鲜数据。Card不发送PUT；HTTPS保持设备证书/CN验证。启用及认证挂载沿用下方部署机制。
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
+
+
+## HIKMICRO deployment
+
+The image ships one supported service fragment, `/deploy/service.yml`. The company deployment path wraps/merges this single-service mapping into its Compose services. All three optional read-only HIKMICRO mounts and the config environment selector are declared in that same fragment; no additional override file is required or automatically loaded. Long-form binds use `create_host_path: false` so missing host files fail instead of creating directories.
+
+The project's `tools/remote-container-manager/start.cmd` switches a Bot-built version, loads the exact image configuration, reuses the enrolled local device credentials over the authenticated SSH stdin, verifies the pinned device certificate/CN, and prepares restricted per-image read-only files automatically. It enables the image's read-only PTZ status Card and retains Pro and DDS 0/42. No credential values belong in Git, PR text or process arguments. The switch does not start PTZ motion.
+
+For direct company Compose/Dashboard deployment, supply approved existing absolute host paths through `M20_HIKVISION_CREDENTIAL_FILE`, `M20_HIKVISION_CA_FILE` and `M20_HIKVISION_CONFIG_FILE`, and set `M20_HIKVISION_CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` to use that complete Pro configuration. With variables unset, read-only /dev/null placeholders retain the packaged disabled config. Do not hand-edit company-generated Compose files. Bridge mode keeps Core domain 42 exclusively in its loopback-profiled child process.

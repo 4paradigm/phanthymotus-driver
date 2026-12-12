@@ -27,3 +27,21 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+host_health:
+  enabled: true
+  frequency_hz: 1
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false
+ptz_state:
+  enabled: false
+  frequency_hz: 1
+  host: "10.21.31.64"
+  scheme: https
+  tls_server_name: "f74c63dd8978f53f1d0e7766cc6c7a5d"
+  allow_plain_http: false
+  credential_file: /run/secrets/m20_hikvision.json
+  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
+  channel_id: 1
