@@ -90,6 +90,7 @@ class HikvisionTransport:
         self.original = None
         self.control = None
         self.opened = False
+        self.cleanup_failures = []
 
     def _session(self):
         import requests
@@ -186,15 +187,25 @@ class HikvisionTransport:
         """Do not discard the original configuration unless readback confirms it."""
         if self.control is None:
             return
+        failures = []
         if self.opened:
-            self._xml("PUT", CHANNEL + "/close", b"")
-            self.opened = False
+            try:
+                self._xml("PUT", CHANNEL + "/close", b"")
+                self.opened = False
+            except Exception:
+                failures.append("close")
         if self.original is not None:
-            self._xml("PUT", CHANNEL, self.original)
-            _, current = self._xml("GET", CHANNEL)
-            if _fields(current) != _fields(ET.fromstring(self.original)):
-                raise OSError("audio configuration restoration not verified")
-            self.original = None
+            try:
+                self._xml("PUT", CHANNEL, self.original)
+                _, current = self._xml("GET", CHANNEL)
+                if _fields(current) != _fields(ET.fromstring(self.original)):
+                    raise OSError("audio configuration restoration not verified")
+                self.original = None
+            except Exception:
+                failures.append("restore")
+        self.cleanup_failures = failures
+        if failures:
+            raise OSError("audio cleanup unconfirmed: " + ", ".join(failures))
         self.control.close()
         self.control = None
 
@@ -266,7 +277,8 @@ class AudioSession:
     def info(self, direction):
         with self._lock:
             return {**self._stats[direction], "backend": "hikvision",
-                    "session_open": self._open, "session_error": self._cleanup_error}
+                    "session_open": self._open, "session_error": self._cleanup_error,
+                    "cleanup_failures": list(getattr(self.transport, "cleanup_failures", []))}
 
     def _close_if_idle(self):
         if self._workers or not self._open:

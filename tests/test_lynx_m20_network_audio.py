@@ -65,6 +65,41 @@ class NetworkAudioTests(unittest.TestCase):
 
 
 class FailureTests(unittest.TestCase):
+    def test_device_close_failure_still_restores_original_configuration(self):
+        import xml.etree.ElementTree as ET
+        from hikvision_audio import HikvisionTransport, CHANNEL
+        raw=b"<TwoWayAudioChannel><audioInputType>LineIn</audioInputType></TwoWayAudioChannel>"
+        transport=HikvisionTransport({})
+        transport.control=Mock()
+        transport.opened=True
+        transport.original=raw
+        def xml(method,path,data=None):
+            if path.endswith("/close"):
+                raise OSError("private close detail")
+            return raw,ET.fromstring(raw)
+        transport._xml=Mock(side_effect=xml)
+        with self.assertRaises(OSError):
+            transport.close()
+        self.assertIsNone(transport.original)
+        self.assertTrue(transport.opened)
+        self.assertTrue(any(call.args[:2]==("PUT",CHANNEL) for call in transport._xml.call_args_list))
+        transport._xml.side_effect=lambda *args: (raw,ET.fromstring(raw))
+        transport.close()
+        self.assertIsNone(transport.control)
+
+    def test_device_cleanup_retains_both_failures_without_private_details(self):
+        from hikvision_audio import HikvisionTransport
+        transport=HikvisionTransport({})
+        transport.control=Mock()
+        transport.opened=True
+        transport.original=b"<TwoWayAudioChannel/>"
+        transport._xml=Mock(side_effect=OSError("private"))
+        with self.assertRaisesRegex(OSError,"close.*restore") as error:
+            transport.close()
+        self.assertNotIn("private",str(error.exception))
+        self.assertEqual(["close","restore"],transport.cleanup_failures)
+        self.assertIsNotNone(transport.original)
+        self.assertTrue(transport.opened)
     def test_cleanup_failure_blocks_next_start(self):
         t=FakeTransport()
         t.close=Mock(side_effect=OSError("restore failed"))
