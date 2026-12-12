@@ -27,3 +27,8 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false
