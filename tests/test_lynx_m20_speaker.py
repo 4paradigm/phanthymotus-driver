@@ -70,7 +70,7 @@ class AudioFlowTests(unittest.TestCase):
         p.stdin=io.BytesIO();p.stdout=None;p.poll.return_value=None
         card=SpeakerPlugin(nodes,{"enabled":True,"device":"default"})
         with patch.dict(sys.modules,modules()),patch("speaker.subprocess.Popen",return_value=p) as spawn:
-            self.assertEqual("running",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
+            self.assertEqual("ready",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
             callback=nodes.core.create_subscription.call_args.args[2]
             good=Chunk();good.data=b"\x02\x00"*320
             bad=Chunk();bad.data=b"\x01"
@@ -78,7 +78,7 @@ class AudioFlowTests(unittest.TestCase):
             self.assertTrue(wait_for(lambda:card.frames==1))
             self.assertEqual(good.data,p.stdin.getvalue())
             self.assertEqual(1,card.dropped)
-            self.assertEqual("running",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
+            self.assertEqual("ready",card.dispatch("start",{"input_topic":"/test/pcm"})["state"])
             self.assertEqual("idle",card.dispatch("stop",{})["state"])
             nodes.core.destroy_subscription.assert_called_once()
             spawn.assert_called_once()

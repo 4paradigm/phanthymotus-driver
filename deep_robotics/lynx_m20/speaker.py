@@ -99,7 +99,11 @@ class SpeakerPlugin:
 
     def dispatch(self, action, args):
         with self.lock:
-            if action == "start": return self._open(args.get("input_topic"))
+            if action == "start":
+                result = self._open(args.get("input_topic"))
+                if result.get("state") in ("starting", "running"):
+                    return {**result, "playback_state": result["state"], "state": "ready"}
+                return result
             if action == "stop": return self.stop()
             if action == "info": return self._info()
         return None
