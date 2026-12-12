@@ -101,7 +101,10 @@ def decode_battery_state(data: bytes) -> dict:
     return {
         "soc_percent": data[0],
         "soh_percent": data[1],
-        "voltage_v": int.from_bytes(data[2:4], "big") / 100.0,
+        # Bunker Mini 2.0 BMS firmware encodes 0x361 voltage in 0.1 V units
+        # (matching 0x211 chassis voltage and 0x262/0x263 driver voltage),
+        # despite the 0.01 V typo in Table 3.12 of the user manual.
+        "voltage_v": int.from_bytes(data[2:4], "big") / 10.0,
         "current_a": _int16(data, 4) / 10.0,
         "temperature_c": _int16(data, 6) / 10.0,
     }
