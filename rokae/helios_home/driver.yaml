@@ -1,0 +1,14 @@
+id: rokae-helios-home-driver
+name: ROKAE Helios-2.1 Home
+category: driver
+hardware_provider: rokae
+hardware_model: helios-2.1-home
+image_name: rokae-helios-home
+port: 15753
+mcp_url: http://localhost:15753/mcp
+description: Charging-point management and VMR auto-charge task for the Helios wheeled base
+build_context_extras:
+  - ../../common
+cards:
+  - {name: home, type: actuator}
+  - {name: charger, type: sensor}

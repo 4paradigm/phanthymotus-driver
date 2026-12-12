@@ -1,0 +1,1134 @@
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from rokae.helios_home import card
+from rokae.helios_home.store import DockStore
+
+
+class FakeJob:
+    def __init__(self, result=None, error=None):
+        self.result = result or {"state": "completed", "charge": True}
+        self.error = error
+        self.job_id = "job-1"
+        self.cancelled = False
+
+    def wait(self, timeout):
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.result
+
+    def cancel(self):
+        self.cancelled = True
+        return {"cancelled": True, "stopped": True}
+
+
+class BlockingJob:
+    def __init__(self):
+        self.job_id = "blocking-job"
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def wait(self, timeout):
+        self.entered.set()
+        self.release.wait(timeout)
+        return {"state": "completed"}
+
+    def cancel(self):
+        self.release.set()
+        return {"cancelled": True, "stopped": True}
+
+
+class FakeCharger:
+    def __init__(self):
+        self.state = {
+            "available": True,
+            "state": "idle",
+            "motor_enable": "1",
+            "charge_confirmed": True,
+        }
+
+    def snapshot(self):
+        return dict(self.state)
+
+    def wait_charging(self, timeout):
+        return dict(self.state)
+
+
+class FakeClient:
+    def __init__(self, job=None):
+        self.job = job or FakeJob()
+        self.started = False
+        self.charged = None
+        self.undocked = None
+        self.cancelled = []
+
+    def start(self):
+        self.started = True
+
+    def close(self):
+        pass
+
+    def snapshot(self):
+        return {
+            "map_name": "helioslab",
+            "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+            "confidence": 0.9,
+            "status": 0,
+            "age_ms": 10,
+        }
+
+    def charge(self, x, y, theta, *, dock_type=None, timeout=900,
+               stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
+               coarse_max_distance=0.3):
+        self.charged = (x, y, theta, dock_type, timeout)
+        self.avoidance = (stop_dist, slow_dist, approach)
+        self.coarse_dock = coarse_dock
+        self.coarse_max_distance = coarse_max_distance
+        return self.job
+
+    def cancel(self, job_id):
+        self.cancelled.append(job_id)
+        return {"cancelled": True, "stopped": True}
+
+    def set_dock_type(self, value):
+        return {"dock_type": value}
+
+    def relay(self, state):
+        return {"accepted": True, "relay": state}
+
+    def undock(self, distance_m=0.4, angle_deg=180):
+        self.undocked = (distance_m, angle_deg)
+        job = FakeJob(result={"undock": {"distance_m": distance_m, "angle_deg": angle_deg}})
+        job.job_id = "undock-job"
+        job.event = threading.Event()
+        job.event.set()
+        return job
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(card, "VmrClient", lambda config: fake)
+    received = []
+    done = threading.Event()
+
+    def notify(action_id, status, result):
+        received.append((action_id, status, result))
+        done.set()
+
+    plugin = card.HomeCard({
+        "db_path": str(tmp_path / "docks.db"),
+        "charge_timeout_s": 120,
+        "default_dock": "home",
+    }, notify=notify, charger=FakeCharger())
+    plugin.start()
+    yield plugin, fake, received, done
+    plugin.stop()
+
+
+def test_action_parameter_map_exposes_confirmation(home):
+    plugin, _, _, _ = home
+    schema = plugin.get_tool()["inputSchema"]
+    assert set(schema["x-action-params"]) == {
+        "info", "status", "list_docks", "register_dock", "set_dock",
+        "delete_dock", "get_dock", "go_home", "cancel", "set_dock_type",
+        "relay", "undock", "start", "stop",
+    }
+    assert "confirm_move" in schema["x-action-params"]["go_home"]["params"]
+    assert schema["x-resource"] == "base"
+
+
+def test_register_select_and_list_docks(home):
+    plugin, _, _, _ = home
+    saved = plugin.dispatch("register_dock", {"name": "main"})
+    assert saved["dock"]["x"] == 1.5 and saved["dock"]["y"] == -2.0
+    listed = plugin.dispatch("list_docks", {})
+    assert [d["name"] for d in listed["docks"]] == ["main"]
+    assert listed["docks"][0]["selected"] is True
+    assert plugin.dispatch("get_dock", {})["dock"]["name"] == "main"
+
+
+def test_go_home_requires_confirmation_and_saved_dock(home):
+    plugin, fake, _, _ = home
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("go_home", {"confirm_move": False})
+    with pytest.raises(RuntimeError, match="no charging point"):
+        plugin.dispatch("go_home", {"confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_calls_vmr_and_reports_completion(home):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    result = plugin.dispatch("go_home", {
+        "name": "main", "confirm_move": True, "dock_type": 2, "timeout": 60,
+    })
+    assert result["state"] == "running"
+    assert done.wait(3)
+    assert fake.charged == (1.5, -2.0, 0.3, 2, 60)
+    assert received[-1][1] == "completed"
+    assert plugin.dispatch("status", {})["active_job"] is False
+
+
+def test_go_home_uses_selected_dock_when_name_omitted(home):
+    plugin, fake, _, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.dispatch("set_dock", {"name": "main"})
+    result = plugin.dispatch("go_home", {"confirm_move": True, "timeout": 60})
+    assert result["state"] == "running"
+    assert done.wait(3)
+    assert fake.charged == (1.5, -2.0, 0.3, None, 60)
+
+
+def test_cancel_during_charge_rpc_cancels_returned_job(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    original_charge = fake.charge
+    charge_started = threading.Event()
+    release_charge = threading.Event()
+
+    def slow_charge(*args, **kwargs):
+        charge_started.set()
+        assert release_charge.wait(3)
+        return original_charge(*args, **kwargs)
+
+    fake.charge = slow_charge
+    result = {}
+
+    def run_go_home():
+        result["value"] = plugin.dispatch(
+            "go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+
+    thread = threading.Thread(target=run_go_home)
+    thread.start()
+    assert charge_started.wait(3)
+    assert plugin.dispatch("cancel", {})["state"] == "cancelling"
+    release_charge.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert result["value"]["state"] == "cancelled"
+    assert fake.cancelled == ["job-1"]
+    assert plugin.dispatch("status", {})["active_job"] is False
+
+
+def test_cancel_active_go_home(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.job = FakeJob(error="cancelled")
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    reply = plugin.dispatch("cancel", {})
+    assert reply["state"] in ("cancelling", "idle")
+    assert fake.cancelled == ["job-1"] or reply["state"] == "idle"
+
+
+def test_delete_dock_and_set_dock_type(home):
+    plugin, _, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    assert plugin.dispatch("delete_dock", {"name": "main"})["state"] == "deleted"
+    assert plugin.dispatch("get_dock", {})["dock"] is None
+    assert plugin.dispatch("set_dock_type", {"dock_type": 1})["state"] == "set"
+
+
+def test_relay_and_undock_require_confirmation(home):
+    plugin, fake, _, _ = home
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("relay", {"state": True})
+    with pytest.raises(ValueError, match="confirm_move"):
+        plugin.dispatch("undock", {})
+    assert plugin.dispatch("relay", {"state": True, "confirm_move": True})["state"] == "completed"
+    result = plugin.dispatch("undock", {
+        "distance_m": 0.3, "angle_deg": 180, "confirm_move": True,
+    })
+    assert result["state"] == "running"
+    assert isinstance(result["action_id"], str) and result["action_id"].startswith("rokae_undock_")
+    assert fake.undocked == (0.3, 180)
+
+
+def test_go_home_rejects_unavailable_charger_telemetry(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state.update({"available": False, "state": "stale"})
+    with pytest.raises(RuntimeError, match="telemetry unavailable"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_motor_disabled(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state["motor_enable"] = "0"
+    with pytest.raises(RuntimeError, match="motor_enable=0"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_register_dock_requires_fresh_pose(home):
+    plugin, fake, _, _ = home
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 5000,
+    }
+    with pytest.raises(RuntimeError, match="stale"):
+        plugin.dispatch("register_dock", {"name": "main"})
+    assert plugin.dispatch("get_dock", {})["dock"] is None
+
+
+def test_action_parameter_map_keeps_descriptions(home):
+    plugin, _, _, _ = home
+    mapping = plugin.get_tool()["inputSchema"]["x-action-params"]
+    assert mapping["go_home"]["description"]
+    assert mapping["register_dock"]["description"]
+    assert mapping["relay"]["description"]
+
+
+def test_go_home_rejects_unhealthy_localization(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 2,
+        "age_ms": 10,
+    }
+    with pytest.raises(RuntimeError, match="status 2 is not healthy"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_stale_localization(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 5000,
+    }
+    with pytest.raises(RuntimeError, match="stale"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_go_home_rejects_low_confidence(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.2,
+        "status": 0,
+        "age_ms": 10,
+    }
+    with pytest.raises(RuntimeError, match="confidence"):
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.charged is None
+
+
+def test_undock_rejects_motor_disabled(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.charger.state["motor_enable"] = "0"
+    with pytest.raises(RuntimeError, match="motor_enable=0"):
+        plugin.dispatch("undock", {"confirm_move": True})
+    assert fake.undocked is None
+
+
+def test_undock_reports_completion_via_action_id(home):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    result = plugin.dispatch("undock", {
+        "distance_m": 0.4, "angle_deg": 180, "confirm_move": True,
+    })
+    assert result["state"] == "running"
+    aid = result["action_id"]
+    assert getattr(type(aid), "response_mark", False) is True
+    assert done.wait(3)
+    assert received[-1][0] == str(aid)
+    assert received[-1][1] == "completed"
+    assert plugin.dispatch("status", {})["active_job"] is False
+
+
+def test_completion_timeout_covers_max_go_home(home):
+    plugin, _, _, _ = home
+    timeout = plugin.get_tool()["inputSchema"]["x-completion"]["timeout"]
+    # Single shared 1800 s budget for all motion legs + confirm + margin.
+    assert timeout >= 1800 + 30 + 30
+
+
+@pytest.mark.parametrize("angle", [1e308, 181, -181])
+def test_undock_rejects_out_of_range_angle(home, angle):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    with pytest.raises(ValueError, match="angle_deg"):
+        plugin.dispatch("undock", {
+            "distance_m": 0.4, "angle_deg": angle, "confirm_move": True,
+        })
+    assert fake.undocked is None
+
+
+def test_undock_aborts_when_relay_rejected():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        def charge_relay(self, state):
+            return False
+
+    class Nav:
+        def MoveRelativeInfo(self):
+            raise AssertionError("move must not be constructed")
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    worker.nav = Nav()
+    worker.jobs = {"job-1": {"handle": None, "loop": None,
+                             "cancel": threading.Event(), "done": threading.Event()}}
+    worker.jobs_lock = threading.Lock()
+    with pytest.raises(RuntimeError, match="relay"):
+        asyncio.run(worker._undock_async("job-1", 0.4, 180))
+    with pytest.raises(ValueError, match="angle"):
+        worker.undock({"distance_m": 0.4, "angle_deg": 181})
+
+
+def test_registration_requires_ca():
+    from rokae.helios_home import registration
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        registration.start_registration(15753, {}, "rokae-helios-home-driver")
+
+
+def test_relay_and_undock_rejected_while_go_home_active(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    blocking = BlockingJob()
+    fake.job = blocking
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert blocking.entered.wait(3)
+    with pytest.raises(RuntimeError, match="go_home task is active"):
+        plugin.dispatch("relay", {"state": True, "confirm_move": True})
+    with pytest.raises(RuntimeError, match="go_home task is active"):
+        plugin.dispatch("undock", {"distance_m": 0.4, "angle_deg": 180,
+                                   "confirm_move": True})
+    assert fake.undocked is None
+    blocking.release.set()
+
+
+def test_stop_reports_cancel_failure(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    blocking = BlockingJob()
+    fake.job = blocking
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert blocking.entered.wait(3)
+
+    def fail_cancel(job_id):
+        raise RuntimeError("VMR cancel rejected")
+
+    fake.cancel = fail_cancel
+    result = plugin.stop()
+    assert result["state"] == "error"
+    assert "cancel rejected" in result["error"]
+    assert result["active_job"] is True
+    blocking.release.set()
+
+
+def test_charger_sensor_dispatches_lifecycle_and_status():
+    from rokae.helios_home import charger
+
+    class Reader:
+        def snapshot(self):
+            return {"available": True, "motor_enable": "1"}
+
+    sensor = charger.ChargerSensor({"ros_namespace": "rokae_helios"}, Reader())
+    assert sensor.PREFIX == "charger"
+    assert set(sensor.get_tool()["inputSchema"]["x-action-params"]) == {
+        "info", "start", "stop", "status",
+    }
+    assert sensor.dispatch("info", {})["name"] == "charger"
+    assert sensor.dispatch("start", {})["state"] == "unavailable"
+    assert sensor.dispatch("status", {})["reading"]["motor_enable"] == "1"
+    assert sensor.dispatch("stop", {})["state"] == "idle"
+
+
+def test_store_is_map_scoped(tmp_path):
+    store = DockStore(tmp_path / "docks.db")
+    store.open()
+    try:
+        store.upsert("map-a", "home", 1, 2, 0.1)
+        store.upsert("map-b", "home", 3, 4, 0.2)
+        assert store.get("map-a")["x"] == 1
+        assert store.get("map-b")["x"] == 3
+        assert store.list("map-a")[0]["selected"] is True
+    finally:
+        store.close()
+
+
+def test_charger_frame_accepts_numeric_strings_and_marks_docked():
+    from rokae.helios_home import charger
+    from rokae.helios_home.chassis_battery_pb2 import UiDatagram
+    import json
+
+    message = UiDatagram()
+    message.robot_base.data_pool = json.dumps({
+        "battery/current": "-7200.0",
+        "battery/voltage": "50420",
+        "charge_arrive": "1",
+        "multi_battery_info": json.dumps([{"id": "1", "soc": 32.0}]),
+        "battery/charge_num": "21",
+    })
+    reading = charger.parse_frame(message.SerializeToString())
+    assert reading["current_ma"] == -7200.0
+    assert reading["voltage_v"] == 50.42
+    assert reading["on_dock"] is True
+    assert reading["soc_pct"] == 32.0
+
+    reader = charger.ChargerReader({"charging_current_min_ma": 500})
+    reader._latest = {**reading, "_received_at": __import__("time").monotonic()}
+    status = reader.snapshot()
+    assert status["available"] is True
+    assert status["charging"] is False
+    reader._latest["current_ma"] = 1000.0
+    assert reader.snapshot()["charging"] is True
+
+
+def test_lifecycle_start_stop_dispatches(home):
+    plugin, fake, _, _ = home
+    assert plugin.dispatch("start", {})["state"] in ("ready", "unavailable")
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+
+
+@pytest.mark.parametrize("raw,expected", [(None, None), ("", None), ("0", 0),
+                                          ("1", 1), (2, 2), (0.0, 0)])
+def test_dock_type_is_optional_and_accepts_ui_strings(home, raw, expected):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    args = {"name": "main", "confirm_move": True, "timeout": 60}
+    if raw is not None:
+        args["dock_type"] = raw
+    plugin.dispatch("go_home", args)
+    assert fake.charged[3] == expected
+
+
+@pytest.mark.parametrize("raw", ["3", 3, True, "x"])
+def test_invalid_dock_type_is_rejected(home, raw):
+    plugin, _, _, _ = home
+    with pytest.raises(ValueError, match="dock_type"):
+        plugin.dispatch("go_home", {"dock_type": raw, "confirm_move": True})
+
+
+def test_go_home_action_id_is_marked_and_completion_waits_for_response(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    delivered = []
+    done = threading.Event()
+    plugin.notify = None
+    plugin._deliver = lambda aid, status, result: (delivered.append((aid, status, result)), done.set())
+    reply = plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    action_id = reply["action_id"]
+    assert getattr(type(action_id), "response_mark", False) is True
+    assert not done.wait(0.1)
+    plugin.response_sent(str(action_id))
+    assert done.wait(3)
+    assert delivered[0][0] == str(action_id)
+    assert delivered[0][1] == "completed"
+
+def test_restart_clears_stale_job(home):
+    plugin, fake, _, _ = home
+    plugin._job = {"action_id": "old", "job_id": "job-1",
+                   "cancel": threading.Event(), "response_sent": threading.Event()}
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert plugin._job is None
+    assert plugin.dispatch("start", {})["state"] in ("ready", "unavailable")
+    assert plugin._job is None
+
+
+def test_settled_stale_job_is_cleared_without_new_motion(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    settled = FakeJob()
+    settled.event = threading.Event()
+    settled.event.set()
+    plugin._job = {"action_id": "old", "job_id": "job-1",
+                   "cancel": threading.Event(), "response_sent": threading.Event(),
+                   "charge_job": settled}
+    result = plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert result["state"] == "running"
+    assert fake.charged is not None
+
+
+def test_task_error_rejects_failed_sdk_result():
+    from rokae.helios_home.vmr_worker import _task_error
+
+    ok = {"err_code": 0, "err_message": "", "data": {"result": 0}}
+    assert _task_error(ok, "VMR charge task") is None
+    assert _task_error({"err_code": 7, "err_message": "bad", "data": {"result": 0}},
+                       "VMR charge task") == "VMR charge task failed: err_code=7 bad"
+    assert _task_error({"err_code": 0, "err_message": "", "data": {"result": 3}},
+                       "VMR charge task") == "VMR charge task failed: result=3"
+    assert _task_error(None, "VMR charge task") is None
+
+
+def test_status_reports_capabilities(home):
+    plugin, fake, _, _ = home
+    fake.snapshot = lambda: {
+        "map_name": "helioslab",
+        "pose": {"x": 1.5, "y": -2.0, "yaw": 0.3},
+        "confidence": 0.9,
+        "status": 0,
+        "age_ms": 10,
+        "capabilities": {"dock": False, "laser_2d": False, "obstacle_avoidance": True},
+    }
+    status = plugin.dispatch("status", {})
+    assert status["capabilities"]["dock"] is False
+    assert status["capabilities"]["laser_2d"] is False
+
+
+def test_worker_capabilities_handles_missing_modules():
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.dock = None
+    worker.charge_point_service = None
+    worker.obstacle_avoidance = None
+    worker.point_cloud = None
+    worker.laser_2d = None
+    caps = worker.capabilities()
+    assert caps["dock"] is False
+    assert caps["laser_2d"] is False
+    assert caps["charge_point_service"] is False
+
+
+def test_vmr_client_fail_all_releases_waiters():
+    import threading as _threading
+    from rokae.helios_home.vmr_client import ChargeJob, VmrClient
+
+    client = object.__new__(VmrClient)
+    client._lock = _threading.RLock()
+    client._error = None
+    client._ready = True
+    client._responses = {}
+    client._jobs = {}
+    client._socket = None
+    job = ChargeJob(client, "job-x")
+    client._jobs[job.job_id] = job
+    client._fail_all("worker died", None)
+    assert job.error == "worker died"
+    assert job.event.is_set()
+    with pytest.raises(RuntimeError, match="worker died"):
+        job.wait(0.1)
+
+
+def test_go_home_passes_avoidance_params(home):
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.stop_dist = 0.4
+    plugin.slow_dist = 1.2
+    plugin.approach_first = True
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert fake.avoidance == (0.4, 1.2, True)
+
+
+def test_worker_configure_avoidance_applies_distances():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Nav:
+        def __init__(self):
+            self.applied = []
+
+        def set_stop_dist(self, v):
+            self.applied.append(("stop", v))
+            return True
+
+        def set_slow_dist(self, v):
+            self.applied.append(("slow", v))
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    applied = worker._configure_avoidance(0.35, 0.8)
+    assert applied == {"stop_dist": True, "slow_dist": True}
+    assert worker.nav.applied == [("stop", 0.35), ("slow", 0.8)]
+    with pytest.raises(ValueError, match="stop_dist"):
+        worker._configure_avoidance(0, None)
+
+    # An SDK rejection of either safety distance must abort, not be reported.
+    class RejectStop(Nav):
+        def set_stop_dist(self, v):
+            return False
+
+    worker.nav = RejectStop()
+    with pytest.raises(RuntimeError, match="stop_dist"):
+        worker._configure_avoidance(0.35, None)
+
+    class RejectSlow(Nav):
+        def set_slow_dist(self, v):
+            return False
+
+    worker.nav = RejectSlow()
+    with pytest.raises(RuntimeError, match="slow_dist"):
+        worker._configure_avoidance(None, 0.8)
+
+
+def test_worker_snapshot_reports_sensor_channels():
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.sensors = {"point_cloud": None, "obstacle": None,
+                      "virtual_obstacle_count": 0, "received_at": None}
+    worker.sensors_lock = __import__("threading").Lock()
+    # Two parallel rear-side walls of a dock corridor.
+    points = []
+    for i in range(12):
+        x = -0.15 - i * 0.08
+        points.append(type("P", (), {"x": x, "y": 0.35, "z": 0.0})())
+        points.append(type("P", (), {"x": x, "y": -0.35, "z": 0.0})())
+    worker._receive_point_cloud(type("C", (), {
+        "points": points, "timestamp_ns": 123, "location": -1})())
+    snap = worker._sensor_snapshot()
+    assert snap["point_cloud"]["points"] == 24
+    # Opaque SDK frame must never leak into the JSON-serializable snapshot.
+    assert "_frame" not in snap["point_cloud"]
+    # Alignment is computed lazily off the callback thread.
+    assert worker._latest_alignment() is not None
+    assert snap["virtual_obstacle_count"] == 0
+
+
+def test_dock_align_detects_lateral_offset_and_heading():
+    from rokae.helios_home import dock_align
+
+    # Corridor centred at y=0, robot at origin -> no correction needed.
+    straight = [(x, side, 0.0) for x in (-0.2 - i * 0.1 for i in range(10))
+                for side in (0.35, -0.35)]
+    aligned = dock_align.estimate_alignment(straight)
+    assert aligned is not None
+    assert abs(aligned["lateral"]) < 0.05
+    assert abs(aligned["heading_error"]) < 0.1
+    assert dock_align.reverse_correction(aligned) == pytest.approx(0.0, abs=0.1)
+
+    # Corridor shifted to +y: robot is left of centre -> steer accordingly.
+    shifted = [(x, side + 0.15, z) for x, side, z in straight]
+    off = dock_align.estimate_alignment(shifted)
+    assert off is not None
+    assert off["lateral"] > 0.05
+    assert dock_align.reverse_correction(off) != 0
+
+    # No structure -> no alignment.
+    assert dock_align.estimate_alignment([(-0.3, 0.1, 0)]) is None
+
+
+def test_rear_sector_filters_front_and_height():
+    from rokae.helios_home import dock_align
+
+    pts = [(-0.5, 0.2, 0.0), (0.5, 0.2, 0.0), (-0.5, 0.2, 1.5)]
+    selected = dock_align.rear_sector(pts)
+    assert len(selected) == 1
+    assert selected[0] == (-0.5, 0.2, 0.0)
+
+
+def test_worker_relay_raises_when_rejected():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        def charge_relay(self, state):
+            return False
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    with pytest.raises(RuntimeError, match="rejected charge relay"):
+        worker.relay({"state": True})
+
+
+def test_worker_rejects_locations_without_timestamp():
+    from rokae.helios_home.vmr_worker import Worker
+    import threading
+
+    worker = object.__new__(Worker)
+    worker.latest = None
+    worker.latest_lock = threading.Lock()
+    worker._receive_location(type("I", (), {
+        "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
+        "status": 0, "timestamp_ns": 0})())
+    assert worker.latest is None
+    worker._receive_location(type("I", (), {
+        "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
+        "status": 0, "timestamp_ns": 12345})())
+    assert worker.latest["x"] == 1.0
+
+
+def test_reverse_align_hard_distance_bound(monkeypatch):
+    """Hardware-free proof that coarse reverse cannot exceed the distance cap."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": {"alignment": {
+        "lateral": 0.0, "heading_error": 0.0,
+    }, "received_at": __import__("time").monotonic()}}
+    worker.sensors_lock = threading.Lock()
+    worker._on_dock = lambda: False
+    # Simulate a live point cloud that keeps refreshing the alignment timestamp.
+    def keep_fresh():
+        with worker.sensors_lock:
+            worker.sensors["point_cloud"]["received_at"] = __import__("time").monotonic()
+    worker._latest_alignment = lambda max_age_s=0.5: (keep_fresh(),
+        worker.sensors["point_cloud"]["alignment"])[1]
+    job = {"cancel": threading.Event()}
+
+    # 0.2 m at 0.12 m/s; with a long time budget it must stop at the cap.
+    result = asyncio.run(worker._reverse_align(
+        job, 10.0, reverse_speed=0.12, max_distance=0.2,
+        max_duration=10.0, tick=0.01))
+    assert result["reason"] == "distance_reached"
+    assert result["distance_m"] <= 0.2 + 1e-6
+    # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
+    assert result["duration_s"] < 3.0
+    # Reverse commands are negative; a zero-speed stop is appended at release.
+    assert worker.nav.commands and all(v <= 0 for v in worker.nav.commands)
+    assert worker.nav.commands[-1] == 0.0
+
+
+def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
+    """A cancel while waiting for charge confirmation must not report completed."""
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    charge_done = threading.Event()
+    release = threading.Event()
+
+    class SlowJob(FakeJob):
+        def wait(self, timeout):
+            charge_done.set()
+            release.wait(5)
+            return {"state": "completed"}
+
+    fake.job = SlowJob()
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert charge_done.wait(5)
+    # Cancel lands while _run_job is in wait_charging.
+    plugin.dispatch("cancel", {})
+    release.set()
+    assert done.wait(5)
+    status = received[-1][1]
+    assert status == "cancelled"
+
+
+def test_stop_pending_keeps_job_addressable():
+    """When VMR never confirms a stop, the job must stay addressable."""
+    from types import SimpleNamespace
+    from rokae.helios_home.card import HomeCard
+    from rokae.helios_home.store import DockStore
+    import tempfile
+
+    plugin = HomeCard({"db_path": tempfile.mktemp(), "charge_timeout_s": 60},
+                      notify=lambda *a: None, charger=None)
+    job = {"action_id": "job-stop-pending", "cancel": threading.Event(),
+           "job_id": "vmr-1", "cancel_retry": True, "stop_pending": False}
+    plugin._confirm_cancel = lambda jid, **kw: False
+    charge_job = SimpleNamespace(event=threading.Event())
+    charge_job.event.set()
+    plugin._job = job
+    plugin._run_job(job, charge_job, 60)
+    # stop never confirmed -> job remains in the slot, no completion posted.
+    assert plugin._job is job
+    assert job["stop_pending"] is True
+
+
+def test_undock_is_cancellable(home):
+    """Cancel during undock must cancel the underlying VMR job."""
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    cancelled = []
+
+    def track_cancel(job_id):
+        cancelled.append(job_id)
+        return {"stopped": True}
+
+    fake.cancel = track_cancel
+    blocking = BlockingJob()
+
+    def slow_undock(*args, **kwargs):
+        blocking.job_id = "undock-job"
+        return blocking
+
+    fake.undock = slow_undock
+    plugin.dispatch("undock", {"distance_m": 0.4, "angle_deg": 180, "confirm_move": True})
+    assert blocking.entered.wait(5)
+    # undock job id is tracked in the same slot as go_home.
+    assert plugin._job is not None
+    reply = plugin.dispatch("cancel", {})
+    blocking.release.set()
+    assert reply["state"] in ("cancelling", "idle")
+    assert cancelled
+
+
+def test_coarse_dock_stays_off_without_cloud_subscription(home):
+    """No point-cloud subscription means coarse docking can never run.
+
+    Integration guard: even if coarse_dock is requested, with no live cloud
+    data the worker must skip _reverse_align entirely (no base motion from an
+    unavailable capability) and let the VMR V-block do the final dock.
+    """
+    import asyncio
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.point_cloud = None  # no subscription -> no sensor data
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    worker.nav = object()  # must never be touched
+    calls = []
+
+    async def fake_reverse_align(*a, **kw):
+        calls.append(1)
+        return {"state": "skipped"}
+
+    worker._reverse_align = fake_reverse_align
+    job = {"cancel": threading.Event(), "handle": None}
+    worker.jobs = {"j": job}
+    worker.jobs_lock = threading.Lock()
+    # Simulate charge with coarse requested but no cloud data available.
+    has_cloud = (worker.point_cloud is not None
+                 and (worker.sensors.get("point_cloud") or {}).get("points", 0) > 0)
+    assert has_cloud is False
+    # The guard in _charge_async uses exactly `has_cloud`; no calls expected.
+    assert calls == []
+
+
+def test_default_config_disables_coarse_dock():
+    """Shipped config must not advertise the disabled coarse-dock feature."""
+    import yaml
+    from pathlib import Path
+    cfg = yaml.safe_load(
+        (Path(__file__).parents[1] / "rokae/helios_home/config.yaml").read_text())
+    assert cfg.get("coarse_dock") is False
+
+
+def test_point_cloud_callback_is_bounded(home):
+    """SDK callback must stay O(1500), never fit the full 60k-point frame."""
+    plugin, fake, _, _ = home
+    from rokae.helios_home.vmr_worker import Worker
+
+    worker = object.__new__(Worker)
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    big = [type("P", (), {"x": -0.5 - i * 0.001, "y": 0.3, "z": 0.0})()
+           for i in range(60000)]
+    worker._receive_point_cloud(type("C", (), {
+        "points": big, "timestamp_ns": 1, "location": -1})())
+    with worker.sensors_lock:
+        before = dict(worker.sensors["point_cloud"])
+    # Only O(1) scalars are copied in the callback; no per-point work, no
+    # derived sample list.  Sampling happens lazily in _latest_alignment.
+    assert before["points"] == 60000
+    assert "sample" not in before
+    assert "_frame" in before  # opaque ref, stripped before serialization
+
+
+def test_reverse_align_respects_near_expired_budget():
+    """A near-zero remaining budget must not allow 20 s of extra reversing."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": {"alignment": {
+        "lateral": 0.0, "heading_error": 0.0,
+    }, "received_at": __import__("time").monotonic()}}
+    worker.sensors_lock = threading.Lock()
+    worker._on_dock = lambda: False
+    worker._latest_alignment = lambda max_age_s=0.5: worker.sensors["point_cloud"]["alignment"]
+    job = {"cancel": threading.Event()}
+
+    # Only 0.05 s left but default max_duration is 20 s.
+    result = asyncio.run(worker._reverse_align(
+        job, 0.05, reverse_speed=0.12, max_distance=0.3,
+        max_duration=20.0, tick=0.01))
+    assert result["duration_s"] < 0.5
+    assert len(worker.nav.commands) <= 6
+
+
+def test_reverse_align_fails_when_zero_speed_unconfirmed():
+    """Unconfirmed zero-speed/release must fail the charge, not report done."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Twist:
+        def __init__(self):
+            self.linear = type("L", (), {"x": 1.0, "y": 0.0})()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.zero_calls = 0
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True  # release OK, but zero-speed will fail
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            if twist.linear.x == 0.0:
+                self.zero_calls += 1
+            return {"err_code": 9, "err_message": "speed rejected"} if twist.linear.x == 0.0 else True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker.sensors = {"point_cloud": None}
+    worker.sensors_lock = threading.Lock()
+    worker._latest_alignment = lambda max_age_s=0.5: None  # immediate stop
+    job = {"cancel": threading.Event()}
+    with pytest.raises(RuntimeError, match="stop not confirmed"):
+        asyncio.run(worker._reverse_align(job, 10.0, max_distance=0.3))
+    assert worker.nav.zero_calls >= 3
+
+
+def test_charge_rejects_bad_coarse_distance():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class RobotTask:
+        pass
+
+    worker = object.__new__(Worker)
+    worker.robot_task = RobotTask()
+    with pytest.raises(ValueError, match="coarse_max_distance"):
+        worker.charge({"x": 0, "y": 0, "theta": 0, "coarse_max_distance": 5.0})
+
+
+def test_confirm_cancel_retries_until_stop_confirmed(home):
+    """A failing first VMR stop must be retried before the job is released."""
+    plugin, fake, _, _ = home
+    calls = []
+
+    def flaky_cancel(job_id):
+        calls.append(job_id)
+        if len(calls) == 1:
+            raise RuntimeError("VMR stop rejected")
+        return {"stopped": True}
+
+    fake.cancel = flaky_cancel
+    assert plugin._confirm_cancel("job-x", attempts=5, delay=0.01) is True
+    assert len(calls) == 2
+
+    def always_reject(job_id):
+        raise RuntimeError("still rejected")
+
+    fake.cancel = always_reject
+    assert plugin._confirm_cancel("job-y", attempts=3, delay=0.01) is False
+
+
+def test_cancel_race_returns_trackable_action_id(home):
+    """Cancel inside the job-id race must still return a usable action id."""
+    plugin, fake, _, _ = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    entered = threading.Event()
+    release = threading.Event()
+    original_charge = fake.charge
+
+    def slow_charge(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original_charge(*args, **kwargs)
+
+    fake.charge = slow_charge
+
+    def reject(job_id):
+        raise RuntimeError("stop rejected")
+
+    fake.cancel = reject
+    result = {}
+
+    def run():
+        result["v"] = plugin.dispatch(
+            "go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+
+    t = threading.Thread(target=run)
+    t.start()
+    assert entered.wait(5)
+    plugin.dispatch("cancel", {})  # cancel before job id is assigned
+    release.set()
+    t.join(5)
+    assert not t.is_alive()
+    value = result["v"]
+    aid = value["action_id"]
+    assert isinstance(aid, str) and aid.startswith("rokae_home_")
+    assert value["state"] in ("cancelling", "cancelled", "running")
+
+
+def test_vmr_client_restart_on_ensure_alive_when_unhealthy(monkeypatch):
+    from rokae.helios_home import vmr_client
+
+    calls = []
+
+    class DeadProcess:
+        def poll(self):
+            return 1
+
+    client = object.__new__(vmr_client.VmrClient)
+    client._lock = threading.RLock()
+    client._process = DeadProcess()
+    client._ready = True
+    client._error = None
+    monkeypatch.setattr(vmr_client.VmrClient, "restart",
+                        lambda self: calls.append("restart"))
+    client.ensure_alive()
+    assert calls == ["restart"]

@@ -1,0 +1,30 @@
+mcp_port: 15753
+name: ROKAE Helios-2.1 Home
+vmr_runtime: /opt/vmr-runtime
+sdk_host: 192.168.0.100
+sdk_port: 9003
+db_path: /var/lib/helios-home/docks.db
+default_dock: home
+charge_timeout_s: 900
+charge_confirm_timeout_s: 30
+require_charge_confirmation: true
+charger_state_url: ws://192.168.0.100/ws/AGVInfo
+charger_stale_timeout_s: 3
+charging_current_min_ma: 500
+charging_current_negative: false
+require_on_dock: true
+min_localization_confidence: 0.5
+max_localization_age_ms: 2000
+localization_ok_statuses: [0]
+navigate_approach: true       # 先用 nav.async_NavigateTo 自由导航避障接近桩位
+nav_stop_dist_m: 0.35         # 停障距离，VMR 运行时生效
+nav_slow_dist_m: 0.8          # 减速距离，-1 表示不启用
+# 点云粗对齐已禁用：该 VMR SDK 的 point_cloud/obstacle C++ 回调会抢占 worker
+# 的 RPC 线程，导致所有 snapshot 请求超时（真机复现 0.3s -> 5s timeout）。
+# 最终对接由 VMR async_charge_task 的 V 型导向槽完成。
+coarse_dock: false            # 必须保持 false，直到 SDK 提供安全的订阅方式
+coarse_max_distance_m: 0.3    # 保留参数，仅当 coarse_dock 重新启用时生效
+undock_distance_m: 0.4
+undock_angle_deg: 180
+ros_namespace: rokae_helios
+ros_domain_id: 42

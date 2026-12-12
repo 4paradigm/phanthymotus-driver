@@ -1,0 +1,39 @@
+rokae-helios-home:
+  image: __IMAGE__
+  container_name: embodied-rokae-helios-home
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [NET_RAW]
+  ipc: host
+  extra_hosts:
+    - phanthy-motus:127.0.0.1
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=16m
+    - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro
+    - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
+    - /opt/phanthy-motus/data/certs/cert.pem:/run/helios-core-ca/cert.pem:ro
+  environment:
+    - PYTHONPATH=/driver
+    - PYTHONDONTWRITEBYTECODE=1
+    - PYTHONUNBUFFERED=1
+    - HOME=/tmp
+    - ROS_HOME=/tmp/ros
+    - ROS_LOG_DIR=/tmp/ros-log
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://phanthy-motus:15678}
+    - AGENT_CORE_CA_CERT=/run/helios-core-ca/cert.pem
+    - HELIOS_VMR_RUNTIME=/opt/vmr-runtime
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  stop_grace_period: 15s
+  restart: always
