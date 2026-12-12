@@ -58,7 +58,7 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 - ISAPI HTTPS remains certificate-verified. For self-signed device certificates, mount the device certificate at `/run/secrets/m20_hikvision_device_cert.pem` and configure `tls_ca_file` plus the certificate's TLS identity in `tls_server_name`. `allow_plain_http` remains false; do not use disabled certificate verification as a workaround.
 - Credentials and RTSP URL must be mounted under `/run/secrets`; never commit them.
 
-M20 Pro read-only probing confirmed channel 101 as visible light: authenticated native snapshot 2688×1520 and one TCP RTSP JPEG frame were obtained. `snapshot_channel_id: 101` is configured, while the Card stays disabled until the approved container Secret and official image are deployed. Continuous stream lifecycle and Driver/MCP/Core/Canvas acceptance remain outstanding. The preview and snapshot publishers are prepared before the Core DDS bridge starts.
+M20 Pro read-only probing confirmed channel 101 as visible light: authenticated native snapshot 2688×1520 and one TCP RTSP JPEG frame were obtained. `snapshot_channel_id: 101` is configured, while the Card stays disabled until the approved container Secret and official image are deployed. Continuous stream lifecycle and Driver/MCP/Core/Canvas acceptance remain outstanding. The preview and snapshot publishers are prepared before the Core DDS bridge starts. The image explicitly installs FFmpeg because live preview invokes it; this necessarily increases the component image size and uses `--no-install-recommends` plus apt-list cleanup.
 
 
 ## network_status

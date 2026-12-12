@@ -16,7 +16,7 @@ class CardTest(unittest.TestCase):
     def test_conversion(self):test_conversion()
     def test_registration(self):
         self.assertIn('from inspection_camera import build', (DRIVER/"device.py").read_text(encoding="utf-8"))
-        self.assertIn('name: inspection_camera,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn('name: inspection_camera,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn('inspection_camera.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn('inspection_camera:', (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 

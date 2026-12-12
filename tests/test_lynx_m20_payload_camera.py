@@ -11,6 +11,9 @@ from rtsp_camera import Camera, jpeg_dimensions, Frames
 JPEG=bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 
 class PayloadCameraTests(unittest.TestCase):
+    def test_image_installs_preview_decoder(self):
+        docker=(DRIVER/"Dockerfile").read_text(encoding="utf-8")
+        self.assertRegex(docker,r"apt-get install -y --no-install-recommends[^\n]*\bffmpeg\b")
     def test_publishers_prepared_before_core_bridge_starts(self):
         sensor=ModuleType("sensor_msgs")
         msg=ModuleType("sensor_msgs.msg")
