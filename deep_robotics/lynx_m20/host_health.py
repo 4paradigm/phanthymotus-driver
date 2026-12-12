@@ -152,4 +152,3 @@ def build(nodes,namespace,cfg):
                           cfg, metrics.snapshot, namespace=namespace, nodes=nodes,
                           stream_query=stream_metrics.snapshot,
                           reset_stream=lambda: setattr(stream_metrics, "previous", None))
-
