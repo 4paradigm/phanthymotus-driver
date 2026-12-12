@@ -62,8 +62,9 @@ class CardTest(unittest.TestCase):
             samples.append(sample)
             if len(samples) >= 2:
                 published.set()
-        frame = {"interfaces": {"eth0": {"rx_bytes": 100, "tx_bytes": 200}},
-                 "default_ipv4_routes": [{"gateway": "10.0.0.1"}]}
+        frame = {"interfaces": {"eth0": {"rx_bytes": 100, "tx_bytes": 200,
+                                         "operstate": "up", "carrier": 1}},
+                 "default_ipv4_routes": [{"gateway": "10.0.0.1", "interface": "eth0"}]}
         with patch("network_status.snapshot", return_value=frame), patch(
                 "optional_query.json_publisher", return_value=publish), patch(
                 "network_status.subprocess.run") as ping:
@@ -79,7 +80,10 @@ class CardTest(unittest.TestCase):
             self.assertEqual("running", card.dispatch("start", {})["state"])
             self.assertEqual("running", card.dispatch("start", {})["state"])
             self.assertTrue(published.wait(2))
-            self.assertEqual(0, samples[-1]["interfaces"]["eth0"]["rx_rate_bps"])
+            self.assertEqual(0, samples[-1]["rx_mbps"])
+            self.assertEqual("eth0", samples[-1]["interface"])
+            self.assertNotIn("interfaces", samples[-1])
+            self.assertEqual(0, card.info()["interfaces"]["eth0"]["rx_rate_bps"])
             self.assertTrue(card.dispatch("info", {})["running"])
             self.assertEqual("idle", card.dispatch("stop", {})["state"])
             count = len(samples)
@@ -193,3 +197,54 @@ class CardTest(unittest.TestCase):
         card.start()
         self.assertEqual("error",card.dispatch("query",{})["state"])
         self.assertEqual("idle",card.dispatch("stop",{})["state"])
+
+
+import copy
+import unittest
+from network_status import display_sample
+
+
+class DisplayContractTest(unittest.TestCase):
+    def test_compact_display_primary_route_and_units(self):
+        sample = {"state": "ready", "available": True, "received_at": 1797081344.571,
+                  "sample_interval_s": .909, "interfaces": {
+                      "docker0": {"operstate": "down", "carrier": 0},
+                      "eth0": {"operstate": "up", "carrier": 1,
+                               "rx_bytes": 47096572361, "tx_bytes": 383489137,
+                               "rx_rate_bps": 46243336.28742605,
+                               "tx_rate_bps": 195267.07813168125}},
+                  "default_ipv4_routes": [{"interface": "eth0", "gateway": "10.21.31.106", "metric": 100}]}
+        original = copy.deepcopy(sample)
+        out = display_sample(sample)
+        self.assertEqual("eth0", out["interface"])
+        self.assertEqual("connected", out["link"])
+        self.assertEqual(46.243336, out["rx_mbps"])
+        self.assertEqual(.195267, out["tx_mbps"])
+        self.assertEqual("47.10 GB", out["rx_total"])
+        self.assertEqual("383.49 MB", out["tx_total"])
+        self.assertEqual("10.21.31.106", out["gateway"])
+        self.assertEqual(.909, out["sample_interval_s"])
+        self.assertIsNone(out["gateway_reachable"])
+        self.assertTrue(all(not isinstance(v, (list, dict)) for v in out.values()))
+        self.assertEqual(original, sample)
+        failed = display_sample({"state": "error", "available": False, "error": "unavailable"})
+        self.assertEqual(set(out), set(failed))
+        self.assertIsNone(failed["rx_mbps"])
+        self.assertIsNone(failed["gateway"])
+        self.assertFalse(failed["available"])
+
+    def test_no_route_and_unknown_are_not_zero(self):
+        sample = {"state": "ready", "available": True, "interfaces": {
+            "eth0": {"operstate": "up", "carrier": None, "rx_rate_bps": 0,
+                     "rx_bytes": 0, "tx_rate_bps": None}}}
+        out = display_sample(sample)
+        self.assertEqual("eth0", out["interface"])
+        self.assertEqual("active fallback", out["selection"])
+        self.assertEqual("up (carrier unknown)", out["link"])
+        self.assertEqual(0, out["rx_mbps"])
+        self.assertEqual("0.00 B", out["rx_total"])
+        self.assertIsNone(out["tx_mbps"])
+        self.assertIsNone(out["gateway"])
+        down = display_sample({**sample, "interfaces": {"eth0": {"operstate": "down", "carrier": 0}},
+                               "default_ipv4_routes": [{"interface": "eth0"}]})
+        self.assertEqual("disconnected", down["link"])

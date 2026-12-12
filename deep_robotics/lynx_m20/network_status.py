@@ -73,8 +73,69 @@ class NetworkMetrics:
                                  or i.get("tx_bytes") is not None for i in interfaces.values())}
 
 
+def display_sample(sample):
+    """Compact scalar DDS view. MCP query/info retain every raw interface."""
+    ready = sample.get("state") == "ready" and sample.get("available") is True
+    raw = sample if ready else {}
+    interfaces = raw.get("interfaces") or {}
+    routes = raw.get("default_ipv4_routes") or []
+    route = routes[0] if routes else {}
+    primary = route.get("interface")
+    selection = "default route" if primary else None
+    if not primary:
+        primary = next((name for name, iface in sorted(interfaces.items())
+                        if iface.get("operstate") == "up" and iface.get("carrier") != 0), None)
+        selection = "active fallback" if primary else None
+    iface = interfaces.get(primary, {})
+    state, carrier = iface.get("operstate"), iface.get("carrier")
+    if carrier == 0 or state in ("down", "lowerlayerdown", "notpresent"):
+        link = "disconnected"
+    elif state == "up" and carrier == 1:
+        link = "connected"
+    elif state == "up":
+        link = "up (carrier unknown)"
+    else:
+        link = None
+
+    def scale(value, divisor, digits):
+        return round(value / divisor, digits) if value is not None else None
+
+    def traffic(value):
+        if value is None:
+            return None
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if value < 1000 or unit == "TB":
+                return f"{value:.2f} {unit}"
+            value /= 1000
+
+    return {
+        "state": sample.get("state"),
+        "received_at": sample.get("received_at"),
+        "error": sample.get("error"),
+        "interface": primary,
+        "selection": selection,
+        "link": link,
+        "rx_mbps": scale(iface.get("rx_rate_bps"), 1000000, 6),
+        "tx_mbps": scale(iface.get("tx_rate_bps"), 1000000, 6),
+        "rx_total": traffic(iface.get("rx_bytes")),
+        "tx_total": traffic(iface.get("tx_bytes")),
+        "gateway": route.get("gateway"),
+        "route_metric": route.get("metric"),
+        "gateway_rtt_ms": raw.get("gateway_rtt_ms"),
+        "gateway_reachable": raw.get("gateway_reachable"),
+        "sample_interval_s": scale(raw.get("sample_interval_s"), 1, 3),
+        "scope": "Driver network namespace",
+        "available": ready,
+    }
+
+
 class NetworkStatusCard(QueryCard):
     PREFIX = "network_status"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        publish = self._publish
+        self._publish = lambda sample: publish(display_sample(sample))
 
 def build(nodes,namespace,cfg):
     metrics = NetworkMetrics()
