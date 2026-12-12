@@ -12,6 +12,18 @@ from test_driver import driver, FakeNode, FakeRos1, LINK_ORDER, JOINT_NAMES, ROO
 
 
 class SensorTests(unittest.TestCase):
+    def test_chassis_telemetry_imu_precedes_invalid_controller_fallback(self):
+        topic='/motus/kuavo5w/chassis/imu'
+        self.assertIn('/motus/kuavo5w/chassis/odom',self.ros.subscriptions)
+        self.assertIn('/motus/kuavo5w/chassis/amcl_pose',self.ros.subscriptions)
+        self.ros.subscriptions[topic][1]({'header':{'frame_id':'imu_link'},
+            'orientation':dict(w=1.,x=0.,y=0.,z=0.),'orientation_covariance':[0.]*9,
+            'angular_velocity':dict(x=1.,y=2.,z=3.),'linear_acceleration':dict(x=0.,y=0.,z=9.81)})
+        self.ros.raw()
+        sample=self.hub.snapshot('imu')
+        self.assertTrue(sample['valid'])
+        self.assertEqual(sample['vendor']['topic'],topic)
+
     def setUp(self):
         self.ros, self.node = FakeRos1(), FakeNode()
         self.hub = driver.KuavoSensors({}, 'test', self.ros, self.node)

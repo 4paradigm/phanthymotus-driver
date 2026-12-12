@@ -39,6 +39,12 @@ class StartupChecks:
     def ensure_camera(self, card):
         # Called by a sensor start/recovery worker, never by the ROS receiver or
         # globally for inactive camera cards. No arbitrary service/unit names.
+        if card in ('camera_left','camera_right'):
+            from spatial_client import JatenClient
+            result=JatenClient(self.provisioner).native('camera_enable',card=card)
+            if result.get('success') is not True:
+                raise RuntimeError('chassis_camera_enable_unconfirmed')
+            return
         scope = {'camera_head': 'head', 'camera_depth': 'depth'}[card]
         self.provisioner.request('host')
         request = urllib.request.Request(f'http://127.0.0.1:15748/ensure/{scope}', data=b'{}',
