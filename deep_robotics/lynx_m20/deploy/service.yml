@@ -5,9 +5,24 @@ deep-robotics-lynx-m20:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # /dev/null keeps the standard disabled configuration deployable without Secrets.
-    - ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}:/run/secrets/m20_hikvision.json:ro
-    - ${M20_HIKVISION_CA_FILE:-/dev/null}:/run/secrets/m20_hikvision_device_cert.pem:ro
-    - ${M20_HIKVISION_CONFIG_FILE:-/dev/null}:/run/secrets/m20_hikvision_driver.yaml:ro
+    - type: bind
+      source: ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}
+      target: /run/secrets/m20_hikvision.json
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${M20_HIKVISION_CA_FILE:-/dev/null}
+      target: /run/secrets/m20_hikvision_device_cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${M20_HIKVISION_CONFIG_FILE:-/dev/null}
+      target: /run/secrets/m20_hikvision_driver.yaml
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
