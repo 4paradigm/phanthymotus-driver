@@ -253,8 +253,8 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
 
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
-    assert descriptor["footprint"] == {"half_width": 0.39,
-                                       "source": "estimate"}
+    assert descriptor["footprint"] == {"half_width": 0.275,
+                                       "source": "measured"}
 
     plugin = start(setup)
     assert plugin._info()["control_interface"]["footprint"] == descriptor["footprint"]
@@ -1386,7 +1386,9 @@ def test_min_vx_declares_only_the_measured_forward_floor(setup, min_vx):
     plugin = setup.create(min_vx=min_vx)
     info = plugin.dispatch("info", {})
     assert info["min_vx"] == min_vx
-    assert info["control_interface"]["limits"]["min_magnitude"] == [min_vx, 0, 0, 0, 0, 0]
+    assert info["min_wz"] == 0.15
+    assert info["control_interface"]["limits"]["min_magnitude"] == [min_vx, 0, 0, 0, 0, 0.15]
+    assert info["control_interface"]["limits"]["min_magnitude_moving"] == [min_vx, 0, 0, 0, 0, 0]
     assert info["control_interface"]["limits"]["upper"] == [0.3, 0, 0, 0, 0, 1.0]
     assert not setup.ros.executor_core.nodes
     assert plugin._backend is None
@@ -1395,7 +1397,8 @@ def test_min_vx_declares_only_the_measured_forward_floor(setup, min_vx):
 def test_min_vx_defaults_to_no_declared_floor_and_schema_uses_actual_max_vx(setup):
     plugin = setup.create(max_vx=0.2)
     assert plugin._info()["min_vx"] == 0
-    assert plugin._info()["control_interface"]["limits"]["min_magnitude"] == [0] * 6
+    assert plugin._info()["control_interface"]["limits"]["min_magnitude"] == [0, 0, 0, 0, 0, 0.15]
+    assert plugin._info()["control_interface"]["limits"]["min_magnitude_moving"] == [0] * 6
     schema = plugin.get_tool()["configSchema"]["properties"]["min_vx"]
     assert schema["type"] == "number" and schema["default"] == schema["minimum"] == 0
     assert schema["maximum"] == 0.2
@@ -1490,7 +1493,8 @@ def test_live_min_vx_change_confirms_stop_clears_input_and_preserves_sink_arbitr
     sink = plugin._sink
     result = plugin.dispatch("config", {"min_vx": 0.025})
     assert result["ok"] and result["min_vx"] == 0.025
-    assert result["control_interface"]["limits"]["min_magnitude"] == [0.025, 0, 0, 0, 0, 0]
+    assert result["control_interface"]["limits"]["min_magnitude"] == [0.025, 0, 0, 0, 0, 0.15]
+    assert result["control_interface"]["limits"]["min_magnitude_moving"] == [0.025, 0, 0, 0, 0, 0]
     assert plugin._backend.messages[-1] == [0] * 6
     assert plugin._sink is sink
     assert plugin._inbox.info()["pending"] == 0 and plugin._inbox.info()["active"]
