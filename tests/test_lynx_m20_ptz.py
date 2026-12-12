@@ -12,6 +12,16 @@ def cfg():
             "absolute_stop_verified":True,"channel_id":1,"speed_limit":10,"absolute_limits":{"azimuth":[0,30],"elevation":[0,20],"absoluteZoom":[1,5]}}
 
 class CardTest(unittest.TestCase):
+    def test_enabled_control_registers_independent_feedback(self):
+        import device
+        from types import SimpleNamespace
+        from common.vendor_runtime import DriverBundle
+        nodes=SimpleNamespace(is_pro=True,streams={},rtsp_streams={},motion_event_topic="/test/events")
+        config={"model_variant":"pro","host_health":{"enabled":False},"network_status":{"enabled":False},"ptz":cfg()}
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes",return_value=nodes):
+            bundle=DriverBundle(device.build_plugins(config,"test",None))
+        names={tool["name"] for tool in bundle.get_all_tools()}
+        self.assertTrue({"ptz","ptz_state"}<=names)
     def test_stopmotion_interrupts_active_pulse_before_deadline(self):
         entered=threading.Event()
         zero=threading.Event()

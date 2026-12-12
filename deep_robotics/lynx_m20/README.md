@@ -52,6 +52,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 
 ## 云台控制（PTZ）
 
+启用本Actuator时同时注册复用#771实现的独立`ptz_state` Sensor，两者使用同一已核验设备/channel/凭据配置，状态查询不发PUT。两卡职责保持独立，控制回执不当作反馈；无需先切换到另一张PR镜像才能读取状态。默认控制仍禁用。
+
 #766 为 Actuator，状态读取迁入独立 ptz_state。默认禁用；仅经现场核实独占控制、设备 momentary 限时语义、速度限幅和停止能力后设置相应配置，所有非零控制需 confirm=true。move/zoom 使用设备端 100–1000ms 限时脉冲并在 finally 请求零速度；move_to 使用实际 absoluteEx/capabilities 与安装范围双重校验，查询目标反馈，超时/异常/完成后请求停止。停止回执不证明物理停稳，停止失败锁定新控制直到显式停止回执，HTTP 超时不是硬件停止保证。绝对定位目标反馈仅代表原生报告值，实际尺度、限位/失联停止、外部控制仲裁待现场验证。预置位/对焦/巡航未开放。
 
 协议：海康开放平台《云台和跟随定位》absoluteEx 和旧 ISAPI momentary/continuous 互操作契约；本机只读认证已通过，但控制语义不能以通用文档代替实际验证。
