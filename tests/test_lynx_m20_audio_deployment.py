@@ -25,6 +25,16 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_bridge_mode_skips_parent_core_participant(self):
+        import main as entry
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            profile=Path(directory)/"core.xml"
+            profile.write_text("<dds/>")
+            with patch.dict(os.environ,{"M20_CORE_FASTDDS_PROFILE":str(profile)}), \
+                 patch.object(entry,"configure_body_dds"), patch.object(entry,"run_driver") as run:
+                entry.main()
+            self.assertIsNone(run.call_args.kwargs["core_domain_override"])
     def test_service_contract(self):
         svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         env = dict(line.split("=",1) for line in svc["environment"])
