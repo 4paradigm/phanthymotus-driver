@@ -59,3 +59,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 - Credentials and RTSP URL must be mounted under `/run/secrets`; never commit them.
 
 M20 Pro read-only probing confirmed channel 101 as visible light: authenticated native snapshot 2688×1520 and one TCP RTSP JPEG frame were obtained. `snapshot_channel_id: 101` is configured, while the Card stays disabled until the approved container Secret and official image are deployed. Continuous stream lifecycle and Driver/MCP/Core/Canvas acceptance remain outstanding. The preview and snapshot publishers are prepared before the Core DDS bridge starts.
+
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。

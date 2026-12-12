@@ -44,3 +44,8 @@ inspection_camera:
   allow_plain_http: false
   credential_file: /run/secrets/m20_hikvision.json
   snapshot_channel_id: 101
+
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false
