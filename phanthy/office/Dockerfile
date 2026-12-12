@@ -5,7 +5,15 @@ ARG UBUNTU_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
 
 RUN grep -RIl 'mirrors.tencentyun.com/ubuntu-ports' /etc/apt 2>/dev/null | \
     xargs -r sed -i "s#http://mirrors.tencentyun.com/ubuntu-ports#${UBUNTU_MIRROR}#g" && \
-    apt-get update && apt-get install -y --no-install-recommends openssh-client curl && \
+    apt-get update && \
+    aes_imports='from cryptography.hazmat.primitives import padding; from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes' && \
+    if python3 -B -c "$aes_imports" 2>/dev/null; then \
+        echo "Fanshi+ callbacks use cryptography from the ROS base image"; \
+    else \
+        echo "Installing python3-cryptography for Fanshi+ callbacks"; \
+        apt-get install -y --no-install-recommends python3-cryptography && python3 -B -c "$aes_imports"; \
+    fi && \
+    apt-get install -y --no-install-recommends openssh-client curl && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
@@ -22,7 +30,7 @@ RUN mkdir -p /work/windows/deps && cd /work/windows/deps && \
 
 COPY common/       /work/common/
 COPY windows/      /work/windows/
-COPY main.py device.py frontdesk.py config.yaml /work/
+COPY main.py device.py frontdesk.py fanshi_message_send.py fanshi_message_receive.py fanshi_callback.py fanshi_http.py config.yaml /work/
 COPY deploy/       /deploy/
 
 ENV PYTHONUNBUFFERED=1

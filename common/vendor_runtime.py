@@ -282,6 +282,10 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
             self.end_headers()
 
+        def dispatch_tool(self, bundle, name, arguments):
+            """Drivers can enforce request-specific access before calling a tool."""
+            return bundle.dispatch(name, arguments)
+
         def do_POST(self):
             if self.path != "/mcp":
                 self.send_json(404, {"error": "not found"})
@@ -315,7 +319,7 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     ok({"tools": bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    result = bundle.dispatch(name, params.get("arguments") or {})
+                    result = self.dispatch_tool(bundle, name, params.get("arguments") or {})
                     # A card may mark a string in its result to say "tell me
                     # when this reply is out" (an admitted recording holds its
                     # completion until then).  The runtime does not interpret
