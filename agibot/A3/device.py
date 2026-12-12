@@ -2006,17 +2006,50 @@ class A3Nodes:
         self.speaker_pub = getattr(self, "speaker_pub", None) or self.robot.create_publisher(
             self._AudioPlayback, "/audiohal/audio/playback", 10)
 
+        received = published = rejected = 0
+
         def callback(msg):
+            nonlocal received, published, rejected
+            received += 1
+            try:
+                if msg.format != "audio/pcm-16k":
+                    raise ValueError(f"unsupported audio format {msg.format!r}")
+                payload = bytes(msg.data)
+                if not payload:
+                    return
+                if len(payload) % 2:
+                    raise ValueError("PCM16 payload must contain complete 16-bit samples")
+            except (TypeError, ValueError) as exc:
+                rejected += 1
+                if rejected == 1 or rejected % 100 == 0:
+                    print(f"[speaker] rejected={rejected} topic={input_topic}: {exc}", flush=True)
+                return
             out = self._AudioPlayback()
             if hasattr(out, "stamps") and hasattr(msg, "header"):
                 out.stamps = msg.header.stamp
-            out.data = msg.data
+            out.info.channels = 1
+            out.info.sample_rate = 16000
+            out.info.sample_format = "S16LE"
+            out.info.coding_format = "PCM"
+            out.data.data = payload
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
-            self.speaker_pub.publish(out)
+            try:
+                self.speaker_pub.publish(out)
+            except Exception as exc:
+                print(f"[speaker] publish failed topic={input_topic}: {exc}", flush=True)
+                return
+            published += 1
+            if published == 1 or published % 1000 == 0:
+                print(f"[speaker] topic={input_topic} received={received} "
+                      f"published={published} rejected={rejected}", flush=True)
 
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+        # Perception TTS publishes BEST_EFFORT. A RELIABLE reader cannot
+        # match it; BEST_EFFORT also accepts RELIABLE audio writers.
+        qos = QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT)
         self.speaker_subscription = self.core.create_subscription(
-            self._AudioChunk, input_topic, callback, 5)
+            self._AudioChunk, input_topic, callback, qos)
 
     def speaker_stop(self):
         sub = getattr(self, "speaker_subscription", None)
@@ -4977,6 +5010,7 @@ class SpeakerPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self.topic = ""
+        self._lock = threading.RLock()
 
     def get_tool(self):
         return tool("speaker", "actuator", "A3 扬声器（订阅 audio/pcm-16k 并输出到 AudioPlayback）",
@@ -4988,21 +5022,26 @@ class SpeakerPlugin:
         pass
 
     def stop(self):
-        self.nodes.speaker_stop()
+        with self._lock:
+            self.nodes.speaker_stop()
+            self.topic = ""
 
     def dispatch(self, action, args):
-        if action in ("start", "play"):
-            self.topic = str(args.get("input_topic") or "")
-            if not self.topic:
-                return {"state": "ready", "message": "等待 input_topic"}
-            self.nodes.speaker_start(self.topic)
-            return {"state": "running", "topic": self.topic}
-        if action in ("stop", "interrupt"):
-            self.nodes.speaker_stop()
-            return {"state": "idle"}
-        if action == "info":
-            return {"state": "running" if self.topic else "idle", "topic": self.topic}
-        raise ValueError(f"speaker: unknown action {action!r}")
+        with self._lock:
+            if action in ("start", "play"):
+                topic = str(args.get("input_topic") or self.topic or "").strip()
+                if not topic:
+                    return {"state": "ready", "message": "等待 input_topic"}
+                self.stop()
+                self.nodes.speaker_start(topic)
+                self.topic = topic
+                return {"state": "running", "topic": self.topic}
+            if action in ("stop", "interrupt"):
+                self.stop()
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "running" if self.topic else "idle", "topic": self.topic}
+            raise ValueError(f"speaker: unknown action {action!r}")
 
 
 class InteractionPlugin:

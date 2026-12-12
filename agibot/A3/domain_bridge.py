@@ -197,7 +197,8 @@ class _BridgeSubscription:
         self._process = context.Process(
             target=_run_subscription,
             args=(self._messages, self._stop, profile, domain, topic,
-                  _type_name(msg_type), qos),
+                  _type_name(msg_type), getattr(qos, "depth", qos),
+                  getattr(qos, "reliability", None)),
             name="a3-core-domain-bridge-subscription", daemon=True)
         self._thread = threading.Thread(target=self._dispatch, daemon=True,
                                         name="a3-core-domain-bridge-dispatch")
@@ -235,7 +236,8 @@ class _BridgeSubscription:
         self._thread.join(timeout=1)
 
 
-def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
+def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth,
+                      reliability=None):
     try:
         from common import logsafe
         logsafe.install()
@@ -273,7 +275,8 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
         return
     rclpy.init()
     node = Node("agibot_a3_core_bridge_subscription")
-    qos = QoSProfile(depth=int(qos_depth), reliability=ReliabilityPolicy.RELIABLE)
+    qos = QoSProfile(depth=int(qos_depth), reliability=(
+        ReliabilityPolicy.RELIABLE if reliability is None else reliability))
     node.create_subscription(msg_type, topic,
                              lambda msg: messages.put(serialize_message(msg)), qos)
     print(f"[dds-bridge] subscriber created topic={topic} type={type_name}", flush=True)
