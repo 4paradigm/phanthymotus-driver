@@ -110,6 +110,14 @@ class Camera:
 
     def start(self):pass
 
+    def prepare_core(self):
+        # CoreBridge cannot add publishers after its child process starts.
+        from sensor_msgs.msg import CompressedImage
+        if self.pub is None:
+            self.pub=self.nodes.core.create_publisher(CompressedImage,self.topic,2)
+        if self.snapshot_pub is None:
+            self.snapshot_pub=self.nodes.core.create_publisher(CompressedImage,self.snapshot_topic,2)
+
     def info(self):
         with self.lock:
             running=self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
@@ -219,9 +227,8 @@ class Camera:
         stopped=self.stop()
         if stopped.get('state')=='error':return stopped
         try:
-            from sensor_msgs.msg import CompressedImage
             if self.pub is None:
-                self.pub=self.nodes.core.create_publisher(CompressedImage,self.topic,2)
+                self.prepare_core()
             with self.lock:
                 self.cancel.clear()
                 self.count=self.retries=0

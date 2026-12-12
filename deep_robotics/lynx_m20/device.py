@@ -552,5 +552,7 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     if config.get("thermal_camera", {}).get("enabled") is True:
         from thermal_camera import build as build_thermal_camera
-        plugins.append(build_thermal_camera(nodes, namespace, config["thermal_camera"]))
+        camera = build_thermal_camera(nodes, namespace, config["thermal_camera"])
+        camera.prepare_core()
+        plugins.append(camera)
     return plugins

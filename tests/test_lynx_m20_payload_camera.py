@@ -1,6 +1,7 @@
 import sys, unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
+from types import ModuleType
 from types import SimpleNamespace as N
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
@@ -10,6 +11,19 @@ from rtsp_camera import Camera, jpeg_dimensions, Frames
 JPEG=bytes.fromhex("ffd8ffc0000b080002000301011100ffd9")
 
 class PayloadCameraTests(unittest.TestCase):
+    def test_publishers_prepared_before_core_bridge_starts(self):
+        sensor=ModuleType("sensor_msgs")
+        msg=ModuleType("sensor_msgs.msg")
+        msg.CompressedImage=type("CompressedImage",(),{})
+        sensor.msg=msg
+        nodes=Mock()
+        card=Camera(nodes,"test","camera",{"enabled":True})
+        with patch.dict(sys.modules,{"sensor_msgs":sensor,"sensor_msgs.msg":msg}):
+            card.prepare_core()
+            card.prepare_core()
+        self.assertEqual(2,nodes.core.create_publisher.call_count)
+        self.assertEqual("/test/lynx_m20/camera",nodes.core.create_publisher.call_args_list[0].args[1])
+        self.assertEqual("/test/lynx_m20/camera/snapshot",nodes.core.create_publisher.call_args_list[1].args[1])
     def test_jpeg_dimensions_and_rejection(self):
         self.assertEqual((3,2),jpeg_dimensions(JPEG))
         for raw in (b"not image",b"\xff\xd8\xff\xd9",JPEG[:-2]):
