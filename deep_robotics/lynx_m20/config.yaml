@@ -27,3 +27,7 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+host_health:
+  enabled: true
+  frequency_hz: 1

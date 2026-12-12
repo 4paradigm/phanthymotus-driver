@@ -340,7 +340,12 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
+        # Shared catalogs legitimately list the independent S10 Pro driver.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("|") and "deep_robotics/lynx_m20" in line]
+            self.assertTrue(rows, str(path))
+            self.assertTrue(all(old_model not in row.lower() for row in rows), str(path))
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
         self.assertEqual([], stale)
 
