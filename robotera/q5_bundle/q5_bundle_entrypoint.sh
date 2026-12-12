@@ -41,9 +41,21 @@ driver_pid=$!
 ) &
 bridge_pid=$!
 
+(
+  export ROS_DOMAIN_ID="${AGENT_CORE_ROS_DOMAIN_ID:-42}"
+  export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+  export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-0}"
+  export Q5_DRIVER_URL="${Q5_DRIVER_URL:-http://127.0.0.1:15793/mcp}"
+  # 与 bus bridge 一样，不把 CycloneDDS 配置带进 Fast DDS 发现。
+  unset CYCLONEDDS_URI
+  exec python3 /work/q5_teleop_bridge.py
+) &
+teleop_pid=$!
+
 shutdown() {
   trap - TERM INT EXIT
-  kill -TERM "$bridge_pid" "$driver_pid" 2>/dev/null || true
+  kill -TERM "$teleop_pid" "$bridge_pid" "$driver_pid" 2>/dev/null || true
+  wait "$teleop_pid" 2>/dev/null || true
   wait "$bridge_pid" 2>/dev/null || true
   wait "$driver_pid" 2>/dev/null || true
 }
@@ -51,6 +63,6 @@ shutdown() {
 trap shutdown TERM INT EXIT
 
 # The media bridge is a child of main.py and is shut down with it.
-wait -n "$driver_pid" "$bridge_pid"
+wait -n "$driver_pid" "$bridge_pid" "$teleop_pid"
 exit_code=$?
 exit "$exit_code"
