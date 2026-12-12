@@ -273,7 +273,15 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
         return
     rclpy.init()
     node = Node("agibot_a3_core_bridge_subscription")
-    qos = QoSProfile(depth=int(qos_depth), reliability=ReliabilityPolicy.RELIABLE)
+    # Audio arrives from perception's publishers, which are best-effort (TTS
+    # /perception/tts, the music and mixer outputs). A RELIABLE subscriber does
+    # not match a best-effort publisher — rclpy logs "offering incompatible QoS.
+    # No messages will be received" and the speaker stays silent. A best-effort
+    # subscriber matches either kind; late PCM is worthless anyway. Everything
+    # else keeps RELIABLE.
+    reliability = (ReliabilityPolicy.BEST_EFFORT if type_name == "audio_msgs/msg/AudioChunk"
+                   else ReliabilityPolicy.RELIABLE)
+    qos = QoSProfile(depth=int(qos_depth), reliability=reliability)
     node.create_subscription(msg_type, topic,
                              lambda msg: messages.put(serialize_message(msg)), qos)
     print(f"[dds-bridge] subscriber created topic={topic} type={type_name}", flush=True)
