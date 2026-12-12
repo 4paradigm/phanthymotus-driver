@@ -1,6 +1,7 @@
 import json,struct,sys,unittest
+from types import ModuleType
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
 from thermometry import decode_matrix,measure, Thermometry
@@ -12,6 +13,27 @@ def fixture(**changes):
     return (part(b"application/json",json.dumps({"JpegPictureWithAppendData":m}).encode())+
             part(b"image/jpeg",b"\xff\xd8\xff\xd9")+part(b"application/octet-stream",struct.pack("<4f",10,20,30,40))+b"--b--\r\n")
 class MatrixTests(unittest.TestCase):
+    def test_matrix_publisher_prepared_before_bridge_start(self):
+        std=ModuleType("std_msgs")
+        msg=ModuleType("std_msgs.msg")
+        msg.String=type("String",(),{})
+        std.msg=msg
+        nodes=Mock()
+        card=Thermometry(nodes,"test",{"enabled":True})
+        with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}):
+            card.prepare_core()
+            card.prepare_core()
+        nodes.core.create_publisher.assert_called_once_with(msg.String,"/test/lynx_m20/thermometry/matrix",1)
+    def test_real_device_descriptor_and_jpeg_media_type(self):
+        raw=fixture(channelID=2,channel=None,visiblePicLen=0)
+        raw=raw.replace(b'"channel": null, ',b'').replace(b'image/jpeg',b'image/pjpeg')
+        matrix=decode_matrix("multipart/form-data; boundary=b",raw,2)
+        self.assertEqual((2,2),(matrix["width"],matrix["height"]))
+    def test_device_jpeg_checksum_trailer(self):
+        raw=fixture(channelID=2,channel=None,jpegPicLen=6)
+        raw=raw.replace(b'"channel": null, ',b'').replace(b'image/jpeg',b'image/pjpeg')
+        raw=raw.replace(b'\xff\xd8\xff\xd9',b'\xff\xd8\xff\xd9\x9c\x52')
+        self.assertEqual(2,decode_matrix("multipart/form-data; boundary=b",raw,2)["width"])
     def test_point_and_region(self):
         m=decode_matrix("multipart/mixed; boundary=b",fixture(),2)
         self.assertEqual(40,measure(m,1,1,1,1)["mean_c"])

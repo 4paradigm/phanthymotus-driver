@@ -53,7 +53,8 @@ def decode_matrix(content_type,raw,channel):
         w,h=m["jpegPicWidth"],m["jpegPicHeight"]
         if type(w) is not int or type(h) is not int or min(w,h)<1 or w*h>MAX_PIXELS:
             raise ValueError("invalid matrix dimensions")
-        if m.get("channel")!=channel or m.get("isFreezedata") is not False or m.get("temperatureDataLength")!=4:
+        channels=[m[key] for key in ("channelID","channel") if key in m]
+        if not channels or any(type(value) is not int or value!=channel for value in channels) or m.get("isFreezedata") is not False or m.get("temperatureDataLength")!=4:
             raise ValueError("channel/frozen/encoding not supported")
         n=m["p2pDataLen"]
         if type(n) is not int or n!=w*h*4:
@@ -64,10 +65,13 @@ def decode_matrix(content_type,raw,channel):
             raise ValueError("invalid image lengths")
         if len(parts)!=2+int(jpeg>0)+int(visible>0):
             raise ValueError("multipart count mismatch")
+        def image_payload_valid(payload):
+            end=payload.rfind(b"\xff\xd9")
+            return payload.startswith(b"\xff\xd8") and end>=2 and len(payload)-end-2<=4
         i=1
         if jpeg:
             pic=parts[i].get_payload(decode=True)
-            if parts[i].get_content_type()!="image/jpeg" or len(pic)!=jpeg or not pic.startswith(b"\xff\xd8") or not pic.endswith(b"\xff\xd9"):
+            if parts[i].get_content_type() not in ("image/jpeg","image/pjpeg") or len(pic)!=jpeg or not image_payload_valid(pic):
                 raise ValueError("invalid thermal JPEG")
             i+=1
         binary=parts[i].get_payload(decode=True)
@@ -75,7 +79,7 @@ def decode_matrix(content_type,raw,channel):
             raise ValueError("invalid matrix part")
         if visible:
             pic=parts[i+1].get_payload(decode=True)
-            if parts[i+1].get_content_type()!="image/jpeg" or len(pic)!=visible or not pic.startswith(b"\xff\xd8") or not pic.endswith(b"\xff\xd9"):
+            if parts[i+1].get_content_type() not in ("image/jpeg","image/pjpeg") or len(pic)!=visible or not image_payload_valid(pic):
                 raise ValueError("invalid visible JPEG")
         return {"width":w,"height":h,"binary":binary,"received_at_ms":int(time.time()*1000)}
     except (KeyError,TypeError,IndexError,UnicodeError,AttributeError) as exc:
@@ -113,6 +117,12 @@ class Thermometry:
     def start(self):pass
     def stop(self):return {"state":"idle"}
 
+    def prepare_core(self):
+        # CoreBridge publisher lanes must be registered before its process starts.
+        from std_msgs.msg import String
+        if self.pub is None:
+            self.pub=self.nodes.core.create_publisher(String,self.topic,1)
+
     def _matrix(self):
         if self.cfg.get("matrix_float32_c_verified") is not True:
             raise ValueError("matrix layout/unit not verified")
@@ -121,9 +131,9 @@ class Thermometry:
         return decode_matrix(content,raw,ch)
 
     def _publish(self,m):
-        from std_msgs.msg import String
         if self.pub is None:
-            self.pub=self.nodes.core.create_publisher(String,self.topic,1)
+            self.prepare_core()
+        from std_msgs.msg import String
         sample={"schema":"lynx.thermal_matrix/1","width":m["width"],"height":m["height"],
                 "encoding":"float32-le-base64","unit":"C","invalid_pixels":"nonfinite",
                 "received_at_ms":m["received_at_ms"],"data":base64.b64encode(m["binary"]).decode("ascii")}

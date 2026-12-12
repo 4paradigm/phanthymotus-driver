@@ -552,5 +552,7 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     if config.get("thermometry", {}).get("enabled") is True:
         from thermometry import build as build_thermometry
-        plugins.append(build_thermometry(nodes, namespace, config["thermometry"]))
+        thermometry = build_thermometry(nodes, namespace, config["thermometry"])
+        thermometry.prepare_core()
+        plugins.append(thermometry)
     return plugins
