@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -28,9 +29,18 @@ class M20Nodes:
         self.is_pro = self.variant == "pro"
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        self.core_bridge = None
+        if core_profile:
+            from domain_bridge import CoreBridge
+            self.core_bridge = CoreBridge(
+                core_profile, config.get("ros", {}).get("core_domain_id", 42), self.robot.get_clock(),
+            )
+            self.core = self.core_bridge
+        else:
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -550,7 +560,8 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    if config.get("remote_controller", {}).get("enabled", False) is True:
-        from remote_controller import build as build_remote_controller
-        plugins.append(build_remote_controller(nodes, namespace, config.get("remote_controller", {})))
+    from remote_controller import build as build_remote_controller
+    plugins.append(build_remote_controller(nodes, namespace, config.get("remote_controller", {})))
+    if nodes.core_bridge is not None:
+        nodes.core_bridge.start()
     return plugins

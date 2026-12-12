@@ -28,7 +28,7 @@ def imu_sample(msg):
 
 class StreamCard:
     """One owner for subscription generation, sample freshness and output."""
-    def __init__(self,nodes,namespace,name,description,config,sources,output_format="data/json"):
+    def __init__(self,nodes,namespace,name,description,config,sources,output_format="data/json",publisher=None):
         self.nodes=nodes
         self.name=name
         self.description=description
@@ -38,7 +38,7 @@ class StreamCard:
         self.topic=f"/{namespace}/lynx_m20/{name}"
         self.lock=threading.RLock()
         self.subs=[]
-        self.pub=None
+        self.pub=publisher
         self.running=False
         self.generation=0
         self.samples={}

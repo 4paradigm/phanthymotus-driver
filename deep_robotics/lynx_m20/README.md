@@ -40,8 +40,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+2026-12-12 GOS 只读检查确认 `/HANDLE_STEER` 为 `drdds/msg/Steer` 且存在 Publisher；本次 5 秒只读订阅未收到样本。历史用户操作时段曾取得六轴真实样本，但不能据此识别操作者、控制器物理连接或控制权归属。新 Card 的真实持续流、MCP/Core/Dashboard 展示、启动停止及部署验收仍待对应镜像验证。
 
 ## remote_controller
 
-Passive /HANDLE_STEER drdds/Steer normalized axes only; existing IDL confirms axis range but actual human-controller source not verified. No buttons, connectivity, takeover or arbitration claims; operator_active/takeover/connected null. Disabled by default; before enabling verify source using authorized human operation. No commands or motion modifications.
+只读订阅 `/HANDLE_STEER`（`drdds/msg/Steer`）六个 [-1, 1] 轴。`info` 返回输入流状态、样本年龄和非零输入，样本 3 秒后过期。Card 复用 #774 的车体 DDS 选择、Core 单独进程与 loopback Bridge，消息输出至 `/{namespace}/lynx_m20/remote_controller` 的 `data/json`。默认配置允许使用者显式启动只读订阅，停卡会释放订阅。输入流数据不证明遥控器物理连接或控制权归属，因此 `connected`、`takeover`、`operator_active` 和 `buttons` 均为 null；不发送机器人命令、不更改运动行为。
