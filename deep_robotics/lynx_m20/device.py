@@ -571,6 +571,9 @@ def build_plugins(config, namespace, ros2):
         raise ValueError("unsupported audio backend")
     if backend == "hikvision" and str(config.get("model_variant", "standard")).lower() != "pro":
         raise ValueError("HIKMICRO audio backend requires model_variant: pro")
+    if backend == "alsa" and config.get("microphone", {}).get("enabled") is True:
+        if os.environ.get("M20_ALSA_PASSTHROUGH") != "true" or not os.path.isdir("/dev/snd"):
+            raise ValueError("ALSA needs approved /dev/snd mapping via deploy/alsa.override.yml")
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))

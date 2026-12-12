@@ -24,6 +24,14 @@ def modules():
     return {"audio_msgs":pkg,"audio_msgs.msg":msg}
 
 class DeploymentTests(unittest.TestCase):
+    def test_enabled_alsa_requires_explicit_device_passthrough(self):
+        svc=yaml.safe_load((DRIVER/"deploy/alsa.override.yml").read_text())["services"]["deep-robotics-lynx-m20"]
+        self.assertEqual(["/dev/snd:/dev/snd"],svc["devices"])
+        self.assertEqual("true",svc["environment"]["M20_ALSA_PASSTHROUGH"])
+        with patch.dict("os.environ",{},clear=True),patch.object(device,"M20Nodes") as nodes:
+            with self.assertRaisesRegex(ValueError,"ALSA needs"):
+                device.build_plugins({"microphone":{"enabled":True},"audio":{"backend":"alsa"}},"test",None)
+        nodes.assert_not_called()
     def test_bridge_mode_skips_parent_core_participant(self):
         import main as entry
         import os
