@@ -67,3 +67,6 @@ Use this override only through the approved Compose/Dashboard route. The project
 
 
 The normal `service.yml` now consumes the three `M20_HIKVISION_*_FILE` host-path variables directly. When unset, read-only `/dev/null` placeholders leave hardware disabled and preserve the image's default config. To activate an approved complete configuration, also set `M20_HIKVISION_CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml`. Set these deployment environment values before company Compose/Dashboard creation; the separately shipped override is an alternative for an explicitly composed deployment, not an automatically loaded fragment. The project workbench validates the same concrete files and supplies the equivalent mounts/CONFIG_PATH directly.
+
+
+For the optional host ALSA backend, the standard deployment intentionally supplies no sound device. To enable ALSA on a separately approved machine that actually has a sound card, apply `/deploy/alsa.override.yml` (maps `/dev/snd:/dev/snd` and sets `M20_ALSA_PASSTHROUGH=true`) along with an explicit enabled/device configuration. The factory rejects enabled ALSA before hardware initialization unless both the flag and mapped sound directory exist. The current M20 Pro HIKMICRO network-audio route needs no `/dev/snd` mapping.
