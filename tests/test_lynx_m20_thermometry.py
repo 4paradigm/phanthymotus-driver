@@ -24,3 +24,11 @@ class CardTest(unittest.TestCase):
 
     def test_query_disabled(self):
         self.assertEqual("error",build(None,"test",{}).dispatch("query",{})["state"])
+
+    def test_start_is_running_without_device_io(self):
+        client=Mock()
+        card=build(None,"test",{"enabled":True,"channel_id":2,"scene_id":1})
+        card.client=client
+        self.assertEqual("running",card.dispatch("start",{})["state"])
+        client.request.assert_not_called()
+        client.request_response.assert_not_called()

@@ -142,7 +142,7 @@ class Thermometry:
     def dispatch(self,action,args):
         if action=="stop":return self.stop()
         if self.cfg.get("enabled") is not True:return {"state":"error","error":"disabled"}
-        if action=="start":return {"state":"ready","matrix_enabled":self.cfg.get("matrix_float32_c_verified") is True}
+        if action=="start":return {"state":"running","matrix_enabled":self.cfg.get("matrix_float32_c_verified") is True}
         with self.lock:
             try:
                 if action in ("info","query","thermometry"):
