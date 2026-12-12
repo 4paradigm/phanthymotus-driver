@@ -41,3 +41,35 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Optional microphone
+
+Uses the existing Core audio/pcm-16k (AudioChunk, mono S16_LE, 16 kHz).
+ALSA remains the default, and this card is disabled until explicitly enabled.
+For verified M20 Pro HIKMICRO deployments, choose audio.backend=hikvision with
+the approved isolated network, exclusive device audio access and a read-only
+credential mount at /run/secrets/m20_hikvision.json. Use the existing CONFIG_PATH
+deployment mechanism with the complete configuration, including model_variant:
+pro. For HTTP, explicitly set allow_http=true; HTTPS verification stays enabled.
+Never put credential values in Git. Audio starts only after an explicit MCP
+start action; stop releases the direction and closes/restores the last session.
+The other audio card is delivered separately and uses the same shared backend.
+Local tests do not establish production image or physical audio acceptance.
+
+HIKMICRO HTTPS now requires the same mounted device certificate and certificate CN as the camera/PTZ cards (`/run/secrets/m20_hikvision_device_cert.pem`); certificate chain and hostname checks remain enabled. The shared speaker PUT uses standard HTTP chunked framing, which still requires physical verification on its exact image. The component installs `requests` from `requirements.txt`, ALSA utilities for its optional ALSA backend and the shared `AudioChunk` message package. These dependencies increase the component image; apt uses `--no-install-recommends`, and source/build/log artifacts are removed after the ROS install tree is produced. The default ALSA backend needs host `/dev/snd` if explicitly enabled; this M20 Pro has no proven host ALSA device, so the current HIKMICRO acceptance path keeps ALSA disabled and uses the approved network-audio configuration.
+
+
+## Optional HIKMICRO deployment files
+
+The standard `service.yml` does not enable any HIKMICRO hardware. The image also ships `/deploy/hikvision.override.yml` as an explicit Compose override for an approved HIKMICRO deployment. Supply absolute paths to three existing host files using `M20_HIKVISION_CREDENTIAL_FILE` (credential JSON), `M20_HIKVISION_CA_FILE` (device certificate) and `M20_HIKVISION_CONFIG_FILE` (complete Driver YAML based on this image's config). All mounts are read-only and missing files are not silently created. The override sets `CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` and Pro model selection; preserve the standard DDS service configuration. Enable only the Card being tested in that complete YAML; keep PTZ controls disabled until onsite safety checks pass. No credential values belong in Git, PR descriptions or shell arguments.
+
+Use this override only through the approved Compose/Dashboard route. The project container workbench now has an opt-in HIKMICRO configuration panel for these three existing files. It validates the complete JSON configuration (also valid YAML), adds only the three read-only mounts and checks them after startup. Its 40 local tests pass; real Driver replacement through that path remains to be verified. Merely switching the image without preparing these files does not enable the hardware. Do not hand-edit company-generated Compose files. With the process-isolated bridge enabled, the parent runtime skips Core-domain participant creation; only the spawned child uses the fleet loopback profile.
+
+
+The normal `service.yml` now consumes the three `M20_HIKVISION_*_FILE` host-path variables directly. When unset, read-only `/dev/null` placeholders leave hardware disabled and preserve the image's default config. To activate an approved complete configuration, also set `M20_HIKVISION_CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml`. Set these deployment environment values before company Compose/Dashboard creation; the separately shipped override is an alternative for an explicitly composed deployment, not an automatically loaded fragment. The project workbench validates the same concrete files and supplies the equivalent mounts/CONFIG_PATH directly.
+
+
+For the optional host ALSA backend, the standard deployment intentionally supplies no sound device. To enable ALSA on a separately approved machine that actually has a sound card, apply `/deploy/alsa.override.yml` (maps `/dev/snd:/dev/snd` and sets `M20_ALSA_PASSTHROUGH=true`) along with an explicit enabled/device configuration. The factory rejects enabled ALSA before hardware initialization unless both the flag and mapped sound directory exist. The current M20 Pro HIKMICRO network-audio route needs no `/dev/snd` mapping.
+
+
+The optional ALSA backend is intentionally retained for explicitly mapped supported machines, so `alsa-utils` remains in this component image to supply aplay/arecord without runtime package installation. Splitting a second ALSA-specific image would duplicate this Driver; the current bounded package growth is accepted as the cost of the retained backend. A failed device close never prevents a separate configuration-restore attempt; readback is required before discarding the original configuration, and unresolved close/restore phases remain latched for retry.

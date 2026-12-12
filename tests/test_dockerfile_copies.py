@@ -54,6 +54,15 @@ def _copied_sources(dockerfile: Path):
 @pytest.mark.parametrize('dockerfile', DOCKERFILES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_copied_path_exists(dockerfile):
     context = dockerfile.parent
+    # build.sh stages existing declared extra directories under their basenames.
+    import yaml
+    metadata = context / "driver.yaml"
+    config = yaml.safe_load(metadata.read_text(encoding="utf-8")) if metadata.is_file() else {}
+    extras = {}
+    for extra in (config or {}).get("build_context_extras", []):
+        source = (context / extra).resolve()
+        if source.is_dir():
+            extras[source.name] = source
     missing = []
     for line, src in _copied_sources(dockerfile):
         # Globs and build-ARG interpolation (`${REV}`) both resolve at build
@@ -64,6 +73,9 @@ def test_every_copied_path_exists(dockerfile):
         # from the driver directory, with common/ staged in beforehand.
         candidate = context / src
         if candidate.exists() or (ROOT / src).exists():
+            continue
+        parts = Path(src).parts
+        if parts and parts[0] in extras and extras[parts[0]].joinpath(*parts[1:]).exists():
             continue
         missing.append((src, line[:90]))
     assert not missing, (
