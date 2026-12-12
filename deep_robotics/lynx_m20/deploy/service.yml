@@ -4,6 +4,10 @@ deep-robotics-lynx-m20:
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # /dev/null keeps the standard disabled configuration deployable without Secrets.
+    - ${M20_HIKVISION_CREDENTIAL_FILE:-/dev/null}:/run/secrets/m20_hikvision.json:ro
+    - ${M20_HIKVISION_CA_FILE:-/dev/null}:/run/secrets/m20_hikvision_device_cert.pem:ro
+    - ${M20_HIKVISION_CONFIG_FILE:-/dev/null}:/run/secrets/m20_hikvision_driver.yaml:ro
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20
@@ -13,6 +17,7 @@ deep-robotics-lynx-m20:
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - M20_CORE_FASTDDS_PROFILE=/opt/phanthy-motus/dds-local.xml
     - PYTHONUNBUFFERED=1
+    - CONFIG_PATH=${M20_HIKVISION_CONFIG_PATH:-/work/deep_robotics/lynx_m20/config.yaml}
   logging:
     driver: local
     options:
