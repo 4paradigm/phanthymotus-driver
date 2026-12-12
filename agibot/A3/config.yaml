@@ -36,32 +36,26 @@ plugins:
     enabled: true
   camera:
     enabled: false
-    # Which camera streams to mirror; keys of the CAMERA_TOPICS table in device.py.
+    # Which camera streams to mirror; keys of cameras.STREAMS (agibot/A3/cameras.py).
+    # Also the stream list the ext_camera card offers.
     # RGB is re-encoded to JPEG and depth to zlib-compressed uint16 on the fly
     # (default includes chest D457 depth, image/depth-zlib).
     # The current HAL advertises wrist D405 topics but emits no Image samples;
     # those unavailable streams are intentionally omitted until firmware fixes them.
     streams: ["head_left_fisheye", "head_right_fisheye", "head_rear_fisheye", "head_stereo_left_fisheye", "head_stereo_right_fisheye", "armpit_right_fisheye", "chest_front_d457_rgb", "chest_front_d457_depth", "waist_front_d415_rgb", "waist_front_d415_depth"]
-  camera_head_left:
+  # Multi-instance camera card: each canvas card selects one stream from
+  # plugins.camera.streams and declares its camera_info.
+  ext_camera:
     enabled: true
-  camera_head_right:
-    enabled: true
-  camera_chest_rgb:
-    enabled: true
-  camera_chest_depth:
-    enabled: true
-  camera_head_rear:
-    enabled: true
-  camera_head_stereo_left:
-    enabled: true
-  camera_head_stereo_right:
-    enabled: true
-  camera_armpit_right:
-    enabled: true
-  camera_waist_rgb:
-    enabled: true
-  camera_waist_depth:
-    enabled: true
+    # Instance -> stream mapping, restored after a driver restart.
+    state_file: "/opt/phanthy-motus/data/a3-ext-camera.json"
+    # Preview encoding defaults (overridable via A3_RELAY_MAX_DIMENSION /
+    # A3_RELAY_JPEG_QUALITY / A3_RELAY_MAX_FPS / A3_LOCAL_JPEG_QUALITY).
+    preview:
+      max_dimension: 384
+      jpeg_quality: 30
+      max_fps: 6
+      local_jpeg_quality: 50
   lidar_cloud:
     enabled: true
   battery:

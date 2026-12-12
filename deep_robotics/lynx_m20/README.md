@@ -34,13 +34,21 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 型号边界
 
-默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
+部署环境变量 `M20_MODEL_VARIANT` 优先于 YAML 的 `model_variant`；公共镜像保留 `standard` 默认值。M20 Pro 真机部署应明确设置 `M20_MODEL_VARIANT=pro`，使里程计、导航及设备注册名称与实际型号一致。非法型号值会在硬件节点初始化前报错，不静默降级。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+机器人已到位。2026-12-11 在 M20 Pro GOS 对 `host_health` 候选代码完成隔离式只读真机验证：真实 procfs/sysfs/rootfs 指标、临时 MCP query/start/stop/restart，以及 Core 跨容器 DDS 数据流通过；共收到 7 帧，停止期间 0 帧。该测试未切换正式镜像，生产 MCP 当前仍未注册本轮候选 `host_health`；官方镜像、生产 MCP 与 Dashboard/Canvas 验收仍待完成。其他 Fast DDS 状态机、速度方向、选配件、充电及 Pro 导航仍需各自独立真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## host_health
+
+Registered by default, including when an older configuration omits the `host_health` section. Set `host_health.enabled: false` to disable the card explicitly. Use the `query` action to read current metrics.
+
+Read Linux procfs CPU delta, memory, thermal zones, root filesystem capacity and raw fan PWM on demand and in the periodic data stream. `pwm_raw` is read only from the container-visible `/sys/class/hwmon`; only the single `pwmfan` device's `pwm1` (0–255) is accepted. The GOS Driver container exposes `/sys` as a read-only sysfs mount; the Card never writes PWM or fan-control attributes. Missing, invalid or ambiguous values are null. It is not RPM, and no fan control is exposed. No remote SSH or arbitrary commands. Scope explicitly driver-visible, not proven host identity. Historical CPU104/106 types absent in pinned message package; remote AOS/NOS remain unknown, no fabricated three-host results.
+The live DDS stream intentionally uses a compact flat view for the existing Canvas renderer: `cpu_usage_pct`, `mem_used_pct`, `mem_used_gib`, `mem_total_gib`, `disk_used_pct`, `disk_used_gib`, `disk_total_gib`, `max_temp_c`, `soc_temp_c`, `gpu_temp_c`, `npu_temp_c`, and `pwm_raw` (not RPM). Memory/disk capacities use GiB (2^30 bytes). Temperatures are measured zones, not inferred CPU readings. Missing measurements are null, including error samples, and AOS/NOS remain unknown. MCP `query` and `info` preserve the original full-precision raw schema (byte counts and all thermal zones). The stream keeps its topic, data/json format, and lifecycle but changes its payload from nested raw diagnostics to flat display fields. Consumers needing the raw diagnostics should use MCP. No Core/front-end changes.
+
 
 ## Optional inspection_camera
 
