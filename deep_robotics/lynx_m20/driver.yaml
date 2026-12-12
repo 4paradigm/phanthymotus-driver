@@ -35,5 +35,4 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: host_health, type: sensor }
-  - { name: thermometry, type: sensor }
   - { name: network_status, type: sensor }

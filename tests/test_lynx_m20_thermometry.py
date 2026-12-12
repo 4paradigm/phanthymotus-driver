@@ -18,7 +18,7 @@ class CardTest(unittest.TestCase):
     def test_conversion(self):test_conversion()
     def test_registration(self):
         self.assertIn('from thermometry import build', (DRIVER/"device.py").read_text(encoding="utf-8"))
-        self.assertIn('name: thermometry,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn('name: thermometry,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
         self.assertIn('thermometry.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
         self.assertIn('thermometry:', (DRIVER/"config.yaml").read_text(encoding="utf-8"))
 

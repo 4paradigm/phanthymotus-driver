@@ -56,6 +56,8 @@ query 继续读取现有规则，冻结/冻结状态未知时温度字段 null�
 
 2026-12-12 实机只读复核：channel 2 的基本参数为 degreeCentigrade，scene 1 规则与非冻结 640×512 矩阵均返回有效值。矩阵按 float32 小端解析的 min/max/mean 与邻近规则一致，已修正设备实际 `channelID`、`image/pjpeg` 和 JPEG EOI 后至多 4 字节的尾随数据；配置的摄氏与矩阵布局标志已按真机证据设为 true，但 Card 仍默认禁用。矩阵 Topic 在 Core DDS Bridge 启动前注册。官方镜像、Core/Canvas 及人工验收待做。
 
+默认禁用时不列入 `driver.yaml` 的默认市场清单；获准提供凭据和证书并显式启用后，以实际 MCP `tools/list` 和 Canvas Card 清单为验收准绳。
+
 
 ## network_status
 
