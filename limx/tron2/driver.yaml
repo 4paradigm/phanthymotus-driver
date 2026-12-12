@@ -23,3 +23,4 @@ cards:
   - {name: gripper, type: actuator}
   - {name: model, type: resource}
   - {name: head_visual_follow, type: actuator}
+  - {name: teach, type: actuator}

@@ -55,7 +55,7 @@ class Adapter:
         self.publish = publish
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow', 'teach'} | set(GRIPPER_SIDES))):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -91,6 +91,12 @@ class Adapter:
         self.camera = self.cameras['camera']
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
+        from teaching import TeachPlugin
+        self.teach = TeachPlugin(self, settings.get('teach', {}))
+        self.motion.peers.append(self.teach)
+        self.head.peers.append(self.teach)
+        for owner in self.grippers.values():
+            owner.peer = MotionPeers(self.motion, self.head, self.teach)
 
     async def _report_lower_completion(self, tool, action_id, status, result):
         # Core associates each instance with the unique action_id returned to it.
@@ -196,6 +202,8 @@ class Adapter:
             tools.append(self._arm_control_tool())
         if 'pose' in self.enabled:
             tools.append(pose_tool())
+        if 'teach' in self.enabled:
+            tools.append(self.teach.get_tool(metadata_properties()))
         if 'move_head' in self.enabled:
             # Core may still inject metadata internally; it is not customer input.
             tools.append(head_tool())
@@ -214,7 +222,7 @@ class Adapter:
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow', 'teach'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -289,6 +297,8 @@ class Adapter:
             allowed |= {'joint', 'time'}
         if name == 'pose':
             allowed |= {'pose'}
+        if name == 'teach':
+            allowed |= {'name', 'speed', 'approach_speed', 'pause_at_start', 'return_to_start', 'include_gripper', 'confirm_move'}
         if name == 'move_head':
             allowed |= {'pitch_deg', 'yaw_deg', 'time'}
         if name == 'gripper':
@@ -326,6 +336,8 @@ class Adapter:
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
             return {'status':'validated','motion_sent':False}
+        if name == 'teach' and name in self.enabled:
+            return self.teach.validate_call(args)
         if name == 'model' and {'joint_state','joints'} & set(self.enabled):
             if 'action' in args:
                 raise ValueError('Model has no action')
@@ -524,6 +536,8 @@ class Adapter:
                 raise ValueError('下肢任务正在停止，暂不接受新动作')
         if name == 'loco_servo_arm' and name in self.enabled:
             return await self.arm_servo.call(args)
+        if name == 'teach' and name in self.enabled:
+            return await self.teach.execute(args)
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
         if getattr(self, 'arm_servo', None) is not None and (
@@ -609,9 +623,12 @@ class Adapter:
                     error = False
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
-                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
+                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow', 'teach'} | set(GRIPPER_SIDES)) or
                             params.get('name') in GRIPPER_SIDES and params.get('arguments', {}).get('action') not in MOTION_ACTIONS,
                         'motion_sent': getattr(exc, 'motion_sent', False)}, True
+                    if params.get('name') == 'teach' and 'teach' in self.enabled:
+                        data['error_code'] = getattr(exc, 'code', None)
+                        data['teach'] = self.teach.summary()
                     if params.get('name') == 'gripper' and 'gripper' in self.enabled:
                         arguments=params.get('arguments',{})
                         side=arguments.get('side') if isinstance(arguments,dict) else None
@@ -642,8 +659,9 @@ class Adapter:
         cameras = {name: stream.info() for name, stream in self.cameras.items() if name in self.enabled}
         if not samples and cameras:
             ready = all(info['available'] for info in cameras.values())
-        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
+        return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'teach'} | set(GRIPPER_SIDES)), 'ready': ready,
             'loco_servo_arm': self.arm_servo.info(),
+            'teach': self.teach.summary(),
             'arm_motion': self.motion.summary(),
             'head_motion': self.head.summary(),
             'pose_motion': self.pose.motion_summary(),
