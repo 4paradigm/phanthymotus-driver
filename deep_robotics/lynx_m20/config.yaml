@@ -2,6 +2,8 @@ mcp_port: 15716
 ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
+# Optional Canvas processors on the existing imu output (standard and pro).
+imu_readouts: false
 velocity_command_timeout: 0.5
 ros:
   robot_domain_id: 0
