@@ -44,12 +44,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## Optional inspection_camera
 
-Visible-light RTSP video decoded into actual JPEG frames.
+- Default disabled; registered only when `inspection_camera.enabled: true`.
+- RTSP preview: FFmpeg TCP input, JPEG frame parsing, 5 fps / width 640 preview, bounded reconnect (maximum three retries), and explicit stop. The RTSP URL is read from a mounted secret file; FFmpeg arguments contain the URL, so restrict process visibility.
+- Native snapshot: explicit positive `snapshot_channel_id` required; GET `/ISAPI/Streaming/channels/{id}/picture`, maximum 8 MiB, JPEG framing/SOF validation, actual dimensions, and a separate `/snapshot` topic. Snapshot does not start the RTSP worker or change camera settings.
+- ISAPI HTTPS remains certificate-verified. For self-signed device certificates, mount the device certificate at `/run/secrets/m20_hikvision_device_cert.pem` and configure `tls_ca_file` plus the certificate's TLS identity in `tls_server_name`. `allow_plain_http` remains false; do not use disabled certificate verification as a workaround.
+- Credentials and RTSP URL must be mounted under `/run/secrets`; never commit them.
 
-Actual dual-spectrum camera identity and RTSP port observed. No guessed channel or credentials; configure verified URL using mounted secret. Live JPEG is display only, no temperature inference or assumed native resolution. ffmpeg child process command arguments contain configured RTSP URL; restrict process access. Snapshot export deferred; no deployment or actual decoded frames yet.
-
-Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
-
-## 可见光抓拍及断线恢复
-
-独立 RTSP 预览仍为 5fps/宽640 JPEG；新增 snapshot，通过配置已核实主码流 channel 的 GET /ISAPI/Streaming/channels/{id}/picture，输出原始 JPEG 至 /<namespace>/lynx_m20/inspection_camera/snapshot，回报实际 SOF 尺寸，最大8MiB；不改变配置或启动视频流。ffmpeg TCP socket timeout、退出后最多三次重连，stop 取消重试并回收进程；进程未退出但无帧时以 ready=false 表示断流，不保证所有固件自动恢复。认证、真实抓拍/通道与 Core/Canvas 多输出待验收。
+M20 Pro read-only probing confirmed channel 101 as visible light: authenticated native snapshot 2688×1520 and one TCP RTSP JPEG frame were obtained. `snapshot_channel_id: 101` is configured, while the Card stays disabled until the approved container Secret and official image are deployed. Continuous stream lifecycle and Driver/MCP/Core/Canvas acceptance remain outstanding. The preview and snapshot publishers are prepared before the Core DDS bridge starts.

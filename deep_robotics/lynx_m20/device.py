@@ -552,5 +552,7 @@ def build_plugins(config, namespace, ros2):
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     if config.get("inspection_camera", {}).get("enabled") is True:
         from inspection_camera import build as build_inspection_camera
-        plugins.append(build_inspection_camera(nodes, namespace, config["inspection_camera"]))
+        camera = build_inspection_camera(nodes, namespace, config["inspection_camera"])
+        camera.prepare_core()
+        plugins.append(camera)
     return plugins

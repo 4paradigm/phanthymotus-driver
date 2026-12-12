@@ -30,9 +30,13 @@ topics:
 
 inspection_camera:
   enabled: false
-  host: null
+  host: "10.21.31.64"
+  http_port: 80
+  https_port: 443
   rtsp_url_file: /run/secrets/m20_inspection_camera_rtsp_url
   scheme: https
+  tls_server_name: "f74c63dd8978f53f1d0e7766cc6c7a5d"
+  tls_ca_file: /run/secrets/m20_hikvision_device_cert.pem
   allow_plain_http: false
   credential_file: /run/secrets/m20_hikvision.json
-  snapshot_channel_id: null
+  snapshot_channel_id: 101
