@@ -57,3 +57,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 协议：海康开放平台《云台和跟随定位》absoluteEx 和旧 ISAPI momentary/continuous 互操作契约；本机只读认证已通过，但控制语义不能以通用文档代替实际验证。
 
 2026-12-12：设备 Digest 与 HTTPS 证书/CN 已通过只读接口验证；本卡仍默认禁用，控制 channel、安装限位、独占权、限时/停止及物理反馈均未验证，未发送控制命令。仅在现场安全准入后进行运动验收。
+
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。

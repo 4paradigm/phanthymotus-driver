@@ -47,3 +47,8 @@ ptz:
   absolute_stop_verified: false
   speed_limit: null
   absolute_limits: {}
+
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false
