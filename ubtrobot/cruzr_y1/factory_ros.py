@@ -149,24 +149,128 @@ def joint_sample(message):
             'source': '/mc/joint_states', 'header': message.get('header'), 'timing': source_timing(message)}
 
 
+MANIP_FEEDS = {
+    'left_eef': ('/mc/manipulation/left_eef_calibrated/PoseStamped', 'geometry_msgs/PoseStamped', 'pose', 50, 1.5),
+    'right_eef': ('/mc/manipulation/right_eef_calibrated/PoseStamped', 'geometry_msgs/PoseStamped', 'pose', 50, 1.5),
+    'left_ft': ('/mc/ft_states/L_hand_ft', 'geometry_msgs/WrenchStamped', 'wrench', 50, 1.5),
+    'right_ft': ('/mc/ft_states/R_hand_ft', 'geometry_msgs/WrenchStamped', 'wrench', 50, 1.5),
+    'payload': ('/mc/manipulation/payload_state', 'std_msgs/String', 'string', 200, 60.0),
+}
+
+
+def _finite_vec(container, keys, error):
+    if not isinstance(container, dict):
+        raise ValueError(error)
+    out = {}
+    for k in keys:
+        v = container.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(error)
+        out[k] = float(v)
+    return out
+
+
+def _normalize_header(message):
+    raw = message.get('header') if isinstance(message, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    header = dict(raw)
+    if 'frame_id' in header and header['frame_id'] is not None:
+        header['frame_id'] = text_field(header['frame_id'])
+    return header
+
+
+def pose_sample(message, source):
+    pose = message.get('pose') if isinstance(message, dict) else None
+    if not isinstance(pose, dict):
+        raise ValueError('factory_pose_invalid')
+    position = _finite_vec(pose.get('position'), ('x', 'y', 'z'), 'factory_pose_position_invalid')
+    orientation = _finite_vec(pose.get('orientation'), ('x', 'y', 'z', 'w'), 'factory_pose_orientation_invalid')
+    header = _normalize_header(message)
+    return {'position': position, 'orientation': orientation, 'source': source,
+            'header': header, 'timing': source_timing({'header': header})}
+
+
+def wrench_sample(message, source):
+    wrench = message.get('wrench') if isinstance(message, dict) else None
+    if not isinstance(wrench, dict):
+        raise ValueError('factory_wrench_invalid')
+    force = _finite_vec(wrench.get('force'), ('x', 'y', 'z'), 'factory_wrench_force_invalid')
+    torque = _finite_vec(wrench.get('torque'), ('x', 'y', 'z'), 'factory_wrench_torque_invalid')
+    header = _normalize_header(message)
+    return {'force': force, 'torque': torque, 'source': source,
+            'header': header, 'timing': source_timing({'header': header})}
+
+
+def string_sample(message, source):
+    data = message.get('data') if isinstance(message, dict) else None
+    if not isinstance(data, str):
+        raise ValueError('factory_string_invalid')
+    return {'data': data, 'source': source, 'timing': source_timing(message)}
+
+
+def _feed_converter(kind, topic):
+    if kind == 'pose':
+        return lambda msg: pose_sample(msg, topic)
+    if kind == 'wrench':
+        return lambda msg: wrench_sample(msg, topic)
+    if kind == 'string':
+        return lambda msg: string_sample(msg, topic)
+    raise ValueError('unknown_factory_feed_kind: ' + str(kind))
+
+
 class FactorySensors:
+    _DEFAULT_OWNER = 'default'
+
     def __init__(self, url='ws://192.168.1.112:9090'):
-        self.url, self.lock, self.readers = url, threading.RLock(), {}
+        self.url, self.lock, self.readers, self._owners = url, threading.RLock(), {}, {}
+
+    def _ensure_reader_locked(self, key, camera_id, stream):
+        if key not in self.readers:
+            if camera_id:
+                name = CAMERAS[camera_id]
+                base = f'/sensor/camera/{name}/{stream}'
+                reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
+                                                   (base+'/info', 'sensor_msgs/CameraInfo')],
+                                      lambda msg: image_frame(msg, stream), throttle_ms=167)
+            else:
+                reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
+            self.readers[key] = reader.start()
+        return self.readers[key]
 
     def start(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
         with self.lock:
-            if key not in self.readers:
-                if camera_id:
-                    name = CAMERAS[camera_id]
-                    base = f'/sensor/camera/{name}/{stream}'
-                    reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
-                                                       (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
-                else:
-                    reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
-                self.readers[key] = reader.start()
+            self._ensure_reader_locked(key, camera_id, stream)
+            self._owners.setdefault(key, set()).add(self._DEFAULT_OWNER)
         return {'streams': [stream], 'read_only': True}
+
+    def acquire(self, camera_id=None, stream='color'):
+        """Atomically acquire a reference-counted lease on a factory reader."""
+        key = (camera_id, stream) if camera_id else ('joints', '')
+        token = object()
+        with self.lock:
+            if key in self.readers and key not in self._owners:
+                self._owners[key] = {self._DEFAULT_OWNER}
+            self._ensure_reader_locked(key, camera_id, stream)
+            self._owners.setdefault(key, set()).add(token)
+        return (key, token)
+
+    def release(self, lease):
+        """Release a previously acquired lease; closes the reader only when no owners remain."""
+        key, token = lease
+        reader = None
+        with self.lock:
+            owners = self._owners.get(key)
+            if owners is None or token not in owners:
+                return {'state': 'idle', 'read_only': True}
+            owners.discard(token)
+            if not owners:
+                self._owners.pop(key, None)
+                reader = self.readers.pop(key, None)
+        if reader:
+            reader.close()
+        return {'state': 'idle', 'read_only': True}
 
     def read(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
@@ -178,14 +282,50 @@ class FactorySensors:
 
     def stop(self, camera_id=None, stream='color'):
         key = (camera_id, stream) if camera_id else ('joints', '')
+        reader = None
         with self.lock:
-            reader = self.readers.pop(key, None)
+            owners = self._owners.get(key)
+            if owners is not None:
+                owners.discard(self._DEFAULT_OWNER)
+                if not owners:
+                    self._owners.pop(key, None)
+                    reader = self.readers.pop(key, None)
+            else:
+                reader = self.readers.pop(key, None)
         if reader:
             reader.close()
         return {'state': 'idle', 'read_only': True}
 
+    def start_feed(self, name):
+        if name not in MANIP_FEEDS:
+            raise ValueError('unknown_factory_feed: ' + str(name))
+        topic, msg_type, kind, throttle_ms, max_age = MANIP_FEEDS[name]
+        key = ('feed', name)
+        with self.lock:
+            if key not in self.readers:
+                reader = Subscription(self.url, [(topic, msg_type)], _feed_converter(kind, topic),
+                                      max_age=max_age, throttle_ms=throttle_ms)
+                self.readers[key] = reader.start()
+        return {'feed': name, 'topic': topic, 'read_only': True}
+
+    def read_feed(self, name):
+        if name not in MANIP_FEEDS:
+            raise ValueError('unknown_factory_feed: ' + str(name))
+        with self.lock:
+            reader = self.readers.get(('feed', name))
+        if reader is None:
+            raise RuntimeError('factory_subscription_not_started')
+        return reader.snapshot()
+
+    def stop_feed(self, name):
+        with self.lock:
+            reader = self.readers.pop(('feed', name), None)
+        if reader:
+            reader.close()
+        return {'state': 'idle', 'feed': name, 'read_only': True}
+
     def close(self):
         with self.lock:
-            readers, self.readers = list(self.readers.values()), {}
+            readers, self.readers, self._owners = list(self.readers.values()), {}, {}
         for reader in readers:
             reader.close()
