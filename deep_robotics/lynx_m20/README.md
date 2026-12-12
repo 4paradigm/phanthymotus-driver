@@ -70,3 +70,6 @@ The normal `service.yml` now consumes the three `M20_HIKVISION_*_FILE` host-path
 
 
 For the optional host ALSA backend, the standard deployment intentionally supplies no sound device. To enable ALSA on a separately approved machine that actually has a sound card, apply `/deploy/alsa.override.yml` (maps `/dev/snd:/dev/snd` and sets `M20_ALSA_PASSTHROUGH=true`) along with an explicit enabled/device configuration. The factory rejects enabled ALSA before hardware initialization unless both the flag and mapped sound directory exist. The current M20 Pro HIKMICRO network-audio route needs no `/dev/snd` mapping.
+
+
+The optional ALSA backend is intentionally retained for explicitly mapped supported machines, so `alsa-utils` remains in this component image to supply aplay/arecord without runtime package installation. Splitting a second ALSA-specific image would duplicate this Driver; the current bounded package growth is accepted as the cost of the retained backend. A failed device close never prevents a separate configuration-restore attempt; readback is required before discarding the original configuration, and unresolved close/restore phases remain latched for retry.
