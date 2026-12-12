@@ -78,6 +78,8 @@ class PTZControl:
             return False
 
     def stop(self):
+        # Signal before acquiring the command lock: an active bounded pulse
+        # wakes, sends its zero command in finally, then this call confirms it.
         self.stop_event.set()
         with self.lock:
             if not self._allowed():

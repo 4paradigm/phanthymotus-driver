@@ -1,4 +1,4 @@
-import sys,unittest
+import sys,unittest,threading,time
 from pathlib import Path
 from unittest.mock import Mock,patch
 DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
@@ -12,6 +12,55 @@ def cfg():
             "absolute_stop_verified":True,"channel_id":1,"speed_limit":10,"absolute_limits":{"azimuth":[0,30],"elevation":[0,20],"absoluteZoom":[1,5]}}
 
 class CardTest(unittest.TestCase):
+    def test_stopmotion_interrupts_active_pulse_before_deadline(self):
+        entered=threading.Event()
+        zero=threading.Event()
+        client=Mock()
+        def request(path,**kwargs):
+            if path.endswith("/momentary"):
+                entered.set()
+            if path.endswith("/continuous"):
+                zero.set()
+            return OK
+        client.request.side_effect=request
+        card=PTZControl(cfg(),client)
+        result=[]
+        worker=threading.Thread(target=lambda:result.append(card.dispatch("move",{"pan":1,"duration_ms":1000,"confirm":True})))
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        begun=time.monotonic()
+        stopped=card.dispatch("stopmotion",{})
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(zero.is_set())
+        self.assertLess(time.monotonic()-begun,.5)
+        self.assertTrue(stopped["stop_acknowledged"])
+        self.assertEqual("accepted",result[0]["state"])
+    def test_stopmotion_interrupts_absolute_feedback_poll(self):
+        entered=threading.Event()
+        client=Mock()
+        def request(path,**kwargs):
+            if path.endswith("/absoluteEx/capabilities"):
+                return CAP
+            if path.endswith("/absoluteEx") and kwargs.get("method")=="PUT":
+                entered.set()
+                return OK
+            if path.endswith("/absoluteEx"):
+                return b"<PTZAbsoluteEx><azimuth>0</azimuth><elevation>0</elevation><absoluteZoom>1</absoluteZoom></PTZAbsoluteEx>"
+            return OK
+        client.request.side_effect=request
+        card=PTZControl(cfg(),client)
+        result=[]
+        worker=threading.Thread(target=lambda:result.append(card.dispatch("move_to",{"pan":10,"tilt":5,"zoom":2,"confirm":True})))
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        begun=time.monotonic()
+        stopped=card.dispatch("stopmotion",{})
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic()-begun,.5)
+        self.assertTrue(stopped["stop_acknowledged"])
+        self.assertEqual("error",result[0]["state"])
     def test_actuator_registration(self):
         self.assertEqual("actuator",build(None,"test",{}).get_tool()["type"])
         self.assertIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
