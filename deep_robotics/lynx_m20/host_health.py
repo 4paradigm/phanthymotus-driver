@@ -94,8 +94,55 @@ class HostMetrics:
                 "remote_reason":"CpuData interface absent from pinned vendor package",
                 "available":bool(temps or mem or current or pwm is not None)}
 
+def display_sample(sample):
+    """Compact scalar DDS view. MCP query/info retain the unmodified raw sample."""
+    ready = sample.get("state") == "ready" and sample.get("available") is True
+    raw = sample if ready else {}
+    mem = raw.get("memory") or {}
+    disk = raw.get("storage") or {}
+    temps = raw.get("temperatures") or []
+
+    def rounded(value):
+        return round(value, 2) if value is not None else None
+
+    def gib(value):
+        return rounded(value / (1024 ** 3)) if value is not None else None
+
+    def zone(name):
+        return next((item["temperature_c"] for item in temps
+                     if item["type"] == name), None)
+
+    total, available = mem.get("total_bytes"), mem.get("available_bytes")
+    used = total - available if total is not None and available is not None else None
+    return {
+        "state": sample.get("state"),
+        "received_at": sample.get("received_at"),
+        "error": sample.get("error"),
+        "cpu_usage_pct": rounded(raw.get("cpu_usage_pct")),
+        "mem_used_pct": rounded(mem.get("used_pct")),
+        "mem_used_gib": gib(used),
+        "mem_total_gib": gib(total),
+        "disk_used_pct": rounded(disk.get("used_pct")),
+        "disk_used_gib": gib(disk.get("used_bytes")),
+        "disk_total_gib": gib(disk.get("total_bytes")),
+        "max_temp_c": rounded(max((item["temperature_c"] for item in temps), default=None)),
+        "soc_temp_c": rounded(zone("soc-thermal")),
+        "gpu_temp_c": rounded(zone("gpu-thermal")),
+        "npu_temp_c": rounded(zone("npu-thermal")),
+        "pwm_raw": raw.get("pwm_raw"),
+        "scope": "Driver-visible Linux",
+        "remote_status": "AOS/NOS unknown",
+        "available": ready,
+    }
+
+
 class HostHealthCard(QueryCard):
     PREFIX = "host_health"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        publish = self._publish
+        self._publish = lambda sample: publish(display_sample(sample))
 
 
 def build(nodes,namespace,cfg):

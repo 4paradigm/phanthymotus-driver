@@ -266,3 +266,66 @@ class HostTest(unittest.TestCase):
             (p/"stat").write_text("cpu 50 1 10 100 0 0 0 0\n")
             self.assertIsNone(m.snapshot()["cpu_usage_pct"])
 
+
+import copy
+import threading
+import unittest
+from unittest.mock import patch
+
+from host_health import build, display_sample
+
+
+class DisplayContractTest(unittest.TestCase):
+    def test_compact_display_retains_units_and_zero(self):
+        sample = {
+            "state": "ready", "received_at": 1797081567.206, "available": True,
+            "cpu_usage_pct": 35.961, "pwm_raw": 255,
+            "memory": {"total_bytes": 16453758976, "available_bytes": 14516588544,
+                       "used_pct": 11.773},
+            "storage": {"total_bytes": 19256442880, "used_bytes": 5307916288,
+                        "used_pct": 27.564},
+            "temperatures": [{"type": "soc-thermal", "temperature_c": 49},
+                             {"type": "gpu-thermal", "temperature_c": 47.153},
+                             {"type": "npu-thermal", "temperature_c": 48.076}],
+            "remote_hosts": {"AOS": None, "NOS": None},
+        }
+        original = copy.deepcopy(sample)
+        out = display_sample(sample)
+        self.assertEqual(35.96, out["cpu_usage_pct"])
+        self.assertEqual(11.77, out["mem_used_pct"])
+        self.assertEqual(15.32, out["mem_total_gib"])
+        self.assertEqual(1.8, out["mem_used_gib"])
+        self.assertEqual(27.56, out["disk_used_pct"])
+        self.assertEqual(49, out["max_temp_c"])
+        self.assertEqual(47.15, out["gpu_temp_c"])
+        self.assertEqual(255, out["pwm_raw"])
+        self.assertEqual("AOS/NOS unknown", out["remote_status"])
+        self.assertTrue(all(not isinstance(v, (dict, list)) for v in out.values()))
+        self.assertEqual(original, sample)
+        self.assertEqual(0, display_sample({**sample, "pwm_raw": 0})["pwm_raw"])
+        failed = display_sample({"state": "error", "available": False, "error": "unavailable"})
+        self.assertEqual(set(out), set(failed))
+        self.assertIsNone(failed["pwm_raw"])
+        self.assertIsNone(failed["max_temp_c"])
+        self.assertEqual("unavailable", failed["error"])
+        self.assertFalse(failed["available"])
+
+    def test_real_card_stream_is_compact_but_mcp_raw(self):
+        sample = {"available": True, "cpu_usage_pct": 25, "pwm_raw": 0,
+                  "memory": {"used_pct": 20}, "temperatures": []}
+        samples = []
+        published = threading.Event()
+        def publish(frame):
+            samples.append(frame)
+            published.set()
+        with patch("host_health.HostMetrics.snapshot", return_value=sample), patch(
+                "optional_query.json_publisher", return_value=publish):
+            card = build(None, "test", {"enabled": True, "frequency_hz": 10})
+            self.addCleanup(card.stop)
+            self.assertEqual("running", card.dispatch("start", {})["state"])
+            self.assertTrue(published.wait(2))
+            self.assertEqual(20, samples[-1]["mem_used_pct"])
+            self.assertNotIn("memory", samples[-1])
+            self.assertEqual(sample["memory"], card.info()["memory"])
+            self.assertEqual(sample["memory"], card.dispatch("query", {})["memory"])
+            self.assertEqual("idle", card.stop()["state"])
