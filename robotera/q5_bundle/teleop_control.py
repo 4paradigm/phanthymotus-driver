@@ -296,6 +296,9 @@ def _failure(code, message, **details):
 
 class Plugin:
     def __init__(self, plugin_config, namespace, executor, client):
+        # 保留传入的配置：示教层的 TrajectoryControl 直接读这里取 data_dir，
+        # 不能只靠构造参数，否则 config.yaml 里的目录对轨迹录制不生效。
+        self.plugin_config = dict(plugin_config or {})
         if not _NUMPY_OK:
             self._available = False
             self._binding = None
@@ -533,6 +536,12 @@ class Plugin:
                     "stop": {"params": []},
                     "info": {"params": []},
                 },
+                # live calibrate 是后台 worker（厂商位置直控准备十几秒），返回
+                # action_id 后经 ACP 回 completed/error/cancelled；不声明 x-completion
+                # 时 Agent Core 没有 pending 可关联，回执会落空。shadow 校准同步返回、
+                # 不带 action_id，按 ACP 约定不注册 pending，直接放行。超时覆盖三段
+                # 厂商服务等待 + 动作队列，留足余量。
+                "x-completion": {"actions": ["calibrate"], "timeout": 120},
             },
             # Canvas needs the same port metadata G1 advertises: without it the
             # PICO output port and this card's command input cannot be wired.

@@ -1,8 +1,9 @@
 """Q5 recording/replay operations for the downstream teaching adapter; no UI.
 
 录制把遥操提交的双臂目标角与本体反馈逐帧落盘；回放先低速移到录制起点，
-再按原时间重放目标角。shadow 模式只算不发（与遥操同一红线），live 回放经
-共享 BodyCommandRouter 下发，仍受限位/步长/新鲜度约束。
+再按原时间重放目标角。shadow 模式只算不发（与遥操同一红线），live 回放走
+遥操卡同一个 ControlSink 下发（契约/新鲜度/仲裁/步长钳制/硬限位/看门狗），
+不另开一条绕过安全链的并行发布路径。
 """
 import copy
 import hashlib
@@ -13,6 +14,7 @@ import secrets
 import threading
 import time
 
+from common.control import SCHEMA
 from trajectory import Recorder, list_recordings, read_recording
 
 TEACHING_OWNER = "q5_teaching"
@@ -33,6 +35,9 @@ class TrajectoryControl:
         self.cancel = threading.Event()
         self.last_action = None
         self.last_q = None
+        # ControlSink 按 source 维护单调序号；回放序列跨多次 play 不能归零，
+        # 否则第二次回放会被当作旧序号丢弃。
+        self._sink_seq = 0
 
     @property
     def busy(self):
@@ -150,6 +155,10 @@ class TrajectoryControl:
                 raise ValueError("recording_changed_after_preview")
             if recording["frames"][0]["kind"] != "target":
                 raise ValueError("recording_initial_target_missing")
+            # 回放只能复用遥操 live 会话建好的 ControlSink；没有 sink 就没有
+            # 安全链，宁可直接拒绝也不自己造一条直发路径。
+            if self.control._mode == "live" and self.control._sink is None:
+                raise ValueError("replay_requires_live_session")
             ident = secrets.token_hex(16)
             with self.control._lock:
                 if generation != self.control._generation:
@@ -178,21 +187,36 @@ class TrajectoryControl:
                 return
             self.cancel.wait(min(.02, remaining))
 
-    def _send_frame(self, frame, seq):
-        now = self.control.clock()
+    def _send_frame(self, frame):
+        """把一帧回放目标送进遥操卡同一个 ControlSink。
+
+        回放不是独立控制通道：shadow 只推进内部参考；live 必须经过契约/新鲜度/
+        仲裁/步长钳制/硬限位/看门狗，才由 sink 的 apply 经共享 router 到达本体。
+        """
         values = [float(v) for v in frame["target_q"]]
         self.last_q = values
         if self.control._mode != "live":
             # shadow：只推进内部参考，不向硬件下发。
             return
-        positions = {name: values[i] for i, name in enumerate(self.arm.profile["arm_joint_names"])}
-        if not self.control._router.acquire(TEACHING_OWNER):
-            raise ValueError("command_in_progress")
-        if not self.control._router.publish(positions):
-            raise ValueError("publish_unavailable")
+        sink = self.control._sink
+        if sink is None:
+            raise ValueError("replay_requires_live_session")
+        # stamp 用本机墙钟：回放命令是此刻生成的，不是录制时刻；obs 也用同一
+        # 时刻，因为驱动回放的是刚校验过的录制而不是过期观测。
+        wall_ms = int(self.control._wall_now_ms())
+        outcome = sink.submit({
+            "schema": SCHEMA, "mode": "joint_position",
+            "dof": len(values), "source": TEACHING_OWNER,
+            "seq": self._sink_seq,
+            "stamp_ms": wall_ms, "obs_stamp_ms": wall_ms,
+            "ttl_ms": self.control._live_ttl_ms, "values": values,
+        })
+        self._sink_seq += 1
+        if not outcome.applied:
+            raise ValueError(f"replay_rejected: {outcome.reason}")
 
     def _move_to_start(self, recording):
-        first, seq = recording["frames"][0], 0
+        first = recording["frames"][0]
         target = first["target_q"]
         current = self.last_q
         if current is None:
@@ -203,9 +227,7 @@ class TrajectoryControl:
             step = START_SPEED * dt
             current = [t if abs(t - p) <= step else p + math.copysign(step, t - p)
                       for p, t in zip(current, target)]
-            self._send_frame(dict(first, target_q=current), seq)
-            seq += 1
-        return seq
+            self._send_frame(dict(first, target_q=current))
 
     def _run(self, ident, recording):
         status, result = "error", {}
@@ -214,12 +236,11 @@ class TrajectoryControl:
             if self.cancel.is_set():
                 raise ValueError("replay_cancelled")
             self._idle()
-            next_seq = self._move_to_start(recording)
+            self._move_to_start(recording)
             self.last_action["phase"] = "replaying"
             start = self.control.clock() + 50_000_000
             frames = recording["frames"]
             for index, frame in enumerate(frames):
-                seq = next_seq + index
                 self._wait_until(start + frame["t_ns"])
                 if frame["kind"] == "hold":
                     continue
@@ -227,7 +248,7 @@ class TrajectoryControl:
                         and frames[index + 1]["kind"] == "target"
                         and start + frames[index + 1]["t_ns"] <= self.control.clock()):
                     continue
-                self._send_frame(frame, seq)
+                self._send_frame(frame)
             self._wait_until(start + recording["duration_ns"])
             status = "completed"
             trajectory_completed = True

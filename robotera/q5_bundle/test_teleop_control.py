@@ -340,7 +340,11 @@ def t_shadow_flow():
     plugin._client = MockClient(True, joints)
     _arm_test_clock(plugin, 1_033_000_000)
     plugin.begin_session()
-    assert plugin.calibrate(make_frame(1, 1_000_000_000)).get("ok")
+    calibrated = plugin.calibrate(make_frame(1, 1_000_000_000))
+    assert calibrated.get("ok")
+    # shadow 校准同步完成、不返回 action_id：x-completion 声明存在，
+    # 但按 ACP 约定无 action_id 即不登记 pending，屏障直接放行。
+    assert "action_id" not in calibrated
     r = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r.get("published") is False
     assert set(r["arms"].keys()) == {"left", "right"}
@@ -922,7 +926,6 @@ def t_info_exposes_descriptor():
     assert len(desc["joint_names"]) == 14
 
 
-# descriptor 声明 calibrate 为异步 completion 动作，供 Agent Core 等待终态回执
 def t_tool_exposes_teleop_ports():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
     tool = plugin.get_tool()
@@ -956,10 +959,15 @@ def t_start_binding_input_topic():
     assert plugin.get_tool()["topic_in"][0]["topic"] == "/teleop/command"
 
 
-def t_shadow_descriptor_no_completion():
+# calibrate 必须声明异步 completion：live 走后台 worker 并回 ACP 终态，
+# 不声明 x-completion 时 Agent Core 不会登记 pending，回执无处关联。
+def t_calibrate_declares_completion():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
     schema = plugin.get_tool()["inputSchema"]
-    assert "x-completion" not in schema
+    completion = schema.get("x-completion")
+    assert completion is not None, "calibrate 异步回执必须在 schema 声明"
+    assert completion["actions"] == ["calibrate"]
+    assert completion["timeout"] >= 60
     info = plugin.info()
     assert info["live_available"] is False
     assert "pending" in info["live_blocked_reason"]
@@ -1287,7 +1295,7 @@ CASES = [
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
     ("tool 声明 teleop 端口", t_tool_exposes_teleop_ports),
-    ("shadow descriptor 不声明 completion", t_shadow_descriptor_no_completion),
+    ("calibrate 声明 x-completion", t_calibrate_declares_completion),
     ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),

@@ -13,6 +13,8 @@ build_context_extras:
 # Kept in sync by hand with config.yaml's `plugins.*.enabled` — disabled/merged
 # plugins (robot_ready, system_health, estop, diagnostics, simple_action) are
 # intentionally excluded, and joints.py's extra `model` resource tool is included.
+# Listing metadata only: entries here add no files to the image; teleop_control
+# and q5_teaching ship through the Dockerfile COPY lines like every other card.
 cards:
   - { name: base_drive,        type: actuator }
   - { name: joints,            type: sensor }

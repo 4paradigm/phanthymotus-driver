@@ -19,6 +19,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
+from common.control import ControlSink  # noqa: E402
 import teleop_control  # noqa: E402
 from teleop_control import Plugin  # noqa: E402
 from teaching import Q5TeachingAdapter, teaching_plugin  # noqa: E402
@@ -75,7 +76,9 @@ def _record_two_frames(plugin):
 
 # ---- 装配：teaching 复用遥操控制器的 trajectory/executor ----
 def t_registration():
-    plugin, _ = make_plugin()
+    plugin, tmp = make_plugin()
+    # 卡片构造参数里的 data_dir 必须落到轨迹层，否则 config.yaml 配置不生效。
+    assert plugin.trajectory.directory == Path(tmp) / "recordings"
     service = teaching_plugin(plugin)
     tool = service.get_tools()[0]
     assert tool["name"] == "q5_teaching"
@@ -205,6 +208,37 @@ def t_package_roundtrip():
         assert "incompatible_robot_model" in str(exc)
 
 
+# ---- 回放不是独立通道：必须经遥操卡同一个 ControlSink 才到 router ----
+def t_replay_routes_through_control_sink():
+    plugin, _ = make_plugin()
+    # 生产只允许 shadow；这里强制内部 live 路径，只验证回放的下发通道。
+    plugin._mode = "live"
+    published = []
+    plugin._router.acquire = lambda owner: True
+    plugin._router.publish = lambda positions: (
+        published.append(dict(positions)) or True)
+    sink = ControlSink(plugin._descriptor, plugin._apply,
+                       clock=plugin._mono_ms,
+                       wall_clock=lambda: int(plugin._wall_now_ms()),
+                       require_observation=True)
+    sink.rebase([0.0] * 14)  # 模拟当前真实关节反馈作为步长钳制基线
+    plugin._sink = sink
+
+    # 首帧目标 0.5 rad，远超 MAX_STEP_RAD=0.05：ControlSink 必须先钳制再下发。
+    plugin.trajectory._send_frame({"target_q": [0.5] * 14})
+    assert len(published) == 1, "回放目标未到达 router"
+    assert max(abs(v) for v in published[0].values()) <= 0.05 + 1e-9
+    assert sink.counters.get("clamped") == 1
+
+    # 没有 ControlSink 时回放必须拒绝，绝不另开直发路径。
+    plugin._sink = None
+    try:
+        plugin.trajectory._send_frame({"target_q": [0.0] * 14})
+        raise AssertionError("缺 ControlSink 的回放应当拒绝")
+    except ValueError as exc:
+        assert "replay_requires_live_session" in str(exc)
+
+
 if __name__ == "__main__":
     check("teaching 装配与工具声明", t_registration)
     check("compatibility 机型/关节/绑定", t_compatibility)
@@ -212,6 +246,7 @@ if __name__ == "__main__":
     check("轨迹读写与限位校验", t_trajectory_roundtrip)
     check("工作台保存门控", t_workbench_gates)
     check("动作包导出导入与兼容拒绝", t_package_roundtrip)
+    check("回放经 ControlSink 钳制下发", t_replay_routes_through_control_sink)
     failed = 0
     for name, ok, detail in RESULTS:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}{'' if ok else ' — ' + detail}")

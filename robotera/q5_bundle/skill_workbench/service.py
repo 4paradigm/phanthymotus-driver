@@ -143,7 +143,7 @@ class TeachingPlugin:
         schema["x-action-params"]["run"]["required"] = ["asset_id", "execute", "preview_id"]
         if "import" in public:
             schema["x-action-params"]["import"]["required"] = ["package"]
-        schema["x-action-params"]["export"]["required"] = ["asset_id"]
+            schema["x-action-params"]["export"]["required"] = ["asset_id"]
         definition = tool(self.name, "actuator", self.adapter.title + "：基于已验证示教录制的技能；保留原有速度、标定和设备绑定。", schema)
         return [definition]
 
@@ -519,6 +519,13 @@ class TeachingPlugin:
             if action in ("preview", "run"):
                 return self._run(dict(args, execute=False) if action == "preview" else args)
             draft = self._current(args)
+            # 与 G1 一致：save 走 _save 自身的幂等判断，inspect 允许回看已保存
+            # 草稿，不能先被 saved 守卫拦掉。
+            if action == "save":
+                return self._save(draft, args)
+            if action == "inspect":
+                recording = self._recording(draft)
+                return {"recording": recording, "start": self.adapter.start_difference(draft["recording"]["filename"])}
             if draft.get("saved"):
                 raise ValueError("skill_already_saved_create_new_draft")
             if action == "begin":
@@ -546,12 +553,7 @@ class TeachingPlugin:
                     draft["recording"] = self.adapter.inspect(result["filename"])
                     draft["trial"] = None
                 return result
-            if action == "inspect":
-                recording = self._recording(draft)
-                return {"recording": recording, "start": self.adapter.start_difference(draft["recording"]["filename"])}
             if action == "trial":
                 recording = self._recording(draft)
                 return self._play(recording, args, "trial", draft["id"])
-            if action == "save":
-                return self._save(draft, args)
         raise ValueError("unknown_teaching_action")

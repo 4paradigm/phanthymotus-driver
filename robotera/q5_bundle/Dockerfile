@@ -50,6 +50,9 @@ COPY --from=interface-builder /q5_ws/install /q5_ws/install
 COPY common/ /work/common/
 COPY main.py /work/main.py
 COPY q5_bus_bridge.py /work/q5_bus_bridge.py
+# Teleop runtime sources. These COPY lines ship Python that is already in the
+# build context: no apt/pip package is added, the base image is unchanged, and
+# the image grows only by these source files (bridge + teleop card + auth).
 COPY q5_teleop_bridge.py /work/q5_teleop_bridge.py
 COPY source_auth.py /work/source_auth.py
 COPY teleop_control.py /work/teleop_control.py
@@ -93,6 +96,11 @@ COPY q5_camera_worker.py /work/q5_camera_worker.py
 COPY odom.py /work/odom.py
 COPY teleop_state.py /work/teleop_state.py
 COPY robot_status.py /work/robot_status.py
+# Teaching runtime sources (trajectory format, replay controller, workbench and
+# its embedded HTML). teleop_control imports trajectory_control at module load
+# and main.py wires teaching to the teleop instance, so the bundle fails to
+# start without them. Source only: still no apt/pip change and no image growth
+# beyond these files; nothing here is build tooling or a new dependency.
 COPY trajectory.py /work/trajectory.py
 COPY trajectory_control.py /work/trajectory_control.py
 COPY teaching.py /work/teaching.py
