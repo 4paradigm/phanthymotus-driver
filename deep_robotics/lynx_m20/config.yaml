@@ -28,6 +28,10 @@ topics:
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
 
+host_health:
+  enabled: true
+  frequency_hz: 1
+
 thermal_camera:
   enabled: false
   host: "10.21.31.64"

@@ -74,6 +74,8 @@ class CompressedImage:
 def depth_plugin(monkeypatch):
     # Isolate the production class from unrelated joint/ROS imports in device.py.
     source = Path(__file__).parents[1] / "device.py"
+    monkeypatch.syspath_prepend(str(source.parent))
+    monkeypatch.syspath_prepend(str(source.parents[2]))
     tree = ast.parse(source.read_text(encoding="utf-8"))
     definition = next(node for node in tree.body
                       if isinstance(node, ast.ClassDef) and node.name == "DepthCameraPlugin")
@@ -86,6 +88,7 @@ def depth_plugin(monkeypatch):
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(source), "exec"), namespace)
     messages = types.ModuleType("sensor_msgs.msg")
     messages.Image = type("Image", (), {})
+    messages.CameraInfo = type("CameraInfo", (), {})
     messages.CompressedImage = CompressedImage
     package = types.ModuleType("sensor_msgs")
     package.msg = messages
@@ -94,7 +97,7 @@ def depth_plugin(monkeypatch):
     monkeypatch.setitem(sys.modules, "sensor_msgs", package)
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", messages)
     monkeypatch.setitem(sys.modules, "deflate", accelerated_zlib)
-    # These tests use native 640x480 frames; resizing is not part of this change.
+    # Wire-only tests do not need OpenCV; geometry tests load it explicitly.
     monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
     monkeypatch.setitem(sys.modules, "numpy", np)
     executor = types.SimpleNamespace(add_node=lambda node: None)
@@ -104,6 +107,10 @@ def depth_plugin(monkeypatch):
     # Wire-format tests drive one pending frame synchronously. Background
     # scheduling has its own real-clock fixture below.
     plugin._start_worker = lambda: None
+    plugin._CALIBRATION_WAIT_S = 0.
+    # Synchronous tests supply CameraInfo themselves; the production wait for a
+    # colour pairing has its own cases below.
+    plugin._REGISTRATION_WAIT_S = 0.01
     plugin.start()
     yield plugin, clock, messages
     plugin.stop()
@@ -431,3 +438,355 @@ def test_worker_coalesces_while_bridge_publish_is_busy(depth_plugin):
             plugin._worker_shutdown = True
             plugin._frame_ready.notify_all()
         plugin._worker.join(timeout=1)
+
+
+def native_camera_info(*, frame_id="depth_optical", width=640, height=480, fx=370., cx=320.):
+    return types.SimpleNamespace(
+        header=types.SimpleNamespace(frame_id=frame_id), width=width, height=height,
+        distortion_model="plumb_bob", d=[0.] * 5,
+        k=[fx, 0., cx, 0., fx, 240., 0., 0., 1.],
+        binning_x=0, binning_y=0,
+        roi=types.SimpleNamespace(x_offset=0, y_offset=0, width=0, height=0))
+
+
+def test_native_intrinsics_are_declared_on_the_depth_output(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    declaration, = plugin.dispatch("info", {})["camera_info"]
+    assert declaration["topic"] == plugin._topic
+    assert declaration["id"].endswith("/head/depth")
+    assert declaration["K"] == native_camera_info().k
+    assert declaration["width"] == 640 and declaration["height"] == 480
+
+
+def test_same_frame_depth_is_sampled_on_the_rgb_pixel_grid(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    native = native_camera_info(fx=370., cx=320.)
+    rgb = native_camera_info(fx=460., cx=320.)
+    plugin._on_camera_info("depth", native)
+    plugin._on_camera_info("color", rgb)
+    image, pixels = frame()
+    pixels[:] = 0
+    pixels[240, 357] = 1350  # x/z = 0.1 in the native depth grid.
+    image.data = pixels.tobytes()
+    plugin._on_image(image)
+    plugin._publish_latest()
+    output, = plugin._pub.messages
+    projected = np.frombuffer(zlib.decompress(output.data), dtype="<u2").reshape(480, 640)
+    assert projected[240, 366] == 1350  # The same ray in the RGB grid.
+    assert output.header is image.header
+    declaration, = plugin.dispatch("info", {})["camera_info"]
+    assert declaration["id"].endswith("/head/color")
+    assert declaration["K"] == rgb.k
+
+
+def test_native_depth_does_not_claim_rgb_identity_with_unmatched_frame(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_camera_info("color", native_camera_info(frame_id="different_optical", fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    info = plugin.dispatch("info", {})
+    assert info["registration_to_color"] == "unknown"
+    declaration, = info["camera_info"]
+    assert declaration["id"].endswith("/head/depth")
+
+
+def test_native_crop_and_resize_declare_the_output_principal_point(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    image, _ = frame()
+    image.width, image.height, image.step = 1280, 720, 2560
+    image.data = np.full((720, 1280), 1200, dtype="<u2").tobytes()
+    plugin._on_camera_info("depth", native_camera_info(width=1280, height=720, fx=750., cx=638.))
+    plugin._on_image(image)
+    plugin._publish_latest()
+    info = plugin.dispatch("info", {})
+    assert info["source_geometry"]["crop_xywh"] == [160, 0, 960, 720]
+    declaration, = info["camera_info"]
+    assert declaration["K"][0] == pytest.approx(500.)
+    assert declaration["K"][2] == pytest.approx((638. - 160 + .5) * (2 / 3) - .5)
+
+
+def test_registered_stream_stops_publishing_if_optics_change_midstream(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    native = native_camera_info()
+    plugin._on_camera_info("depth", native)
+    plugin._on_camera_info("color", native_camera_info(fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    plugin._on_camera_info("color", native_camera_info(fx=470.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    assert len(plugin._pub.messages) == 1
+    info = plugin.dispatch("info", {})
+    assert info["camera_info"][0]["K"][0] == 460.
+    assert info["last_error"] == "depth calibration changed during streaming"
+
+
+def test_start_returns_the_declaration_after_the_first_registered_publish(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    plugin.stop()
+    plugin._CALIBRATION_WAIT_S = 1.
+    armed = threading.Event()
+    plugin._start_worker = armed.set
+    started = []
+    request = threading.Thread(target=lambda: started.append(plugin.dispatch("start", {})))
+    request.start()
+    try:
+        assert armed.wait(1.)
+        assert request.is_alive()
+        plugin._on_camera_info("depth", native_camera_info())
+        plugin._on_camera_info("color", native_camera_info(fx=460.))
+        plugin._on_image(frame()[0])
+        plugin._publish_latest()
+    finally:
+        request.join(2.)
+    result, = started
+    assert result["registration_to_color"] == "registered"
+    assert result["camera_info"][0]["K"][0] == 460.
+    assert result["camera_info"][0]["vendor"]["body_mount_required"] is True
+
+
+def test_calibrated_depth_declares_ground_projected_dynamic_body_mount(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    vendor = plugin.dispatch("info", {})["camera_info"][0]["vendor"]
+    assert vendor["clock_id"] == "host_realtime"
+    assert vendor["timestamp_semantics"] == "source_capture_mapped"
+    assert vendor["clock_reference"] == {
+        "domain_id": "nvidia_desktop",
+        "clock_id": "host_realtime",
+        "timestamp_basis": "host_realtime",
+    }
+    mount = vendor["body_mount"]
+    assert mount["schema"] == "motus.camera_mount/1"
+    assert mount["mode"] == "dynamic"
+    assert mount["source"] == "calibrated_joint_fk"
+    assert mount["parent_frame"] == "base_link"
+    assert mount["origin"] == "ground_projected"
+    assert mount["child_frame"] == vendor["frame_id"]
+    assert mount["length_unit"] == "m"
+    assert mount["transform_direction"] == "body_from_camera"
+    assert mount["topic"] == "/nvidia_desktop/camera/head/depth/body_mount"
+
+
+def test_custom_body_frame_does_not_claim_ground_projected_origin():
+    import head_body_mount as hbm
+
+    src = hbm.HeadBodyMountSource(None, None, "/tianyi/camera/head/depth/body_mount", body_frame="pelvis")
+    mount = src.declaration("depth_optical")
+    assert mount["parent_frame"] == "pelvis"
+    assert "origin" not in mount
+
+
+def test_native_depth_stream_stops_publishing_if_optics_change_midstream(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    plugin._on_camera_info("depth", native_camera_info(fx=390.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    assert len(plugin._pub.messages) == 1
+    info = plugin.dispatch("info", {})
+    assert info["camera_info"][0]["K"][0] == 370.
+    assert info["last_error"] == "depth calibration changed during streaming"
+
+
+def test_start_returns_the_declaration_after_first_depth_only_publish(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin.stop()
+    plugin._CALIBRATION_WAIT_S = 1.
+    armed = threading.Event()
+    plugin._start_worker = armed.set
+    started = []
+    request = threading.Thread(target=lambda: started.append(plugin.dispatch("start", {})))
+    request.start()
+    try:
+        assert armed.wait(1.)
+        assert request.is_alive()
+        plugin._on_camera_info("depth", native_camera_info(fx=370.))
+        plugin._on_image(frame()[0])
+        plugin._publish_latest()
+    finally:
+        request.join(2.)
+    result, = started
+    assert result["registration_to_color"] == "unknown"
+    assert result["camera_info"][0]["K"][0] == 370.
+    assert result["camera_info"][0]["vendor"]["body_mount"]["origin"] == "ground_projected"
+    assert result["body_mount_status"]["mode"] == "dynamic"
+
+
+def test_dynamic_body_mount_publishes_unavailable_then_available_before_depth(depth_plugin, monkeypatch):
+    import json
+
+    std_msg = types.ModuleType("std_msgs.msg")
+    std_msg.String = type("String", (), {})
+    std_pkg = types.ModuleType("std_msgs")
+    std_pkg.msg = std_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", std_pkg)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msg)
+
+    plugin, _, _ = depth_plugin
+    published_mounts = []
+    order = []
+
+    class FakeMountPub:
+        def publish(self, msg):
+            published_mounts.append(json.loads(msg.data))
+            order.append("mount")
+
+    orig_depth_pub = plugin._pub.publish
+
+    def record_depth_pub(msg):
+        order.append("depth")
+        return orig_depth_pub(msg)
+
+    plugin._pub.publish = record_depth_pub
+    plugin._body_mount._pub = FakeMountPub()
+    plugin._on_camera_info("depth", native_camera_info())
+
+    # 1. Without joint feedback, publishes unavailable mount before depth frame
+    msg1, _ = frame()
+    msg1.header.stamp = types.SimpleNamespace(sec=10, nanosec=0)
+    plugin._on_image(msg1)
+    plugin._publish_latest()
+    assert order == ["mount", "depth"]
+    assert published_mounts[-1]["status"] == "unavailable"
+
+    # 2. With fresh joint feedback, publishes available ground-projected mount before depth frame
+    def motor_msg(pairs):
+        return types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=10, nanosec=100_000_000)),
+            status=[types.SimpleNamespace(name=k, pos=v) for k, v in pairs.items()],
+        )
+
+    t2_ns = 10_100_000_000
+    plugin._body_mount._on_motors(plugin._body_mount._leg, motor_msg({51: -0.6457, 52: 0.2949}), stamp_ns=t2_ns)
+    plugin._body_mount._on_motors(plugin._body_mount._waist, motor_msg({31: 0.0, 32: 0.6457}), stamp_ns=t2_ns)
+    plugin._body_mount._on_motors(plugin._body_mount._head, motor_msg({1: 0.0, 2: 0.0, 3: 0.0}), stamp_ns=t2_ns)
+
+    msg2, _ = frame()
+    msg2.header.stamp = types.SimpleNamespace(sec=10, nanosec=100_000_000)
+    plugin._on_image(msg2)
+    plugin._publish_latest()
+    assert order == ["mount", "depth", "mount", "depth"]
+    assert published_mounts[-1]["status"] == "available"
+    assert published_mounts[-1]["origin"] == "ground_projected"
+    assert abs(published_mounts[-1]["matrix"][2][3] - 1.368) < 0.005
+
+
+def test_restart_clears_cached_intrinsics_and_waits_for_fresh_camera_info(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["camera_info"][0]["K"][0] == 370.
+
+    # Restarting must clear cached intrinsics so stale K from the old session is not emitted.
+    plugin.stop()
+    plugin.start()
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert "camera_info" not in plugin.dispatch("info", {})
+
+    # Once fresh same-session CameraInfo arrives, the new K is declared cleanly.
+    plugin._on_camera_info("depth", native_camera_info(fx=395.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["camera_info"][0]["K"][0] == 395.
+
+
+
+
+
+
+def test_colour_camera_info_arriving_one_frame_late_still_registers(depth_plugin, monkeypatch):
+    """Depth and colour CameraInfo race; the first frame must not decide alone.
+
+    Deciding on whichever arrived first locked the declaration to the
+    unregistered geometry, and the colour pairing a frame later then changed
+    it, which the mid-stream guard reads as a calibration change -- every
+    remaining frame rejected while the card still reported `running`.
+    """
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    plugin._REGISTRATION_WAIT_S = 3.
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_image(frame()[0])
+    worker = threading.Thread(target=plugin._publish_latest)
+    worker.start()
+    try:
+        real_time.sleep(0.2)
+        assert not plugin._pub.messages  # Parked, waiting for the pairing.
+        plugin._on_camera_info("color", native_camera_info(fx=460.))
+    finally:
+        worker.join(5.)
+    info = plugin.dispatch("info", {})
+    assert info["registration_to_color"] == "registered"
+    assert info["camera_info"][0]["K"][0] == 460.
+    assert len(plugin._pub.messages) == 1
+    assert info["last_error"] == ""
+
+
+def test_colour_pairing_after_the_latch_keeps_the_native_stream_alive(depth_plugin):
+    plugin, _, _ = depth_plugin
+    plugin._on_camera_info("depth", native_camera_info(fx=370.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    assert plugin.dispatch("info", {})["registration_pending_restart"] is False
+
+    # The colour stream appears only now. Adopting it would change the declared
+    # geometry Core snapshotted at start, so the stream keeps its latched mode
+    # and says a restart would pick registration up.
+    plugin._on_camera_info("color", native_camera_info(fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    info = plugin.dispatch("info", {})
+    assert len(plugin._pub.messages) == 3
+    assert info["invalid_frames"] == 0 and info["last_error"] == ""
+    assert info["registration_to_color"] == "unknown"
+    assert info["registration_pending_restart"] is True
+    assert info["camera_info"][0]["K"][0] == 370.
+
+
+def test_registered_stream_survives_a_momentarily_missing_camera_info(depth_plugin, monkeypatch):
+    plugin, _, _ = depth_plugin
+    monkeypatch.delitem(sys.modules, "cv2")
+    plugin._cv2 = pytest.importorskip("cv2")
+    plugin._on_camera_info("depth", native_camera_info())
+    plugin._on_camera_info("color", native_camera_info(fx=460.))
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    # CameraInfo is volatile: a dropped sample must not restate the geometry.
+    with plugin._frame_ready:
+        plugin._native_intrinsics.pop("color")
+    plugin._on_image(frame()[0])
+    plugin._publish_latest()
+
+    info = plugin.dispatch("info", {})
+    assert len(plugin._pub.messages) == 2
+    assert info["invalid_frames"] == 0 and info["last_error"] == ""
+    assert info["registration_to_color"] == "registered"
+    assert info["camera_info"][0]["K"][0] == 460.

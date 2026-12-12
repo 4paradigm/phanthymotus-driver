@@ -6,15 +6,12 @@ hardware_model: "lynx-m20"
 image_name: deep-robotics-lynx-m20
 port: 15716
 mcp_url: "http://localhost:15716/mcp"
-description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
+description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, driver-visible host health metrics, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-# Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Kept in sync by hand with config.yaml's `model_variant` — this bundle has no
-# per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
-# Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`
-# in device.py's build_plugins()/M20Nodes, and are excluded here because
-# config.yaml currently sets model_variant: "standard".
+# Cards this bundle exposes by default, for resource-center's marketplace listing.
+# Navigation and odometry are Pro-only; the default model is standard.
+# Host health is enabled by default and can be explicitly disabled in config.yaml.
 cards:
   - { name: state,                 type: sensor }
   - { name: motion_info,           type: sensor }
@@ -37,5 +34,5 @@ cards:
   - { name: motion,                type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
-  # Optional; registered only when explicitly enabled in config.yaml.
+  - { name: host_health, type: sensor }
   - { name: thermal_camera, type: sensor }
