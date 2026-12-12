@@ -219,6 +219,7 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._arm_owner = None
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -1323,6 +1324,17 @@ class PantherDevice:
         if not response.ok:
             raise RuntimeError("controller manager rejected arm mode switch")
 
+    def reserve_arm(self, owner: object) -> None:
+        with self._arm_lock:
+            if self._arm_owner is not None or self._arm_active is not None:
+                raise RuntimeError("Panther arm is busy; stop the active arm card first")
+            self._arm_owner = owner
+
+    def release_arm(self, owner: object) -> None:
+        with self._arm_lock:
+            if self._arm_owner is owner:
+                self._arm_owner = None
+
     def arm(self, args: dict) -> dict:
         action = args.get("action", "move")
         if action in ("start", "info"):
@@ -1348,6 +1360,9 @@ class PantherDevice:
             return self._stop_arm("cancelled_by_request", wait_s=10.0)
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
+        with self._arm_lock:
+            if self._arm_owner is not None:
+                raise RuntimeError("Panther arm is reserved by arm_move_to_point")
         self._ensure_motion_ready()
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
@@ -1461,6 +1476,8 @@ class PantherDevice:
         with self._arm_lock:
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
+            if self._arm_owner is not None:
+                raise RuntimeError("Panther arm is reserved by arm_move_to_point")
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
             active = {"action_id": action_id, "action": action, "side": side,
                       "duration_s": duration, "stop": threading.Event(), "handles": {},
@@ -1637,7 +1654,6 @@ class PantherDevice:
         if action not in ("set_position", "home"):
             raise ValueError(f"unsupported lifting action: {action}")
         self._ensure_motion_ready()
-        from sensor_msgs.msg import JointState
         self._require_controller("lifting_controller")
         configured = self._cfg["plugins"].get("lifting", {})
         position = (finite_number(configured.get("home_position_m", 0.6), "home_position_m")
@@ -1648,14 +1664,40 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        message = JointState()
-        message.header.stamp = self._node.get_clock().now().to_msg()
-        message.name = [""]; message.position = [position]
-        message.velocity = []; message.effort = []
-        self._lifting_pub.publish(message)
+        with self._arm_lock:
+            if self._arm_owner is not None:
+                raise RuntimeError("lifting is reserved by arm_point")
+            self._publish_lifting_position(position)
         return {"state": "commanded", "action": action, "position_m": position,
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
+
+    def coordinated_lifting_limits(self):
+        """Intersect mechanical, configured and live lift limits."""
+        feedback, _ = self._get("lifting")
+        names = {"body_joint", *(name for name in getattr(feedback, "name", []) if name)}
+        configured_min, configured_max, _, _ = self._lifting_limits()
+        bounds = [(0.0, 0.8), (configured_min, configured_max)]
+        bounds.extend(self._joint_limits[name] for name in names if name in self._joint_limits)
+        return max(lo for lo, _ in bounds), min(hi for _, hi in bounds)
+
+    def command_reserved_lifting(self, owner, position):
+        self._require_controller("lifting_controller")
+        with self._arm_lock:
+            if self._arm_owner is not owner:
+                raise RuntimeError("lifting requires ownership of the staged arm task")
+            lo, hi = self.coordinated_lifting_limits()
+            if not lo <= position <= hi:
+                raise ValueError("coordinated lifting command outside SDK/live limits")
+            self._publish_lifting_position(position)
+
+    def _publish_lifting_position(self, position):
+        from sensor_msgs.msg import JointState
+
+        message = JointState()
+        message.header.stamp = self._node.get_clock().now().to_msg()
+        message.name = [""]; message.position = [float(position)]
+        self._lifting_pub.publish(message)
 
     def head(self, args: dict) -> dict:
         action = args.get("action", "look")
@@ -1811,4 +1853,3 @@ class PantherDevice:
 
     def vision_capture(self, args: dict) -> dict:
         return self._vision.dispatch(args)
-
