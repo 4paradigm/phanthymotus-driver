@@ -439,6 +439,41 @@ Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
 put the degree range first so narrow cards show the safety limit. The old
 `j0_deg`/`la0_deg`/`ra0_deg`-style keys remain accepted as hidden API aliases.
 
+## Kinematic collision gate
+
+Before publishing a command, the `lifting` card checks clearance at the
+current and target lift heights using the same measured arm pose. The
+collision decision uses those two configurations only.
+Runtime geometry is loaded from
+`panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
+generated from the robot's installed `mh3_description` Panther Pro meshes.
+The fixed base STL includes the rear lift column; the chest, head and both arms
+follow the bundled `body_joint` kinematic branch. A missing or mismatched mesh
+collision model rejects motion rather than falling back to inertial estimates.
+The boxes conservatively bound STL geometry (the base is split into 100 mm
+horizontal slices); radar and combined-eye mounts use documented cross-model
+mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.01`, a
+lift command is refused when a checked pair falls below the margin or an arm,
+wrist, or gripper box extends below `floor_z_m` (0 m in `base_link` by default).
+The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
+arms and grippers against the fixed base and rear column. The reported box
+clearance is a conservative lower bound from the separating axes. The
+designed shoulder/chest and same-arm gripper interfaces are excluded. It can
+be disabled with `plugins.collision.enabled: false`.
+
+Verification on the real robot (joint angles in radians, lift in metres):
+
+```python
+from unixai.panther.collision import MESH_COLLISION_MODEL_PATH, PantherCollision
+checker = PantherCollision(urdf_text, collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text())
+checker.check_state(joints, lifting_m)          # None or list of violations
+checker.check_lifting_motion(joints, lifting_m, target_m)     # raises on a clearance violation
+```
+
+The lift range exposed to operators is the URDF kinematic range
+`0.0–0.84 m`; the configured `min_position_m` / `max_position_m` and the
+`lifting` card schema are clamped to this.
+
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
@@ -450,7 +485,7 @@ put the degree range first so narrow cards show the safety limit. The old
 ```bash
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
-python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/test_panther_vision_capture.py unixai/panther/tests/test_collision.py
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository

@@ -137,9 +137,16 @@ plugins:
     closed_position: 1.0
   lifting:
     enabled: true
-    min_position_m: 0.4
-    max_position_m: 0.65
+    # URDF kinematic range is 0.0–0.84 m; the safe workspace is 0.0–0.84 m.
+    min_position_m: 0.0
+    max_position_m: 0.84
     home_position_m: 0.6
+  collision:
+    # Self-collision and ground clearance gate for the lifting card.
+    # Distance < clearance_m => command refused with violation details.
+    enabled: true
+    clearance_m: 0.01
+    floor_z_m: 0.0
   head:
     enabled: true
     yaw_min_deg: -90.0
