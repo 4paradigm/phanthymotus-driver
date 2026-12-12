@@ -103,3 +103,76 @@ class SpeakerPlugin:
             if action == "stop": return self.stop()
             if action == "info": return self._info()
         return None
+
+
+class HikvisionSpeakerPlugin(SpeakerPlugin):
+    """Existing speaker Card contract with the shared HIKMICRO backend."""
+
+    def __init__(self, nodes, cfg, audio):
+        super().__init__(nodes, cfg)
+        self.audio = audio
+        self._generation = 0
+
+    def get_tool(self):
+        result = super().get_tool()
+        result["description"] = "Opt-in HIKMICRO speaker; plays connected Core PCM audio through the shared network audio session."
+        return result
+
+    def _info(self):
+        result = self.audio.info("tx")
+        return {**result, "input_topic": self.topic, "frames_written": result["frames"],
+                "frames_dropped": self.dropped + result["frames_dropped"],
+                "playback_confirmed": False, "last_error": self.error or result["last_error"]}
+
+    def _open(self, topic):
+        if self.cfg.get("enabled") is not True:
+            return {"state": "error", "error": "speaker disabled; explicit authorization required"}
+        if not isinstance(topic, str) or not re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_/]*", topic) or "//" in topic or topic.endswith("/"):
+            return {"state": "error", "error": "valid absolute input_topic required"}
+        current = self._info()
+        if current["state"] in ("starting", "running") and self.topic == topic:
+            return current
+        stopped = self.stop()
+        if stopped["state"] == "error" and (stopped.get("session_error") or stopped.get("last_error") == "worker_stop_timeout"):
+            return stopped
+        self.topic, self.dropped, self.error = topic, 0, None
+        generation = self._generation
+        def receive(msg):
+            if generation != self._generation:
+                return
+            data = bytes(msg.data)
+            if msg.format != FORMAT or not data or len(data) % 2 or len(data) > 6400:
+                self.dropped += 1
+                return
+            if data == EOF:
+                return
+            self.audio.offer(data)
+        try:
+            from audio_msgs.msg import AudioChunk
+            self.subscription = self.nodes.core.create_subscription(AudioChunk, topic, receive, 10)
+            self.audio.start("tx")
+            return self._info()
+        except Exception as exc:
+            self.stop()
+            self.error = type(exc).__name__
+            return {**self._info(), "state": "error"}
+
+    def stop(self):
+        with self.lock:
+            self._generation += 1
+            subscription_error = None
+            if self.subscription is not None:
+                try:
+                    if self.nodes.core.destroy_subscription(self.subscription) is False:
+                        raise RuntimeError("subscription release not confirmed")
+                except Exception:
+                    subscription_error = "core_subscription_cleanup_unconfirmed"
+                finally:
+                    self.subscription = None
+            # Stop physical output even if the DDS bridge could not acknowledge.
+            result = self.audio.stop("tx")
+            self.topic = None
+            if subscription_error:
+                self.error = subscription_error
+                return {**self._info(), "state": "error"}
+            return {**self._info(), "state": result["state"]}

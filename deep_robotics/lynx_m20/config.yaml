@@ -7,8 +7,17 @@ ros:
   robot_domain_id: 0
   core_domain_id: 42
   robot_interface: "eth0"
+# Explicit opt-in; no device authentication or audio capture/playback at boot.
+audio:
+  backend: "alsa"
+  hikvision:
+    host: "10.21.31.64"
+    scheme: "https"
+    allow_http: false
+    exclusive: false
+    credential_file: "/run/secrets/m20_hikvision.json"
+    speaker_volume: 50
 speaker:
-  # No M20 audio endpoint has been verified. Opt in with a verified device.
   enabled: false
   device: null
 

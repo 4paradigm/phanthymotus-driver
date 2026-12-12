@@ -340,8 +340,14 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
+        # Root indexes also describe the actual S10 Pro driver; check the Lynx row only.
         stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines()
+                    if "deep_robotics/lynx_m20" in line.lower()]
+            self.assertTrue(rows, f"missing Lynx M20 index row in {path.name}")
+            if any(old_model in row.lower() for row in rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):

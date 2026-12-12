@@ -1,0 +1,105 @@
+"""Offline checks for the isolated M20 audio bridge."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from queue import Queue
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch, call
+import yaml
+
+DRIVER = Path(__file__).resolve().parents[1] / "deep_robotics/lynx_m20"
+sys.path.insert(0, str(DRIVER))
+from domain_bridge import CoreBridge, _publish_core
+from speaker import HikvisionSpeakerPlugin
+import device
+
+class AudioChunk:
+    __module__ = "audio_msgs.msg"
+
+def modules():
+    pkg = ModuleType("audio_msgs")
+    msg = ModuleType("audio_msgs.msg")
+    msg.AudioChunk = AudioChunk
+    pkg.msg = msg
+    return {"audio_msgs":pkg,"audio_msgs.msg":msg}
+
+class DeploymentTests(unittest.TestCase):
+    def test_service_contract(self):
+        svc = yaml.safe_load((DRIVER/"deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
+        env = dict(line.split("=",1) for line in svc["environment"])
+        profile = "/opt/phanthy-motus/dds-local.xml"
+        self.assertEqual("host",svc["network_mode"])
+        self.assertIn(profile+":"+profile+":ro",svc["volumes"])
+        self.assertEqual(profile,env["FASTRTPS_DEFAULT_PROFILES_FILE"])
+        self.assertEqual(profile,env["M20_CORE_FASTDDS_PROFILE"])
+        self.assertEqual("42",env["ROS_DOMAIN_ID"])
+
+    def test_parent_only_accepts_audio_subscription(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile=Path(directory)/"dds.xml"
+            profile.write_text("<dds/>")
+            bridge=CoreBridge(profile,42,None)
+            bridge._worker=Mock()
+            bridge._worker.is_alive.return_value=True
+            bridge._commands=Queue()
+            bridge._replies=Queue()
+            bridge._replies.put(("subscribe",1,True))
+            cb=Mock()
+            with self.assertRaises(ValueError):
+                bridge.create_subscription(str,"/cmd",cb,10)
+            lane=bridge.create_subscription(AudioChunk,"/tts",cb,10)
+            self.assertEqual(1,lane)
+            self.assertEqual(("subscribe",1,"/tts",10),bridge._commands.get_nowait())
+            bridge._replies.put(("unsubscribe",1,True))
+            self.assertTrue(bridge.destroy_subscription(lane))
+            self.assertFalse(bridge.destroy_subscription(lane))
+            self.assertIsNone(bridge._subscription)
+
+    def test_child_forwards_audio_from_loopback_domain(self):
+        rclpy = ModuleType("rclpy")
+        rclpy.init, rclpy.shutdown, rclpy.spin_once = Mock(), Mock(), Mock()
+        rclpy.ok = Mock(return_value=True)
+        node_module = ModuleType("rclpy.node")
+        node_module.Node = Mock()
+        node = node_module.Node.return_value
+        node.destroy_subscription.return_value = True
+        serialization = ModuleType("rclpy.serialization")
+        serialization.serialize_message = Mock(return_value=b"pcm")
+        serialization.deserialize_message = Mock()
+        utilities = ModuleType("rosidl_runtime_py.utilities")
+        utilities.get_message = Mock()
+        commands, replies, audio_in = Queue(), Queue(), Queue()
+        commands.put(("subscribe", 7, "/tts", 10))
+        commands.put(("unsubscribe", 7, "", 10))
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+        packet = AudioChunk()
+        packet.data = bytes(640)
+        rclpy.spin_once.side_effect = lambda *a, **kw: node.create_subscription.call_args.args[2](packet)
+        fake = {**modules(), "rclpy":rclpy, "rclpy.node":node_module,
+                "rclpy.serialization":serialization, "rosidl_runtime_py.utilities":utilities}
+        from common import logsafe
+        with patch.dict(sys.modules,fake),patch.dict("os.environ",{},clear=True),patch.object(logsafe,"install"):
+            _publish_core("/opt/phanthy-motus/dds-local.xml",42,[],stop,Mock(),commands,replies,audio_in)
+        rclpy.init.assert_called_once_with(domain_id=42)
+        self.assertEqual(("subscribe",7,True),replies.get_nowait())
+        self.assertEqual(("unsubscribe",7,True),replies.get_nowait())
+        self.assertEqual((7,b"pcm"),audio_in.get_nowait())
+        node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
+
+    def test_stop_releases_audio_on_bridge_error(self):
+        audio=Mock()
+        audio.info.return_value={"frames":0,"frames_dropped":0,"state":"idle","last_error":None}
+        audio.stop.return_value={"state":"idle"}
+        nodes=Mock()
+        nodes.core.destroy_subscription.side_effect=RuntimeError()
+        plugin=HikvisionSpeakerPlugin(nodes,{"enabled":True},audio)
+        plugin.subscription=1
+        result=plugin.stop()
+        self.assertEqual("error",result["state"])
+        self.assertEqual("core_subscription_cleanup_unconfirmed",result["last_error"])
+        audio.stop.assert_called_once_with("tx")
+
+if __name__=="__main__":
+    unittest.main()
