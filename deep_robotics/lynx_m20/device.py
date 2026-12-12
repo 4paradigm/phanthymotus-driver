@@ -578,6 +578,10 @@ def build_plugins(config, namespace, ros2):
         camera = build_thermal_camera(nodes, namespace, config["thermal_camera"])
         camera.prepare_core()
         plugins.append(camera)
+    network_cfg = {"enabled": True, **config.get("network_status", {})}
+    if network_cfg["enabled"] is True:
+        from network_status import build as build_network_status
+        plugins.append(build_network_status(nodes, namespace, network_cfg))
     if getattr(nodes, "core_bridge", None) is not None:
         nodes.core_bridge.start()
     return plugins

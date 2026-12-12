@@ -55,3 +55,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 独立 RTSP 预览仍为 5fps/宽640 JPEG；新增 snapshot，通过配置已核实热通道主码流的 GET /ISAPI/Streaming/channels/{id}/picture，输出原始 JPEG 至 /<namespace>/lynx_m20/thermal_camera/snapshot，回报实际 SOF 尺寸，最大8MiB；不改变配置，不从伪彩色推算温度。ffmpeg TCP socket timeout、退出后最多三次重连，stop 取消重试并回收进程；无帧以 ready=false 表示。实际热抓拍通道/分辨率、认证与 Core/Canvas 待验收。
 
 2026-12-12 实机只读复核：channel 201 的原生 1920×1080 JPEG 视觉确认为热像，TCP RTSP 成功解码一帧；配置已选 201，Card 仍默认禁用。共享 ISAPI 客户端使用设备证书/CN 完整 TLS 校验，预览/抓拍 Topic 在 Core DDS Bridge 启动前注册。连续流、官方镜像和 Core/Canvas 尚未验收。
+
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
