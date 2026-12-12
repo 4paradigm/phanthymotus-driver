@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import signal
+import threading
 from pathlib import Path
 from queue import Empty, Full
 from types import SimpleNamespace
@@ -43,6 +45,8 @@ class CoreBridge:
         def publish(message):
             if self._stop.is_set():
                 return
+            if self._worker is not None and not self._worker.is_alive():
+                raise RuntimeError("Core DDS bridge worker unavailable")
             encoded = serialize_message(message)
             try:
                 pending.put_nowait(encoded)
@@ -71,6 +75,16 @@ class CoreBridge:
         if not ready.wait(10):
             self.destroy_node()
             raise RuntimeError("Agent Core DDS publisher did not start")
+        threading.Thread(target=self._monitor_worker, daemon=True,
+                         name="lynx-m20-core-watchdog").start()
+
+    def _monitor_worker(self):
+        # Use the existing Driver shutdown/restart lifecycle, rather than keep
+        # registering a healthy HTTP endpoint after all Core telemetry stopped.
+        while not self._stop.wait(0.25):
+            if self._worker is not None and not self._worker.is_alive():
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
 
     def destroy_node(self):
         if self._stop.is_set():
