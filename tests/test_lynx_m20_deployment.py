@@ -77,7 +77,8 @@ class DeploymentTest(unittest.TestCase):
         nodes = SimpleNamespace(is_pro=True, streams={}, rtsp_streams={},
                                 motion_event_topic="/test/motion_events", core_bridge=Mock())
         with patch.dict(os.environ, {}, clear=True), patch("device.M20Nodes", return_value=nodes):
-            build_plugins({"model_variant": "pro", "host_health": {"enabled": False}}, "test", None)
+            build_plugins({"model_variant": "pro", "host_health": {"enabled": False},
+                           "network_status": {"enabled": False}}, "test", None)
         nodes.core_bridge.start.assert_called_once()
 
     def test_card_lane_prepared_before_bridge_start(self):
@@ -97,6 +98,7 @@ class DeploymentTest(unittest.TestCase):
             card = next(p for p in plugins if getattr(p, "PREFIX", None) == "host_health")
             self.assertFalse(card._running())
             self.assertEqual([call.create_publisher(msg.String, "/test/lynx_m20/host_health", 10),
+                              call.create_publisher(msg.String, "/test/lynx_m20/network_status", 10),
                               call.start()], bridge.method_calls)
 
     def test_child_uses_core_profile_and_preserves_publisher_qos(self):

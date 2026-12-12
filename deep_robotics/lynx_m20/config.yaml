@@ -44,3 +44,8 @@ thermometry:
   scene_id: 1
   rules_celsius_verified: true
   matrix_float32_c_verified: true
+
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false

@@ -55,3 +55,8 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 query 继续读取现有规则，冻结/冻结状态未知时温度字段 null。新增 matrix/point/region，GET jpegPicWithAppendData?format=json；只接受经过现场确认的 float32 小端摄氏矩阵，验证 MIME、通道、冻结状态、尺寸、长度；不猜 int16 缩放。matrix 发布 data/json 自定义 lynx.thermal_matrix/1，float32-le-base64，非有限像素未知；point/region 按热像像素坐标计算有限像素统计及有效数量。每次请求独立快照，不修改测温规则/发射率，不保证可见光坐标对应。Canvas 解码待验收。
 
 2026-12-12 实机只读复核：channel 2 的基本参数为 degreeCentigrade，scene 1 规则与非冻结 640×512 矩阵均返回有效值。矩阵按 float32 小端解析的 min/max/mean 与邻近规则一致，已修正设备实际 `channelID`、`image/pjpeg` 和 JPEG EOI 后至多 4 字节的尾随数据；配置的摄氏与矩阵布局标志已按真机证据设为 true，但 Card 仍默认禁用。矩阵 Topic 在 Core DDS Bridge 启动前注册。官方镜像、Core/Canvas 及人工验收待做。
+
+
+## network_status
+
+Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
