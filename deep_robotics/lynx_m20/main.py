@@ -47,7 +47,8 @@ def main():
             if not Path(core_profile).is_file():
                 raise RuntimeError("Missing Agent Core FastDDS profile")
             configure_body_dds(Path(scratch) / "robot-dds.xml", load_config(__file__))
-        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins)
+        options = {"core_domain_override": None} if core_profile else {}
+        run_driver(__file__, "deep-robotics-lynx-m20-driver", "deep-robotics-lynx-m20-device-bundle", build_plugins, **options)
 
 
 if __name__ == "__main__":

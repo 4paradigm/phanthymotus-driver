@@ -52,15 +52,19 @@ The live DDS stream intentionally uses a compact flat view for the existing Canv
 
 ## Optional inspection_camera
 
-- Default disabled; registered only when `inspection_camera.enabled: true`.
-- RTSP preview: FFmpeg TCP input, JPEG frame parsing, 5 fps / width 640 preview, bounded reconnect (maximum three retries), and explicit stop. The RTSP URL is read from a mounted secret file; FFmpeg arguments contain the URL, so restrict process visibility.
-- Native snapshot: explicit positive `snapshot_channel_id` required; GET `/ISAPI/Streaming/channels/{id}/picture`, maximum 8 MiB, JPEG framing/SOF validation, actual dimensions, and a separate `/snapshot` topic. Snapshot does not start the RTSP worker or change camera settings.
-- ISAPI HTTPS remains certificate-verified. For self-signed device certificates, mount the device certificate at `/run/secrets/m20_hikvision_device_cert.pem` and configure `tls_ca_file` plus the certificate's TLS identity in `tls_server_name`. `allow_plain_http` remains false; do not use disabled certificate verification as a workaround.
-- Credentials and RTSP URL must be mounted under `/run/secrets`; never commit them.
-
-M20 Pro read-only probing confirmed channel 101 as visible light: authenticated native snapshot 2688×1520 and one TCP RTSP JPEG frame were obtained. `snapshot_channel_id: 101` is configured, while the Card stays disabled until the approved container Secret and official image are deployed. Continuous stream lifecycle and Driver/MCP/Core/Canvas acceptance remain outstanding. The preview and snapshot publishers are prepared before the Core DDS bridge starts. The image explicitly installs FFmpeg because live preview invokes it; this necessarily increases the component image size and uses `--no-install-recommends` plus apt-list cleanup.
-
+- Default disabled; register only when `inspection_camera.enabled: true` and the approved credential/certificate mounts are present.
+- Preview repeatedly reads the device's native JPEG snapshot endpoint and publishes each fresh frame to the existing `image/jpeg` Topic. It uses no RTSP URL or FFmpeg child process. The device response bounds actual rate; failures stop after three consecutive attempts, and `stop` waits for the worker to exit.
+- `snapshot` performs one independent bounded GET and publishes the original JPEG to `/snapshot`. JPEG SOF supplies actual dimensions; no device settings change.
+- HTTPS uses the mounted device certificate and certificate CN with chain and hostname checks. Credentials never appear in process arguments.
+- Real channel 101 visually matches visible light. A short direct Card preview received three distinct 2688×1520 JPEG frames, then stopped and completed a separate snapshot. Official image, MCP/Core/Canvas and user acceptance remain outstanding.
 
 ## network_status
 
 Driver 网络命名空间的只读状态卡默认注册，`network_status.enabled: false` 可显式禁用。`query/info` 保留每个接口和路由的原始结构；启动后的 DDS 流输出适合 Canvas 展示的扁平标量，不改变网络配置。可选网关 ICMP 探测默认关闭，仅在显式启用后按需查询。
+
+
+## Optional HIKMICRO deployment files
+
+The standard `service.yml` does not enable any HIKMICRO hardware. The image also ships `/deploy/hikvision.override.yml` as an explicit Compose override for an approved HIKMICRO deployment. Supply absolute paths to three existing host files using `M20_HIKVISION_CREDENTIAL_FILE` (credential JSON), `M20_HIKVISION_CA_FILE` (device certificate) and `M20_HIKVISION_CONFIG_FILE` (complete Driver YAML based on this image's config). All mounts are read-only and missing files are not silently created. The override sets `CONFIG_PATH=/run/secrets/m20_hikvision_driver.yaml` and Pro model selection; preserve the standard DDS service configuration. Enable only the Card being tested in that complete YAML; keep PTZ controls disabled until onsite safety checks pass. No credential values belong in Git, PR descriptions or shell arguments.
+
+Use this override only through the approved Compose/Dashboard route. The local container workbench currently preserves existing mounts but rejects arbitrary `CONFIG_PATH` overrides; merely switching the image in that tool does not apply this optional file. Workbench support for this exact reviewed override must be added before using that path for HIKMICRO acceptance. Do not hand-edit company-generated Compose files. With the process-isolated bridge enabled, the parent runtime skips Core-domain participant creation; only the spawned child uses the fleet loopback profile.
