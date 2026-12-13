@@ -1,10 +1,9 @@
 """Add monitoring to an existing bundle without replacing its control code."""
 from copy import deepcopy
-from dataclasses import asdict
 import math
 import time
 
-from agilex.piper.monitor import PiperMonitorPlugin
+from agilex.piper.monitor import PiperMonitorPlugin, fresh_gripper
 
 
 def read_passive_snapshot(runtime):
@@ -56,11 +55,7 @@ def read_passive_snapshot(runtime):
         except Exception as exc:
             result["reasons"]["joint_limits_deg"] = str(exc)
         try:
-            grip = driver.get_gripper()
-            if (not all(math.isfinite(v) for v in (grip.width_mm, grip.effort_nm, grip.feedback_time))
-                    or not 0 <= time.time()-grip.feedback_time <= .5):
-                raise ValueError("夹爪反馈无效或过期")
-            result["gripper"] = asdict(grip)
+            result["gripper"] = fresh_gripper(driver.get_gripper())
         except Exception as exc:
             result["reasons"]["gripper"] = str(exc)
         return result

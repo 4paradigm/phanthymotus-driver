@@ -127,13 +127,13 @@ class Plant:
         acc = self.acceleration if self.fault != 'frozen' else 0
         return imu(acc=(acc, noise if self.fault != 'frozen' else 0, 9.81), yaw=self.yaw)
 
-    def _distance_publish(self, vx, vyaw=0):
+    def _distance_publish(self, vx, vyaw=0, workmode=None):
         if (vx or vyaw) and self._rotate_stop_event.is_set():
             return
         self.command = vx
         self.commands.append((self.clock, vx, vyaw))
 
-    def _rotate_mode_error(self):
+    def _rotate_mode_error(self, workmode=None):
         return {'error': 'protection mode'} if self.fault == 'mode' and self.distance > 0.1 else None
 
 
@@ -149,9 +149,9 @@ def test_target_walks_and_turns_inside_the_turn_first_band(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
             commands.append((vx, vyaw))
 
@@ -159,7 +159,7 @@ def test_target_walks_and_turns_inside_the_turn_first_band(monkeypatch):
     bearing = math.atan2(0.5, 1.0)
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -209,9 +209,9 @@ def test_target_exactly_forty_five_degrees_still_walks(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
             commands.append((vx, vyaw))
 
@@ -219,7 +219,7 @@ def test_target_exactly_forty_five_degrees_still_walks(monkeypatch):
     bearing = math.atan2(1.0, 1.0)   # exactly 45 deg: inside the walk band
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -269,15 +269,15 @@ def test_target_turns_first_for_a_large_bearing(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             commands.append((vx, vyaw))
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -318,16 +318,16 @@ def test_target_heading_drift_is_corrected_away_from_the_drift(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=yaw)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
             commands.append((vx, vyaw))
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -377,15 +377,15 @@ def test_target_endpoint_catches_coasting_past_the_tolerance(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -442,15 +442,15 @@ def test_target_fails_closed_when_pose_feedback_is_frozen(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -484,15 +484,15 @@ def test_target_enforces_the_execution_deadline(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -546,15 +546,15 @@ def test_target_off_axis_endpoint_acceptance_bound(monkeypatch, cross, target_er
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             # On the along-track target + creep, but off-axis by `cross`.
             self.position = [0.59, cross, 0.0]
@@ -591,15 +591,15 @@ def test_target_reports_arrival_at_the_requested_point(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             commands.append((vx, vyaw))
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             # At the estimated target plus the 5 cm arrival creep (53.1 deg).
             self.position = [0.33, 0.44, 0.0]
@@ -642,15 +642,15 @@ def test_target_does_not_turn_when_already_facing_the_point(monkeypatch):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=yaw)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             commands.append((vx, vyaw))
 
     owner = Owner()
 
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -687,16 +687,16 @@ def _slow_calibration_owner(clock, gyro_until):
             return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81), yaw=0.0, gyro=gyro)
         def _read_distance_joints(self):
             return [0.0]*21
-        def _rotate_mode_error(self):
+        def _rotate_mode_error(self, workmode=None):
             return None
-        def _distance_publish(self, vx, vyaw=0):
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
             self.command = vx
     return Owner()
 
 
 def _commanded_leg(owner):
     class Leg:
-        def __init__(self, slip_scale=None):
+        def __init__(self, slip_scale=None, lifted_swing=False):
             self.slip_scale = slip_scale
             self.position = [0.0, 0.0, 0.0]
             self.velocity = [0.0, 0.0, 0.0]
@@ -743,3 +743,59 @@ def test_travel_speed_respects_the_measured_deadband():
     assert module.travel_speed(0.65, 'left') == pytest.approx(0.025)
 
 
+
+
+def test_whole_body_target_uses_its_own_gait_profile(monkeypatch):
+    clock = [0.0]
+    gait = module.TARGET_GAITS[3]
+    published, checked, legs = [], [], []
+
+    class Owner:
+        def __init__(self):
+            self._rotate_stop_event = threading.Event()
+            self.command = 0.0
+        def _read_distance_imu(self):
+            return imu(acc=(0.0, 1e-7*math.sin(clock[0]*100), 9.81))
+        def _read_distance_joints(self):
+            return [0.0]*21
+        def _rotate_mode_error(self, workmode=None):
+            checked.append(workmode)
+        def _distance_publish(self, vx, vyaw=0, workmode=None):
+            self.command = vx
+            published.append((vx, workmode))
+
+    owner = Owner()
+
+    class Leg:
+        def __init__(self, slip_scale=None, lifted_swing=False):
+            legs.append((slip_scale, lifted_swing))
+            self.position, self.velocity, self.feet = [0.0]*3, [0.0]*3, []
+            self.coast, self._last = -gait['arrival_creep'], None
+        def reset_baseline(self):
+            self.position, self.velocity, self._last = [0.0]*3, [0.0]*3, None
+        def observe(self, joints, quaternion, now, frozen=False):
+            dt, self._last = (0.0 if self._last is None else now-self._last), now
+            # The whole-body gait keeps walking ~0.33 m after the zero command.
+            step = 0.4*dt if owner.command or (self.position[0] and self.coast > 0) else 0.0
+            if not owner.command:
+                self.coast -= step
+            self.position[0] += step
+            self.velocity = [step/dt if dt else 0.0, 0.0, 0.0]
+
+    monkeypatch.setattr(module, 'LegOdometry', Leg)
+    monkeypatch.setattr(module, '_write_trace', lambda *args: None)
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module.time, 'sleep', lambda dt: clock.__setitem__(0, clock[0]+dt))
+    result = module.run_target(owner, 1.0, 0.0, gait)
+    assert result['state'] == 'done', result
+    assert legs == [(1.15, True)]
+    assert set(checked) == {3}
+    assert {vx for vx, mode in published if vx} == {0.9}
+    assert {mode for vx, mode in published} == {3}
+    assert result['arrival_creep_m'] == -0.33
+    assert result['estimated_distance_m'] == pytest.approx(1.0, abs=0.05)
+
+
+def test_whole_body_target_must_exceed_its_braking_distance():
+    with pytest.raises(ValueError, match='too short'):
+        module.run_target(NS(), 0.35, 0.0, module.TARGET_GAITS[3])

@@ -51,7 +51,7 @@ class Session:
         if now >= self.next_frame and (not self.frozen or self.last is None):
             self.sequence += 1
             self.last = dict(sequence=self.sequence, timestamp=time.time(), width=640, height=480,
-                             capture_fps=30., jpeg=b'live-' + str(self.sequence).encode())
+                             capture_fps=30., payload=b'live-' + str(self.sequence).encode())
             self.next_frame = now + .05
         return self.last, None
     def close(self):
@@ -223,7 +223,7 @@ class LiveCameraTests(unittest.TestCase):
         for i in range(20):mailbox.write(str(i).encode(), time.time(), 640, 480, 30)
         frame, error = mailbox.read()
         self.assertEqual(frame['sequence'], 20)
-        self.assertEqual(frame['jpeg'], b'19')
+        self.assertEqual(frame['payload'], b'19')
         self.assertIsNone(error)
         with mailbox.lock:
             self.assertEqual(mailbox.read(), (None, None))

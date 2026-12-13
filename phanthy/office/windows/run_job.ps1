@@ -13,8 +13,10 @@ $result = Join-Path $jobs "$id.result.json"
 Move-Item -LiteralPath "$request.tmp" -Destination $request -Force
 Start-ScheduledTask -TaskName $task
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
+$nextTaskCheck = (Get-Date).AddMilliseconds(500)
 while (!(Test-Path -LiteralPath $result)) {
-    if ((Get-Date) -gt $deadline) {
+    $now = Get-Date
+    if ($now -gt $deadline) {
         # Withdraw the job if the worker has not taken it, so it cannot run
         # (and print) after the robot has already reported a timeout.
         Remove-Item -LiteralPath $request -Force -ErrorAction SilentlyContinue
@@ -22,10 +24,13 @@ while (!(Test-Path -LiteralPath $result)) {
     }
     # The worker exits after a few idle seconds; a job landing as it leaves
     # needs the task started again.
-    if ((Get-ScheduledTask -TaskName $task).State -notin @('Running', 'Queued')) {
-        Start-ScheduledTask -TaskName $task
+    if ($now -ge $nextTaskCheck) {
+        if ((Get-ScheduledTask -TaskName $task).State -notin @('Running', 'Queued')) {
+            Start-ScheduledTask -TaskName $task
+        }
+        $nextTaskCheck = $now.AddMilliseconds(500)
     }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 100
 }
 $bytes = [IO.File]::ReadAllBytes($result)
 Remove-Item -LiteralPath $result -Force
