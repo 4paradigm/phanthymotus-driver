@@ -157,7 +157,7 @@ class PatrolPlugin:
                     description="Bumi 固定点巡检：操作员先确认位置和视角，Agent 从决策核心的执行器连接调用本卡。"
                                 "按 plan/read 读标准、preflight 检查电量/模式/关节/相机、begin 开始，"
                                 "inspect 排队拍照并等待同编号 ACP 完成，再 record 填真实图像结论、finish 保存本地报告。"
-                                "缺输入或证据不足进入复核；不自动导航，报告 sent=false。驱动中需先启用 patrol 并重启。")
+                                "缺输入或证据不足进入复核；不自动导航，报告 sent=false。默认启用，启动时仅订阅状态。")
         schema = tool["inputSchema"]
         schema["properties"] = {key: value for key, value in schema["properties"].items()
                                 if key in ("action", "point_id", "check_id", "run_id", "assessment", "priority")}

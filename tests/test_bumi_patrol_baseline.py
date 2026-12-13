@@ -250,6 +250,29 @@ def bundle_module(monkeypatch):
     return module
 
 
+def test_shipped_config_exposes_patrol_without_starting_an_inspection(bundle_module, monkeypatch):
+    import yaml
+
+    # Use the image defaults, isolating just these cards from the hardware plugins.
+    cfg = yaml.safe_load((BUMI / 'config.yaml').read_text(encoding='utf-8'))
+    plugins = {key: cfg['plugins'][key] for key in ('patrol', 'patrol_baseline')}
+    assert plugins['patrol']['enabled'] is True
+    assert plugins['patrol_baseline']['enabled'] is False
+    monkeypatch.setitem(sys.modules, 'device', types.SimpleNamespace(_acp_notify=None))
+    bundle = bundle_module.BumiDeviceBundle({'plugins': plugins}, 'test', None, None, None)
+    tool, = bundle.get_all_tools()
+    assert (tool['name'], tool['type']) == ('patrol', 'actuator')
+    info = bundle.dispatch('patrol', {'action': 'info'})
+    assert info['state'] == 'idle'
+    assert info['active_inspection'] is None
+    assert info['hardware_command'] is False
+
+
+def test_explicit_opt_out_disables_both_patrol_cards(bundle_module):
+    cfg = {'plugins': {'patrol': {'enabled': False}, 'patrol_baseline': {'enabled': False}}}
+    assert bundle_module.BumiDeviceBundle(cfg, 'test', None, None, None).get_all_tools() == []
+
+
 def test_bundle_disabled_means_no_patrol_tool_or_file_read(bundle_module):
     bundle = bundle_module.BumiDeviceBundle(
         {'plugins': {'patrol_baseline': {'enabled': False, 'baseline_path': 'does-not-exist'}}},

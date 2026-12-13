@@ -1,8 +1,8 @@
 # Bumi 固定点巡检：接线、配置与验证
 
-适用 PR #510 当前分支。下文依据本分支的 patrol 接口说明入口、参数和验证方法；运行镜像及源提交以 PR 最新 Build Result 为准。更新日期：2026-12-01。真机部署和验收结果仍需对应设备的实际回执。
+适用 PR #510 当前分支。运行镜像及源提交以对应的 Build Result 为准。更新日期为 2026-12-13。真机部署和验收结果仍需对应设备的实际回执。
 
-[返回 Bumi 驱动说明](README.md) · [PR #510](https://github.com/4paradigm/phanthymotus-driver/pull/510) · [镜像构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/510#issuecomment-7223360064)
+[返回 Bumi 驱动说明](README.md) · [PR #510 与各轮镜像构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/510)
 
 ## 1. 先选对卡：这次要试哪一个
 
@@ -25,11 +25,11 @@ Card 随 Bumi 驱动代码和镜像发布；团队清单或本文的更新不会
 
 正式提交和本轮构建入口为同一原 PR；供维护者评审和现场人员按对应版本操作。无兼容机器或缺少部署回执时，先解决实际设备接入，不能据此认定已经部署。
 
-### 2.2 两张卡在镜像默认配置中都关闭
+### 2.2 默认显示固定点巡检卡
 
-当前版本的 `plugins.patrol.enabled`、`plugins.patrol_baseline.enabled` 都是 `false`，所以只部署默认镜像时，看不到它们是预期行为。
+使用本版随附的配置时，`plugins.patrol.enabled` 为 `true`，`plugins.patrol_baseline.enabled` 为 `false`。驱动在线后，在 Canvas 的 Bumi 驱动分组下展开 **ACTUATOR**，搜索 `patrol`。巡检卡启动时只订阅电量和运动状态，等待显式调用 `begin` 开始巡检、`inspect` 拍照。
 
-试新版完整流程时，由负责部署的人在**该容器实际生效的驱动配置**中启用 `patrol`。配置入口由 `CONFIG_PATH` 指定；未设置时镜像使用 `/work/config.yaml`。下面是需要合入现有配置的相关字段，不要用它覆盖整份配置：
+旧镜像 `release.261201.91046ea` 默认关闭两张巡检卡。挂载旧配置或指定 `CONFIG_PATH` 时，驱动沿用该文件里的开关。换镜像不会改写它。若没有指定路径，镜像读取 `/work/config.yaml`。请核对**该容器实际生效的驱动配置**，保留现场阈值和路径，按需调整开关。以下仅列出相关字段。
 
 ~~~yaml
 plugins:
@@ -285,7 +285,7 @@ curl -fsS --connect-timeout 5 --max-time 15 http://127.0.0.1:15704/mcp -H 'Conte
 | 现象 / 返回 | 先看什么 |
 | --- | --- |
 | 找不到两张巡检卡 | 实际镜像、两个 enabled、驱动重启及插件加载日志 |
-| 只有 patrol，看不到 patrol_baseline | 是否同时开启；该版本优先加载 patrol |
+| 只有 patrol，看不到 patrol_baseline | 本版默认如此。试旧卡时先关闭 patrol，再开启 patrol_baseline |
 | start 返回 ready，begin 却不能开始 | start 只表示订阅建立；查看 preflight.reasons |
 | `low_battery` / `battery_alarm` | 当前电量和告警；默认低于 20% 阻止开始 |
 | `workmode_not_walking` / `robot_is_moving` | 默认要求模式码 2，且所有关节速度绝对值小于 0.15 rad/s；由现场人员确认真实状态后再试 |

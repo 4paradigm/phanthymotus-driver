@@ -16,6 +16,8 @@ disable `plugins.patrol.enabled` and enable this card in the driver configuratio
 
 ```yaml
 plugins:
+  patrol:
+    enabled: false
   patrol_baseline:
     enabled: true
     baseline_path: examples/patrol-baseline-bumi-fixed.json
