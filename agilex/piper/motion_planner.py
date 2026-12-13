@@ -5,6 +5,7 @@ import threading
 import time
 
 from common.vendor_runtime import action_schema, tool
+from agilex.piper.completion import run_async
 
 
 def _finite_number(value, name):
@@ -246,6 +247,10 @@ class PiperMotionPlanner:
         schema['additionalProperties'] = False
         schema['x-resource'] = 'arm'
         schema['x-is-dangerous'] = True
+        schema['x-completion'] = {
+            'actions': ['run', 'reset'],
+            'timeout': math.ceil(self.settings['execution_timeout'] + self.settings['planning_time'] + 10),
+        }
         schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop'}}
         description = ('Collision-aware planning through MoveIt 2; controls only explicitly configured PiPER arms.'
                        if english else '使用 MoveIt 2 进行碰撞感知轨迹规划；只控制配置绑定的 PiPER 机械臂。')
@@ -289,19 +294,30 @@ class PiperMotionPlanner:
             return self.info()
         if action not in {'run', 'reset'}:
             raise ValueError('运动轨迹规划器仅支持 run/reset/stop/start/info')
+        self._motion_args(action, args)
+        return run_async(self.runtime, self.NAME, action, args,
+                         error_text=str, execute=self._dispatch_sync)
+
+    def _motion_args(self, action, args):
         side = args.get('arm_side')
         if side not in self.settings['groups']:
             raise ValueError(f'{side or "所选机械臂"} 未绑定 MoveIt planning group')
         speed = args.get('speed_percent')
         if type(speed) is not int or not 0 <= speed <= 100:
             raise ValueError('speed_percent 必须是 0–100 的整数')
+        pose = None if action == 'reset' else tuple(
+            _finite_number(args.get(key), key) for key in ('x', 'y', 'z', 'roll', 'pitch', 'yaw'))
+        return side, speed, pose
+
+    def _dispatch_sync(self, action, args):
+        side, speed, pose = self._motion_args(action, args)
+        self.runtime.require_motion_permission()
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
         try:
             if action == 'reset':
                 result = self._client().reset(side, speed)
             else:
-                pose = tuple(_finite_number(args.get(key), key) for key in ('x', 'y', 'z', 'roll', 'pitch', 'yaw'))
                 result = self._client().run(side, pose, speed)
             self._last_result = {**result, 'action': action, 'arm_side': side, 'speed_percent': speed}
             return self._last_result

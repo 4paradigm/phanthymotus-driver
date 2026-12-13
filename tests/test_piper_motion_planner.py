@@ -1,9 +1,11 @@
 import math
 from pathlib import Path
-from types import SimpleNamespace
+from contextlib import contextmanager
+import threading
 
 import pytest
 
+from agilex.piper.completion import ActionCompletions
 from agilex.piper.motion_planner import PiperMotionPlanner, planner_settings, rpy_quaternion
 
 
@@ -49,10 +51,37 @@ class FakeBackend:
         self.closed = True
 
 
-def plugin(settings=None):
+class FakeRuntime:
+    def __init__(self, settings, motion_allowed=True):
+        self.config = settings
+        self.motion_allowed = motion_allowed
+        self.gate = threading.Lock()
+        self.cancel = threading.Event()
+        self.worker_context = threading.local()
+        self.last_actions = {}
+        self.completions = ActionCompletions(self)
+
+    @contextmanager
+    def operation(self, name, action):
+        if not self.gate.acquire(blocking=False):
+            raise RuntimeError('机械臂正在执行操作')
+        try:
+            yield
+        finally:
+            self.gate.release()
+
+    def require_motion_permission(self):
+        if not self.motion_allowed:
+            raise RuntimeError('运动权限未开启')
+
+    def acp_complete(self, action_id, status, result, name):
+        return {'ok': True, 'action_id': action_id, 'state': 'received'}
+
+
+def plugin(settings=None, *, motion_allowed=True, backend_factory=FakeBackend):
     FakeBackend.instances.clear()
-    runtime = SimpleNamespace(config=settings or config())
-    return PiperMotionPlanner(runtime, ros2=object(), backend_factory=FakeBackend)
+    runtime = FakeRuntime(settings or config(), motion_allowed=motion_allowed)
+    return PiperMotionPlanner(runtime, ros2=object(), backend_factory=backend_factory)
 
 
 def test_rpy_quaternion_is_normalized_and_uses_degrees():
@@ -80,6 +109,8 @@ def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
     assert schema['properties']['speed_percent']['minimum'] == 0
     assert schema['properties']['speed_percent']['maximum'] == 100
     assert schema['x-resource'] == 'arm'
+    assert schema['x-completion']['actions'] == ['run', 'reset']
+    assert schema['x-completion']['timeout'] == 75
     assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'stop'}
 
 
@@ -139,6 +170,47 @@ def test_second_motion_is_rejected_while_planning_or_executing():
     assert FakeBackend.instances == []
 
 
+def test_motion_gate_is_checked_before_backend_creation():
+    planner = plugin(motion_allowed=False)
+    with pytest.raises(RuntimeError, match='运动权限未开启'):
+        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+    assert FakeBackend.instances == []
+
+
+def test_shared_runtime_operation_rejects_concurrent_controller():
+    planner = plugin()
+    assert planner.runtime.gate.acquire(blocking=False)
+    try:
+        with pytest.raises(RuntimeError, match='机械臂正在执行操作'):
+            planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+    finally:
+        planner.runtime.gate.release()
+    assert FakeBackend.instances == []
+
+
+def test_long_move_returns_action_id_and_publishes_completion():
+    entered, release = threading.Event(), threading.Event()
+
+    class BlockingBackend(FakeBackend):
+        def reset(self, side, speed):
+            entered.set()
+            assert release.wait(2)
+            return super().reset(side, speed)
+
+    planner = plugin(backend_factory=BlockingBackend)
+    accepted = planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+    assert accepted['state'] == 'running'
+    assert accepted['action_id'].startswith('motion_planner_')
+    assert entered.wait(1)
+    assert planner.runtime.gate.locked()
+    release.set()
+    planner.runtime.completions.wait()
+    completed = planner.runtime.last_actions['motion_planner']
+    assert completed['action_id'] == accepted['action_id']
+    assert completed['status'] == 'completed'
+    assert completed['result']['action'] == 'reset'
+
+
 def test_bundle_metadata_and_image_package_the_card():
     driver = (ROOT / 'agilex/piper/driver.yaml').read_text(encoding='utf-8')
     dockerfile = (ROOT / 'agilex/piper/Dockerfile').read_text(encoding='utf-8')
@@ -149,6 +221,8 @@ def test_bundle_metadata_and_image_package_the_card():
     assert '110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76' in dockerfile
     assert 'sha256sum -c -' in dockerfile
     assert 'ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937' in dockerfile
+    assert 'apt-get install -y --download-only --no-install-recommends' in dockerfile
     assert 'dpkg-deb -x "$package" /' in dockerfile
+    assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
     assert 'COPY motion_planner.py' in dockerfile
     assert 'PiperMotionPlanner(runtime, ros2)' in device

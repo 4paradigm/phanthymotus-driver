@@ -19,23 +19,21 @@ RUN missing=""; \
 ARG ROS_APT_SOURCE_URL=https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.jammy_all.deb
 ARG ROS_APT_SOURCE_SHA256=110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76
 # The pinned project base intentionally carries only a small ROS runtime. Add
-# ROS's immutable, checksummed apt-source package, then extract the three fixed
-# message-only debs. dpkg-deb deliberately avoids target-architecture postinst
-# scripts (notably libc-bin/ldconfig) under the ARM64 QEMU review builder.
+# ROS's immutable, checksummed apt-source package. Apt resolves the complete
+# runtime dependency closure in download-only mode; dpkg-deb then extracts it
+# without running target-architecture postinst scripts (notably libc-bin/ldconfig)
+# under the ARM64 QEMU review builder.
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOURCE_URL}', '/tmp/ros2-apt-source.deb')" \
     && echo "${ROS_APT_SOURCE_SHA256}  /tmp/ros2-apt-source.deb" | sha256sum -c - \
     && dpkg -i /tmp/ros2-apt-source.deb \
     && rm /tmp/ros2-apt-source.deb \
     && apt-get update \
-    && mkdir /tmp/moveit-msgs \
-    && cd /tmp/moveit-msgs \
-    && apt-get download \
-       ros-humble-object-recognition-msgs=2.0.0-3jammy.20261106.144545 \
-       ros-humble-octomap-msgs=2.0.1-1jammy.20261106.144018 \
+    && apt-get install -y --download-only --no-install-recommends \
        ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937 \
-    && for package in ./*.deb; do dpkg-deb -x "$package" /; done \
-    && cd / \
-    && rm -rf /tmp/moveit-msgs /var/lib/apt/lists/*
+    && for package in /var/cache/apt/archives/*.deb; do dpkg-deb -x "$package" /; done \
+    && . /opt/ros/humble/setup.sh \
+    && python3 -c "from rclpy.action import ActionClient; from rclpy.node import Node; from action_msgs.msg import GoalStatus; from geometry_msgs.msg import PoseStamped; from moveit_msgs.action import MoveGroup; from moveit_msgs.msg import Constraints, JointConstraint, OrientationConstraint, PositionConstraint; from shape_msgs.msg import SolidPrimitive" \
+    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
