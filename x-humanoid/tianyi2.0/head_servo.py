@@ -259,7 +259,7 @@ class HeadServoPlugin:
                 },
             },
             "topic_in": [{
-                "format": "control/velocity",
+                "format": "control/head_velocity",
                 "desc": "motus.control/1 twist 头部角速度流（使用 wy 俯仰与 wz 偏航；vx/vy/vz/wx 置零）",
             }],
             "configSchema": {
@@ -554,7 +554,7 @@ class HeadServoPlugin:
                 "state": state,
                 "input_topic": self._input_topic,
                 "topic_in": [{"topic": self._input_topic or INPUT_TOPIC,
-                              "format": "control/velocity"}],
+                              "format": "control/head_velocity"}],
                 "dry_run": self._dry_run,
                 "control_interface": descriptor,
                 "limits_deg": {

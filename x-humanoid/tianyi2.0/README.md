@@ -563,7 +563,7 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 ## Head servo card
 
 `head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
-(`head_link`, domain-42 `control/velocity` input -> domain-0 `/head/cmd_pos`
+(`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
 position increments). It accepts `motus.control/1` `twist` messages using `wy`
 (pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
 `vz`, and `wx` are pinned to `[0, 0]`.

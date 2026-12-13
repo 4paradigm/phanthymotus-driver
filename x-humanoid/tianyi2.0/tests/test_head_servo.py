@@ -96,9 +96,9 @@ def test_descriptor_and_tool_contract():
     tool = plugin.get_tool()
     assert tool["name"] == "head_servo"
     assert tool["inputSchema"]["x-resource"] == ["head"]
-    assert tool["topic_in"][0]["format"] == "control/velocity"
+    assert tool["topic_in"][0]["format"] == "control/head_velocity"
     idle_info = plugin._info()
-    assert idle_info["topic_in"] == [{"topic": HS.INPUT_TOPIC, "format": "control/velocity"}]
+    assert idle_info["topic_in"] == [{"topic": HS.INPUT_TOPIC, "format": "control/head_velocity"}]
 
     desc = plugin._info()["control_interface"]
     assert desc["control_interface"] == "motus.control/1"
