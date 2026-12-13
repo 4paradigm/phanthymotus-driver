@@ -16,6 +16,25 @@ motor state, faults, capabilities and actual task outcomes.
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
 | Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
+
+## MoveIt 2 motion planner card
+
+`motion_planner` is an optional actuator card for collision-aware pose planning.
+It connects to a separately launched MoveIt 2 `move_group` action server; the
+Driver image contains the ROS messages and client only, not a second hardware
+controller or an implicit MoveIt launch. Keep it disabled until the installed
+PiPER MoveIt configuration, controller, base frame, end-effector link and joint
+names have been verified on that workstation.
+
+Configure `motion_planner.groups.left` and/or `.right` with the MoveIt planning
+group for each physical arm. An unconfigured side is rejected. `run` accepts a
+base-frame target `[x,y,z]` in metres and RPY in degrees, plus a 0–100 speed
+percentage; MoveIt plans and executes the goal with collision checking. A speed
+of 0 maps to MoveIt's minimum non-zero scale (1%), because MoveIt does not use
+zero as a valid "slowest" trajectory scale. `reset` ignores pose inputs and
+plans to the configured six-joint zero target. `stop` cancels the active
+`/move_action` goal; it is a controlled stop request, not a hardware emergency
+stop. Validate planning in simulation before supervised real-arm use.
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 
 Absolute arrays permit `null` to retain a fresh measured component and require

@@ -1,0 +1,315 @@
+"""MoveIt 2 pose planner card for one or two configured PiPER arms."""
+
+import math
+import threading
+import time
+
+from common.vendor_runtime import action_schema, tool
+
+
+def _finite_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f'{name} 必须是有限数字')
+    return float(value)
+
+
+def rpy_quaternion(roll, pitch, yaw):
+    """Return x/y/z/w for Rz(yaw) * Ry(pitch) * Rx(roll), inputs in degrees."""
+    roll, pitch, yaw = (math.radians(_finite_number(value, name))
+                        for value, name in ((roll, 'roll'), (pitch, 'pitch'), (yaw, 'yaw')))
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy)
+
+
+def planner_settings(config):
+    raw = config.get('motion_planner') or {}
+    if not isinstance(raw, dict):
+        raise ValueError('motion_planner 配置必须是对象')
+    enabled = raw.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('motion_planner.enabled 必须是布尔值')
+    groups = raw.get('groups') or {'left': 'arm'}
+    if not isinstance(groups, dict) or set(groups) - {'left', 'right'}:
+        raise ValueError('motion_planner.groups 只能配置 left 和 right')
+    groups = {side: value.strip() for side, value in groups.items()
+              if isinstance(value, str) and value.strip()}
+    if enabled and not groups:
+        raise ValueError('启用 motion_planner 时至少配置一侧的 MoveIt planning group')
+    joint_names = raw.get('joint_names') or {}
+    if not isinstance(joint_names, dict):
+        raise ValueError('motion_planner.joint_names 必须按 left/right 配置')
+    clean_joints = {}
+    for side, names in joint_names.items():
+        if side not in {'left', 'right'} or not isinstance(names, list) or len(names) != 6 \
+                or not all(isinstance(name, str) and name.strip() for name in names):
+            raise ValueError('每侧 motion_planner.joint_names 必须是六个非空关节名')
+        clean_joints[side] = [name.strip() for name in names]
+    links = raw.get('end_effector_links') or {}
+    if not isinstance(links, dict) or set(links) - {'left', 'right'}:
+        raise ValueError('motion_planner.end_effector_links 只能配置 left 和 right')
+    links = {key: value.strip() for key, value in links.items()
+             if isinstance(value, str) and value.strip()}
+    if enabled:
+        missing_links = set(groups) - set(links)
+        missing_joints = set(groups) - set(clean_joints)
+        if missing_links or missing_joints:
+            raise ValueError('每个已启用机械臂都必须配置末端 link 和六个回正关节名')
+    values = dict(enabled=enabled, groups=groups, joint_names=clean_joints,
+                  base_frame=str(raw.get('base_frame', 'base_link')).strip(),
+                  end_effector_links=links,
+                  action_name=str(raw.get('action_name', '/move_action')).strip(),
+                  planning_time=_finite_number(raw.get('planning_time', 5), 'planning_time'),
+                  execution_timeout=_finite_number(raw.get('execution_timeout', 60), 'execution_timeout'))
+    if not values['base_frame'] or not values['action_name']:
+        raise ValueError('MoveIt 基坐标系和 action 名称不能为空')
+    if not 0.1 <= values['planning_time'] <= 30 or not 1 <= values['execution_timeout'] <= 300:
+        raise ValueError('planning_time 必须在 [0.1,30] 秒，execution_timeout 必须在 [1,300] 秒')
+    return values
+
+
+class MoveItBackend:
+    """Small action client; the separately launched MoveIt stack owns planning/execution."""
+
+    SUCCESS = 1
+
+    def __init__(self, ros2, settings):
+        from rclpy.action import ActionClient
+        from rclpy.node import Node
+        from moveit_msgs.action import MoveGroup
+
+        self.ros2, self.settings = ros2, settings
+        self.node = Node('piper_motion_planner', context=ros2.ctx_robot,
+                         start_parameter_services=False)
+        self.client = ActionClient(self.node, MoveGroup, settings['action_name'])
+        self._lock = threading.RLock()
+        self._handle = None
+        self._closed = False
+        ros2.executor_robot.add_node(self.node)
+
+    @staticmethod
+    def _wait(future, timeout):
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(.01)
+        if not future.done():
+            raise TimeoutError('MoveIt 响应超时')
+        return future.result()
+
+    def _goal(self, side, speed_percent):
+        from moveit_msgs.action import MoveGroup
+
+        goal = MoveGroup.Goal()
+        request = goal.request
+        request.group_name = self.settings['groups'][side]
+        request.allowed_planning_time = self.settings['planning_time']
+        request.num_planning_attempts = 1
+        scale = max(.01, speed_percent / 100.)
+        request.max_velocity_scaling_factor = scale
+        request.max_acceleration_scaling_factor = scale
+        request.start_state.is_diff = True
+        goal.planning_options.plan_only = False
+        goal.planning_options.replan = False
+        goal.planning_options.look_around = False
+        goal.planning_options.planning_scene_diff.is_diff = True
+        goal.planning_options.planning_scene_diff.robot_state.is_diff = True
+        return goal
+
+    def _execute(self, goal):
+        from action_msgs.msg import GoalStatus
+
+        if self._closed:
+            raise RuntimeError('MoveIt 客户端已停止')
+        if not self.client.wait_for_server(timeout_sec=5):
+            raise RuntimeError('MoveIt /move_action 不可用；请先启动对应 PiPER MoveIt 2 配置')
+        handle = self._wait(self.client.send_goal_async(goal), 5)
+        if handle is None or not handle.accepted:
+            raise RuntimeError('MoveIt 拒绝了轨迹规划目标')
+        with self._lock:
+            self._handle = handle
+        try:
+            outcome = self._wait(handle.get_result_async(), self.settings['execution_timeout'])
+        except TimeoutError:
+            self._wait(handle.cancel_goal_async(), 3)
+            raise
+        finally:
+            with self._lock:
+                if self._handle is handle:
+                    self._handle = None
+        result = outcome.result
+        code = int(result.error_code.val)
+        if outcome.status != GoalStatus.STATUS_SUCCEEDED or code != self.SUCCESS:
+            raise RuntimeError(f'MoveIt 规划或执行失败（action_status={outcome.status}, error_code={code}）')
+        points = result.planned_trajectory.joint_trajectory.points
+        return {'state': 'completed', 'moveit_error_code': code,
+                'planning_time_s': float(result.planning_time), 'trajectory_points': len(points)}
+
+    def run(self, side, pose, speed_percent):
+        from geometry_msgs.msg import PoseStamped
+        from moveit_msgs.msg import Constraints, OrientationConstraint, PositionConstraint
+        from shape_msgs.msg import SolidPrimitive
+
+        goal = self._goal(side, speed_percent)
+        stamped = PoseStamped()
+        stamped.header.frame_id = self.settings['base_frame']
+        stamped.header.stamp = self.node.get_clock().now().to_msg()
+        stamped.pose.position.x, stamped.pose.position.y, stamped.pose.position.z = pose[:3]
+        (stamped.pose.orientation.x, stamped.pose.orientation.y,
+         stamped.pose.orientation.z, stamped.pose.orientation.w) = rpy_quaternion(*pose[3:])
+        position = PositionConstraint()
+        position.header = stamped.header
+        position.link_name = self.settings['end_effector_links'].get(side, '')
+        position.weight = 1.
+        position.constraint_region.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE,
+                                                                  dimensions=[.002])]
+        position.constraint_region.primitive_poses = [stamped.pose]
+        orientation = OrientationConstraint()
+        orientation.header = stamped.header
+        orientation.link_name = position.link_name
+        orientation.orientation = stamped.pose.orientation
+        orientation.absolute_x_axis_tolerance = orientation.absolute_y_axis_tolerance = .01
+        orientation.absolute_z_axis_tolerance = .01
+        orientation.weight = 1.
+        goal.request.goal_constraints = [Constraints(position_constraints=[position],
+                                                       orientation_constraints=[orientation])]
+        return self._execute(goal)
+
+    def reset(self, side, speed_percent):
+        from moveit_msgs.msg import Constraints, JointConstraint
+
+        names = self.settings['joint_names'].get(side)
+        if names is None:
+            raise RuntimeError(f'{side} 未配置六个回正关节名，拒绝发送 reset')
+        goal = self._goal(side, speed_percent)
+        goal.request.goal_constraints = [Constraints(joint_constraints=[
+            JointConstraint(joint_name=name, position=0., tolerance_above=.001,
+                            tolerance_below=.001, weight=1.) for name in names])]
+        return self._execute(goal)
+
+    def stop(self):
+        with self._lock:
+            handle = self._handle
+        if handle is None:
+            return {'state': 'idle', 'operation_stopping': False}
+        response = self._wait(handle.cancel_goal_async(), 3)
+        return {'state': 'stopping', 'operation_stopping': bool(response.goals_canceling)}
+
+    def close(self):
+        self._closed = True
+        try:
+            self.stop()
+        finally:
+            self.ros2.executor_robot.remove_node(self.node)
+            self.node.destroy_node()
+
+
+class PiperMotionPlanner:
+    NAME = 'motion_planner'
+
+    def __init__(self, runtime, ros2=None, backend_factory=MoveItBackend):
+        self.runtime, self.ros2 = runtime, ros2
+        self.settings = planner_settings(runtime.config)
+        self.backend_factory = backend_factory
+        self.backend = None
+        self._lock = threading.RLock()
+        self._operation_lock = threading.Lock()
+        self._last_result = None
+
+    def get_tools(self):
+        english = getattr(self.runtime, 'interface_language', None) == 'en'
+        actions = {'run': (['arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'],
+                           'Plan and execute to the target pose' if english else '规划并执行到目标位姿'),
+                   'reset': (['arm_side', 'speed_percent'],
+                             'Plan and execute a return-to-zero trajectory' if english else '规划并执行回正轨迹'),
+                   'stop': ([], 'Cancel the active MoveIt trajectory' if english else '取消当前 MoveIt 轨迹'),
+                   'start': ([], 'Start the card without motion' if english else '启动卡片；不移动'),
+                   'info': ([], 'Read planner status' if english else '查看状态')}
+        side = {'type': 'string', 'enum': ['left', 'right'], 'default': 'left',
+                'title': 'Arm side' if english else '机械臂'}
+        props = {'arm_side': side,
+                 'x': {'type': 'number', 'title': 'X (m, base frame)' if english else 'X（m，相对基座）'},
+                 'y': {'type': 'number', 'title': 'Y (m, base frame)' if english else 'Y（m，相对基座）'},
+                 'z': {'type': 'number', 'title': 'Z (m, base frame)' if english else 'Z（m，相对基座）'},
+                 'roll': {'type': 'number', 'minimum': -180, 'maximum': 180, 'title': 'Roll（°）'},
+                 'pitch': {'type': 'number', 'minimum': -180, 'maximum': 180, 'title': 'Pitch（°）'},
+                 'yaw': {'type': 'number', 'minimum': -180, 'maximum': 180, 'title': 'Yaw（°）'},
+                 'speed_percent': {'type': 'integer', 'minimum': 0, 'maximum': 100,
+                                   'default': 10, 'title': 'Speed (%)' if english else '速度（%）'}}
+        if english:
+            for key in ('roll', 'pitch', 'yaw'):
+                props[key]['title'] = key.capitalize() + ' (deg)'
+        schema = action_schema(actions, props)
+        schema['additionalProperties'] = False
+        schema['x-resource'] = 'arm'
+        schema['x-is-dangerous'] = True
+        schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop'}}
+        description = ('Collision-aware planning through MoveIt 2; controls only explicitly configured PiPER arms.'
+                       if english else '使用 MoveIt 2 进行碰撞感知轨迹规划；只控制配置绑定的 PiPER 机械臂。')
+        definition = tool(self.NAME, 'actuator', description, schema)
+        definition['title'] = 'PiPER motion planner' if english else 'PiPER 运动轨迹规划器'
+        return [definition]
+
+    def _client(self):
+        if not self.settings['enabled']:
+            raise RuntimeError('motion_planner 未启用；请先配置 MoveIt 规划组并启动 move_group')
+        with self._lock:
+            if self.backend is None:
+                if self.ros2 is None:
+                    raise RuntimeError('ROS 2 不可用，无法连接 MoveIt')
+                self.backend = self.backend_factory(self.ros2, self.settings)
+            return self.backend
+
+    def start(self):
+        return self.info()
+
+    def stop(self):
+        with self._lock:
+            backend = self.backend
+        return backend.stop() if backend is not None else {'state': 'idle', 'operation_stopping': False}
+
+    def info(self):
+        return {'state': 'ready' if self.settings['enabled'] else 'disabled',
+                'configured_sides': sorted(self.settings['groups']),
+                'moveit_action': self.settings['action_name'], 'busy': self._operation_lock.locked(),
+                'last_result': self._last_result}
+
+    def dispatch(self, action, args):
+        allowed = {'_tool_name', 'instance_id', 'arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'}
+        if set(args) - allowed:
+            raise ValueError('运动轨迹规划器收到未知参数')
+        if action == 'start':
+            return self.start()
+        if action == 'stop':
+            return self.stop()
+        if action == 'info':
+            return self.info()
+        if action not in {'run', 'reset'}:
+            raise ValueError('运动轨迹规划器仅支持 run/reset/stop/start/info')
+        side = args.get('arm_side')
+        if side not in self.settings['groups']:
+            raise ValueError(f'{side or "所选机械臂"} 未绑定 MoveIt planning group')
+        speed = args.get('speed_percent')
+        if type(speed) is not int or not 0 <= speed <= 100:
+            raise ValueError('speed_percent 必须是 0–100 的整数')
+        if not self._operation_lock.acquire(blocking=False):
+            raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
+        try:
+            if action == 'reset':
+                result = self._client().reset(side, speed)
+            else:
+                pose = tuple(_finite_number(args.get(key), key) for key in ('x', 'y', 'z', 'roll', 'pitch', 'yaw'))
+                result = self._client().run(side, pose, speed)
+            self._last_result = {**result, 'action': action, 'arm_side': side, 'speed_percent': speed}
+            return self._last_result
+        finally:
+            self._operation_lock.release()
+
+    def close(self):
+        with self._lock:
+            backend, self.backend = self.backend, None
+        if backend is not None:
+            backend.close()
