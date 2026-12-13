@@ -296,6 +296,8 @@ class PiperMotionPlanner:
         self._lock = threading.RLock()
         self._operation_lock = threading.Lock()
         self._pending = False
+        self._closing = False
+        self._idle = threading.Condition(self._lock)
         self._stop_requested = threading.Event()
         self._last_result = None
 
@@ -337,7 +339,24 @@ class PiperMotionPlanner:
             props[key]['description'] = f"{key.capitalize() if english else name} (°) −180 … 180"
         props['speed_percent']['description'] = ('Speed 0–100% (0 maps to 1%)' if english
                                                  else '速度 0–100%（0 按 1% 执行）')
+        # Explicit per-action consent, including clients that ignore x-confirmation.
+        choices = {
+            'unconfirmed': 'Not confirmed' if english else '未确认（禁止运动）',
+            'confirm_run': 'Area clear, execute pose' if english else '工作区安全，确认执行本次位姿',
+            'confirm_reset': 'Area clear, return to zero' if english else '工作区安全，确认本次回正',
+        }
+        props['motion_confirmation'] = {
+            'type': 'string', 'default': 'unconfirmed', 'enum': list(choices),
+            'oneOf': [{'const': key, 'title': label} for key, label in choices.items()],
+        }
+        for action in ('run', 'reset'):
+            actions[action][0].append('motion_confirmation')
         schema = action_schema(actions, props)
+        schema['x-confirmation'] = {
+            action: {'execute': {'motion_confirmation': 'confirm_' + action},
+                     'message': choices['confirm_' + action]}
+            for action in ('run', 'reset')
+        }
         schema['properties']['action']['oneOf'] = [
             {'const': key, 'title': labels.get(key, key)} for key in actions
         ]
@@ -369,6 +388,10 @@ class PiperMotionPlanner:
         return self.info()
 
     def stop(self):
+        """Bundle shutdown. Canvas stop actions only cancel the current goal."""
+        self.close()
+
+    def _request_stop(self):
         with self._lock:
             backend = self.backend
             pending = self._pending
@@ -404,13 +427,13 @@ class PiperMotionPlanner:
                 'last_result': self._last_result}
 
     def dispatch(self, action, args):
-        allowed = {'_tool_name', 'instance_id', 'arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'}
+        allowed = {'motion_confirmation', '_tool_name', 'instance_id', 'arm_side', 'x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'}
         if set(args) - allowed:
             raise ValueError('运动轨迹规划器收到未知参数')
         if action == 'start':
             return self.start()
         if action in {'stop', 'stop_motion'}:
-            return self.stop()
+            return self._request_stop()
         if action == 'info':
             return self.info()
         if action not in {'run', 'reset'}:
@@ -418,18 +441,28 @@ class PiperMotionPlanner:
         reasons = self._blockers()
         if reasons:
             raise RuntimeError(' / '.join(reasons))
+        args = dict(args)
         self._motion_args(action, args)
+        if args.get('motion_confirmation') != 'confirm_' + action:
+            raise ValueError('Confirm the workspace is clear and approve this motion: confirm_' + action
+                             if getattr(self.runtime, 'interface_language', None) == 'en'
+                             else '请确认工作区安全并选择本次动作对应的确认项：confirm_' + action)
         with self._lock:
+            if self._closing:
+                raise RuntimeError('MoveIt 正在关闭')
             if self._pending:
                 raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
-            self._stop_requested.clear()
+            # A previous worker can still be publishing its ACP result.
+            cancel_event = self._stop_requested = threading.Event()
             self._pending = True
         try:
             return run_async(self.runtime, self.NAME, action, args,
-                             error_text=str, execute=self._dispatch_sync)
+                             error_text=str, execute=self._dispatch_sync, cancel_event=cancel_event)
         except BaseException:
-            with self._lock:
-                self._pending = False
+            with self._idle:
+                if self._stop_requested is cancel_event:
+                    self._pending = False
+                    self._idle.notify_all()
             raise
 
     def _motion_args(self, action, args):
@@ -449,6 +482,7 @@ class PiperMotionPlanner:
         finally:
             with self._lock:
                 self._pending = False
+                self._idle.notify_all()
 
     def _execute_motion(self, action, args):
         side, speed, pose = self._motion_args(action, args)
@@ -472,7 +506,11 @@ class PiperMotionPlanner:
             self._operation_lock.release()
 
     def close(self):
-        with self._lock:
+        with self._idle:
+            self._closing = True
+            self._request_stop()
+            # Keep the node spinning until the worker has observed termination.
+            self._idle.wait_for(lambda: not self._pending)
             backend, self.backend = self.backend, None
         if backend is not None:
             backend.close()

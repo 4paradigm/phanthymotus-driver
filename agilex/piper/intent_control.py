@@ -371,6 +371,10 @@ class IntentControlPlugin(PiperPlugin):
 
     def stop_motion(self):
         with self.lifecycle:
+            if self.gate.locked() and self.active_card == 'motion_planner':
+                # The MoveIt worker owns cancellation and waits for a terminal result.
+                self.cancel.set()
+                return {'state': 'stopping', 'operation_stopping': True, 'motor_torque_released': False}
             with self.task_lock:
                 terminal = self.task['state'] in {'completed', 'cancelled', 'failed'}
             affected = self.gate.locked() and self.active_card == CONTROL and not terminal

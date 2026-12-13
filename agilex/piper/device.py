@@ -205,7 +205,7 @@ class PiperPlugin(PiperRuntime):
                     'message': '已确认失能；相应电机保持力已释放'}
 
     def halt(self, target):
-        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
+        affected_cards = {'motion_planner', 'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
         if target == 'gripper':
             affected_cards = {'piper_gripper'}
         elif target == 'all':
@@ -219,7 +219,7 @@ class PiperPlugin(PiperRuntime):
             affected = self.gate.locked() and in_scope
             if affected:
                 self.cancel.set()
-                if self.driver is not None and active != 'piper_photo':
+                if self.driver is not None and active not in {'piper_photo', 'motion_planner'}:
                     self.driver.cancel_motion()
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,

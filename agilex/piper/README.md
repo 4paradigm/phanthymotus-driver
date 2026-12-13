@@ -26,6 +26,14 @@ controller or an implicit MoveIt launch. Keep it disabled until the installed
 PiPER MoveIt configuration, controller, base frame, end-effector link and joint
 names have been verified on that workstation.
 
+Before each motion, verify the selected arm, target and speed, and confirm
+that the workspace is clear. Set `motion_confirmation` to `confirm_run` for
+the selected pose or `confirm_reset` for the zero target. The default
+`unconfirmed` and mismatched confirmations are rejected before reserving
+the arm. Clear the selection after use if the client retains form values.
+Neither local nor global stop requires confirmation. Both request cancellation
+and keep the arm reserved until MoveIt reports a terminal result.
+
 Check `info` before using `run` or `reset`. Both require independent opt-ins.
 After verifying the mapping in simulation, set `motion_planner.enabled: true`
 in the driver's active YAML (default `/work/agilex/piper/config.yaml`, or the

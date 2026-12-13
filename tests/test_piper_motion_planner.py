@@ -120,7 +120,7 @@ def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
 def test_run_passes_base_pose_and_speed_to_moveit_backend():
     planner = plugin()
     result = planner.dispatch('run', {
-        '_tool_name': 'motion_planner', 'arm_side': 'right',
+        '_tool_name': 'motion_planner', 'motion_confirmation': 'confirm_run', 'arm_side': 'right',
         'x': .3, 'y': -.1, 'z': .4, 'roll': 10, 'pitch': 20, 'yaw': 30,
         'speed_percent': 0,
     })
@@ -132,7 +132,7 @@ def test_run_passes_base_pose_and_speed_to_moveit_backend():
 
 def test_reset_ignores_pose_fields_and_stop_cancels_moveit_goal():
     planner = plugin()
-    reset = planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 25,
+    reset = planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 25,
                                        'x': 999, 'roll': 999})
     assert reset['action'] == 'reset'
     assert FakeBackend.instances[0].calls == [('reset', 'left', 25)]
@@ -146,7 +146,7 @@ def test_unconfigured_side_and_invalid_values_fail_before_backend_creation():
         planner.dispatch('run', {'arm_side': 'right', 'x': 0, 'y': 0, 'z': 0,
                                  'roll': 0, 'pitch': 0, 'yaw': 0, 'speed_percent': 10})
     with pytest.raises(ValueError, match='0–100'):
-        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10.0})
+        planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10.0})
     with pytest.raises(ValueError, match='有限数字'):
         planner.dispatch('run', {'arm_side': 'left', 'x': float('nan'), 'y': 0, 'z': 0,
                                  'roll': 0, 'pitch': 0, 'yaw': 0, 'speed_percent': 10})
@@ -157,7 +157,7 @@ def test_disabled_card_is_visible_but_never_connects_or_moves():
     planner = plugin({'motion_planner': {'enabled': False}})
     assert planner.info()['state'] == 'disabled'
     with pytest.raises(RuntimeError, match='未启用'):
-        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+        planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     assert FakeBackend.instances == []
 
 
@@ -167,7 +167,7 @@ def test_second_motion_is_rejected_while_planning_or_executing():
     try:
         assert planner.info()['busy'] is True
         with pytest.raises(RuntimeError, match='正在规划或执行'):
-            planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+            planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     finally:
         planner._operation_lock.release()
     assert FakeBackend.instances == []
@@ -176,7 +176,7 @@ def test_second_motion_is_rejected_while_planning_or_executing():
 def test_motion_gate_is_checked_before_backend_creation():
     planner = plugin(motion_allowed=False)
     with pytest.raises(RuntimeError, match='运动权限未开启'):
-        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+        planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     assert FakeBackend.instances == []
 
 
@@ -185,7 +185,7 @@ def test_shared_runtime_operation_rejects_concurrent_controller():
     assert planner.runtime.gate.acquire(blocking=False)
     try:
         with pytest.raises(RuntimeError, match='机械臂正在执行操作'):
-            planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+            planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     finally:
         planner.runtime.gate.release()
     assert FakeBackend.instances == []
@@ -201,7 +201,7 @@ def test_long_move_returns_action_id_and_publishes_completion():
             return super().reset(side, speed)
 
     planner = plugin(backend_factory=BlockingBackend)
-    accepted = planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+    accepted = planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     assert accepted['state'] == 'running'
     assert accepted['action_id'].startswith('motion_planner_')
     assert entered.wait(1)
@@ -389,22 +389,31 @@ def test_duplicate_reset_cannot_clear_pending_stop():
     planner._pending = True
     planner.backend = FakeBackend(None, planner.settings)
     planner.backend.stop = lambda: {'state': 'idle', 'operation_stopping': False}
-    assert planner.stop()['operation_stopping']
+    assert planner.dispatch('stop', {})['operation_stopping']
     with pytest.raises(RuntimeError, match='正在规划或执行'):
-        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+        planner.dispatch('reset', {'motion_confirmation': 'confirm_reset', 'arm_side': 'left', 'speed_percent': 10})
     assert planner._stop_requested.is_set()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='PiPER runtime requires Linux fcntl')
 @pytest.mark.parametrize('action', ['run', 'reset'])
-def test_block_motion_cancels_accepted_moveit_goal(monkeypatch, action):
+@pytest.mark.parametrize('interrupt', ['block_motion', 'halt', 'unified', 'stop_motion', 'stop', 'shutdown'])
+def test_interrupt_cancels_accepted_moveit_goal(monkeypatch, action, interrupt):
+    from agilex.piper.arm_control import ArmControlPlugin
+    from agilex.piper.unified_control import UnifiedControlPlugin
     from agilex.piper.runtime import PiperRuntime
 
     fake_action_msgs(monkeypatch)
-    runtime = PiperRuntime(config())
+    runtime = UnifiedControlPlugin(config()) if interrupt == 'unified' else PiperRuntime(config())
     runtime.motion_enabled = True
     runtime.completions = ActionCompletions(runtime)
-    runtime.acp_complete = lambda *args: {'ok': True, 'action_id': args[0], 'state': 'received'}
+    deliveries = []
+
+    def record(action_id, status, result, name):
+        deliveries.append((status, result['state'], name))
+        return {'ok': True, 'action_id': action_id, 'state': 'received'}
+
+    runtime.acp_complete = record
     accepted, cancelled = threading.Event(), threading.Event()
     terminal = Future(ready=False)
 
@@ -425,12 +434,27 @@ def test_block_motion_cancels_accepted_moveit_goal(monkeypatch, action):
     backend.settings['execution_timeout'] = 30
     backend.run = backend.reset = lambda *args: backend._execute(object())
     planner = PiperMotionPlanner(runtime, object(), lambda *_: backend)
-    args = dict(arm_side='left', speed_percent=10, x=.2, y=0, z=.3, roll=0, pitch=0, yaw=0)
+    closed = threading.Event()
+    backend.close = closed.set
+    shutdown = threading.Thread(target=planner.stop, daemon=True)
+    args = dict(motion_confirmation='confirm_' + action, arm_side='left', speed_percent=10, x=.2, y=0, z=.3, roll=0, pitch=0, yaw=0)
     try:
         assert planner.dispatch(action, args)['state'] == 'running'
         assert accepted.wait(1)
-        assert runtime.motion_permission('block_motion')['operation_stopping']
+        if interrupt == 'block_motion':
+            assert runtime.motion_permission('block_motion')['operation_stopping']
+        elif interrupt == 'halt':
+            assert not ArmControlPlugin.halt(runtime, 'gripper')['operation_stopping']
+            assert ArmControlPlugin.halt(runtime, 'all')['operation_stopping']
+        elif interrupt == 'unified':
+            assert runtime.stop_motion()['operation_stopping']
+        elif interrupt == 'shutdown':
+            shutdown.start()
+        else:
+            assert planner.dispatch(interrupt, {})['operation_stopping']
+            assert not runtime.cancel.is_set()
         assert cancelled.wait(1)
+        assert not closed.is_set()
         assert runtime.gate.locked()
     finally:
         terminal.value = SimpleNamespace(status=5, result=None)
@@ -438,8 +462,13 @@ def test_block_motion_cancels_accepted_moveit_goal(monkeypatch, action):
         runtime.completions.wait()
     assert not runtime.gate.locked()
     assert runtime.last_actions['motion_planner']['status'] == 'cancelled'
-    with pytest.raises(RuntimeError, match='PIPER_MOTION_ENABLED'):
-        planner.dispatch(action, args)
+    assert deliveries == [('cancelled', 'cancelled', 'motion_planner')]
+    if interrupt == 'block_motion':
+        with pytest.raises(RuntimeError, match='PIPER_MOTION_ENABLED'):
+            planner.dispatch(action, args)
+    elif interrupt == 'shutdown':
+        shutdown.join(1)
+        assert closed.is_set() and not shutdown.is_alive()
 
 
 @pytest.mark.parametrize('language', ['zh', 'en'])
@@ -466,3 +495,21 @@ def test_canvas_stop_works_with_motion_blocked_and_stale_fields():
     result = planner.dispatch('stop_motion', {'arm_side': 'left', 'x': 999, 'instance_id': 'canvas'})
     assert result['operation_stopping'] and planner._stop_requested.is_set()
     assert planner.backend.calls == [('stop',)]
+
+
+@pytest.mark.parametrize('action', ['run', 'reset'])
+def test_motion_requires_matching_physical_confirmation_before_reservation(action):
+    planner = plugin()
+    schema = planner.get_tools()[0]['inputSchema']
+    assert set(schema['x-confirmation']) == {'run', 'reset'}
+    assert 'motion_confirmation' in schema['x-action-params'][action]['params']
+    args = dict(arm_side='left', speed_percent=10, x=.2, y=0, z=.3, roll=0, pitch=0, yaw=0)
+    other = 'confirm_reset' if action == 'run' else 'confirm_run'
+    for value in (None, True, 'unconfirmed', other):
+        if value is not None:
+            args['motion_confirmation'] = value
+        with pytest.raises(ValueError, match='confirm_' + action):
+            planner.dispatch(action, args)
+    assert not planner.runtime.completions.snapshot() and not FakeBackend.instances
+    args.update(schema['x-confirmation'][action]['execute'])
+    assert planner.dispatch(action, args)['state'] == 'completed'
