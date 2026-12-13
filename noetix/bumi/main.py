@@ -212,6 +212,17 @@ class BumiDeviceBundle:
                 plugins_cfg["live_stream"], namespace, executor))
             print("[bundle] LiveStreamPlugin loaded")
 
+        waist_cfg = plugins_cfg.get("waist_control", {})
+        if waist_cfg.get("enabled") is True:
+            if waist_cfg.get("backend", "simulation") == "sdk" and any(
+                    plugins_cfg.get(name, {}).get("enabled", False)
+                    for name in ("loco", "loco_servo")):
+                raise ValueError("SDK waist control requires loco and loco_servo disabled")
+            from waist_control import WaistControlPlugin
+            self._plugins.append(WaistControlPlugin(
+                waist_cfg, namespace, executor, high_ctrl))
+            print("[bundle] WaistControlPlugin loaded")
+
     def start_all(self) -> None:
         failed = 0
         for i, p in enumerate(self._plugins):

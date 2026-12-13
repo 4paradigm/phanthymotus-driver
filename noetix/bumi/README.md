@@ -2,6 +2,10 @@
 
 The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
 
+The optional `waist_control` actuator is implemented in `waist_control.py` and
+`waist_worker.py`. See [waist control](WAIST_CONTROL.md) for its simulator,
+canvas configuration and supported-bench SDK boundary.
+
 ## `mic` and `sound_direction`
 
 `mic` publishes mono PCM `AudioChunk` messages on `/<namespace>/mic/audio`.

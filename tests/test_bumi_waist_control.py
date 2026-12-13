@@ -1,0 +1,317 @@
+"""Bumi waist contract through the real card and SDK-shaped test doubles."""
+import importlib.util
+import json
+import math
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BUMI = ROOT / "noetix/bumi"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+card_module = load("waist_card_test", BUMI / "waist_control.py")
+worker = load("waist_worker_test", BUMI / "waist_worker.py")
+
+
+@pytest.mark.parametrize("angle", [-90, -30, 0, 30, 90])
+def test_run_accepts_full_task_range(angle):
+    card = card_module.WaistControlPlugin({}, "test", None)
+    result = card.dispatch("execute", {"angle_deg": angle})
+    assert result["state"] == "completed"
+    assert result["angle_deg"] == angle
+    assert result["backend"] == "simulation"
+    assert result["hardware_command"] is False
+
+
+@pytest.mark.parametrize("angle", [None, "30", True, False, -90.1, 90.1, float("nan"), float("inf")])
+def test_invalid_run_never_opens_session(angle):
+    def forbidden():
+        pytest.fail("invalid input opened a controller")
+    card = card_module.WaistControlPlugin({}, "test", None, session_factory=forbidden)
+    with pytest.raises(ValueError):
+        card.dispatch("execute", {"angle_deg": angle})
+
+
+@pytest.mark.parametrize("angle", [None, "bad", 999, True, float("nan")])
+def test_reset_ignores_angle(angle):
+    card = card_module.WaistControlPlugin({"mode": "reset"}, "test", None)
+    result = card.dispatch("execute", {"angle_deg": angle})
+    assert result["requested_angle_deg"] == result["angle_deg"] == 0
+    assert card.dispatch("execute", {})["state"] == "completed"
+
+
+def test_config_and_lifecycle_do_not_move_and_mode_is_applied_next_execute():
+    sessions = []
+    def factory():
+        session = card_module.SimulatedWaistSession()
+        sessions.append(session)
+        return session
+    card = card_module.WaistControlPlugin({}, "test", None, session_factory=factory)
+    card.start()
+    card.dispatch("config", {"mode": "reset"})
+    assert sessions == []
+    with pytest.raises(ValueError):
+        card.dispatch("config", {"mode": "invalid"})
+    assert card.dispatch("info", {})["mode"] == "reset"
+    card.dispatch("execute", {})
+    assert len(sessions) == 1
+    card.stop()
+    assert sessions[0].closed
+    assert card.dispatch("info", {})["state"] == "idle"
+    schema = card.get_tool()
+    assert schema["configSchema"]["properties"]["mode"]["enum"] == ["reset", "run"]
+    assert schema["inputSchema"]["properties"]["angle_deg"]["minimum"] == -90
+    assert schema["inputSchema"]["properties"]["angle_deg"]["maximum"] == 90
+
+
+@pytest.mark.parametrize("config,high", [
+    ({"backend": "sdk"}, SimpleNamespace(get_mode=lambda: 0)),
+    ({"backend": "sdk", "supported_low_level_bench": True}, None),
+    ({"backend": "sdk", "supported_low_level_bench": True}, SimpleNamespace(get_mode=lambda: 2)),
+    ({"backend": "sdk", "supported_low_level_bench": True}, SimpleNamespace(get_mode=lambda: 26)),
+])
+def test_sdk_preflight_blocks_before_any_worker(config, high):
+    def forbidden():
+        pytest.fail("unready SDK control opened a process")
+    card = card_module.WaistControlPlugin(config, "test", None, high, session_factory=forbidden)
+    result = card.dispatch("execute", {"angle_deg": 10})
+    assert result["state"] == "error"
+    assert result["hardware_command"] is False
+
+
+def test_stop_cancels_inflight_move_and_busy_requests_do_not_queue():
+    entered, release = threading.Event(), threading.Event()
+    class Session(card_module.SimulatedWaistSession):
+        def move(self, angle):
+            entered.set()
+            assert release.wait(2)
+            return {"state": "completed", "hardware_command": True}
+        def close(self):
+            super().close()
+            release.set()
+    session = Session()
+    card = card_module.WaistControlPlugin({}, "test", None, session_factory=lambda: session)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(card.dispatch("execute", {"angle_deg": 20})))
+    thread.start()
+    assert entered.wait(2)
+    assert card.dispatch("execute", {"angle_deg": 30})["state"] == "busy"
+    card.stop()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert results[0]["state"] == "cancelled"
+    assert card.dispatch("info", {})["state"] == "idle"
+
+
+def test_stop_during_preflight_does_not_restart_worker():
+    entered, release = threading.Event(), threading.Event()
+    def mode():
+        entered.set()
+        assert release.wait(2)
+        return 0
+    def forbidden():
+        pytest.fail("stop was followed by a late SDK start")
+    card = card_module.WaistControlPlugin(
+        {"backend": "sdk", "supported_low_level_bench": True}, "test", None,
+        SimpleNamespace(get_mode=mode), session_factory=forbidden)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(card.dispatch("execute", {"angle_deg": 20})))
+    thread.start()
+    assert entered.wait(2)
+    card.stop()
+    release.set()
+    thread.join(2)
+    assert results[0]["state"] == "cancelled"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+    def __call__(self):
+        return self.now
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Controller:
+    def __init__(self):
+        self.positions = [0.01 * index for index in range(20)] + [0.0]
+        self.commands = []
+    def get_joint_state(self):
+        return [SimpleNamespace(motor_id=i, pos=q, error=0) for i, q in enumerate(self.positions)]
+    def set_joint(self, commands):
+        self.commands.append(commands)
+        self.positions = [command.pos for command in commands]
+
+
+@pytest.mark.parametrize("angle", [-90, -30, 0, 30, 90])
+def test_sdk_contract_sign_rate_limit_and_twenty_joints_preserved(angle):
+    controller, clock = Controller(), Clock()
+    initial = list(controller.positions)
+    result = worker.move_waist(controller, SimpleNamespace, angle, clock=clock, sleep=clock.sleep)
+    target = max(-1.57, min(1.57, -math.radians(angle)))
+    assert result["position_verified"] is False  # no feedback timestamp from the SDK
+    assert result["feedback_in_tolerance"] is True
+    assert result["commanded_joint_rad"] == target
+    assert result["model_limit_applied"] == (abs(angle) == 90)
+    previous = 0.0
+    for batch in controller.commands:
+        assert len(batch) == 21
+        assert [c.motor_id for c in batch] == list(range(21))
+        assert [c.pos for c in batch[:20]] == initial[:20]
+        assert abs(batch[20].pos - previous) <= math.radians(20) * 0.02 + 1e-9
+        previous = batch[20].pos
+
+
+@pytest.mark.parametrize("kind", ["error", "missing", "duplicate", "nan"])
+def test_malformed_joint_feedback_never_sends(kind):
+    controller = Controller()
+    original = controller.get_joint_state
+    def invalid():
+        states = original()
+        if kind == "error":
+            states[3].error = 1
+        elif kind == "missing":
+            states.pop()
+        elif kind == "duplicate":
+            states[20].motor_id = 0
+        else:
+            states[20].pos = float("nan")
+        return states
+    controller.get_joint_state = invalid
+    with pytest.raises(ValueError):
+        worker.move_waist(controller, SimpleNamespace, 10)
+    assert controller.commands == []
+
+
+def test_feedback_timeout_is_not_reported_completed():
+    controller, clock = Controller(), Clock()
+    controller.set_joint = lambda commands: controller.commands.append(commands)
+    with pytest.raises(TimeoutError):
+        worker.move_waist(controller, SimpleNamespace, 30, clock=clock, sleep=clock.sleep)
+
+
+def test_factory_mode_change_stops_further_joint_writes():
+    controller, clock = Controller(), Clock()
+    modes = iter([0, 0, 26])
+    with pytest.raises(RuntimeError, match="workmode changed"):
+        worker.move_waist(controller, SimpleNamespace, 30, clock=clock, sleep=clock.sleep,
+                          mode_reader=lambda: next(modes))
+    assert len(controller.commands) == 2
+
+
+@pytest.mark.parametrize("mode_change", [False, True])
+def test_sdk_sender_is_one_shot_and_checks_parent_mode(tmp_path, monkeypatch, mode_change):
+    (tmp_path / "highcontrol_py.py").write_text(
+        "raise ImportError('high and low bindings must remain separate')\n", encoding="utf-8")
+    (tmp_path / "lowcontrol_py.py").write_text(
+        "from types import SimpleNamespace\n"
+        "class MotorCmd: pass\n"
+        "class LowController:\n"
+        "    @classmethod\n"
+        "    def instance(cls): return cls()\n"
+        "    def init(self):\n"
+        "        self.positions = [0.0] * 21\n"
+        "        return True\n"
+        "    def get_joint_state(self):\n"
+        "        return [SimpleNamespace(motor_id=i, pos=q, error=0) for i,q in enumerate(self.positions)]\n"
+        "    def set_joint(self, commands):\n"
+        "        self.positions = [c.pos for c in commands]\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    checks = []
+    def mode():
+        checks.append(1)
+        return 26 if mode_change and len(checks) > 1 else 0
+    session = card_module.SDKWaistSession(mode)
+    try:
+        if mode_change:
+            with pytest.raises(RuntimeError, match="workmode changed"):
+                session.move(3)
+        else:
+            result = session.move(3)
+            assert result["feedback_in_tolerance"] is True
+            assert result["position_verified"] is False
+            assert result["holding"] is False
+            assert result["commanded_joint_rad"] == pytest.approx(-math.radians(3))
+        assert len(checks) > 1
+        assert session._process.poll() is not None
+    finally:
+        session.close()
+    assert session._process.poll() is not None
+    assert not session._reader.is_alive()
+
+
+def test_real_http_mcp_contract_for_mode_switch_and_execution(monkeypatch):
+    import sys
+    from http.server import ThreadingHTTPServer
+    from urllib.request import Request, urlopen
+    fake_ros = SimpleNamespace(executors=SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", fake_ros.executors)
+    monkeypatch.syspath_prepend(str(BUMI))
+    main = load("waist_http_bundle_test", BUMI / "main.py")
+    main._bundle = main.BumiDeviceBundle(
+        {"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_handler())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def rpc(method, params):
+            request = Request(f"http://127.0.0.1:{server.server_port}/mcp",
+                              data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                               "params": params}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=3) as response:
+                return json.load(response)
+        assert rpc("tools/list", {})["result"]["tools"][0]["name"] == "waist_control"
+        def call(arguments):
+            response = rpc("tools/call", {"name": "waist_control", "arguments": arguments})
+            return json.loads(response["result"]["content"][0]["text"])
+        assert call({"action": "execute", "angle_deg": -90})["angle_deg"] == -90
+        assert call({"action": "config", "mode": "reset"})["mode"] == "reset"
+        assert call({"action": "execute", "angle_deg": "ignored"})["angle_deg"] == 0
+        assert call({"action": "stop"})["control_released"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(3)
+        main._bundle.stop_all()
+
+
+def test_waist_files_and_low_level_binding_are_packaged():
+    packaging = load("waist_packaging_test", ROOT / "tests/test_dockerfile_copies.py")
+    packaging.test_every_copied_path_exists(BUMI / "Dockerfile")
+    docker = (BUMI / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY waist_control.py waist_worker.py /work/" in docker
+    assert "highcontrol_py lowcontrol_py mediacontrol_py" in docker
+
+
+def test_local_bundle_wires_real_card_and_prohibits_mixed_sdk_writers(monkeypatch):
+    import sys
+    fake_ros = SimpleNamespace(executors=SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "rclpy", fake_ros)
+    monkeypatch.setitem(sys.modules, "rclpy.executors", fake_ros.executors)
+    monkeypatch.syspath_prepend(str(BUMI))
+    main = load("waist_real_bundle_test", BUMI / "main.py")
+    for disabled in (False, "false", "true", 1):
+        cfg = {"plugins": {"waist_control": {"enabled": disabled}}}
+        assert main.BumiDeviceBundle(cfg, "test", None, None, None).get_all_tools() == []
+    bundle = main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True}}}, "test", None, None, None)
+    assert [t["name"] for t in bundle.get_all_tools()] == ["waist_control"]
+    assert bundle.dispatch("waist_control", {"action": "execute", "angle_deg": 30})["angle_deg"] == 30
+    bundle.dispatch("waist_control", {"action": "config", "mode": "reset"})
+    assert bundle.dispatch("waist_control", {"action": "execute"})["angle_deg"] == 0
+    with pytest.raises(ValueError, match="requires loco"):
+        main.BumiDeviceBundle({"plugins": {"waist_control": {"enabled": True, "backend": "sdk"},
+                                            "loco": {"enabled": True}}}, "test", None, None, None)

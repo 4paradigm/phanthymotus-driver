@@ -2,6 +2,12 @@ mcp_port: 15704
 ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
+  # Opt-in. SDK control uses all 21 motors on a supported bench.
+  waist_control:
+    enabled: false
+    backend: simulation
+    mode: run
+    supported_low_level_bench: false
   state:
     enabled: true
   loco:
