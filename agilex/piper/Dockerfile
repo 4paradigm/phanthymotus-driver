@@ -5,20 +5,10 @@ FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
-ARG ROS_APT_SOURCE_URL=https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.jammy_all.deb
-ARG ROS_APT_SOURCE_SHA256=110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76
-# The pinned project base intentionally carries only a small ROS runtime and
-# does not retain a ROS apt source or key. Install ROS's immutable, checksummed
-# apt-source package. The planner needs message definitions only, not move_group
-# or the MoveIt planning stack.
-RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOURCE_URL}', '/tmp/ros2-apt-source.deb')" \
-    && echo "${ROS_APT_SOURCE_SHA256}  /tmp/ros2-apt-source.deb" | sha256sum -c - \
-    && dpkg -i /tmp/ros2-apt-source.deb \
-    && rm /tmp/ros2-apt-source.deb
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
 RUN missing=""; \
-    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs ros-humble-moveit-msgs; do \
+    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
@@ -26,6 +16,26 @@ RUN missing=""; \
         apt-get update && apt-get install -y --no-install-recommends $missing \
         && rm -rf /var/lib/apt/lists/*; \
     fi
+ARG ROS_APT_SOURCE_URL=https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.jammy_all.deb
+ARG ROS_APT_SOURCE_SHA256=110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76
+# The pinned project base intentionally carries only a small ROS runtime. Add
+# ROS's immutable, checksummed apt-source package, then extract the three fixed
+# message-only debs. dpkg-deb deliberately avoids target-architecture postinst
+# scripts (notably libc-bin/ldconfig) under the ARM64 QEMU review builder.
+RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOURCE_URL}', '/tmp/ros2-apt-source.deb')" \
+    && echo "${ROS_APT_SOURCE_SHA256}  /tmp/ros2-apt-source.deb" | sha256sum -c - \
+    && dpkg -i /tmp/ros2-apt-source.deb \
+    && rm /tmp/ros2-apt-source.deb \
+    && apt-get update \
+    && mkdir /tmp/moveit-msgs \
+    && cd /tmp/moveit-msgs \
+    && apt-get download \
+       ros-humble-object-recognition-msgs=2.0.0-3jammy.20261106.144545 \
+       ros-humble-octomap-msgs=2.0.1-1jammy.20261106.144018 \
+       ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937 \
+    && for package in ./*.deb; do dpkg-deb -x "$package" /; done \
+    && cd / \
+    && rm -rf /tmp/moveit-msgs /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
