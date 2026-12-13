@@ -43,7 +43,11 @@ of 0 maps to MoveIt's minimum non-zero scale (1%), because MoveIt does not use
 zero as a valid "slowest" trajectory scale. `reset` ignores pose inputs and
 plans to the configured six-joint zero target. `stop` cancels the active
 `/move_action` goal; it is a controlled stop request, not a hardware emergency
-stop. Validate planning in simulation before supervised real-arm use.
+stop. The canvas exposes this same request as `stop_motion` because the
+dashboard hides the lifecycle action `stop`. Select Stop trajectory and execute
+it without pose or speed inputs. XYZ are absolute coordinates in the base
+frame, not offsets from the current pose. Validate planning in simulation
+before supervised real-arm use.
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 
 Absolute arrays permit `null` to retain a fresh measured component and require

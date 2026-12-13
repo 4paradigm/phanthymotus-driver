@@ -95,11 +95,17 @@ class MoveItBackend:
         self._closed = False
         ros2.executor_robot.add_node(self.node)
 
-    def arm(self):
+    _runtime_cancel = None
+
+    def _stopping(self):
+        return self._cancel_requested or (self._runtime_cancel is not None and self._runtime_cancel.is_set())
+
+    def arm(self, runtime_cancel):
         """Clear an old stop request only when accepting a new serialized action."""
         with self._lock:
             if self._unsafe:
                 raise RuntimeError('MoveIt 取消未确认；拒绝新动作，请先确认机械臂已停止并重启卡片')
+            self._runtime_cancel = runtime_cancel
             self._cancel_requested = False
 
     def _cancel_and_wait(self, handle, terminal):
@@ -165,7 +171,7 @@ class MoveItBackend:
             if not self.client.wait_for_server(timeout_sec=5):
                 raise RuntimeError('MoveIt /move_action 不可用；请先启动对应 PiPER MoveIt 2 配置')
             with self._lock:
-                if self._cancel_requested or self._closed:
+                if self._stopping() or self._closed:
                     raise RuntimeError('MoveIt 动作已在目标提交前取消')
                 submitted = self.client.send_goal_async(goal)
             try:
@@ -182,14 +188,14 @@ class MoveItBackend:
             terminal = handle.get_result_async()
             with self._lock:
                 self._handle = handle
-                cancel_requested = self._cancel_requested
+                cancel_requested = self._stopping()
             if cancel_requested:
                 self._cancel_and_wait(handle, terminal)
                 raise RuntimeError('MoveIt 目标已按停止请求取消')
             deadline = time.monotonic() + self.settings['execution_timeout']
             while not terminal.done():
                 with self._lock:
-                    stopping = self._cancel_requested
+                    stopping = self._stopping()
                 if stopping or time.monotonic() >= deadline:
                     break
                 time.sleep(.01)
@@ -316,7 +322,25 @@ class PiperMotionPlanner:
         if english:
             for key in ('roll', 'pitch', 'yaw'):
                 props[key]['title'] = key.capitalize() + ' (deg)'
+        # Canvas hides lifecycle actions and uses descriptions as placeholders
+        # and label tooltips. Keep units visible in the selected action too.
+        actions['stop_motion'] = actions['stop']
+        labels = {
+            'run': 'Run · XYZ (m) · RPY (°) · Speed (%)' if english else 'run · 目标位置 (m) · 姿态 (°) · 速度 (%)',
+            'reset': 'Reset · Speed (%)' if english else 'reset · 回正 · 速度 (%)',
+            'stop_motion': 'Stop trajectory' if english else '停止轨迹 (stop)',
+        }
+        for axis in ('x', 'y', 'z'):
+            props[axis]['description'] = (f'{axis.upper()} target (m, base frame)' if english
+                                          else f'{axis.upper()} 目标位置（米 m，基座坐标系）')
+        for key, name in [('roll', '翻滚角'), ('pitch', '俯仰角'), ('yaw', '偏航角')]:
+            props[key]['description'] = f"{key.capitalize() if english else name} (°) −180 … 180"
+        props['speed_percent']['description'] = ('Speed 0–100% (0 maps to 1%)' if english
+                                                 else '速度 0–100%（0 按 1% 执行）')
         schema = action_schema(actions, props)
+        schema['properties']['action']['oneOf'] = [
+            {'const': key, 'title': labels.get(key, key)} for key in actions
+        ]
         schema['additionalProperties'] = False
         schema['x-resource'] = 'arm'
         schema['x-is-dangerous'] = True
@@ -385,12 +409,12 @@ class PiperMotionPlanner:
             raise ValueError('运动轨迹规划器收到未知参数')
         if action == 'start':
             return self.start()
-        if action == 'stop':
+        if action in {'stop', 'stop_motion'}:
             return self.stop()
         if action == 'info':
             return self.info()
         if action not in {'run', 'reset'}:
-            raise ValueError('运动轨迹规划器仅支持 run/reset/stop/start/info')
+            raise ValueError('运动轨迹规划器仅支持 run/reset/stop_motion/stop/start/info')
         reasons = self._blockers()
         if reasons:
             raise RuntimeError(' / '.join(reasons))
@@ -399,9 +423,6 @@ class PiperMotionPlanner:
             if self._pending:
                 raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
             self._stop_requested.clear()
-            backend = self.backend
-            if backend is not None and hasattr(backend, 'arm'):
-                backend.arm()
             self._pending = True
         try:
             return run_async(self.runtime, self.NAME, action, args,
@@ -436,7 +457,10 @@ class PiperMotionPlanner:
             raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
         try:
             client = self._client()
-            if self._stop_requested.is_set():
+            with self._lock:
+                if hasattr(client, 'arm'):
+                    client.arm(self.runtime.cancel)
+            if self._stop_requested.is_set() or self.runtime.cancel.is_set():
                 raise RuntimeError('MoveIt 动作已在目标提交前取消')
             if action == 'reset':
                 result = client.reset(side, speed)

@@ -107,7 +107,7 @@ def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
     definition = plugin().get_tools()[0]
     schema = definition['inputSchema']
     assert definition['name'] == 'motion_planner'
-    assert schema['properties']['action']['enum'] == ['run', 'reset', 'stop', 'start', 'info']
+    assert schema['properties']['action']['enum'] == ['run', 'reset', 'stop', 'start', 'info', 'stop_motion']
     assert schema['properties']['arm_side']['enum'] == ['left', 'right']
     assert schema['properties']['speed_percent']['minimum'] == 0
     assert schema['properties']['speed_percent']['maximum'] == 100
@@ -393,3 +393,76 @@ def test_duplicate_reset_cannot_clear_pending_stop():
     with pytest.raises(RuntimeError, match='正在规划或执行'):
         planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
     assert planner._stop_requested.is_set()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='PiPER runtime requires Linux fcntl')
+@pytest.mark.parametrize('action', ['run', 'reset'])
+def test_block_motion_cancels_accepted_moveit_goal(monkeypatch, action):
+    from agilex.piper.runtime import PiperRuntime
+
+    fake_action_msgs(monkeypatch)
+    runtime = PiperRuntime(config())
+    runtime.motion_enabled = True
+    runtime.completions = ActionCompletions(runtime)
+    runtime.acp_complete = lambda *args: {'ok': True, 'action_id': args[0], 'state': 'received'}
+    accepted, cancelled = threading.Event(), threading.Event()
+    terminal = Future(ready=False)
+
+    class Handle:
+        accepted = True
+
+        def get_result_async(self):
+            accepted.set()
+            return terminal
+
+        def cancel_goal_async(self):
+            cancelled.set()
+            return Future(SimpleNamespace(goals_canceling=[self]))
+
+    client = SimpleNamespace(wait_for_server=lambda timeout_sec: True,
+                             send_goal_async=lambda goal: Future(Handle()))
+    backend = bare_backend(client)
+    backend.settings['execution_timeout'] = 30
+    backend.run = backend.reset = lambda *args: backend._execute(object())
+    planner = PiperMotionPlanner(runtime, object(), lambda *_: backend)
+    args = dict(arm_side='left', speed_percent=10, x=.2, y=0, z=.3, roll=0, pitch=0, yaw=0)
+    try:
+        assert planner.dispatch(action, args)['state'] == 'running'
+        assert accepted.wait(1)
+        assert runtime.motion_permission('block_motion')['operation_stopping']
+        assert cancelled.wait(1)
+        assert runtime.gate.locked()
+    finally:
+        terminal.value = SimpleNamespace(status=5, result=None)
+        terminal.ready.set()
+        runtime.completions.wait()
+    assert not runtime.gate.locked()
+    assert runtime.last_actions['motion_planner']['status'] == 'cancelled'
+    with pytest.raises(RuntimeError, match='PIPER_MOTION_ENABLED'):
+        planner.dispatch(action, args)
+
+
+@pytest.mark.parametrize('language', ['zh', 'en'])
+def test_canvas_exposes_stop_and_units_even_with_filled_fields(language):
+    planner = plugin()
+    planner.runtime.interface_language = language
+    schema = planner.get_tools()[0]['inputSchema']
+    props = schema['properties']
+    titles = {item['const']: item['title'] for item in props['action']['oneOf']}
+    assert set(titles) == set(props['action']['enum'])
+    assert set(titles) - {'start', 'stop', 'info', 'config'} == {'run', 'reset', 'stop_motion'}
+    assert 'stop' in titles['stop_motion'].lower()
+    assert schema['x-action-params']['stop_motion']['params'] == []
+    for key, unit in zip(('x', 'y', 'z', 'roll', 'pitch', 'yaw', 'speed_percent'), 'mmm°°°%'):
+        assert unit in props[key]['description']
+        assert unit in titles['run']
+    assert '%' in titles['reset']
+
+
+def test_canvas_stop_works_with_motion_blocked_and_stale_fields():
+    planner = plugin(motion_allowed=False)
+    planner.backend = FakeBackend(None, planner.settings)
+    planner._pending = True
+    result = planner.dispatch('stop_motion', {'arm_side': 'left', 'x': 999, 'instance_id': 'canvas'})
+    assert result['operation_stopping'] and planner._stop_requested.is_set()
+    assert planner.backend.calls == [('stop',)]

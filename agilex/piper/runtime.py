@@ -385,6 +385,8 @@ class PiperRuntime:
 
     def revoke_manual_permission(self):
         if self.manual_motion_permission:
+            if self.active_card == "motion_planner":
+                self.cancel.set()
             self.motion_enabled = False
             self.manual_motion_permission = False
             self.previews.invalidate()
@@ -398,10 +400,11 @@ class PiperRuntime:
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and self.active_card in {"motion_planner", "arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
                 if affected:
                     self.cancel.set()
-                    if self.driver is not None:
+                    # MoveIt owns its goal and observes cancel until terminal.
+                    if self.active_card != "motion_planner" and self.driver is not None:
                         self.driver.cancel_motion()
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
