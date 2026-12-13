@@ -5,6 +5,13 @@ FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
+# The pinned project base intentionally carries only a small ROS runtime and
+# does not retain a ROS apt source. The planner needs message definitions only,
+# not move_group or the MoveIt planning stack. Reuse the base's trusted ROS key
+# and add the matching Humble repository before resolving that one package.
+RUN test -r /usr/share/keyrings/ros-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] https://packages.ros.org/ros2/ubuntu jammy main" \
+       > /etc/apt/sources.list.d/ros2.list
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
 RUN missing=""; \

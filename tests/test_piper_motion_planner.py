@@ -145,5 +145,7 @@ def test_bundle_metadata_and_image_package_the_card():
     device = (ROOT / 'agilex/piper/device.py').read_text(encoding='utf-8')
     assert 'name: motion_planner' in driver
     assert 'ros-humble-moveit-msgs' in dockerfile
+    assert 'signed-by=/usr/share/keyrings/ros-archive-keyring.gpg' in dockerfile
+    assert 'https://packages.ros.org/ros2/ubuntu jammy main' in dockerfile
     assert 'COPY motion_planner.py' in dockerfile
     assert 'PiperMotionPlanner(runtime, ros2)' in device
