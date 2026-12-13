@@ -89,8 +89,39 @@ class MoveItBackend:
         self.client = ActionClient(self.node, MoveGroup, settings['action_name'])
         self._lock = threading.RLock()
         self._handle = None
+        self._inflight = False
+        self._cancel_requested = False
+        self._unsafe = False
         self._closed = False
         ros2.executor_robot.add_node(self.node)
+
+    def arm(self):
+        """Clear an old stop request only when accepting a new serialized action."""
+        with self._lock:
+            if self._unsafe:
+                raise RuntimeError('MoveIt 取消未确认；拒绝新动作，请先确认机械臂已停止并重启卡片')
+            self._cancel_requested = False
+
+    def _cancel_and_wait(self, handle, terminal):
+        cancellation_error = None
+        try:
+            response = self._wait(handle.cancel_goal_async(), 3)
+            if not response.goals_canceling and not terminal.done():
+                cancellation_error = RuntimeError('MoveIt 未确认取消请求')
+        except BaseException as error:
+            cancellation_error = error
+        try:
+            outcome = self._wait(terminal, 10)
+        except TimeoutError:
+            # Fail closed: the caller still owns runtime.operation(), so wait
+            # until MoveIt proves the trajectory terminal instead of allowing
+            # another controller to overlap a possibly moving arm.
+            while not terminal.done():
+                time.sleep(.05)
+            outcome = terminal.result()
+        if cancellation_error is not None:
+            raise RuntimeError('MoveIt 取消请求未确认，但目标现已进入终态') from cancellation_error
+        return outcome
 
     @staticmethod
     def _wait(future, timeout):
@@ -123,24 +154,62 @@ class MoveItBackend:
     def _execute(self, goal):
         from action_msgs.msg import GoalStatus
 
-        if self._closed:
-            raise RuntimeError('MoveIt 客户端已停止')
-        if not self.client.wait_for_server(timeout_sec=5):
-            raise RuntimeError('MoveIt /move_action 不可用；请先启动对应 PiPER MoveIt 2 配置')
-        handle = self._wait(self.client.send_goal_async(goal), 5)
-        if handle is None or not handle.accepted:
-            raise RuntimeError('MoveIt 拒绝了轨迹规划目标')
         with self._lock:
-            self._handle = handle
+            if self._closed:
+                raise RuntimeError('MoveIt 客户端已停止')
+            if self._unsafe:
+                raise RuntimeError('MoveIt 取消状态未确认；拒绝新动作')
+            self._inflight = True
+        handle = terminal = None
         try:
-            outcome = self._wait(handle.get_result_async(), self.settings['execution_timeout'])
-        except TimeoutError:
-            self._wait(handle.cancel_goal_async(), 3)
+            if not self.client.wait_for_server(timeout_sec=5):
+                raise RuntimeError('MoveIt /move_action 不可用；请先启动对应 PiPER MoveIt 2 配置')
+            with self._lock:
+                if self._cancel_requested or self._closed:
+                    raise RuntimeError('MoveIt 动作已在目标提交前取消')
+                submitted = self.client.send_goal_async(goal)
+            try:
+                handle = self._wait(submitted, 5)
+            except TimeoutError:
+                # A late acceptance can still move the arm. Retain the reservation.
+                with self._lock:
+                    self._cancel_requested = True
+                while not submitted.done():
+                    time.sleep(.05)
+                handle = submitted.result()
+            if handle is None or not handle.accepted:
+                raise RuntimeError('MoveIt 拒绝了轨迹规划目标')
+            terminal = handle.get_result_async()
+            with self._lock:
+                self._handle = handle
+                cancel_requested = self._cancel_requested
+            if cancel_requested:
+                self._cancel_and_wait(handle, terminal)
+                raise RuntimeError('MoveIt 目标已按停止请求取消')
+            deadline = time.monotonic() + self.settings['execution_timeout']
+            while not terminal.done():
+                with self._lock:
+                    stopping = self._cancel_requested
+                if stopping or time.monotonic() >= deadline:
+                    break
+                time.sleep(.01)
+            if not terminal.done():
+                self._cancel_and_wait(handle, terminal)
+                if stopping:
+                    raise RuntimeError('MoveIt 目标已按停止请求取消')
+                raise TimeoutError('MoveIt 执行超时，目标已取消并进入终态')
+            outcome = terminal.result()
+        except BaseException:
+            if terminal is not None and not terminal.done():
+                with self._lock:
+                    self._unsafe = True
             raise
         finally:
             with self._lock:
-                if self._handle is handle:
+                terminal_done = terminal is None or terminal.done()
+                if self._handle is handle and terminal_done:
                     self._handle = None
+                self._inflight = not terminal_done
         result = outcome.result
         code = int(result.error_code.val)
         if outcome.status != GoalStatus.STATUS_SUCCEEDED or code != self.SUCCESS:
@@ -193,11 +262,13 @@ class MoveItBackend:
 
     def stop(self):
         with self._lock:
+            self._cancel_requested = True
             handle = self._handle
+            inflight = self._inflight
         if handle is None:
-            return {'state': 'idle', 'operation_stopping': False}
-        response = self._wait(handle.cancel_goal_async(), 3)
-        return {'state': 'stopping', 'operation_stopping': bool(response.goals_canceling)}
+            return {'state': 'stopping' if inflight else 'idle', 'operation_stopping': inflight}
+        # Only the execution worker owns cancellation and the result future.
+        return {'state': 'stopping', 'operation_stopping': True}
 
     def close(self):
         self._closed = True
@@ -218,6 +289,8 @@ class PiperMotionPlanner:
         self.backend = None
         self._lock = threading.RLock()
         self._operation_lock = threading.Lock()
+        self._pending = False
+        self._stop_requested = threading.Event()
         self._last_result = None
 
     def get_tools(self):
@@ -274,12 +347,36 @@ class PiperMotionPlanner:
     def stop(self):
         with self._lock:
             backend = self.backend
-        return backend.stop() if backend is not None else {'state': 'idle', 'operation_stopping': False}
+            pending = self._pending
+            if pending:
+                self._stop_requested.set()
+            if backend is not None:
+                result = backend.stop()
+                if not pending or result.get('operation_stopping'):
+                    return result
+        return {'state': 'stopping' if pending else 'idle', 'operation_stopping': pending}
+
+    def _blockers(self):
+        reasons = []
+        try:
+            self.runtime.require_motion_permission()
+        except RuntimeError as error:
+            if getattr(self.runtime, 'motion_enabled', None) is False:
+                reasons.append('部署已禁用运动，请由操作员核实 PIPER_MOTION_ENABLED=1 并重新创建驱动容器'
+                               if getattr(self.runtime, 'interface_language', None) != 'en' else str(error))
+            else:
+                reasons.append(str(error))
+        if not self.settings['enabled']:
+            reasons.append('motion_planner 未启用，请核对 MoveIt 配置及 motion_planner.enabled=true')
+        return reasons
 
     def info(self):
-        return {'state': 'ready' if self.settings['enabled'] else 'disabled',
+        reasons = self._blockers()
+        return {'state': 'disabled' if reasons else 'ready',
+                'blockers': reasons, 'planner_enabled': self.settings['enabled'],
+                'motion_enabled': getattr(self.runtime, 'motion_enabled', None),
                 'configured_sides': sorted(self.settings['groups']),
-                'moveit_action': self.settings['action_name'], 'busy': self._operation_lock.locked(),
+                'moveit_action': self.settings['action_name'], 'busy': self._pending or self._operation_lock.locked(),
                 'last_result': self._last_result}
 
     def dispatch(self, action, args):
@@ -294,9 +391,25 @@ class PiperMotionPlanner:
             return self.info()
         if action not in {'run', 'reset'}:
             raise ValueError('运动轨迹规划器仅支持 run/reset/stop/start/info')
+        reasons = self._blockers()
+        if reasons:
+            raise RuntimeError(' / '.join(reasons))
         self._motion_args(action, args)
-        return run_async(self.runtime, self.NAME, action, args,
-                         error_text=str, execute=self._dispatch_sync)
+        with self._lock:
+            if self._pending:
+                raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
+            self._stop_requested.clear()
+            backend = self.backend
+            if backend is not None and hasattr(backend, 'arm'):
+                backend.arm()
+            self._pending = True
+        try:
+            return run_async(self.runtime, self.NAME, action, args,
+                             error_text=str, execute=self._dispatch_sync)
+        except BaseException:
+            with self._lock:
+                self._pending = False
+            raise
 
     def _motion_args(self, action, args):
         side = args.get('arm_side')
@@ -310,15 +423,25 @@ class PiperMotionPlanner:
         return side, speed, pose
 
     def _dispatch_sync(self, action, args):
+        try:
+            return self._execute_motion(action, args)
+        finally:
+            with self._lock:
+                self._pending = False
+
+    def _execute_motion(self, action, args):
         side, speed, pose = self._motion_args(action, args)
         self.runtime.require_motion_permission()
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError('已有 MoveIt 轨迹正在规划或执行；请等待完成或调用 stop')
         try:
+            client = self._client()
+            if self._stop_requested.is_set():
+                raise RuntimeError('MoveIt 动作已在目标提交前取消')
             if action == 'reset':
-                result = self._client().reset(side, speed)
+                result = client.reset(side, speed)
             else:
-                result = self._client().run(side, pose, speed)
+                result = client.run(side, pose, speed)
             self._last_result = {**result, 'action': action, 'arm_side': side, 'speed_percent': speed}
             return self._last_result
         finally:

@@ -1,12 +1,15 @@
 import math
 from pathlib import Path
 from contextlib import contextmanager
+import sys
 import threading
+import types
+from types import SimpleNamespace
 
 import pytest
 
 from agilex.piper.completion import ActionCompletions
-from agilex.piper.motion_planner import PiperMotionPlanner, planner_settings, rpy_quaternion
+from agilex.piper.motion_planner import MoveItBackend, PiperMotionPlanner, planner_settings, rpy_quaternion
 
 
 ROOT = Path(__file__).parents[1]
@@ -211,6 +214,129 @@ def test_long_move_returns_action_id_and_publishes_completion():
     assert completed['result']['action'] == 'reset'
 
 
+class Future:
+    def __init__(self, result=None, ready=True):
+        self.value = result
+        self.ready = threading.Event()
+        if ready:
+            self.ready.set()
+
+    def done(self):
+        return self.ready.is_set()
+
+    def result(self):
+        return self.value
+
+
+def bare_backend(client):
+    backend = MoveItBackend.__new__(MoveItBackend)
+    backend.settings = {'execution_timeout': .05}
+    backend.client = client
+    backend._lock = threading.RLock()
+    backend._handle = None
+    backend._inflight = False
+    backend._cancel_requested = False
+    backend._unsafe = False
+    backend._closed = False
+    return backend
+
+
+def fake_action_msgs(monkeypatch):
+    package = types.ModuleType('action_msgs')
+    message = types.ModuleType('action_msgs.msg')
+    message.GoalStatus = SimpleNamespace(STATUS_SUCCEEDED=4)
+    package.msg = message
+    monkeypatch.setitem(sys.modules, 'action_msgs', package)
+    monkeypatch.setitem(sys.modules, 'action_msgs.msg', message)
+
+
+def test_stop_before_goal_acceptance_is_remembered_and_cancels_goal(monkeypatch):
+    fake_action_msgs(monkeypatch)
+    terminal = Future(SimpleNamespace(status=5, result=None), ready=False)
+
+    class Handle:
+        accepted = True
+        cancelled = False
+
+        def get_result_async(self):
+            return terminal
+
+        def cancel_goal_async(self):
+            self.cancelled = True
+            terminal.value = SimpleNamespace(status=5, result=None)
+            terminal.ready.set()
+            return Future(SimpleNamespace(goals_canceling=[self]))
+
+    handle = Handle()
+    sent = Future(handle, ready=False)
+
+    submitted = threading.Event()
+
+    class Client:
+        def wait_for_server(self, timeout_sec):
+            return True
+
+        def send_goal_async(self, goal):
+            submitted.set()
+            return sent
+
+    backend = bare_backend(Client())
+    errors = []
+    worker = threading.Thread(target=lambda: _capture_error(errors, backend._execute, object()))
+    worker.start()
+    assert submitted.wait(1)
+    assert backend.stop() == {'state': 'stopping', 'operation_stopping': True}
+    sent.ready.set()
+    worker.join(1)
+    assert handle.cancelled is True
+    assert errors and '停止请求取消' in str(errors[0])
+
+
+def _capture_error(errors, call, *args):
+    try:
+        call(*args)
+    except BaseException as error:
+        errors.append(error)
+
+
+def test_timeout_keeps_operation_inflight_until_cancel_reaches_terminal(monkeypatch):
+    fake_action_msgs(monkeypatch)
+    terminal = Future(ready=False)
+
+    class Handle:
+        accepted = True
+
+        def get_result_async(self):
+            return terminal
+
+        def cancel_goal_async(self):
+            return Future(SimpleNamespace(goals_canceling=[self]))
+
+    handle = Handle()
+
+    class Client:
+        def wait_for_server(self, timeout_sec):
+            return True
+
+        def send_goal_async(self, goal):
+            return Future(handle)
+
+    backend = bare_backend(Client())
+    backend.settings['execution_timeout'] = .01
+    errors = []
+    worker = threading.Thread(target=lambda: _capture_error(errors, backend._execute, object()))
+    worker.start()
+    threading.Event().wait(.05)
+    assert worker.is_alive()
+    assert backend._inflight is True
+    terminal.value = SimpleNamespace(status=5, result=None)
+    terminal.ready.set()
+    worker.join(1)
+    assert not worker.is_alive()
+    assert errors and isinstance(errors[0], TimeoutError)
+    assert backend._inflight is False
+
+
 def test_bundle_metadata_and_image_package_the_card():
     driver = (ROOT / 'agilex/piper/driver.yaml').read_text(encoding='utf-8')
     dockerfile = (ROOT / 'agilex/piper/Dockerfile').read_text(encoding='utf-8')
@@ -226,3 +352,44 @@ def test_bundle_metadata_and_image_package_the_card():
     assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
     assert 'COPY motion_planner.py' in dockerfile
     assert 'PiperMotionPlanner(runtime, ros2)' in device
+
+
+def test_reset_reports_both_deployment_blockers_without_reserving_arm():
+    planner = plugin(config(enabled=False), motion_allowed=False)
+    planner.runtime.motion_enabled = False
+    status = planner.dispatch('info', {})
+    assert status['state'] == 'disabled'
+    assert status['motion_enabled'] is status['planner_enabled'] is False
+    args = {'arm_side': 'left', 'speed_percent': 10}
+    with pytest.raises(RuntimeError, match='PIPER_MOTION_ENABLED=1.*motion_planner.enabled=true'):
+        planner.dispatch('reset', args)
+    assert not planner.runtime.gate.locked()
+    assert not planner.info()['busy']
+    assert not FakeBackend.instances
+
+
+def test_stop_during_server_wait_prevents_submission(monkeypatch):
+    fake_action_msgs(monkeypatch)
+
+    class Client:
+        def wait_for_server(self, timeout_sec):
+            assert backend.stop()['operation_stopping']
+            return True
+
+        def send_goal_async(self, goal):
+            pytest.fail('must not submit after stop')
+
+    backend = bare_backend(Client())
+    with pytest.raises(RuntimeError, match='提交前取消'):
+        backend._execute(object())
+
+
+def test_duplicate_reset_cannot_clear_pending_stop():
+    planner = plugin()
+    planner._pending = True
+    planner.backend = FakeBackend(None, planner.settings)
+    planner.backend.stop = lambda: {'state': 'idle', 'operation_stopping': False}
+    assert planner.stop()['operation_stopping']
+    with pytest.raises(RuntimeError, match='正在规划或执行'):
+        planner.dispatch('reset', {'arm_side': 'left', 'speed_percent': 10})
+    assert planner._stop_requested.is_set()

@@ -26,6 +26,15 @@ controller or an implicit MoveIt launch. Keep it disabled until the installed
 PiPER MoveIt configuration, controller, base frame, end-effector link and joint
 names have been verified on that workstation.
 
+Check `info` before using `run` or `reset`. Both require independent opt-ins.
+After verifying the mapping in simulation, set `motion_planner.enabled: true`
+in the driver's active YAML (default `/work/agilex/piper/config.yaml`, or the
+file selected by `CONFIG_PATH`). Mount the complete edited file read-only.
+An authorized operator must also set `PIPER_MOTION_ENABLED=1` in the service
+environment and recreate the driver container. This permits motion across
+the driver. Verify `motion_enabled` and `planner_enabled` in `info` before
+testing. These flags do not check server or controller availability.
+
 Configure `motion_planner.groups.left` and/or `.right` with the MoveIt planning
 group for each physical arm. An unconfigured side is rejected. `run` accepts a
 base-frame target `[x,y,z]` in metres and RPY in degrees, plus a 0–100 speed
