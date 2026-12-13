@@ -547,7 +547,15 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    checks = config.get("telemetry_checks", False)
+    if not isinstance(checks, bool):
+        raise ValueError("telemetry_checks must be a boolean")
+    if checks:
+        from telemetry_checks import TelemetryChecks, METRICS
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if checks:
+        for source in METRICS:
+            plugins.append(TelemetryChecks(nodes.core, source, nodes.streams[source]["topic"]))
     return plugins
