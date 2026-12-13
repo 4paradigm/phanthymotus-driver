@@ -44,14 +44,18 @@ the driver. Verify `motion_enabled` and `planner_enabled` in `info` before
 testing. These flags do not check server or controller availability.
 
 Configure `motion_planner.groups.left` and/or `.right` with the MoveIt planning
-group for each physical arm. An unconfigured side is rejected. `run` accepts a
+group for each physical arm. Omit unused sides. Each declared group and
+end-effector link must be a nonblank string. Invalid mappings fail startup
+with the offending field name. An unconfigured side is rejected. `run` accepts a
 base-frame target `[x,y,z]` in metres and RPY in degrees, plus a 0–100 speed
 percentage; MoveIt plans and executes the goal with collision checking. A speed
 of 0 maps to MoveIt's minimum non-zero scale (1%), because MoveIt does not use
 zero as a valid "slowest" trajectory scale. `reset` ignores pose inputs and
 plans to the configured six-joint zero target. `stop` cancels the active
 `/move_action` goal; it is a controlled stop request, not a hardware emergency
-stop. The canvas exposes this same request as `stop_motion` because the
+stop. The lifecycle response `state: idle` refers to the card only. While
+`operation_stopping` is true, wait for the terminal result before issuing
+another motion. The canvas exposes cancellation as `stop_motion` because the
 dashboard hides the lifecycle action `stop`. Select Stop trajectory and execute
 it without pose or speed inputs. XYZ are absolute coordinates in the base
 frame, not offsets from the current pose. Validate planning in simulation

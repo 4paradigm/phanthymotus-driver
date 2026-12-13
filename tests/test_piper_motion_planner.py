@@ -114,7 +114,7 @@ def test_schema_exposes_requested_inputs_and_motion_safety_metadata():
     assert schema['x-resource'] == 'arm'
     assert schema['x-completion']['actions'] == ['run', 'reset']
     assert schema['x-completion']['timeout'] == 75
-    assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'stop'}
+    assert schema['x-hooks']['on_interrupt_motion'] == {'action': 'stop_motion'}
 
 
 def test_run_passes_base_pose_and_speed_to_moveit_backend():
@@ -451,7 +451,9 @@ def test_interrupt_cancels_accepted_moveit_goal(monkeypatch, action, interrupt):
         elif interrupt == 'shutdown':
             shutdown.start()
         else:
-            assert planner.dispatch(interrupt, {})['operation_stopping']
+            response = planner.dispatch(interrupt, {})
+            expected = 'idle' if interrupt == 'stop' else 'stopping'
+            assert response == {'state': expected, 'operation_stopping': True}
             assert not runtime.cancel.is_set()
         assert cancelled.wait(1)
         assert not closed.is_set()
@@ -513,3 +515,34 @@ def test_motion_requires_matching_physical_confirmation_before_reservation(actio
     assert not planner.runtime.completions.snapshot() and not FakeBackend.instances
     args.update(schema['x-confirmation'][action]['execute'])
     assert planner.dispatch(action, args)['state'] == 'completed'
+
+
+@pytest.mark.parametrize('field', ['groups', 'end_effector_links'])
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('bad', [42, False, None, '', '  ', [], {}])
+def test_invalid_declared_side_is_rejected_at_startup(field, side, bad):
+    settings = config()
+    settings['motion_planner'][field][side] = bad
+    with pytest.raises(ValueError) as error:
+        plugin(settings)
+    assert f'motion_planner.{field}.{side}' in str(error.value)
+
+
+@pytest.mark.parametrize('bad', [None, [], False, '', {}])
+def test_explicit_invalid_groups_never_fall_back_to_left_arm(bad):
+    with pytest.raises(ValueError):
+        planner_settings(config(groups=bad))
+
+
+def test_side_names_are_trimmed_without_mutating_the_configuration():
+    settings = config(groups={'right': ' arm_r '}, end_effector_links={'right': ' tip '})
+    parsed = planner_settings(settings)
+    assert parsed['groups'] == {'right': 'arm_r'}
+    assert parsed['end_effector_links'] == {'right': 'tip'}
+    assert settings['motion_planner']['groups']['right'] == ' arm_r '
+
+
+def test_lifecycle_stop_without_active_goal_does_not_create_a_client():
+    planner = plugin()
+    assert planner.dispatch('stop', {}) == {'state': 'idle', 'operation_stopping': False}
+    assert planner.backend is None

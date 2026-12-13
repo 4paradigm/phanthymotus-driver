@@ -27,21 +27,29 @@ def rpy_quaternion(roll, pitch, yaw):
             cr * cp * cy + sr * sp * sy)
 
 
+def _side_names(raw, field, default):
+    mapping = raw.get(field, default)
+    if not isinstance(mapping, dict) or set(mapping) - {'left', 'right'}:
+        raise ValueError(f'motion_planner.{field} 只能配置 left 和 right')
+    names = {}
+    for side, value in mapping.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'motion_planner.{field}.{side} 必须是非空字符串')
+        names[side] = value.strip()
+    return names
+
+
 def planner_settings(config):
-    raw = config.get('motion_planner') or {}
+    raw = config.get('motion_planner', {})
     if not isinstance(raw, dict):
         raise ValueError('motion_planner 配置必须是对象')
     enabled = raw.get('enabled', False)
     if type(enabled) is not bool:
         raise ValueError('motion_planner.enabled 必须是布尔值')
-    groups = raw.get('groups') or {'left': 'arm'}
-    if not isinstance(groups, dict) or set(groups) - {'left', 'right'}:
-        raise ValueError('motion_planner.groups 只能配置 left 和 right')
-    groups = {side: value.strip() for side, value in groups.items()
-              if isinstance(value, str) and value.strip()}
+    groups = _side_names(raw, 'groups', {'left': 'arm'})
     if enabled and not groups:
         raise ValueError('启用 motion_planner 时至少配置一侧的 MoveIt planning group')
-    joint_names = raw.get('joint_names') or {}
+    joint_names = raw.get('joint_names', {})
     if not isinstance(joint_names, dict):
         raise ValueError('motion_planner.joint_names 必须按 left/right 配置')
     clean_joints = {}
@@ -50,11 +58,7 @@ def planner_settings(config):
                 or not all(isinstance(name, str) and name.strip() for name in names):
             raise ValueError('每侧 motion_planner.joint_names 必须是六个非空关节名')
         clean_joints[side] = [name.strip() for name in names]
-    links = raw.get('end_effector_links') or {}
-    if not isinstance(links, dict) or set(links) - {'left', 'right'}:
-        raise ValueError('motion_planner.end_effector_links 只能配置 left 和 right')
-    links = {key: value.strip() for key, value in links.items()
-             if isinstance(value, str) and value.strip()}
+    links = _side_names(raw, 'end_effector_links', {})
     if enabled:
         missing_links = set(groups) - set(links)
         missing_joints = set(groups) - set(clean_joints)
@@ -307,7 +311,7 @@ class PiperMotionPlanner:
                            'Plan and execute to the target pose' if english else '规划并执行到目标位姿'),
                    'reset': (['arm_side', 'speed_percent'],
                              'Plan and execute a return-to-zero trajectory' if english else '规划并执行回正轨迹'),
-                   'stop': ([], 'Cancel the active MoveIt trajectory' if english else '取消当前 MoveIt 轨迹'),
+                   'stop': ([], 'Stop the card and request cancellation' if english else '停止卡片并请求取消轨迹'),
                    'start': ([], 'Start the card without motion' if english else '启动卡片；不移动'),
                    'info': ([], 'Read planner status' if english else '查看状态')}
         side = {'type': 'string', 'enum': ['left', 'right'], 'default': 'left',
@@ -326,7 +330,7 @@ class PiperMotionPlanner:
                 props[key]['title'] = key.capitalize() + ' (deg)'
         # Canvas hides lifecycle actions and uses descriptions as placeholders
         # and label tooltips. Keep units visible in the selected action too.
-        actions['stop_motion'] = actions['stop']
+        actions['stop_motion'] = ([], 'Cancel the active MoveIt trajectory' if english else '取消当前 MoveIt 轨迹')
         labels = {
             'run': 'Run · XYZ (m) · RPY (°) · Speed (%)' if english else 'run · 目标位置 (m) · 姿态 (°) · 速度 (%)',
             'reset': 'Reset · Speed (%)' if english else 'reset · 回正 · 速度 (%)',
@@ -367,7 +371,7 @@ class PiperMotionPlanner:
             'actions': ['run', 'reset'],
             'timeout': math.ceil(self.settings['execution_timeout'] + self.settings['planning_time'] + 10),
         }
-        schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop'}}
+        schema['x-hooks'] = {'on_interrupt_motion': {'action': 'stop_motion'}}
         description = ('Collision-aware planning through MoveIt 2; controls only explicitly configured PiPER arms.'
                        if english else '使用 MoveIt 2 进行碰撞感知轨迹规划；只控制配置绑定的 PiPER 机械臂。')
         definition = tool(self.NAME, 'actuator', description, schema)
@@ -432,7 +436,11 @@ class PiperMotionPlanner:
             raise ValueError('运动轨迹规划器收到未知参数')
         if action == 'start':
             return self.start()
-        if action in {'stop', 'stop_motion'}:
+        if action == 'stop':
+            # The lifecycle state does not certify that the arm is stationary.
+            result = self._request_stop()
+            return {'state': 'idle', 'operation_stopping': result['operation_stopping']}
+        if action == 'stop_motion':
             return self._request_stop()
         if action == 'info':
             return self.info()
