@@ -205,7 +205,14 @@ class PatrolPlugin:
     def stop(self, *, wait=True):
         with self._lock:
             self._generation += 1
-            inspection = self._inspection
+            # A camera call can outlive this session. Release its slot now,
+            # keeping the action ID available to clients polling info.
+            inspection, self._inspection = self._inspection, None
+            if inspection is not None:
+                self._last_inspection = {
+                    "action_id": inspection["action_id"], "status": "cancelled",
+                    "result": {"state": "cancelled", "hardware_command": False},
+                }
             inputs, self._inputs = self._inputs, None
             self._run = None
             self._observations.clear()
@@ -301,9 +308,16 @@ class PatrolPlugin:
                 raise
         return {"state": "queued", "action_id": action_id, "hardware_command": False}
 
+    def _owns_inspection(self, action_id, generation):
+        # Caller holds _lock. A stopped worker still owes its own ACP completion.
+        return (generation == self._generation and self._inspection is not None
+                and self._inspection["action_id"] == action_id)
+
     def _inspect_worker(self, action_id, generation, point, notify_after):
         try:
-            capture = self._capture.dispatch("capture_photo", {})
+            with self._lock:
+                active = self._owns_inspection(action_id, generation)
+            capture = self._capture.dispatch("capture_photo", {}) if active else {}
             if not isinstance(capture, dict):
                 raise TypeError("expected a photo capture result")
         except Exception as exc:
@@ -314,7 +328,8 @@ class PatrolPlugin:
         if remaining > 0:
             time.sleep(remaining)
         with self._lock:
-            if generation != self._generation:
+            owns_slot = self._owns_inspection(action_id, generation)
+            if not owns_slot:
                 status = "cancelled"
                 result = {"state": "cancelled", "hardware_command": False}
             elif capture.get("ok") is not True:
@@ -327,8 +342,9 @@ class PatrolPlugin:
                 result = {"state": "awaiting_assessment", "inspection_id": inspection_id,
                           "point": point, "capture": capture, "hardware_command": False}
                 self._observations[inspection_id] = deepcopy(result)
-            self._last_inspection = {"action_id": action_id, "status": status, "result": deepcopy(result)}
-            self._inspection = None
+            if owns_slot:
+                self._last_inspection = {"action_id": action_id, "status": status, "result": deepcopy(result)}
+                self._inspection = None
         self._notify_completion(action_id, status, result, CARD)
 
     def _record(self, args):

@@ -255,6 +255,66 @@ def test_stop_discards_late_capture_and_releases_only_own_inputs(setup_card):
     assert inspection_result(capture, another)["state"] == "awaiting_assessment"
 
 
+@pytest.mark.parametrize("old_returns_first", [True, False])
+def test_restart_while_cancelled_photo_is_still_blocked(setup_card, old_returns_first):
+    card, telemetry, capture, _ = setup_card
+    entered = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    order = iter(range(2))
+    original = capture.dispatch
+
+    def blocked(action, args):
+        if action == "capture_photo":
+            index = next(order)
+            entered[index].set()
+            assert release[index].wait(8)
+        return original(action, args)
+
+    capture.dispatch = blocked
+    point = {"point_id": "fixed-passage"}
+    card.start()
+    try:
+        begin(card)
+        old = card.dispatch("inspect", point)
+        assert entered[0].wait(2)
+        card.dispatch("stop", {})
+        stopped = card.dispatch("info", {})
+        assert stopped["active_inspection"] is None
+        assert stopped["last_inspection"]["action_id"] == old["action_id"]
+        assert stopped["last_inspection"]["status"] == "cancelled"
+        card.start()
+        feed(telemetry)
+        assert begin(card, "new-run")["state"] == "active"
+        new = card.dispatch("inspect", point)
+        assert new["state"] == "queued"
+        assert entered[1].wait(2)
+        assert new["action_id"] != old["action_id"]
+
+        if old_returns_first:
+            release[0].set()
+            inspection_result(capture, old, status="cancelled")
+            info = card.dispatch("info", {})
+            assert info["last_inspection"]["status"] == "cancelled"
+            assert info["active_inspection"] == new["action_id"]
+            assert card.dispatch("inspect", point)["state"] == "busy"
+            assert card.dispatch("finish", {})["state"] == "busy"
+
+        release[1].set()
+        observed = inspection_result(capture, new)
+        if not old_returns_first:
+            release[0].set()
+            inspection_result(capture, old, status="cancelled")
+        info = card.dispatch("info", {})
+        assert info["active_inspection"] is None and info["run_id"] == "new-run"
+        assert info["last_inspection"]["action_id"] == new["action_id"]
+        assert info["last_inspection"]["result"] == observed
+        assert record(card, observed)["status"] == "normal"
+    finally:
+        for gate in release:
+            gate.set()
+        card.stop()
+
+
 def test_report_save_failure_cleans_temporary_file_and_can_retry(setup_card, monkeypatch):
     import patrol_card
     card, telemetry, capture, clock = setup_card
