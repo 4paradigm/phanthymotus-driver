@@ -5,13 +5,16 @@ FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
+ARG ROS_APT_SOURCE_URL=https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.jammy_all.deb
+ARG ROS_APT_SOURCE_SHA256=110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76
 # The pinned project base intentionally carries only a small ROS runtime and
-# does not retain a ROS apt source. The planner needs message definitions only,
-# not move_group or the MoveIt planning stack. Reuse the base's trusted ROS key
-# and add the matching Humble repository before resolving that one package.
-RUN test -r /usr/share/keyrings/ros-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] https://packages.ros.org/ros2/ubuntu jammy main" \
-       > /etc/apt/sources.list.d/ros2.list
+# does not retain a ROS apt source or key. Install ROS's immutable, checksummed
+# apt-source package. The planner needs message definitions only, not move_group
+# or the MoveIt planning stack.
+RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOURCE_URL}', '/tmp/ros2-apt-source.deb')" \
+    && echo "${ROS_APT_SOURCE_SHA256}  /tmp/ros2-apt-source.deb" | sha256sum -c - \
+    && dpkg -i /tmp/ros2-apt-source.deb \
+    && rm /tmp/ros2-apt-source.deb
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
 RUN missing=""; \
