@@ -39,6 +39,7 @@ class TeleopPreviewCard:
         self.motion_player_probe_sample = None
         self.running = False
         self.error = None
+        self.input_topic = None
         self.instance_id = "teleop_control"
         self.epoch = secrets.token_hex(16)
         self.sequence = self.feedback_sequence = 0
@@ -64,7 +65,8 @@ class TeleopPreviewCard:
                         "stop": {"params": []},
                         "prepare": {"params": []}},
                     "x-resource": ["arm_l", "arm_r"]},
-                "topic_in": [{"port_id": "command", "format": "data/teleop-cmd"}],
+                "topic_in": [{"port_id": "command", "format": "data/teleop-cmd",
+                              **({"topic": self.input_topic} if getattr(self, "input_topic", None) else {})}],
                 "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}]}
 
     def start(self):
@@ -209,6 +211,7 @@ class TeleopPreviewCard:
                 with self.lock:
                     self.pipeline, self.bridge, self.executor = pipeline, bridge, executor
                     self.mode = mode
+                    self.input_topic = args["input_topic"]
                     self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
@@ -495,6 +498,7 @@ class TeleopPreviewCard:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
                 self.motion_player_probe_sample = None
+                self.input_topic = None
                 self.mode = self.default_mode
 
     def info(self):
@@ -502,6 +506,7 @@ class TeleopPreviewCard:
             live = self.mode == "live"
             output_active = bool(live and self.running and self.executor is not None
                                  and self.executor.lease is not None and self.executor.has_emitted)
+            tool = self.get_tool()
             return {"state": "error" if self.error else "ready" if self.running else "idle",
                     "error": self.error, "mode": self.mode, "output_active": output_active,
                     "physical_confirmed": False, "authority_released": None,
@@ -512,4 +517,5 @@ class TeleopPreviewCard:
                     "session": self.pipeline.session.info() if self.pipeline else None,
                     "reference_executor": self.executor.status() if self.executor else None,
                     "timing_trace": self.trace.snapshot(),
-                    "topic_out": self.get_tool()["topic_out"]}
+                    "topic_in": tool["topic_in"],
+                    "topic_out": tool["topic_out"]}

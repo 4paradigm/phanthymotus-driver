@@ -31,7 +31,9 @@ class ProcessCardTests(unittest.TestCase):
         card = self.card()
         self.assertEqual(card.PREFIX, "teleop_control")
         self.assertEqual(card.namespace, "test_ns")
-        self.assertEqual(card.start()["state"], "idle")
+        boot = card.start()
+        self.assertEqual(boot["state"], "idle")
+        self.assertEqual(boot["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
         self.assertIsNone(card.process)
         self.assertEqual(card.dispatch("start", {})["state"], "error")
         self.assertIsNone(card.process)
@@ -105,13 +107,19 @@ class ProcessCardTests(unittest.TestCase):
     def test_repeated_start_reuses_runtime_stop_is_idempotent(self):
         card = self.card()
         args = {"input_topic": "/teleop/command"}
-        self.assertEqual(card.dispatch("start", args)["state"], "ready")
+        started = card.dispatch("start", args)
+        self.assertEqual(started["state"], "ready")
+        self.assertEqual(started["topic_in"], [
+            {"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}])
+        self.assertEqual(card.info()["topic_in"], [
+            {"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}])
         pid = card.process.pid
         self.assertEqual(card.dispatch("start", args)["state"], "ready")
         self.assertEqual(card.process.pid, pid)
         card.stop()
         card.stop()
         self.assertIsNone(card.process)
+        self.assertEqual(card.info()["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
 
 
 if __name__ == "__main__":

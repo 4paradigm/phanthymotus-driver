@@ -43,10 +43,11 @@ class TeleopProcessCard:
 
     def _idle(self):
         mode = self.plugin_config.get("default_mode", "preview")
+        tool = self.get_tool()
         return {"state": "error" if self.error else "idle", "error": self.error,
             "mode": mode, "preview_only": mode != "live", "output_active": False,
             "physical_confirmed": False, "authority_released": None,
-            "coordinator_pid": None, "topic_out": self.get_tool()["topic_out"]}
+            "coordinator_pid": None, "topic_in": tool["topic_in"], "topic_out": tool["topic_out"]}
 
     def _rpc(self, action, args, timeout):
         self.serial += 1

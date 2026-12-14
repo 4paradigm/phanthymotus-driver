@@ -182,11 +182,17 @@ class CardTests(unittest.TestCase):
             "stop": {"params": []}, "prepare": {"params": []}})
 
     def test_actuator_start_and_repeated_start_return_ready_then_stop_idle(self):
+        self.assertEqual(self.card.info()["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
         self.start()
-        self.assertEqual(self.card.dispatch("info", {})["state"], "ready")
+        info = self.card.dispatch("info", {})
+        self.assertEqual(info["state"], "ready")
+        self.assertEqual(info["topic_in"], [
+            {"port_id": "command", "format": "data/teleop-cmd", "topic": "/teleop/command"}])
         self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command"})["state"], "ready")
         self.assertEqual(len(self.bridges), 1)
-        self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+        stopped = self.card.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(stopped["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
 
     def test_missing_input_and_live_request_are_rejected(self):
         self.assertEqual(self.card.dispatch("start", {})["state"], "error")
