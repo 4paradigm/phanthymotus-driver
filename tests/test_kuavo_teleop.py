@@ -313,16 +313,19 @@ class SessionTest(unittest.TestCase):
         self.send(grip=1.)
         self.assertTrue(self.session.engaged)
 
-    def test_timeouts_clear_targets_without_refreshing_input_time(self):
+    def test_a_paused_input_drops_the_target_but_keeps_the_session(self):
         self.engage()
         stamp = self.session.latest["received_monotonic_ns"]
         self.clock.now += 301_000_000
         self.session.step()
-        self.assertEqual(self.session.info()["reason"], "input_stale")
-        self.assertIsNone(self.session.preview)
+        info = self.session.info()
+        self.assertIsNone(info["preview"])
+        self.assertEqual(info["reason"], "preview_only_no_motion", "no error surfaces")
+        self.assertTrue(self.session.engaged, "no regrip required")
         self.assertEqual(self.session.latest["received_monotonic_ns"], stamp)
         self.send(grip=1.)
-        self.assertFalse(self.session.engaged)
+        self.session.step()
+        self.assertIsNotNone(self.session.preview, "resumes on the next frame")
 
     def test_unreachable_input_keeps_the_target_and_the_connection(self):
         self.engage()

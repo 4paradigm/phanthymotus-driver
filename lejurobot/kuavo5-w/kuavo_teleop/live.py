@@ -306,7 +306,8 @@ class LiveExecutor:
                 self._refused += 1
                 self._error = f'{type(exc).__name__}: {exc}'
                 self._faulted = True
-                self.stop_publishing('live_output_failed')
+                # Keep the leases: releasing here would let another card grab the
+                # arms mid-session. Output resumes on the next good period.
                 return
 
     def stop_publishing(self, reason='idle'):

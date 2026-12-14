@@ -21,6 +21,9 @@ from .model import PreviewModel, SIDES, multiply, quaternion_matrix, rotate, tra
 
 INPUT_GRACE_NS = 750_000_000  # slow frames pause output but keep the mapping
 IK_HOLD_FRAMES = 30          # 1 s of unreachable targets before dropping
+TRANSIENT_INPUT_ERRORS = frozenset((
+    'input_out_of_order', 'input_time_regressed', 'old_input_generation',
+    'input_gap', 'input_stale'))
 IK_SCALES = (.7, .5, .3, .15)  # shrink the operator's reach before giving up
 
 
@@ -113,6 +116,9 @@ class PreviewSession:
                 return
             self.rejected += 1
             self.last_error = str(error)[:256]
+            if str(error) in TRANSIENT_INPUT_ERRORS:
+                # One duplicated or out-of-order frame is noise, not a failure.
+                return
             self._hold(self.last_error)
 
     @staticmethod
@@ -265,11 +271,15 @@ class PreviewSession:
                 if self.latest is not None:
                     lost = not all(self.latest[k]["tracked"] for k in
                                    ("head_reference", "left", "right"))
-                    age = self.clock() - self.latest["received_monotonic_ns"]
-                    if not lost and 0 <= age <= INPUT_GRACE_NS:
-                        # Slow frames: stop publishing this cycle but stay engaged.
+                    if lost:
+                        self._hold("tracking_lost")
                         return
-                    self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
+                    # Slow or paused headset: drop the target so nothing keeps
+                    # driving, but stay connected and never surface an error.
+                    self.preview = None
+                    self._processed = None
+                    self.state = "ready"
+                    return
                 return
             if (self.anchor is None and self.baseline_provider is not None
                     and all(self.latest[s]["grip"] >= .5 for s in SIDES)):
@@ -370,8 +380,14 @@ class PreviewSession:
     def output(self):
         """Latest preview for an output stage; caller must not mutate it."""
         with self.lock:
-            if self.running and not self._fresh():
-                self._hold('input_stale')
+            if self.running and not self._fresh() and self.latest is not None:
+                if not all(self.latest[k]["tracked"] for k in
+                           ("head_reference", "left", "right")):
+                    self._hold('tracking_lost')
+                else:
+                    # Paused input: stop driving, stay connected, no error.
+                    self.preview = None
+                    self._processed = None
             return copy.deepcopy(self.preview), self.engaged
 
     def set_execution(self, status):
@@ -381,9 +397,12 @@ class PreviewSession:
     def info(self):
         with self.lock:
             if self.running and self.latest is not None and not self._fresh():
-                lost = not all(self.latest[k]["tracked"] for k in
-                               ("head_reference", "left", "right"))
-                self._hold("tracking_lost" if lost else "input_stale", keep_release=not lost)
+                if not all(self.latest[k]["tracked"] for k in
+                           ("head_reference", "left", "right")):
+                    self._hold("tracking_lost")
+                else:
+                    self.preview = None
+                    self._processed = None
             return {"state": self.state, "reason": self.reason, "mode": "preview",
                     "actuation_enabled": False, "input_topic": self.input_topic,
                     "input_fresh": self.running and self._fresh(), "mapped": self.anchor is not None,
