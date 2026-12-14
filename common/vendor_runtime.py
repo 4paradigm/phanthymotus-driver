@@ -399,6 +399,9 @@ def start_registration(
     threading.Thread(target=loop, daemon=True, name="register").start()
 
 
+_CORE_DOMAIN_UNSET = object()
+
+
 def run_driver(
     driver_file: str,
     driver_id: str,
@@ -406,6 +409,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
+    core_domain_override: int | None | object = _CORE_DOMAIN_UNSET,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -422,6 +426,8 @@ def run_driver(
     port = int(config["mcp_port"])
     robot_domain = int(ros_cfg.get("robot_domain_id", 0))
     configured_core_domain = ros_cfg.get("core_domain_id", 42)
+    if core_domain_override is not _CORE_DOMAIN_UNSET:
+        configured_core_domain = core_domain_override
     core_domain = None if configured_core_domain is None else int(configured_core_domain)
     print(f"[bundle] {driver_id} namespace={namespace} domains={robot_domain}->{core_domain} interface={interface} port={port}")
 

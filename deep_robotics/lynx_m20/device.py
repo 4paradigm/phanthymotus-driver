@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -13,6 +14,14 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+
+
+def resolve_model_variant(config):
+    """Deployment environment overrides the image configuration."""
+    variant = str(os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))).strip().lower()
+    if variant not in ("standard", "pro"):
+        raise ValueError("model_variant must be standard or pro")
+    return variant
 
 
 class M20Nodes:
@@ -26,11 +35,23 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
         ros2.executor_robot.add_node(self.robot)
-        ros2.executor_core.add_node(self.core)
+        core_profile = os.environ.get("M20_CORE_FASTDDS_PROFILE")
+        self.core_bridge = None
+        if core_profile:
+            from domain_bridge import CoreBridge
+            self.core_bridge = CoreBridge(core_profile, config.get("ros", {}).get("core_domain_id", 42), self.robot.get_clock())
+            self.core = self.core_bridge
+        else:
+            # Programmatic callers can still supply an existing Core context.
+            # The production entry point always enables the isolated bridge.
+            if ros2.ctx_core is None:
+                raise RuntimeError("M20 Core DDS context or isolated bridge is required")
+            self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self.core)
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
@@ -61,8 +82,6 @@ class M20Nodes:
             daemon=True,
             name="m20-motion-stream",
         )
-        self._motion_thread.start()
-
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
@@ -88,6 +107,7 @@ class M20Nodes:
                 depth,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+        self._motion_thread.start()
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
@@ -317,14 +337,26 @@ class M20Nodes:
         values["basic_server"] = self.native.snapshot()
         return values
 
-    def close(self):
-        self.stop_velocity(reason="driver_shutdown")
-        with self._motion_condition:
-            self._motion_shutdown = True
-            self._motion_condition.notify_all()
-        if self._motion_thread.is_alive():
-            self._motion_thread.join(timeout=1.0)
-        self.native.close(); self.robot.destroy_node(); self.core.destroy_node()
+    def close(self, *, stop_motion=True):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if stop_motion:
+                self.stop_velocity(reason="driver_shutdown")
+        finally:
+            with self._motion_condition:
+                self._motion_shutdown = True
+                self._motion_condition.notify_all()
+            if self._motion_thread.is_alive():
+                self._motion_thread.join(timeout=1.0)
+            try:
+                self.native.close()
+            finally:
+                try:
+                    self.robot.destroy_node()
+                finally:
+                    self.core.destroy_node()
 
 
 class M20StatePlugin:
@@ -547,7 +579,16 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    config = dict(config)
+    config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.core_bridge is not None:
+        try:
+            nodes.core_bridge.start()
+        except BaseException:
+            # No native heartbeat or motion command has been started yet.
+            nodes.close(stop_motion=False)
+            raise
     return plugins
