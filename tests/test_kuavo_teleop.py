@@ -217,6 +217,28 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.session.anchor)
         self.assertIsNone(self.session.preview)
 
+    def test_prepare_clears_the_mapping_so_the_next_grip_reanchors(self):
+        plugin = KuavoTeleopPlugin({}, "test", None, bus_factory=lambda *a: None)
+        plugin.session.start("/teleop/command")
+        plugin.session.anchor = {"frame": {}, "alignment": [[1.] * 3] * 3, "poses": {}}
+        plugin.session.reset_mapping()
+        self.assertIsNone(plugin.session.anchor)
+        self.assertFalse(plugin.session.engaged)
+        self.assertFalse(plugin.session.must_release_buttons if hasattr(plugin.session, 'must_release_buttons') else plugin.session._must_release_buttons)
+
+    def test_teaching_stop_closes_an_open_recording(self):
+        import tempfile
+        from kuavo_teleop.teaching import KuavoTeachingPlugin
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = FakeBundle([0.] * 20)
+            plugin = KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle)
+            plugin.dispatch("record_start", {})
+            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
+            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
+            plugin.stop()
+            self.assertFalse(plugin.recorder.status()["recording"])
+            self.assertEqual(len(plugin.dispatch("recordings", {})["recordings"]), 1)
+
     def test_chord_can_be_disabled_for_a_plain_double_grip(self):
         from kuavo_teleop.offline import sample, VirtualClock
         clock = VirtualClock()

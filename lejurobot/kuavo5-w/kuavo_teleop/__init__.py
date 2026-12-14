@@ -132,7 +132,12 @@ class KuavoTeleopPlugin:
             if action == "prepare":
                 if self._executor is None:
                     raise ValueError(self._live_error or "prepare_requires_mode_live")
-                return self._executor.prepare()
+                result = self._executor.prepare()
+                # prepare drops the executor baseline; drop the session anchor with
+                # it, so the next double grip captures both again instead of
+                # faulting on a missing baseline.
+                self.session.reset_mapping()
+                return result
             if action == "calibrate":
                 if 'joint' in args or 'delta_rad' in args:
                     raise ValueError('calibrate_is_read_only_baseline_capture_remove_joint_and_delta_rad')

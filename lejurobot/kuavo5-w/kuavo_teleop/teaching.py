@@ -67,6 +67,9 @@ class KuavoTeachingPlugin:
     def stop(self):
         with self._lock:
             player = self._player
+        if self.recorder is not None and self.recorder.status()["recording"]:
+            # A project stop must not leave a half-written file behind.
+            self.recorder.stop()
         if player is not None:
             player.stop()
 
