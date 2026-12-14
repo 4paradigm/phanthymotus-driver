@@ -312,9 +312,10 @@ def _targets(action, args, obs, cfg, tcp, quat):
     if action == 'grab_to':
         place = point('target')
     else:
-        # Orthonormal image axes on the base XY plane, with +Y toward image down.
-        x, y = camera[:2, 0] / np.linalg.norm(camera[:2, 0])
-        delta = np.array([[x, y], [y, -x]]) @ [args['delta_x'], args['delta_y']] / 1000
+        # Polar decomposition: nearest 2D orthonormal basis to both projected image axes.
+        u, _, vt = np.linalg.svd(camera[:2, :2])
+        basis = u @ vt
+        delta = basis @ [args['delta_x'], args['delta_y']] / 1000
         place = np.r_[pick[:2] + delta, table]
         if delta.any():
             # A relative move also needs a visible, unoccupied landing point.

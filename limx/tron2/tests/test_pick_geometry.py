@@ -225,6 +225,34 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_allclose(goals['return'], self.obs['tcp'])
         self.assertEqual([p for s, p in steps if isinstance(p, str)], ['close', 'open'])
 
+    def test_grab_by_balances_both_projected_axes(self):
+        def displacement(dx, dy):
+            args = dict(BY, delta_x=dx, delta_y=dy)
+            goals = dict(plan_transfer('grab_by', args, self.obs, self.cfg))
+            return np.subtract(goals['place'][:2], goals['descend'][:2])
+
+        y, x = np.ogrid[:480, :640]
+        for pitch, roll in ((35, 45), (0, 0), (35, 0)):
+            with self.subTest(pitch=pitch, roll=roll):
+                p, r = map(math.radians, (pitch, roll))
+                a, b, c, s = math.cos(p), math.sin(p), math.cos(r), math.sin(r)
+                # Ry(pitch) @ Rz(roll); intersect each optical ray with the horizontal table.
+                self.cfg['T_tcp_from_color'][:3] = [[a*c, -a*s, b, 0], [s, c, 0, 0], [-b*c, b*s, a, 0]]
+                depth = .35 / (a - b * (c*(x-320) - s*(y-240)) / 500)
+                depth[238:243, 318:323] = .30
+                self.obs['aligned_depth'] = depth
+                # Pitch compresses only the first row; the downward TCP flips the second.
+                axes = np.column_stack((displacement(40, 0), displacement(0, 40))) / .04
+                np.testing.assert_allclose(axes, [[c, -s], [-s, -c]], atol=1e-12)
+                if pitch and roll:
+                    projected = np.array([[a*c, -a*s], [-s, -c]])
+                    errors = np.linalg.norm(axes - projected / np.linalg.norm(projected, axis=0), axis=0)
+                    self.assertAlmostEqual(errors[0], errors[1])
+                    self.assertGreater(errors[0], .05)  # old perpendicular construction kept X exact
+                delta = displacement(40, 30)
+                np.testing.assert_allclose(delta, axes @ [.04, .03], atol=1e-12)
+                self.assertAlmostEqual(math.hypot(*delta), math.hypot(40, 30) / 1000, places=12)
+
     def test_absolute_target_edge_and_rotation_only(self):
         args = dict(start_point_x=0, start_point_y=0, target_point_x=1, target_point_y=1)
         steps = dict(plan_transfer('grab_to', args, self.obs, self.cfg))
