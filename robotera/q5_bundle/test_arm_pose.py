@@ -73,7 +73,12 @@ class FakeMotion:
         self.commands.append(positions)
         angles = [positions[name] for name in self.chain.names]
         position, rotation, _ = self.chain.forward(angles)
-        point = arm_pose.Waypoint(tuple(position), (0.0, 0.0, 0.0, 1.0))
+        # Recover the actual flange orientation (these fixtures start near a half turn about X).
+        r = rotation
+        x = math.sqrt(1 + r[0, 0] - r[1, 1] - r[2, 2]) / 2
+        orientation = (x, (r[0, 1] + r[1, 0]) / (4*x), (r[0, 2] + r[2, 0]) / (4*x),
+                       (r[2, 1] - r[1, 2]) / (4*x))
+        point = arm_pose.Waypoint(tuple(position), orientation)
         self.waypoints.append(("right_pose", point))
         return True
 
@@ -658,10 +663,8 @@ class ArmPoseTests(unittest.TestCase):
                 rotation = arm_pose._quaternion_matrix(START_ORIENTATION)
                 palm = tuple(p + 0.06 * axis for p, axis in zip(expected, rotation[:, 2]))
                 origin = (-0.5, 0.0, 0.8)
-                ray = tuple(p - c for p, c in zip(palm, origin))
                 expected_offset = 0.04 if offset_m is None else offset_m
-                scale = 1 + expected_offset / math.hypot(*ray)
-                surface = dict(zip("xyz", (c + scale * delta for c, delta in zip(origin, ray))))
+                surface = {"x": palm[0] + expected_offset, "y": palm[1], "z": palm[2]}
                 camera_origin = dict(zip("xyz", origin))
                 card._camera = Mock()
                 card._camera.locate.return_value = {
@@ -677,11 +680,65 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual(result["offset_m"], expected_offset)
                 self.assertLess(math.dist(result["palm_target"], palm), 1e-9)
                 self.assertAlmostEqual(math.dist(result["palm_target"], tuple(surface.values())), expected_offset)
-                self.assertGreater(result["palm_target"][2], surface["z"])
-                self.assertLess(math.dist(result["wrist_target"], expected), 1e-9)
-                self.assertLess(math.dist(result["wrist_reached"], expected), 0.00002)
+                self.assertEqual(result["palm_target"][1:], (surface["y"], surface["z"]))
+                self.assertLessEqual(math.dist(result["palm_reached"], palm), arm_pose.PALM_IK_TOLERANCE_M)
+                self.assertLess(math.dist(result["wrist_reached"], result["wrist_target"]), 1e-9)
+                self.assertGreater(math.dist(result["wrist_target"], expected), 0.0001)
+                self.assertAlmostEqual(math.dist(result["wrist_reached"], result["palm_reached"]), 0.06)
                 self.assertGreaterEqual(result["palm_clearance_estimate_m"], expected_offset - 0.01)
                 self.assertEqual(result["depth_stamp_ns"], 123)
+
+    def test_palm_jacobian_matches_finite_difference(self):
+        chain = arm_pose.FlangeChain("right", START_JOINTS, palm=True)
+        point, rotation, jacobian = chain.forward(chain.initial)
+        wrist, _, _ = self.mpc.chain.forward(chain.initial)
+        self.assertLess(math.dist(point, wrist + 0.060 * rotation[:, 2]), 1e-12)
+        for i in range(7):
+            delta = chain.initial * 0
+            delta[i] = 1e-6
+            slope = (chain.forward(chain.initial + delta)[0] - chain.forward(chain.initial - delta)[0]) / 2e-6
+            self.assertLess(math.dist(slope, jacobian[:3, i]), 1e-8)
+
+    def test_left_palm_plan_preserves_wrist_and_joint_limits(self):
+        # Measured Q5 start, with a synthetic palm goal (the old log only recorded the wrist goal).
+        joints = dict(zip((*arm_pose.FIXED_BODY_JOINTS, *arm_pose._arm_joint_names("left")),
+                          (0.249200642, -0.455959588, 0.321554989, -0.000164903,
+                           0.00001534, -0.00000479, -0.00001055, -1.570004225,
+                           0.00000759, 0.00000949, -0.00000570)))
+        chain = arm_pose.FlangeChain("left", joints, palm=True)
+        flange = arm_pose.FlangeChain("left", joints)
+        start = chain.forward(chain.initial)[0]
+        orientation = (0.74677827555, -0.00005810944, 0.66507307737, 0.00007445364)
+        goal = (0.30, 0.03, 1.22)
+        samples, wrists = [], []
+        points = list(arm_pose.trajectory(start, goal, 0.08, 10, 0.008))
+        arm_pose.checked_points(chain, start, orientation, points, 10, 0.15, time.monotonic() + 10,
+                                joint_samples=samples, retimed_points=wrists, max_step=0.005)
+        prev_wrist, prev_palm, prev_joints = flange.forward(chain.initial)[0], start, chain.initial
+        for values, planned_wrist in zip(samples, wrists, strict=True):
+            wrist, rotation, _ = flange.forward(values)
+            palm = wrist + 0.06 * rotation[:, 2]
+            self.assertLess(math.dist(planned_wrist, wrist), 1e-10)
+            self.assertLessEqual(math.dist(wrist, prev_wrist), 0.005 + 1e-9)
+            self.assertLessEqual(math.dist(palm, prev_palm), 0.005 + 1e-9)
+            self.assertLessEqual(max(abs(values - prev_joints)), 0.015 + 1e-9)
+            prev_wrist, prev_palm, prev_joints = wrist, palm, values
+        self.assertLessEqual(math.dist(prev_palm, goal), arm_pose.PALM_IK_TOLERANCE_M)
+
+    def test_image_already_at_palm_target_sends_no_commands(self):
+        card = self.start_card(hardware_enable=True)
+        palm = arm_pose._palm_position(self.mpc.feedback(1).right_pose)
+        card._camera = Mock()
+        card._camera.locate.return_value = {
+            "point": dict(x=palm[0] + 0.04, y=palm[1], z=palm[2]),
+            "camera_origin": dict(x=0.1, y=0.0, z=1.4), "pixel": {"u": 3, "v": 4},
+            "depth_m": 0.7, "depth_stamp_ns": 123, "transform_source": "test",
+        }
+        status, result = self.run_move(card, image_xy=(0.1, 0.2))
+        self.assertEqual((status, result["state"]), ("completed", "already_at_target"))
+        self.assertEqual(result["palm_reached"], palm)
+        self.assertEqual(result["wrist_reached"], START_POSITION)
+        card._router.publish.assert_not_called()
 
     def test_reachable_trajectory_adds_frames_to_respect_joint_speed(self):
         card = self.start_card(hardware_enable=True)

@@ -47,6 +47,7 @@ NON_TARGET_JOINT_LIMIT_RAD = 0.02
 FIXED_BODY_JOINTS = ("ankle_joint", "knee_joint", "hip_joint", "waist_yaw_joint")
 IK_PREFLIGHT_TIMEOUT_S = 10.0
 IK_POSITION_TOLERANCE_M = 0.00002
+PALM_IK_TOLERANCE_M = 0.00005  # 0.05 mm, numerical convergence only
 # Distance from the wrist mounting-face center (*_arm_flange_link) to the vendor
 # virtual point (*_hand_ee_link), measured along the flange +Z axis.
 HAND_EE_OFFSET_M = 0.064
@@ -68,13 +69,16 @@ class Waypoint:
 
 @dataclass(frozen=True)
 class ImageApproach:
-    surface: np.ndarray
-    direction: np.ndarray
+    surface_x: float
     min_clearance_m: float
 
-    def palm_clearance(self, position, rotation):
-        palm = np.asarray(position) + PALM_OFFSET_M * rotation[:, 2]
-        return float((palm - self.surface) @ self.direction)
+    def palm_clearance(self, palm):
+        return self.surface_x - palm[0]
+
+
+def _palm_position(pose):
+    axis = _quaternion_matrix(_xyzw(pose))[:, 2]
+    return tuple(map(float, np.asarray(_xyz(pose)) + PALM_OFFSET_M * axis))
 
 
 def trajectory(start, target, speed, rate, max_step):
@@ -502,7 +506,7 @@ class Plugin:
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": (
-                "Move one Q5 wrist mounting face to a position in base_link (meters), "
+                "Move a Q5 wrist mounting face to XYZ or its palm center to an image-derived target in base_link (meters), "
                 "allowing the wrist orientation to adapt along the path. "
                 "In Motus, move reserves both arms, the waist and the legs. "
                 "Head motions can run at the same time."
@@ -518,7 +522,7 @@ class Plugin:
                                 "description": "Normalized Q5 color-image coordinate, positive downward."},
                     "offset_m": {"type": "number", "exclusiveMinimum": 0,
                                  "default": self._palm_clearance_m + self._tolerance,
-                                 "description": "Optional distance in meters from the surface point toward the camera to the planned palm point."},
+                                 "description": "Palm standoff in meters along negative base_link X. Surface Y and Z are unchanged. This is not a collision clearance."},
                     # Absolute wrist mounting-face target in the URDF chassis frame.
                     # Zero is the base_link origin. Directions are relative to Q5.
                     "x": {"type": "number", "description": "Mounting-face X in base_link (meters), positive forward."},
@@ -537,7 +541,7 @@ class Plugin:
                     "move": {"params": ["side", "x", "y", "z"],
                              "description": "Move the wrist mounting face to an absolute XYZ target in the Q5 chassis frame."},
                     "move_to_image": {"params": ["side", *IMAGE_FIELDS, "offset_m"],
-                                      "description": "Approach a selected point along the Q5 color camera's viewing ray in a stationary scene."},
+                                      "description": "Move the palm center to (surface_x - offset_m, surface_y, surface_z) in base_link for a stationary scene."},
                     "pose": {"params": [],
                              "description": "Report the current left/right wrist mounting-face centers in base_link; points.hand_ee is the vendor virtual point."},
                     "stop": {"params": []}, "info": {"params": []},
@@ -836,8 +840,6 @@ class Plugin:
                           "pixel": location["pixel"], "depth_m": location["depth_m"],
                           "depth_stamp_ns": location["depth_stamp_ns"],
                           "transform_source": location["transform_source"]}
-                surface = np.asarray([location["point"][axis] for axis in "xyz"])
-                camera_origin = np.asarray([location["camera_origin"][axis] for axis in "xyz"])
             feedback = self._feedback()
             if feedback is None:
                 raise MotionError("NOT_READY", "No fresh valid base_link /get_pose feedback")
@@ -845,31 +847,29 @@ class Plugin:
             start = _xyz(pose)
             tolerance = self._tolerance
             if image_offset_m is not None:
-                rotation = _quaternion_matrix(_xyzw(pose))
                 tolerance = min(tolerance, image_offset_m / 2)
-                toward_camera = camera_origin - surface
-                camera_range = math.hypot(*toward_camera)
-                if camera_range <= image_offset_m:
-                    raise MotionError("IMAGE_STANDOFF_UNAVAILABLE", "No room between the surface point and camera")
-                direction = toward_camera / camera_range
-                approach = ImageApproach(surface, direction, image_offset_m - tolerance)
-                palm_target = surface + image_offset_m * direction
-                target = tuple(map(float, palm_target - PALM_OFFSET_M * rotation[:, 2]))
-                vision["palm_target"] = tuple(map(float, palm_target))
-                vision["wrist_target"] = target
+                surface = location["point"]
+                if surface["x"] <= image_offset_m:
+                    raise MotionError("IMAGE_STANDOFF_UNAVAILABLE", "Palm target must remain in front of base_link")
+                approach = ImageApproach(surface["x"], image_offset_m - tolerance)
+                start = _palm_position(pose)
+                target = (surface["x"] - image_offset_m, surface["y"], surface["z"])
+                vision["palm_target"] = target
+                vision["offset_axis"] = "-base_link.x"
             result = self._already_at_target(start, target, tolerance)
             if result is not None and approach is not None:
-                clearance = approach.palm_clearance(start, rotation)
+                clearance = approach.palm_clearance(start)
                 if clearance < approach.min_clearance_m:
                     result = None
                 else:
                     result["palm_clearance_estimate_m"] = clearance
+                    result["wrist_target"] = result["wrist_reached"] = _xyz(pose)
             if result is None:
                 self._require_mpc_idle()
                 result = self._follow(channel, target, feedback[0], action_deadline - ACP_RESERVE_S,
                                       tolerance, self._speed, approach=approach)
             if approach is not None:
-                result["wrist_reached"] = result["reached"]
+                result["palm_reached"] = result["reached"]
             status = "completed"
         except MotionError as exc:
             result = _error(exc.code, str(exc))
@@ -922,9 +922,10 @@ class Plugin:
         non_target_names = FIXED_BODY_JOINTS + _arm_joint_names(other_side)
         joints = self._joint_feedback(names + non_target_names)
         stationary = {name: joints[name] for name in non_target_names}
-        start = _xyz(getattr(baseline, channel))
+        start_pose = getattr(baseline, channel)
+        start = _palm_position(start_pose) if approach else _xyz(start_pose)
         try:
-            chain = FlangeChain(side, joints)
+            chain = FlangeChain(side, joints, palm=approach is not None)
         except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
             raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
         self._check_reach(chain, target)
@@ -932,18 +933,20 @@ class Plugin:
         points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
                             speed=speed, chain=chain)
         if approach is not None:
-            position, rotation, _ = chain.forward(points[-1].joints)
-            if approach.palm_clearance(position, rotation) < approach.min_clearance_m:
-                raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm clearance is below the requested minimum")
+            position, _, _ = chain.forward(points[-1].joints)
+            if approach.palm_clearance(position) < approach.min_clearance_m or math.dist(position, target) > tolerance:
+                raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm position or standoff is outside tolerance")
         period = 1.0 / self._rate
         if time.monotonic() + len(points) * period > motion_deadline:
             raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
         current = self._feedback()
-        if current is None or math.dist(_xyz(getattr(current[0], channel)), start) > 0.005:
+        if current is None or math.dist(_xyz(getattr(current[0], channel)), _xyz(start_pose)) > 0.005:
             raise MotionError("NOT_READY", "Starting flange pose changed during preflight")
+        if approach and math.dist(_palm_position(getattr(current[0], channel)), start) > 0.005:
+            raise MotionError("NOT_READY", "Starting palm pose changed during preflight")
         tracking = {
             "frame_id": FRAME, "side": channel.removesuffix("_pose"),
-            "start_m": start, "target_m": target, "planned_points": len(points),
+            "start_m": _xyz(start_pose), "target_m": points[-1].position, "planned_points": len(points),
             "published_frames": 0, "last_published_m": None,
         }
         for point in points:
@@ -962,11 +965,11 @@ class Plugin:
             current, _, stamps = self._send(baseline, channel, names, stationary, final, tracking, deadline=deadline,
                                              deadline_code="TIMEOUT")
             pose = getattr(current, channel)
-            reached = _xyz(pose)
+            reached = _palm_position(pose) if approach else _xyz(pose)
             residual = math.dist(reached, target)
             within_target = residual <= tolerance
             if approach is not None:
-                clearance = approach.palm_clearance(reached, _quaternion_matrix(_xyzw(pose)))
+                clearance = approach.palm_clearance(reached)
                 within_target = within_target and clearance >= approach.min_clearance_m
             if stamps != last_stamp:
                 settled = settled + 1 if within_target else 0
@@ -976,11 +979,13 @@ class Plugin:
                               "residual_m": residual, "frame_id": FRAME}
                     if clearance is not None:
                         result["palm_clearance_estimate_m"] = clearance
+                        result["wrist_target"] = final.position
+                        result["wrist_reached"] = _xyz(pose)
                     return result
             self._cancel.wait(1.0 / self._rate)
         if approach is not None and clearance is not None and residual <= tolerance and clearance < approach.min_clearance_m:
             raise MotionError("IMAGE_CLEARANCE_NOT_REACHED", "Measured palm clearance is below the requested minimum",
-                              details={"wrist_reached": reached, "palm_clearance_estimate_m": clearance})
+                              details={"wrist_reached": _xyz(pose), "palm_clearance_estimate_m": clearance})
         raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")
 
     def _plan(self, channel, baseline, start, target, *, motion_deadline=None, speed=None,
@@ -1008,13 +1013,15 @@ class Plugin:
             retimed_points = []
             checked_points(chain, start, quaternion, points, self._rate, self._joint_speed, deadline,
                            joint_samples=samples, retimed_points=retimed_points,
-                           frame_budget=frame_budget, guard=self._guard, progress=progress)
+                           frame_budget=frame_budget, guard=self._guard, progress=progress,
+                           max_step=min(self._max_step, speed / self._rate))
             return [Waypoint(point, (), tuple(float(v) for v in values))
                     for point, values in zip(retimed_points, samples, strict=True)]
         except PlanningTimeout as exc:
             details = {
                 "frame_id": FRAME, "side": channel.removesuffix("_pose"),
                 **progress,
+                "planning_point": "palm" if chain.palm else "wrist",
                 "start_m": start, "target_m": target, "published_frames": 0,
                 "planning_elapsed_s": round(time.monotonic() - now, 3),
                 "start_orientation_xyzw": quaternion,
@@ -1233,8 +1240,10 @@ def _bounded_step(jacobian, residual, lower, upper):
 
 
 class FlangeChain:
-    def __init__(self, side, joints):
+    def __init__(self, side, joints, *, palm=False):
         self.side = side
+        self.palm = palm
+        self.tolerance = PALM_IK_TOLERANCE_M if palm else IK_POSITION_TOLERANCE_M
         self.chain = _flange_model(side)
         self.joints = dict(joints)
         self.names = tuple(name for name, _, _, _, limits in self.chain if limits is not None)
@@ -1244,19 +1253,31 @@ class FlangeChain:
         for name, _, _, axis, _ in self.chain:
             if axis is not None and not math.isfinite(self.joints[name]):
                 raise ValueError(f"Invalid feedback for {name}")
+        # The body is fixed for the whole plan. Compute its transform only once.
+        point, rotation = np.zeros(3), np.eye(3)
+        for index, (name, offset, origin_rotation, axis, limits) in enumerate(self.chain):
+            if limits is not None:
+                self._arm_chain = self.chain[index:]
+                break
+            point = point + rotation @ offset
+            rotation = rotation @ origin_rotation
+            if axis is not None:
+                rotation = rotation @ _rotation(axis, self.joints[name])
+        self._base_point, self._base_rotation = point, rotation
 
     def _kinematic_state(self, values):
-        angles = {**self.joints, **dict(zip(self.names, values))}
-        point, axes, origins = np.zeros(3), [], []
-        rotation = np.eye(3)
-        for name, offset, origin_rotation, axis, limits in self.chain:
+        point, rotation = self._base_point, self._base_rotation
+        axes, origins = [], []
+        angles = iter(values)
+        for name, offset, origin_rotation, axis, limits in self._arm_chain:
             point = point + rotation @ offset
             rotation = rotation @ origin_rotation
             if axis is not None:
                 if limits is not None:
                     axes.append(rotation @ axis)
                     origins.append(point)
-                rotation = rotation @ _rotation(axis, angles[name])
+                angle = next(angles) if limits is not None else self.joints[name]
+                rotation = rotation @ _rotation(axis, angle)
         return point, rotation, axes, origins
 
     def shoulder_and_radius(self):
@@ -1269,7 +1290,7 @@ class FlangeChain:
                 # The shoulder angle does not affect its origin. Sum the remaining
                 # offsets to bound the distance from the shoulder to the flange.
                 radius = sum(math.hypot(*link_offset) for _, link_offset, _, _, _ in self.chain[index + 1:])
-                return tuple(map(float, point)), radius
+                return tuple(map(float, point)), radius + (PALM_OFFSET_M if self.palm else 0.0)
             rotation = rotation @ origin_rotation
             if axis is not None:
                 rotation = rotation @ _rotation(axis, self.joints[name])
@@ -1277,6 +1298,9 @@ class FlangeChain:
 
     def forward(self, values):
         point, rotation, axes, origins = self._kinematic_state(values)
+        # The translational Jacobian must use the same point as the IK residual.
+        if self.palm:
+            point = point + PALM_OFFSET_M * rotation[:, 2]
         angular = np.asarray(axes)
         linear = np.cross(angular, point - np.asarray(origins))
         return point, rotation, np.vstack((linear.T, angular.T))
@@ -1304,6 +1328,8 @@ class FlangeChain:
         values = initial
         residual, jacobian = state(values)
         for _ in range(40):
+            if self.palm and np.linalg.norm(residual[:3]) <= self.tolerance:
+                return values
             step = _bounded_step(jacobian, residual, np.maximum(lower - values, -0.3),
                                  np.minimum(upper - values, 0.3))
             if np.linalg.norm(step, ord=np.inf) <= 1e-8:
@@ -1318,7 +1344,7 @@ class FlangeChain:
             else:
                 break
 
-        position_ok = np.linalg.norm(residual[:3]) <= IK_POSITION_TOLERANCE_M
+        position_ok = np.linalg.norm(residual[:3]) <= self.tolerance
         if position_ok:
             return values
         raise InvalidPath("Q5 flange IK did not converge within joint limits")
@@ -1326,7 +1352,7 @@ class FlangeChain:
 
 def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline, *,
                    joint_samples=None, diagnose=True, retimed_points=None,
-                   frame_budget=None, guard=None, progress=None):
+                   frame_budget=None, guard=None, progress=None, max_step=MAX_CARTESIAN_STEP_M):
     """Validate the path, optionally adding frames wherever the arm needs more time."""
     orientation = _quaternion_matrix(quaternion)
     point, rotation, _ = chain.forward(chain.initial)
@@ -1338,6 +1364,8 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
     step_budget = np.minimum(np.minimum(chain.velocity, joint_speed) / rate, 0.10)
     pending = deque(enumerate(points, 1))
     previous = start
+    previous_palm = start
+    previous_wrist = np.asarray(start) - PALM_OFFSET_M * orientation[:, 2] if chain.palm else start
     accepted = 0
     while pending:
         if frame_budget is not None and accepted + len(pending) > frame_budget:
@@ -1349,16 +1377,26 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
             progress.update(nominal_waypoint=index, nominal_waypoints=len(points),
                             solved_frames=accepted, subdivisions=accepted + 1 + len(pending) - len(points),
                             last_solved_m=previous, next_setpoint_m=target)
+        wrist = target
         try:
             new_values = chain.solve(target, values, deadline, max_delta=step_budget)
+            if chain.palm:
+                flange, rotation, _, _ = chain._kinematic_state(new_values)
+                wrist = tuple(map(float, flange))
+                palm = flange + PALM_OFFSET_M * rotation[:, 2]
+                if max(math.dist(previous_wrist, wrist), math.dist(previous_palm, palm)) > max_step + 1e-9:
+                    raise StepRateExceeded(f"Cartesian step exceeds the limit at waypoint {index}/{len(points)}")
+                previous_palm = palm
         except InvalidPath as exc:
             # Keep the same Cartesian segment and give its joints another frame.
             # Below the solver's position tolerance, subdivision adds no useful resolution.
-            if retimed_points is not None and math.dist(previous, target) > 2 * IK_POSITION_TOLERANCE_M:
+            if retimed_points is not None and math.dist(previous, target) > 2 * chain.tolerance:
                 midpoint = tuple((a + b) / 2 for a, b in zip(previous, target))
                 pending.appendleft((index, target))
                 pending.appendleft((index, midpoint))
                 continue
+            if isinstance(exc, StepRateExceeded):
+                raise
             if not diagnose:
                 raise UnsolvedWaypoint(index, len(points), values) from exc
             # A wider solve is diagnostic only. Its result is never published.
@@ -1373,9 +1411,11 @@ def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline
             raise StepRateExceeded(f"Waypoint {index}/{len(points)} needs more time under joint-speed limits") from exc
         values = new_values
         previous = target
+        previous_wrist = wrist
         accepted += 1
         if retimed_points is not None:
-            retimed_points.append(target)
+            # The controller and its tracking gate always consume flange positions.
+            retimed_points.append(wrist)
         if joint_samples is not None:
             joint_samples.append(values)
 
