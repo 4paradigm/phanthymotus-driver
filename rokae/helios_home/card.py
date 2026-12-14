@@ -630,7 +630,12 @@ class HomeCard:
         if not ca:
             print(f"[home] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
             return
-        url = os.environ.get("AGENT_CORE_URL", "https://phanthy-motus:15678").rstrip("/")
+        from .registration import agent_core_url
+        try:
+            url = agent_core_url()  # fail closed on http:// Core URL
+        except RuntimeError as exc:
+            print(f"[home] refusing ACP report for {action_id}: {exc}", flush=True)
+            return
         context = ssl.create_default_context(cafile=ca)
         payload = {"action_id": action_id, "status": status, "result": result,
                    "tool": "home", "ts": time.time()}

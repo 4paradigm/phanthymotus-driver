@@ -403,6 +403,36 @@ def test_registration_requires_ca():
         registration.start_registration(15753, {}, "rokae-helios-home-driver")
 
 
+def test_agent_core_url_rejects_plaintext(monkeypatch):
+    """Registration/ACP must never send pinned-CA traffic over plain http."""
+    from rokae.helios_home import registration
+    monkeypatch.delenv("AGENT_CORE_URL", raising=False)
+    assert registration.agent_core_url().startswith("https://")
+    for bad in ("http://phanthy-motus:15678", "HTTP://phanthy-motus:15678",
+                "ftp://phanthy-motus:15678", "phanthy-motus:15678", ""):
+        monkeypatch.setenv("AGENT_CORE_URL", bad)
+        with pytest.raises(RuntimeError, match="https://"):
+            registration.agent_core_url()
+    # A trailing slash is fine; malformed absolute URLs are not.
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678/")
+    assert registration.agent_core_url() == "https://phanthy-motus:15678"
+
+
+def test_deliver_refuses_http_core_url(monkeypatch):
+    """ACP completion must not fall back to plaintext when Core URL is http."""
+    from rokae.helios_home.card import HomeCard
+    import tempfile
+    from urllib.request import urlopen
+    called = []
+    monkeypatch.setattr("rokae.helios_home.card.urlopen",
+                        lambda *a, **k: called.append(a))
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", "/nonexistent/ca.pem")
+    monkeypatch.setenv("AGENT_CORE_URL", "http://phanthy-motus:15678")
+    plugin = HomeCard({"db_path": tempfile.mktemp()}, notify=None, charger=None)
+    plugin._deliver("act-1", "completed", {})  # must return without sending
+    assert called == []
+
+
 def test_relay_and_undock_rejected_while_go_home_active(home):
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})

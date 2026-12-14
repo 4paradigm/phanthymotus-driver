@@ -7,10 +7,29 @@ import threading
 import time
 import urllib.request
 
+DEFAULT_AGENT_CORE_URL = "https://phanthy-motus:15678"
+
+
+def agent_core_url():
+    """Return the Core base URL, refusing plaintext http.
+
+    Registration and ACP completions carry authenticated driver traffic and a
+    pinned CA is configured, so an http:// URL would silently send it in the
+    clear and make the SSLContext a no-op.  Fail closed instead.
+    """
+    url = os.environ.get("AGENT_CORE_URL", DEFAULT_AGENT_CORE_URL).rstrip("/")
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError(
+            "AGENT_CORE_URL must be an https:// URL (got "
+            f"{parsed.scheme or 'no-scheme'}://{parsed.netloc or 'no-host'})")
+    return url
+
 
 def start_registration(port, config, driver_id, ca_cert=None,
                        advertise_host="localhost"):
-    url = os.environ.get("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    url = agent_core_url()
     payload = json.dumps({
         "id": driver_id,
         "name": config.get("name", driver_id),
