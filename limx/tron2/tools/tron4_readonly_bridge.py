@@ -242,13 +242,18 @@ def select_camera_pair(
     timestamp pairing (index 1: capture_stamp_ns). Rejects stale capture
     timestamps (when in epoch clock domain) as well as stale/reused/out-of-tol frames.
     """
+    WALL_EPOCH_MIN_NS = 1_577_836_800_000_000_000  # 2020-01-01T00:00:00Z
+
     def _capture_fresh(cap_ns: int, recv_ns: int) -> bool:
         if cap_ns <= 0:
             return False
-        # When capture stamp is in the same epoch wall-clock domain as recv_ns,
-        # also ensure the capture timestamp itself is not stale (> max_age_ns old).
-        if abs(recv_ns - cap_ns) <= 60_000_000_000:
-            return -50_000_000 <= (now_ns - cap_ns) < max_age_ns
+        if cap_ns >= WALL_EPOCH_MIN_NS:
+            # Wall-clock epoch capture timestamp: strictly enforce freshness (never pass >60s old frames).
+            return (
+                -1_000_000_000 <= (recv_ns - cap_ns) <= max_age_ns
+                and -1_000_000_000 <= (now_ns - cap_ns) <= max_age_ns
+            )
+        # Non-wall-clock monotonic/hardware sensor clock domain: receive freshness is already bounded.
         return True
 
     fresh_depths = [

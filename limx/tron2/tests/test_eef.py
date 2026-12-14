@@ -792,6 +792,11 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
             await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'left', 'dx_m': 0.01})
         self.assertEqual(blocked_ctx.exception.code, 'eef_busy')
         self.assertFalse(blocked_ctx.exception.motion_sent)
+        # I1 regression: cancel() while blocked_requires_operator_check must report blocked state, not ready.
+        cancel_blocked = await adapter.execute_tool('eef', {'action': 'cancel'})
+        self.assertEqual(cancel_blocked['state'], 'blocked_requires_operator_check')
+        self.assertFalse(cancel_blocked['cancelled'])
+        self.assertFalse(cancel_blocked['motion_sent'])
 
     async def test_pure_pose_cancel_during_settle_reports_cancelled_not_completed(self):
         """B2/I1 regression: cancelling a pure-pose move during _wait_pose_settled reports cancelled."""

@@ -892,14 +892,16 @@ class PackagingTests(unittest.TestCase):
                     }
         self.assertEqual(set(dynamic_sites), {'_move_pose_request', '_gripper_request'})
         self.assertEqual(dynamic_sites['_move_pose_request'], {'request_get_move_pose', 'request_movep'})
-        gripper_caller_titles = {
-            n.value for fn in ast.walk(source)
-            if isinstance(fn, ast.AsyncFunctionDef) and fn.name in ('read_gripper', 'send_gripper')
-            for n in ast.walk(fn)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-            and n.value.startswith('request_') and len(n.value) > len('request_')
-        }
-        self.assertEqual(gripper_caller_titles, {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
+        self.assertEqual(dynamic_sites['_gripper_request'], {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
+        # Verify EVERY caller of _gripper_request in vendor.py passes only whitelisted literal titles.
+        gripper_call_titles = set()
+        for fn in (n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef)):
+            for call in (c for c in ast.walk(fn) if isinstance(c, ast.Call)
+                         and isinstance(c.func, ast.Attribute) and c.func.attr == '_gripper_request'):
+                self.assertGreaterEqual(len(call.args), 1)
+                self.assertIsInstance(call.args[0], ast.Constant)
+                gripper_call_titles.add(call.args[0].value)
+        self.assertEqual(gripper_call_titles, {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):

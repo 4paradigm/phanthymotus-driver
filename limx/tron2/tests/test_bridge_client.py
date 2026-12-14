@@ -276,6 +276,42 @@ class BridgeClientTests(unittest.TestCase):
             select_camera_pair([d_fresh], [r_stale], last_sent_depth_seq=9, last_sent_rgb_seq=19, now_ns=now_ns)
         )
 
+        # 5. B5 regression: 61s-old wall-clock capture timestamp MUST be rejected (never treated as fresh).
+        d_old_cap = (12, now_ns - 61_000_000_000, now_ns - 2_000_000, 640, 480, b'd_old')
+        r_old_cap = (23, now_ns - 61_000_000_000, now_ns - 2_000_000, 640, 480, b'r_old')
+        self.assertIsNone(
+            select_camera_pair([d_old_cap], [r_old_cap], last_sent_depth_seq=11, last_sent_rgb_seq=22, now_ns=now_ns)
+        )
+
+    def test_concurrent_status_and_release_no_deadlock(self):
+        """I5 regression: concurrent status() + acquire/release/disconnect never deadlocks on lock order."""
+        srv = _FakeBridgeServer()
+        client = Tron4BridgeClient('127.0.0.1', srv.port, reconnect_delay_s=0.02, connect_timeout_s=0.5)
+        stop = threading.Event()
+        errors = []
+
+        def _poll_status():
+            try:
+                while not stop.is_set():
+                    client.status()
+            except Exception as exc:
+                errors.append(exc)
+
+        poller = threading.Thread(target=_poll_status, daemon=True)
+        poller.start()
+        try:
+            for i in range(15):
+                client.acquire(f'c{i}', need_stream=(i % 2 == 0))
+                time.sleep(0.01)
+                client.release(f'c{i}')
+        finally:
+            stop.set()
+            poller.join(timeout=2.0)
+            client.close()
+            srv.close()
+        self.assertFalse(poller.is_alive(), 'status() poller deadlocked')
+        self.assertEqual(errors, [])
+
 
 if __name__ == '__main__':
     unittest.main()

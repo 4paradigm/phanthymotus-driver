@@ -569,9 +569,19 @@ class EefController:
         done_event = self._done_event
         active = self.active
         task = self.task
+        if active is not None and active.get('state') == 'blocked_requires_operator_check':
+            return {
+                'state': 'blocked_requires_operator_check',
+                'cancelled': False,
+                'action_id': active.get('action_id'),
+                'motion_sent': False,
+                'message': 'EEF 运动状态未确认（blocked_requires_operator_check），请人工确认安全状态',
+                'last': self.last,
+            }
         if cancel_event is None or active is None:
             return {
-                'state': 'ready' if self.reader.connected else 'offline',
+                'state': active.get('state', 'running') if active is not None else (
+                    'ready' if self.reader.connected else 'offline'),
                 'cancelled': False,
                 'motion_sent': False,
                 'message': '当前没有正在执行的 EEF 运动',

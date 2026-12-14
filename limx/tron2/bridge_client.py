@@ -440,6 +440,10 @@ class Tron4BridgeClient:
         return round((len(recent) - 1) / span, 1)
 
     def status(self) -> Dict[str, Any]:
+        # Enforce global lock order: snapshot lifecycle state BEFORE acquiring _data_lock
+        # (never acquire _lifecycle_lock inside _data_lock).
+        ref_count = self.ref_count
+        mode = self._desired_mode()
         now = time.monotonic()
         with self._data_lock:
             tel_hz = self._calc_hz(self._telemetry_times, now)
@@ -468,8 +472,8 @@ class Tron4BridgeClient:
                 'enabled': self.enabled,
                 'endpoint': f'{self.host}:{self.port}',
                 'connected': self._connected,
-                'ref_count': self.ref_count,
-                'mode': self._desired_mode(),
+                'ref_count': ref_count,
+                'mode': mode,
                 'last_error': self._last_error,
                 'telemetry_hz': tel_hz,
                 'telemetry_age_s': tel_age,
