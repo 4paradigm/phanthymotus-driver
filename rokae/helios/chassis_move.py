@@ -8,8 +8,9 @@ stop latch and resting-code hand-over are those of HeliosRelativeMove (relative_
 
 Endpoint correction: the worker zeroes the speed once measured progress (laser localization
 first, odometry as fallback) plus the predicted coast reaches the nominal endpoint, or when the
-time limit runs out. Each settled move returns a measured deceleration, which refines the coast
-prediction for the next move on the same axis (linear or angular).
+time limit runs out. The coast is predicted from a response delay and a braking deceleration per
+axis (linear, angular); each settled move returns both as measured, which refines the prediction
+for the next move on the same axis.
 """
 
 from __future__ import annotations
@@ -34,9 +35,10 @@ HARD_MAX_ANGULAR_DEG_S = 180.0
 OVERHEAD_S = 40.0
 EXTENSION_MAX_S = 5.0
 MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - EXTENSION_MAX_S - 10.0
-# Calibration: exponential average of measured decelerations, bounded to plausible values.
+# Calibration: exponential average of the measured delay and deceleration, bounded to plausible values.
 LEARN_RATE = 0.5
 DECEL_BOUNDS = {"linear": (0.1, 3.0), "angular": (5.0, 360.0)}
+DELAY_BOUNDS = (0.0, 1.5)
 
 
 def acp_notify(action_id, status, result):
@@ -49,6 +51,14 @@ def _number(args, name):
         return 0.0
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _delay(config, key, default):
+    value = config.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or not DELAY_BOUNDS[0] <= value <= DELAY_BOUNDS[1]:
+        raise ValueError(f"{key} must be between {DELAY_BOUNDS[0]:g} and {DELAY_BOUNDS[1]:g} s")
     return float(value)
 
 
@@ -74,9 +84,11 @@ class HeliosChassisMove(HeliosRelativeMove):
         self._enabled = _flag("HELIOS_CHASSIS_MOTION_ENABLED", config, "chassis_motion_enabled")
         self._allow_lateral = _flag("HELIOS_CHASSIS_ALLOW_LATERAL", config, "chassis_allow_lateral")
         self._learn = bool(config.get("chassis_decel_learning", True))
-        self._decel = {"linear": _positive(config, "chassis_linear_decel_m_s2", 0.5),
-                       "angular": _positive(config, "chassis_angular_decel_deg_s2", 30.0)}
-        self._decel_default = dict(self._decel)
+        self._decel = {"linear": _positive(config, "chassis_linear_decel_m_s2", 0.8),
+                       "angular": _positive(config, "chassis_angular_decel_deg_s2", 150.0)}
+        self._delay = {"linear": _delay(config, "chassis_linear_delay_s", 0.4),
+                       "angular": _delay(config, "chassis_angular_delay_s", 0.3)}
+        self._decel_default, self._delay_default = dict(self._decel), dict(self._delay)
         self._decel_samples = {"linear": 0, "angular": 0}
         self._active = None
         self._last_move = None
@@ -136,7 +148,7 @@ class HeliosChassisMove(HeliosRelativeMove):
         if not self._enabled:
             raise RuntimeError("chassis movement is disabled (chassis_motion_enabled / HELIOS_CHASSIS_MOTION_ENABLED)")
         vx, vy, vyaw, duration = self._validate(args)
-        decel = dict(self._decel)
+        decel = {**self._decel, "delay": dict(self._delay)}
         timeout = OVERHEAD_S + duration + EXTENSION_MAX_S
         target = {"forward_m": round(vx * duration, 6), "left_m": round(vy * duration, 6),
                   "yaw_deg": round(vyaw * duration, 6)}
@@ -169,22 +181,29 @@ class HeliosChassisMove(HeliosRelativeMove):
 
     def _launch(self, vx, vy, vyaw, timeout, action_id=None, duration=0.0, decel=None):
         """Called under _lock. No action id means a stop-only recovery worker."""
-        decel = decel or self._decel
-        extra = [str(vx), str(vy), str(vyaw), str(duration), str(decel["linear"]), str(decel["angular"])]
+        decel = decel or {**self._decel, "delay": dict(self._delay)}
+        extra = [str(vx), str(vy), str(vyaw), str(duration), str(decel["linear"]), str(decel["angular"]),
+                 str(decel["delay"]["linear"]), str(decel["delay"]["angular"])]
         return self._spawn(Path(__file__).with_name("base_drive_worker.py"), extra, timeout, action_id)
 
     # ── results and calibration ──────────────────────────────────────────
     def _complete(self, action_id, status, result):
         if action_id.startswith("helios_move_"):
-            sample = result.get("decel_sample") if isinstance(result, dict) else None
+            sample = result.get("coast_sample") if isinstance(result, dict) else None
             with self._info_lock:
                 if self._learn and status == "completed" and isinstance(sample, dict) \
                         and sample.get("axis") in self._decel:
-                    axis, value = sample["axis"], sample.get("value")
-                    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+                    axis, decel, delay = sample["axis"], sample.get("decel"), sample.get("delay_s")
+                    valid = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                                for v in (decel, delay))
+                    if valid and decel > 0:
                         low, high = DECEL_BOUNDS[axis]
-                        value = min(high, max(low, float(value)))
-                        self._decel[axis] = round(self._decel[axis] + LEARN_RATE * (value - self._decel[axis]), 4)
+                        decel = min(high, max(low, float(decel)))
+                        delay = min(DELAY_BOUNDS[1], max(DELAY_BOUNDS[0], float(delay)))
+                        # The first measurement replaces the configured guess outright.
+                        rate = LEARN_RATE if self._decel_samples[axis] else 1.0
+                        self._decel[axis] = round(self._decel[axis] + rate * (decel - self._decel[axis]), 4)
+                        self._delay[axis] = round(self._delay[axis] + rate * (delay - self._delay[axis]), 4)
                         self._decel_samples[axis] += 1
                 active = self._active if self._active and self._active["action_id"] == action_id else {}
                 self._active = None
@@ -198,6 +217,9 @@ class HeliosChassisMove(HeliosRelativeMove):
             decel = {"linear_m_s2": self._decel["linear"], "angular_deg_s2": self._decel["angular"],
                      "default_linear_m_s2": self._decel_default["linear"],
                      "default_angular_deg_s2": self._decel_default["angular"],
+                     "linear_delay_s": self._delay["linear"], "angular_delay_s": self._delay["angular"],
+                     "default_linear_delay_s": self._delay_default["linear"],
+                     "default_angular_delay_s": self._delay_default["angular"],
                      "samples": dict(self._decel_samples), "learning": self._learn}
         busy = self.busy()
         return {"state": "moving" if busy else "ready",

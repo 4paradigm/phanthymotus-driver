@@ -100,6 +100,7 @@ class Feedback:
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.jump_m, self.jump_rad = JUMP_M, JUMP_RAD  # base_drive widens these for fast moves
         self.lock = threading.Lock()
         self.poses = {}      # source -> current usable pose
         self.last = {}       # source -> last accepted pose, the jump reference
@@ -125,7 +126,7 @@ class Feedback:
                 return
             if old:
                 step = math.remainder(theta - old[2], math.tau)
-                if math.hypot(x - old[0], y - old[1]) > JUMP_M or abs(step) > JUMP_RAD:
+                if math.hypot(x - old[0], y - old[1]) > self.jump_m or abs(step) > self.jump_rad:
                     self.jumped.add(source)
                     self.poses.pop(source, None)
                     return

@@ -22,11 +22,13 @@ ENABLED = {"chassis_motion_enabled": True, "chassis_allow_lateral": True}
 
 
 class Sim:
-    """Chassis with a first-order speed lag (which also sets its coast), a wake delay and an
-    optional speed cap. Odometry at 50 Hz may under-read turns; localization at 10 Hz is true."""
+    """Chassis with a first-order speed lag (which also sets its coast) or ramps at accel/decel
+    ((linear, angular) or one value for both), a command response delay, a wake delay and an
+    optional speed cap. Odometry at 40 Hz may under-read turns; localization at 10 Hz is true but
+    arrives loc_latency_s late, stamped with the time it was taken (both sources share a clock)."""
 
     def __init__(self, lag_s=0.3, wake_s=0.0, cap=None, odom_yaw_scale=1.0, localization=True, yaw=0.4,
-                 accel=None):
+                 accel=None, decel=None, delay_s=0.0, loc_latency_s=0.0):
         self.now = 0.0
         self.x, self.y, self.yaw = 1.0, -2.0, yaw
         self.odom = [0.0, 0.0, 0.0]
@@ -34,6 +36,10 @@ class Sim:
         self.command = (0.0, 0.0, 0.0)
         self.lag_s, self.wake_s, self.cap, self.scale = lag_s, wake_s, cap, odom_yaw_scale
         self.accel = accel  # if set, speed ramps at this rate instead of the first-order lag
+        self.decel = decel if decel is not None else accel
+        self.delay_s, self.loc_latency_s = delay_s, loc_latency_s
+        self.history = []   # (time, x, y, yaw) for the delayed localization
+        self.next_odom = 0.0
         self.localization, self.loc_off_at = localization, None
         self.first_command = None
         self.feedback = shared.Feedback(clock=lambda: self.now)
@@ -44,14 +50,19 @@ class Sim:
         self.publish()
 
     def publish(self):
-        self.stamp += 1
-        self.feedback.on_odom(SimpleNamespace(x=self.odom[0], y=self.odom[1],
-                                              theta=math.remainder(self.odom[2], math.tau), timestamp_ns=self.stamp))
+        self.stamp = round(self.now * 1e9) + 1
+        if self.now >= self.next_odom - 1e-9:
+            self.next_odom = self.now + 0.025
+            self.feedback.on_odom(SimpleNamespace(x=self.odom[0], y=self.odom[1],
+                                                  theta=math.remainder(self.odom[2], math.tau), timestamp_ns=self.stamp))
         loc_on = self.localization and (self.loc_off_at is None or self.now < self.loc_off_at)
         if loc_on and self.now >= self.next_loc - 1e-9:
             self.next_loc = self.now + 0.1
-            self.feedback.on_loc(SimpleNamespace(x=self.x, y=self.y, theta=math.remainder(self.yaw, math.tau),
-                                                 timestamp_ns=self.stamp, status=0, confidence=1.0))
+            taken = self.now - self.loc_latency_s
+            t, x, y, yaw = next((h for h in reversed(self.history) if h[0] <= taken + 1e-9),
+                                (self.now, self.x, self.y, self.yaw))
+            self.feedback.on_loc(SimpleNamespace(x=x, y=y, theta=math.remainder(yaw, math.tau),
+                                                 timestamp_ns=round(t * 1e9) + 1, status=0, confidence=1.0))
 
     def send(self, vx, vy, wz):
         if self.first_command is None and any((vx, vy, wz)):
@@ -64,13 +75,22 @@ class Sim:
         steps = max(1, round(dt / 0.005))
         for _ in range(steps):
             h = dt / steps
-            awake = self.first_command is not None and self.now - self.first_command >= self.wake_s
-            command = list(self.command) if awake else [0.0, 0.0, 0.0]
+            awake = self.first_command is not None and self.now - self.first_command >= self.wake_s + self.delay_s
+            command = [0.0, 0.0, 0.0]
+            if awake:
+                command = list(next((c[1:] for c in reversed(self.sent) if c[0] <= self.now - self.delay_s + 1e-9),
+                                    (0.0, 0.0, 0.0)))
             if self.cap:
                 command[:2] = [max(-self.cap, min(self.cap, c)) for c in command[:2]]
             if self.accel:
-                step = self.accel * h
-                self.v = [v + max(-step, min(step, c - v)) for v, c in zip(self.v, command)]
+                up = self.accel if isinstance(self.accel, tuple) else (self.accel, self.accel)
+                down = self.decel if isinstance(self.decel, tuple) else (self.decel, self.decel)
+                new = []
+                for i, (v, c) in enumerate(zip(self.v, command)):
+                    braking = abs(c) < abs(v) or c * v < 0
+                    step = (down if braking else up)[i // 2] * h
+                    new.append(v + max(-step, min(step, c - v)))
+                self.v = new
             else:
                 alpha = min(1.0, h / self.lag_s)
                 self.v = [v + alpha * (c - v) for v, c in zip(self.v, command)]
@@ -79,16 +99,19 @@ class Sim:
             ox, oy = shared.rotate(self.v[0] * h, self.v[1] * h, self.odom[2])
             self.odom = [self.odom[0] + ox, self.odom[1] + oy, self.odom[2] + self.v[2] * h * self.scale]
             self.now += h
+            self.history.append((self.now, self.x, self.y, self.yaw))
+            if len(self.history) > 400:
+                del self.history[:100]
         self.publish()
 
     def moved(self):
         x, y, yaw = bd.relative(self.start, (self.x, self.y, self.yaw))
         return x, y, math.degrees(yaw)
 
-    def run(self, vx=0.0, vy=0.0, vyaw=0.0, duration=1.0, lin=0.5, ang=30.0,
+    def run(self, vx=0.0, vy=0.0, vyaw=0.0, duration=1.0, lin=0.5, ang=30.0, lin_delay=0.0, ang_delay=0.0,
             blocked=lambda waking=False: None, stop=None):
         loop = bd.OpenLoop(self.feedback, self.send, blocked, stop or threading.Event(), vx, vy, vyaw,
-                           duration, lin, ang, clock=lambda: self.now, sleep=self.sleep)
+                           duration, lin, ang, lin_delay, ang_delay, clock=lambda: self.now, sleep=self.sleep)
         return loop.run(self.now + 1000)
 
 
@@ -116,16 +139,78 @@ def test_straight_moves_stop_at_the_nominal_endpoint_with_a_calibrated_decelerat
     assert math.hypot(result["moved"]["forward_m"] - sim_target[0], result["moved"]["left_m"] - sim_target[1]) < 0.03
 
 
-def test_a_wrong_deceleration_is_learned_from_the_measured_coast():
-    lag = 0.3
-    sim = Sim(lag_s=lag)
-    status, first = sim.run(vx=0.5, duration=2, lin=2.0)   # predicts far too little coast
-    assert status == "completed" and first["moved"]["forward_m"] > 1.05  # overshoots
-    sample = first["decel_sample"]
-    assert sample["axis"] == "linear" and sample["value"] == pytest.approx(0.5 / (2 * lag), rel=0.35)
-    sim = Sim(lag_s=lag)
-    _, second = sim.run(vx=0.5, duration=2, lin=sample["value"])
-    assert abs(second["moved"]["forward_m"] - 1.0) < 0.03
+# Robot-like chassis: ramps up slowly, brakes harder, answers the command late, and localization
+# arrives late (stamped when taken).
+ROBOT = dict(accel=(0.4, math.radians(60)), decel=(0.6, math.radians(150)), delay_s=0.25, loc_latency_s=0.15,
+             odom_yaw_scale=0.9, yaw=0.3)
+
+
+def test_a_wrong_coast_model_is_learned_from_the_measured_coast():
+    """On the robot 1 m/s for 1 s travelled 1.17 m with the old prediction."""
+    sim = Sim(**ROBOT)
+    status, first = sim.run(vx=1.0, duration=1, lin=2.0, lin_delay=0.0)  # predicts far too little coast
+    assert status == "completed" and first["moved"]["forward_m"] > 1.1  # overshoots
+    sample = first["coast_sample"]
+    assert sample["axis"] == "linear" and sample["decel_from"] == "trace"
+    assert sample["decel"] == pytest.approx(0.6, rel=0.1) and sample["delay_s"] == pytest.approx(0.25, abs=0.05)
+    for vx, duration in ((1.0, 1), (-1.0, 1), (0.5, 2), (0.2, 5)):
+        sim = Sim(**ROBOT)
+        _, again = sim.run(vx=vx, duration=duration, lin=sample["decel"], lin_delay=sample["delay_s"])
+        assert abs(sim.moved()[0] - vx * duration) < 0.02, (vx, again)
+
+
+def test_fast_short_turns_are_accurate_once_calibrated():
+    """On the robot 90°/s for 1 s ended 79-95° and 180°/s 174-186° with the old prediction."""
+    sim = Sim(**ROBOT)
+    _, first = sim.run(vyaw=90, duration=1, ang=150.0, ang_delay=0.3)
+    sample = first["coast_sample"]
+    assert sample["axis"] == "angular" and sample["decel"] == pytest.approx(150, rel=0.1)
+    for vyaw, duration in ((90, 1), (-90, 1), (180, 1), (30, 3), (10, 9)):
+        sim = Sim(**ROBOT)
+        _, result = sim.run(vyaw=vyaw, duration=duration, ang=sample["decel"], ang_delay=sample["delay_s"])
+        assert result["pose_source"] == "localization", result
+        assert abs(sim.moved()[2] - vyaw * duration) < 3, (vyaw, result)
+
+
+def test_late_localization_is_joined_to_odometry_by_stamp():
+    sim = Sim(**ROBOT)
+    _, result = sim.run(vx=1.0, duration=1, lin=0.6, lin_delay=0.25)
+    assert result["speed_source"] == "odometry" and result["alignment"] == "stamp"
+    assert result["localization_lag_s"] == pytest.approx(0.15, abs=0.03)
+    assert abs(sim.moved()[0] - 1.0) < 0.02
+
+
+def test_odometry_is_scaled_to_localization_on_turns():
+    sim = Sim(**ROBOT)
+    _, result = sim.run(vyaw=30, duration=3, ang=150.0, ang_delay=0.25)
+    assert result["odometry_scale"] == pytest.approx(1 / 0.9, rel=0.02)
+
+
+def test_fast_moves_widen_the_pose_jump_limit_only_for_themselves():
+    sim = Sim(**ROBOT)
+    sim.run(vyaw=180, duration=1, ang=150.0, ang_delay=0.25)
+    assert sim.feedback.jump_rad > math.radians(60)
+    assert shared.Feedback().jump_rad == shared.JUMP_RAD and shared.Feedback().jump_m == shared.JUMP_M
+
+
+def test_odometry_speed_and_acceleration_come_from_a_quadratic_fit():
+    feedback = shared.Feedback(clock=lambda: now)
+    track = bd.OdometryTrack(feedback, lambda d: d[0])
+    for i in range(13):
+        now = i * 0.025
+        feedback.on_odom(SimpleNamespace(x=0.2 * now + 0.5 * 0.4 * now * now, y=0.0, theta=0.0, timestamp_ns=i + 1))
+        track.update()
+    speed, accel = track.speed()
+    assert speed == pytest.approx(0.2 + 0.4 * 0.3, abs=1e-6) and accel == pytest.approx(0.4, abs=1e-6)
+
+
+def test_coast_distance_covers_delay_ramp_and_braking():
+    assert bd.coast_distance(1.0, 0.0, 0.5) == pytest.approx(1.0)
+    assert bd.coast_distance(1.0, 0.2, 0.5) == pytest.approx(0.2 + 1.0)
+    # Still accelerating at 0.5 m/s²: 0.6 m/s after the delay, capped by the command.
+    assert bd.coast_distance(0.5, 0.2, 1.0, (0.5, 2.0)) == pytest.approx(0.2 * 1.1 / 2 + 0.36 / 2)
+    assert bd.coast_distance(0.5, 0.2, 1.0, (0.5, 0.55)) == pytest.approx(0.2 * 1.05 / 2 + 0.55 ** 2 / 2)
+    assert bd.coast_distance(0.0, 0.2, 1.0) == 0.0
 
 
 def test_turns_use_localization_where_odometry_under_reads_rotation():
@@ -262,7 +347,7 @@ class FakeProc:
 def completed(sample=None):
     result = {"stop_reason": "target_reached", "stop_confirmed": True}
     if sample:
-        result["decel_sample"] = sample
+        result["coast_sample"] = sample
     return json.dumps({"status": "completed", "result": result})
 
 
@@ -271,9 +356,9 @@ def card(config=ENABLED, replies=()):
     replies = list(replies)
 
     def popen(argv, **kwargs):
-        assert kwargs["pass_fds"] == (int(argv[12]),)
+        assert kwargs["pass_fds"] == (int(argv[14]),)
         calls.append(argv)
-        procs.append(FakeProc(replies.pop(0) if replies else completed(), int(argv[12])))
+        procs.append(FakeProc(replies.pop(0) if replies else completed(), int(argv[14])))
         return procs[-1]
 
     move = HeliosChassisMove(dict(config), popen=popen, notify=lambda *a: notified.append(a))
@@ -335,7 +420,9 @@ def test_lateral_needs_its_own_opt_in(monkeypatch):
 
 
 @pytest.mark.parametrize("key,value", [("chassis_max_linear_m_s", 4), ("chassis_max_angular_deg_s", 0),
-                                       ("chassis_linear_decel_m_s2", -1), ("chassis_angular_decel_deg_s2", "x")])
+                                       ("chassis_linear_decel_m_s2", -1), ("chassis_angular_decel_deg_s2", "x"),
+                                       ("chassis_linear_delay_s", -0.1), ("chassis_angular_delay_s", 2),
+                                       ("chassis_linear_delay_s", True)])
 def test_rejects_invalid_configuration(key, value):
     with pytest.raises(ValueError):
         HeliosChassisMove({key: value})
@@ -346,7 +433,7 @@ def test_move_runs_the_worker_with_the_current_deceleration_and_completes():
     reply = move.dispatch("move", {"vx": 0.5, "vyaw": 10, "duration_s": 2})
     assert reply["state"] == "running" and reply["expected_duration_s"] == pytest.approx(2 + 45 + 10)
     argv = calls[0]
-    assert argv[2].endswith("base_drive_worker.py") and argv[5:11] == ["0.5", "0.0", "10.0", "2.0", "0.5", "30.0"]
+    assert argv[2].endswith("base_drive_worker.py") and argv[5:13] == ["0.5", "0.0", "10.0", "2.0", "0.8", "150.0", "0.4", "0.3"]
     assert move.dispatch("move", {"vx": 0.1, "duration_s": 1}).get("error")  # one move at a time
     procs[0].done.set()
     assert wait_for(lambda: notified)
@@ -354,22 +441,26 @@ def test_move_runs_the_worker_with_the_current_deceleration_and_completes():
     assert move.dispatch("info", {})["last_move"]["vx"] == 0.5
 
 
-def test_completed_moves_refine_the_deceleration_per_axis():
+def test_completed_moves_refine_the_coast_model_per_axis():
     move, calls, procs, notified = card(replies=[
-        completed({"axis": "linear", "value": 0.9}),
-        completed({"axis": "angular", "value": 1000}),  # bounded to 360
+        completed({"axis": "linear", "decel": 0.9, "delay_s": 0.2}),  # first sample replaces the guess
+        completed({"axis": "angular", "decel": 1000, "delay_s": 5}),  # bounded to 360°/s², 1.5 s
         json.dumps({"status": "error", "result": {"stop_reason": "chassis_exception", "stop_confirmed": True,
-                                                  "decel_sample": {"axis": "linear", "value": 5}}}),
+                                                  "coast_sample": {"axis": "linear", "decel": 5, "delay_s": 0}}}),
+        completed({"axis": "linear", "decel": 0.5, "delay_s": 0.4}),  # then averaged
+        completed({"axis": "linear", "decel": True, "delay_s": 0.4}),  # malformed: ignored
     ])
-    for i in range(3):
+    for i in range(5):
         move.dispatch("move", {"vx": 0.5, "duration_s": 2})
         procs[i].done.set()
         assert wait_for(lambda: len(notified) == i + 1)
     decel = move.dispatch("info", {})["deceleration"]
-    assert decel["linear_m_s2"] == pytest.approx(0.7) and decel["angular_deg_s2"] == pytest.approx(195)
-    assert decel["samples"] == {"linear": 1, "angular": 1}  # the failed move taught nothing
+    assert decel["linear_m_s2"] == pytest.approx(0.7) and decel["linear_delay_s"] == pytest.approx(0.3)
+    assert decel["angular_deg_s2"] == pytest.approx(360) and decel["angular_delay_s"] == pytest.approx(1.5)
+    assert decel["default_linear_m_s2"] == 0.8 and decel["default_angular_delay_s"] == 0.3
+    assert decel["samples"] == {"linear": 2, "angular": 1}  # the failed move taught nothing
     move.dispatch("move", {"vx": 0.5, "duration_s": 2})
-    assert calls[-1][9:11] == ["0.7", "195.0"]
+    assert calls[-1][9:13] == ["0.7", "360.0", "0.3", "1.5"]
 
 
 def test_learning_can_be_turned_off():
@@ -378,7 +469,7 @@ def test_learning_can_be_turned_off():
     move.dispatch("move", {"vx": 0.5, "duration_s": 2})
     procs[0].done.set()
     assert wait_for(lambda: notified)
-    assert move.dispatch("info", {})["deceleration"]["linear_m_s2"] == 0.5
+    assert move.dispatch("info", {})["deceleration"]["linear_m_s2"] == 0.8
 
 
 def test_stop_move_confirms_through_the_worker():
@@ -478,7 +569,7 @@ def test_worker_process_reaches_the_endpoint_and_reports_on_the_pipe(tmp_path):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
         [sys.executable, "-P", str(DRIVER / "base_drive_worker.py"), "127.0.0.1", "9003",
-         "0.2", "0", "0", "1", "100", "30", "30", str(write_fd)],
+         "0.2", "0", "0", "1", "100", "30", "0", "0", "30", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
     with os.fdopen(read_fd) as results:
