@@ -283,19 +283,21 @@ def load_main():
 
 
 class TestMainWiring(unittest.TestCase):
-    def build(self, sport=None, remote=None, nav=False):
+    def build(self, sport=None, remote=None, nav=False, *, with_state=True, **cfg):
         main, bundle, stubs = load_main()
         loco_state = types.SimpleNamespace(PREFIX="loco_state", _node=mock.Mock())
         loco_state._node.get_sport_mode.return_value = sport
         loco = types.SimpleNamespace(PREFIX="loco", _continuous_move_stop=None)
         state = types.SimpleNamespace(PREFIX="state", _node=types.SimpleNamespace(last_remote=remote))
         spatial = types.SimpleNamespace(PREFIX="spatial", _nav_executing=nav)
-        bundle._plugins = [loco_state, loco, state, spatial]
+        bundle._plugins = [loco_state, loco, spatial]
+        if with_state:
+            bundle._plugins.append(state)
         nodes = []
         executor = types.SimpleNamespace(add_node=nodes.append, remove_node=nodes.remove,
                                          get_nodes=lambda: list(nodes))
         with mock.patch.dict(sys.modules, stubs):
-            plugin = bundle._load_relative_move({"enabled": True}, "ns", executor)
+            plugin = bundle._load_relative_move({"enabled": True, **cfg}, "ns", executor)
         return plugin, loco, nodes
 
     def sport(self, mode=1, progress=0., age=0.):
@@ -303,25 +305,54 @@ class TestMainWiring(unittest.TestCase):
                 "ts": time.monotonic() - age}
 
     def test_admission_modes_progress_age_and_remote(self):
-        # sport() must be called fresh inside each iteration, not at list-build time,
-        # so the ts stays within the 1-second admission window even on slow machines.
-        def S(mode=1, progress=0., age=0.):
-            return self.sport(mode, progress, age)
-        cases = [
-            (lambda: S(),         None,                                              True),
-            (lambda: S(mode=3),   None,                                              True),
-            (lambda: S(mode=7),   None,                                              False),
-            (lambda: S(progress=1.), None,                                           False),
-            (lambda: S(age=2.),   None,                                              False),
-            (lambda: None,        None,                                              False),
-            (lambda: S(), {"available": True, "fresh": True,  "active": True},      False),
-            (lambda: S(), {"available": True, "fresh": False, "active": False},     False),
-            (lambda: S(), {"available": True, "fresh": True,  "active": False},     True),
-        ]
-        for sport_fn, remote, expected in cases:
-            sport = sport_fn()
-            plugin = self.build(sport, remote)[0]
-            self.assertIs(plugin.admission()["admitted"], expected, (sport, remote))
+        idle = dict(available=True, fresh=True, active=False)
+        for fields, expected in [({}, True), ({"mode": 3}, False), ({"progress": 1.}, False),
+                                 ({"age": 2.}, False), (None, False)]:
+            sport = self.sport(**fields) if fields is not None else None
+            plugin = self.build(sport, idle, allowed_modes=[1])[0]
+            self.assertIs(plugin.admission()["admitted"], expected, fields)
+
+    def test_remote_must_be_present_fresh_and_explicitly_idle(self):
+        idle = dict(available=True, fresh=True, active=False)
+        for with_state, remote in [(False, idle), (True, None), (True, dict(idle, available=False)),
+                                   (True, dict(idle, fresh=False)), (True, dict(idle, active=True)),
+                                   (True, {"available": True, "fresh": True})]:
+            with self.subTest(with_state=with_state, remote=remote):
+                plugin = self.build(self.sport(), remote, with_state=with_state, allowed_modes=[1])[0]
+                plugin.loco.feedback.update_odom({"position": [0, 0], "velocity": [0, 0],
+                                                  "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
+                result = plugin.dispatch("move", {"x": .5})
+                self.assertTrue(result["locomotion_admission"]["remote_controller_blocked"])
+                plugin.loco.client.Move.assert_not_called()
+
+    def test_modes_require_explicit_opt_in(self):
+        idle = dict(available=True, fresh=True, active=False)
+        for cfg in ({}, {"allowed_modes": []}):
+            for mode in (0, 1, 3):
+                plugin = self.build(self.sport(mode), idle, **cfg)[0]
+                self.assertFalse(plugin.admission()["admitted"])
+        for invalid in ("13", [True], [1.5], [-1], [256]):
+            with self.assertRaisesRegex(ValueError, "allowed_modes"):
+                self.build(self.sport(), idle, allowed_modes=invalid)
+
+    def test_remote_loss_during_motion_stops_and_latches(self):
+        remote = dict(available=True, fresh=True, active=False)
+        wired = self.build(self.sport(), remote, allowed_modes=[1])[0]
+        plugin, sim, events = make(Sim(converge=False), admission=wired.admission)
+        started = threading.Event()
+        def command(vx, vy, vyaw):
+            if vx:
+                remote.clear()
+                started.set()
+            return Sim.command(sim, vx, vy, vyaw)
+        sim.command = command
+        plugin.dispatch("move", {"x": 1.})
+        self.assertTrue(started.wait(2))
+        wait_idle(self, plugin, events=events)
+        self.assertTrue(plugin.faulted)
+        self.assertEqual(events[0][1], "error")
+        self.assertTrue(events[0][2]["stop_confirmed_by_feedback"])
+        self.assertTrue(all(cmd == (0., 0., 0.) for cmd in sim.sent[1:]))
 
     def test_base_available_checks_loco_nav_motion_and_feedback(self):
         plugin, loco, _ = self.build(self.sport())
@@ -357,6 +388,7 @@ class TestManifest(unittest.TestCase):
     def test_card_declared_and_copied(self):
         self.assertIn("- { name: loco_relative_move, type: actuator }", (GO2 / "driver.yaml").read_text())
         self.assertIn("loco_relative_move:\n    enabled: true", (GO2 / "config.yaml").read_text())
+        self.assertIn("    allowed_modes: []", (GO2 / "config.yaml").read_text())
         docker = (GO2 / "Dockerfile").read_text()
         for name in ("loco_relative_move.py", "relative_feedback.py"):
             self.assertIn(f"COPY {name} /work/{name}", docker)

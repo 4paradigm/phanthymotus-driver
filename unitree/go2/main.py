@@ -194,20 +194,21 @@ class Go2DeviceBundle:
                 executor.remove_node(feedback_node)
                 feedback_node.destroy_node()
 
-        # rt/sportmodestate mode per Unitree docs: 0 idle stand, 1 balance stand,
-        # 3 locomotion. Verify on the target firmware; configurable for that reason.
-        allowed_modes = {int(m) for m in cfg.get("allowed_modes", (0, 1, 3))}
+        # SportModeState.mode is uint8. Never coerce booleans, strings or floats into modes.
+        allowed_modes = cfg.get("allowed_modes", [])
+        if not isinstance(allowed_modes, list) or any(
+                type(m) is not int or not 0 <= m <= 255 for m in allowed_modes):
+            raise ValueError("loco_relative_move.allowed_modes must be a list of uint8 values")
 
         def admission():
             sport = loco_state._node.get_sport_mode()
             age = time.monotonic() - sport["ts"] if sport else None
             remote = state._node.last_remote if state is not None else None
-            # Operator input (or a stale remote sample) means the operator may be driving.
-            remote_blocked = bool(remote and remote.get("available")
-                                  and (remote.get("active") or not remote.get("fresh")))
+            remote_blocked = not (isinstance(remote, dict) and remote.get("available") is True
+                                  and remote.get("fresh") is True and remote.get("active") is False)
             admitted = (age is not None and 0 <= age < 1.0 and sport["mode"] in allowed_modes
                         and sport["progress"] == 0 and not remote_blocked)
-            return dict(admitted=admitted, sport_mode=sport, age_s=age,
+            return dict(admitted=admitted, sport_mode=sport, age_s=age, allowed_modes=allowed_modes.copy(),
                         remote_controller_blocked=remote_blocked,
                         source="rt/sportmodestate", max_age_s=1.0)
 
