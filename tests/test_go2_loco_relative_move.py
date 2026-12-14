@@ -80,7 +80,7 @@ def make(sim=None, can_start=None, admission=None, **config):
     plugin = LocoRelativeMovePlugin(
         cfg, sim, lambda ident, status, result, tool: events.append((ident, status, result, tool)),
         can_start=can_start or (lambda: {"available": True}),
-        admission=admission or (lambda: {"admitted": True}))
+        admission=admission or (lambda: {"admitted": True, "remote_controller_blocked": False}))
     return plugin, sim, events
 
 
@@ -184,7 +184,7 @@ class TestStopAndFaults(unittest.TestCase):
         self.assertEqual(sim.sent[-1], (0., 0., 0.))
 
     def test_admission_loss_mid_run_stops_and_latches(self):
-        state = {"admitted": True}
+        state = {"admitted": True, "remote_controller_blocked": False}
         plugin, sim, events = make(Sim(converge=False), admission=lambda: dict(state))
         plugin.dispatch("move", {"x": 3.})
         time.sleep(.2)
@@ -353,8 +353,43 @@ class TestMainWiring(unittest.TestCase):
         wait_idle(self, plugin, events=events)
         self.assertTrue(plugin.faulted)
         self.assertEqual(events[0][1], "error")
-        self.assertTrue(events[0][2]["stop_confirmed_by_feedback"])
-        self.assertTrue(all(cmd == (0., 0., 0.) for cmd in sim.sent[1:]))
+        self.assertEqual(events[0][2]["safety_reason"], "remote_control_lost")
+        self.assertFalse(events[0][2]["stop_confirmed_by_feedback"])
+        self.assertEqual(len(sim.sent), 1)
+
+    def test_takeover_during_stop_confirmation_remains_passive_until_reset(self):
+        state = dict(admitted=True, remote_controller_blocked=False)
+        plugin, sim, _ = make(admission=lambda: dict(state))
+        snapshot = sim.snapshot
+        def takeover():
+            state.update(admitted=False, remote_controller_blocked=True)
+            return snapshot()
+        sim.snapshot = takeover
+        self.assertEqual(plugin.dispatch('stop_move', {})['state'], 'stop_failed')
+        self.assertEqual(len(sim.sent), 2)
+        sim.snapshot = snapshot
+        state.update(admitted=True, remote_controller_blocked=False)
+        plugin.dispatch('stop', {})
+        self.assertTrue(plugin.faulted)
+        self.assertEqual(plugin.dispatch('stop_move', {})['state'], 'idle')
+        self.assertFalse(plugin.faulted)
+        self.assertEqual(len(sim.sent), 2)
+
+    def test_takeover_before_cancel_and_shutdown_never_writes(self):
+        state = dict(admitted=True, remote_controller_blocked=False)
+        plugin, sim, events = make(admission=lambda: dict(state))
+        plugin.dispatch('move', {'x': 1.})
+        with plugin.command_lock:
+            state.update(admitted=False, remote_controller_blocked=True)
+            sim.cmd = (0., 0., 0.)  # Operator stops independently.
+            before = list(sim.sent)
+        self.assertEqual(plugin.dispatch('stop_move', {})['state'], 'stop_failed')
+        wait_events(self, events)
+        self.assertEqual(events[0][1], 'error')
+        self.assertTrue(events[0][2]['stop_confirmed_by_feedback'])
+        self.assertTrue(plugin.faulted)
+        plugin.stop()
+        self.assertEqual(sim.sent, before)
 
     def test_base_available_checks_loco_nav_motion_and_feedback(self):
         plugin, loco, _ = self.build(self.sport(), allowed_modes=[1])

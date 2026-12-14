@@ -69,6 +69,7 @@ class LocoRelativeMovePlugin:
         self.handoff_lock = threading.RLock()
         self.active = None
         self.faulted = False
+        self.yielded = False
         self.closed = False
         self.peer_calls = 0  # Other base actions currently executing (see dispatch_base).
         self.speed = float(config.get("translation_speed", 0.3))
@@ -186,7 +187,7 @@ class LocoRelativeMovePlugin:
             self.cancel_and_stop()
             return {"state": "idle"}
         if action == "stop_move":
-            return self.cancel_and_stop()
+            return self.cancel_and_stop(reset=True)
         if action != "move":
             return None
         try:
@@ -237,12 +238,21 @@ class LocoRelativeMovePlugin:
                 raise
         return {"ret": 0, "state": "moving", "action_id": job["id"], "target": target, "control": "closed_loop"}
 
-    def _check_admission(self):
+    def _read_admission(self):
         try:
             state = self.admission() if self.admission else None
-        except Exception as exc:
-            raise SafetyViolation('locomotion_not_ready', f'Could not verify locomotion FSM: {exc}') from exc
-        if not isinstance(state, dict) or state.get('admitted') is not True:
+        except Exception:
+            state = None
+        if not isinstance(state, dict) or state.get('remote_controller_blocked') is not False:
+            if self.active:
+                self.yielded = self.faulted = True
+            raise SafetyViolation('remote_control_lost', 'Remote controller active or unavailable',
+                                  {'locomotion_admission': state})
+        return state
+
+    def _check_admission(self):
+        state = self._read_admission()
+        if state.get('admitted') is not True:
             raise SafetyViolation('locomotion_not_ready',
                 'Fresh upright balanced locomotion FSM required; stand up before moving',
                 {'locomotion_admission': state})
@@ -275,20 +285,30 @@ class LocoRelativeMovePlugin:
             return {**cancelled, "peer_result": result}
         return result
 
-    def cancel_and_stop(self):
+    def cancel_and_stop(self, reset=False):
         with self.handoff_lock:
-            return self._cancel_and_stop()
+            return self._cancel_and_stop(reset)
 
-    def _cancel_and_stop(self):
+    def _cancel_and_stop(self, reset):
         with self.command_lock:
             job = self.active
             if job:
                 job["cancel"].set()
+            recovering = self.yielded and reset and not job
+            if recovering:
+                try:
+                    self._check_admission()
+                except SafetyViolation:
+                    recovering = False
             result = self._send_stop()
             if not job:
-                stopped = result['ret'] == 0 and self._confirm_stop()
+                stopped = (recovering or result['ret'] == 0) and self._confirm_stop()
+                if self.yielded and not recovering:
+                    stopped = False
                 if stopped:
                     try:
+                        if recovering:
+                            self._check_admission()
                         pose = self.loco.snapshot()
                         safety = MotionSafety(self.speed, self.yaw_speed, self.safety_config)
                         safety.check(pose, time.monotonic())
@@ -296,6 +316,9 @@ class LocoRelativeMovePlugin:
                             stopped = False
                     except Exception:
                         stopped = False
+                if stopped:
+                    self.yielded = False
+                    result.update(ret=0, error=None)
                 self.faulted = not stopped
                 result.update(state='idle' if stopped else 'stop_failed',
                               stop_confirmed_by_feedback=stopped)
@@ -361,7 +384,19 @@ class LocoRelativeMovePlugin:
             summary['diagnostics_error'] = 'File write failed; full numbered data in docker logs'
         return summary
 
+    def _may_write(self):
+        # Called under command_lock. A neutral sample cannot resume a yielded job.
+        if not self.yielded:
+            try:
+                self._read_admission()
+            except SafetyViolation:
+                self.yielded = self.faulted = True
+        return not self.yielded
+
     def _send_stop(self):
+        if not self._may_write():
+            return {'ret': None, 'state': 'stop_failed', 'stop_acknowledged': False,
+                    'error': 'Remote controller owns the base; no command sent'}
         trace = self.active.get('trace') if self.active else None
         record = trace.add('stop_send', command=[0., 0., 0.]) if trace else None
         started = time.monotonic()
@@ -380,8 +415,10 @@ class LocoRelativeMovePlugin:
         deadline, stable = time.monotonic() + 3., None
         while time.monotonic() < deadline:
             with self.command_lock:
-                if self._send_stop()['ret'] != 0:
-                    return False
+                if not self.yielded:
+                    result = self._send_stop()
+                    if result['ret'] != 0 and not self.yielded:
+                        return False
             try:
                 pose = self.loco.snapshot()
             except Exception as exc:
@@ -453,6 +490,8 @@ class LocoRelativeMovePlugin:
                                 error=dict(controller.error), done=done)
                     send_started = time.monotonic()
                     try:
+                        if not self._may_write():
+                            raise SafetyViolation('remote_control_lost', 'Remote controller active or unavailable')
                         ret = self.loco.command(*velocity)
                         tick['send_ret'] = ret
                     finally:
@@ -485,6 +524,9 @@ class LocoRelativeMovePlugin:
                     result.setdefault('error', 'Stop could not be confirmed from fresh feedback')
             else:
                 stopped = True  # Controller already observed stable zero-speed feedback.
+            if self.yielded:
+                status = 'error'
+                result.update(safety_reason='remote_control_lost', error='Motion control yielded to remote')
             result.update(controller.error)
             result['stop_confirmed_by_feedback'] = stopped
             trace.add('terminal', status=status, stop_confirmed_by_feedback=stopped, error=result.get('error'))
