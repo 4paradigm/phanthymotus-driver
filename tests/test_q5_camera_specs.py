@@ -72,8 +72,8 @@ def test_fallback_declarations_parse_and_share_optical_identity():
 
     assert (rgb.width, rgb.height) == (848, 480)
     assert (depth.width, depth.height) == (848, 480)
-    assert rgb.source == "manual"
-    assert depth.source == "manual"
+    assert rgb.source == "vendor-spec"
+    assert depth.source == "vendor-spec"
     assert rgb.id == "robotera/q5/camera_rgb"
     assert depth.id == rgb.id
     assert "realsense/align-to-color" in depth.pipeline
@@ -159,7 +159,7 @@ def test_invalid_ros_camera_info_falls_back_conservatively():
             intrinsics={"width": 848, "height": 480, "fx": 0.0, "fy": 427.0, "ppx": 424.0, "ppy": 240.0},
         )[0]
     )
-    assert info.source == "manual"
+    assert info.source == "vendor-spec"
 
 
 def test_camera_worker_and_proxy_preserve_camera_info_despite_media_flooding():
@@ -188,7 +188,7 @@ def test_camera_worker_and_proxy_preserve_camera_info_despite_media_flooding():
     # Pre-stream fallback covers info/start/stop
     for action in ("info", "start", "stop"):
         pre_rgb = parse(rgb_proxy.dispatch(action, {})["camera_info"][0])
-        assert pre_rgb.source == "manual"
+        assert pre_rgb.source == "vendor-spec"
         assert (pre_rgb.width, pre_rgb.height) == (848, 480)
     assert "camera_info" not in pc_proxy.dispatch("info", {})
 
@@ -273,8 +273,8 @@ def test_in_process_media_plugins_emit_and_update_camera_info():
     depth = ld.CameraDepthPlugin({}, "q5", executor, client)
     pc = ld.CameraPointCloudPlugin({}, "q5", executor, client)
 
-    assert parse(rgb.dispatch("info", {})["camera_info"][0]).source == "manual"
-    assert parse(depth.dispatch("info", {})["camera_info"][0]).source == "manual"
+    assert parse(rgb.dispatch("info", {})["camera_info"][0]).source == "vendor-spec"
+    assert parse(depth.dispatch("info", {})["camera_info"][0]).source == "vendor-spec"
     assert "camera_info" not in pc.dispatch("info", {})
 
     msg = _d455_ros_msg()

@@ -849,6 +849,10 @@ class _Q5MediaPlugin:
     to the existing Domain-42 bridge worker.
     """
 
+    # Subclasses that publish a camera image set this to their SPECS key in
+    # camera_specs.py; None means the card declares no camera geometry.
+    _camera_spec_tool = None
+
     def __init__(self, plugin_config, namespace, executor, client):
         self._ns = namespace
         self._client = client
@@ -864,8 +868,6 @@ class _Q5MediaPlugin:
         sender = getattr(self._client, "publish_media", None)
         if callable(sender):
             sender(payload)
-
-    _camera_spec_tool = None
 
     def stop(self):
         self._running = False

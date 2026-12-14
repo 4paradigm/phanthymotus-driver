@@ -213,7 +213,7 @@ def declare(
         "height": height,
         "half_fov_rad": half_h,
         "half_fov_v_rad": half_v,
-        "source": "manual",
+        "source": "vendor-spec",
         "measured_on": "",
         "vendor": dict(spec.get("vendor") or {}),
     }
