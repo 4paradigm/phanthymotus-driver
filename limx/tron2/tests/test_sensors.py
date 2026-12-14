@@ -878,18 +878,28 @@ class PackagingTests(unittest.TestCase):
         })
         dynamic = [p for p in payloads if not isinstance(p['title'], ast.Constant)]
         self.assertEqual(len(dynamic), 2)
-        # Validate MoveP/pose query title constants in vendor.py AST.
-        all_request_strings = {
-            n.value for n in ast.walk(source)
+        # Bind each dynamic send_json call site to its enclosing method and exact allowed titles.
+        dynamic_sites = {}
+        for fn in (n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef)):
+            for call in (c for c in ast.walk(fn) if isinstance(c, ast.Call)
+                         and isinstance(c.func, ast.Attribute) and c.func.attr == 'send_json'):
+                kv = {k.value: v for k, v in zip(call.args[0].keys, call.args[0].values)}
+                if not isinstance(kv['title'], ast.Constant):
+                    dynamic_sites[fn.name] = {
+                        n.value for n in ast.walk(fn)
+                        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                        and n.value.startswith('request_') and len(n.value) > len('request_')
+                    }
+        self.assertEqual(set(dynamic_sites), {'_move_pose_request', '_gripper_request'})
+        self.assertEqual(dynamic_sites['_move_pose_request'], {'request_get_move_pose', 'request_movep'})
+        gripper_caller_titles = {
+            n.value for fn in ast.walk(source)
+            if isinstance(fn, ast.AsyncFunctionDef) and fn.name in ('read_gripper', 'send_gripper')
+            for n in ast.walk(fn)
             if isinstance(n, ast.Constant) and isinstance(n.value, str)
             and n.value.startswith('request_') and len(n.value) > len('request_')
         }
-        self.assertTrue({'request_get_move_pose', 'request_movep'} <= all_request_strings)
-        self.assertEqual(all_request_strings, {
-            'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh',
-            'request_servoj', 'request_get_move_pose', 'request_movep',
-            'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd',
-        })
+        self.assertEqual(gripper_caller_titles, {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):

@@ -138,6 +138,7 @@ class DepthCameraStream:
         self.frames_published = 0
         self.bad_frames_skipped = 0
         self.error: Optional[str] = None
+        self._measurement_time_verified = False
         self._last_publish_mono: Optional[float] = None
         self._loop = None
         self.first_frame: Optional[asyncio.Event] = None
@@ -217,7 +218,7 @@ class DepthCameraStream:
             'publish_fps_limit': PUBLISH_FPS_LIMIT,
             'received_at': self.received_at,
             'reception_age_seconds': age,
-            'measurement_time_verified': available,
+            'measurement_time_verified': bool(available and self._measurement_time_verified),
             'depth_aligned_to_rgb': False,
             'depth_scale_m': DEPTH_SCALE_M,
             'depth_unit': DEPTH_UNIT,
@@ -235,11 +236,12 @@ class DepthCameraStream:
             self.bad_frames_skipped += 1
             return
         # Bridge already paces at 15 Hz; publish every validated frame without secondary throttle jitter.
-        _publish_with_stamp(self.publish, self.topic, depth_zlib, stamp_ns=stamp_ns)
+        stamp_verified = _publish_with_stamp(self.publish, self.topic, depth_zlib, stamp_ns=stamp_ns)
         self.frame_bytes = len(depth_zlib)
         self._last_publish_mono = self.last_frame_at = now
         self.received_at = time.time()
         self.frames_published += 1
+        self._measurement_time_verified = bool(stamp_verified)
         self.error = None
         if self.first_frame is not None:
             self.first_frame.set()
@@ -304,6 +306,7 @@ class DepthCameraStream:
             self.first_frame.set()
         self.last_frame_at = self.received_at = None
         self.frame_bytes = None
+        self._measurement_time_verified = False
         self._last_publish_mono = None
         self.error = None
 

@@ -199,8 +199,10 @@ class Tron4BridgeClient:
         if stop_thread is not None:
             if stop_thread is not threading.current_thread() and stop_thread.is_alive():
                 stop_thread.join(timeout=3.0)
-            with self._data_lock:
-                self._connected = False
+            with self._lifecycle_lock:
+                if self._thread is None:
+                    with self._data_lock:
+                        self._connected = False
         else:
             self._sync_mode_now()
 
@@ -220,8 +222,10 @@ class Tron4BridgeClient:
             self._thread = None
         if stop_thread is not None and stop_thread is not threading.current_thread() and stop_thread.is_alive():
             stop_thread.join(timeout=3.0)
-        with self._data_lock:
-            self._connected = False
+        with self._lifecycle_lock:
+            if self._thread is None:
+                with self._data_lock:
+                    self._connected = False
 
     async def close_async(self) -> None:
         """Non-blocking async close wrapper."""
@@ -326,9 +330,10 @@ class Tron4BridgeClient:
                         sock.close()
                     except OSError:
                         pass
-                if self._stop_evt is stop_evt:
-                    with self._data_lock:
-                        self._connected = False
+                with self._lifecycle_lock:
+                    if self._stop_evt is stop_evt:
+                        with self._data_lock:
+                            self._connected = False
 
             if not stop_evt.is_set():
                 stop_evt.wait(self._reconnect_delay_s)

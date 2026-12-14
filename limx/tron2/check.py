@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
 """Read-only MCP/HTTP readiness check; does not open a robot command socket."""
 import json
+from pathlib import Path
+import sys
 import time
 import urllib.error
 import urllib.request
+
+
+def _ensure_common_root(entry):
+    directory = Path(entry).resolve().parent
+    for candidate in (directory, *directory.parents):
+        if (candidate / 'common' / 'logsafe.py').is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            return candidate
+    return directory
+
+
+_ensure_common_root(__file__)
 
 BASE = 'http://127.0.0.1:15791'
 from device import VERSION
@@ -185,8 +200,8 @@ def run_check(timeout=20, camera=False):
         if set(schema.get('x-action-params', {})) != {'capture_photo', 'list_cameras', 'info'}:
             raise ValueError('vision_capture schema differs from expected capture actions')
     for name in (names & {'eef', 'vision_capture', 'arm_control', 'move_head', 'gripper', 'pose'}) if mode == 'upper_limb' else ():
-        # Never call stop on eef during read-only check (stop cancels active motion).
-        actions = ('info',) if name == 'eef' else ('info', 'start', 'stop')
+        # Strictly read-only: never call stop/start on motion cards (eef, pose, gripper, arm_control, move_head).
+        actions = ('info',) if name in ('eef', 'pose', 'gripper', 'arm_control', 'move_head') else ('info', 'start', 'stop')
         for action in actions:
             reply = rpc('tools/call', {'name': name, 'arguments': {'action': action,
                 '_trace_id': 'readonly-check-trace', 'instance_id': 'readonly-check'}})

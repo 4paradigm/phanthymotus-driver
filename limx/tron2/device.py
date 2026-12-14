@@ -166,7 +166,7 @@ class Adapter:
                 pass
             if attempt < 2:
                 await asyncio.sleep(.5 * 2 ** attempt)
-        LOG.warning('Completion delivery failed for %s (%s); local motion owner retained', tool, action_id)
+        LOG.warning('Completion delivery failed for %s (%s); owner may retain motion lock', tool, action_id)
         return False
 
     def _arm_control_tool(self):

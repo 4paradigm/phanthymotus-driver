@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import json
 import math
 from pathlib import Path
@@ -48,6 +49,7 @@ def _fake_telemetry(q_offset: float = 0.0, cmd_offset: float = 0.05, left_g_raw:
     q_state = [round(0.01 * i + q_offset, 4) for i in range(16)]
     q_cmd = [round(v + cmd_offset, 4) for v in q_state]
     return {
+        'bridge_ts_ns': now_ns,
         'joint_states': {
             'recv_ns': now_ns,
             'name': list(LEGACY_16_NAMES),
@@ -182,6 +184,19 @@ class ActionStatesTests(unittest.TestCase):
         self.assertAlmostEqual(ae2['right']['pose'][0], 0.55, places=4)
         self.assertAlmostEqual(ae2['right']['gripper'], 0.95, places=4)
 
+        # I6 regression: fresh joint_command + gripper-only RUA override must NOT be mislabeled as movep_ik.
+        published.clear()
+        eef_fake.snap = {
+            'motion_active': True,
+            'phase': 'moving',
+            'target_poses': {},
+            'target_openings': {'right': 0.95},
+        }
+        card.tick()
+        _, aj3, _, ae3 = (d for _, d in published)
+        self.assertEqual(aj3['action_source'], 'tron2_ros2_joint_command+rua_gripper')
+        self.assertEqual(ae3['action_source'], 'tron2_ros2_ee_pose_cmd+rua_gripper')
+
     def test_daemon_thread_default_15hz_and_repeated_start_no_deadlock(self):
         bridge = _FakeBridge()
         published = []
@@ -211,10 +226,24 @@ class ActionStatesTests(unittest.TestCase):
             card = Tron2ActionStates(lambda *a: None, bridge)
             self.assertIsNone(card.build_sample(), f'expected drop when {stale_key} is stale')
 
+        # B3 regression: bridge clock +4s ahead of local wall clock; a key 4s older than
+        # bridge_ts_ns (even if equal to local wall clock!) MUST still be rejected as stale.
+        bridge = _FakeBridge()
+        tel = _fake_telemetry()
+        local_ns = time.time_ns()
+        bridge_ahead_ns = local_ns + 4_000_000_000  # bridge clock is +4s ahead of local
+        tel['bridge_ts_ns'] = bridge_ahead_ns
+        for k in ('joint_states', 'gripper_state', 'left_ee_pose', 'right_ee_pose'):
+            tel[k]['recv_ns'] = bridge_ahead_ns - 50_000_000  # fresh on bridge clock
+        tel['right_ee_pose']['recv_ns'] = local_ns  # 4s stale on bridge clock!
+        bridge.telemetry = tel
+        card = Tron2ActionStates(lambda *a: None, bridge)
+        self.assertIsNone(card.build_sample())
+
         # B3: obs_stamp_ms preserves oldest required recv_ns (never overwritten with wall time).
         bridge = _FakeBridge()
         tel = _fake_telemetry()
-        older_ns = time.time_ns() - 400_000_000  # 400ms ago (still fresh)
+        older_ns = tel['bridge_ts_ns'] - 400_000_000  # 400ms ago on bridge clock (still fresh)
         tel['left_ee_pose']['recv_ns'] = older_ns
         bridge.telemetry = tel
         card = Tron2ActionStates(lambda *a: None, bridge)
@@ -241,6 +270,25 @@ class ActionStatesTests(unittest.TestCase):
         _, aj, _, ae = card.build_sample()
         self.assertEqual(aj['action_source'], 'tron2_ros2_state_hold+rua_gripper')
         self.assertEqual(ae['action_source'], 'tron2_ros2_ee_pose_cmd+rua_gripper')
+
+    def test_concurrent_async_stop_and_start_serialized_preserves_new_lease(self):
+        """I5 regression: concurrent call_async('stop') + call_async('start') never releases new lease."""
+        bridge = _FakeBridge()
+        card = Tron2ActionStates(lambda *a: None, bridge)
+
+        async def _run():
+            await card.call_async('start')
+            self.assertIn('action_states', bridge.acquired)
+            stop_task = asyncio.create_task(card.call_async('stop'))
+            start_task = asyncio.create_task(card.call_async('start'))
+            await asyncio.gather(stop_task, start_task)
+            self.assertEqual(card.info()['state'], 'running')
+            self.assertIn('action_states', bridge.acquired)
+            await card.call_async('stop')
+            self.assertEqual(card.info()['state'], 'idle')
+            self.assertNotIn('action_states', bridge.acquired)
+
+        asyncio.run(_run())
 
     def test_check_tron2_record_invariants_compatibility(self):
         """Verify all 10 topics, formats, 18D schema, and 614,400B depth satisfy check_tron2_record.py."""

@@ -238,16 +238,26 @@ def select_camera_pair(
 ) -> Optional[Tuple[Tuple[int, int, int, int, int, bytes], Tuple[int, int, int, int, int, bytes]]]:
     """Select one fresh, unused (depth, rgb) pair strictly within max_skew_ns.
 
-    Never force-pairs outside max_skew_ns and never reuses an already-sent RGB or
-    depth frame. Preserves original capture timestamps (index 1) verbatim.
+    Distinguishes receive freshness (index 2: recv_ns vs now_ns) from capture
+    timestamp pairing (index 1: capture_stamp_ns). Rejects stale capture
+    timestamps (when in epoch clock domain) as well as stale/reused/out-of-tol frames.
     """
+    def _capture_fresh(cap_ns: int, recv_ns: int) -> bool:
+        if cap_ns <= 0:
+            return False
+        # When capture stamp is in the same epoch wall-clock domain as recv_ns,
+        # also ensure the capture timestamp itself is not stale (> max_age_ns old).
+        if abs(recv_ns - cap_ns) <= 60_000_000_000:
+            return -50_000_000 <= (now_ns - cap_ns) < max_age_ns
+        return True
+
     fresh_depths = [
         d for d in d_buf
-        if d[0] > last_sent_depth_seq and 0 <= (now_ns - d[2]) < max_age_ns and d[1] > 0
+        if d[0] > last_sent_depth_seq and 0 <= (now_ns - d[2]) < max_age_ns and _capture_fresh(d[1], d[2])
     ]
     fresh_rgbs = [
         r for r in r_buf
-        if r[0] > last_sent_rgb_seq and 0 <= (now_ns - r[2]) < max_age_ns and r[1] > 0
+        if r[0] > last_sent_rgb_seq and 0 <= (now_ns - r[2]) < max_age_ns and _capture_fresh(r[1], r[2])
     ]
     if not fresh_depths or not fresh_rgbs:
         return None

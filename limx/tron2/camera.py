@@ -38,18 +38,27 @@ def normalize_distortion_model(model):
     return 'unknown'
 
 
+def is_valid_capture_stamp_ns(stamp_ns):
+    """Return True iff stamp_ns is a valid epoch-domain capture timestamp (within +/-60s of wall clock)."""
+    if not isinstance(stamp_ns, int) or isinstance(stamp_ns, bool) or stamp_ns <= 0:
+        return False
+    return abs(time.time_ns() - stamp_ns) <= 60_000_000_000
+
+
 def _publish_with_stamp(publish, topic, data, stamp_ns=None):
-    if stamp_ns is not None:
+    valid_stamp = stamp_ns if is_valid_capture_stamp_ns(stamp_ns) else None
+    if valid_stamp is not None:
         try:
             sig = inspect.signature(publish)
             if 'stamp_ns' in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
-                publish(topic, data, stamp_ns=stamp_ns)
-                return
+                publish(topic, data, stamp_ns=valid_stamp)
+                return True
         except (TypeError, ValueError):
             pass
     publish(topic, data)
+    return False
 
 
 def jpeg_size(data):
@@ -130,6 +139,7 @@ class CameraStream:
         self.frames_received = self.frames_published = 0
         self.error = None
         self.stream_source = None
+        self._measurement_time_verified = False
         self._last_bridge_at = 0.0
         self._last_publish_mono = None
         self._loop = None
@@ -191,7 +201,7 @@ class CameraStream:
                 'frames_received': self.frames_received, 'frames_published': self.frames_published,
                 'width': self.width, 'height': self.height, 'last_frame_bytes': self.frame_bytes,
                 'publish_fps_limit': PUBLISH_FPS_LIMIT, 'received_at': self.received_at,
-                'reception_age_seconds': age, 'measurement_time_verified': self.stream_source == 'tron4_bridge',
+                'reception_age_seconds': age, 'measurement_time_verified': bool(available and self._measurement_time_verified),
                 'stream_source': self.stream_source,
                 'last_error': self.error,
                 'camera_info': [self.camera_info()],
@@ -207,13 +217,14 @@ class CameraStream:
         # Bridge already paces at 15 Hz; apply strict 15 Hz throttle only to HTTP MJPEG fallback.
         if source != 'tron4_bridge' and self._last_publish_mono is not None and now - self._last_publish_mono < PUBLISH_INTERVAL:
             return
-        _publish_with_stamp(self.publish, self.topic, data, stamp_ns=stamp_ns)
+        stamp_verified = _publish_with_stamp(self.publish, self.topic, data, stamp_ns=stamp_ns)
         self.width, self.height = dimensions
         self.frame_bytes = len(data)
         self._last_publish_mono = self.last_frame_at = now
         self.received_at = time.time()
         self.frames_published += 1
         self.stream_source = source
+        self._measurement_time_verified = bool(source == 'tron4_bridge' and stamp_verified)
         self.error = None
         if self.first_frame is not None:
             self.first_frame.set()
@@ -306,6 +317,7 @@ class CameraStream:
         self.width = self.height = self.frame_bytes = None
         self.last_frame = None
         self.stream_source = None
+        self._measurement_time_verified = False
         self._last_bridge_at = 0.0
         self._last_publish_mono = None
         self.error = None

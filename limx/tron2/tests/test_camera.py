@@ -362,14 +362,23 @@ class BridgeDualSourceRGBTests(unittest.IsolatedAsyncioTestCase):
         published = []
         stream = CameraStream('', lambda t, d, stamp_ns=None: published.append((t, d, stamp_ns)), None, topic=TOPIC,
                               bridge=bridge, bridge_cam='head', card_name='camera')
+        import time as _time
+        valid_ts1 = _time.time_ns() - 20_000_000
+        valid_ts2 = _time.time_ns() - 10_000_000
         with patch.multiple(camera, START_TIMEOUT=0.5, FRAME_TIMEOUT=1.0):
             start_task = asyncio.create_task(stream.call('start'))
             await asyncio.sleep(0.02)
-            bridge.emit(ts=123456789)
+            bridge.emit(ts=valid_ts1)
             info = await start_task
+            self.assertTrue(info['measurement_time_verified'])
             # I2 regression: second rapid bridge frame is NOT dropped by secondary 15 Hz throttle.
-            bridge.emit(ts=123456999)
+            bridge.emit(ts=valid_ts2)
             await asyncio.sleep(0.01)
+            # I3 regression: out-of-domain capture timestamp falls back to publish time with measurement_time_verified=False.
+            bridge.emit(ts=100)
+            await asyncio.sleep(0.01)
+            fallback_info = stream.info()
+            self.assertFalse(fallback_info['measurement_time_verified'])
         self.assertTrue(info['available'])
         self.assertEqual(info['stream_source'], 'tron4_bridge')
         # B4 regression: passes real common.camera_info.for_topic / parse() with normalized enums.
@@ -378,7 +387,7 @@ class BridgeDualSourceRGBTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed.source, 'vendor-spec')
         self.assertEqual(parsed.distortion_model, 'pinhole')
         self.assertEqual(parsed.K[0], 600.0)
-        # I2 & I3: both frames published with preserved bridge capture timestamps.
-        self.assertEqual(published, [(TOPIC, JPEG, 123456789), (TOPIC, JPEG, 123456999)])
+        # I2 & I3: valid frames preserve capture timestamps; invalid timestamp falls back to None.
+        self.assertEqual(published, [(TOPIC, JPEG, valid_ts1), (TOPIC, JPEG, valid_ts2), (TOPIC, JPEG, None)])
         await stream.call('stop')
         self.assertEqual(bridge.acquired, {})

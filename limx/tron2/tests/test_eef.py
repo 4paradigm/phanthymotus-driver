@@ -785,6 +785,36 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 'error')
         self.assertEqual(res['detail_status'], 'outcome_unknown')
         self.assertFalse(res['arrival_verified'])
+        # I1 regression: outcome_unknown MUST retain blocked motion ownership, rejecting subsequent moves.
+        self.assertIsNotNone(adapter.eef.active)
+        self.assertEqual(adapter.eef.active['state'], 'blocked_requires_operator_check')
+        with self.assertRaises(MoveError) as blocked_ctx:
+            await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'left', 'dx_m': 0.01})
+        self.assertEqual(blocked_ctx.exception.code, 'eef_busy')
+        self.assertFalse(blocked_ctx.exception.motion_sent)
+
+    async def test_pure_pose_cancel_during_settle_reports_cancelled_not_completed(self):
+        """B2/I1 regression: cancelling a pure-pose move during _wait_pose_settled reports cancelled."""
+        adapter, reader = self._make_adapter()
+        in_settle = asyncio.Event()
+        orig_read = reader.read_move_pose
+
+        async def _read_hook():
+            if reader.movep_calls:
+                in_settle.set()
+            return await orig_read()
+
+        reader.read_move_pose = _read_hook
+        with _fast_timing():
+            await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'right', 'dx_m': 0.01})
+            await asyncio.wait_for(in_settle.wait(), 1.0)
+            await adapter.execute_tool('eef', {'action': 'cancel'})
+            await adapter.eef.task
+        _, status, res = self._completions[-1]
+        self.assertEqual(status, 'cancelled')
+        self.assertEqual(res['detail_status'], 'cancelled')
+        self.assertFalse(res['arrival_verified'])
+        self.assertIsNone(adapter.eef.active)
 
 
 class VendorMovePWireTests(unittest.IsolatedAsyncioTestCase):

@@ -690,7 +690,7 @@ class EefController:
                 }
 
             if now >= deadline:
-                if _window_bounded(window, is_gripper=False):
+                if not cancel_event.is_set() and _window_bounded(window, is_gripper=False):
                     return {
                         'pose': latest_arm, 'moved': moved, 'reached': reached,
                         'peer_drifted': None, 'outcome_unknown': False,
@@ -743,6 +743,8 @@ class EefController:
                     and _settled(window, SETTLED_S, is_gripper=True)):
                 return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': False}
             if now >= deadline:
+                if cancel_event.is_set():
+                    return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': True}
                 bounded = _window_bounded(window, is_gripper=True)
                 return {
                     'opening': latest, 'moved': moved, 'reached': reached,
@@ -979,6 +981,8 @@ class EefController:
                                 pose_reached = settled_info['reached']
                                 peer_drifted = settled_info['peer_drifted']
                                 outcome_unknown = settled_info['outcome_unknown']
+                                if cancel_event.is_set():
+                                    cancelled = True
                             except (ValueError, MoveError, OSError, asyncio.TimeoutError) as exc:
                                 pose_error = str(exc)
                                 outcome_unknown = True
@@ -1047,6 +1051,8 @@ class EefController:
                                 outcome_unknown = True
 
                 # ── Phase C: Build Structured Result ────────────────────────
+                if cancel_event.is_set():
+                    cancelled = True
                 target_reached = ((pose_reached if goal_pose is not None else True)
                                   and (gripper_reached if goal_opening is not None else True))
                 displacement_observed = pose_moved or gripper_moved
@@ -1217,6 +1223,10 @@ class EefController:
             if 'reason' in result:
                 self.last['reason'] = result['reason']
             if self.active is job:
-                self.active = None
+                if detail_status == 'outcome_unknown':
+                    # Retain blocked motion ownership on outcome_unknown (matching ArmCompletion safety).
+                    job['state'] = 'blocked_requires_operator_check'
+                else:
+                    self.active = None
             self._cancel_event = None
             done_event.set()

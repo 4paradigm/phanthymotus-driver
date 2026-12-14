@@ -189,15 +189,16 @@ def extract_grippers_norm(gripper_msg: Optional[Dict[str, Any]]) -> Optional[Tup
     return raw_gripper_to_norm(left_raw), raw_gripper_to_norm(right_raw)
 
 
-def _is_fresh_msg(msg: Any, now_ns: int, max_age_ns: int) -> Optional[int]:
-    """Return validated recv_ns if msg carries a fresh wall-clock receipt timestamp, else None."""
+def _is_fresh_msg(msg: Any, ref_ns: int, max_age_ns: int) -> Optional[int]:
+    """Return validated recv_ns if msg is fresh on the SAME clock as ref_ns (bridge_ts_ns)."""
     if not isinstance(msg, dict):
         return None
     recv_ns = msg.get('recv_ns')
     if not isinstance(recv_ns, int) or isinstance(recv_ns, bool) or recv_ns <= 0:
         return None
-    age_ns = now_ns - recv_ns
-    if age_ns < -5_000_000_000 or age_ns > max_age_ns:
+    age_ns = ref_ns - recv_ns
+    # Allow tiny negative skew (-50ms) for thread scheduling between callback and emitter on bridge host.
+    if age_ns < -50_000_000 or age_ns > max_age_ns:
         return None
     return recv_ns
 
@@ -384,6 +385,7 @@ class Tron2ActionStates:
         self._mono = mono_clock
 
         self._lock = threading.Lock()
+        self._async_lock: Optional[asyncio.Lock] = None
         self._active = False
         self._observing = False
         self._stop_evt: Optional[threading.Event] = None
@@ -458,9 +460,15 @@ class Tron2ActionStates:
             self._bridge.release('action_states')
         return self.info()
 
+    def _get_async_lock(self) -> asyncio.Lock:
+        if self._async_lock is None:
+            self._async_lock = asyncio.Lock()
+        return self._async_lock
+
     async def stop_async(self) -> Dict[str, Any]:
-        """Non-blocking async teardown wrapper that joins the daemon thread off the event loop."""
-        return await asyncio.to_thread(self.stop)
+        """Non-blocking serialized async teardown wrapper."""
+        async with self._get_async_lock():
+            return await asyncio.to_thread(self.stop)
 
     def call(self, action: str) -> Dict[str, Any]:
         if action == 'info':
@@ -472,9 +480,14 @@ class Tron2ActionStates:
         raise ValueError('Unsupported action_states action')
 
     async def call_async(self, action: str) -> Dict[str, Any]:
-        if action == 'stop':
-            return await self.stop_async()
-        return self.call(action)
+        if action == 'info':
+            return self.info()
+        if action not in ('start', 'stop'):
+            raise ValueError('Unsupported action_states action')
+        async with self._get_async_lock():
+            if action == 'start':
+                return await asyncio.to_thread(self.start)
+            return await asyncio.to_thread(self.stop)
 
     def _run_loop(self, stop_evt: threading.Event) -> None:
         period = 1.0 / self._publish_hz
@@ -522,7 +535,13 @@ class Tron2ActionStates:
         if not isinstance(tel, dict):
             return None
 
-        now_ns = int(self._wall() * 1_000_000_000)
+        # Same-clock per-key freshness: compare each item's bridge recv_ns strictly
+        # against the packet's own bridge_ts_ns (never subtracting across two machine clocks).
+        # Whole-packet arrival freshness is already enforced on local time.monotonic()
+        # inside bridge.get_latest_telemetry(max_age_s=...).
+        bridge_ts_ns = tel.get('bridge_ts_ns')
+        if not isinstance(bridge_ts_ns, int) or isinstance(bridge_ts_ns, bool) or bridge_ts_ns <= 0:
+            return None
         max_age_ns = int(self._max_telemetry_age_s * 1_000_000_000)
 
         # Validate per-key freshness independently for all 4 required state streams.
@@ -531,10 +550,10 @@ class Tron2ActionStates:
         l_ee = tel.get('left_ee_pose')
         r_ee = tel.get('right_ee_pose')
 
-        js_ns = _is_fresh_msg(js, now_ns, max_age_ns)
-        gs_ns = _is_fresh_msg(gs, now_ns, max_age_ns)
-        lee_ns = _is_fresh_msg(l_ee, now_ns, max_age_ns)
-        ree_ns = _is_fresh_msg(r_ee, now_ns, max_age_ns)
+        js_ns = _is_fresh_msg(js, bridge_ts_ns, max_age_ns)
+        gs_ns = _is_fresh_msg(gs, bridge_ts_ns, max_age_ns)
+        lee_ns = _is_fresh_msg(l_ee, bridge_ts_ns, max_age_ns)
+        ree_ns = _is_fresh_msg(r_ee, bridge_ts_ns, max_age_ns)
         if js_ns is None or gs_ns is None or lee_ns is None or ree_ns is None:
             return None
 
@@ -554,17 +573,17 @@ class Tron2ActionStates:
         dq16 = reorder_ros_joints_to_16(js.get('name'), js.get('velocity'))
         tau16 = reorder_ros_joints_to_16(js.get('name'), js.get('effort'))
 
-        # Optional command streams: only use if independently fresh.
+        # Optional command streams: only use if independently fresh on bridge clock.
         jc = tel.get('joint_command')
         q16_cmd = (reorder_ros_joints_to_16(jc.get('name'), jc.get('position'))
-                   if _is_fresh_msg(jc, now_ns, max_age_ns) is not None else None)
+                   if _is_fresh_msg(jc, bridge_ts_ns, max_age_ns) is not None else None)
         has_joint_cmd = q16_cmd is not None
         if not has_joint_cmd:
             q16_cmd = list(q16_state)
 
         gc = tel.get('gripper_command')
         grippers_cmd = (extract_grippers_norm(gc)
-                        if _is_fresh_msg(gc, now_ns, max_age_ns) is not None else None)
+                        if _is_fresh_msg(gc, bridge_ts_ns, max_age_ns) is not None else None)
         has_gripper_cmd = grippers_cmd is not None
         if has_gripper_cmd:
             left_g_cmd, right_g_cmd = grippers_cmd
@@ -574,9 +593,9 @@ class Tron2ActionStates:
         l_ee_cmd = tel.get('left_ee_pose_cmd')
         r_ee_cmd = tel.get('right_ee_pose_cmd')
         left_pose_cmd = (normalize_pose_xyzw(l_ee_cmd.get('pose'))
-                         if _is_fresh_msg(l_ee_cmd, now_ns, max_age_ns) is not None else None)
+                         if _is_fresh_msg(l_ee_cmd, bridge_ts_ns, max_age_ns) is not None else None)
         right_pose_cmd = (normalize_pose_xyzw(r_ee_cmd.get('pose'))
-                          if _is_fresh_msg(r_ee_cmd, now_ns, max_age_ns) is not None else None)
+                          if _is_fresh_msg(r_ee_cmd, bridge_ts_ns, max_age_ns) is not None else None)
         has_eef_cmd = left_pose_cmd is not None and right_pose_cmd is not None
         if left_pose_cmd is None:
             left_pose_cmd = list(left_pose_state)
@@ -612,9 +631,14 @@ class Tron2ActionStates:
 
         # Accurately label action_source from actual sources of joints/poses and grippers.
         if has_joint_cmd:
-            joint_action_source = 'tron2_rua_movep_ik' if (rua_pose_override or rua_gripper_override) else (
-                'tron2_ros2_joint_command' if has_gripper_cmd else 'tron2_ros2_joint_command+gripper_state_hold'
-            )
+            if rua_pose_override:
+                joint_action_source = 'tron2_rua_movep_ik'
+            elif rua_gripper_override:
+                joint_action_source = 'tron2_ros2_joint_command+rua_gripper'
+            elif has_gripper_cmd:
+                joint_action_source = 'tron2_ros2_joint_command'
+            else:
+                joint_action_source = 'tron2_ros2_joint_command+gripper_state_hold'
         else:
             joint_action_source = 'tron2_ros2_state_hold+rua_gripper' if rua_gripper_override else 'tron2_ros2_state_hold'
 
@@ -630,9 +654,9 @@ class Tron2ActionStates:
         velocities_18 = pack_18d(dq16, 0.0, 0.0) if dq16 is not None else None
         efforts_18 = pack_18d(tau16, 0.0, 0.0) if tau16 is not None else None
 
-        # Preserve true observation timestamp (oldest fresh required stream); never overwrite with wall time.
+        # Preserve true observation timestamp on bridge clock; never overwrite with local wall time.
         obs_ms = min(js_ns, gs_ns, lee_ns, ree_ns) // 1_000_000
-        act_ms = max(now_ns // 1_000_000, obs_ms)
+        act_ms = max(bridge_ts_ns // 1_000_000, obs_ms)
 
         with self._lock:
             self._seq += 1
