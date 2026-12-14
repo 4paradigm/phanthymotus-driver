@@ -171,19 +171,24 @@ class TeleopPreviewCard:
                     self.last_external_command_ns = None
                     self.motion_player_probe_sample = (True, self.clock())
                     def verified_a3_cut_stop():
-                        # Verify bridge health and flush explicit stop marker before releasing lease.
-                        # If the bridge failed or an external arm writer was active, fail closed.
+                        # Require healthy bridge, explicit round-trip stop ack with settled measured
+                        # joint velocities (<0.05 rad/s), and no competing external arm writer.
                         try:
                             bridge.check()
-                            if hasattr(bridge, "stop_arm_output"):
-                                bridge.stop_arm_output()
+                            if not hasattr(bridge, "stop_arm_output"):
+                                return {"confirmed": False, "reason": "bridge_stop_ack_unsupported"}
+                            ack = bridge.stop_arm_output()
                         except Exception as exc:
                             return {"confirmed": False, "reason": "bridge_stop_unconfirmed: " + str(exc)}
+                        if not isinstance(ack, dict) or ack.get("confirmed") is not True:
+                            return {"confirmed": False,
+                                    "reason": (ack or {}).get("reason", "arm_stop_ack_unconfirmed"),
+                                    "ack": ack}
                         if (self.last_external_command_ns is not None
                                 and self.clock() - self.last_external_command_ns < 1_000_000_000):
                             return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
-                        return {"confirmed": True, "strategy": "a3_t3d0_cut_hold_verified",
-                                "evidence": "field_verified_20261211_cut_drift_0.0186rad_5s"}
+                        return {"confirmed": True, "strategy": "a3_t3d0_cut_velocity_verified",
+                                "max_joint_velocity_rad_s": ack.get("max_joint_velocity_rad_s")}
                     if self.bus_factory is not None:
                         bus = self.bus_factory(bridge=bridge, observe=self._live_observation,
                                                stop_strategy=verified_a3_cut_stop,

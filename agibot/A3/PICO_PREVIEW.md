@@ -100,7 +100,7 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 1. 确认 MDU `motion_player` 已停止（`56444` 端口未监听）且运控处于 `MOTION/RUNNING`。
 2. 在画布连接 `teleop_device` 输出（`/teleop/command`）与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`；`config.yaml` 默认 `default_mode: "live"`，也可显式传入 `mode="preview"` 进行只读检查。
 3. 启动后，`teleop_control` 在独立协调进程及隔离域 42/232 桥接进程中运行；启动及每 4 秒持续探测 MDU `:56444` 确认 `motion_player` 未监听，持续监测 `GetAction`（`MOTION`）、三路急停开关和 `/motion/control/arm_joint_command` 外部写入流。任一前提不满足或超时均自动暂停输出。
-4. 在握把松开状态长按 X+A 1 秒标定；松键后轻握双 Grip 接通实时 14 关节双臂跟随；松开任一握把立即停发并经桥接健康校验后释放本地租约（A3_ULTRA_T3D0 实测断流原地保持）；重握平滑续接；长按 Y+B 1 秒结束本轮。
+4. 在握把松开状态长按 X+A 1 秒标定；松键后轻握双 Grip 接通实时 14 关节双臂跟随；松开任一握把立即停发并等待 `robot_live` 子进程基于停发后新鲜 `/motion/control/arm_joint_state` 确认 14 关节实测速度全部 `< 0.05 rad/s`（`arm_stop_ack`）后才释放本地租约（超时、仍在运动或桥接异常则 fail-closed 保留租约进故障态）；重握平滑续接；长按 Y+B 1 秒结束本轮。
 5. 数值进程故障后可显式调用 `prepare` 重建；若桥接故障或外部命令侵入，先查明原因再停止并重启卡片。
 
 ## 记录和恢复

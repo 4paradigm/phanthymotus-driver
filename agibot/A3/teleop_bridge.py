@@ -9,6 +9,7 @@ release edge. Feedback uses latest snapshots. No ROS daemon is started/stopped.
 from collections import deque
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -92,6 +93,9 @@ class PreviewBridge:
     def __init__(self, profile="/opt/phanthy-motus/dds-local.xml", *, live=False, robot_profile=None):
         self.live = bool(live)
         self.lock = threading.Lock()
+        self.stop_ack_cond = threading.Condition(self.lock)
+        self.stop_ack_seq = 0
+        self.stop_acks = {}
         self.arm_write_lock = threading.Lock()
         self.events = deque(maxlen=128)
         self.latest_feedback = None
@@ -172,6 +176,9 @@ class PreviewBridge:
                         self.latest_estop = value
                     elif value.get("kind") == "authority" and role == "robot_live":
                         self.latest_authority = value
+                    elif value.get("kind") == "arm_stop_ack" and role == "robot_live":
+                        self.stop_acks[value.get("seq")] = value
+                        self.stop_ack_cond.notify_all()
                     else:
                         if len(self.events) == self.events.maxlen:
                             raise ValueError("preview_input_overflow")
@@ -181,6 +188,10 @@ class PreviewBridge:
         finally:
             if not self.closed.is_set():
                 self.fault = self.fault or "preview_bridge_process_exited"
+            cond = getattr(self, "stop_ack_cond", None)
+            if cond is not None:
+                with cond:
+                    cond.notify_all()
 
     def drain(self):
         self.check()
@@ -201,16 +212,29 @@ class PreviewBridge:
                 self.latest_mode = None
             return events
 
-    def stop_arm_output(self):
+    def stop_arm_output(self, timeout=.6):
         if not self.live:
-            return
+            return {"confirmed": False, "reason": "not_live_bridge"}
         self.check()
-        payload = json.dumps({"kind": "arm_stop"}, separators=(",", ":")) + "\n"
+        with self.stop_ack_cond:
+            self.stop_ack_seq += 1
+            seq = self.stop_ack_seq
+        payload = json.dumps({"kind": "arm_stop", "seq": seq}, separators=(",", ":")) + "\n"
         with self.arm_write_lock:
             if self.closed.is_set() or len(self.children) < 2 or self.children[1].poll() is not None:
                 raise ValueError("robot_live_bridge_unavailable")
             self.children[1].stdin.write(payload)
             self.children[1].stdin.flush()
+        deadline = time.monotonic() + timeout
+        with self.stop_ack_cond:
+            while seq not in self.stop_acks:
+                if self.fault or self.closed.is_set():
+                    return {"confirmed": False, "reason": self.fault or "bridge_closed"}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"confirmed": False, "reason": "arm_stop_ack_timeout"}
+                self.stop_ack_cond.wait(remaining)
+            return self.stop_acks.pop(seq)
 
     def send_arm_reference(self, names, positions, velocities, efforts):
         if not self.live:
@@ -334,13 +358,26 @@ def serve(role, protocol):
         threading.Thread(target=reader, daemon=True).start()
     else:
         samples = JointSamples()
+        arm_vel_lock = threading.Lock()
+        arm_vel_cond = threading.Condition(arm_vel_lock)
+        arm_vel_state = {"received_ns": 0, "max_abs_vel": None}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         def joint(msg, name):
+            now_ns = time.monotonic_ns()
             stamp = msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
             try:
-                samples.update(name, list(msg.name), list(msg.position), stamp, time.monotonic_ns())
+                samples.update(name, list(msg.name), list(msg.position), stamp, now_ns)
             except ValueError as exc:
                 emit({"kind": "fault", "reason": str(exc)})
+            if name == "arm" and role == "robot_live":
+                raw_vel = list(getattr(msg, "velocity", ()))
+                max_vel = (max(abs(float(v)) for v in raw_vel)
+                           if len(raw_vel) == 14 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_vel)
+                           else None)
+                with arm_vel_cond:
+                    arm_vel_state["received_ns"] = now_ns
+                    arm_vel_state["max_abs_vel"] = max_vel
+                    arm_vel_cond.notify_all()
         for name in ("arm", "waist"):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
@@ -401,7 +438,28 @@ def serve(role, protocol):
                         if cmd.get("kind") == "arm_command":
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                         elif cmd.get("kind") == "arm_stop":
-                            pass  # Explicit software write boundary acknowledged.
+                            # Stop writing and wait for a fresh post-stop arm_joint_state sample
+                            # proving measured joint speeds settled below 0.05 rad/s.
+                            stop_ns = time.monotonic_ns()
+                            deadline = time.monotonic() + .4
+                            settled = False
+                            observed_vel = None
+                            with arm_vel_cond:
+                                while not stop.is_set():
+                                    if (arm_vel_state["received_ns"] >= stop_ns
+                                            and arm_vel_state["max_abs_vel"] is not None):
+                                        observed_vel = arm_vel_state["max_abs_vel"]
+                                        if observed_vel < .05:
+                                            settled = True
+                                            break
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    arm_vel_cond.wait(remaining)
+                            emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
+                                  "confirmed": settled,
+                                  "max_joint_velocity_rad_s": observed_vel,
+                                  "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
                     except Exception as exc:
                         emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
                         return

@@ -487,6 +487,8 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.input.setUp()
         self.bridges = []
         self.published = []
+        self.stop_ack = {"confirmed": True, "max_joint_velocity_rad_s": 0.0073,
+                         "reason": "measured_joints_settled"}
         self.positions = [-.25, .3, .15, .5, .1, -.2, .1,
                           -.25, -.3, -.15, .5, -.1, -.2, -.1]
         self.feedback_seq = 0
@@ -495,6 +497,7 @@ class LiveTeleopCardTests(unittest.TestCase):
             bridge.live = live
             bridge.send_arm_reference = lambda names, pos, vel, eff: self.published.append(
                 (tuple(names), tuple(pos), tuple(vel), tuple(eff)))
+            bridge.stop_arm_output = lambda: dict(self.stop_ack) if self.stop_ack is not None else None
             self.bridges.append(bridge)
             return bridge
         self.card = TeleopPreviewCard(
@@ -615,6 +618,32 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(self.card.executor.reason, "arm_stop_unconfirmed")
         self.assertIsNotNone(self.card.executor.lease)
         self.bridges[0].fault = None
+
+    def test_live_stop_fails_closed_when_joints_still_moving_or_ack_unconfirmed(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertGreaterEqual(len(self.published), 1)
+        # Child reports joints still moving (>0.05 rad/s): lease must NOT be released.
+        self.stop_ack = {"confirmed": False, "max_joint_velocity_rad_s": 0.25,
+                         "reason": "joints_not_confirmed_settled"}
+        self.card.executor.pause("operator_not_engaged")
+        self.assertEqual(self.card.executor.state, "fault")
+        self.assertEqual(self.card.executor.reason, "arm_stop_unconfirmed")
+        self.assertIsNotNone(self.card.executor.lease)
+        # Restore settled ack for tearDown cleanup.
+        self.stop_ack = {"confirmed": True, "max_joint_velocity_rad_s": 0.007,
+                         "reason": "measured_joints_settled"}
 
     def test_live_mode_blocks_output_without_verified_motion_and_estop(self):
         self._start_live()
