@@ -103,6 +103,21 @@ def test_stop_lifecycle_cancels_and_returns_idle(waist):
     backend.acquire.assert_not_called()
 
 
+def test_status_reports_stopped_and_active_lifecycle(waist):
+    plugin, backend = waist
+    backend.status.return_value = {"state": "ready", "powered": True}
+    assert plugin.dispatch("stop", {}) == {"state": "idle"}
+    stopped = plugin.dispatch("status", {})
+    assert stopped["state"] == "stopped"
+    assert stopped["accepting"] is False
+    assert stopped["active_job"] is False
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    ready = plugin.dispatch("status", {})
+    assert ready["state"] == "ready"
+    assert ready["accepting"] is True
+    assert ready["active_job"] is False
+
+
 def test_interrupt_sets_running_motion_cancel_event(waist):
     plugin, backend = waist
 

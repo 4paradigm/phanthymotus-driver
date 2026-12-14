@@ -167,7 +167,7 @@ class WaistCard:
         if action in ("info", "waist"):
             return self.get_tool()
         if action == "status":
-            return self.control.status()
+            return self._status()
         if action == "start":
             return self.start()
         if action == "stop":
@@ -185,6 +185,17 @@ class WaistCard:
                 return self._start_job(action, args)
             return self._power(action == "power_on", args)
         raise ValueError(f"unsupported waist action: {action}")
+
+    def _status(self):
+        result = dict(self.control.status())
+        with self._lock:
+            accepting = self._accepting
+            active = self._active
+        result["accepting"] = accepting
+        result["active_job"] = active
+        if not accepting:
+            result["state"] = "stopped"
+        return result
 
     def _validate_move_args(self, action, args):
         if args.get("confirm_move") is not True:
