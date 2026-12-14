@@ -106,3 +106,7 @@ can temporarily publish low-rate ISAPI JPEGs; `info` then reports
 its own decoder. It uses the existing credential Secret for Digest RTSP and
 the verified certificate for HTTPS snapshot requests. The decoder's
 credential input stays on its private stdin and is absent from process args.
+
+## Thermometry stream
+
+The optional thermometry Card uses the shared QueryCard to acquire the verified 640x512 Celsius matrix at 1 Hz by default (configurable in (0,1] Hz). start/stop own its sampling thread; idle info does no I/O. The matrix topic remains /<namespace>/lynx_m20/thermometry/matrix. Errors and timeouts emit data=null, available=false and cleared min/mean/max values. Failed frames do not reuse the previous matrix. Query reads existing rules; matrix/point/region remain available on demand. Raw matrix data is omitted from MCP info to bound the response size. Request timeout defaults to 2 seconds; physical interfaces and temperature encoding are unchanged.
