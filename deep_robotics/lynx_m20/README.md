@@ -110,3 +110,9 @@ credential input stays on its private stdin and is absent from process args.
 ## PTZ status
 
 Optional read-only ptz_state uses the shared QueryCard at 1 Hz, channel 1. start/stop own only this sampling thread; no hardware control is sent. info is passive while idle, query requests a live sample. Raw azimuth/elevation/absoluteZoom are retained; degree scales, zoom ratio and motion state remain unknown. A failed read clears the previous position.
+
+## PTZ control (disabled by default)
+
+ptz is a separate actuator and depends on the shared authenticated client and independent ptz_state. Registration does not grant motion permission. enabled, allow_control, exclusive_control_verified and installation_clearance_verified must all be true before any control; momentary_verified and absolute_stop_verified separately gate each command type. These physical verification flags remain false until supervised hardware acceptance.
+
+Relative pulses require integer speeds within an explicitly verified limit (hard ceiling 20) and 100-1000 ms duration. AbsoluteEx targets must fit installation bounds and fresh device capabilities. Requests use a validated 0.1-1 s socket timeout and absolute feedback has a 2 s observation deadline. Socket timeouts do not guarantee a hard physical stop. Concurrent commands are rejected; stop wakes the active command and all submitted movement paths attempt a zero command in finally. A failed stop latches an error until explicit stopmotion is acknowledged. Lifecycle info/start/idle stop issue no hardware commands. Responses distinguish interruption, target feedback and stop acknowledgment; physical_confirmed always remains false.

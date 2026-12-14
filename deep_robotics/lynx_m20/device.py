@@ -622,6 +622,10 @@ def build_plugins(config, namespace, ros2):
             from ptz_state import build
             card = build(nodes, namespace, config["ptz_state"])
             plugins.append(card)
+        if config.get("ptz", {}).get("enabled") is True:
+            from ptz import build
+            card = build(nodes, namespace, config["ptz"])
+            plugins.append(card)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:
