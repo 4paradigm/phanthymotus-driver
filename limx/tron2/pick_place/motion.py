@@ -9,7 +9,7 @@ from completion import (ARRIVAL_GRACE, STABILITY_DEG, STABILITY_SECONDS, TOLERAN
 from gripper import TOLERANCE, raw_from_mm, state_data
 from pose import Geometry, HEAD_CENTER, HEAD_KEEP_OUT
 from reset import duration_for_change
-from vendor import motion_readiness, validate_movej, validate_movep
+from vendor import MOVE_P_BOUNDS, motion_readiness, validate_movej, validate_movep
 
 # LimX tron2_env _second_joint: lift sideways before swinging forward.
 SIDE_Q = [
@@ -46,7 +46,8 @@ def _check_path(start, goal, floor, side_lift=False):
             raise ValueError('MoveJ arm clearance')
         for chain in (left, right):
             # Only the lateral lift may start below the floor, behind the bench.
-            if any(p[2] < floor and (not side_lift or p[0] > .05) for p in chain[4:]):
+            if any(p[2] < floor and (not side_lift or p[0] >= MOVE_P_BOUNDS['left'][0][0])
+                   for p in chain[4:]):
                 raise ValueError('MoveJ below safety floor')
             for a, b in (*zip(chain[:5], chain[1:6]), (chain[4], chain[6])):
                 delta = [y-x for x, y in zip(a, b)]

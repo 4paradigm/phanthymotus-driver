@@ -261,6 +261,14 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await job.observe()
 
+    def test_side_lift_clearance_ends_at_workbench_edge(self):
+        start = [0.0] * 14
+        motion._check_path(start, motion.SIDE_Q, -.45, side_lift=True)
+        with self.assertRaisesRegex(ValueError, 'floor'):
+            motion._check_path(start, motion.SIDE_Q, -.45)
+        with self.assertRaisesRegex(ValueError, 'floor'):
+            motion._check_path(start, Q, -.45, side_lift=True)
+
     def test_movej_preflight_table_links_and_arm_spacing(self):
         home = list(map(math.radians, NOMINAL_HOME))
         floor = CFG['table_z_min_m']
