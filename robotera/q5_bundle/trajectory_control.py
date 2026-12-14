@@ -158,10 +158,11 @@ class TrajectoryControl:
                 raise ValueError("recording_changed_after_preview")
             if recording["frames"][0]["kind"] != "target":
                 raise ValueError("recording_initial_target_missing")
-            # 回放只能复用遥操 live 会话建好的 ControlSink；没有 sink 就没有
-            # 安全链，宁可直接拒绝也不自己造一条直发路径。
-            if self.control._mode == "live" and self.control._sink is None:
-                raise ValueError("replay_requires_live_session")
+            # 回放只能走 live 会话里由遥操卡建好的 ControlSink。shadow 下
+            # _send_frame 只推进内部参考，绝不能把“没下发”报成 completed；
+            # 没有 sink 也没有安全链，同样拒绝，而不是自建一条直发路径。
+            if self.control._mode != "live" or self.control._sink is None:
+                raise ValueError("live_replay_required")
             ident = secrets.token_hex(16)
             with self.control._lock:
                 if generation != self.control._generation:
@@ -238,6 +239,9 @@ class TrajectoryControl:
         try:
             if self.cancel.is_set():
                 raise ValueError("replay_cancelled")
+            # 纵深防御：即使有人绕过 play() 直接调 _run，也没有 shadow 完成态。
+            if self.control._mode != "live" or self.control._sink is None:
+                raise ValueError("live_replay_required")
             self._idle(exclude_current=True)
             self._move_to_start(recording)
             self.last_action["phase"] = "replaying"

@@ -243,6 +243,18 @@ def t_replay_routes_through_control_sink():
 # ---- 真实 play() 路径：worker 不能被自己创建的回放线程判成 replay_active ----
 def t_replay_play_worker_reaches_completion():
     plugin, _ = make_plugin()
+    plugin._mode = "live"
+    published = []
+    plugin._router.acquire = lambda owner: True
+    plugin._router.publish = lambda positions: (
+        published.append(dict(positions)) or True)
+    sink = ControlSink(plugin._descriptor, plugin._apply,
+                       clock=plugin._mono_ms,
+                       wall_clock=lambda: int(plugin._wall_now_ms()),
+                       require_observation=True)
+    sink.rebase([0.0] * 14)
+    plugin._sink = sink
+
     status = _record_two_frames(plugin)
     calls = []
     plugin.trajectory.notify = (
@@ -257,6 +269,7 @@ def t_replay_play_worker_reaches_completion():
     assert plugin.trajectory.last_action["status"] == "completed", \
         plugin.trajectory.last_action
     assert plugin.trajectory.last_action["result"]["trajectory_completed"] is True
+    assert published, "completed replay must have sent targets through the sink"
     assert calls and calls[-1][1] == "completed"
     assert calls[-1][3] == "q5_teaching"
 
@@ -278,32 +291,16 @@ def t_recorder_checksum_parity():
     assert len(recording["frames"]) == 2
 
 
-# ---- 回放终态通知必须匹配 q5_acp.notify 的四参数签名，且正常完成不被误判 ----
-def t_replay_completion_notify_shape():
+# ---- shadow 下 play/run 必须拒绝，不能把“没下发”报成 completed ----
+def t_shadow_replay_rejected():
     plugin, _ = make_plugin()
-    calls = []
-
-    def notify(action_id, status, result, tool):
-        # 与 q5_acp.notify(action_id, status, result, tool) 同形。
-        calls.append((action_id, status, dict(result), tool))
-
-    plugin.trajectory.notify = notify
-    plugin.trajectory.last_action = {
-        "action_id": "replay-1", "status": "running",
-        "phase": "moving_to_start", "result": {}}
-    plugin.trajectory.last_q = [0.0] * 14
-    recording = {
-        "filename": "terminal.jsonl", "sha256": "deadbeef", "duration_ns": 0,
-        "frames": [{"kind": "target", "target_q": [0.0] * 14, "t_ns": 0}],
-    }
-    plugin.trajectory._run("replay-1", recording)
-
-    assert len(calls) == 1, calls
-    action_id, status, result, tool = calls[0]
-    assert action_id == "replay-1"
-    assert status == "completed"
-    assert result["trajectory_completed"] is True
-    assert tool == "q5_teaching"
+    status = _record_two_frames(plugin)
+    try:
+        plugin.trajectory.play({"filename": status["filename"], "execute": True})
+        raise AssertionError("shadow replay must be rejected")
+    except ValueError as exc:
+        assert "live_replay_required" in str(exc)
+    assert plugin.trajectory.thread is None
 
 
 if __name__ == "__main__":
@@ -316,7 +313,7 @@ if __name__ == "__main__":
     check("回放经 ControlSink 钳制下发", t_replay_routes_through_control_sink)
     check("play 回放线程不被自锁拒绝", t_replay_play_worker_reaches_completion)
     check("Recorder 校验和与 read_recording 一致", t_recorder_checksum_parity)
-    check("回放终态通知四参数与 completed", t_replay_completion_notify_shape)
+    check("shadow 回放被拒绝", t_shadow_replay_rejected)
     failed = 0
     for name, ok, detail in RESULTS:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}{'' if ok else ' — ' + detail}")
