@@ -1,6 +1,7 @@
 """离线覆盖 A3 控制时序与实际 URDF 求解。"""
 
 import importlib.util
+import math
 import sys
 import threading
 import time
@@ -87,14 +88,13 @@ class ArmFollowerTest(unittest.TestCase):
         frame = {
             "connection_epoch": epoch, "space_epoch": 1, "sequence": self.sequence,
             "received_monotonic_ns": self.now - delivery_ns,
+            "source_monotonic_ns": self.now - delivery_ns if source_ns is None else source_ns,
             "head_reference": {"tracked": True, "orientation_xyzw": IDENTITY},
             "left": {"tracked": tracked, "grip": left, "position": [offset, 0., 0.],
                      "orientation_xyzw": IDENTITY},
             "right": {"tracked": True, "grip": right, "position": [0., 0., 0.],
                       "orientation_xyzw": IDENTITY},
         }
-        if source_ns is not None:
-            frame["source_monotonic_ns"] = source_ns
         for side, ok, end in (("left", "x", "y"), ("right", "a", "b")):
             frame[side]["controls"] = {"buttons": {
                 ok: {"available": True, "pressed": confirm or ok == held_button},
@@ -368,76 +368,85 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertFalse(self.follower.status()["active"])
         self.assertFalse(self.robot.claimed)
 
-    def test_delayed_solution_age_uses_input_stamp_and_never_exceeds_50_ms(self):
+    def test_60ms_solve_is_usable_without_extending_the_original_deadline(self):
         self.engage()
         first = self.robot.messages[-1]
         self.frame(1., 1., offset=.1, solve=False)
         # 模拟求解耗时，期间发令线程仍正常运行。
         def stall():
-            for _ in range(5):
+            for _ in range(6):
                 self.now += 10_000_000
                 self.follower.tick()
-            self.now += 1
 
         self.chains["left"].on_inverse = stall
         self.follower._solve_latest()
-        self.frame(1., 1., offset=.1, solve=False)
         self.assertTrue(all(message == first for message in self.robot.messages))
+        self.now += 10_000_000
+        self.follower.tick()
         status = self.follower.status()
         self.assertTrue(status["active"])
-        self.assertEqual(status["reason"], "holding_last_command")
-        self.assertEqual(status["target"]["late_count"], 1)
-        self.chains["left"].on_inverse = None
-        self.frame(1., 1., offset=.05)
+        self.assertEqual(status["reason"], "following")
+        self.assertEqual(status["target"]["max_age_ms"], 300)
+        self.assertEqual(status["target"]["last_age_ms"], 60.)
+        self.assertEqual(status["target"]["late_count"], 0)
         self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
-
-    def test_one_input_cannot_keep_advancing_the_arms(self):
-        self.engage()
-        self.frame(1., 1., offset=.1)
-        moved = self.robot.messages[-1]
-        self.assertGreater(moved["left_0"], 0.)
-        for _ in range(30):
-            self.now += 10_000_000
+        for _ in range(23):
             self.follower.update_guard()
+            self.now += 10_000_000
             self.follower.tick()
-            self.assertEqual(self.robot.messages[-1], moved)
-        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
-        self.now += 1
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertFalse(self.robot.claimed)
+
+    def test_single_target_advances_with_g1_smoothing_until_300ms_without_new_ik(self):
+        self.engage()
+        with patch.object(self.chains["left"], "inverse", wraps=self.chains["left"].inverse) as solve:
+            self.frame(1., 1., offset=.04)
+            for tick in range(1, 31):
+                if tick > 1:
+                    self.now += 10_000_000
+                    self.follower.update_guard()
+                    self.follower._solve_latest()
+                    self.follower.tick()
+                expected = .04 * (1 - math.exp(-tick * .01 / .12))
+                self.assertAlmostEqual(self.robot.messages[-1]["left_0"], expected)
+                self.assertEqual(self.follower.status()["reason"], "following")
+            solve.assert_called_once()
+        count = len(self.robot.messages)
+        self.now += 10_000_000
         self.follower.tick()
-        self.assertEqual(self.follower.status()["reason"], "input_timeout")
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertEqual(len(self.robot.messages), count)
         self.assertFalse(self.robot.claimed)
 
     def test_first_target_too_old_never_claims_arms(self):
         def stall():
-            self.now += 50_000_001
+            self.now += 300_000_000
+            self.follower.update_guard()
 
         self.chains["left"].on_inverse = stall
         self.engage()
-        self.assertEqual(self.follower.status()["reason"], "waiting_fresh_target")
-        self.assertFalse(self.robot.claimed)
-        # 首帧迟到后，即使手柄继续发帧也不能无限期等待首个有效解。
-        for _ in range(25):
-            self.follower.update_guard()
-            self.frame(1., 1., solve=False)
         self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertEqual(self.follower.status()["target"]["late_count"], 1)
+        self.assertFalse(self.robot.claimed)
         self.assertFalse(self.robot.messages)
 
     def test_first_target_rechecks_age_immediately_before_publication(self):
         publish = self.robot.publish_teleop_arms
 
         def prepare(positions, *, before_publish):
-            self.now += 50_000_001
+            self.now += 1
             publish(positions, before_publish=before_publish)
 
+        def stall():
+            self.now += 299_999_999
+            self.follower.update_guard()
+
+        self.chains["left"].on_inverse = stall
         with patch.object(self.robot, "publish_teleop_arms", prepare):
             self.engage()
         self.assertFalse(self.robot.messages)
         self.assertFalse(self.robot.claimed)
-        self.assertEqual(self.follower.status()["reason"], "waiting_fresh_target")
-        self.frame(1., 1., offset=.1)
-        self.frame(1., 1., offset=.1)
-        self.assertTrue(self.robot.claimed)
-        self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
 
     def slow_frame(self, *, sample_ms=97, gap_ms=97, grip=1., offset=.1, delivery_ms=0):
         """模拟头显独立时钟和 ADU 定时发令，绝不补发手柄帧。"""
@@ -452,28 +461,50 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(grip, 1., offset=offset, source_ns=self.source_ns, period_ns=period,
                    delivery_ns=round(delivery_ms * 1e6))
 
-    def engage_slow(self):
+    def engage_slow(self, delivery_ms=0):
         self.source_ns = 8_100_000_000_000
         for i in range(14):
             self.follower.update_guard()
             self.source_ns += 97_000_000
             grip = 1. if i == 13 else 0.
-            self.frame(grip, grip, confirm=i < 12, period_ns=97_000_000, source_ns=self.source_ns)
+            self.frame(grip, grip, confirm=i < 12, period_ns=97_000_000, source_ns=self.source_ns,
+                       delivery_ns=round(delivery_ms * 1e6))
         self.assertTrue(self.robot.claimed)
 
-    def test_steady_low_rate_uses_fresh_targets_once_per_sequence(self):
+    def test_steady_low_rate_tracks_between_samples_without_exceeding_speed(self):
         self.engage_slow()
         # 连续序号的头显采样和 ADU 收包间隔取自现场记录，位姿为模拟值。
         for sample, gap in [(96.641, 92.534), (96.359, 102.890), (98.436, 96.876),
                             (96.245, 101.438), (96.784, 92.945), (98.695, 98.033)]:
             before = len(self.robot.messages)
-            held = self.robot.messages[-1]
             self.slow_frame(sample_ms=sample, gap_ms=gap)
             self.assertTrue(self.robot.claimed)
-            self.assertTrue(all(row == held for row in self.robot.messages[before:-1]))
-            self.assertGreater(self.robot.messages[-1]["left_0"], held["left_0"])
+            trajectory = [row["left_0"] for row in self.robot.messages[before - 1:]]
+            if trajectory[0] > 0.:
+                self.assertGreater(trajectory[1], trajectory[0])
+            for previous, current in zip(trajectory, trajectory[1:]):
+                self.assertLessEqual(current - previous, MAX_JOINT_RATE * .01 + 1e-12)
+                self.assertLessEqual(current, .1)
+            self.assertGreater(trajectory[-1], trajectory[0])
         self.slow_frame(grip=0.)
         self.assertFalse(self.robot.claimed)
+
+    def test_97ms_source_with_60ms_delivery_tracks_then_stops_on_release(self):
+        for initial in (0, 60):
+            with self.subTest(initial_delivery_ms=initial):
+                self.setUp()
+                self.engage_slow(delivery_ms=initial)
+                for _ in range(10):
+                    self.slow_frame(delivery_ms=60)
+                    self.assertTrue(self.robot.claimed)
+                self.assertEqual(self.follower.status()["target"]["last_age_ms"], 60.)
+                self.assertEqual(self.follower.status()["reason"], "following")
+                self.assertGreater(self.robot.messages[-1]["left_0"], .09)
+                self.slow_frame(delivery_ms=60, grip=0.)
+                self.assertFalse(self.robot.claimed)
+                count = len(self.robot.messages)
+                self.follower.tick()
+                self.assertEqual(len(self.robot.messages), count)
 
     def test_steady_source_intervals_up_to_300ms_can_deliver_fresh_targets(self):
         for sample in (130, 166, 200, 300):
@@ -586,9 +617,12 @@ class ArmFollowerTest(unittest.TestCase):
     def test_idle_delays_cannot_extend_confirmation_beyond_the_input_timeout(self):
         self.engage()
         self.frame(0., 0.)
-        for _ in range(3):
+        # 头显仅过去 30 ms，卡片已经过去 300 ms，三帧都有积压。
+        start = self.now
+        for i in range(1, 4):
             self.follower.update_guard()
-            self.frame(0., 0., period_ns=100_000_000, delivery_ns=60_000_000)
+            self.frame(0., 0., period_ns=100_000_000, delivery_ns=60_000_000,
+                       source_ns=start + i * 10_000_000)
         self.frame(1., 1.)
         self.assertEqual(self.follower.status()["reason"], "release_controls_after_input_loss")
         self.assertFalse(self.robot.claimed)
@@ -661,18 +695,14 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(0., 0.)
         self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
 
-    def _prepare_target_at_50ms(self):
+    def test_target_crossing_50ms_during_message_preparation_still_advances(self):
         self.engage()
-        self.frame(1., 1., offset=.1, solve=False)
+        self.frame(1., 1., offset=.1)
         for _ in range(4):
             self.now += 10_000_000
             self.follower.tick()
-        self.follower._solve_latest()
         self.now += 10_000_000
-
-    def test_target_expiring_before_dds_holds_once_then_accepts_a_fresh_target(self):
-        self._prepare_target_at_50ms()
-        count = len(self.robot.messages)
+        previous = self.robot.messages[-1]["left_0"]
         publish = self.robot.publish_teleop_arms
 
         def prepare(positions, *, before_publish):
@@ -681,21 +711,46 @@ class ArmFollowerTest(unittest.TestCase):
 
         with patch.object(self.robot, "publish_teleop_arms", prepare):
             self.follower.tick()
-        self.assertTrue(self.robot.claimed)
-        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
-        self.assertEqual(len(self.robot.messages), count + 1)
-        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
-        # 此时距上次输入已有 60 ms，第一帧先恢复连续性。
-        self.frame(1., 1., offset=.1)
-        self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
-        self.frame(1., 1., offset=.1)
-        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+        self.assertEqual(self.follower.status()["reason"], "following")
+        self.assertGreater(self.robot.messages[-1]["left_0"], previous)
+
+    def test_solution_expiry_during_feedback_or_message_build_prevents_output(self):
+        for phase in ("feedback", "publish"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.engage()
+                self.frame(1., 1., offset=.1)
+                for _ in range(29):
+                    self.now += 10_000_000
+                    self.follower.update_guard()
+                    self.follower.tick()
+                count = len(self.robot.messages)
+                self.now += 9_999_999
+                publish = self.robot.publish_teleop_arms
+
+                def read():
+                    if phase == "feedback":
+                        self.now += 1
+                    return self.robot.feedback
+
+                def prepare(positions, *, before_publish):
+                    if phase == "publish":
+                        self.now += 1
+                    publish(positions, before_publish=before_publish)
+
+                with patch.object(self.robot, "teleop_joint_feedback", read), \
+                        patch.object(self.robot, "publish_teleop_arms", prepare):
+                    self.follower.tick()
+                self.assertFalse(self.robot.claimed)
+                self.assertEqual(len(self.robot.messages), count)
+                self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
 
     def test_substituting_a_hold_still_rechecks_robot_state(self):
-        self._prepare_target_at_50ms()
+        self.engage()
+        self.frame(1., 1., offset=.1, tick=False)
         count = len(self.robot.messages)
         publish = self.robot.publish_teleop_arms
-        delays = iter((1, 290_000_000))
+        delays = iter((20_000_000, 250_000_000))
 
         def prepare(positions, *, before_publish):
             self.now += next(delays)
@@ -706,6 +761,24 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), count)
         self.assertEqual(self.follower.status()["reason"], "robot_state_stale")
+
+    def test_old_target_cannot_restart_while_waiting_for_a_recovery_solution(self):
+        self.engage_slow()
+        self.slow_frame(offset=.1)
+        self.slow_frame(gap_ms=157, offset=-.1)
+        held = self.robot.messages[-1]
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.follower.update_guard()
+        for _ in range(3):
+            self.now += 10_000_000
+            self.follower.tick()
+        self.frame(1., 1., offset=-.1, period_ns=7_000_000,
+                   source_ns=self.source_ns + 97_000_000, solve=False)
+        self.assertEqual(self.robot.messages[-1], held)
+        self.follower._solve_latest()
+        self.now += 10_000_000
+        self.follower.tick()
+        self.assertLess(self.robot.messages[-1]["left_0"], held["left_0"])
 
     def test_replay_of_recorded_stationary_gap_keeps_output_period(self):
         first = (0.,) * 14
