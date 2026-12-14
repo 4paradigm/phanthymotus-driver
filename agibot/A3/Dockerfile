@@ -22,8 +22,12 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_UR
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
     pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
+# ros-base lacks Pinocchio, Coal and EigenPy. These 14 locked packages are the
+# runtime dependencies of pin on CPython 3.10/arm64. Discard bundled C++ headers
+# in the install layer; FK/IK uses the prebuilt Python extensions and libraries.
 RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -i ${PYPI_MIRROR} \
       -r /tmp/agibot-a3-teleop-requirements.txt && \
+    rm -rf /usr/local/lib/python3.10/dist-packages/cmeel.prefix/include && \
     python3 -m pip check && rm -f /tmp/agibot-a3-teleop-requirements.txt
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/

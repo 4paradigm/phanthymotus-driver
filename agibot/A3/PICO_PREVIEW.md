@@ -28,7 +28,15 @@
    - 完整跑通配对 → X+A 标定 → 双 Grip 接通 → 右臂独立向上抬升 **22 cm**（`base_R Z=-0.234 m` → 实测 `meas_R Z=-0.015 m`，左臂保持原位 `±1 cm`）。
    - 实测性能：882 次 IK 求解均值 **1.60 ms**（P95 **3.73 ms**，**0 次拒绝**），881 次安装端到端均值 **16.89 ms**（P95 **23.92 ms**），1360 帧 100 Hz 输出间隔均值 **10.007 ms**、最大 **24.67 ms**（**0 次 > 30 ms**）。
 
-## ARM64 镜像体积实测（ADU）
+## ARM64 镜像体积与运行依赖
+
+### 双卡镜像的依赖核对
+
+对照 `release.261214.a7b5375`，基础镜像 `ros-base`（`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`）的 15 个文件系统层均匹配。基础镜像包含 NumPy，缺少 Pinocchio、Coal、CMeel 和 EigenPy。按 Linux ARM64 / CPython 3.10 上 `pin==3.4.0` 的安装元数据逐级解析默认依赖，含自身共 14 个包，恰好对应 `requirements-teleop.txt`。工作台复用 G1 的 Python 和 HTML 文件，无新增第三方依赖。
+
+这些 wheel 自带 C++ 开发文件。双卡初版的 `cmeel.prefix/include` 有 16,819 个文件，约 162 MB。新构建在安装层内移除该目录，保留 Python 模块、动态库和包元数据，再执行 `pip check` 和镜像自检。
+
+### #699 原版镜像记录（ADU，精简前）
 
 - 实测镜像：`bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agibot/a3-ultra:release.261211.262b000`（`sha256:c1f8311aa97688fb5c33dfec0ccb7cbeb96f65b7d3b4c43d761cedb7208cfce1`）
 - 镜像总大小：`1,950,804,589` bytes（约 1.95 GB / 1.82 GiB）
@@ -183,8 +191,6 @@ curl -fsS --max-time 15 http://127.0.0.1:15719/mcp \
 
 ## 依赖说明与后续里程碑
 
-- 当前 Pinocchio 3.4.0 / NumPy 2.2.6 / CMeel / Boost / URDFDOM / Coal / EigenPy 为 14 关节实时 FK/IK 运行必需依赖（`ros-base:latest` 未预装）；Dockerfile 仅接受二进制 wheel 且带 `--no-cache-dir` 与 `pip check`，构建期自动执行 `teleop_selfcheck --image`，实测该依赖层增量 `497 MB`（见上文实测记录）。
+- 双臂跟踪使用已锁定的二进制运行库。依赖来源与镜像精简方式见上文。
 - `teleop_output.py` 与 `device.py` 中的既有 `arm_control` 共用同一跨进程数据卷文件锁（`/opt/phanthy-motus/data/a3-arm-output.lock`），防止本地多卡并发写臂；同时通过桥接持续监测 MDU `:56444`、`GetAction`、三路急停和外部 arm 命令流，并在停发前检查桥接健康状态与显式发送 `arm_stop`。
-- 后续里程碑（不在本 PR 范围内）：
-  1. 头显 A3 实时骨架可视化及末端目标提示。
-  2. A3 示教工作台、保存 Skill 及动作包导入导出。
+- `a3_teaching` 已支持工作台、保存技能和动作包导入导出。头显实时骨架可视化和末端目标提示留待后续开发。
