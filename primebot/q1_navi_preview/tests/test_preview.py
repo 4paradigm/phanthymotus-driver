@@ -128,6 +128,47 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
+    def test_acp_failure_logging_is_sampled_and_omits_exception_details(self):
+        error = OSError("peer reply for https://core.example/private")
+        with patch.dict("os.environ", core_tls_env(), clear=True), \
+                patch("common.vendor_runtime.agent_core_ssl_context"), \
+                patch("urllib.request.urlopen", side_effect=error) as urlopen, \
+                self.assertLogs(plugin.log, level="WARNING") as logs:
+            for i in range(101):
+                self.preview._post_acp(str(i), "completed", {})
+            urlopen.side_effect = None
+            self.preview._post_acp("recovered", "completed", {})
+            urlopen.side_effect = error
+            self.preview._post_acp("failed-again", "completed", {})
+
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "navi ACP callback failure 1 (OSError)",
+            "navi ACP callback failure 100 (OSError)",
+            "navi ACP callback failure 1 (OSError)",
+        ])
+
+    def test_tick_failure_logging_is_sampled_and_info_keeps_latest_error(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        with patch.object(self.preview, "next_command") as next_command, \
+                patch.object(self.preview, "_publish_view"), \
+                self.assertLogs(plugin.log, level="WARNING") as logs:
+            for i in range(101):
+                next_command.side_effect = ValueError(f"bad command {i}")
+                self.preview._tick()
+            self.assertEqual(self.call("info")["error"], "ValueError: bad command 100")
+            next_command.side_effect = None
+            next_command.return_value = None
+            self.preview._tick()
+            next_command.side_effect = ValueError("bad command after recovery")
+            self.preview._tick()
+
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "navi tick failure 1 (ValueError)",
+            "navi tick failure 100 (ValueError)",
+            "navi tick failure 1 (ValueError)",
+        ])
+        self.assertEqual(self.call("info")["error"], "ValueError: bad command after recovery")
+
     def registration_context(self, register, **env):
         class StopRegistration(BaseException):
             pass

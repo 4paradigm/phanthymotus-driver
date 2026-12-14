@@ -55,6 +55,7 @@ TOPIC_FORMAT = "control/velocity"
 
 # How often the descriptor is echoed back into the stream. See next_command.
 _DESCRIPTOR_EVERY = 50
+_FAILURE_LOG_EVERY = 100
 
 # A direct hardware depth topic is allowed to come up after Navi.  Do not wait
 # in ``start`` (that would turn an upstream loading delay into a canvas-wide
@@ -184,6 +185,7 @@ class NaviPlugin:
         self._seq = 0
         self._published = 0
         self._last_error = ""
+        self._tick_failures = 0
         self._last_decision = None
         self._last_tick = 0.0
 
@@ -234,6 +236,7 @@ class NaviPlugin:
         self._acp_action_id = ""
         self._acp_response_sent = set()
         self._acp_pending = {}
+        self._acp_failures = 0
         self._limit_notes: list = []
         self._response_notes: list = []
         self._odom_notes: list = []
@@ -540,6 +543,7 @@ class NaviPlugin:
             self._published = 0
             self._paused = False
             self._last_error = ""
+            self._tick_failures = 0
             self._state = policy_mod.State()
             self._running = True
 
@@ -1701,8 +1705,12 @@ class NaviPlugin:
                     self._published += 1
             except Exception as error:                        # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"
-                log.warning("navi tick failed: %s", error)
+                self._tick_failures += 1
+                if self._tick_failures == 1 or self._tick_failures % _FAILURE_LOG_EVERY == 0:
+                    log.warning("navi tick failure %d (%s)", self._tick_failures,
+                                type(error).__name__[:80])
                 return
+            self._tick_failures = 0
             # Queue the overlay even when the decision yields no plan. Keeping
             # the snapshot under the lifecycle lock prevents enqueue during stop.
             self._publish_view()
@@ -1936,14 +1944,22 @@ class NaviPlugin:
         from common.vendor_runtime import agent_core_ssl_context
 
         url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = agent_core_ssl_context()
-        payload = _json.dumps({"action_id": action_id, "status": status,
-                               "result": result, "tool": "navi",
-                               "ts": time.time()}).encode()
-        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
-                                  headers={"Content-Type": "application/json"})
         try:
+            context = agent_core_ssl_context()
+            payload = _json.dumps({"action_id": action_id, "status": status,
+                                   "result": result, "tool": "navi",
+                                   "ts": time.time()}).encode()
+            request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
+                                      headers={"Content-Type": "application/json"})
             _urllib.urlopen(request, timeout=10, context=context).read()
-            log.info("navi ACP %s: %s", status, result.get("reason"))
         except Exception as error:                            # noqa: BLE001
-            log.warning("navi ACP callback failed: %s", error)
+            with self._lock:
+                self._acp_failures += 1
+                failures = self._acp_failures
+            if failures == 1 or failures % _FAILURE_LOG_EVERY == 0:
+                log.warning("navi ACP callback failure %d (%s)", failures,
+                            type(error).__name__[:80])
+            return
+        with self._lock:
+            self._acp_failures = 0
+        log.info("navi ACP %s: %s", status, result.get("reason"))
