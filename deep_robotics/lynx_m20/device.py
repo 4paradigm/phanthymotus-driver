@@ -612,6 +612,12 @@ def build_plugins(config, namespace, ros2):
         if host_cfg["enabled"] is True:
             from host_health import build as build_host_health
             plugins.append(build_host_health(nodes, namespace, host_cfg))
+
+        if config.get("inspection_camera", {}).get("enabled") is True:
+            from inspection_camera import build
+            camera = build(nodes, namespace, config["inspection_camera"])
+            camera.prepare_core()
+            plugins.append(camera)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:
