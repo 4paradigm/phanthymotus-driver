@@ -685,6 +685,12 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
         self.assertEqual(plugin.dispatch("calibrate", {"joint": 0})["state"], "error")
 
+    def test_calibrate_is_not_offered_on_the_card(self):
+        plugin = KuavoTeleopPlugin({}, "test", None)
+        enum = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
+        self.assertNotIn("calibrate", enum)
+        self.assertIn("prepare", enum)
+
     def test_unknown_mode_is_reported_not_raised(self):
         plugin = KuavoTeleopPlugin({"mode": "turbo"}, "test", None)
         result = plugin.dispatch("start", {"input_topic": "/teleop/command"})
