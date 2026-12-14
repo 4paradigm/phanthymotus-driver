@@ -412,8 +412,8 @@ class TeleopControlPlugin:
                         "description": "检查轨迹并预览关节位置", "readOnly": True},
             "start_difference": {"params": ["filename"], "required": ["filename"],
                                  "description": "查看双臂当前位置和轨迹起点的差值", "readOnly": True},
-            "play": {"params": ["filename"], "required": ["filename"],
-                     "description": "低速移到录制起点并回放；执行前确认机械臂活动空间"},
+            "play": {"params": ["filename", "confirm"], "required": ["filename", "confirm"],
+                     "description": "回放会移动真实双臂。仅在操作员确认本次回放后传入 confirm=true。"},
             "action_status": {"params": ["action_id"], "required": ["action_id"],
                               "description": "查询回放进度和结果", "readOnly": True},
         }
@@ -443,8 +443,15 @@ class TeleopControlPlugin:
                     },
                     "input_topic": {"type": "string"},
                     "filename": {"type": "string", "description": "从录制列表复制完整文件名"},
+                    "confirm": {
+                        "type": "boolean", "default": False, "enum": [False, True],
+                        "oneOf": [{"const": False, "title": "不回放"},
+                                  {"const": True, "title": "已确认，执行真机回放"}],
+                        "description": "请核对轨迹文件，确认双臂和夹爪的活动范围内无人且无障碍物。",
+                    },
                     "action_id": {"type": "string", "description": "回放返回的 action_id"},
                 },
+                "x-is-dangerous": True,
                 "x-completion": {"actions": ["play"], "timeout": 750},
                 "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
                 "x-action-params": actions,
@@ -632,6 +639,8 @@ class TeleopControlPlugin:
     def _play(self, args) -> dict:
         if args.get("execute") is False:
             raise ValueError("use_inspect_before_replay")
+        if args.get("confirm") is not True:
+            raise ValueError("replay_confirmation_required")
         with self._lock:
             self._check_replay_idle()
             generation = self._generation

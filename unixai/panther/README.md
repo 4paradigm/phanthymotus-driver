@@ -454,7 +454,11 @@ or replay. The Canvas form exposes the same trajectory actions as G1.
 3. Release both grips and hold left `Y` and right `B` for one second to hand
    back control. `recordings` lists saved files. Use `inspect` for the timeline
    and `start_difference` to compare the current pose with the first target.
-4. With the robot's motion space clear, select `play` and enter the filename.
+4. Select `play` and verify the filename. Check that the arms and grippers
+   have a clear path, including the approach to the starting pose. Only after
+   operator approval for this run, set `confirm` to `true` and execute.
+   Each `play` call requires the literal boolean `true`. Missing or invalid
+   confirmation returns `replay_confirmation_required` before loading the clip.
    The robot approaches the first target at up to 0.1 rad/s per joint, then
    follows the recorded targets and pauses. A speed limit can lengthen a segment.
    Query `action_status` with the returned ID, or stop the project to cancel.

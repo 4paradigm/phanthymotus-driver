@@ -536,22 +536,57 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         plugin, _ = self.make_plugin(mode="shadow")
         tool = plugin.get_tool()
         schema = tool["inputSchema"]
-        self.assertEqual(set(schema["properties"]), {"action", "filename", "input_topic", "action_id"})
+        self.assertEqual(set(schema["properties"]), {"action", "filename", "input_topic", "action_id", "confirm"})
         self.assertEqual(schema["properties"]["action"]["enum"],
                          ["info", "config", "start", "stop", "record_start", "record_stop", "recordings",
                           "inspect", "start_difference", "play", "action_status"])
         self.assertEqual(schema["x-action-params"]["record_start"]["params"], [])
-        self.assertEqual(schema["x-action-params"]["play"]["required"], ["filename"])
+        self.assertIs(schema["x-is-dangerous"], True)
+        confirm = schema["properties"]["confirm"]
+        self.assertEqual(confirm["type"], "boolean")
+        self.assertIs(confirm["default"], False)
+        self.assertIs(confirm["enum"][0], False)
+        for action, params in schema["x-action-params"].items():
+            if action == "play":
+                self.assertEqual(params["params"], ["filename", "confirm"])
+                self.assertEqual(params["required"], ["filename", "confirm"])
+            else:
+                self.assertNotIn("confirm", params["params"])
         self.assertEqual(schema["x-action-params"]["action_status"]["params"], ["action_id"])
         self.assertEqual(tool["configSchema"]["properties"]["mode"]["default"], "shadow")
         self.assertEqual(tool["configSchema"]["properties"]["mode"]["scope"], "instance")
+
+    def test_replay_requires_explicit_boolean_confirmation_before_any_work(self):
+        controller, _ = self.make_plugin()
+        self.record(controller)
+        filename = self.finish(controller)
+        controller.stop()
+        replay, robot = self.make_plugin()
+        with mock.patch.object(replay, "_load_recording") as load, \
+                mock.patch("teleop_control.threading.Thread") as worker:
+            for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": 1},
+                         {"confirm": "true"}, {"execute": True}):
+                with self.subTest(args=args):
+                    result = replay.dispatch("play", {"filename": filename, **args})
+                    self.assertEqual(result["state"], "error")
+                    self.assertEqual(result["code"], "replay_confirmation_required")
+            veto = replay.dispatch("play", {"filename": filename, "confirm": True, "execute": False})
+            self.assertEqual(veto["code"], "use_inspect_before_replay")
+            load.assert_not_called()
+            worker.assert_not_called()
+        self.assertIsNone(replay.info()["last_action"])
+        self.assertFalse(replay.info()["replay_active"])
+        self.assertEqual(robot.prepared_live, [])
+        self.assertEqual(robot.arm_cmds, [])
+        self.assertEqual(robot.gripper_cmds, [])
 
     def test_records_published_targets_and_pause_then_replays_saved_clip(self):
         controller, device = self.make_plugin()
         self.record(controller)
         filename = self.finish(controller)
         self.assertTrue(controller.info()["mapped"])
-        self.assertEqual(controller.dispatch("play", {"filename": filename})["code"], "release_teleop_before_replay")
+        blocked = controller.dispatch("play", {"filename": filename, "confirm": True})
+        self.assertEqual(blocked["code"], "release_teleop_before_replay")
         self.assertEqual(controller.dispatch("recordings")["recordings"][0]["filename"], filename)
         preview = controller.dispatch("inspect", {"filename": filename})
         self.assertEqual(len(preview["joint_names"]), 16)
@@ -570,7 +605,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
 
         replay, robot = self.make_plugin(notify=notify)
         robot.q16 = list(device.q16)
-        started = replay.dispatch("play", {"filename": filename})
+        started = replay.dispatch("play", {"filename": filename, "confirm": True})
         self.assertEqual(started["status"], "running", started)
         action_id = started["action_id"]
         replay.response_sent(action_id)
@@ -603,7 +638,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         shadow, robot = self.make_plugin(mode="shadow")
         self.calibrate(shadow)
         self.assertEqual(shadow.dispatch("record_start")["code"], "live_mapped_teleop_required")
-        self.assertEqual(shadow.dispatch("play", {"filename": filename})["code"], "live_mode_required_for_replay")
+        blocked = shadow.dispatch("play", {"filename": filename, "confirm": True})
+        self.assertEqual(blocked["code"], "live_mode_required_for_replay")
         self.assertEqual(robot.arm_cmds, [])
 
         replay, robot = self.make_plugin()
@@ -617,9 +653,9 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         frame["target_q"][0] = 10.0
         lines[1] = json.dumps(frame).encode()
         path.write_bytes(b"\n".join(lines) + b"\n")
-        self.assertEqual(replay.dispatch("play", {"filename": filename})["code"], "trajectory_joint_limit")
+        self.assertEqual(replay.dispatch("play", {"filename": filename, "confirm": True})["code"], "trajectory_joint_limit")
         path.write_bytes(original[:-3])
-        self.assertEqual(replay.dispatch("play", {"filename": filename})["state"], "error")
+        self.assertEqual(replay.dispatch("play", {"filename": filename, "confirm": True})["state"], "error")
         self.assertEqual(robot.prepared_live, [])
         self.assertEqual(robot.arm_cmds, [])
 
@@ -630,7 +666,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         plugin.stop()
         replay, robot = self.make_plugin()
         robot.teleop_replay_positions = mock.Mock(side_effect=RuntimeError("replay_joint_feedback_unavailable"))
-        result = replay.dispatch("play", {"filename": filename})
+        result = replay.dispatch("play", {"filename": filename, "confirm": True})
         finished = self.await_replay(replay, result["action_id"])
         self.assertEqual(finished["status"], "error")
         self.assertEqual(finished["result"]["reason"], "replay_joint_feedback_unavailable")
@@ -673,7 +709,7 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
             sent.set()
 
         device.teleop_publish_arms = signal_publish
-        started = plugin.dispatch("play", {"filename": filename})
+        started = plugin.dispatch("play", {"filename": filename, "confirm": True})
         self.assertTrue(sent.wait(1.0))
         first = device.arm_cmds[prior_writes]
         self.assertLessEqual(max(abs(a - b) for a, b in zip(first, initial)), 0.005001)
@@ -703,7 +739,8 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
             return load(path)
 
         with mock.patch.object(replay, "_load_recording", side_effect=load_when_resumed):
-            worker = threading.Thread(target=lambda: responses.append(replay.dispatch("play", {"filename": filename})))
+            args = {"filename": filename, "confirm": True}
+            worker = threading.Thread(target=lambda: responses.append(replay.dispatch("play", args)))
             worker.start()
             try:
                 self.assertTrue(reading.wait(1.0))
