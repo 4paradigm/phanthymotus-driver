@@ -887,11 +887,8 @@ class Plugin:
         return {"ok": True, "state": "preparing",
                 "reason": "calibration_queued"}
 
-    def calibrate(self, frame):
-        frame = self._check_frame(frame)
-        frame = self._check_contract(frame)
-        self._check_source(frame)
-        self._check_replay(frame)
+    def _calibrate_impl(self, frame):
+        """Private calibration path shared by submit_frame; not an MCP action."""
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         snap = self._client.snapshot()
@@ -910,6 +907,13 @@ class Plugin:
             self._calib_error = None
         return {"ok": True, "state": "calibrated"}
 
+    def calibrate(self, frame):
+        frame = self._check_frame(frame)
+        frame = self._check_contract(frame)
+        self._check_source(frame)
+        self._check_replay(frame)
+        return self._calibrate_impl(frame)
+
     def submit_frame(self, frame):
         frame = self._check_frame(frame)
         frame = self._check_contract(frame)
@@ -918,7 +922,12 @@ class Plugin:
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
         if not self._calibrated:
-            return _failure("NOT_CALIBRATED", "请先 calibrate 再 submit_frame")
+            if self._calib_state == "preparing":
+                return {"ok": True, "state": "preparing",
+                        "reason": "calibration_in_progress"}
+            # 卡面不暴露 calibrate；bridge 用已有的 submit_frame 触发一次
+            # 内部校准，后续帧再正常解算。
+            return self._calibrate_impl(frame)
         result = {"mode": self._mode, "arms": {}}
         started = time.perf_counter()
         with self._lock:
@@ -1074,8 +1083,6 @@ class Plugin:
                 if action == "play":
                     args = dict(args, _tool=CARD)
                 return self.trajectory.dispatch(action, args)
-            if action == "calibrate":
-                return self.calibrate(args.get("frame"))
             if action == "submit_frame":
                 return self.submit_frame(args.get("frame"))
             if action == "stop":

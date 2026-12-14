@@ -78,6 +78,22 @@ class ScriptedMcp:
         return self._responses.get(action, {"ok": True})
 
 
+class SequenceMcp(ScriptedMcp):
+    """Per-action response queues for multi-step recovery tests."""
+
+    def __init__(self, responses):
+        super().__init__({})
+        self._queues = {action: list(values) for action, values in responses.items()}
+
+    def call_tool(self, name, arguments):
+        action = arguments.get("action")
+        self.calls.append((name, action))
+        queue = self._queues.get(action)
+        if queue:
+            return queue.pop(0)
+        return {"ok": True}
+
+
 def pose(tracked=True, controller=False):
     p = {"tracked": tracked}
     if tracked:
@@ -212,7 +228,9 @@ def t_shadow_first():
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_frame(1, CLOCK[0]))
     actions = [a for _, a in mcp.calls]
-    assert "start" in actions and "calibrate" in actions
+    # calibrate 已从 MCP 动作移除；首帧用 submit_frame 触发内部校准。
+    assert "start" in actions and "submit_frame" in actions
+    assert "calibrate" not in actions
 
 
 # ---- Forwarder：第二帧 submit ----
@@ -302,7 +320,7 @@ def t_live_explicit():
     CLOCK[0] += 33_000_000
     fwd.handle_message(make_operation("calibrate", CLOCK[0], "req-2"))
     assert fwd.calibrated
-    assert ("teleop_control", "calibrate") in mcp.calls
+    assert ("teleop_control", "submit_frame") in mcp.calls
 
 
 # ---- Forwarder：模式同步以卡片为准 ----
@@ -398,10 +416,13 @@ def t_info_exposes_last_submit():
 # ---- Plugin：未校准拦截 ----
 def t_not_calibrated():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(True))
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = MockClient(True, joints)
     _arm_test_clock(plugin)
     plugin.begin_session()
-    assert plugin.submit_frame(make_frame(1, 1_000_000_000)).get(
-        "code") == "NOT_CALIBRATED"
+    # calibrate 不是公开动作：首帧 submit_frame 在未校准时自动完成校准。
+    r = plugin.submit_frame(make_frame(1, 1_000_000_000))
+    assert r.get("ok") is True and plugin._calibrated is True
 
 
 # ---- Plugin：stop 返回 idle ----
@@ -523,7 +544,7 @@ def t_failed_start():
 def t_failed_calibrate():
     mcp = ScriptedMcp(
         {"start": {"ok": True},
-         "calibrate": {"ok": False, "code": "JOINT_STATE_UNAVAILABLE"}})
+         "submit_frame": {"ok": False, "code": "JOINT_STATE_UNAVAILABLE"}})
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_input(make_frame(1, 1_000_000_000))
     assert fwd.started is True and fwd.calibrated is False
@@ -1152,7 +1173,7 @@ def t_bridge_async_calibrate_not_rejected():
             self.calls += 1
             if action == "start":
                 return {"ok": True}
-            if action == "calibrate":
+            if action == "submit_frame":
                 return {"ok": True, "state": "preparing"}
             if action == "info":
                 return {"ok": True, "calibrated": False,
@@ -1183,7 +1204,7 @@ def t_bridge_auto_calibrate_debounced():
 
     def call_tool(name, arguments):
         mcp.calls.append((name, arguments.get("action")))
-        if arguments.get("action") == "calibrate":
+        if arguments.get("action") == "submit_frame":
             return {"ok": True, "state": "preparing"}
         if arguments.get("action") == "info":
             return {"ok": True, "mode": "shadow"}
@@ -1192,11 +1213,11 @@ def t_bridge_auto_calibrate_debounced():
     mcp.call_tool = call_tool
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_frame(1, 1_000_000_000))
-    first = sum(1 for _, a in mcp.calls if a == "calibrate")
+    first = sum(1 for _, a in mcp.calls if a == "submit_frame")
     assert first == 1
     CLOCK[0] = 1_033_000_000
     fwd.handle_message(make_frame(2, 1_033_000_000))
-    second = sum(1 for _, a in mcp.calls if a == "calibrate")
+    second = sum(1 for _, a in mcp.calls if a == "submit_frame")
     assert second == 1
     assert not fwd.calibrated
 
@@ -1221,11 +1242,14 @@ def t_bridge_coalesces_latest_frames():
 # 卡片被外部 stop/start 后 submit 返回 NOT_STARTED：bridge 必须回退会话标志，
 # 下一帧重新 start + calibrate，而不是永远卡在 NOT_STARTED。
 def t_bridge_recovers_from_not_started():
-    mcp = ScriptedMcp({
-        "start": {"ok": True},
-        "calibrate": {"ok": True, "state": "calibrated"},
-        "submit_frame": {"ok": False, "code": "NOT_STARTED",
-                         "message": "请先 start 建立操作员会话"},
+    mcp = SequenceMcp({
+        "start": [{"ok": True}, {"ok": True}],
+        "submit_frame": [
+            {"ok": True, "state": "calibrated"},
+            {"ok": False, "code": "NOT_STARTED",
+             "message": "请先 start 建立操作员会话"},
+            {"ok": True, "state": "calibrated"},
+        ],
     })
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_frame(1, 1_000_000_000))
@@ -1240,17 +1264,21 @@ def t_bridge_recovers_from_not_started():
     fwd.handle_message(make_frame(3, 1_020_000_000))
     assert fwd.started and fwd.calibrated
     assert sum(1 for _, a in mcp.calls if a == "start") == 2
-    assert sum(1 for _, a in mcp.calls if a == "calibrate") == 2
+    assert sum(1 for _, a in mcp.calls if a == "submit_frame") == 3
+    assert not any(a == "calibrate" for _, a in mcp.calls)
 
 
 # 卡片会话还在但校准丢失：submit 返回 NOT_CALIBRATED，bridge 保留 started、
 # 清掉 calibrated，下一帧只重跑 calibrate，不重复 start。
 def t_bridge_recovers_from_not_calibrated():
-    mcp = ScriptedMcp({
-        "start": {"ok": True},
-        "calibrate": {"ok": True, "state": "calibrated"},
-        "submit_frame": {"ok": False, "code": "NOT_CALIBRATED",
-                         "message": "请先 calibrate 再 submit_frame"},
+    mcp = SequenceMcp({
+        "start": [{"ok": True}],
+        "submit_frame": [
+            {"ok": True, "state": "calibrated"},
+            {"ok": False, "code": "NOT_CALIBRATED",
+             "message": "请先 calibrate 再 submit_frame"},
+            {"ok": True, "state": "calibrated"},
+        ],
     })
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_frame(1, 1_000_000_000))
@@ -1263,16 +1291,21 @@ def t_bridge_recovers_from_not_calibrated():
 
     CLOCK[0] = 1_020_000_000
     fwd.handle_message(make_frame(3, 1_020_000_000))
+    assert fwd.started and fwd.calibrated
     assert sum(1 for _, a in mcp.calls if a == "start") == 1
-    assert sum(1 for _, a in mcp.calls if a == "calibrate") == 2
+    assert sum(1 for _, a in mcp.calls if a == "submit_frame") == 3
 
 
 # calibrate 自己返回 NOT_STARTED 时，started 也要回退，下一帧重新 start。
 def t_bridge_calibrate_not_started_resets_session():
-    mcp = ScriptedMcp({
-        "start": {"ok": True},
-        "calibrate": {"ok": False, "code": "NOT_STARTED",
-                      "message": "请先 start 建立操作员会话"},
+    mcp = SequenceMcp({
+        "start": [{"ok": True}, {"ok": True}],
+        "submit_frame": [
+            {"ok": False, "code": "NOT_STARTED",
+             "message": "请先 start 建立操作员会话"},
+            {"ok": False, "code": "NOT_STARTED",
+             "message": "请先 start 建立操作员会话"},
+        ],
     })
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_frame(1, 1_000_000_000))
@@ -1294,7 +1327,8 @@ def t_bridge_shadow_unconfigured_passes():
     fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock, source_auth=auth)
     fwd.handle_message(make_frame(1, 1_000_000_000))
     actions = [a for _, a in mcp.calls]
-    assert "start" in actions and "calibrate" in actions
+    assert "start" in actions and "submit_frame" in actions
+    assert "calibrate" not in actions
 
 
 # live 即便未配置也构造 fail-closed 准入器，未配对帧在调 MCP 前被拒

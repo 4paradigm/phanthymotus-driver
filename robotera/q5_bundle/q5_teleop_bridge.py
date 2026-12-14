@@ -477,8 +477,10 @@ class TeleopForwarder:
                 raise ValueError("calibrate_before_begin_rejected")
             if self._pending_frame is None:
                 raise ValueError("no_pending_input_for_calibration")
-            result = self._call_card("calibrate", self._pending_frame)
+            # calibrate 不再是卡片的 MCP 动作；用内部 submit_frame 触发校准。
+            result = self._call_card("submit_frame", self._pending_frame)
             self._admit_calibration_result(result)
+            self._admit_submit_result(result)
         elif action in ("finish", "stop"):
             result = self._call_card("stop")
             self.started = False
@@ -531,8 +533,11 @@ class TeleopForwarder:
             if self._auto_calibrate:
                 if self._calibrating:
                     return {"waiting_calibration": True}
-                result = self._call_card("calibrate", stamped)
+                # calibrate 不是公开动作；submit_frame 在未校准时内部完成一次
+                # 校准，后续帧继续走正常解算。
+                result = self._call_card("submit_frame", stamped)
                 self._admit_calibration_result(result)
+                self._admit_submit_result(result)
                 return result
             # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
