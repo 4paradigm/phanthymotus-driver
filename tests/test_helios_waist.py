@@ -69,6 +69,17 @@ def test_invalid_target_does_not_reach_motor_backend(waist, action, args, messag
     assert not plugin._active
 
 
+def test_single_request_limit_allows_float_rounding(waist):
+    plugin, backend = waist
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(1.0, 2.0, 3.0, 1.0))
+    result = plugin.dispatch("rel_waist", {
+        "j4": 20.0000000001, "speed": 5, "confirm_move": True,
+    })
+    assert result["state"] == "completed"
+    backend.move.assert_called_once()
+
+
 @pytest.mark.parametrize("action,j4,expected", [("move_waist", 7, 7), ("rel_waist", 3, 7)])
 def test_success_keeps_omitted_axes_and_returns_plain_dict(waist, action, j4, expected):
     plugin, backend = waist

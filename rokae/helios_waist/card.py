@@ -342,7 +342,7 @@ class WaistCard:
                         f"[{low:.3f}, {high:.3f}]")
                 target.append(goal)
             delta = max(abs(goal - current) for goal, current in zip(target, sample.angles_deg))
-            if delta > self.max_delta:
+            if delta > self.max_delta + 1e-6:
                 raise ValueError(
                     f"requested move {delta:.2f} deg exceeds the {self.max_delta:.0f} deg "
                     "single-request limit")
