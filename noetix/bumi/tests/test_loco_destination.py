@@ -1681,6 +1681,16 @@ def _stop_card(monkeypatch):
     return module.EmergencyStopPlugin(loco), loco, calls
 
 
+def test_emergency_stop_exposes_release_parameters(monkeypatch):
+    card, _, _ = _stop_card(monkeypatch)
+    schema = card.get_tool()["inputSchema"]
+    properties = schema["properties"]
+    assert "release" in properties["action"]["enum"]
+    assert schema["x-action-params"]["release"]["params"] == ["stop_id", "confirm"]
+    assert properties["stop_id"]["type"] == "string"
+    assert properties["confirm"]["type"] == "boolean"
+
+
 def test_emergency_stop_filters_and_never_replays(monkeypatch):
     card, loco, calls = _stop_card(monkeypatch)
     stopped = []

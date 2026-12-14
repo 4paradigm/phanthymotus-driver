@@ -433,6 +433,10 @@ class EmergencyStopPlugin:
                 "x-action-params": {
                     "engage": {"params": [], "description": "锁定底盘并请求零速度"},
                     "info": {"params": [], "description": "查询锁定与请求状态"},
+                    "release": {
+                        "params": ["stop_id", "confirm"],
+                        "description": "仅在人工确认停稳且允许解除后，使用当前急停标识解除锁定。不会自动恢复运动。",
+                    },
                 },
                 "x-is-dangerous": True,
             },
