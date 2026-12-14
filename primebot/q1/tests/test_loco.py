@@ -30,15 +30,39 @@ class TimingTest(unittest.TestCase):
                 (.2, 0, 0, 2, 1.565), (.2, 0, 0, 2.45, 2), (.2, 0, 0, 5, 4.468),
                 (-.2, 0, 0, 2, 2.573), (-.2, 0, 0, 4, 4 + 2 / 15), (-.2, 0, 0, 5, 5),
                 (0, 0, 45, 1, 1.24), (0, 0, -45, 3, 3.9), (0, 0, -45, 4, 5),
-                (0, 0, 45, .5, .5), (.2, 0, 0, 1, 1), (0, 0, 40, 2, 2), (-.21, 0, 0, 2, 2),
+                (0, 0, 45, .5, .62), (0, 0, -45, .5, .65),
+                (0, 0, 45, 4.01, 4.9724), (0, 0, -45, 4.01, 5),
+                (0, 0, 40, 2, 2), (-.21, 0, 0, 2, 2),
                 (.2, 0, 45, 2, 2), (0, .2, 45, 2, 2), (-.2, .2, 0, 2, 2)):
             with self.subTest(vx=vx, vy=vy, yaw=yaw, duration=duration):
                 self.assertAlmostEqual(timed_publish_duration(vx, vy, yaw, duration), expected)
 
+    def test_short_straight_moves(self):
+        for vx, at_one, at_two in ((.2, .5983333333, 1.565), (-.2, 1.7928333333, 2.573)):
+            with self.subTest(vx=vx):
+                self.assertEqual(timed_publish_duration(vx, 0, 0, .1), .1)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, .55), (.1 + at_one) / 2)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, 1), at_one)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, 1.5), (at_one + at_two) / 2)
+
+    def test_timing_is_continuous_and_nondecreasing(self):
+        for vx, yaw in ((.2, 0), (-.2, 0), (0, 45), (0, -45)):
+            for t in (1, 2, 2.45, 4):
+                with self.subTest(vx=vx, yaw=yaw, duration=t):
+                    before, at, after = (timed_publish_duration(vx, 0, yaw, t + dt)
+                                         for dt in (-1e-6, 0, 1e-6))
+                    self.assertLessEqual(before, at)
+                    self.assertLessEqual(at, after)
+                    self.assertAlmostEqual(before, after, places=5)
+
     def test_deployment_overrides(self):
         with patch.dict(os.environ, Q1_REVERSE_TIMES_S="2.5,4,5", Q1_LEFT_TURN_SCALE="1.1"):
             self.assertEqual(timed_publish_duration(-.2, 0, 0, 3), 3.25)
+            self.assertEqual(timed_publish_duration(-.2, 0, 0, 1), 1.75)
             self.assertAlmostEqual(timed_publish_duration(0, 0, 45, 2), 2.2)
+        with patch.dict(os.environ, Q1_FORWARD_TIMES_S="1,2,4", Q1_RIGHT_TURN_SCALE="0.5"):
+            self.assertEqual(timed_publish_duration(.2, 0, 0, 1), .1)
+            self.assertEqual(timed_publish_duration(0, 0, -45, .1), .1)
         with patch.dict(os.environ, Q1_FORWARD_TIMES_S="1,2,6"):
             with self.assertRaises(ValueError):
                 move_parameters({"vx": .2, "duration": 2})

@@ -15,7 +15,7 @@ FIELDS = {
     "vx": ("前进速度（m/s，负值后退）", -0.5, 0.5, 0),
     "vy": ("左移速度（m/s，负值右移）", -0.5, 0.5, 0),
     "vyaw": ("左转角速度（°/s，负值右转）", -MAX_YAW_DEG_S, MAX_YAW_DEG_S, 0),
-    "duration": ("名义时长（秒），标定范围内按方向调整发令时长，最长 5 秒", 0.1, 5, 1),
+    "duration": ("名义时长（秒），标定速度下按方向调整发令时长，最长 5 秒", 0.1, 5, 1),
 }
 RELATIVE_TOOL = "loco_relative_move"
 TIMED = {"move": (list(FIELDS), "定时移动")}
@@ -36,13 +36,13 @@ def timed_publish_duration(vx, vy, vyaw, duration):
     """Map nominal seconds to command seconds at the calibrated single-axis speeds."""
     if vy or (vx and vyaw):
         return duration
-    if abs(vyaw) == 45 and 1 <= duration <= 4:
+    if abs(vyaw) == 45:
         key, default = ("Q1_LEFT_TURN_SCALE", 1.24) if vyaw > 0 else ("Q1_RIGHT_TURN_SCALE", 1.30)
         scale = float(os.getenv(key) or default)
         if not math.isfinite(scale) or scale < 0.1:
             raise ValueError(f"{key} must be finite and at least 0.1")
-        return min(5.0, duration * scale)
-    if abs(vx) != 0.20 or not 2 <= duration <= 5:
+        return min(5.0, max(0.1, duration * scale))
+    if abs(vx) != 0.20:
         return duration
 
     # The middle anchor is 49 cm forward or 80 cm backward at 0.20 m/s.
@@ -53,9 +53,15 @@ def timed_publish_duration(vx, vy, vyaw, duration):
     first, mid, last = map(float, (os.getenv(key) or default).split(","))
     if not 0.1 <= first <= mid <= last <= 5:
         raise ValueError(f"{key} must contain three nondecreasing times in [0.1, 5]")
-    if duration <= middle:
-        return first + (mid - first) * (duration - 2) / (middle - 2)
-    return mid + (last - mid) * (duration - middle) / (5 - middle)
+    if duration > middle:
+        return mid + (last - mid) * (duration - middle) / (5 - middle)
+
+    # Extend the first segment to 1 s, then taper to the minimum command at 0.1 s.
+    slope = (mid - first) / (middle - 2)
+    if duration < 1:
+        at_one = max(0.1, first - slope)
+        return 0.1 + (at_one - 0.1) * (duration - 0.1) / 0.9
+    return max(0.1, first + slope * (duration - 2))
 
 
 def move_parameters(args):
