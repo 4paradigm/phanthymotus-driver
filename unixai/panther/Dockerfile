@@ -13,8 +13,16 @@ COPY vendor/unix_msgs/ /panther_ws/src/unix_msgs/
 COPY vendor/audio_msgs/ /panther_ws/src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && colcon build --packages-select unix_msgs audio_msgs --merge-install
 COPY requirements-arm-collision.txt /panther_ws/
-RUN python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
-      --target /panther-fcl -r requirements-arm-collision.txt
+ARG PANTHER_PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN (python3 -m pip --isolated download --index-url "${PANTHER_PYPI_MIRROR}" \
+        --timeout 30 --retries 2 --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
+        --dest /panther-wheels -r requirements-arm-collision.txt || \
+      python3 -m pip --isolated download --index-url https://pypi.org/simple \
+        --timeout 60 --retries 2 --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
+        --dest /panther-wheels -r requirements-arm-collision.txt) && \
+    python3 -m pip --isolated install --no-index --find-links /panther-wheels \
+      --only-binary=:all: --no-deps --require-hashes --target /panther-fcl \
+      -r requirements-arm-collision.txt
 
 FROM ${ROS_BASE_IMAGE}
 ARG ROS_APT_MIRROR
