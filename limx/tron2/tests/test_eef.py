@@ -269,6 +269,10 @@ class GeometryAndSchemaTests(unittest.TestCase):
             'on_interrupt_motion': {'action': 'cancel'},
             'on_interrupt_all': {'action': 'cancel'},
         })
+        self.assertEqual(inp['x-completion'], {
+            'actions': ['move_by', 'move_to', 'set_gripper'],
+            'timeout': eef.EEF_ACP_TIMEOUT,
+        })
         self.assertTrue(inp['x-is-dangerous'])
         self.assertEqual(inp['x-resource'], ['arm_l', 'arm_r', 'gripper_l', 'gripper_r'])
 
@@ -326,7 +330,30 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
     def _make_adapter(self, **reader_kwargs):
         reader = FakeReader(**reader_kwargs)
         adapter = device.Adapter(lambda topic, data: None, _settings(), reader=reader)
+        completions = []
+
+        async def _capture_completion(action_id, status, result):
+            completions.append((action_id, status, result))
+            return True
+
+        adapter.eef.report = _capture_completion
+        self._completions = completions
         return adapter, reader
+
+    async def _run_and_await_completion(self, adapter, args):
+        """Dispatch an async eef motion action, verify immediate accepted, and return ACP result."""
+        accepted = await adapter.execute_tool('eef', args)
+        self.assertEqual(accepted['status'], 'accepted')
+        self.assertTrue(accepted['action_id'].startswith('tron2_eef_'))
+        self.assertEqual(accepted['completion_protocol'], 'acp')
+        self.assertFalse(accepted['arrival_verified'])
+        self.assertIsNotNone(adapter.eef.task)
+        await adapter.eef.task
+        self.assertTrue(self._completions)
+        action_id, status, result = self._completions[-1]
+        self.assertEqual(action_id, accepted['action_id'])
+        self.assertEqual(result['status'], status)
+        return accepted, status, result
 
     async def test_lifecycle_and_readonly_info(self):
         adapter, reader = self._make_adapter()
@@ -360,19 +387,18 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_move_by_segmented_translation_holds_peer_arm(self):
         adapter, reader = self._make_adapter()
         initial_left = list(reader.poses['left'])
-        # 0.08 m at 0.024 m per segment -> 4 segments.
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.08, 'dz_m': 0.0,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['motion_sent'])
+        self.assertTrue(res['arrival_verified'])
         self.assertTrue(res['target_reached'])
         self.assertTrue(res['displacement_observed'])
         self.assertFalse(res['clipped'])
         self.assertEqual(res['segments_sent'], 4)
         self.assertEqual(len(reader.movep_calls), 4)
-        # Every segment keeps left arm fixed at initial_left and advances right <= LINEAR_STEP_M.
         prev_x = 0.40
         for left_cmd, right_cmd, _ in reader.movep_calls:
             self.assertEqual(left_cmd, initial_left)
@@ -381,42 +407,42 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(res['actual']['eef']['position_m'][0], 0.48, places=5)
         self.assertAlmostEqual(res['measured_translation_m'][0], 0.08, places=5)
         self.assertLess(res['position_error_m'], 1e-4)
+        self.assertEqual(adapter.eef.runtime_snapshot()['phase'], 'idle')
+        self.assertFalse(adapter.eef.runtime_snapshot()['motion_active'])
 
     async def test_move_by_rotation_and_workspace_clipping(self):
         adapter, reader = self._make_adapter(right_pose=[0.72, -0.25, 0.05, 0.0, 0.0, 0.0, 1.0])
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.10, 'rz_rad': 0.35,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['clipped'])
         self.assertTrue(res['target_reached'])
-        self.assertGreaterEqual(res['segments_sent'], 3)  # 0.35 rad / 0.15 rad -> 3 segments
+        self.assertGreaterEqual(res['segments_sent'], 3)
         self.assertAlmostEqual(res['actual']['eef']['position_m'][0], 0.732, places=5)
         self.assertLess(res['angle_error_rad'], 1e-3)
 
     async def test_move_to_pose_and_gripper_and_gripper_only(self):
         adapter, reader = self._make_adapter()
-        # Gripper-only move_to does NOT send MoveP.
         with _fast_timing():
-            res_g = await adapter.execute_tool('eef', {
+            _, status_g, res_g = await self._run_and_await_completion(adapter, {
                 'action': 'move_to', 'arm': 'left', 'opening_m': 0.085,
             })
-        self.assertEqual(res_g['status'], 'completed')
+        self.assertEqual(status_g, 'completed')
         self.assertTrue(res_g['target_reached'])
         self.assertEqual(reader.movep_calls, [])
         self.assertEqual(len(reader.gripper_calls), 1)
         self.assertAlmostEqual(res_g['actual']['gripper']['opening_mm'], 85.0, places=1)
 
-        # Combined pose + gripper move_to (0.05 m / 0.024 m -> 3 segments).
         with _fast_timing():
-            res_both = await adapter.execute_tool('eef', {
+            _, status_both, res_both = await self._run_and_await_completion(adapter, {
                 'action': 'move_to', 'arm': 'right',
                 'x_m': 0.45, 'y_m': -0.25, 'z_m': 0.05,
                 'qx': 0.0, 'qy': 0.0, 'qz': 0.0, 'qw': 1.0,
                 'opening_m': 0.02,
             })
-        self.assertEqual(res_both['status'], 'completed')
+        self.assertEqual(status_both, 'completed')
         self.assertTrue(res_both['target_reached'])
         self.assertEqual(len(reader.movep_calls), 3)
         self.assertEqual(len(reader.gripper_calls), 2)
@@ -427,10 +453,10 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         adapter, reader = self._make_adapter(left_raw=94.0)
         reader.object_stop_raw = 30.0  # ~27.1 mm
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'set_gripper', 'arm': 'left', 'opening_mm': 20.0,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertEqual(res['action'], 'set_gripper')
         self.assertEqual(reader.movep_calls, [])
         self.assertEqual(len(reader.gripper_calls), 1)
@@ -441,35 +467,34 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         reader.object_stop_raw = None
         with _fast_timing():
-            res_open = await adapter.execute_tool('eef', {
+            _, status_open, res_open = await self._run_and_await_completion(adapter, {
                 'action': 'set_gripper', 'arm': 'left', 'opening_mm': 75.0,
             })
-        self.assertEqual(res_open['status'], 'completed')
+        self.assertEqual(status_open, 'completed')
         self.assertTrue(res_open['target_reached'])
         self.assertAlmostEqual(res_open['actual']['gripper']['opening_mm'], 75.0, places=1)
 
     async def test_closing_gripper_stopped_on_object_keeps_grip_and_reports_short(self):
         adapter, reader = self._make_adapter(right_raw=94.0)
-        # Object stops jaw around raw 35 (~31.6 mm).
         reader.object_stop_raw = 35.0
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_to', 'arm': 'right', 'opening_m': 0.0,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['displacement_observed'])
         self.assertFalse(res['target_reached'])
         self.assertGreater(res['opening_error_mm'], 25.0)
-        self.assertEqual(len(reader.gripper_calls), 1)  # Must NOT send a release/hold override.
+        self.assertEqual(len(reader.gripper_calls), 1)
 
     async def test_fail_remote_retries_once_and_succeeds(self):
         adapter, reader = self._make_adapter()
         reader.fail_remote_once = True
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.02,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['target_reached'])
         self.assertEqual(res['segments_sent'], 1)
 
@@ -477,11 +502,13 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         adapter, reader = self._make_adapter()
         reader.block_arm = 'right'
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.04,
             })
-        self.assertEqual(res['status'], 'no_motion_observed')
+        self.assertEqual(status, 'error')
+        self.assertEqual(res['detail_status'], 'no_motion_observed')
         self.assertTrue(res['motion_sent'])
+        self.assertFalse(res['arrival_verified'])
         self.assertFalse(res['target_reached'])
         self.assertFalse(res['displacement_observed'])
 
@@ -489,10 +516,11 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         adapter, reader = self._make_adapter()
         reader.drift_peer_on_read = ('left', 0.03)
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.09,
             })
-        self.assertEqual(res['status'], 'error')
+        self.assertEqual(status, 'error')
+        self.assertFalse(res['arrival_verified'])
         self.assertIn('Unselected left TCP moved', res['reason'])
 
     async def test_moderate_tracking_residual_still_completes_cleanly(self):
@@ -501,16 +529,15 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         async def _send_with_residual(left, right, duration, token):
             res = await orig_send(left, right, duration, token)
-            # Simulate typical TRON2 ~8 mm Cartesian residual.
             reader.poses['right'][0] -= 0.008
             return res
 
         reader.send_move_p = _send_with_residual
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.03,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['target_reached'])
         self.assertNotIn('reason', res)
         self.assertAlmostEqual(res['position_error_m'], 0.008, places=4)
@@ -524,20 +551,19 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
             out = await orig_read()
             if reader.movep_calls:
                 tick['n'] += 1
-                # Oscillate +/- 5 mm (> SETTLED_POS_EXCURSION_M=6mm peak-to-peak 10mm, <= TIMEOUT_BOUNDED_POS_M=15mm).
                 delta = 0.005 if (tick['n'] % 2 == 0) else -0.005
                 out['right_position'] = [out['right_position'][0] + delta, *out['right_position'][1:]]
             return out
 
         reader.read_move_pose = _jittery_read
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.03,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['displacement_observed'])
 
-    async def test_cancel_aborts_mid_move(self):
+    async def test_cancel_aborts_mid_move_and_delivers_cancelled_completion(self):
         adapter, reader = self._make_adapter()
         first_sent = asyncio.Event()
 
@@ -546,25 +572,36 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         reader.on_movep = _hook
         with _fast_timing():
-            move_task = asyncio.create_task(adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.30,  # 13 segments
-            }))
+            accepted = await adapter.execute_tool('eef', {
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.30,  # 15 segments
+            })
+            self.assertEqual(accepted['status'], 'accepted')
             await asyncio.wait_for(first_sent.wait(), 1.0)
+            # While active, a second move_by is rejected with eef_busy and motion_sent=False.
+            with self.assertRaises(MoveError) as busy_ctx:
+                await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'left', 'dx_m': 0.01})
+            self.assertEqual(busy_ctx.exception.code, 'eef_busy')
+            self.assertFalse(busy_ctx.exception.motion_sent)
+
             cancel_res = await adapter.execute_tool('eef', {'action': 'cancel'})
-            move_res = await move_task
+            await adapter.eef.task
 
         self.assertTrue(cancel_res['cancelled'])
-        self.assertEqual(move_res['status'], 'cancelled')
-        self.assertLess(move_res['segments_sent'], 13)
+        self.assertEqual(cancel_res['action_id'], accepted['action_id'])
+        action_id, status, move_res = self._completions[-1]
+        self.assertEqual(action_id, accepted['action_id'])
+        self.assertEqual(status, 'cancelled')
+        self.assertFalse(move_res['arrival_verified'])
+        self.assertLess(move_res['segments_sent'], 15)
 
     async def test_mutual_exclusion_and_arm_servo_preemption(self):
         adapter, reader = self._make_adapter()
         adapter.arm_servo.preempt = AsyncMock()
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.01,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         adapter.arm_servo.preempt.assert_awaited_once()
 
         # When arm_control is active, eef rejects with motion_sent=False.
@@ -575,7 +612,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         adapter.motion.active = None
 
         # When eef is active, arm_servo._conflict(), motion.ensure_available(), and second eef move all block.
-        adapter.eef.active = {'action': 'move_by', 'arm': 'right', 'state': 'running'}
+        adapter.eef.active = {'action_id': 'tron2_eef_x', 'action': 'move_by', 'arm': 'right', 'state': 'moving'}
         with self.assertRaises(ValueError):
             adapter.arm_servo._conflict()
         with self.assertRaises(MoveError):
@@ -585,8 +622,11 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx2.exception.code, 'eef_busy')
         adapter.eef.active = None
 
-    async def test_mcp_rpc_returns_plain_json_dict(self):
+    async def test_mcp_rpc_returns_accepted_and_json_only_acp_completion(self):
         adapter, reader = self._make_adapter()
+        fake_vc = AsyncMock()
+        adapter.vision_capture = fake_vc
+
         app = web.Application()
         app.router.add_post('/mcp', adapter.rpc)
         runner = web.AppRunner(app)
@@ -599,14 +639,33 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
                 with _fast_timing():
                     async with session.post(f'http://127.0.0.1:{port}/mcp', json={
                         'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                        'params': {'name': 'eef', 'arguments': {'action': 'move_by', 'arm': 'right', 'dx_m': 0.02}},
+                        'params': {'name': 'eef', 'arguments': {
+                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.02,
+                            'capture_cameras': ['head', 'right_wrist'],
+                        }},
                     }) as resp:
                         body = await resp.json()
+                    await adapter.eef.task
                 self.assertFalse(body['result']['isError'])
+                # Immediate response is JSON-only accepted (no inline images, no sync blocking).
+                self.assertEqual(len(body['result']['content']), 1)
                 payload = json.loads(body['result']['content'][0]['text'])
                 self.assertIsInstance(payload, dict)
-                self.assertEqual(payload['status'], 'completed')
-                self.assertTrue(payload['target_reached'])
+                self.assertEqual(payload['status'], 'accepted')
+                self.assertTrue(payload['action_id'].startswith('tron2_eef_'))
+                self.assertEqual(payload['completion_protocol'], 'acp')
+
+                # Terminal ACP completion is JSON-only and never invokes vision_capture.
+                fake_vc.call.assert_not_awaited()
+                action_id, status, completion = self._completions[-1]
+                self.assertEqual(action_id, payload['action_id'])
+                self.assertEqual(status, 'completed')
+                self.assertTrue(completion['arrival_verified'])
+                self.assertTrue(completion['motion_sent'])
+                self.assertIn('actual', completion)
+                self.assertIn('arms', completion)
+                self.assertNotIn('_mcp_images', completion)
+                self.assertIn('capture_cameras_note', completion)
 
                 # Invalid request returns isError=True, motion_sent=False.
                 async with session.post(f'http://127.0.0.1:{port}/mcp', json={
@@ -617,75 +676,6 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(err_body['result']['isError'])
                 err_payload = json.loads(err_body['result']['content'][0]['text'])
                 self.assertFalse(err_payload['motion_sent'])
-
-                # move_by with capture_cameras attaches fresh image blocks after settling.
-                fake_vc = AsyncMock()
-                fake_vc.call = AsyncMock(return_value={
-                    'ok': True,
-                    'images': [{'index': 0, 'camera': 'head'}, {'index': 1, 'camera': 'right_wrist'}],
-                    'image_order_note': 'Attached images follow this exact order: [0] head, [1] right_wrist.',
-                    '_mcp_images': [
-                        {'mimeType': 'image/jpeg', 'data': 'AAAA'},
-                        {'mimeType': 'image/jpeg', 'data': 'BBBB'},
-                    ],
-                })
-                adapter.vision_capture = fake_vc
-                with _fast_timing():
-                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
-                        'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
-                        'params': {'name': 'eef', 'arguments': {
-                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.02,
-                            'capture_cameras': ['head', 'right_wrist'],
-                        }},
-                    }) as resp:
-                        cap_body = await resp.json()
-                self.assertFalse(cap_body['result']['isError'])
-                blocks = cap_body['result']['content']
-                self.assertEqual(len(blocks), 3)
-                self.assertEqual(blocks[0]['type'], 'text')
-                self.assertEqual(blocks[1], {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'AAAA'})
-                self.assertEqual(blocks[2], {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'BBBB'})
-                cap_payload = json.loads(blocks[0]['text'])
-                self.assertEqual(cap_payload['status'], 'completed')
-                self.assertEqual(len(cap_payload['images']), 2)
-                self.assertNotIn('_mcp_images', cap_payload)
-                fake_vc.call.assert_awaited_once_with({
-                    'action': 'capture_photo', 'cameras': ['head', 'right_wrist'],
-                })
-
-                # Omitting capture_cameras when vision_capture is enabled defaults to all 3 views.
-                fake_vc.call.reset_mock()
-                with _fast_timing():
-                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
-                        'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
-                        'params': {'name': 'eef', 'arguments': {
-                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.01,
-                        }},
-                    }) as resp:
-                        auto_body = await resp.json()
-                self.assertFalse(auto_body['result']['isError'])
-                auto_payload = json.loads(auto_body['result']['content'][0]['text'])
-                self.assertIn('arms', auto_payload)
-                self.assertIn('left', auto_payload['arms'])
-                self.assertIn('right', auto_payload['arms'])
-                fake_vc.call.assert_awaited_once_with({
-                    'action': 'capture_photo', 'cameras': ['head', 'left_wrist', 'right_wrist'],
-                })
-
-                # Explicit capture_cameras=[] skips post-move capture.
-                fake_vc.call.reset_mock()
-                with _fast_timing():
-                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
-                        'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
-                        'params': {'name': 'eef', 'arguments': {
-                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.01,
-                            'capture_cameras': [],
-                        }},
-                    }) as resp:
-                        optout_body = await resp.json()
-                self.assertFalse(optout_body['result']['isError'])
-                self.assertEqual(len(optout_body['result']['content']), 1)
-                fake_vc.call.assert_not_awaited()
         finally:
             await runner.cleanup()
 
@@ -697,17 +687,16 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def _short_then_exact(left, right, duration, token):
             call_idx['n'] += 1
             if call_idx['n'] == 1:
-                # First MoveP stops 8 mm short (> REFINE_TOL_POS_M=3 mm)
                 short_right = [right[0] - 0.008, *right[1:]]
                 return await orig_send(left, short_right, duration, token)
             return await orig_send(left, right, duration, token)
 
         reader.send_move_p = _short_then_exact
         with _fast_timing():
-            res = await adapter.execute_tool('eef', {
+            _, status, res = await self._run_and_await_completion(adapter, {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.015,
             })
-        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(status, 'completed')
         self.assertTrue(res['target_reached'])
         self.assertEqual(res['segments_sent'], 2)
         self.assertLess(res['position_error_m'], 0.002)

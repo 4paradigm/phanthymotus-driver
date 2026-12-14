@@ -121,6 +121,9 @@ class Adapter:
     async def report_head_completion(self, action_id, status, result):
         return await self._report_completion('move_head', action_id, status, result)
 
+    async def report_eef_completion(self, action_id, status, result):
+        return await self._report_completion('eef', action_id, status, result)
+
     async def _report_completion(self, tool, action_id, status, result):
         if self.session is None:
             return False
@@ -557,7 +560,7 @@ class Adapter:
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
         if getattr(self, 'arm_servo', None) is not None and (
-                name == 'eef' and data.get('action') in ('move_by', 'move_to') or
+                name == 'eef' and data.get('action') in ('move_by', 'move_to', 'set_gripper') or
                 name == 'pose' and data.get('status') == 'validated' or
                 name == 'arm_control' and data.get('action') in ('move', 'reset') or
                 name == 'move_head' and data.get('action') == 'move' or

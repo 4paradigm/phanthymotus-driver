@@ -9,7 +9,9 @@ from collections import deque
 import math
 import os
 from pathlib import Path
+import threading
 import time
+from uuid import uuid4
 
 from common.control import rotation
 from gripper import MAX_OPENING, MAX_OPENING_MM, command as gripper_command, percentage
@@ -19,6 +21,8 @@ FRAME = 'base_Link'
 SIDES = ('left', 'right')
 TIP_FRAMES = {'left': 'MoveP_left_TCP', 'right': 'MoveP_right_TCP'}
 MAX_GAP_M = MAX_OPENING_MM / 1000.0
+EEF_ACP_TIMEOUT = 60
+ACTION_PREFIX = 'tron2_eef_'
 
 # Segmented MoveP velocity limits (matched to proven 03-RUA servo_eef precision).
 MOVE_TIME_S = 0.20
@@ -354,7 +358,7 @@ def tool(metadata=None):
             'items': {'type': 'string', 'enum': list(CAPTURE_CAMERA_NAMES)},
             'minItems': 0,
             'maxItems': 3,
-            'description': '可选：动作稳定后附带返回的新鲜 RGB 视角列表；省略时默认自动返回全部三视角 ["head","left_wrist","right_wrist"]，传 [] 可跳过回图。',
+            'description': '保留兼容字段：ACP 异步完成仅返回 JSON，不会阻塞回图；获取新鲜 RGB 图像请调用 vision_capture。',
         },
     }
     return {
@@ -364,8 +368,9 @@ def tool(metadata=None):
         'description': (
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
             'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（set_gripper 亦支持毫米 0~85 mm），'
-            '姿态为 xyzw 单位四元数。内置闭环限速分段 MoveP（0.020 m / 0.10 rad 每 0.20 s，末端自动闭环收敛）、轻柔夹爪控制与稳定检测，'
-            '完成后返回双臂实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口，并默认自动附带返回三视角新鲜 RGB 画面（head + left_wrist + right_wrist）。'
+            '姿态为 xyzw 单位四元数。内置闭环限速分段 MoveP（0.020 m / 0.10 rad 每 0.20 s，末端自动闭环收敛）、轻柔夹爪控制与稳定检测；'
+            'move_by / move_to / set_gripper 立即返回 accepted 与 action_id，并在稳定后通过 ACP 上报实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口。'
+            '如需获取最新三视角 RGB 画面，请使用独立的同步工具 vision_capture。'
             '视觉伺服推荐每次 move_by 平移不超过 0.10 m、旋转不超过 0.52 rad（30°），并配合 set_gripper 开合夹爪。'
         ),
         'inputSchema': {
@@ -410,10 +415,10 @@ def tool(metadata=None):
                 'on_interrupt_motion': {'action': 'cancel'},
                 'on_interrupt_all': {'action': 'cancel'},
             },
-            # Deliberately synchronous (no async x-completion / ACP): each visual-servo
-            # step settles in ~1.5-3s well within Agent Core's 60s actuator HTTP timeout,
-            # remains concurrently interruptible via `cancel` / `x-hooks`, and returns full
-            # measured TCP pose/axes/opening/error JSON directly without ACP result slimming.
+            'x-completion': {
+                'actions': ['move_by', 'move_to', 'set_gripper'],
+                'timeout': EEF_ACP_TIMEOUT,
+            },
             'x-is-dangerous': True,
             'x-resource': ['arm_l', 'arm_r', 'gripper_l', 'gripper_r'],
         },
@@ -432,15 +437,49 @@ async def _wait_interruptible(cancel_event, delay_s):
 class EefController:
     """Single-card TRON2 EEF controller owning segmented MoveP + gripper execution."""
 
-    def __init__(self, adapter):
+    def __init__(self, adapter, report=None):
         self.adapter = adapter
         self.reader = adapter.reader
+        self.report = report if report is not None else getattr(adapter, 'report_eef_completion', None)
         self.active = None
         self.task = None
         self.closed = False
         self.last = None
         self._cancel_event = None
         self._done_event = None
+        self._runtime_lock = threading.Lock()
+        self._runtime_state = {
+            'motion_active': False,
+            'phase': 'idle',
+            'arm': None,
+            'action': None,
+            'action_id': None,
+            'target_poses': {},
+            'target_openings': {},
+            'updated_at': 0.0,
+        }
+
+    def _set_runtime(self, *, motion_active, phase, arm=None, action=None, action_id=None,
+                     target_poses=None, target_openings=None):
+        with self._runtime_lock:
+            self._runtime_state = {
+                'motion_active': bool(motion_active),
+                'phase': str(phase),
+                'arm': arm,
+                'action': action,
+                'action_id': action_id,
+                'target_poses': {k: list(v) for k, v in (target_poses or {}).items()},
+                'target_openings': {k: float(v) for k, v in (target_openings or {}).items()},
+                'updated_at': time.monotonic(),
+            }
+
+    def runtime_snapshot(self):
+        """Thread-safe snapshot for action_states (15 Hz daemon publisher)."""
+        with self._runtime_lock:
+            snap = dict(self._runtime_state)
+            snap['target_poses'] = {k: list(v) for k, v in snap['target_poses'].items()}
+            snap['target_openings'] = dict(snap['target_openings'])
+            return snap
 
     def _workspace_dict(self):
         return {side: [[lo, hi] for lo, hi in MOVE_P_BOUNDS[side]] for side in SIDES}
@@ -528,7 +567,9 @@ class EefController:
     async def cancel(self):
         cancel_event = self._cancel_event
         done_event = self._done_event
-        if cancel_event is None or self.active is None:
+        active = self.active
+        task = self.task
+        if cancel_event is None or active is None:
             return {
                 'state': 'ready' if self.reader.connected else 'offline',
                 'cancelled': False,
@@ -542,9 +583,12 @@ class EefController:
                 await asyncio.wait_for(done_event.wait(), CANCEL_WAIT_S)
             except asyncio.TimeoutError:
                 pass
+        if task is not None and task.done():
+            await asyncio.gather(task, return_exceptions=True)
         return {
             'state': 'running' if self.active else ('ready' if self.reader.connected else 'offline'),
             'cancelled': True,
+            'action_id': active.get('action_id'),
             'motion_sent': False,
             'message': '已请求取消当前 EEF 运动',
             'last': self.last,
@@ -553,6 +597,10 @@ class EefController:
     async def close(self):
         self.closed = True
         await self.cancel()
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        self._set_runtime(motion_active=False, phase='idle')
 
     async def call(self, args):
         validate_arguments(args)
@@ -577,7 +625,7 @@ class EefController:
             }
         if action == 'cancel':
             return await self.cancel()
-        return await self._execute_move(action, args)
+        return await self._start_move(action, args)
 
     async def _send_segment_with_retry(self, left, right, token, cancel_event):
         try:
@@ -700,19 +748,73 @@ class EefController:
                 }
             await _wait_interruptible(cancel_event, GRIPPER_POLL_S)
 
-    async def _execute_move(self, action, args):
+    async def _start_move(self, action, args):
+        if (self.active is not None and self.active.get('state') == 'reporting'
+                and self.active.get('arrival_verified') and self.task is not None):
+            await asyncio.shield(self.task)
         if self.active is not None:
             raise MoveError('EEF 正在执行其他运动，请等待完成或先 cancel', False, 'eef_busy')
         self._check_ready(check_peers=True)
 
         arm = args['arm']
-        peer = 'right' if arm == 'left' else 'left'
-        started_wall = time.monotonic()
+        action_id = ACTION_PREFIX + uuid4().hex
         cancel_event = asyncio.Event()
         done_event = asyncio.Event()
+        job = {
+            'action_id': action_id,
+            'action': action,
+            'arm': arm,
+            'state': 'moving',
+            'arrival_verified': False,
+        }
         self._cancel_event = cancel_event
         self._done_event = done_event
-        self.active = {'action': action, 'arm': arm, 'state': 'running'}
+        self.active = job
+        self._set_runtime(motion_active=True, phase='moving', arm=arm, action=action, action_id=action_id)
+        self.task = asyncio.create_task(self._run_move(job, action, dict(args), cancel_event, done_event))
+        return {
+            'status': 'accepted',
+            'action_id': action_id,
+            'action': action,
+            'arm': arm,
+            'state': 'moving',
+            'frame': FRAME,
+            'motion_sent': False,
+            'arrival_verified': False,
+            'completion_protocol': 'acp',
+        }
+
+    async def _run_move(self, job, action, args, cancel_event, done_event):
+        arm = args['arm']
+        peer = 'right' if arm == 'left' else 'left'
+        action_id = job['action_id']
+        started_wall = time.monotonic()
+
+        motion_sent = False
+        segments_sent = 0
+        cancelled = False
+        peer_drifted = None
+        outcome_unknown = False
+        pose_error = None
+        gripper_error = None
+        pose_moved = False
+        pose_reached = True
+        gripper_moved = False
+        gripper_reached = True
+        clipped = False
+        gripper_clipped = False
+        goal_pose = None
+        goal_opening = None
+        start_arm = None
+        held_peer = None
+        start_openings = None
+        final_pose = None
+        final_opening = None
+        target_poses = {}
+        target_openings = {}
+        acp_status = 'error'
+        detail_status = 'error'
+        result = None
 
         try:
             with self.reader.pose_feedback():
@@ -722,11 +824,8 @@ class EefController:
                 start_arm = start_poses[arm]
                 held_peer = start_poses[peer]
                 start_opening = start_openings[arm]
-
-                goal_pose = None
-                goal_opening = None
-                clipped = False
-                gripper_clipped = False
+                final_pose = start_arm
+                final_opening = start_opening
 
                 if action == 'move_by':
                     translation = [args.get(k, 0.0) for k in TRANSLATION_FIELDS]
@@ -754,21 +853,14 @@ class EefController:
                     if 'opening_m' in args:
                         goal_opening = float(args['opening_m'])
 
-                motion_sent = False
-                segments_sent = 0
-                cancelled = False
-                peer_drifted = None
-                outcome_unknown = False
-                pose_error = None
-                pose_moved = False
-                pose_reached = True
-                gripper_moved = False
-                gripper_reached = True
-                final_pose = start_arm
-                final_opening = start_opening
+                if goal_opening is not None:
+                    target_openings[arm] = max(0.0, min(1.0, goal_opening / MAX_GAP_M))
 
                 # ── Phase A: Segmented MoveP + Pose Settling ────────────────
                 if goal_pose is not None:
+                    goal_left, goal_right = ((goal_pose, held_peer) if arm == 'left'
+                                             else (held_peer, goal_pose))
+                    target_poses = {'left': list(goal_left), 'right': list(goal_right)}
                     initial_dist = math.dist(start_arm[:3], goal_pose[:3])
                     initial_angle = rotation.angle_between(start_arm[3:], goal_pose[3:])
                     if initial_dist > 1e-6 or initial_angle > 1e-6:
@@ -828,6 +920,12 @@ class EefController:
                                 step_pose, is_final = _plan_segment(cur_arm, goal_pose)
                                 left_cmd, right_cmd = ((step_pose, held_peer) if arm == 'left'
                                                        else (held_peer, step_pose))
+                                self._set_runtime(
+                                    motion_active=True, phase='moving', arm=arm,
+                                    action=action, action_id=action_id,
+                                    target_poses={'left': left_cmd, 'right': right_cmd},
+                                    target_openings=target_openings,
+                                )
                                 try:
                                     self._check_ready(check_peers=False, allow_self_servo=token)
                                     await self._send_segment_with_retry(left_cmd, right_cmd, token, cancel_event)
@@ -835,8 +933,6 @@ class EefController:
                                     cancelled = True
                                     break
                                 except MoveError as exc:
-                                    if segments_sent == 0 and exc.motion_sent is False:
-                                        raise
                                     pose_error = str(exc)
                                     outcome_unknown = (exc.motion_sent is None or exc.code == 'outcome_unknown')
                                     if exc.motion_sent is not False:
@@ -850,9 +946,6 @@ class EefController:
                                     cancelled = True
                                     break
                                 if is_final:
-                                    # Closed-loop micro-refinement (matching 03-RUA servo_eef 5Hz convergence):
-                                    # if TCP stopped > 3 mm / 0.025 rad short of target, issue up to 2 bounded
-                                    # corrective segments before entering the settle observation window.
                                     if final_refinements >= MAX_FINAL_REFINEMENTS:
                                         break
                                     try:
@@ -868,6 +961,11 @@ class EefController:
                                     continue
 
                         if segments_sent > 0 and not peer_drifted and not outcome_unknown and not pose_error:
+                            self._set_runtime(
+                                motion_active=False, phase='settling', arm=arm,
+                                action=action, action_id=action_id,
+                                target_poses=target_poses, target_openings=target_openings,
+                            )
                             try:
                                 settled_info = await self._wait_pose_settled(
                                     arm, peer, start_arm, goal_pose, held_peer, pose_moved, cancel_event)
@@ -889,7 +987,6 @@ class EefController:
                                 pass
 
                 # ── Phase B: Gripper Command + Settling ─────────────────────
-                gripper_error = None
                 if (goal_opening is not None and not cancelled and not peer_drifted
                         and not outcome_unknown and not pose_error):
                     if goal_pose is not None and segments_sent > 0:
@@ -906,18 +1003,26 @@ class EefController:
                             {'opening_mm': goal_opening * 1000.0, 'speed': GRIPPER_SPEED, 'force': GRIPPER_FORCE},
                             arm,
                         )
+                        self._set_runtime(
+                            motion_active=True, phase='moving', arm=arm,
+                            action=action, action_id=action_id,
+                            target_poses=target_poses, target_openings=target_openings,
+                        )
                         try:
                             self._check_ready(check_peers=False)
                             await self.reader.send_gripper(cmd)
                             motion_sent = True
                         except MoveError as exc:
-                            if not motion_sent and exc.motion_sent is False:
-                                raise
                             gripper_error = str(exc)
                             outcome_unknown = (exc.motion_sent is None or exc.code == 'outcome_unknown')
                             if exc.motion_sent is not False:
                                 motion_sent = True
                         if not gripper_error:
+                            self._set_runtime(
+                                motion_active=False, phase='settling', arm=arm,
+                                action=action, action_id=action_id,
+                                target_poses=target_poses, target_openings=target_openings,
+                            )
                             try:
                                 g_info = await self._wait_gripper_settled(
                                     arm, start_opening, goal_opening, cancel_event)
@@ -938,17 +1043,22 @@ class EefController:
                 error_text = peer_drifted or pose_error or gripper_error
 
                 if peer_drifted:
-                    status = 'error'
+                    detail_status = 'error'
                 elif outcome_unknown:
-                    status = 'outcome_unknown'
+                    detail_status = 'outcome_unknown'
                 elif cancelled:
-                    status = 'cancelled'
+                    detail_status = 'cancelled'
                 elif error_text:
-                    status = 'partial' if displacement_observed else 'rejected'
+                    detail_status = 'partial' if displacement_observed else 'rejected'
                 elif target_reached or displacement_observed or not motion_sent:
-                    status = 'completed'
+                    detail_status = 'completed'
                 else:
-                    status = 'no_motion_observed'
+                    detail_status = 'no_motion_observed'
+
+                acp_status = ('completed' if detail_status == 'completed'
+                              else 'cancelled' if detail_status == 'cancelled'
+                              else 'error')
+                arrival_verified = (acp_status == 'completed')
 
                 target_info = {}
                 if goal_pose is not None:
@@ -957,11 +1067,15 @@ class EefController:
                     target_info['gripper'] = measured_gripper(goal_opening)
 
                 result = {
-                    'status': status,
+                    'action_id': action_id,
+                    'status': acp_status,
+                    'detail_status': detail_status,
                     'action': action,
                     'arm': arm,
                     'frame': FRAME,
+                    'completion_protocol': 'acp',
                     'motion_sent': motion_sent,
+                    'arrival_verified': arrival_verified,
                     'target_reached': target_reached,
                     'displacement_observed': displacement_observed,
                     'clipped': clipped or gripper_clipped,
@@ -1005,47 +1119,94 @@ class EefController:
                                         if displacement_observed
                                         else 'No requested motion observed in advancing EEF feedback')
 
-                self.last = {
+                if acp_status == 'error':
+                    result['error'] = result.get('reason') or detail_status
+
+                cap_arg = args.get('capture_cameras')
+                if cap_arg not in (None, [], 'none'):
+                    result['capture_cameras_note'] = (
+                        'ACP completion is JSON-only; call vision_capture for fresh RGB photos'
+                    )
+        except asyncio.CancelledError:
+            acp_status = 'cancelled'
+            detail_status = 'cancelled'
+            result = {
+                'action_id': action_id,
+                'status': 'cancelled',
+                'detail_status': 'cancelled',
+                'action': action,
+                'arm': arm,
+                'frame': FRAME,
+                'completion_protocol': 'acp',
+                'motion_sent': motion_sent,
+                'arrival_verified': False,
+                'segments_sent': segments_sent,
+                'elapsed_s': round(time.monotonic() - started_wall, 3),
+                'reason': 'Driver stopping; EEF task cancelled',
+            }
+        except (MoveError, ValueError, OSError, asyncio.TimeoutError) as exc:
+            acp_status = 'error'
+            detail_status = 'error'
+            result = {
+                'action_id': action_id,
+                'status': 'error',
+                'detail_status': 'error',
+                'action': action,
+                'arm': arm,
+                'frame': FRAME,
+                'completion_protocol': 'acp',
+                'motion_sent': motion_sent,
+                'arrival_verified': False,
+                'segments_sent': segments_sent,
+                'elapsed_s': round(time.monotonic() - started_wall, 3),
+                'reason': str(exc),
+                'error': str(exc),
+            }
+            if getattr(exc, 'code', None):
+                result['error_code'] = exc.code
+        finally:
+            if result is None:
+                result = {
+                    'action_id': action_id,
+                    'status': 'error',
+                    'detail_status': 'error',
                     'action': action,
                     'arm': arm,
-                    'status': status,
+                    'frame': FRAME,
+                    'completion_protocol': 'acp',
                     'motion_sent': motion_sent,
-                    'target_reached': target_reached,
+                    'arrival_verified': False,
                     'segments_sent': segments_sent,
-                    'elapsed_s': result['elapsed_s'],
+                    'elapsed_s': round(time.monotonic() - started_wall, 3),
+                    'error': 'Unexpected EEF termination',
                 }
-
-                # Post-settle fresh camera capture: one round-trip for move + observe.
-                # When vision_capture is enabled and capture_cameras is omitted, automatically
-                # capture all 3 synchronized views (head + left_wrist + right_wrist) matching 03-RUA.
-                # Pass capture_cameras=[] or "none" to explicitly opt out.
-                explicit_cap = 'capture_cameras' in args and args['capture_cameras'] is not None
-                cap_arg = args.get('capture_cameras') if explicit_cap else None
-                vc = getattr(self.adapter, 'vision_capture', None)
-                if not cancelled:
-                    if explicit_cap:
-                        if cap_arg in ([], 'none'):
-                            cap_arg = None
-                    elif vc is not None:
-                        cap_arg = list(CAPTURE_CAMERA_NAMES)
-                    if cap_arg is not None:
-                        if vc is not None:
-                            cap_req = ({'action': 'capture_photo', 'camera': cap_arg}
-                                       if isinstance(cap_arg, str)
-                                       else {'action': 'capture_photo', 'cameras': list(cap_arg)})
-                            try:
-                                cap = await vc.call(cap_req)
-                                result['images'] = cap.get('images', [])
-                                result['image_order_note'] = cap.get('image_order_note', '')
-                                if cap.get('_mcp_images'):
-                                    result['_mcp_images'] = cap['_mcp_images']
-                            except (ValueError, OSError, asyncio.TimeoutError) as exc:
-                                result['capture_error'] = str(exc)[:200]
-                        else:
-                            result['capture_error'] = 'vision_capture is not enabled on this driver'
-
-                return result
-        finally:
-            self.active = None
+            job['state'] = 'reporting'
+            job['arrival_verified'] = bool(result.get('arrival_verified', False))
+            self._set_runtime(motion_active=False, phase='idle')
+            delivered = False
+            if self.report is not None:
+                try:
+                    delivered = bool(await self.report(action_id, acp_status, result))
+                except Exception:
+                    delivered = False
+            self.last = {
+                'action_id': action_id,
+                'action': action,
+                'arm': arm,
+                'status': acp_status,
+                'detail_status': detail_status,
+                'callback_delivered': delivered,
+                'motion_sent': result.get('motion_sent', motion_sent),
+                'arrival_verified': result.get('arrival_verified', False),
+                'target_reached': result.get('target_reached', False),
+                'segments_sent': result.get('segments_sent', segments_sent),
+                'elapsed_s': result.get('elapsed_s', 0.0),
+            }
+            if 'actual' in result:
+                self.last['actual'] = result['actual']
+            if 'reason' in result:
+                self.last['reason'] = result['reason']
+            if self.active is job:
+                self.active = None
             self._cancel_event = None
             done_event.set()
