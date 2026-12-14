@@ -218,22 +218,26 @@ class TeleopPreviewCard:
             return self._finish_recording(executor)
 
     def _live_observation(self):
-        now = self.clock()
-        quiet_since = (self.last_external_command_ns
-                       if self.last_external_command_ns is not None
-                       else self.live_started_ns)
-        quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
-        sample = self.motion_player_probe_sample
-        mp_stopped = bool(sample is not None and sample[0] is True
-                          and 0 <= now - sample[1] <= 5_000_000_000)
-        old = self.control_cache.samples.get("authority")
-        if old is None or now > old[1]:
-            self.control_cache.update_authority(
-                external_writer_absent=quiet,
-                motion_player_stopped=mp_stopped,
-                evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
-                received_ns=now)
-        return self.control_cache.observation()
+        # Scheduler, input loop and status reads share this evidence. Keep the
+        # timestamp check and publication atomic without taking the card lock.
+        cache = self.control_cache
+        with cache.lock:
+            now = self.clock()
+            quiet_since = (self.last_external_command_ns
+                           if self.last_external_command_ns is not None
+                           else self.live_started_ns)
+            quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
+            sample = self.motion_player_probe_sample
+            mp_stopped = bool(sample is not None and sample[0] is True
+                              and 0 <= now - sample[1] <= 5_000_000_000)
+            old = cache.samples.get("authority")
+            if old is None or now > old[1]:
+                cache.update_authority(
+                    external_writer_absent=quiet,
+                    motion_player_stopped=mp_stopped,
+                    evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
+                    received_ns=now)
+            return cache.observation()
 
     def _refresh_authority(self):
         # A restored service can be stopped again for the next explicit start/play.

@@ -878,6 +878,37 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.info()["output_active"])
         self.assertFalse(self.card.pipeline.session.engaged)
 
+    def test_parallel_live_observers_do_not_republish_an_older_authority_sample(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._start_live()
+        cache = self.card.control_cache
+        update = cache.update_authority
+        self.input.now += 1_100_000_000
+        earlier = self.input.now
+        entered, newer_done = threading.Event(), threading.Event()
+
+        def interleave(**kwargs):
+            if kwargs["received_ns"] == earlier:
+                entered.set()
+                # Previously the scheduler could overtake the observer here,
+                # after its timestamp check and before the cache write.
+                newer_done.wait(.1)
+            update(**kwargs)
+            if kwargs["received_ns"] > earlier:
+                newer_done.set()
+
+        with patch.object(cache, "update_authority", side_effect=interleave), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.card._live_observation)
+            self.assertTrue(entered.wait(1.))
+            self.input.now += 1_000_000
+            second = pool.submit(self.card._live_observation)
+            self.assertTrue(first.result(timeout=2.).external_writer_absent)
+            self.assertTrue(second.result(timeout=2.).external_writer_absent)
+        self.assertEqual(cache.samples["authority"][1], self.input.now)
+        self.assertTrue(newer_done.is_set())
+        self.assertEqual(self.card.info()["state"], "ready")
+
     def test_live_mode_requires_startup_quiet_window_before_authority_clear(self):
         self._start_live()
         self.bridges[0].events.append(self._mode_event(True))
