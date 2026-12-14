@@ -1,9 +1,12 @@
 # A3 Ultra sensor notes
 
 The HDU publishes one selected input on `/audiohal/audio/capture`.
-Use `interaction.mic_external` for the USB receiver and connect ASR to
-`/agibot_a3/ext_mic/audio`. Use `interaction.mic_internal` for the built-in
-array and `/agibot_a3/mic/audio`. Check the selection with `interaction.mic_get`.
+Start `mic` for the built-in array (`/agibot_a3/mic/audio`) or `ext_mic` for the
+USB receiver (`/agibot_a3/ext_mic/audio`). Start selects the source automatically.
+Stop the active card before starting the other one. A conflicting start returns
+`不能同时启用内外置麦`. Remove the old `interaction` card from saved canvases.
+Stopping a card stops its output and leaves the HDU selection unchanged for recording.
+The driver still disables built-in voice at startup by default (`disable_builtin_voice`).
 Only the selected card receives frames. On this firmware the USB capture
 has one microphone and one reference channel, while the array has eight
 microphones and two references. Both outputs exclude the reference audio.
