@@ -7,6 +7,8 @@ import json
 import threading
 import time
 
+import imu_spec
+
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -26,6 +28,7 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self.flat_stream_keys = {"imu"}
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
@@ -75,25 +78,29 @@ class M20Nodes:
         ]
         if self.is_pro:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
+        flatters = {"imu": imu_spec.flatten_imu}
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            flatter = flatters.get(key)
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
-                self._callback(key, pub, as_json=as_json, string_type=String),
+                self._callback(key, pub, as_json=as_json, string_type=String, flatter=flatter),
                 depth,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
-    def _callback(self, key, publisher, *, as_json=False, string_type=None):
+    def _callback(self, key, publisher, *, as_json=False, string_type=None, flatter=None):
         def callback(msg):
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
+            elif flatter is not None:
+                value = flatter(msg)
             else:
                 value = jsonable(msg)
             if as_json:
@@ -331,7 +338,11 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        flat_keys = getattr(self.nodes, "flat_stream_keys", set())
+        result.extend(
+            tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}])
+            for key, item in self.nodes.streams.items() if key not in flat_keys
+        )
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -374,6 +385,40 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+
+
+class M20ImuPlugin:
+    """独立姿态卡：读 /IMU 的扁平样本，不控制机器人。"""
+
+    def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self):
+        stream = self.nodes.streams["imu"]
+        return [{"topic": stream["topic"], "format": "data/json"}]
+
+    def get_tool(self):
+        return tool(
+            "imu", "sensor",
+            "山猫 M20 姿态：四元数 w/x/y/z、角速度 x/y/z、线加速度 x/y/z 与时间戳；"
+            "全部为顶层标量。收不到 /IMU 或分量无效时对应字段为 null，不控制机器人",
+            topic_out=self._topic_out(),
+        )
+
+    def start(self): return {"state": "running"}
+    def stop(self): return {"state": "idle"}
+
+    def dispatch(self, action, args):
+        if action == "start": return {"state": "running"}
+        if action == "stop": return {"state": "idle"}
+        # 未知 action 返回 None（运行时据此报 Unknown tool），不要静默当成功读取。
+        if action not in ("info", "read", "get", "imu"): return None
+        with self.nodes.lock:
+            payload = dict(self.nodes.values.get("imu", {}))
+        if not payload:
+            # 首帧之前没有缓存：返回全 null 的**同一 schema**，让画布能区分
+            # 「还没收到 /IMU」和「字段不存在」，而不是拿到一个缺字段的 payload。
+            payload = imu_spec.flatten_imu(None)
+        return {**payload, "state": "running", "topic_out": self._topic_out()}
 
 
 class M20MotionPlugin:
@@ -549,5 +594,11 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("imu", {}).get("enabled", False):
+        plugins.append(M20ImuPlugin(nodes))
+        print("[bundle] M20ImuPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20ImuPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins

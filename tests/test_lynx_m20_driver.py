@@ -201,6 +201,49 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
 
+    def test_imu_stream_callback_uses_the_flattener(self):
+        """真正的 IMU 订阅带 ``flatter=imu_spec.flatten_imu``，发布的是扁平字段。
+
+        上面那条走的是通用 ``jsonable()`` 分支（没有 flatter），覆盖的是
+        gps / charge 这类流；IMU 自己的发布形态必须单独断言，否则嵌套结构
+        改回扁平、或扁平改回嵌套，两边都不会红。
+        """
+        class FakePublisher:
+            def __init__(self): self.messages = []
+            def publish(self, message): self.messages.append(message)
+
+        class FakeString:
+            def __init__(self): self.data = ""
+
+        class FakeImu:
+            def __init__(self):
+                self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
+                self.angular_velocity = {"x": 0.1, "y": 0.2, "z": 0.3}
+                self.linear_acceleration = {"x": 1.0, "y": 2.0, "z": 9.8}
+                self.header = type("Header", (), {
+                    "stamp": type("Stamp", (), {"sec": 7, "nanosec": 0})(),
+                    "frame_id": "imu_link",
+                })()
+
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        publisher = FakePublisher()
+        callback = nodes._callback(
+            "imu", publisher, as_json=True, string_type=FakeString,
+            flatter=m20.imu_spec.flatten_imu,
+        )
+        callback(FakeImu())
+
+        payload = json.loads(publisher.messages[0].data)
+        self.assertNotIn("orientation", payload)
+        self.assertEqual(1.0, payload["quat_w"])
+        self.assertEqual(0.3, payload["gyro_z"])
+        self.assertEqual(9.8, payload["acc_z"])
+        self.assertEqual(7, payload["stamp_sec"])
+        self.assertTrue(payload["usable"])
+        self.assertEqual(payload, nodes.values["imu"])
+
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
