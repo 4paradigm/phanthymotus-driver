@@ -124,9 +124,9 @@ void CaptureTransport::SetXrFocused(bool focused) {
   }
 }
 
-void CaptureTransport::SendFrame(const FrameSample& sample) {
+bool CaptureTransport::SendFrame(const FrameSample& sample) {
   if (!streaming() || !state_.assignment || !pose_ || !pose_->isOpen()) {
-    return;
+    return false;
   }
   if (pose_->bufferedAmount() > kPoseBackpressureBytes) {
     Apply(CaptureRtcFailed(
@@ -134,7 +134,7 @@ void CaptureTransport::SendFrame(const FrameSample& sample) {
         state_.connection_epoch,
         state_.assignment->id,
         "pose_backpressure"));
-    return;
+    return false;
   }
   try {
     auto result = BuildFrameV1(
@@ -142,13 +142,12 @@ void CaptureTransport::SendFrame(const FrameSample& sample) {
         sample,
         state_.assignment->frame_configuration);
     state_.frame_state = result.state;
-    if (!pose_->send(SerializeFrameV1(result.frame))) {
-      Apply(CaptureRtcFailed(
-          state_,
-          state_.connection_epoch,
-          state_.assignment->id,
-          "pose_send_buffered"));
-    }
+    if (pose_->send(SerializeFrameV1(result.frame))) return true;
+    Apply(CaptureRtcFailed(
+        state_,
+        state_.connection_epoch,
+        state_.assignment->id,
+        "pose_send_buffered"));
   } catch (const std::exception& error) {
     Apply(CaptureRtcFailed(
         state_,
@@ -156,6 +155,7 @@ void CaptureTransport::SendFrame(const FrameSample& sample) {
         state_.assignment->id,
         std::string("pose_frame_invalid:") + error.what()));
   }
+  return false;
 }
 
 void CaptureTransport::ConnectNow() {

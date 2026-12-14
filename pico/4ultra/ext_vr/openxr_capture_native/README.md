@@ -49,6 +49,14 @@ PYTHON=/path/to/transport-venv/bin/python NLOHMANN_JSON_INCLUDE=/path/to/include
 
 可使用原 `launch_capture.sh --platform pico --resume` 和ADB进行研发；日常用户不需要USB。`record_input_only=10` 的NativeActivity调试入口只录制OpenXR输入，不连接机器人。宿主测试、编译、签名验证与真实安装/透视/控制器操作分别记录。
 
+### 排查头显采样频率
+
+需要安装包含本次源码改动的 APK。仅更新机器人 Driver 不会改变头显采集。使用 `adb logcat -s MotusOpenXrCapture:I | grep 'OpenXR timing'` 查看汇总。头显持续聚焦并有可见画面时，每约 2 秒输出一次，失焦或采样中断会清空窗口。日志仅包含计数和耗时。
+
+- `sample_hz` 和 `gap_max_ms` 用头显实际采样时间计算，分别表示每秒采样数和最长采样间隔。
+- `mean/max_ms` 下各项为平均和最大耗时，依次对应 `xrWaitFrame`、双眼绘制（含交换链等待）、`SyncActions`、`xrEndFrame` 和 `SendFrame` 调用。它们不包含两帧之间所有任务的耗时。
+- `rtc_accepted` 表示窗口中本机 RTC 通道直接接受的帧数与采样间隔数之比，不能证明对端已收到。仅本机录制时发送数和发送耗时均为零。
+
 ## 来源与许可证
 
 客户端选择性迁移自Driver PR151，经过ActuCore采集实现采用至Driver，保持来源说明：[NOTICE](../NOTICE.md)、[ADOPTED_SOURCE](../ADOPTED_SOURCE.json)、[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。第三方与Android NDK完整许可证保留随包分发，不删除或裁剪。

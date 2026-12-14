@@ -30,7 +30,30 @@ constexpr char kAppVersion[] = MOTUS_APP_VERSION;
 struct AndroidLifecycle {
   bool resumed{false};
   bool window_ready{false};
+  FrameTimingWindow timings;
 };
+
+void RecordTiming(AndroidLifecycle& lifecycle, const FrameSample& sample,
+                  const FrameTiming& timing) {
+  if (!sample.monotonic_ns) {
+    lifecycle.timings.Reset();
+    return;
+  }
+  const auto report = lifecycle.timings.Observe(*sample.monotonic_ns, timing);
+  if (!report) return;
+  const auto n = report->intervals;
+  __android_log_print(
+      ANDROID_LOG_INFO, kLogTag,
+      "OpenXR timing: sample_hz=%.2f gap_max_ms=%.2f rtc_accepted=%u/%u "
+      "mean/max_ms wait=%.2f/%.2f render=%.2f/%.2f sync=%.2f/%.2f "
+      "end=%.2f/%.2f send=%.2f/%.2f",
+      report->SampleHz(), report->peak_gap_ns / 1e6, report->sent, n,
+      report->wait.MeanMs(n), report->wait.PeakMs(),
+      report->render.MeanMs(n), report->render.PeakMs(),
+      report->sync.MeanMs(n), report->sync.PeakMs(),
+      report->end.MeanMs(n), report->end.PeakMs(),
+      report->send.MeanMs(n), report->send.PeakMs());
+}
 
 void Log(android_LogPriority priority, const std::string& message) {
   __android_log_write(priority, kLogTag, message.c_str());
@@ -267,6 +290,7 @@ void HandleAppCommand(android_app* app, std::int32_t command) {
     case APP_CMD_PAUSE:
     case APP_CMD_STOP:
       lifecycle->resumed = false;
+      lifecycle->timings.Reset();
       break;
     case APP_CMD_INIT_WINDOW:
       lifecycle->window_ready = true;
@@ -274,6 +298,7 @@ void HandleAppCommand(android_app* app, std::int32_t command) {
     case APP_CMD_TERM_WINDOW:
     case APP_CMD_DESTROY:
       lifecycle->window_ready = false;
+      lifecycle->timings.Reset();
       break;
     default:
       break;
@@ -301,18 +326,24 @@ void RecordInputOnly(android_app* app, AndroidLifecycle& lifecycle) {
       if (source) source->process(app, source);
       if (app->destroyRequested) break;
     }
-    xr.PollEvents();
+    xr.PollEvents(lifecycle.timings);
     const auto now = std::chrono::steady_clock::now();
     if (triggered && now - *triggered >= std::chrono::seconds(10)) { completed = true; break; }
     if (!triggered && now - armed >= std::chrono::seconds(120)) break;
     if (!xr.session_running()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
     FrameSample sample;
-    if (!xr.RenderFrame(&sample)) continue;
+    FrameTiming timing;
+    if (!xr.RenderFrame(&sample, timing)) {
+      lifecycle.timings.Reset();
+      continue;
+    }
     if (!lifecycle.resumed || !xr.focused()) {
+      lifecycle.timings.Reset();
       state = MarkDeadmanReleased(state);
       if (triggered) break;
       continue;
     }
+    RecordTiming(lifecycle, sample, timing);
     auto result = BuildFrameV1(state, sample, configuration);
     state = result.state;
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
@@ -420,7 +451,7 @@ void android_main(android_app* app) {
         }
       }
 
-      xr.PollEvents();
+      xr.PollEvents(lifecycle.timings);
       const bool focused = lifecycle.resumed && xr.focused();
       if (focused != last_focused) {
         transport->SetXrFocused(focused);
@@ -441,10 +472,17 @@ void android_main(android_app* app) {
 
       if (xr.session_running()) {
         FrameSample sample;
-        if (xr.RenderFrame(&sample) && focused) {
-          transport->SendFrame(sample);
+        FrameTiming timing;
+        if (xr.RenderFrame(&sample, timing) && focused) {
+          const auto send_start = FrameTiming::Clock::now();
+          timing.sent = transport->SendFrame(sample);
+          timing.send = FrameTiming::Clock::now() - send_start;
+          RecordTiming(lifecycle, sample, timing);
+        } else {
+          lifecycle.timings.Reset();
         }
       } else {
+        lifecycle.timings.Reset();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     }

@@ -44,7 +44,8 @@ class CaptureTransport final
   void Shutdown();
   void Tick();
   void SetXrFocused(bool focused);
-  void SendFrame(const FrameSample& sample);
+  // True means the local RTC channel accepted the message without buffering.
+  [[nodiscard]] bool SendFrame(const FrameSample& sample);
   bool paired_connected() const {return state_.authenticated;}
   const IkVisualization& visualization() const { return visualization_; }
 
