@@ -388,6 +388,7 @@ class FakeDevice:
         self.stop_position = GripperCurve().position(stop_width_mm) if stop_width_mm else None
         self.trajectory_gate = None
         self.release_error = None
+        self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
 
     def schema_joint_limits_deg(self):
         return {name: (math.degrees(lo), math.degrees(hi)) for name, (lo, hi) in LIMITS.items()}
@@ -452,6 +453,9 @@ class FakeDevice:
         return np.linalg.norm(tip[:2] - BOX["centre"]) < 0.02 and tip[2] < TABLE_Z + 0.06
 
     def gripper_state(self):
+        sent = sum(1 for call in self.calls if call[0] == "gripper")
+        if self.feedback_lost_after is not None and sent > self.feedback_lost_after:
+            return {"right": {"fresh": False, "data": {"position": [self.gripper_position]}}}
         return {"right": {"fresh": True, "data": {"position": [self.gripper_position]}}}
 
 
@@ -642,6 +646,46 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["holding_object_possible"])
         self.assertFalse(result["recovery_required"])
         self.assertFalse(result["transfer_completed"])
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_no_gripper_feedback_stops_before_touching_the_object(self):
+        self.device.feedback_lost_after = 0
+        self.observe()
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "GRIPPER_FEEDBACK_UNAVAILABLE"))
+        self.assertEqual(result["stage"], "pick_open")
+        self.assertFalse(result["holding_object_possible"])
+        self.assertFalse(result["recovery_required"])
+        self.assertFalse(result["transfer_completed"])
+        moves = [call for call in self.device.calls if call[0] == "arm"]
+        self.assertEqual(len(moves), 1)  # only to the ready pose
+        self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_feedback_lost_while_closing_never_carries_the_object(self):
+        self.device.feedback_lost_after = 1  # fresh after opening, stale once the close is sent
+        self.observe()
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual((status, result["code"]), ("error", "GRIPPER_FEEDBACK_UNAVAILABLE"))
+        self.assertIsNone(result["grasp"]["detected"])
+        self.assertFalse(result["transfer_completed"])
+        self.assertFalse(result["release_completed"])
+        self.assertTrue(result["holding_object_possible"])
+        self.assertTrue(result["recovery_required"])
+        # Close, then reopen at the pick point; no stow close afterwards.
+        grips = [call[1] for call in self.device.calls if call[0] == "gripper"]
+        self.assertEqual(len(grips), 3)
+        self.assertEqual(grips[2], grips[0])
+        # to_ready, to_pick, pick_descend, pick_lift, back to ready: never towards the place point.
+        moves = [call for call in self.device.calls if call[0] == "arm"]
+        self.assertEqual(len(moves), 5)
+        tip = chain().fk([self.device.joints[name] for name in RIGHT_ARM_JOINTS])[:3, 3]
+        self.assertGreater(np.linalg.norm(tip[:2] - np.array([0.40, -0.05])), 0.05)
         self.assertEqual(self.device.calls[-1], ("release",))
 
     def test_cancel_mid_transfer_requests_recovery(self):

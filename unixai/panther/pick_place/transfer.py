@@ -272,13 +272,16 @@ class Transfer:
                 stable = 0
             previous = value
             self.cancel.wait(0.1)
-        return previous
+        return None  # no fresh, settled reading: the finger position is unverified
 
     def run(self):
         self.stage("move_to_ready")
         self.move("to_ready")
         self.stage("pick_open")
-        self.gripper(self.plan["open_position"], settle_s=0.6)
+        if self.gripper(self.plan["open_position"], settle_s=0.6) is None:
+            # Nothing has been touched yet; without feedback the grasp could not be checked.
+            raise GripperFeedbackUnavailable("No fresh, settled gripper feedback after opening; the grasp "
+                                             "could not be verified, so the arm stopped at the ready pose.")
         self.stage("move_to_pick")
         self.move("to_pick")
         self.stage("pick_descend")
@@ -291,6 +294,17 @@ class Transfer:
         detected = None if stopped is None else command - stopped >= 0.012
         self.grasp = {"commanded_position": command, "stopped_position": stopped, "detected": detected,
                       "method": "finger_stop_position"}
+        if detected is None:
+            # The object may or may not be held: put it back down where it stood, never carry it.
+            self.stage("unverified_open")
+            self.gripper(self.plan["open_position"], settle_s=0.6)
+            self.stage("pick_lift")
+            self.move("pick_lift")
+            self.stage("returning")
+            self.move_return_from_pick(close=False)
+            raise GripperFeedbackUnavailable("Gripper feedback was lost while closing; the grasp could not be "
+                                             "verified. The gripper was opened at the pick point and the arm "
+                                             "returned to the ready pose without transferring.")
         if detected is False and self.config["abort_on_missed_grasp"]:
             self.stage("pick_lift")
             self.move("pick_lift")
@@ -320,13 +334,14 @@ class Transfer:
         self.last_completed_stage = self.current_stage
         return self.result()
 
-    def move_return_from_pick(self):
+    def move_return_from_pick(self, *, close=True):
         start = self.plan["segments"]["pick_lift"]["waypoints"][-1]
         ready = self.plan["segments"]["to_ready"]["waypoints"][-1]
         times = timed([ready], start, max_joint_speed=math.radians(self.config["joint_speed_deg_s"]))
         self.check_cancel()
         self.device.follow_arm_trajectory(self.claim, [ready], times, self.cancel)
-        self.gripper(CLOSED_POSITION, settle_s=0.6)
+        if close:
+            self.gripper(CLOSED_POSITION, settle_s=0.6)
 
     def result(self):
         plan_ = self.plan
@@ -342,6 +357,11 @@ class Transfer:
         if plan_["place_pixel"] is not None:
             result["place_pixel"] = plan_["place_pixel"]
         return result
+
+
+class GripperFeedbackUnavailable(RuntimeError):
+    """The finger position could not be read, so the grasp was not verified and nothing was carried."""
+    code = "GRIPPER_FEEDBACK_UNAVAILABLE"
 
 
 class GraspMissed(RuntimeError):

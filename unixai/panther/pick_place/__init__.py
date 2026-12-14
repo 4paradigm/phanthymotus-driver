@@ -158,6 +158,7 @@ class PickPlacePlugin:
             "rotation_deg 是可选的放置时夹爪绕竖直轴旋转角（°），正值俯视顺时针；常规搬运省略。"
             "ACP status=completed 且 result.ok=true 表示动作链完成；grasp 给出手指停住位置及是否判断夹到。"
             "code=GRASP_NOT_DETECTED 表示手指合过了物体宽度，已抬起张爪返回，需重新 observe。"
+            "code=GRIPPER_FEEDBACK_UNAVAILABLE 表示读不到夹爪位置、无法确认是否夹到，未搬运。"
             "失败时检查 stage、holding_object_possible、release_completed、recovery_required；"
             "recovery_required=true 时需人工确认并处理夹爪中的物体，不要直接从头重试。"
             "底盘或升降在拍照后移动过，搬运会被拒绝，需重新 observe。")
