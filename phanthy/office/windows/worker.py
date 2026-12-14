@@ -22,7 +22,8 @@ from datetime import date
 from pathlib import Path
 
 from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, STATUSES, SiteError, Visit, VisitorSite,
-                          close_profile_edge, login_window_open, open_for_login, timings)
+                          capture_login_state, close_profile_edge, login_window_open, open_for_login,
+                          timings)
 
 
 BASE = Path(__file__).resolve().parent
@@ -98,7 +99,11 @@ class Worker:
                 # opened while it is still shutting down is handed to it and
                 # closes with it a moment later.
                 self.close()
-                close_profile_edge(PROFILE)
+            # Re-detecting used to close a window the operator had just logged
+            # in on. Keep that login before the fresh window replaces it.
+            if login_window_open(PROFILE):
+                capture_login_state(PROFILE)
+            close_profile_edge(PROFILE)
             open_for_login(PROFILE, page_url)
             return {"ok": True}
         if action == "list":

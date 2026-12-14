@@ -736,9 +736,16 @@ class _FakePage:
 class _FakeContext:
     def __init__(self, headless, landing):
         self.headless, self.pages, self.closed = headless, [_FakePage(landing)], False
+        self.cookies, self.scripts = [], []
 
-    def add_init_script(self, **_):
-        pass
+    def add_init_script(self, script=None, **_):
+        self.scripts.append(script)
+
+    def add_cookies(self, cookies):
+        self.cookies.extend(cookies)
+
+    def storage_state(self):
+        return {"cookies": list(self.cookies), "origins": []}
 
     def new_page(self):
         self.pages.append(_FakePage())
@@ -767,6 +774,8 @@ def edge(monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
     monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
     monkeypatch.setattr(visitor_site, "close_profile_edge", lambda _profile: None)
+    monkeypatch.setattr(visitor_site, "login_window_open", lambda _profile: False)
+    monkeypatch.setattr(visitor_site, "capture_login_state", lambda _profile: False)
     return launched, state
 
 
@@ -871,3 +880,70 @@ def test_a_late_redirect_to_login_is_noticed_without_the_search_button_wait(edge
         site.visits("2026-11-25")   # _FakePage has no get_by_role: reaching the button wait would fail differently
     assert exc.value.code == "login_required"
     assert redirect_after["n"] == 0
+
+
+# ── Keeping the visitor-system login across Edge restarts ────────────────────
+
+def _jwt(exp: int) -> str:
+    import base64
+    import json
+    body = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+    return f"header.{body}.signature"
+
+
+def test_a_session_token_cookie_gets_the_jwts_expiry():
+    """The site's login is a session cookie; closing Edge used to discard it."""
+    exp = 4_000_000_000
+    state = {"cookies": [{"name": "token", "value": _jwt(exp), "expires": -1}], "origins": []}
+    visitor_site._persist_login_cookies(state, now=1_700_000_000)
+    assert state["cookies"][0]["expires"] == exp
+
+
+def test_an_opaque_session_cookie_still_outlives_the_edge_window():
+    state = {"cookies": [{"name": "JSESSIONID", "value": "opaque", "expires": -1}], "origins": []}
+    visitor_site._persist_login_cookies(state, now=1_700_000_000)
+    assert state["cookies"][0]["expires"] == 1_700_000_000 + 24 * 60 * 60
+
+
+def test_a_logged_out_window_never_overwrites_the_saved_login(tmp_path):
+    exp = 4_000_000_000
+    saved = {"cookies": [{"name": "token", "value": _jwt(exp), "expires": exp}], "origins": []}
+    assert visitor_site._write_login_state(tmp_path, saved) is True
+    assert visitor_site._write_login_state(tmp_path, {"cookies": [], "origins": []}) is False
+    assert visitor_site._logged_in(visitor_site.json.loads(
+        visitor_site._state_file(tmp_path).read_text(encoding="utf-8")))
+
+
+def test_every_automation_launch_replays_the_saved_login(edge, tmp_path):
+    launched, _ = edge
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    state = {"cookies": [{"name": "token", "value": token, "domain": "visit.example", "path": "/",
+                          "expires": exp, "httpOnly": True, "secure": True, "sameSite": "Lax"}],
+             "origins": [{"origin": "https://visit.example", "localStorage": {"token": token}}]}
+    visitor_site._state_file(tmp_path).write_text(visitor_site.json.dumps(state), encoding="utf-8")
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser()
+    assert launched[0].cookies[0]["name"] == "token"
+    assert any("localStorage" in (script or "") for script in launched[0].scripts)
+
+
+def test_re_detecting_keeps_the_login_before_reopening_the_window(monkeypatch):
+    events = []
+    monkeypatch.setattr(worker, "login_window_open", lambda _profile: True)
+    monkeypatch.setattr(worker, "capture_login_state",
+                        lambda _profile: events.append("capture") or True)
+    monkeypatch.setattr(worker, "close_profile_edge", lambda _profile: events.append("close"))
+    monkeypatch.setattr(worker, "open_for_login", lambda _profile, url: events.append("open"))
+    assert worker.Worker().run({"action": "login", "page_url": CONFIG["page_url"]}) == {"ok": True}
+    assert events == ["capture", "close", "open"]
+
+
+def test_a_job_captures_the_login_before_taking_the_profile(edge, tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(visitor_site, "login_window_open", lambda _profile: True)
+    monkeypatch.setattr(visitor_site, "capture_login_state",
+                        lambda _profile: events.append("capture") or True)
+    monkeypatch.setattr(visitor_site, "close_profile_edge", lambda _profile: events.append("close"))
+    visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._browser()
+    assert events == ["capture", "close"]

@@ -12,6 +12,7 @@ when a browser is actually needed.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -185,6 +186,136 @@ def auth_headers(headers: dict[str, str]) -> dict[str, str]:
             and any(m in str(k).lower() for m in ("authorization", "token", "csrf", "xsrf", "tenant"))}
 
 
+# ── Keeping the operator's login across the Edge windows we open and close ───
+#
+# The visitor site hands out a JWT (cookie `token`, header `x-access-token`)
+# that it treats as a browser session. A persistent Edge profile still throws a
+# session-scoped cookie away when its last process exits — and this worker exits
+# after every job and tears its Edge down with the scheduled task. The operator
+# then finds the login gone and has to sign in again, while a normal Edge that
+# is never closed stays signed in for hours.
+#
+# So the login is copied out of the plain login window over CDP before that
+# window is closed, saved next to the profile, and replayed into every
+# automation Edge. Session cookies get the JWT's own expiry so they survive the
+# restart; if the site's session really ends, the next page load still comes
+# back as login_required and the operator signs in again.
+
+_STATE_NAME = "auth_state.json"
+_LOCAL_STORAGE_JS = """
+(data => {
+  const values = data[location.origin];
+  if (!values) return;
+  for (const key in values) {
+    try { localStorage.setItem(key, values[key]); } catch (e) {}
+  }
+})(%s);
+"""
+
+
+def _state_file(profile_dir: Path) -> Path:
+    """Where the login snapshot lives, inside the profile it belongs to.
+
+    Edge ignores files it did not create in its user-data-dir, and keeping it
+    here ties the snapshot to the same lifecycle as the profile.
+    """
+    return profile_dir / _STATE_NAME
+
+
+def _jwt_exp(value: str) -> int:
+    """The `exp` claim of a JWT, or 0 when the value is not one."""
+    try:
+        body = value.split(".")[1]
+        body += "=" * (-len(body) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(body.encode("ascii")))
+        return int(claims.get("exp") or 0)
+    except (IndexError, AttributeError, ValueError, TypeError):
+        return 0
+
+
+def _logged_in(state: dict, now: float | None = None) -> bool:
+    """Does a storage state carry a token that has not expired?"""
+    now = time.time() if now is None else now
+    for cookie in state.get("cookies") or []:
+        value = str(cookie.get("value") or "")
+        exp = _jwt_exp(value)
+        if exp:
+            if exp > now:
+                return True
+            continue   # an expired JWT is a logout, not a login
+        if value and str(cookie.get("name") or "").lower() in ("token", "x-access-token",
+                                                                "access_token", "authorization"):
+            return True
+    for origin in state.get("origins") or []:
+        if any(_jwt_exp(str(value or "")) > now
+               for value in (origin.get("localStorage") or {}).values()):
+            return True
+    return False
+
+
+def _persist_login_cookies(state: dict, now: float | None = None) -> dict:
+    """Give session cookies an expiry so closing Edge no longer ends the login.
+
+    Use the JWT's own `exp` where we can read it, otherwise a day. The server
+    still rejects an expired token, so this only keeps a live login alive; it
+    cannot make a dead one work.
+    """
+    now = time.time() if now is None else now
+    fallback = int(now) + 24 * 60 * 60
+    for cookie in state.get("cookies") or []:
+        if not cookie.get("expires") or cookie["expires"] <= 0:
+            cookie["expires"] = _jwt_exp(str(cookie.get("value") or "")) or fallback
+    return state
+
+
+def _write_login_state(profile_dir: Path, state: dict) -> bool:
+    """Save a logged-in snapshot; refuse to overwrite it with a logged-out one."""
+    if not _logged_in(state):
+        return False
+    _persist_login_cookies(state)
+    target = _state_file(profile_dir)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(target.name + ".tmp")
+        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(target)
+        return True
+    except OSError:
+        return False
+
+
+def capture_login_state(profile_dir: Path) -> bool:
+    """Copy the operator's login out of the plain Edge before it is closed.
+
+    `open_for_login` starts that window with --remote-debugging-port=0, so we
+    can attach over CDP. This has to run *before* close_profile_edge: the whole
+    problem is that closing the window is what loses the login.
+    """
+    try:
+        port = int((profile_dir / "DevToolsActivePort").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    try:
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+    except Exception:
+        return False
+    try:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        try:
+            contexts = browser.contexts
+            return bool(contexts) and _write_login_state(profile_dir, contexts[0].storage_state())
+        finally:
+            browser.close()   # disconnect only; the operator's window stays open
+    except Exception:
+        return False
+    finally:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+
+
 # Installed into every page: the site's print page calls window.print() as soon
 # as it loads, before its images and fonts are in, and closes itself right after.
 # Delay the print until the badge has rendered, record progress in
@@ -266,17 +397,20 @@ def close_profile_edge(profile_dir: Path) -> None:
 
 
 def _close_profile_edge(path: str) -> None:
+    # Give Edge time to close normally and flush its cookie/localStorage writes
+    # before the forced kill. A login made seconds earlier was being lost to the
+    # old 3 s deadline: the process died with the cookie still only in memory.
     _powershell(
         f"$p = @(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
         f"Where-Object {{ $_.CommandLine -and $_.CommandLine.IndexOf('{path}', [StringComparison]::OrdinalIgnoreCase) -ge 0 }}); "
         "$ids = @($p | ForEach-Object { $_.ProcessId }); "
         "$ids | ForEach-Object { (Get-Process -Id $_ -ErrorAction SilentlyContinue).CloseMainWindow() } | Out-Null; "
         "if ($ids.Count) { "
-        "for ($i = 0; $i -lt 20; $i++) { "
+        "for ($i = 0; $i -lt 40; $i++) { "
         "if (-not (Get-Process -Id $ids -ErrorAction SilentlyContinue)) { break }; "
-        "Start-Sleep -Milliseconds 150 }; "
+        "Start-Sleep -Milliseconds 200 }; "
         "$ids | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }",
-        timeout=20)
+        timeout=30)
 
 
 def login_window_open(profile_dir: Path) -> bool:
@@ -394,6 +528,9 @@ class VisitorSite:
         if self._context is None:
             from playwright.sync_api import sync_playwright
             if not switched_own_context:
+                if login_window_open(self.profile_dir):
+                    with timings.phase("capture_login"):
+                        capture_login_state(self.profile_dir)
                 close_profile_edge(self.profile_dir)
             if self._pw is None:
                 with timings.phase("playwright"):
@@ -416,8 +553,33 @@ class VisitorSite:
                     raise SiteError("edge_start_failed", f"无法启动专用 Edge：{retry_exc}") from retry_exc
             self._headless = headless
             self._context.add_init_script(script=_PRINT_READY_JS)
+            self._restore_login_state()
         self._page = next((p for p in self._context.pages if not p.is_closed()), None) or self._context.new_page()
         return self._page
+
+    def _restore_login_state(self) -> None:
+        """Put the saved login back into a freshly launched automation Edge."""
+        try:
+            state = json.loads(_state_file(self.profile_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        cookies = state.get("cookies") or []
+        if cookies:
+            try:
+                self._context.add_cookies(cookies)
+            except Exception:
+                pass
+        origins = {o.get("origin"): o.get("localStorage") or {} for o in state.get("origins") or []}
+        if any(origins.values()):
+            self._context.add_init_script(script=_LOCAL_STORAGE_JS % json.dumps(origins, ensure_ascii=False))
+
+    def _remember(self) -> None:
+        """Refresh the snapshot after a load proves the login still works."""
+        try:
+            if self._context is not None:
+                _write_login_state(self.profile_dir, self._context.storage_state())
+        except Exception:
+            pass
 
     def _close_context(self) -> None:
         try:
@@ -475,7 +637,9 @@ class VisitorSite:
                 except Timeout as exc:
                     self._check_login(page)
                     raise SiteError("query_not_found", "访客网页上没有找到访客查询，请确认填写的是访客列表页地址") from exc
-            return auth_headers(captured[-1].all_headers())
+            headers = auth_headers(captured[-1].all_headers())
+            self._remember()
+            return headers
         finally:
             page.remove_listener("request", observe)
 
