@@ -910,17 +910,17 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertEqual(bundle.head_zeroed, 1)
 
     def test_period_slew_caps_each_joint(self):
-        executor, bundle = self.make(max_joint_speed_rad_s=.3, rate_hz=20,
+        executor, bundle = self.make(max_joint_speed_rad_s=.3, rate_hz=30,
                                      max_engage_jump_rad=.5)
         self.baseline(executor)
         start = time.monotonic()
         executor.tick(self.preview(.4), True, now_mono=start)
-        executor.tick(self.preview(.4), True, now_mono=start + 1 / 20)
+        executor.tick(self.preview(.4), True, now_mono=start + 1 / 30)
         arms = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"]
         first = math.radians(arms[0][2]["position"][0])
         second = math.radians(arms[-1][2]["position"][0])
-        self.assertAlmostEqual(first, .3 / 20, places=6)
-        self.assertAlmostEqual(second, 2 * .3 / 20, places=6)
+        self.assertAlmostEqual(first, .3 / 30, places=6)
+        self.assertAlmostEqual(second, 2 * .3 / 30, places=6)
 
     def test_unconverged_ik_never_publishes(self):
         executor, bundle = self.make()
@@ -965,6 +965,15 @@ class LiveExecutorTest(unittest.TestCase):
         executor.tick(later, True, now_mono=start + .1)
         self.assertFalse(executor.status()["faulted"])
         self.assertGreaterEqual(executor.status()["published"], 2)
+
+    def test_the_default_output_rate_matches_the_transport_loop(self):
+        executor, bundle = self.make()
+        self.assertEqual(executor.status()["rate_hz"], 30.)
+        self.baseline(executor)
+        start = time.monotonic()
+        for i in range(10):
+            executor.tick(self.preview(.05), True, now_mono=start + i / 30)
+        self.assertEqual(executor.status()["published"], 10)
 
     def test_a_feedback_gap_skips_the_period_without_faulting(self):
         executor, bundle = self.make()

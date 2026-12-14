@@ -45,7 +45,7 @@ class LiveExecutor:
         offsets = _numbers(cfg.get('joint_offsets_rad', [0.] * 14), 14, 'joint_offsets_rad')
         if signs != [1.] * 14 or offsets != [0.] * 14:
             raise ValueError('raw_runtime_urdf_mapping_required: remove joint_signs and joint_offsets_rad; calibration uses measured raw q')
-        self.rate_hz = float(cfg.get('rate_hz', 20.))
+        self.rate_hz = float(cfg.get('rate_hz', 30.))
         self.max_speed = float(cfg.get('max_joint_speed_rad_s', .3))
         self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
@@ -250,7 +250,10 @@ class LiveExecutor:
                 self.bundle.sensors.validate_joint_target('arm', target)
                 self._acquire(q, target, head)
                 now = time.monotonic() if now_mono is None else now_mono
-                if self._last_mono is not None and now-self._last_mono < 1./self.rate_hz:
+                # The transport ticks at 30 Hz; a strict 1/rate gate would then
+                # publish every second tick, halving the real output rate.
+                if (self._last_mono is not None
+                        and now-self._last_mono < (1./self.rate_hz) - 2e-3):
                     return
                 dt = 1./self.rate_hz if self._last_mono is None else now-self._last_mono
                 if self._last_mono is not None and dt > .3:
