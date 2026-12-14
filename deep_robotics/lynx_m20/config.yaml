@@ -19,6 +19,10 @@ audio:
     exclusive: false
     credential_file: "/run/secrets/m20_hikvision.json"
     speaker_volume: 50
+speaker:
+  enabled: false
+  device: null
+
 microphone:
   enabled: false
   device: null

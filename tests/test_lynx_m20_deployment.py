@@ -148,7 +148,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        expected = {card["name"] for card in manifest["cards"]} - {"microphone"}
+        expected = {card["name"] for card in manifest["cards"]} - {"microphone", "speaker"}
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),

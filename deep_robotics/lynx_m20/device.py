@@ -600,7 +600,8 @@ def build_plugins(config, namespace, ros2):
     config["model_variant"] = resolve_model_variant(config)
     audio_config = config.get("audio", {})
     mic_config = config.get("microphone", {})
-    audio_enabled = mic_config.get("enabled") is True
+    speaker_config = config.get("speaker", {})
+    audio_enabled = any(cfg.get("enabled") is True for cfg in (mic_config, speaker_config))
     backend = audio_config.get("backend", "alsa")
     if backend not in ("alsa", "hikvision"):
         raise ValueError("unsupported audio backend")
@@ -622,14 +623,24 @@ def build_plugins(config, namespace, ros2):
             plugins.append(battery)
         if audio_enabled:
             from microphone import HikvisionMicrophonePlugin, MicrophonePlugin
+            from speaker import HikvisionSpeakerPlugin, SpeakerPlugin
+
+            microphone = None
             if backend == "hikvision":
                 from hikvision_audio import AudioSession, HikvisionTransport
                 audio = AudioSession(HikvisionTransport(audio_config.get("hikvision", {})))
-                microphone = HikvisionMicrophonePlugin(nodes, namespace, mic_config, audio)
+                if mic_config.get("enabled") is True:
+                    microphone = HikvisionMicrophonePlugin(nodes, namespace, mic_config, audio)
+                if speaker_config.get("enabled") is True:
+                    plugins.append(HikvisionSpeakerPlugin(nodes, speaker_config, audio))
             else:
-                microphone = MicrophonePlugin(nodes, namespace, mic_config)
-            microphone.prepare_core()
-            plugins.append(microphone)
+                if mic_config.get("enabled") is True:
+                    microphone = MicrophonePlugin(nodes, namespace, mic_config)
+                if speaker_config.get("enabled") is True:
+                    plugins.append(SpeakerPlugin(nodes, speaker_config))
+            if microphone is not None:
+                microphone.prepare_core()
+                plugins.append(microphone)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:

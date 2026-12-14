@@ -176,7 +176,9 @@ def test_bridge_drain_is_per_lane_and_acknowledges_worker_progress(monkeypatch, 
 
     profile = tmp_path / "dds.xml"
     profile.touch()
-    context = SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize), Event=threading.Event)
+    spawn = domain_bridge.multiprocessing.get_context("spawn")
+    context = SimpleNamespace(Queue=lambda maxsize: queue.Queue(maxsize), Event=threading.Event,
+                              Value=spawn.Value)
     monkeypatch.setattr(domain_bridge.multiprocessing, "get_context", lambda _: context)
     monkeypatch.setitem(sys.modules, "rclpy.serialization",
                         SimpleNamespace(serialize_message=lambda msg: msg))

@@ -31,6 +31,7 @@ cards:
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
   - { name: microphone,           type: sensor }
+  - { name: speaker,              type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }

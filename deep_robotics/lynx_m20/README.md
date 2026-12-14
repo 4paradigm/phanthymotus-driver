@@ -55,7 +55,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 在完整 Pro 配置中选择 `audio.backend: hikvision`，启用所需 Card，并通过服务片段只读挂载设备凭据、设备证书和完整 Driver 配置。取得云台音频独占许可后配置 `audio.hikvision.exclusive: true`。音频 Card 的配置默认禁用。
 
 - 麦克风显式 start 后发布到 `/<namespace>/lynx_m20/microphone`。设备侧使用20 ms帧，Core侧合为40 ms、1280字节的16 kHz单声道S16_LE包，满足ASR最少1024字节的要求。stop停止该方向并清除尚未成包的数据，Bridge里此前的数据也会失效。`info`单列发布包数和丢弃的半包帧数。
-- 共享会话在最后一个方向停用后关闭，并校验原配置恢复。链路中断时做有限重连。
+- 扬声器从 Canvas 上游的 `input_topic` 接收 `audio_msgs/msg/AudioChunk`。用 Best Effort 接入 Core TTS，播放队列上限为 800 ms，兼容 TTS 的 500 ms 初始突发。stop 和切换输入均清空旧数据。
+- 两卡共享一条 HIKMICRO TwoWayAudio 会话，最后停用的方向负责关闭会话并验证原配置恢复。链路中断时按方向做有限重连，并丢弃中断前未播放的队列。若设备重启使会话失效，恢复连接后通过 Card stop 和 start 重新建立会话。
 - `info` 提供分方向帧数、队列丢弃、短时重连和设备清理状态。驱动统计可以确认交给传输层的帧数，现场听测确认物理播放。
 
 ## 验证状态
