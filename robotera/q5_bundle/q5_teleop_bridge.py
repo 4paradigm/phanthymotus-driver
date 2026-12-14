@@ -358,6 +358,10 @@ class TeleopForwarder:
         if not isinstance(result, dict) or not result.get("ok"):
             self.calibrated = False
             self._calibrating = False
+            # 卡片当前没有会话时，本地 started 也必须回退，否则下一帧仍会
+            # 直接 submit，永远收不到 NOT_STARTED 之外的恢复机会。
+            if isinstance(result, dict) and result.get("code") == "NOT_STARTED":
+                self.started = False
             return
         state = result.get("state")
         if state == "calibrated":
@@ -379,6 +383,26 @@ class TeleopForwarder:
             self.calibrated = True
             self._calibrating = False
         elif info.get("calibration_state") == "failed":
+            self.calibrated = False
+            self._calibrating = False
+
+    def _admit_submit_result(self, result):
+        """卡片拒绝会话/校准状态时回退本地标志，下一帧重新 start/calibrate。
+
+        卡片可能被画布或 teaching 卡 stop/start 过，而 bridge 的 started /
+        calibrated 是本地缓存；只靠 info 轮询会有一拍延迟，且旧版轮询只升不降。
+        这里以卡片对当前帧的直接应答为准，收到 NOT_STARTED / NOT_CALIBRATED
+        就清掉对应标志，让自动状态机重新建立会话。
+        """
+        if not isinstance(result, dict) or result.get("ok"):
+            return
+        code = result.get("code")
+        if code == "NOT_STARTED":
+            self.started = False
+            self.calibrated = False
+            self._calibrating = False
+        elif code == "NOT_CALIBRATED":
+            self.calibrated = False
             self._calibrating = False
 
     def handle_operation(self, value):
@@ -461,7 +485,9 @@ class TeleopForwarder:
                 return result
             # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
-        return self._call_card("submit_frame", stamped)
+        result = self._call_card("submit_frame", stamped)
+        self._admit_submit_result(result)
+        return result
 
     def handle_message(self, value):
         if not isinstance(value, dict):

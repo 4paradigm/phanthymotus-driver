@@ -1179,6 +1179,71 @@ def t_bridge_auto_calibrate_debounced():
     assert not fwd.calibrated
 
 
+# 卡片被外部 stop/start 后 submit 返回 NOT_STARTED：bridge 必须回退会话标志，
+# 下一帧重新 start + calibrate，而不是永远卡在 NOT_STARTED。
+def t_bridge_recovers_from_not_started():
+    mcp = ScriptedMcp({
+        "start": {"ok": True},
+        "calibrate": {"ok": True, "state": "calibrated"},
+        "submit_frame": {"ok": False, "code": "NOT_STARTED",
+                         "message": "请先 start 建立操作员会话"},
+    })
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    assert fwd.started and fwd.calibrated
+
+    CLOCK[0] = 1_010_000_000
+    result = fwd.handle_message(make_frame(2, 1_010_000_000))
+    assert result.get("code") == "NOT_STARTED"
+    assert not fwd.started and not fwd.calibrated
+
+    CLOCK[0] = 1_020_000_000
+    fwd.handle_message(make_frame(3, 1_020_000_000))
+    assert fwd.started and fwd.calibrated
+    assert sum(1 for _, a in mcp.calls if a == "start") == 2
+    assert sum(1 for _, a in mcp.calls if a == "calibrate") == 2
+
+
+# 卡片会话还在但校准丢失：submit 返回 NOT_CALIBRATED，bridge 保留 started、
+# 清掉 calibrated，下一帧只重跑 calibrate，不重复 start。
+def t_bridge_recovers_from_not_calibrated():
+    mcp = ScriptedMcp({
+        "start": {"ok": True},
+        "calibrate": {"ok": True, "state": "calibrated"},
+        "submit_frame": {"ok": False, "code": "NOT_CALIBRATED",
+                         "message": "请先 calibrate 再 submit_frame"},
+    })
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    assert fwd.started and fwd.calibrated
+
+    CLOCK[0] = 1_010_000_000
+    result = fwd.handle_message(make_frame(2, 1_010_000_000))
+    assert result.get("code") == "NOT_CALIBRATED"
+    assert fwd.started and not fwd.calibrated
+
+    CLOCK[0] = 1_020_000_000
+    fwd.handle_message(make_frame(3, 1_020_000_000))
+    assert sum(1 for _, a in mcp.calls if a == "start") == 1
+    assert sum(1 for _, a in mcp.calls if a == "calibrate") == 2
+
+
+# calibrate 自己返回 NOT_STARTED 时，started 也要回退，下一帧重新 start。
+def t_bridge_calibrate_not_started_resets_session():
+    mcp = ScriptedMcp({
+        "start": {"ok": True},
+        "calibrate": {"ok": False, "code": "NOT_STARTED",
+                      "message": "请先 start 建立操作员会话"},
+    })
+    fwd = TeleopForwarder(mcp, clock_id="boot-1", clock=fake_clock)
+    fwd.handle_message(make_frame(1, 1_000_000_000))
+    assert not fwd.started and not fwd.calibrated
+
+    CLOCK[0] = 1_010_000_000
+    fwd.handle_message(make_frame(2, 1_010_000_000))
+    assert sum(1 for _, a in mcp.calls if a == "start") == 2
+
+
 # 默认未配置的 shadow：不挂准入器，本地验证帧直达卡片，不被未配置准入挡掉
 def t_bridge_shadow_unconfigured_passes():
     # 走真实默认配置解析路径：无环境变量、config 不存在/无 yaml → None。
@@ -1307,6 +1372,9 @@ CASES = [
     ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
     ("异步校准不被误判 rejected", t_bridge_async_calibrate_not_rejected),
     ("自动校准进行中不重复触发", t_bridge_auto_calibrate_debounced),
+    ("NOT_STARTED 后自动重建会话", t_bridge_recovers_from_not_started),
+    ("NOT_CALIBRATED 后自动重校准", t_bridge_recovers_from_not_calibrated),
+    ("校准 NOT_STARTED 回退会话", t_bridge_calibrate_not_started_resets_session),
     ("默认 shadow 未配置不挂准入", t_bridge_shadow_unconfigured_passes),
     ("live 未配置仍 fail-closed", t_bridge_live_unconfigured_fail_closed),
     ("shadow 配白名单仍校验来源", t_bridge_shadow_configured_attaches_auth),
