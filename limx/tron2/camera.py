@@ -149,7 +149,7 @@ class CameraStream:
                 'reception_age_seconds': age, 'measurement_time_verified': self.stream_source == 'tron4_bridge',
                 'stream_source': self.stream_source,
                 'last_error': self.error,
-                'camera_info': self.camera_info(),
+                'camera_info': [self.camera_info()],
                 'topic_out': [{'topic': self.topic, 'format': 'image/jpeg'}]}
 
     def _accept_frame(self, data, dimensions, *, source, now=None):

@@ -160,8 +160,11 @@ class DepthStreamLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(published), 1)
         self.assertEqual(published[0], ('/limx_tron2/camera_left_depth', good_z))
 
-        ci = info['camera_info']
+        self.assertIsInstance(info['camera_info'], list)
+        self.assertEqual(len(info['camera_info']), 1)
+        ci = info['camera_info'][0]
         self.assertEqual(ci['schema'], 'motus.camera/1')
+        self.assertEqual(ci['topic'], '/limx_tron2/camera_left_depth')
         self.assertEqual(ci['format'], 'image/depth-zlib')
         self.assertFalse(ci['depth_aligned_to_rgb'])
         self.assertEqual(ci['depth_scale_m'], 0.001)

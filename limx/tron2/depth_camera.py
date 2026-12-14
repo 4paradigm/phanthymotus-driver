@@ -203,7 +203,7 @@ class DepthCameraStream:
             'depth_unit': DEPTH_UNIT,
             'invalid_depth_values': list(INVALID_DEPTH_VALUES),
             'last_error': self.error,
-            'camera_info': self.camera_info(),
+            'camera_info': [self.camera_info()],
             'topic_out': [{'topic': self.topic, 'format': DEPTH_TOPIC_FORMAT}],
         }
 
