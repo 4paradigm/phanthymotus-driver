@@ -61,20 +61,6 @@ def test_mesh_collision_model_loads_real_boxes_and_matches_urdf_joints():
         PantherCollision(_URDF_PATH.read_text(encoding="utf-8"), collision_urdf_text="<robot name='invalid'/>")
 
 
-def test_single_target_checks_midpoint_and_holds_other_joints(monkeypatch):
-    checker = _checker()
-
-    def check(joints, lifting_m):
-        assert joints["joint_ra1"] == 0.2
-        if 0.49 < lifting_m < 0.51:
-            return [{"pair": ("arm", "body"), "distance_m": 0.01}]
-        return None
-
-    monkeypatch.setattr(checker, "check_state", check)
-    with pytest.raises(ValueError, match="arm / body"):
-        checker.check_path({"joint_ra1": 0.2}, 0.4, [{"lifting_m": 0.6}])
-
-
 def test_rotated_capsule_uses_world_center_and_orientation():
     capsule = Primitive("capsule", radius=0.1, axis_z=1, length=2)
     sphere = Primitive("sphere", radius=0.1)
@@ -103,15 +89,15 @@ def test_neutral_pose_clear():
     assert violations is None, violations
 
 
-def test_lift_path_checks_fixed_base_clearance():
+def test_lifting_checks_fixed_base_clearance():
     checker = _checker(clearance_m=0.03)
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
     with pytest.raises(ValueError, match="base_link"):
-        checker.check_path(joints, 0.8, [{"lifting_m": 0.5}])
+        checker.check_lifting_target(joints, 0.5)
 
 
-@pytest.mark.parametrize("blocked_height, expected_checks", [(None, [0.8, 0.7]), (0.8, [0.8]), (0.7, [0.8, 0.7])])
-def test_lifting_evaluates_discrete_states_at_endpoints_only(monkeypatch, blocked_height, expected_checks):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_lifting_checks_only_target(monkeypatch, blocked):
     checker = _checker()
     assert checker.clearance == 0.01
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
@@ -120,33 +106,16 @@ def test_lifting_evaluates_discrete_states_at_endpoints_only(monkeypatch, blocke
     def check(pose, height):
         assert pose == joints
         checked.append(height)
-        if height == blocked_height:
+        if blocked:
             return [{"pair": ("link_lf01", "base_link"), "distance_m": 0.005}]
 
     monkeypatch.setattr(checker, "check_state", check)
-    if blocked_height is None:
-        checker.check_lifting_motion(joints, 0.8, 0.7)
+    if blocked:
+        with pytest.raises(ValueError, match="lifting target state.*collision clearance"):
+            checker.check_lifting_target(joints, 0.7)
     else:
-        label = "initial" if blocked_height == 0.8 else "target"
-        with pytest.raises(ValueError, match=f"lifting {label} state.*collision clearance"):
-            checker.check_lifting_motion(joints, 0.8, 0.7)
-    assert checked == expected_checks
-
-
-@pytest.mark.parametrize("start, target", [(0.4, 0.8), (0.8, 0.4)])
-def test_lifting_decision_uses_only_endpoints(start, target):
-    checker = _checker()
-    moving = "link_la7"
-    joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
-    center, rotation = checker.pose(joints, 0.6)[moving]
-    box = Primitive("box", hx=0.02, hy=0.02, hz=0.02)
-    checker.mesh_boxes = {moving: [(box, (0, 0, 0), rotation)],
-                          "base_link": [(box, center, rotation)]}
-    checker.moveable_pairs = [(moving, "base_link")]
-    assert checker.check_state(joints, start) is None
-    assert checker.check_state(joints, target) is None
-    assert checker.check_state(joints, 0.6)
-    checker.check_lifting_motion(joints, start, target)
+        checker.check_lifting_target(joints, 0.7)
+    assert checked == [0.7]
 
 
 def test_floor_covers_lifted_grippers():
@@ -199,36 +168,3 @@ def test_ground_checks_arm_penetration_without_pair_clearance(monkeypatch, botto
     violations = checker.check_state({}, 0.5) or []
     assert [v["pair"] for v in violations] == (
         [("link_la7::ground", "floor")] if expect_floor_hit else [])
-
-
-def test_check_path_interpolates():
-    """Path checking should interpolate between waypoints."""
-    checker = _checker()
-    checker.check_path(
-        {
-            **dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
-        },
-        0.8,
-        [{"joints": {"joint_ra4": math.radians(5)}, "lifting_m": 0.8}],
-    )
-
-
-def test_check_path_rejects_colliding():
-    """Path checking should reject a colliding final waypoint."""
-    checker = _checker()
-    with pytest.raises(ValueError, match="collision"):
-        checker.check_path(
-            dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0),
-            0.8,
-            [
-                {
-                    "joints": {
-                        "joint_ra0": math.radians(-150),
-                        "joint_ra1": math.radians(-150),
-                        "joint_ra4": math.radians(150),
-                        "joint_ra5": math.radians(150),
-                    },
-                    "lifting_m": 0.8,
-                },
-            ],
-        )

@@ -964,7 +964,8 @@ class PantherDevice:
             measured = dict(zip(joints.name, joints.position))
             required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
             current = {name: finite_number(measured[name], name) for name in required}
-            checker.check_lifting_motion(current, finite_number(lift.position[0], "lifting feedback"), target_m)
+            finite_number(lift.position[0], "lifting feedback")
+            checker.check_lifting_target(current, target_m)
         except Exception as exc:
             raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 

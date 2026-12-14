@@ -14,7 +14,7 @@ Usage:
 
     checker = PantherCollision(urdf_text)
     checker.check_state(joints, lifting_m)          # None or list of violations
-    checker.check_path(joints, lifting_m, waypoints)  # raises on any violation
+    checker.check_lifting_target(joints, target_m)  # raises on target violations
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 JointMap = Dict[str, float]
-Waypoint = Dict[str, object]
 
 CLEARANCE_DEFAULT = 0.01
 # Physical floor in base_link frame, estimated from wheel geometry:
@@ -705,45 +704,13 @@ class PantherCollision:
         a, b = ancestors(first), ancestors(second)
         return min((da+b[link] for link, da in a.items() if link in b), default=10**6)
 
-    def check_lifting_motion(self, joints: JointMap, current_m: float, target_m: float) -> None:
-        """Check the current and target lift heights with the measured arm pose."""
-        if not all(math.isfinite(height) for height in (current_m, target_m)):
-            raise ValueError("lifting heights must be finite")
-        for label, height in (("initial", current_m), ("target", target_m)):
-            violations = self.check_state(joints, height)
-            if violations:
-                raise ValueError(f"lifting {label} state: {self._violation_error(violations)}")
-
-    def check_path(self, joints: JointMap, lifting_m: float,
-                   waypoints: List[Waypoint], sample_rad_deg: float = 1.0,
-                   sample_lift_m: float = 0.005) -> None:
-        """Check the initial state and each segment to a (possibly partial) target."""
-        if not waypoints:
-            raise ValueError("check_path requires at least one waypoint")
-        if not all(math.isfinite(step) and step > 0 for step in (sample_rad_deg, sample_lift_m)):
-            raise ValueError("collision sampling steps must be positive and finite")
-        current = dict(joints)
-        current_lift = float(lifting_m)
-        violations = self.check_state(current, current_lift)
+    def check_lifting_target(self, joints: JointMap, target_m: float) -> None:
+        """Check the target lift height with the measured arm pose."""
+        if not math.isfinite(target_m):
+            raise ValueError("target lift height must be finite")
+        violations = self.check_state(joints, target_m)
         if violations:
-            raise self._violation_error(violations)
-        for target in waypoints:
-            updates = target.get("joints", {})
-            if not isinstance(updates, dict) or updates.keys() - current.keys():
-                raise ValueError("each target joint must have an initial position")
-            changes = {name: float(value) - current[name] for name, value in updates.items()}
-            target_lift = float(target.get("lifting_m", current_lift))
-            lift_delta = target_lift - current_lift
-            steps = max(1, math.ceil(abs(lift_delta) / sample_lift_m),
-                        math.ceil(max(map(abs, changes.values()), default=0) / math.radians(sample_rad_deg)))
-            for index in range(1, steps + 1):
-                fraction = index / steps
-                interp = {**current, **{name: current[name] + fraction * delta for name, delta in changes.items()}}
-                violations = self.check_state(interp, current_lift + fraction * lift_delta)
-                if violations:
-                    raise self._violation_error(violations)
-            current.update({name: float(value) for name, value in updates.items()})
-            current_lift = target_lift
+            raise ValueError(f"lifting target state: {self._violation_error(violations)}")
 
     def _violation_error(self, violations: List[Dict]) -> ValueError:
         parts = [f"{v['pair'][0]} / {v['pair'][1]}: {v['distance_m']:.4f} m"

@@ -442,8 +442,11 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Kinematic collision gate
 
 Before publishing a command, the `lifting` card checks clearance at the
-current and target lift heights using the same measured arm pose. The
-collision decision uses those two configurations only.
+target lift height using the measured arm pose. For the `lifting` card's
+vertical motion with the arms held fixed, calculations and tests found no
+intermediate collisions in the evaluated cases where both endpoints were
+clear. The runtime checks only the target so an initial collision envelope
+overlap does not by itself prevent recovery. It does not sample the path.
 Runtime geometry is loaded from
 `panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
 generated from the robot's installed `mh3_description` Panther Pro meshes.
@@ -467,7 +470,7 @@ Verification on the real robot (joint angles in radians, lift in metres):
 from unixai.panther.collision import MESH_COLLISION_MODEL_PATH, PantherCollision
 checker = PantherCollision(urdf_text, collision_urdf_text=MESH_COLLISION_MODEL_PATH.read_text())
 checker.check_state(joints, lifting_m)          # None or list of violations
-checker.check_lifting_motion(joints, lifting_m, target_m)     # raises on a clearance violation
+checker.check_lifting_target(joints, target_m)  # raises on a clearance violation
 ```
 
 The lift range exposed to operators is the URDF kinematic range
