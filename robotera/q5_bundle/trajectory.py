@@ -81,6 +81,8 @@ def read_recording(directory, filename, limits):
                         not isinstance(value['binding'], dict)):
                     raise ValueError('trajectory_header')
                 header = value
+                # Header bytes are part of the checksum, exactly like the writer.
+                digest.update(raw)
             elif value.get('type') == 'complete':
                 checksum = digest.copy()
                 checksum.update(str(value.get('duration_ns')).encode())
@@ -95,7 +97,7 @@ def read_recording(directory, filename, limits):
                 if len(frames) >= MAX_FRAMES: raise ValueError('trajectory_too_long')
                 validate_frame(value, frames[-1] if frames else None, limits)
                 frames.append(value)
-            digest.update(raw)
+                digest.update(raw)
         if footer is None: raise ValueError('recording_incomplete')
     return {'filename': filename, 'sha256': full.hexdigest(),
             'binding': header['binding'], 'joint_names': header['joint_names'], 'frames': frames,

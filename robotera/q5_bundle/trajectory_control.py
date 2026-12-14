@@ -127,10 +127,13 @@ class TrajectoryControl:
         return {"ready": max(map(abs, dq)) <= .02,
                 "target_q": target, "current_q": q, "joint_delta_rad": delta}
 
-    def _idle(self):
+    def _idle(self, exclude_current=False):
         if self.control._operator:
             raise ValueError("stop_teleop_before_replay")
-        if self.busy:
+        # 回放线程自己调用时必须排除自身：play() 先启动 self.thread，
+        # _run() 再进这里；若不排除，正常回放会被自己的线程判成 replay_active。
+        if self.busy and not (
+                exclude_current and self.thread is threading.current_thread()):
             raise ValueError("replay_active")
         if self.recorder and self.recorder.thread.is_alive():
             raise ValueError("recording_busy")
@@ -235,7 +238,7 @@ class TrajectoryControl:
         try:
             if self.cancel.is_set():
                 raise ValueError("replay_cancelled")
-            self._idle()
+            self._idle(exclude_current=True)
             self._move_to_start(recording)
             self.last_action["phase"] = "replaying"
             start = self.control.clock() + 50_000_000

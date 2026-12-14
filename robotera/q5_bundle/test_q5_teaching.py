@@ -7,6 +7,7 @@ shadow 下录制与回放都不向硬件下发。完整 live 录制/回放待真
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -239,6 +240,44 @@ def t_replay_routes_through_control_sink():
         assert "replay_requires_live_session" in str(exc)
 
 
+# ---- 真实 play() 路径：worker 不能被自己创建的回放线程判成 replay_active ----
+def t_replay_play_worker_reaches_completion():
+    plugin, _ = make_plugin()
+    status = _record_two_frames(plugin)
+    calls = []
+    plugin.trajectory.notify = (
+        lambda action_id, state, result, tool:
+            calls.append((action_id, state, result, tool)))
+
+    started = plugin.trajectory.play({"filename": status["filename"], "execute": True})
+    assert started["status"] == "running"
+    worker = plugin.trajectory.thread
+    worker.join(timeout=3.0)
+    assert not worker.is_alive(), "replay worker did not finish"
+    assert plugin.trajectory.last_action["status"] == "completed", \
+        plugin.trajectory.last_action
+    assert plugin.trajectory.last_action["result"]["trajectory_completed"] is True
+    assert calls and calls[-1][1] == "completed"
+    assert calls[-1][3] == "q5_teaching"
+
+
+# ---- Recorder 写出的 footer 校验和必须能被 read_recording 验证 ----
+def t_recorder_checksum_parity():
+    plugin, _ = make_plugin()
+    status = _record_two_frames(plugin)
+    path = Path(plugin.trajectory.directory) / status["filename"]
+    lines = path.read_bytes().splitlines(keepends=True)
+    footer = json.loads(lines[-1])
+    digest = hashlib.sha256()
+    for line in lines[:-1]:
+        digest.update(line)
+    digest.update(str(footer["duration_ns"]).encode())
+    assert footer["sha256"] == digest.hexdigest()
+    recording = read_recording(plugin.trajectory.directory, status["filename"],
+                               plugin.executor.limits)
+    assert len(recording["frames"]) == 2
+
+
 # ---- 回放终态通知必须匹配 q5_acp.notify 的四参数签名，且正常完成不被误判 ----
 def t_replay_completion_notify_shape():
     plugin, _ = make_plugin()
@@ -275,6 +314,8 @@ if __name__ == "__main__":
     check("工作台保存门控", t_workbench_gates)
     check("动作包导出导入与兼容拒绝", t_package_roundtrip)
     check("回放经 ControlSink 钳制下发", t_replay_routes_through_control_sink)
+    check("play 回放线程不被自锁拒绝", t_replay_play_worker_reaches_completion)
+    check("Recorder 校验和与 read_recording 一致", t_recorder_checksum_parity)
     check("回放终态通知四参数与 completed", t_replay_completion_notify_shape)
     failed = 0
     for name, ok, detail in RESULTS:
