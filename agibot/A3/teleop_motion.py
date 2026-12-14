@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 
 from teleop_trajectory import Capture, exceeds_excursion
 
@@ -72,6 +73,7 @@ class _Replay:
     previous: tuple
     origin: tuple | None = None
     index: int = 0
+    started_at: int | None = None
     frame_at: int | None = None
     active: bool = True
 
@@ -106,7 +108,11 @@ class ArmFollower:
         self._last_solve_feedback_ms = None
         self._last_output_feedback_ms = None
         self._output_feedback_started_at = None
+        self._output_schedule = (None, None)
+        self._output_lock_waiting = None
+        self._output_lock_ms = {"first": None, "relock": None}
         self._last_publish_ms = None
+        self._last_dds_publish_ms = None
         self._deadline_status = None
         self._guard_at = None
         self._guard_reason = "waiting_robot_state"
@@ -148,13 +154,26 @@ class ArmFollower:
         if missed_deadline:
             now = self._clock()
             pending = self._output_feedback_started_at
+            scheduled_at, tick_started_at = self._output_schedule
+            wake_at = now if tick_started_at is None else tick_started_at
+            waiting_lock = self._output_lock_waiting
             self._deadline_status = {
                 "command_gap_ms": round((now - self._last_write) / 1e6, 3),
+                "detected_by": current_thread().name,
+                "output_start_lag_ms": (round(max(0, wake_at - scheduled_at) / 1e6, 3)
+                                        if scheduled_at is not None else None),
+                "output_tick_ms": (round((now - tick_started_at) / 1e6, 3)
+                                   if tick_started_at is not None else None),
                 "last_solve_ms": self._last_solve_ms,
                 "last_solve_feedback_ms": self._last_solve_feedback_ms,
                 "last_output_feedback_ms": self._last_output_feedback_ms,
                 "output_feedback_pending_ms": round((now - pending) / 1e6, 3) if pending is not None else None,
+                "output_first_lock_ms": self._output_lock_ms["first"],
+                "output_relock_ms": self._output_lock_ms["relock"],
+                "output_waiting_lock": waiting_lock[0] if waiting_lock else None,
+                "output_waiting_lock_ms": round((now - waiting_lock[1]) / 1e6, 3) if waiting_lock else None,
                 "last_publish_ms": self._last_publish_ms,
+                "last_dds_publish_ms": self._last_dds_publish_ms,
             }
         if self._capture is not None and self._capture.frames:
             self._capture.finish(reason)
@@ -225,7 +244,7 @@ class ArmFollower:
             if self._released and all(hand["grip"] >= GRIP_PRESS for hand in controllers):
                 self._released = False
                 self._gripping = True
-                self._last_solve_ms = self._last_publish_ms = self._deadline_status = None
+                self._last_solve_ms = self._last_publish_ms = self._last_dds_publish_ms = self._deadline_status = None
                 self._last_solve_feedback_ms = self._last_output_feedback_ms = None
                 self._reason = "waiting_robot_state"
             if self._gripping:
@@ -283,12 +302,14 @@ class ArmFollower:
             return measured
 
     def update_guard(self):
+        checked_at = self._clock()
         try:
             reason = self._robot.teleop_guard()
         except (OSError, RuntimeError, ValueError) as error:
             reason = str(error) or "robot_state_unavailable"
         with self._lock:
-            self._guard_at = self._clock()
+            # 等待控制锁不能延长这次运控状态采样的有效期。
+            self._guard_at = checked_at
             self._guard_reason = reason
             if reason and (self._gripping or (self._replay is not None and self._replay.active)):
                 self._inhibit(reason)
@@ -326,70 +347,126 @@ class ArmFollower:
             desired[side] = angles
         return desired
 
-    def _publish(self, positions):
+    def _publish(self, positions, *, check):
         started = self._clock()
+        sent_at = None
+
+        def before_publish():
+            nonlocal sent_at
+            now = self._clock()
+            reason = check(now)
+            if reason:
+                raise ValueError(reason)
+            sent_at = now
+
         try:
             if not self._claimed:
                 self._robot.claim_teleop_arms()
                 self._claimed = True
-            self._robot.publish_teleop_arms(dict(zip(self._joint_names, positions)))
+            self._robot.publish_teleop_arms(dict(zip(self._joint_names, positions)), before_publish=before_publish)
         finally:
-            self._last_publish_ms = round((self._clock() - started) / 1e6, 3)
+            finished = self._clock()
+            self._last_publish_ms = round((finished - started) / 1e6, 3)
+            self._last_dds_publish_ms = round((finished - sent_at) / 1e6, 3) if sent_at is not None else None
+        return sent_at
+
+    @contextmanager
+    def _output_lock(self, phase):
+        started = self._clock()
+        self._output_lock_waiting = (phase, started)
+        with self._lock:
+            now = self._clock()
+            self._output_lock_waiting = None
+            self._output_lock_ms[phase] = round((now - started) / 1e6, 3)
+            if phase == "first":
+                self._output_lock_ms["relock"] = None
+            yield now
 
     def _ordered_feedback(self):
         feedback = self._robot.teleop_joint_feedback()
         return tuple(q for side in self._names for q in feedback[side])
 
-    def _tick_replay(self, now):
-        replay = self._replay
+    def _replay_error(self, now):
         reason = self._guard_error(now)
         if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
-            reason = reason or "command_deadline_missed"
-        if reason:
-            self._inhibit(reason)
-            return
-        if self._last_write is not None and now - self._last_write < COMMAND_PERIOD_NS:
-            return
+            return reason or "command_deadline_missed"
+        return reason
 
+    def _tick_replay(self):
+        with self._output_lock("first") as now:
+            replay = self._replay
+            if self._stop.is_set() or not replay.active:
+                return
+            reason = self._replay_error(now)
+            if reason:
+                self._inhibit(reason)
+                return
+            if self._last_write is not None and now - self._last_write < COMMAND_PERIOD_NS:
+                return
+            revision = self._revision
+            feedback_started_at = self._output_feedback_started_at = self._clock()
+
+        # 读取反馈期间允许停止和运控互锁更新。
         try:
             measured = self._ordered_feedback()
-            if self._last_write is None:
-                if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, replay.frames[0][1])):
-                    raise ValueError("replay_start_pose_mismatch")
-                replay.origin = measured
-                replay.previous = measured
-            elif any(abs(q - prior) > MAX_FOLLOWING_ERROR for q, prior in zip(measured, replay.previous)):
-                raise ValueError("arm_feedback_deviation")
-            if replay.index == len(replay.frames):
-                if all(abs(q - target) <= REPLAY_END_TOLERANCE for q, target in zip(measured, replay.previous)):
-                    self._inhibit("replay_completed")
-                    return
-                if now - replay.frame_at >= REPLAY_END_WAIT_NS:
-                    raise ValueError("replay_end_pose_timeout")
-                self._publish(replay.previous)
-                self._last_write = now
-                return
-            stamp_ns, target = replay.frames[replay.index]
-            if replay.index == 0:
-                position = tuple(q if abs(q - prior) <= REPLAY_START_STEP else
-                                 prior + math.copysign(REPLAY_START_STEP, q - prior)
-                                 for q, prior in zip(target, replay.previous))
-                advance = position == target
-            else:
-                advance = now - replay.frame_at >= stamp_ns - replay.frames[replay.index - 1][0]
-                position = target if advance else replay.previous
-            if exceeds_excursion(replay.origin, position):
-                raise ValueError("replay_joint_excursion")
-            self._publish(position)
+            feedback_read_at = self._clock()
         except (OSError, RuntimeError, ValueError) as error:
-            self._inhibit(str(error) or "arm_command_failed")
+            with self._lock:
+                if revision == self._revision:
+                    self._inhibit(str(error) or "arm_command_failed")
             return
-        self._last_write = now
-        replay.previous = position
-        if advance:
-            replay.index += 1
-            replay.frame_at = now
-            self._reason = "settling" if replay.index == len(replay.frames) else "replaying"
+
+        self._output_feedback_started_at = None
+        with self._output_lock("relock"):
+            if revision != self._revision or self._stop.is_set() or not replay.active:
+                return
+            self._last_output_feedback_ms = round((feedback_read_at - feedback_started_at) / 1e6, 3)
+            now = self._clock()
+            reason = self._replay_error(now)
+            if reason:
+                self._inhibit(reason)
+                return
+            try:
+                if self._last_write is None:
+                    if any(abs(q - start) > REPLAY_START_TOLERANCE
+                           for q, start in zip(measured, replay.frames[0][1])):
+                        raise ValueError("replay_start_pose_mismatch")
+                    replay.origin = measured
+                    replay.previous = measured
+                elif any(abs(q - prior) > MAX_FOLLOWING_ERROR for q, prior in zip(measured, replay.previous)):
+                    raise ValueError("arm_feedback_deviation")
+                if replay.index == len(replay.frames):
+                    if all(abs(q - target) <= REPLAY_END_TOLERANCE for q, target in zip(measured, replay.previous)):
+                        self._inhibit("replay_completed")
+                        return
+                    if now - replay.frame_at >= REPLAY_END_WAIT_NS:
+                        raise ValueError("replay_end_pose_timeout")
+                    position, advance = replay.previous, False
+                else:
+                    stamp_ns, target = replay.frames[replay.index]
+                    if replay.index == 0:
+                        position = tuple(q if abs(q - prior) <= REPLAY_START_STEP else
+                                         prior + math.copysign(REPLAY_START_STEP, q - prior)
+                                         for q, prior in zip(target, replay.previous))
+                        advance = position == target
+                    else:
+                        # 按首帧发送时刻对齐录制时间轴，避免逐帧累积发送周期的偏差。
+                        advance = now - replay.started_at >= stamp_ns
+                        position = target if advance else replay.previous
+                    if exceeds_excursion(replay.origin, position):
+                        raise ValueError("replay_joint_excursion")
+                sent_at = self._publish(position, check=self._replay_error)
+            except (OSError, RuntimeError, ValueError) as error:
+                self._inhibit(str(error) or "arm_command_failed")
+                return
+            self._last_write = sent_at
+            replay.previous = position
+            if advance:
+                if replay.index == 0:
+                    replay.started_at = sent_at
+                replay.index += 1
+                replay.frame_at = sent_at
+                self._reason = "settling" if replay.index == len(replay.frames) else "replaying"
 
     def _solve_latest(self):
         """独立求解最新输入，不在发帧线程内等待逆运动学。"""
@@ -433,13 +510,11 @@ class ArmFollower:
             self._solution = _SolvedTarget(frame["sequence"], frame["received_monotonic_ns"], desired)
 
     def tick(self):
-        with self._lock:
+        if self._replay is not None:
+            self._tick_replay()
+            return
+        with self._output_lock("first") as now:
             if self._stop.is_set():
-                return
-            now = self._clock()
-            if self._replay is not None:
-                if self._replay.active:
-                    self._tick_replay(now)
                 return
             if not self._gripping:
                 return
@@ -461,6 +536,7 @@ class ArmFollower:
         try:
             feedback = self._robot.teleop_joint_feedback()
             feedback_read_at = self._clock()
+            self._output_feedback_started_at = None
             if any(abs(reported - command) > MAX_FOLLOWING_ERROR for side in self._names
                    for reported, command in zip(feedback[side], previous[side])):
                 raise ValueError("arm_feedback_deviation")
@@ -470,10 +546,9 @@ class ArmFollower:
                     self._inhibit(str(error) or "arm_feedback_unavailable")
             return
 
-        with self._lock:
+        with self._output_lock("relock"):
             if revision != self._revision or self._stop.is_set():
                 return
-            self._output_feedback_started_at = None
             self._last_output_feedback_ms = round((feedback_read_at - feedback_started_at) / 1e6, 3)
             if first:
                 # 首帧从当前实测关节角开始。
@@ -492,22 +567,25 @@ class ArmFollower:
             if not all(map(math.isfinite, angles)):
                 self._inhibit("non_finite_arm_command")
                 return
-            now = self._clock()
-            reason = self._admission_error(now)
-            if reason or now - solution.received_at >= INPUT_AGE_NS:
-                self._inhibit(reason or "solved_input_expired")
+            def check(now):
+                return self._admission_error(now) or (
+                    "solved_input_expired" if now - solution.received_at >= INPUT_AGE_NS else None)
+
+            reason = check(self._clock())
+            if reason:
+                self._inhibit(reason)
                 return
             try:
                 # 一帧包含两侧全部关节，速度与力矩字段由已有发布器置零。
-                self._publish(angles)
+                sent_at = self._publish(angles, check=check)
             except (OSError, RuntimeError, ValueError) as error:
                 self._inhibit(str(error) or "arm_command_failed")
                 return
             self._previous = positions
-            self._last_write, self._applied_sequence = now, solution.sequence
+            self._last_write, self._applied_sequence = sent_at, solution.sequence
             self._reason = "following"
             if self._capture is not None:
-                self._capture.append(now, angles)
+                self._capture.append(sent_at, angles)
 
     def _guard_loop(self):
         while not self._stop.is_set():
@@ -521,11 +599,12 @@ class ArmFollower:
             self._solve_latest()
 
     def _output_loop(self):
-        deadline = time.monotonic()
+        deadline = self._clock()
         while not self._stop.is_set():
+            started_at = self._clock()
+            self._output_schedule = (deadline, started_at)
             self.tick()
-            deadline += COMMAND_PERIOD_S
-            now = time.monotonic()
-            if deadline < now:
-                deadline = now + COMMAND_PERIOD_S
-            self._stop.wait(max(0.0, deadline - time.monotonic()))
+            # 按本轮发令时间安排下一轮。已经耗尽周期时立即复查超时，避免叠加整周期等待。
+            deadline = max(started_at, self._last_write or started_at) + COMMAND_PERIOD_NS
+            self._output_schedule = (deadline, None)
+            self._stop.wait(max(0, deadline - self._clock()) / 1e9)

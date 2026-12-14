@@ -600,7 +600,7 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertTrue(state_topics.isdisjoint(dict(nodes.robot.subscriptions)))
 
     def test_feedback_executor_shutdown_clears_cached_estop_and_destroys_node_once(self):
-        state = types.SimpleNamespace(lock=threading.RLock(), _teleop_emergency=(1, False))
+        state = types.SimpleNamespace(_teleop_emergency_lock=threading.Lock(), _teleop_emergency=(1, False))
         node = Mock(context=object())
         entered, released = threading.Event(), threading.Event()
 

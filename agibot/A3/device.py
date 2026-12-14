@@ -606,7 +606,7 @@ class _SystemFeedbackExecutor:
         except Exception as error:
             print(f"[state] 急停和电池反馈执行器退出：{error}", flush=True)
         finally:
-            with self.nodes.lock:
+            with self.nodes._teleop_emergency_lock:
                 self.nodes._teleop_emergency = None
 
     def stop(self):
@@ -774,6 +774,7 @@ class A3Nodes:
         self._joint_cache = {}
         self._joint_cache_lock = threading.RLock()
         self._arm_received_at = None
+        self._teleop_emergency_lock = threading.Lock()
         self._teleop_emergency = None
         teleop_enabled = bool(config.get("plugins", {}).get("teleop_control", {}).get("enabled"))
         self._arm_command_lock = threading.Lock() if teleop_enabled else None
@@ -1794,7 +1795,8 @@ class A3Nodes:
             release = self._arm_command_lock.release
         self._publish_joint_command(pub_attr, positions, duration_ms, frame_id, release)
 
-    def _publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id="", release=None):
+    def _publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id="", release=None, *,
+                               before_publish=None):
         publisher = getattr(self, pub_attr)
         JointState = self._JointState
 
@@ -1828,7 +1830,10 @@ class A3Nodes:
 
         started = False
         try:
-            publisher.publish(frame())
+            message = frame()
+            if before_publish is not None:
+                before_publish()
+            publisher.publish(message)
             if duration_ms:
                 total = max(int(duration_ms), 0)
                 threading.Thread(target=hold, args=(total,), daemon=True).start()
@@ -1880,7 +1885,7 @@ class A3Nodes:
         return feedback
 
     def teleop_estop_status(self):
-        with self.lock:
+        with self._teleop_emergency_lock:
             emergency = self._teleop_emergency
         age_ns = None if emergency is None else time.monotonic_ns() - emergency[0]
         if age_ns is None or not 0 <= age_ns < TELEOP_ESTOP_FEEDBACK_MAX_NS:
@@ -1889,16 +1894,22 @@ class A3Nodes:
             state = "active" if emergency[1] else "clear"
         return {"state": state, "age_ms": age_ns / 1_000_000 if age_ns is not None else None}
 
-    def publish_teleop_arms(self, positions):
-        emergency = self.teleop_estop_status()["state"]
-        if emergency == "stale":
-            raise ValueError("estop_feedback_stale")
-        if emergency == "active":
-            raise ValueError("emergency_stop_active")
+    def publish_teleop_arms(self, positions, *, before_publish=None):
         if tuple(positions) != tuple(ARM_JOINTS["left"] + ARM_JOINTS["right"]):
             raise ValueError("incomplete_arm_command")
         _check_joint_limits(positions, ARM_JOINT_LIMITS)
-        self._publish_joint_command("arm_command_pub", positions)
+
+        def check_before_publish():
+            # 在 ROS 消息构造完成后复核，避免等待期间急停或截止时间发生变化。
+            emergency = self.teleop_estop_status()["state"]
+            if emergency == "stale":
+                raise ValueError("estop_feedback_stale")
+            if emergency == "active":
+                raise ValueError("emergency_stop_active")
+            if before_publish is not None:
+                before_publish()
+
+        self._publish_joint_command("arm_command_pub", positions, before_publish=check_before_publish)
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -1936,11 +1947,11 @@ class A3Nodes:
         try:
             channel.ParseFromString(self._wrapper_bytes(msg))
         except Exception:
-            with self.lock:
+            with self._teleop_emergency_lock:
                 self._teleop_emergency = None
             self._log_pb_decode_failure("estop", msg)
             return self._wrapper_json(msg)
-        with self.lock:
+        with self._teleop_emergency_lock:
             if channel.HasField("data"):
                 active = any(value is True for _, value in channel.data.ListFields())
                 self._teleop_emergency = (time.monotonic_ns(), active)

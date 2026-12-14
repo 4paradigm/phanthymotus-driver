@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 DRIVER_DIR = Path(__file__).resolve().parents[1]
@@ -43,9 +43,11 @@ class Robot:
     def teleop_joint_feedback(self):
         return self.feedback
 
-    def publish_teleop_arms(self, positions):
+    def publish_teleop_arms(self, positions, *, before_publish=None):
         if self.failure:
             raise ValueError(self.failure)
+        if before_publish is not None:
+            before_publish()
         self.messages.append(positions)
 
 
@@ -147,6 +149,95 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
         self.assertEqual(len(self.robot.messages), 2)
+
+    def test_output_loop_does_not_add_a_period_after_a_slow_publish(self):
+        self.engage()
+        self.now += 10_000_000
+        publish_times, waits = [], []
+        publish = self.robot.publish_teleop_arms
+
+        def delayed_publish(positions, *, before_publish=None):
+            publish_times.append(self.now)
+            publish(positions, before_publish=before_publish)
+            if len(publish_times) == 1:
+                self.now += 12_000_000
+
+        def sleep(delay):
+            waits.append(delay)
+            self.now += round(delay * 1e9)
+            if len(waits) == 2:
+                self.follower._stop.set()
+
+        with patch.object(self.robot, "publish_teleop_arms", delayed_publish), \
+                patch.object(self.follower._stop, "wait", side_effect=sleep), \
+                patch("teleop_motion.time.monotonic", side_effect=lambda: self.now / 1e9):
+            self.follower._output_loop()
+
+        self.assertEqual(publish_times[1] - publish_times[0], 12_000_000)
+        self.assertEqual(waits, [0., 0.01])
+
+    def test_output_loop_reports_late_start_and_still_stops_at_30_ms(self):
+        self.engage()
+        self.now += 10_000_000
+        waits = []
+
+        def sleep(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                self.now += round(delay * 1e9) + 20_000_000
+            else:
+                self.follower._stop.set()
+
+        with patch.object(self.follower._stop, "wait", side_effect=sleep):
+            self.follower._output_loop()
+
+        self.assertEqual(len(self.robot.messages), 2)
+        self.assertFalse(self.robot.claimed)
+        status = self.follower.status()
+        self.assertEqual(status["reason"], "command_deadline_missed")
+        self.assertEqual(status["last_deadline_miss"]["command_gap_ms"], 30.)
+        self.assertEqual(status["last_deadline_miss"]["output_start_lag_ms"], 20.)
+
+    def test_output_reports_lock_wait_separately_from_feedback_read(self):
+        self.engage()
+        self.now += 10_000_000
+        delays = iter((2_000_000, 18_000_000))
+
+        def acquire():
+            self.now += next(delays)
+
+        with patch.object(self.follower, "_lock") as lock:
+            lock.__enter__.side_effect = acquire
+            self.follower.tick()
+
+        self.assertEqual(len(self.robot.messages), 1)
+        status = self.follower.status()
+        self.assertEqual(status["reason"], "command_deadline_missed")
+        diagnostic = status["last_deadline_miss"]
+        self.assertEqual(diagnostic["command_gap_ms"], 30.)
+        self.assertEqual(diagnostic["output_first_lock_ms"], 2.)
+        self.assertEqual(diagnostic["output_relock_ms"], 18.)
+        self.assertEqual(diagnostic["last_output_feedback_ms"], 0.)
+
+    def test_live_command_rechecks_deadline_after_message_preparation(self):
+        self.engage()
+        publish = self.robot.publish_teleop_arms
+
+        def delayed_publish(positions, *, before_publish=None):
+            self.now += 20_000_000
+            publish(positions, before_publish=before_publish)
+
+        with patch.object(self.robot, "publish_teleop_arms", delayed_publish):
+            self.frame(1., 1., offset=0.1)
+
+        self.assertEqual(len(self.robot.messages), 1)
+        self.assertFalse(self.robot.claimed)
+        status = self.follower.status()
+        self.assertEqual(status["reason"], "command_deadline_missed")
+        diagnostic = status["last_deadline_miss"]
+        self.assertEqual(diagnostic["command_gap_ms"], 30.)
+        self.assertEqual(diagnostic["last_publish_ms"], 20.)
+        self.assertIsNone(diagnostic["last_dds_publish_ms"])
 
     def test_pending_ik_does_not_block_timed_output_or_move_from_the_last_pose(self):
         self.engage()
@@ -250,6 +341,43 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), 5)
 
+    def test_replay_uses_absolute_timestamps_for_periods_slightly_over_10_ms(self):
+        first = (0.,) * 14
+        frames = [(index * 10_250_000, (index * 0.001, *first[1:])) for index in range(5)]
+        self.follower.prepare_replay("a3-test.json", frames)
+        started_at = self.now
+        sent = []
+        publish = self.robot.publish_teleop_arms
+
+        def read_feedback():
+            self.now += 50_000
+            return self.robot.feedback
+
+        def prepare_message(positions, *, before_publish=None):
+            self.now += 200_000
+            publish(positions, before_publish=before_publish)
+            sent.append((self.now, positions["left_0"]))
+
+        def sleep(delay):
+            self.now += round(delay * 1e9)
+            if self.now - started_at >= 200_000_000:
+                self.follower._stop.set()
+
+        with patch.object(self.robot, "teleop_joint_feedback", read_feedback), \
+                patch.object(self.robot, "publish_teleop_arms", prepare_message), \
+                patch.object(self.follower._stop, "wait", side_effect=sleep):
+            self.follower._output_loop()
+
+        advances = [frame for index, frame in enumerate(sent) if index == 0 or frame[1] != sent[index - 1][1]]
+        origin = advances[0][0]
+        self.assertEqual([joint for _, joint in advances], [joints[0] for _, joints in frames])
+        for (sent_at, _), (stamp_ns, _) in zip(advances, frames):
+            self.assertGreaterEqual(sent_at - origin, stamp_ns)
+            self.assertLess(sent_at - origin - stamp_ns, 11_000_000)
+        for (previous, _), (sent_at, _) in zip(sent, sent[1:]):
+            self.assertGreaterEqual(sent_at - previous, 10_000_000)
+        self.assertEqual(self.follower.status()["reason"], "replay_completed")
+
     def test_replay_rejects_a_distant_start_and_aborts_on_estop(self):
         first = (0.,) * 14
         frames = [(0, first), (10_000_000, first)]
@@ -266,6 +394,66 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), 1)
+
+    def test_replay_rechecks_deadline_after_feedback(self):
+        first = (0.,) * 14
+        self.follower.prepare_replay("a3-test.json", [(0, first), (10_000_000, first)])
+        self.follower.tick()
+        self.now += 10_000_000
+
+        def delayed_feedback():
+            self.now += 20_000_000
+            return self.robot.feedback
+
+        with patch.object(self.robot, "teleop_joint_feedback", delayed_feedback):
+            self.follower.tick()
+
+        self.assertEqual(len(self.robot.messages), 1)
+        self.assertFalse(self.robot.claimed)
+        status = self.follower.status()
+        self.assertFalse(status["replay"]["active"])
+        self.assertEqual(status["reason"], "command_deadline_missed")
+        diagnostic = status["last_deadline_miss"]
+        self.assertEqual(diagnostic["command_gap_ms"], 30.)
+        self.assertEqual(diagnostic["last_output_feedback_ms"], 20.)
+
+    def test_stop_cancels_replay_during_feedback_read(self):
+        first = (0.,) * 14
+        self.follower.prepare_replay("a3-test.json", [(0, first), (10_000_000, first)])
+        self.follower.tick()
+        self.now += 10_000_000
+        entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+
+        def delayed_feedback():
+            entered.set()
+            release.wait(2)
+            return self.robot.feedback
+
+        def stop():
+            self.follower.stop()
+            stopped.set()
+
+        tick = threading.Thread(target=self.follower.tick)
+        stopper = threading.Thread(target=stop)
+        with patch.object(self.robot, "teleop_joint_feedback", delayed_feedback):
+            tick.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                stopper.start()
+                self.assertTrue(stopped.wait(1))
+            finally:
+                release.set()
+                tick.join(1)
+                if stopper.ident is not None:
+                    stopper.join(1)
+
+        self.assertFalse(tick.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertEqual(len(self.robot.messages), 1)
+        self.assertFalse(self.robot.claimed)
+        status = self.follower.status()
+        self.assertFalse(status["replay"]["active"])
+        self.assertEqual(status["reason"], "stopped")
 
     def test_replay_checks_excursion_against_current_start_position(self):
         self.robot.feedback["left"] = (-0.02, 0., 0., 0., 0., 0., 0.)
@@ -295,7 +483,9 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes.robot.get_publishers_info_by_topic.return_value = [owner]
         self.nodes.robot.get_subscriptions_info_by_topic.return_value = [owner, motion]
         self.nodes.lock = threading.RLock()
-        self.nodes._publish_joint_command = Mock()
+        self.nodes._teleop_emergency_lock = threading.Lock()
+        self.nodes._JointState = lambda: SimpleNamespace(header=SimpleNamespace())
+        self.nodes.clock = Mock()
         self.command = {name: 0. for names in ARM_JOINTS.values() for name in names}
 
     def test_own_observer_cannot_satisfy_robot_subscription(self):
@@ -321,9 +511,24 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes._teleop_emergency = (time.monotonic_ns(), False)
         with self.assertRaisesRegex(ValueError, "incomplete_arm_command"):
             self.nodes.publish_teleop_arms({})
-        self.nodes._publish_joint_command.assert_not_called()
+        self.nodes.arm_command_pub.publish.assert_not_called()
         self.nodes.publish_teleop_arms(self.command)
-        self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
+        self.nodes.arm_command_pub.publish.assert_called_once()
+
+    def test_publish_check_runs_after_joint_message_is_built_and_can_block_dds(self):
+        msg = SimpleNamespace(header=SimpleNamespace())
+        self.nodes._JointState = Mock(return_value=msg)
+        self.nodes._teleop_emergency = (time.monotonic_ns(), False)
+
+        def check():
+            self.assertEqual(msg.name, list(self.command))
+            self.assertEqual(msg.position, list(self.command.values()))
+            self.nodes.arm_command_pub.publish.assert_not_called()
+            raise ValueError("command_deadline_missed")
+
+        with self.assertRaisesRegex(ValueError, "command_deadline_missed"):
+            self.nodes.publish_teleop_arms(self.command, before_publish=check)
+        self.nodes.arm_command_pub.publish.assert_not_called()
 
     def test_decoded_aimdk_estop_gates_arm_commands(self):
         """用真实急停报文验证从解码到双臂下发的联锁。"""
@@ -344,11 +549,11 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes._decode_emergency(SimpleNamespace(data=active.SerializeToString()))
         with self.assertRaisesRegex(ValueError, "emergency_stop_active"):
             self.nodes.publish_teleop_arms(self.command)
-        self.nodes._publish_joint_command.assert_not_called()
+        self.nodes.arm_command_pub.publish.assert_not_called()
 
         self.nodes._decode_emergency(SimpleNamespace(data=clear.SerializeToString()))
         self.nodes.publish_teleop_arms(self.command)
-        self.nodes._publish_joint_command.assert_called_once_with("arm_command_pub", self.command)
+        self.nodes.arm_command_pub.publish.assert_called_once()
 
         for payload in (EmergencyStateChannel().SerializeToString(), b"\xff"):
             with self.subTest(payload=payload):
@@ -356,7 +561,7 @@ class RobotArmSafetyTest(unittest.TestCase):
                 self.nodes._decode_emergency(SimpleNamespace(data=payload))
                 with self.assertRaisesRegex(ValueError, "estop_feedback_stale"):
                     self.nodes.publish_teleop_arms(self.command)
-                self.nodes._publish_joint_command.assert_called_once()
+                self.nodes.arm_command_pub.publish.assert_called_once()
 
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "需要 A3 镜像中的 NumPy")
