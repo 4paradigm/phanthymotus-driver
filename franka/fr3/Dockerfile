@@ -68,9 +68,9 @@ RUN /bin/bash -c 'source /opt/ros/humble/setup.bash \
     && cmake --install /tmp/franka-native/build'
 
 # Fetch separately from the source tree. Mirrors must serve identical bytes.
-FROM build-deps AS garment-model
+FROM builder AS garment-model
 ARG GARMENT_MODEL_URL=https://hf-mirror.com/Bingsu/adetailer/resolve/53cc19de382014514d9d4038601d261a7faa9b7b/deepfashion2_yolov8s-seg.pt
-RUN apt-get update && apt-get install -y --no-install-recommends curl && curl -fsSL --retry 3 --connect-timeout 20 --max-time 240 "$GARMENT_MODEL_URL" -o /tmp/shirt.pt \
+RUN curl -fsSL --retry 3 --connect-timeout 20 --max-time 240 "$GARMENT_MODEL_URL" -o /tmp/shirt.pt \
     && echo "c319c15e86443ea61f70b40620909d737c47ff2a39381536503ac5c54772f8ac  /tmp/shirt.pt" | sha256sum -c -
 
 FROM ros-base
