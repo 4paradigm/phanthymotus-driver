@@ -32,6 +32,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 里程计（odometry，仅 Pro）
+
+复用唯一 /ODOM nav_msgs/Odometry 订阅，Core 输出 std_msgs/String，format=state/odom（motus.odom/1），使用 common/odom.py 的 build_interface/build_sample；info/直接查询包含 odom_interface、sample、data_status、age_s 和 control_usable。历史实测 frame_id=map、child_frame_id 为空，轴、坐标系及协方差有效性未核实；标准 twist 六轴均 null、pose=null、provides=[]，保留原始 header/pose/twist/covariance 于 vendor.ros_odometry，非有限值为 null。body 是空标准轴集合的契约占位，不意味着原始数据已转换为本体坐标。使用接收时间为 stamp_ms，保留原始源时间；1秒窗口仅是监测新鲜度。未确认轴及坐标系前不可用于控制或自主导航，不将 raw 数据冒充标准里程计；之后需原厂语义及现场验收。旧 data/odometry Canvas 连线需迁移。stop 不切断共享采样，info 判定陈旧；不发布任何控制。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。

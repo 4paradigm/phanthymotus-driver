@@ -8,6 +8,7 @@ import threading
 import time
 
 from basic_server import BasicServerClient
+from odometry import OdometryStatus, odom_interface
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -40,6 +41,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self.odometry_status = OdometryStatus()
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -74,11 +76,11 @@ class M20Nodes:
             ("joints", JointsData, "/JOINTS_DATA", "data/json", 20),
         ]
         if self.is_pro:
-            streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
+            streams.append(("odometry", Odometry, "/ODOM", "state/odom", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
-            as_json = fmt == "data/json"
+            as_json = fmt in ("data/json", "state/odom")
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
             self.robot.create_subscription(
@@ -91,6 +93,12 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            if key == "odometry":
+                sample = self.odometry_status.update(jsonable(msg))
+                output = string_type()
+                output.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
+                publisher.publish(output)
+                return
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
@@ -314,6 +322,8 @@ class M20Nodes:
 
     def snapshot(self):
         with self.lock: values = dict(self.values)
+        if "odometry" in self.streams:
+            values["odometry"] = self.odometry_status.snapshot()
         values["basic_server"] = self.native.snapshot()
         return values
 
@@ -345,6 +355,15 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "odometry" and name in self.nodes.streams:
+            if action == "stop": return {"state": "idle", "shared_sampling": True}
+            if action not in ("info", "start", "odometry"): return None
+            stream = self.nodes.streams[name]
+            sample = self.nodes.odometry_status.snapshot()
+            return {"state": "ready" if sample["data_status"] == "fresh" else "waiting",
+                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "robot_topic": stream["robot_topic"], "shared_sampling": True,
+                    "odom_interface": odom_interface(), "control_usable": False, **sample}
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
