@@ -19,6 +19,7 @@ HEAD_TOPIC = '/robot_head_motion_data'
 CHANNELS = ('arms', 'head', 'lower_body', 'base')
 MODES = (3,)
 TARGET_GRACE_NS = 750_000_000
+FEEDBACK_GRACE_S = 1.0
 
 
 def _numbers(value, size, name):
@@ -76,7 +77,7 @@ class LiveExecutor:
     def _snapshot(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
         q = _numbers(snapshot['q'], 20, 'measured_q')
-        if not 0 <= time.monotonic() - snapshot['captured_at'] <= .3:
+        if not 0 <= time.monotonic() - snapshot['captured_at'] <= FEEDBACK_GRACE_S:
             raise RuntimeError('measured_joint_feedback_stale')
         expected = list(BODY_NAMES) + list(ARM_NAMES['left']) + list(ARM_NAMES['right']) + list(HEAD_NAMES)
         if snapshot['joint_names'] != expected:
@@ -218,7 +219,14 @@ class LiveExecutor:
                     raise RuntimeError('live_faulted_recalibrate:' + str(self._error))
                 self._fresh_target(preview)
                 self._require_control()
-                snapshot, q = self._snapshot()
+                try:
+                    snapshot, q = self._snapshot()
+                except RuntimeError as exc:
+                    if 'measured_joint_feedback_stale' in str(exc):
+                        # A short gap in /joint feedback is not a reason to drop
+                        # the whole session; skip this period and retry.
+                        return
+                    raise
                 if snapshot['model_sha256'] != self._baseline['model_sha256']:
                     raise RuntimeError('robot_model_changed_recalibrate')
                 if max(abs(a-b) for a, b in zip(q[:4], self._baseline['body'])) > .025:

@@ -944,6 +944,26 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertFalse(executor.status()["faulted"])
         self.assertGreaterEqual(executor.status()["published"], 2)
 
+    def test_a_feedback_gap_skips_the_period_without_faulting(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        original = bundle.sensors.teleop_snapshot
+        stale = {"on": True}
+
+        def snapshot():
+            value = original()
+            if stale["on"]:
+                value["captured_at"] = time.monotonic() - 2.0
+            return value
+
+        bundle.sensors.teleop_snapshot = snapshot
+        executor.tick(self.preview(.1), True, now_mono=1.)
+        self.assertFalse(executor.status()["faulted"])
+        self.assertEqual(executor.status()["published"], 0)
+        stale["on"] = False
+        executor.tick(self.preview(.1), True, now_mono=1.1)
+        self.assertGreaterEqual(executor.status()["published"], 1)
+
     def test_first_failure_is_reported_after_the_session_faults(self):
         executor, bundle = self.make()
         self.baseline(executor)
