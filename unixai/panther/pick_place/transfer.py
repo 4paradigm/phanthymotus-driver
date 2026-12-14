@@ -53,22 +53,35 @@ def joints_from_text(text, names):
     return np.radians(values)
 
 
+class BodyStateUnavailable(RuntimeError):
+    """Fresh lift or base odometry is missing, so later body motion could not be detected."""
+    code = "BODY_STATE_UNAVAILABLE"
+
+
+def require_body_state(lift, odom):
+    """A photograph is only usable if base and lift motion after it can be detected."""
+    missing = [name for name, value in (("lift", lift), ("base odometry", odom)) if value is None]
+    if missing:
+        raise BodyStateUnavailable(f"Fresh {' and '.join(missing)} feedback is required to detect body "
+                                   "motion after the photograph; no photograph was taken")
+
+
 def check_unchanged(observation, lift, odom):
     """The table was located relative to the body: base or lift motion voids it."""
     metadata = observation["metadata"]
     before = metadata.get("lift_position_m")
-    if before is not None:
-        if lift is None:
-            raise TransferRejected("Lift feedback is unavailable; run observe again")
-        if abs(lift - before) > MAX_LIFT_SHIFT_M:
-            raise TransferRejected("The lift moved after the photograph; run observe again")
     reference = metadata.get("odom_pose")
-    if reference is not None:
-        if odom is None or odom["frame_id"] != reference["frame_id"]:
-            raise TransferRejected("Base odometry is unavailable; run observe again")
-        turn = abs((odom["yaw"] - reference["yaw"] + math.pi) % (2 * math.pi) - math.pi)
-        if math.hypot(odom["x"] - reference["x"], odom["y"] - reference["y"]) > MAX_BASE_SHIFT_M or turn > MAX_BASE_TURN_RAD:
-            raise TransferRejected("The base moved after the photograph; run observe again")
+    if before is None or reference is None:
+        raise TransferRejected("The photograph has no lift or base odometry reference; run observe again")
+    if lift is None:
+        raise TransferRejected("Lift feedback is unavailable; run observe again")
+    if abs(lift - before) > MAX_LIFT_SHIFT_M:
+        raise TransferRejected("The lift moved after the photograph; run observe again")
+    if odom is None or odom["frame_id"] != reference["frame_id"]:
+        raise TransferRejected("Base odometry is unavailable; run observe again")
+    turn = abs((odom["yaw"] - reference["yaw"] + math.pi) % (2 * math.pi) - math.pi)
+    if math.hypot(odom["x"] - reference["x"], odom["y"] - reference["y"]) > MAX_BASE_SHIFT_M or turn > MAX_BASE_TURN_RAD:
+        raise TransferRejected("The base moved after the photograph; run observe again")
 
 
 def grasp_seeds(side, ready_q):

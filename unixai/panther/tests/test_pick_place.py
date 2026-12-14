@@ -25,7 +25,8 @@ from pick_place.inputs import ObservationInputs, ObservationTimeout, resolve_top
 from pick_place.kinematics import Chain, IKError, straight_path, timed, top_down_rotation  # noqa: E402
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
                               image_directions, table_point)
-from pick_place.transfer import TransferRejected, check_unchanged, plan  # noqa: E402
+from pick_place.transfer import (BodyStateUnavailable, TransferRejected, check_unchanged, plan,  # noqa: E402
+                                 require_body_state)
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
 LIMITS = parse_joint_limits(URDF)
@@ -373,6 +374,19 @@ class PlanTests(unittest.TestCase):
             check_unchanged(self.observation, 0.6, {"frame_id": "odom", "x": 0.05, "y": 0, "yaw": 0})
         with self.assertRaises(TransferRejected):
             check_unchanged(self.observation, 0.6, None)
+        with self.assertRaises(TransferRejected):
+            check_unchanged(self.observation, None, {"frame_id": "odom", "x": 0, "y": 0, "yaw": 0})
+
+    def test_a_photograph_without_body_references_is_never_used(self):
+        here = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        for key in ("lift_position_m", "odom_pose"):
+            self.observation["metadata"][key], saved = None, self.observation["metadata"][key]
+            with self.assertRaisesRegex(TransferRejected, "no lift or base odometry reference"):
+                check_unchanged(self.observation, 0.6, here)
+            self.observation["metadata"][key] = saved
+        require_body_state(0.6, here)
+        with self.assertRaisesRegex(BodyStateUnavailable, "lift and base odometry"):
+            require_body_state(None, None)
 
 
 class FakeDevice:
@@ -389,6 +403,8 @@ class FakeDevice:
         self.trajectory_gate = None
         self.release_error = None
         self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
+        self.lift_fresh = True
+        self.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
 
     def schema_joint_limits_deg(self):
         return {name: (math.degrees(lo), math.degrees(hi)) for name, (lo, hi) in LIMITS.items()}
@@ -403,10 +419,10 @@ class FakeDevice:
         return dict(self.joints)
 
     def lifting_state(self):
-        return {"fresh": True, "position": [0.6]}
+        return {"fresh": self.lift_fresh, "position": [0.6]}
 
     def odom_pose(self):
-        return {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+        return None if self.odom is None else dict(self.odom)
 
     def camera_info(self, kind):
         return {"K": K.ravel().tolist(), "width": WIDTH, "height": HEIGHT,
@@ -647,6 +663,39 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["recovery_required"])
         self.assertFalse(result["transfer_completed"])
         self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_observe_needs_fresh_lift_and_odometry(self):
+        for missing in ("lift", "odom"):
+            with self.subTest(missing=missing):
+                self.device.lift_fresh, self.device.odom = missing != "lift", (
+                    None if missing == "odom" else {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0})
+                self.device.calls.clear()
+                self.assertEqual(self.plugin.dispatch("observe", {"confirm_motion": True})["state"], "running")
+                _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "BODY_STATE_UNAVAILABLE"))
+                self.assertNotIn("arm", [call[0] for call in self.device.calls])
+                again = self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0],
+                                                         "start_point_y": self.pick[1],
+                                                         "target_point_x": self.place[0],
+                                                         "target_point_y": self.place[1], "confirm_motion": True})
+                self.assertEqual(again["code"], "OBSERVATION_REQUIRED")
+
+    def test_transfer_needs_fresh_lift_and_odometry(self):
+        for missing in ("lift", "odom"):
+            with self.subTest(missing=missing):
+                self.device.lift_fresh, self.device.odom = True, {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+                self.observe()
+                if missing == "lift":
+                    self.device.lift_fresh = False
+                else:
+                    self.device.odom = None
+                self.device.calls.clear()
+                self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                                 "confirm_motion": True})
+                _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+                self.assertNotIn(("claim", "right"), self.device.calls)
 
     def test_no_gripper_feedback_stops_before_touching_the_object(self):
         self.device.feedback_lost_after = 0

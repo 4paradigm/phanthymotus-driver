@@ -20,7 +20,8 @@ from .geometry import displacement, positions, rotation_degrees
 from .gripper import GripperCurve
 from .inputs import ObservationInputs, ObservationTimeout, new_diagnostics
 from .kinematics import Chain, timed
-from .transfer import GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text, plan
+from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text, plan,
+                       require_body_state)
 
 
 MOTION_ACTIONS = ("observe", "grab_to", "grab_by")
@@ -183,7 +184,8 @@ class PickPlacePlugin:
                 "头部、手臂和升降静止后在内存保留一份 RGB-D 快照并返回物品列表，不操作夹爪。"
                 "返回 state=running 和 action_id 后等待 ACP 通知；结果含 observation_id、objects、count，"
                 "position[0]/position[1] 可直接填搬运 start_point_x/start_point_y；count=0 时不猜测。"
-                "前提：camera_color、camera_depth 已启动并连入本卡片，VOP 订阅同一 RGB 并把物品列表连入本卡片。")),
+                "前提：camera_color、camera_depth 已启动并连入本卡片，VOP 订阅同一 RGB 并把物品列表连入本卡片。"
+                "读不到新鲜的升降或底盘里程计时不拍照，返回 code=BODY_STATE_UNAVAILABLE。")),
             "grab_to": (["start_point_x", "start_point_y", "target_point_x", "target_point_y", "rotation_deg", "confirm_motion"], (
                 "指定目标点：把物体放到照片中的指定位置（须是可见的空桌面）。"
                 "(start_point_x,start_point_y) 为抓取物体中心，(target_point_x,target_point_y) 为放置点，"
@@ -475,6 +477,7 @@ class PickPlacePlugin:
         config = active["config"]
         cancel = active["cancel"]
         observation_id = f"{self.PREFIX}_observe_{uuid4().hex}"
+        require_body_state(self._lift(), self.device.odom_pose())  # fail before moving the arm
         if config["observation_joints_deg"].strip():
             target = joints_from_text(config["observation_joints_deg"], self._joints)
             times = timed([target], self._arm_vector(), max_joint_speed=math.radians(config["joint_speed_deg_s"]))
@@ -531,10 +534,12 @@ class PickPlacePlugin:
                                       deadline=deadline, diagnostics=diagnostics)
         camera, source = self.device.camera_transform(self._base_link, photo["frame_id"], photo["rgb_stamp_ns"])
         joints, lift = reference[0]
+        odom = self.device.odom_pose()
+        require_body_state(lift, odom)
         metadata = {key: value for key, value in photo.items() if key not in ("jpeg", "depth_zlib")}
         metadata.update(observation_id=observation_id, camera_pose=[list(map(float, row)) for row in camera],
                         camera_pose_source=source, camera_pose_frame=self._base_link,
-                        lift_position_m=lift, odom_pose=self.device.odom_pose(), joints=joints,
+                        lift_position_m=lift, odom_pose=odom, joints=joints,
                         depth_encoding="zlib/uint16-le", depth_aligned_to="color")
         result = {"ok": True, "media_type": "photo", "observation_id": observation_id,
                   "captured_at": photo["captured_at"], "width": photo["width"], "height": photo["height"],
