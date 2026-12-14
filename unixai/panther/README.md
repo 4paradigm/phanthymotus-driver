@@ -447,6 +447,11 @@ vertical motion with the arms held fixed, calculations and tests found no
 intermediate collisions in the evaluated cases where both endpoints were
 clear. The runtime checks only the target so an initial collision envelope
 overlap does not by itself prevent recovery. It does not sample the path.
+Arm moves and lift commands issued through this driver are mutually exclusive.
+The lift reserves the interlock before checking clearance and releases it only
+after fresh feedback confirms it has settled at the target. Missing feedback
+does not release it, and the lift card's `stop` does not cancel the controller's
+position command.
 Runtime geometry is loaded from
 `panther-mesh-box-model.urdf`, a checked-in set of link-local box envelopes
 generated from the robot's installed `mh3_description` Panther Pro meshes.
@@ -455,7 +460,7 @@ follow the bundled `body_joint` kinematic branch. A missing or mismatched mesh
 collision model rejects motion rather than falling back to inertial estimates.
 The boxes conservatively bound STL geometry (the base is split into 100 mm
 horizontal slices); radar and combined-eye mounts use documented cross-model
-mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.01`, a
+mesh mappings in `panther-mesh-box-model.json`. With `clearance_m: 0.005`, a
 lift command is refused when a checked pair falls below the margin or an arm,
 wrist, or gripper box extends below `floor_z_m` (0 m in `base_link` by default).
 The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and

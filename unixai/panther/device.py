@@ -55,6 +55,9 @@ from spatial_inputs import odom_pose, stamp_ns
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
 COLLISION_MODEL_PATH = Path(__file__).with_name("panther-mesh-box-model.urdf")
+LIFT_SETTLE_POSITION_M = 0.001
+LIFT_SETTLE_VELOCITY_M_S = 0.001
+LIFT_SETTLE_TIME_S = 0.5
 
 
 def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
@@ -224,6 +227,7 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._lift_active = None  # Protected by _arm_lock, like _arm_active.
         self._head_lock = threading.RLock()
         self._head_active = None
         self._closed = False
@@ -513,9 +517,32 @@ class PantherDevice:
         self._publish_robot_state()
 
     def _on_lifting(self, msg) -> None:
-        self._put("lifting", msg)
+        received = self._put("lifting", msg)
+        self._update_lift_interlock(msg, received)
         self._publish_cached_joints()
         self._publish_robot_state()
+
+    def _update_lift_interlock(self, msg, received: float) -> None:
+        with self._arm_lock:
+            active = self._lift_active
+            if active is None or active["published_at"] is None or received <= active["published_at"]:
+                return
+            previous = active["last_feedback_at"]
+            if previous is not None and received <= previous:
+                return
+            active["last_feedback_at"] = received
+            position = msg.position[0] if msg.position else math.nan
+            velocity = msg.velocity[0] if msg.velocity else 0.0
+            if (not fresh(received) or not abs(position - active["target_m"]) <= LIFT_SETTLE_POSITION_M
+                    or not abs(velocity) <= LIFT_SETTLE_VELOCITY_M_S):
+                active["settled"] = None
+                return
+            settled = active["settled"]
+            if (settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S)
+                    or abs(position - settled[1]) > LIFT_SETTLE_POSITION_M / 2):
+                active["settled"] = (received, position)
+            elif received - settled[0] >= LIFT_SETTLE_TIME_S:
+                self._lift_active = None
 
     def _publish_cached_joints(self):
         msg, received = self._get("joints")
@@ -1500,6 +1527,8 @@ class PantherDevice:
             )
 
         with self._arm_lock:
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is active; wait for it to settle before moving the arms")
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
             action_id = str(args.get("action_id") or f"panther_arm_{uuid4().hex[:12]}")
@@ -1514,7 +1543,11 @@ class PantherDevice:
                 name="panther_arm_motion",
             )
             active["thread"] = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                self._arm_active = None
+                raise
         result = {"state": "queued", "action_id": action_id, "action": action,
                   "side": side, "duration_s": duration}
         if requested is not None and duration > requested:
@@ -1661,9 +1694,11 @@ class PantherDevice:
     def lifting(self, args: dict) -> dict:
         action = args.get("action", "set_position")
         if action == "stop":
+            with self._arm_lock:
+                moving = self._lift_active is not None
             return {
-                "state": "idle",
-                "note": "single position command: nothing is in flight in this driver, and no further command will be sent",
+                "state": "moving" if moving else "idle",
+                "note": "the position controller does not support cancellation; no stop command was sent",
             }
         if action in ("start", "info"):
             states = self.controller_states()
@@ -1672,7 +1707,9 @@ class PantherDevice:
             if not feedback["fresh"]:
                 raise RuntimeError("fresh /lifting_controller/joint_states is required")
             minimum, maximum, limit_source, joint_name = self._lifting_limits()
-            return {"state": "ready", "feedback": feedback, "controllers": states,
+            with self._arm_lock:
+                moving = self._lift_active is not None
+            return {"state": "moving" if moving else "ready", "feedback": feedback, "controllers": states,
                     "limits_m": [minimum, maximum], "limit_source": limit_source,
                     "joint_name": joint_name}
         if action not in ("set_position", "home"):
@@ -1689,12 +1726,29 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        self._check_lifting_motion(position)
-        message = JointState()
-        message.header.stamp = self._node.get_clock().now().to_msg()
-        message.name = [""]; message.position = [position]
-        message.velocity = []; message.effort = []
-        self._lifting_pub.publish(message)
+        with self._arm_lock:
+            if self._arm_active is not None:
+                raise RuntimeError("arm motion is active; wait for it to finish before lifting")
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is already active; wait for it to settle")
+            active = {"target_m": position, "published_at": None, "last_feedback_at": None, "settled": None}
+            self._lift_active = active
+        try:
+            self._check_lifting_motion(position)
+            message = JointState()
+            message.header.stamp = self._node.get_clock().now().to_msg()
+            message.name = [""]; message.position = [position]
+            message.velocity = []; message.effort = []
+        except Exception:
+            with self._arm_lock:
+                self._lift_active = None
+            raise
+        try:
+            self._lifting_pub.publish(message)
+        finally:
+            # A publish failure does not prove that the controller did not receive it.
+            with self._arm_lock:
+                active["published_at"] = time.monotonic()
         return {"state": "commanded", "action": action, "position_m": position,
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}

@@ -23,11 +23,11 @@ import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 JointMap = Dict[str, float]
 
-CLEARANCE_DEFAULT = 0.01
+CLEARANCE_DEFAULT = 0.005
 # Physical floor in base_link frame, estimated from wheel geometry:
 # wheel axis z=0.142, wheel center offset -0.025 within the wheel link,
 # wheel radius ~0.063 => wheel bottom ~0.054 m above the floor.

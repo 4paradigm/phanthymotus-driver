@@ -99,7 +99,7 @@ def test_lifting_checks_fixed_base_clearance():
 @pytest.mark.parametrize("blocked", [False, True])
 def test_lifting_checks_only_target(monkeypatch, blocked):
     checker = _checker()
-    assert checker.clearance == 0.01
+    assert checker.clearance == 0.005
     joints = dict.fromkeys(PantherCollision.ARM_JOINT_NAMES, 0.0)
     checked = []
 

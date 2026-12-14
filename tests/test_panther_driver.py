@@ -71,6 +71,65 @@ class PantherAudioContractTest(unittest.TestCase):
 
 
 class PantherDriverTest(unittest.TestCase):
+    def test_arm_and_lift_interlock_covers_check_publish_and_settle(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._arm_lock = threading.RLock()
+        device._arm_active = {"action_id": "test"}
+        device._lift_active = None
+        device._cfg = {"plugins": {"arm_control": {"max_duration_s": 20.0}}}
+        names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+        device._joint_limits = device._model_joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
+        device._cache = {"joints": (SimpleNamespace(name=names, position=[0.0] * len(names)),
+                                    time.monotonic())}
+        device._ensure_motion_ready = lambda: None
+        device._require_controller = lambda _: None
+        device._lifting_limits = lambda: (0.0, 0.84, "test", "height")
+        device._node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(to_msg=lambda: None)))
+        published = []
+        device._lifting_pub = SimpleNamespace(publish=published.append)
+        sensor_msgs = ModuleType("sensor_msgs")
+        sensor_msgs.msg = ModuleType("sensor_msgs.msg")
+        sensor_msgs.msg.JointState = lambda: SimpleNamespace(header=SimpleNamespace())
+        arm_request = {"side": "left", "shoulder_rot": 5.0, "duration_s": 1.0}
+        lift_request = {"position_m": 0.6}
+
+        def reject_arm():
+            with self.assertRaisesRegex(RuntimeError, "lifting is active"):
+                device.arm(arm_request)
+
+        def reject_lift(_):
+            reject_arm()
+            raise RuntimeError("target collision")
+
+        with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
+                device.lifting(lift_request)
+            device._arm_active = None
+            device._check_lifting_motion = reject_lift
+            with self.assertRaisesRegex(RuntimeError, "target collision"):
+                device.lifting(lift_request)
+            self.assertIsNone(device._lift_active)
+            self.assertEqual(published, [])
+
+            device._check_lifting_motion = lambda _: reject_arm()
+            device.lifting(lift_request)
+            self.assertEqual(len(published), 1)
+            reject_arm()
+            self.assertEqual(device.lifting({"action": "stop"})["state"], "moving")
+
+        active = device._lift_active
+        start = active["published_at"]
+        with patch.object(device_module, "fresh", return_value=True):
+            for dt, velocity in ((-0.1, 0.0), (0.1, 0.0), (0.2, 0.01), (1.0, 0.0), (1.8, 0.0), (2.1, 0.0)):
+                device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[velocity]), start + dt)
+            reject_arm()
+            device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[0.0]), start + 2.2)
+            device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[0.0]), start + 2.35)
+        device._run_arm = lambda *_: None
+        self.assertEqual(device.arm(arm_request)["state"], "queued")
+
     def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
         device = object.__new__(device_module.PantherDevice)
         device._collision_enabled = True
@@ -305,6 +364,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._lift_active = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
@@ -388,6 +448,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._lift_active = None
             device._model_joint_limits = vendor_limits
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
