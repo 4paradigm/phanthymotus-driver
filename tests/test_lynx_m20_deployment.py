@@ -169,6 +169,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         names = {card["name"] for card in DriverBundle(plugins).get_all_tools()}
                         self.assertEqual(expected | ({"odometry", "navigation"} if variant == "pro" else set()), names)
                         self.assertEqual("start", core.method_calls[-1][0])
+                        self.assertEqual(1, sum(call[0] == "create_publisher" and
+                                                call.args[1] == "/lynx_m20/state/battery"
+                                                for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
                         # Exercise every actually registered Card for each model,
@@ -179,7 +182,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 name = card["name"]
                                 with self.subTest(card=name):
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = "running" if name == "motion_events" else "ready"
+                                    start = "running" if name in ("motion_events", "battery") else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
@@ -196,7 +199,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
         nodes = Mock(is_pro=True)
         nodes.core_bridge.start.side_effect = RuntimeError("worker unavailable")
-        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes):
+        with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
+                sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):
             with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)

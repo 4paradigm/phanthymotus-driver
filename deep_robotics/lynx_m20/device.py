@@ -601,11 +601,17 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    if nodes.core_bridge is not None:
-        try:
+    try:
+        if config.get("battery", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
+
+            battery = M20BatteryPlugin(nodes, config, namespace)
+            battery.prepare_publisher()
+            plugins.append(battery)
+        if nodes.core_bridge is not None:
             nodes.core_bridge.start()
-        except BaseException:
-            # No native heartbeat or motion command has been started yet.
-            nodes.close(stop_motion=False)
-            raise
+    except BaseException:
+        # No native heartbeat or motion command has been started yet.
+        nodes.close(stop_motion=False)
+        raise
     return plugins
