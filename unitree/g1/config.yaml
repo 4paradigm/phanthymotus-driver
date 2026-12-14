@@ -24,7 +24,7 @@ plugins:
     min_wz: 0.25
     footprint_half_width: 0.30
     footprint_source: measured
-    dry_run: true
+    dry_run: false
     rotate_only: false
     require_standing: true
   loco_relative_move:

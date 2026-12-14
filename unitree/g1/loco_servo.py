@@ -15,8 +15,8 @@ Safety properties:
     and zero-velocity commands increment an epoch and acquire `_sdk_lock` before
     calling `StopMove()`, guaranteeing no stale in-flight `SetVelocity` can land
     after a stop.
-  * **`dry_run: true` by default**: wiring and starting the card never moves
-    hardware until an operator explicitly disables `dry_run`.
+  * **`dry_run: false` by default**: valid commands can move hardware
+    after start. Enable `dry_run` for a simulated run.
   * **Standing FSM admission**: requires fresh `rt/sportmodestate` in
     `LOCO_STATES` (500/501/801/802) when `require_standing` is enabled.
 """
@@ -163,7 +163,7 @@ class G1LocoServoPlugin:
         if not (math.isfinite(self._min_wz) and 0.0 <= self._min_wz <= 1.0):
             raise ValueError("loco_servo.min_wz must be in [0.0, 1.0]")
 
-        self._dry_run = bool(cfg.get("dry_run", True))
+        self._dry_run = bool(cfg.get("dry_run", False))
         self._rotate_only = bool(cfg.get("rotate_only", False))
         self._require_standing = bool(cfg.get("require_standing", True))
 
@@ -225,7 +225,7 @@ class G1LocoServoPlugin:
             "description": (
                 "G1 底盘连续速度伺服（control/velocity）：接收 navi 等策略发来的 "
                 "motus.control/1 twist 流，经 ControlSink 限幅、300ms 看门狗与有界短时长 "
-                "SetVelocity 下发给底盘。默认开启 dry_run 空跑，确认决策正常后再关闭。"
+                "SetVelocity 下发给底盘。默认允许真机运动。如需空跑，请在启动前开启 dry_run。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -284,7 +284,7 @@ class G1LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "dry_run": {
-                        "type": "boolean", "default": True,
+                        "type": "boolean", "default": False,
                         "title": "空跑模式 (dry_run)",
                         "description": "开启时只校验和计数，不向底盘 SDK 发送任何运动指令",
                         "scope": "instance",
