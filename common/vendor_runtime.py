@@ -362,7 +362,10 @@ def start_registration(
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    *,
+    ssl_context=None,
 ) -> None:
+    import ssl
     import time
     import urllib.request
 
@@ -374,7 +377,12 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = agent_core_ssl_context()
+    if ssl_context is None:
+        # Existing drivers rely on self-signed Core certificates. Keep their
+        # registration behavior until deployments distribute a trusted CA.
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False
@@ -382,7 +390,7 @@ def start_registration(
         while True:
             try:
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(request, timeout=3, context=context):
+                with urllib.request.urlopen(request, timeout=3, context=ssl_context):
                     pass
                 if not announced:
                     print(

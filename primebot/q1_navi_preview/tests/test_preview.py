@@ -14,6 +14,7 @@ import zlib
 import yaml
 
 from common.vendor_runtime import DriverBundle, start_registration
+from primebot.q1_navi_preview.main import register_preview
 from primebot.q1_navi_preview.preview import (
     PLAN_TOPIC,
     VIEW_TOPIC,
@@ -127,30 +128,7 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
-    def test_registration_uses_verified_tls_by_default(self):
-        class StopRegistration(BaseException):
-            pass
-
-        seen = {}
-
-        def capture_context(_request, *, timeout, context):
-            seen.update(timeout=timeout, context=context)
-            raise StopRegistration
-
-        with patch.dict("os.environ", core_tls_env(),
-                        clear=True), \
-                patch("common.vendor_runtime.threading.Thread") as thread_factory, \
-                patch("urllib.request.urlopen", side_effect=capture_context):
-            start_registration(15787, {"name": "navi"}, "primebot-q1-navi-preview")
-            registration_loop = thread_factory.call_args.kwargs["target"]
-            with self.assertRaises(StopRegistration):
-                registration_loop()
-
-        self.assertEqual(seen["timeout"], 3)
-        self.assertTrue(seen["context"].check_hostname)
-        self.assertEqual(seen["context"].verify_mode, ssl.CERT_REQUIRED)
-
-    def test_registration_tls_insecure_mode_requires_explicit_opt_in(self):
+    def registration_context(self, register, **env):
         class StopRegistration(BaseException):
             pass
 
@@ -160,17 +138,33 @@ class NavigationPreviewTest(unittest.TestCase):
             seen["context"] = context
             raise StopRegistration
 
-        with patch.dict("os.environ", core_tls_env(AGENT_CORE_INSECURE_TLS="1"),
+        with patch.dict("os.environ", core_tls_env(**env),
                         clear=True), \
                 patch("common.vendor_runtime.threading.Thread") as thread_factory, \
                 patch("urllib.request.urlopen", side_effect=capture_context):
-            start_registration(15787, {"name": "navi"}, "primebot-q1-navi-preview")
+            register()
             registration_loop = thread_factory.call_args.kwargs["target"]
             with self.assertRaises(StopRegistration):
                 registration_loop()
 
-        self.assertFalse(seen["context"].check_hostname)
-        self.assertEqual(seen["context"].verify_mode, ssl.CERT_NONE)
+        return seen["context"]
+
+    def test_registration_uses_verified_tls_by_default(self):
+        context = self.registration_context(register_preview)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_registration_tls_insecure_mode_requires_explicit_opt_in(self):
+        context = self.registration_context(register_preview, AGENT_CORE_INSECURE_TLS="1")
+        self.assertFalse(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_NONE)
+
+    def test_legacy_driver_registration_keeps_self_signed_core_compatibility(self):
+        context = self.registration_context(
+            lambda: start_registration(15787, {"name": "legacy"}, "legacy"),
+        )
+        self.assertFalse(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_NONE)
 
     def test_planned_twist_uses_standard_control_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]

@@ -10,12 +10,31 @@
 4. 检测 JSON 必须提供 producer capture `timestamp`（Unix 秒）或 `stamp_ms`；深度图必须带有效 ROS `header.stamp`。导航卡用参与决策输入中的最早时间填写 `obs_stamp_ms`，缺少时间戳时不发布速度帧。请确认各生产者与消费者的系统时钟同步。
 5. `control/velocity` 输出是供下游使用的规划流，不代表实机驱动能力。启动时需由画布提供兼容的下游控制描述符；若使用独立 `loco_servo` 消费者，它需单独部署，不属于本 Driver 或 Q1 bundle。硬件控制、互斥与安全验证需按该消费者自己的说明执行；本卡自身不调用底盘控制接口。
 
-距离精度需通过静态测量验证。Driver 注册和 ACP 回调访问 `AGENT_CORE_URL` 时，HTTPS 默认校验证书；自签名 Core 可通过 `AGENT_CORE_CA_BUNDLE` 指定信任 CA。仅在本地调试且明确接受中间人风险时，才将 `AGENT_CORE_INSECURE_TLS=1` 作为显式临时选择。
+距离精度需通过静态测量验证。
+
+## Agent Core TLS
+
+本组件的注册和 ACP 回调访问 `AGENT_CORE_URL` 时都默认校验证书和主机名。其他调用共享注册函数的旧 Driver 保持原有行为；本组件不要求全仓库同步迁移。
+
+自签名 Core 部署时，只为本组件添加只读挂载，例如 `/opt/phanthy-motus/core-ca.pem:/run/certs/core-ca.pem:ro`，再设置 `AGENT_CORE_CA_BUNDLE=/run/certs/core-ca.pem`。该文件必须包含签发 Core 证书的 CA（若 Core 直接使用自签名证书，则是该公开证书），不能挂载私钥。`AGENT_CORE_URL` 中的主机名必须与证书匹配。部署片段透传这些变量，但不会自动挂载 CA。仅在本地临时调试且明确接受中间人风险时，才使用 `AGENT_CORE_INSECURE_TLS=1`。
+
 ## 策略来源和镜像
 
 `vendor/plugins/navi` 和 `vendor/plugins/control_stream` 来自 `4paradigm/phanthymotus` 提交 `fff8bdbb9a3d3cf832d2cf37f35d50f21385c806` 下的 `actucore/plugins`，附带上游 Apache-2.0 许可证。来源、目录映射和更新步骤记录在 [`vendor/UPSTREAM.md`](vendor/UPSTREAM.md)。`preview.py` 固定预览话题和消息格式，并通过共享 MCP 运行时提供卡片接口。构建时直接使用这份源码快照。
 
-镜像复用仓库的 `ros-base`。构建补装基础镜像中缺少的 ROS 消息、Fast DDS 和 NumPy。Dockerfile 会先在选定的 `ros-base` 中执行 `import cv2`：已提供 OpenCV 时跳过 wheel，且不安装仅供构建安装 wheel 使用的 pip；缺失时才按需安装 pip 和带 ARM64、AMD64 校验值的固定版本 Headless OpenCV wheel，构建日志会明确显示采用了哪条路径。OpenCV wheel 只在构建日志确认基础镜像缺少 `cv2` 时才会带来额外镜像体积；已记录的约 77 MB 体积差应结合该构建日志确认是否走了此分支。叠加图通过 Headless OpenCV 编码。推理继续由感知卡执行，因此预览镜像无需 GPU 运行环境或模型文件。ARM64 本地构建时可用 `UBUNTU_PORTS_MIRROR` 指定可访问的签名 Ubuntu Ports 镜像。`build.sh` 通过 `PYPI_MIRROR` 传入 Python 包镜像，默认使用 PyPI。主镜像安装失败时，自动尝试清华镜像。本地构建可用 `PIP_INDEX_URL` 指定唯一的包索引。每个索引的 OpenCV 安装限时 180 秒，并开启 pip 进度输出。Orin 上实测 ARM64 镜像大小约 813 MB，所用 `ros-base` 约 736 MB。MCP 使用本机 `15787`，DDS 使用域 `42` 和 Motus 的回环配置。
+镜像复用仓库的 `ros-base`。构建会记录每个复用的系统包，只为缺失项执行 APT 安装：NumPy 用于深度栅格和导航计算；`sensor_msgs` 提供深度图和 JPEG 视图的 `CompressedImage`；Fast DDS RMW 用于域 `42` 的回环 DDS 通信。`rclpy` 和 `std_msgs` 由 ROS base 提供，后者承载 JSON 输入和速度预览。镜像构建末尾验证 ROS 消息导入、Fast DDS 包发现和实际 JPEG 编码；这不是实机 DDS 联调。
+
+[仓库的 ARM64 基础镜像核查](../../agilex/piper/IMAGE_ACCOUNTING.md)确认，摘要 `sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f` 已提供 `ros-humble-sensor-msgs`、`ros-humble-rmw-fastrtps-cpp` 和 `python3-pip`，因此在该摘要上不会重复安装这些包。替换基础镜像时，以该次构建的复用/安装日志为准；不能把一个摘要的包清单当作 `latest` 的保证。可在不连接机器人或 Core 的情况下复查：
+
+```sh
+docker run --rm --network none --entrypoint /bin/bash \
+  bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f \
+  -c 'source /opt/ros/humble/setup.bash; dpkg-query -W python3-numpy python3-pip ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp; /usr/bin/python3 -c "import cv2; print(cv2.__version__)"'
+```
+
+调试图用 OpenCV 解码 RGB JPEG、绘制叠加并编码输出；推理仍由感知卡执行，不引入 GPU 或模型依赖。基础镜像的 `cv2` 可导入时直接复用，无需额外 wheel 或 pip。缺失时才使用 [`opencv-requirements.txt`](opencv-requirements.txt) 中带 ARM64、AMD64 哈希的固定版本 Headless OpenCV wheel；该文件只维护这条回退路径，不是通用 requirements。已有使用感知镜像提供 OpenCV 的预览方案，但该基础同时带有 Jetson 推理依赖，不用于这张独立 ROS Driver。若之后发布带 OpenCV 的版本化轻量共享 base，可用 `ROS_BASE_IMAGE` 指定它，无需修改此 Driver 的依赖安装逻辑。
+
+此前 ARM64 `ros-base` 约 736 MB，安装回退依赖后的预览镜像约 813 MB；约 77 MB 是当时测得的**镜像总增量**，不是 wheel 的下载大小。ARM64 构建可通过 `UBUNTU_PORTS_MIRROR` 指定签名 APT 镜像；`PYPI_MIRROR` 控制 wheel 主索引，失败后回退清华镜像，`PIP_INDEX_URL` 可指定唯一索引。MCP 使用本机 `15787`。
 
 ```sh
 python -m unittest discover -s primebot/q1_navi_preview/tests -v

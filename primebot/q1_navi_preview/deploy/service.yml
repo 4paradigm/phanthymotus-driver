@@ -7,6 +7,9 @@ primebot-q1-navi-preview:
   environment:
     ROS_DOMAIN_ID: "42"
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+    AGENT_CORE_URL: ${AGENT_CORE_URL:-https://localhost:15678}
+    AGENT_CORE_CA_BUNDLE: ${AGENT_CORE_CA_BUNDLE:-}
+    AGENT_CORE_INSECURE_TLS: ${AGENT_CORE_INSECURE_TLS:-0}
   restart: always
   logging:
     driver: local
