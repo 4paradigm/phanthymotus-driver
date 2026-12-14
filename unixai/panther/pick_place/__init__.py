@@ -532,7 +532,8 @@ class PickPlacePlugin:
 
         photo = self._inputs.snapshot(time.time() + 0.15, cancel, still,
                                       deadline=deadline, diagnostics=diagnostics)
-        camera, source = self.device.camera_transform(self._base_link, photo["frame_id"], photo["rgb_stamp_ns"])
+        camera, source = self.device.camera_transform(self._base_link, photo["frame_id"],
+                                                      photo["rgb_header_stamp_ns"])  # TF is on the ROS timeline
         joints, lift = reference[0]
         odom = self.device.odom_pose()
         require_body_state(lift, odom)

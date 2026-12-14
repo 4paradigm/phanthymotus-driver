@@ -6,7 +6,11 @@ process subscribes there and forwards messages through a bounded queue.
 
 The snapshot logic is RealMan RM75's (``realman/rm75_6f_v/pick_place/inputs.py``):
 a stationary window after settling, the first in-flight VOP result drained,
-RGB-D paired within 0.2 s and scene changes restarting the window. Panther's
+RGB-D paired within 0.2 s and scene changes restarting the window. As in RM75,
+frames are timed by their DDS source timestamp, the publisher's wall clock on
+this host, which is the clock VOP stamps its results with. The image header
+keeps the robot's ROS timeline (``ros_domain_0``, not mapped to wall time); it
+is stored only to look up the camera pose in TF. Panther's
 RGB and depth are already registered and rectified to one 640x480 pinhole
 camera by this driver, so no alignment step is needed and the intrinsics come
 from the driver's own ``camera_info`` declaration.
@@ -92,6 +96,19 @@ def _put_latest(outbox, item):
             pass
 
 
+def _forward(outbox, name, message, info):
+    """Queue one taken message; images carry the DDS source and header stamps."""
+    now = time.time()
+    if name == "objects":
+        _put_latest(outbox, ("objects", {"data": message.data, "received_at": now}))
+        return
+    source = info.get("source_timestamp") if isinstance(info, dict) else getattr(info, "source_timestamp", None)
+    header = int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
+    _put_latest(outbox, (name, {"format": message.format, "data": bytes(message.data),
+                                "frame_id": message.header.frame_id, "stamp_ns": source,
+                                "header_stamp_ns": header, "received_at": now}))
+
+
 def _receive(topics, domain, profile, outbox, ready, closing):
     """Child process: subscribe in Agent Core's domain and forward raw messages."""
     from common import logsafe
@@ -109,25 +126,28 @@ def _receive(topics, domain, profile, outbox, ready, closing):
     node = Node("panther_pick_place_inputs_" + uuid4().hex[:8],
                 enable_rosout=False, start_parameter_services=False)
 
-    def image(name):
-        def received(message):
-            stamp = int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
-            _put_latest(outbox, (name, {"format": message.format, "data": bytes(message.data),
-                                        "frame_id": message.header.frame_id, "stamp_ns": stamp,
-                                        "received_at": time.time()}))
-        return received
-
-    def objects(message):
-        _put_latest(outbox, ("objects", {"data": message.data, "received_at": time.time()}))
-
-    node.create_subscription(CompressedImage, topics[0], image("rgb"), qos_profile_sensor_data)
-    node.create_subscription(CompressedImage, topics[1], image("depth"), qos_profile_sensor_data)
-    node.create_subscription(String, topics[2], objects, qos_profile_sensor_data)
+    # Executor callbacks drop MessageInfo, so take messages directly (as RM75
+    # does) to keep each image's DDS source timestamp.
+    subscriptions = [(name, kind, node.create_subscription(kind, topic, lambda _message: None,
+                                                           qos_profile_sensor_data))
+                     for name, kind, topic in (("rgb", CompressedImage, topics[0]),
+                                               ("depth", CompressedImage, topics[1]),
+                                               ("objects", String, topics[2]))]
     ready.set()
     next_graph = 0.0
     try:
         while not closing.is_set():
-            rclpy.spin_once(node, timeout_sec=0.02)
+            took = False
+            for name, kind, subscription in subscriptions:
+                for _ in range(8):
+                    with subscription.handle:
+                        pair = subscription.handle.take_message(kind, False)
+                    if pair is None:
+                        break
+                    took = True
+                    _forward(outbox, name, *pair)
+            if not took:
+                closing.wait(0.01)
             if time.monotonic() >= next_graph:
                 counts = [node.count_publishers(topic) for topic in topics]
                 _put_latest(outbox, ("graph", counts))
@@ -262,9 +282,12 @@ class ObservationInputs:
             self._expire_frames(now)
             try:
                 if name in ("rgb", "depth"):
-                    stamp = value.get("stamp_ns")
+                    stamp = value.get("stamp_ns")  # DDS source timestamp: this host's wall clock
                     if type(stamp) is not int or stamp <= 0 or not -0.1 <= now - stamp / 1e9 <= MAX_FRAME_AGE:
-                        raise ValueError(f"{name} frame timestamp is stale or invalid")
+                        raise ValueError(f"{name} frame source timestamp is stale or invalid")
+                    header = value.get("header_stamp_ns")  # robot ROS timeline, for TF only
+                    if type(header) is not int or header <= 0:
+                        raise ValueError(f"{name} frame header timestamp is invalid")
                     payload = value.get("data")
                     if not isinstance(payload, (bytes, bytearray)) or not payload or len(payload) > 16 * 1024 * 1024:
                         raise ValueError(f"Invalid {name} payload size")
@@ -276,7 +299,8 @@ class ObservationInputs:
                     previous = self._buffers[name]
                     if previous and stamp <= previous[-1]["stamp_ns"]:
                         return
-                    entry = {"stamp_ns": stamp, "received_at": value.get("received_at", now),
+                    entry = {"stamp_ns": stamp, "header_stamp_ns": header,
+                             "received_at": value.get("received_at", now),
                              "data": bytes(payload), "frame_id": str(value.get("frame_id", ""))}
                 else:
                     payload = value.get("data")
@@ -456,6 +480,8 @@ class ObservationInputs:
                         "jpeg": rgb["data"], "depth_zlib": depth["data"],
                         "captured_at": rgb["stamp_ns"] / 1e9, "depth_captured_at": depth["stamp_ns"] / 1e9,
                         "rgb_stamp_ns": rgb["stamp_ns"], "depth_stamp_ns": depth["stamp_ns"],
+                        "rgb_header_stamp_ns": rgb["header_stamp_ns"],
+                        "depth_header_stamp_ns": depth["header_stamp_ns"],
                         "frame_id": geometry["frame_id"],
                         "width": geometry["width"], "height": geometry["height"],
                         "intrinsics": {"K": list(geometry["K"]), "model": "pinhole", "D": [0.0] * 5},
@@ -465,8 +491,8 @@ class ObservationInputs:
                         "objects_timestamp": objects["timestamp"],
                         "synchronization": {
                             "mode": "stationary_window",
-                            "timestamp_source": "camera_header_stamp",
-                            "capture_time_approximate": False,
+                            "timestamp_source": "dds_source_timestamp",
+                            "capture_time_approximate": True,
                             "settled_after": after,
                             "window_restarts": restarts,
                             "rgb_depth_skew_ms": abs(rgb["stamp_ns"] - depth["stamp_ns"]) / 1e6,

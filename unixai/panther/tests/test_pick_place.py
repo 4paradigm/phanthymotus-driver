@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
 from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
-from pick_place.inputs import ObservationInputs, ObservationTimeout, resolve_topics  # noqa: E402
+from pick_place.inputs import ObservationInputs, ObservationTimeout, _forward, resolve_topics  # noqa: E402
 from pick_place.kinematics import Chain, IKError, straight_path, timed, top_down_rotation  # noqa: E402
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
                               image_directions, table_point)
@@ -511,7 +511,7 @@ class PluginTests(unittest.TestCase):
         self.place = normalized(camera, [0.40, -0.05, TABLE_Z])
         depth = render(camera)
         photo = {"jpeg": b"\xff\xd8jpeg", "depth_zlib": zlib.compress(depth.tobytes()),
-                 "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1,
+                 "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1, "rgb_header_stamp_ns": 1,
                  "depth_stamp_ns": 1, "frame_id": "camera_color_optical_frame", "width": WIDTH, "height": HEIGHT,
                  "intrinsics": {"K": K.ravel().tolist(), "model": "pinhole", "D": [0.0] * 5},
                  "depth_scale_m": 0.001, "objects": [{"name": "box", "position": self.pick, "confidence": 0.9}],
@@ -866,6 +866,9 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["controllers_restored"])
 
 
+ROBOT_CLOCK_OFFSET_NS = 3600 * 1_000_000_000
+
+
 class InputTests(unittest.TestCase):
     def test_topics_must_be_this_cameras_and_vop_on_the_same_rgb(self):
         topics = [DEPTH_TOPIC, RGB_TOPIC, RGB_TOPIC + "/objects"]
@@ -890,11 +893,12 @@ class InputTests(unittest.TestCase):
             while not stop.is_set():
                 now = time.time()
                 stamp = int(now * 1e9)
+                header = stamp - ROBOT_CLOCK_OFFSET_NS  # robot ROS timeline, unrelated to wall time
                 inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
-                                       "stamp_ns": stamp, "received_at": now})
+                                       "stamp_ns": stamp, "header_stamp_ns": header, "received_at": now})
                 inputs.receive("depth", {"format": "16UC1; compressedDepth zlib", "data": depth,
                                          "frame_id": "camera_color_optical_frame", "stamp_ns": stamp + 1000,
-                                         "received_at": now})
+                                         "header_stamp_ns": header + 1000, "received_at": now})
                 inputs.receive("objects", {"data": '{"timestamp": %f, "latency_ms": 50, "count": 1, "objects": '
                                                    '[{"name": "box", "position": [0.1, 0.2], "confidence": 0.8}]}'
                                                    % time.time(), "received_at": now})
@@ -911,6 +915,9 @@ class InputTests(unittest.TestCase):
         self.assertEqual((photo["width"], photo["height"]), (WIDTH, HEIGHT))
         self.assertLessEqual(photo["synchronization"]["rgb_depth_skew_ms"], 200)
         self.assertGreater(photo["captured_at"], photo["synchronization"]["settled_after"])
+        # Freshness and pairing used the DDS source clock; the header stamp is kept for TF only.
+        self.assertEqual(photo["synchronization"]["timestamp_source"], "dds_source_timestamp")
+        self.assertAlmostEqual((photo["rgb_stamp_ns"] - photo["rgb_header_stamp_ns"]) / 1e9, 3600.0)
 
     def test_snapshot_times_out_and_says_which_pairing_failed(self):
         import cv2
@@ -924,7 +931,7 @@ class InputTests(unittest.TestCase):
             while not stop.is_set():
                 now = time.time()
                 inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
-                                       "stamp_ns": int(now * 1e9), "received_at": now})
+                                       "stamp_ns": int(now * 1e9), "header_stamp_ns": 1, "received_at": now})
                 inputs.receive("objects", {"data": '{"timestamp": %f, "latency_ms": 50, "count": 0, "objects": []}'
                                                    % time.time(), "received_at": now})
                 time.sleep(0.1)
@@ -942,6 +949,37 @@ class InputTests(unittest.TestCase):
         self.assertGreater(diagnostics["vop_results_after_settle"], 0)
         self.assertGreater(diagnostics["vop_results_unpaired"]["no_depth_within_0_2_s"], 0)
         self.assertEqual(diagnostics["window_restarts"]["scene_changed"], 0)
+
+    def test_forward_keeps_the_dds_source_and_header_stamps_apart(self):
+        import queue as queue_module
+
+        header = NS(sec=12, nanosec=345)
+        message = NS(format="jpeg", data=b"\xff\xd8", header=NS(frame_id="camera_color_optical_frame", stamp=header))
+        for info in ({"source_timestamp": 1_700_000_000_000_000_000}, NS(source_timestamp=1_700_000_000_000_000_000)):
+            outbox = queue_module.Queue(maxsize=4)
+            _forward(outbox, "rgb", message, info)
+            name, value = outbox.get_nowait()
+            self.assertEqual(name, "rgb")
+            self.assertEqual(value["stamp_ns"], 1_700_000_000_000_000_000)
+            self.assertEqual(value["header_stamp_ns"], 12_000_000_345)
+
+    def test_frames_need_a_fresh_source_stamp_whatever_the_header_says(self):
+        import cv2
+
+        inputs = ObservationInputs(lambda: None)
+        inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
+        jpeg = cv2.imencode(".jpg", np.zeros((8, 8, 3), np.uint8))[1].tobytes()
+        now = time.time()
+        fresh_header = int(now * 1e9)
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": None, "header_stamp_ns": fresh_header})
+        self.assertIn("source timestamp", inputs._errors["rgb"])
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": int((now - 5) * 1e9),
+                               "header_stamp_ns": fresh_header})
+        self.assertIn("source timestamp", inputs._errors["rgb"])
+        inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "stamp_ns": int(now * 1e9),
+                               "header_stamp_ns": fresh_header - ROBOT_CLOCK_OFFSET_NS})
+        self.assertNotIn("rgb", inputs._errors)
+        self.assertEqual(len(inputs._buffers["rgb"]), 1)
 
     def test_receive_rejects_wrong_formats(self):
         inputs = ObservationInputs(lambda: None)
