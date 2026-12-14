@@ -75,6 +75,10 @@ def main():
                 stdout, stderr = cli.communicate()
                 raise RuntimeError(f"preview_cli_exited_{cli.returncode}: {stderr}; {stdout}")
         raise RuntimeError(f"DDS preview check timed out ({label}): " + json.dumps({
+            "available_feedback": sum(1 for f in received
+                                      if f.get("visualization", {}).get("available")),
+            "engaged_feedback": sum(1 for f in received if f.get("execution", {}).get("started")),
+            "reasons": sorted({f.get("reason") for f in received}),
             "card": plugin.dispatch("info", {}), "command_subscribers": publisher.get_subscription_count(),
             "state_publishers": node.count_publishers("/teleop/state"), "received_feedback": len(received)}))
 
@@ -119,7 +123,12 @@ def main():
             raise RuntimeError("synthetic_preview_claimed_real_motion_or_measurement")
         send()
         wait_for(lambda: not plugin.session.info()["preview_engaged"])
-        wait_for(lambda: plugin.session.info()["reason"] == "input_stale")
+        # A paused input now drops the target and keeps the session; it must not
+        # surface an error reason the headset would paint as a failure.
+        wait_for(lambda: plugin.session.info()["preview"] is None)
+        reason = plugin.session.info()["reason"]
+        if reason and ("error" in reason or reason.endswith("_failed")):
+            raise RuntimeError("paused_input_surfaced_an_error:" + reason)
         if plugin.dispatch("stop", {})["state"] != "idle":
             raise RuntimeError("stop_failed")
         result = plugin.dispatch("start", {"input_topic": "/teleop/command"})
