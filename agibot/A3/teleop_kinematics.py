@@ -1,194 +1,241 @@
-"""用 A3 Ultra 的 URDF 将手柄位姿变化转换为双臂关节目标。"""
+"""Offline A3 Ultra palm FK/IK in pelvis_link coordinates, metres and xyzw.
 
+Reuse the repository's Pinocchio CLIK rather than copy G1's ten-joint NLP.
+No ROS, hardware publishers, collision checks or execution authorization.
+Palm frames are model references, not field-validated tool centre points.
+"""
 from __future__ import annotations
 
-import math
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+import hashlib
+import math
+from pathlib import Path
+import threading
+import xml.etree.ElementTree as ET
 
-import numpy as np
-
-from common.control.rotation import angle_between
-from teleop_trajectory import MAX_JOINT_EXCURSION, TargetLimit, beyond_limit
-
-
-TORSO_LINK = "torso_Link"
-POSITION_SCALE = 0.5
-MAX_TRANSLATION_M = 0.12
-MAX_ROTATION_RAD = 0.35
-POSITION_RESIDUAL_M = 0.004
-ROTATION_RESIDUAL_RAD = 0.025
+from .teleop_local_ik import LocalArmChain
+from common.control.rotation import angle_between, slerp_limit
 
 
-def _skew(axis):
-    x, y, z = axis
-    return np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+MODEL = Path(__file__).resolve().parent / "resource" / "a3_ultra_t3d0_arms.urdf"
+MODEL_SHA256 = "f487dff52faf527bf2d0a926a7e1b3d2779777be810678c846daee5a8707261e"
+SOURCE_MODEL_SHA256 = "051ac9ffc2fb6c66197fe0c220e474ec73bb5d889e085eba453965c395b8a99d"
+TIP_FRAMES = ("left_palm_Link", "right_palm_Link")
+ARM_SUFFIXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
+                "wrist_roll", "wrist_pitch", "wrist_yaw")
+JOINT_NAMES = tuple(f"{side}_{name}_joint" for side in ("left", "right") for name in ARM_SUFFIXES)
+WAIST_NAMES = ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint")
+# High-level v3.3 interface position limits, not URDF motor velocity limits.
+POSITION_LIMITS = ((-2.87979, 2.87979), (-.08727, 2.61799), (-2.79253, 2.79253),
+                   (-.95993, 1.74533), (-2.79253, 2.79253), (-1.62316, 1.62316),
+                   (-1.62316, 1.62316), (-2.87979, 2.87979), (-2.61799, .08727),
+                   (-2.79253, 2.79253), (-.95993, 1.74533), (-2.79253, 2.79253),
+                   (-1.62316, 1.62316), (-1.62316, 1.62316))
 
 
-def _rotation(axis, angle):
-    cross = _skew(axis)
-    return np.eye(3) + math.sin(angle) * cross + (1 - math.cos(angle)) * (cross @ cross)
-
-
-def _quaternion_rotation(quaternion):
-    normalized = np.asarray(quaternion, dtype=float)
-    normalized /= np.linalg.norm(normalized)
-    x, y, z, w = normalized
-    return np.array([
-        [1 - 2 * (y*y + z*z), 2 * (x*y - z*w), 2 * (x*z + y*w)],
-        [2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w)],
-        [2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y)],
-    ])
-
-
-def _rotation_error(target, current):
-    delta = target @ current.T
-    skew = np.array([delta[2, 1] - delta[1, 2], delta[0, 2] - delta[2, 0],
-                     delta[1, 0] - delta[0, 1]]) / 2
-    cosine = float(np.clip((np.trace(delta) - 1) / 2, -1, 1))
-    sine = np.linalg.norm(skew)
-    if cosine < 0 and sine < 1e-6:
-        raise ValueError("orientation_outside_local_ik")
-    return skew if sine < 1e-6 else skew * (math.atan2(sine, cosine) / sine)
-
-
-def _triple(element, attribute):
-    value = "0 0 0" if element is None else element.get(attribute, "0 0 0")
-    return np.array([float(component) for component in value.split()])
+def finite_vector(value, count, name):
+    if not isinstance(value, (list, tuple)) or len(value) != count:
+        raise ValueError("invalid_" + name)
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
+        raise ValueError("invalid_" + name)
+    return tuple(float(v) for v in value)
 
 
 @dataclass(frozen=True)
-class _Joint:
-    offset: np.ndarray
-    rotation: np.ndarray
-    axis: np.ndarray
-    skew: np.ndarray
-    skew_squared: np.ndarray
+class IKResult:
+    accepted: bool
+    reason: str
+    joints: tuple | None
+    position_errors_m: tuple
+    orientation_errors_rad: tuple
+    iterations: tuple
+    diagnostics: dict | None = None
 
 
-class ArmChain:
-    """从躯干到腕部建链，避免用猜测的腰部角度参与求解。"""
+class A3Kinematics:
+    """Strict 14-joint adapter. Callers supply all three waist angles explicitly.
 
-    def __init__(self, joints, names, limits):
-        chain = []
-        lower, upper = [], []
-        parent = TORSO_LINK
-        for name in names:
+    IK uses a local seed and rejects large branch changes. The seed-distance
+    bound is not a velocity limit; a future executor must enforce time limits.
+    """
+
+    def __init__(self, *, max_seed_delta=.35):
+        if type(max_seed_delta) not in (int, float) or not 0 < max_seed_delta <= .5:
+            raise ValueError("invalid_max_seed_delta")
+        self.max_seed_delta = float(max_seed_delta)
+        self.lock = threading.RLock()
+        raw = MODEL.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
+            raise ValueError("a3_model_hash_mismatch")
+        root = ET.fromstring(raw)
+        joints = {joint.attrib["name"]: joint for joint in root.findall("joint")}
+        if root.attrib.get("name") != "A3_ULTRA_T3D0":
+            raise ValueError("a3_model_variant_mismatch")
+        self.limits = []
+        for name, (lower, upper) in zip(JOINT_NAMES, POSITION_LIMITS):
             joint = joints[name]
-            if joint.get("type") != "revolute" or joint.find("parent").get("link") != parent:
-                raise ValueError(f"URDF 关节链不匹配：{name}")
-            parent = joint.find("child").get("link")
-            origin = joint.find("origin")
-            roll, pitch, yaw = _triple(origin, "rpy")
-            rotation = (_rotation((0, 0, 1), yaw) @ _rotation((0, 1, 0), pitch)
-                        @ _rotation((1, 0, 0), roll))
-            axis = _triple(joint.find("axis"), "xyz")
-            axis_length = np.linalg.norm(axis)
-            if not math.isfinite(axis_length) or axis_length < 1e-6:
-                raise ValueError(f"URDF 关节轴无效：{name}")
-            # 关节轴固定，在加载模型时预计算罗德里格斯公式的常量项。
-            axis = axis / axis_length
-            skew = _skew(axis)
-            chain.append(_Joint(_triple(origin, "xyz"), rotation, axis, skew, skew @ skew))
-            model_limit = joint.find("limit")
-            low, high = limits[name]
-            lower.append(max(low, float(model_limit.get("lower"))))
-            upper.append(min(high, float(model_limit.get("upper"))))
-        self._chain = tuple(chain)
-        self._identity = np.eye(3)
-        self._damping = 0.01**2 * np.eye(6)
-        self.lower = np.array(lower)
-        self.upper = np.array(upper)
-        if np.any(self.lower >= self.upper):
-            raise ValueError("URDF 和接口的关节限位不相容")
+            if joint.attrib["type"] != "revolute":
+                raise ValueError("a3_joint_type_mismatch")
+            limit = joint.find("limit")
+            self.limits.append((max(lower, float(limit.attrib["lower"])),
+                                min(upper, float(limit.attrib["upper"]))))
+        self.waist_limits = {
+            name: (float(joints[name].find("limit").attrib["lower"]),
+                   float(joints[name].find("limit").attrib["upper"])) for name in WAIST_NAMES}
+        parents = {j.find("child").get("link"): j for j in joints.values()}
+        self.reach = []
+        for side in ("left", "right"):
+            link, length = f"{side}_palm_Link", 0.
+            while True:
+                joint = parents[link]
+                if joint.get("name") == f"{side}_shoulder_pitch_joint":
+                    break
+                origin = joint.find("origin")
+                xyz = [float(v) for v in origin.get("xyz", "0 0 0").split()] if origin is not None else [0.]*3
+                length += math.sqrt(sum(v*v for v in xyz))
+                link = joint.find("parent").get("link")
+            self.reach.append(length)
+        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=TIP_FRAMES[index],
+                                   joint_names=JOINT_NAMES[index*7:(index+1)*7])
+                            for index, side in enumerate(("left", "right")))
 
-    def _forward(self, angles):
-        position = np.zeros(3)
-        rotation = self._identity
-        origins, axes = [], []
-        for joint, angle in zip(self._chain, angles):
-            position = position + rotation @ joint.offset
-            rotation = rotation @ joint.rotation
-            origins.append(position)
-            axes.append(rotation @ joint.axis)
-            rotation = rotation @ (self._identity + math.sin(angle) * joint.skew
-                                   + (1 - math.cos(angle)) * joint.skew_squared)
-        return position, rotation, np.asarray(origins), np.asarray(axes)
+    def descriptor(self):
+        return {"model_sha256": MODEL_SHA256, "source_model_sha256": SOURCE_MODEL_SHA256,
+                "variant": "A3_ULTRA_T3D0", "base_frame": "pelvis_link",
+                "tip_frames": list(TIP_FRAMES),
+                "joint_names": list(JOINT_NAMES), "units": {"position": "m", "angle": "rad"},
+                "quaternion_order": "xyzw", "offline_only": True, "tcp_verified": False,
+                "collision_checked": False, "solver": "pinocchio_bounded_clik"}
 
-    def forward(self, angles):
-        position, rotation, _, _ = self._forward(angles)
-        return position, rotation
+    def _joints(self, values):
+        values = finite_vector(values, 14, "arm_joints")
+        if any(not lo <= q <= hi for q, (lo, hi) in zip(values, self.limits)):
+            raise ValueError("arm_joint_limit")
+        return values
 
-    def checked_angles(self, values):
-        angles = np.asarray(values, dtype=float)
-        if (angles.shape != self.lower.shape or not np.all(np.isfinite(angles))
-                or np.any(angles < self.lower) or np.any(angles > self.upper)):
-            raise ValueError("joint_feedback_out_of_limits")
-        return angles
-
-    def inverse(self, target, seed, origin=None):
-        angles = self.checked_angles(seed)
-        if origin is not None:
-            origin = self.checked_angles(origin)
-        lower, upper = self.lower, self.upper
-        limit = None
-        for iteration in range(13):
-            position, rotation, origins, axes = self._forward(angles)
-            translation = target[0] - position
-            orientation = _rotation_error(target[1], rotation)
-            if (np.linalg.norm(translation) <= POSITION_RESIDUAL_M
-                    and np.linalg.norm(orientation) <= ROTATION_RESIDUAL_RAD):
-                # 只有硬限位内已收敛的解能证明请求越界。投影后的解仍须在原迭代预算内
-                # 同时满足位置和姿态残差，不能直接把裁剪后的角度交给控制器。
-                if origin is not None and limit is None:
-                    offsets = np.abs(angles - origin)
-                    index = int(np.argmax(offsets))
-                    excursion = float(offsets[index])
-                    if beyond_limit(excursion, MAX_JOINT_EXCURSION):
-                        limit = TargetLimit("joint_excursion_exceeded", joint_index=index,
-                                            excursion_rad=excursion, max_excursion_rad=MAX_JOINT_EXCURSION)
-                        lower = np.maximum(self.lower, origin - MAX_JOINT_EXCURSION)
-                        upper = np.minimum(self.upper, origin + MAX_JOINT_EXCURSION)
-                        angles = np.clip(angles, lower, upper)
-                        continue
-                return tuple(float(angle) for angle in angles)
-            if iteration == 12:
-                break
-            jacobian = np.vstack((np.cross(axes, position - origins).T, axes.T))
-            error = np.concatenate((translation, orientation))
-            try:
-                update = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + self._damping, error)
-            except np.linalg.LinAlgError as exc:
-                raise ValueError("arm_ik_singular") from exc
-            angles = np.clip(angles + np.clip(update, -0.08, 0.08), lower, upper)
-        if limit is not None:
-            raise limit
-        raise ValueError("arm_ik_unreachable")
-
-
-class DualArmKinematics:
-    def __init__(self, urdf_path, arm_joints, joint_limits):
-        root = ET.parse(urdf_path).getroot()
-        joints = {joint.get("name"): joint for joint in root.findall("joint")}
-        self.chains = {side: ArmChain(joints, names, joint_limits)
-                       for side, names in arm_joints.items()}
+    def _waist(self, values):
+        if not isinstance(values, dict) or set(values) != set(WAIST_NAMES):
+            raise ValueError("complete_waist_state_required")
+        result = dict(zip(WAIST_NAMES, finite_vector([values[k] for k in WAIST_NAMES], 3, "waist")))
+        if any(not self.waist_limits[name][0] <= q <= self.waist_limits[name][1]
+               for name, q in result.items()):
+            raise ValueError("waist_joint_limit")
+        return result
 
     @staticmethod
-    def alignment(head_orientation):
-        forward = _quaternion_rotation(head_orientation)[:, 0]
-        if math.hypot(float(forward[0]), float(forward[1])) < 0.25:
-            raise ValueError("head_forward_unavailable")
-        return _rotation((0, 0, 1), -math.atan2(forward[1], forward[0]))
+    def _pose(value):
+        value = finite_vector(value, 7, "target_pose")
+        if abs(sum(v*v for v in value[3:]) - 1.) > .002:
+            raise ValueError("invalid_target_quaternion")
+        return value
 
-    @staticmethod
-    def target(robot_origin, controller_delta, alignment):
-        translation = alignment @ np.asarray(controller_delta.position) * POSITION_SCALE
-        distance = float(np.linalg.norm(translation))
-        if not math.isfinite(distance) or not all(map(math.isfinite, controller_delta.orientation)):
-            raise ValueError("arm_target_unavailable")
-        angle = angle_between(controller_delta.orientation, (0., 0., 0., 1.))
-        if beyond_limit(distance, MAX_TRANSLATION_M) or beyond_limit(angle, MAX_ROTATION_RAD):
-            raise TargetLimit("teleop_workspace_exceeded", translation_m=distance, rotation_rad=angle,
-                              max_translation_m=MAX_TRANSLATION_M, max_rotation_rad=MAX_ROTATION_RAD)
-        rotation = alignment @ _quaternion_rotation(controller_delta.orientation) @ alignment.T
-        return robot_origin[0] + translation, rotation @ robot_origin[1]
+    def forward(self, joints, *, waist):
+        q, waist = self._joints(joints), self._waist(waist)
+        with self.lock:
+            return tuple(chain.forward(q[index*7:(index+1)*7], extra=waist)
+                         for index, chain in enumerate(self.chains))
+
+    def solve(self, targets, seed, *, waist):
+        q, waist = self._joints(seed), self._waist(waist)
+        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
+            raise ValueError("dual_arm_targets_required")
+        targets = tuple(self._pose(pose) for pose in targets)
+        values, positions, rotations, iterations = [], [], [], []
+        with self.lock:
+            for index, chain in enumerate(self.chains):
+                limits = self.limits[index*7:(index+1)*7]
+                solution, position, rotation, count = chain.solve_bounded(
+                    targets[index], q[index*7:(index+1)*7], extra=waist,
+                    lower=[pair[0] for pair in limits], upper=[pair[1] for pair in limits],
+                    seed_radius=self.max_seed_delta)
+                values.extend(solution)
+                positions.append(position)
+                rotations.append(rotation)
+                iterations.append(count)
+        reason = "accepted"
+        if not all(math.isfinite(v) for v in (*values, *positions, *rotations)):
+            reason = "nonfinite_solution"
+        elif any(p >= 1e-3 for p in positions) or any(r >= 1e-3 for r in rotations):
+            reason = "target_unreachable_or_not_converged"
+        elif any(not lo <= value <= hi for value, (lo, hi) in zip(values, self.limits)):
+            reason = "solution_joint_limit"
+        elif max(abs(value - initial) for value, initial in zip(values, q)) > self.max_seed_delta:
+            reason = "solution_branch_change"
+        accepted = reason == "accepted"
+        diagnostics = None
+        if all(math.isfinite(v) for v in (*values, *q)):
+            changes = [abs(value-initial) for value, initial in zip(values, q)]
+            largest = max(range(14), key=changes.__getitem__)
+            diagnostics = {"max_seed_delta_rad": changes[largest],
+                           "max_seed_delta_joint": JOINT_NAMES[largest],
+                           "seed_delta_limit_rad": self.max_seed_delta,
+                           "seed_q": list(q), "candidate_q": list(values)}
+        return IKResult(accepted, reason, tuple(values) if accepted else None,
+                        tuple(positions), tuple(rotations), tuple(iterations), diagnostics)
+
+    def solve_reference(self, targets, seed, *, waist,
+                        translation_step_limit_m=.002, rotation_step_limit_rad=.02):
+        """Generate a bounded feasible reference, never claim the full goal reached.
+
+        Like G1's requested-vs-executable target distinction, the full operator
+        goal is retained in diagnostics. Unlike its five-DOF weighted NLP, A3
+        uses geometric continuation from the provided seed FK with unchanged
+        strict IK residual gates.
+        """
+        if (type(translation_step_limit_m) not in (int, float)
+                or not 0 < translation_step_limit_m <= .1
+                or type(rotation_step_limit_rad) not in (int, float)
+                or not 0 < rotation_step_limit_rad <= .5):
+            raise ValueError("invalid_reference_step_limit")
+        q, waist = self._joints(seed), self._waist(waist)
+        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
+            raise ValueError("dual_arm_targets_required")
+        requested = tuple(self._pose(p) for p in targets)
+        measured = self.forward(q, waist=waist)
+        # Necessary geometric reach bound, independent of IK convergence. Do not
+        # turn a wildly unreachable input into an accepted tiny movement.
+        with self.lock:
+            for index, chain in enumerate(self.chains):
+                config = chain._configuration(q[index*7:(index+1)*7], waist)
+                chain._pin.forwardKinematics(chain._model, chain._data, config)
+                shoulder = chain._model.getJointId(f'{("left", "right")[index]}_shoulder_pitch_joint')
+                origin = chain._data.oMi[shoulder].translation
+                distance = math.sqrt(sum((a-float(b))**2 for a, b in zip(requested[index][:3], origin)))
+                if distance > self.reach[index]+1e-9:
+                    return self.solve(requested, q, waist=waist)
+        fraction = 1.
+        for start, goal in zip(measured, requested):
+            distance = math.sqrt(sum((a-b)**2 for a, b in zip(start[:3], goal[:3])))
+            angle = angle_between(start[3:], goal[3:])
+            if distance > 0:
+                fraction = min(fraction, translation_step_limit_m/distance)
+            if angle > 0:
+                fraction = min(fraction, rotation_step_limit_rad/angle)
+        # Common fraction preserves the coupled dual-arm goal direction.
+        for reduction in (1., .5, .25):
+            part = fraction*reduction
+            references = []
+            for start, goal in zip(measured, requested):
+                angle = angle_between(start[3:], goal[3:])
+                orientation = goal[3:] if part >= 1. or angle < 1e-12 else slerp_limit(
+                    start[3:], goal[3:], angle*part)[0]
+                references.append(tuple(a+part*(b-a) for a, b in zip(start[:3], goal[:3]))+tuple(orientation))
+            result = self.solve(references, q, waist=waist)
+            diagnostic = dict(result.diagnostics or {})
+            diagnostic["reference"] = {"fraction": part, "requested_targets": requested,
+                "reference_targets": references, "requested_goal_reached": False,
+                "translation_step_limit_m": float(translation_step_limit_m),
+                "rotation_step_limit_rad": float(rotation_step_limit_rad)}
+            if result.accepted:
+                achieved = self.forward(result.joints, waist=waist)
+                position_errors = [math.sqrt(sum((a-b)**2 for a, b in zip(p[:3], t[:3])))
+                                   for p, t in zip(achieved, requested)]
+                rotation_errors = [angle_between(p[3:], t[3:]) for p, t in zip(achieved, requested)]
+                diagnostic["reference"].update(requested_position_errors_m=position_errors,
+                    requested_orientation_errors_rad=rotation_errors,
+                    requested_goal_reached=(max(position_errors) < .001 and max(rotation_errors) < .001))
+            result = IKResult(result.accepted, result.reason, result.joints, result.position_errors_m,
+                              result.orientation_errors_rad, result.iterations, diagnostic)
+            if result.accepted:
+                return result
+        return result

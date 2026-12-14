@@ -6,9 +6,6 @@ import os
 import queue
 import threading
 
-from common import logsafe
-from common.teleop_contract import STATE_TOPIC
-
 
 def _type_name(msg_type):
     package = msg_type.__module__.split(".")[0]
@@ -239,7 +236,11 @@ class _BridgeSubscription:
 
 
 def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
-    logsafe.install(check_fd=False)
+    try:
+        from common import logsafe
+        logsafe.install()
+    except ImportError:
+        pass
     # This worker publishes/subscribes on Agent Core's local domain. The
     # parent driver needs the robot Discovery Server, but this child must use
     # the loopback profile's default discovery to find Agent Core.
@@ -286,7 +287,11 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
 
 
 def _run(messages, profile, domain, lane):
-    logsafe.install(check_fd=False)
+    try:
+        from common import logsafe
+        logsafe.install()
+    except ImportError:
+        pass
     # Do not inherit the robot-domain Discovery Server into domain 42.
     os.environ.pop("ROS_DISCOVERY_SERVER", None)
     os.environ.pop("ROS_SUPER_CLIENT", None)
@@ -317,8 +322,6 @@ def _run(messages, profile, domain, lane):
     # Sensor consumers request BEST_EFFORT. Publishing BEST_EFFORT avoids a
     # reliable writer retaining large camera/point-cloud samples indefinitely.
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-    # 头显对 /teleop/state 使用 RELIABLE；只对这个小消息话题调整可靠性。
-    pico_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
     try:
         while rclpy.ok():
             try:
@@ -344,7 +347,7 @@ def _run(messages, profile, domain, lane):
                 continue
             pub = pubs.get(topic)
             if pub is None:
-                pub = node.create_publisher(msg_type, topic, pico_qos if topic == STATE_TOPIC else qos)
+                pub = node.create_publisher(msg_type, topic, qos)
                 pubs[topic] = pub
                 print(f"[dds-bridge] publisher created topic={topic} type={type_name}", flush=True)
             pub.publish(msg)

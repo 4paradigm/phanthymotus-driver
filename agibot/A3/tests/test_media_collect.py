@@ -8,7 +8,6 @@ spool limits, and frame ordering.
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -194,26 +193,17 @@ class TestFrameOrdering:
 
 
 class TestCompletion:
-    def test_collect_uses_the_real_input_buffer(self, tmp_path, monkeypatch):
-        from agibot.A3 import av_recording
-
-        # Keep real 32 ms pacing but give producer and reader the same stable ROS clock.
-        # A VM wall-clock adjustment must not turn this success case into TestFrameOrdering.
-        epoch_ns = time.time_ns() - time.monotonic_ns()
-
-        def ros_now_ns():
-            return epoch_ns + time.monotonic_ns()
-
-        monkeypatch.setattr(av_recording, "time", SimpleNamespace(
-            monotonic=time.monotonic, time_ns=ros_now_ns))
+    def test_collect_uses_the_real_input_buffer(self, tmp_path):
+        # Real InputBuffer pacing: wall-clock stamps, 32 ms audio chunks.
+        from agibot.A3.av_recording import InputBuffer
         pcm32 = b"\x00\x01" * 512  # 32 ms at 16 kHz, like the A3 media node
-        buf = av_recording.InputBuffer()
+        buf = InputBuffer()
         stop = threading.Event()
 
         def feed():
             next_t = time.monotonic()
             while not stop.is_set():
-                now = ros_now_ns()
+                now = time.time_ns()
                 buf.put("video", now, JPEG)
                 buf.put("audio", now, pcm32)
                 next_t += 0.032

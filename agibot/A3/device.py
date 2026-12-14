@@ -197,9 +197,6 @@ def _check_joint_limits(joints: dict, limits: dict):
         _clamp(value, low, high, name)
 ARM_COMMAND_RATE_HZ = 100.0          # docs: 100 Hz, gap <= 30 ms
 ARM_MAX_VELOCITY = 4.0               # docs: joint velocity must be <= 4 rad/s
-ARM_COMMAND_TOPIC = "/motion/control/arm_joint_command"
-TELEOP_ARM_FEEDBACK_MAX_NS = 150_000_000
-TELEOP_ESTOP_FEEDBACK_MAX_NS = 500_000_000
 
 # Waist (docs §7.1.7): pitch/yaw in rad, height in m.
 WAIST_LIMITS = {
@@ -501,7 +498,7 @@ def _require(condition: bool, message: str):
 
 def _clamp(value: float, low: float, high: float, label: str) -> float:
     value = float(value)
-    if not math.isfinite(value) or value < low or value > high:
+    if value < low or value > high:
         raise ValueError(f"{label}={value} 超出范围 [{low}, {high}]")
     return value
 
@@ -570,53 +567,6 @@ def _fill_protobuf(message, payload):
                 setattr(message, key, value)
             except (AttributeError, TypeError):
                 pass
-
-
-class _SystemFeedbackExecutor:
-    """由 A3 驱动管理急停和电池订阅的生命周期。"""
-
-    def __init__(self, nodes, node):
-        self.nodes = nodes
-        self.node = node
-        self._executor = None
-        self._worker = None
-
-    def get_tools(self):
-        return []
-
-    def start(self):
-        if self.node is None or self._executor is not None:
-            return
-        from rclpy.executors import SingleThreadedExecutor
-
-        executor = SingleThreadedExecutor(context=self.node.context)
-        executor.add_node(self.node)
-        worker = threading.Thread(target=self._spin, args=(executor,),
-                                  name="a3-system-feedback", daemon=True)
-        try:
-            worker.start()
-        except RuntimeError:
-            executor.shutdown()
-            raise
-        self._executor, self._worker = executor, worker
-
-    def _spin(self, executor):
-        try:
-            executor.spin()
-        except Exception as error:
-            print(f"[state] 急停和电池反馈执行器退出：{error}", flush=True)
-        finally:
-            with self.nodes._teleop_emergency_lock:
-                self.nodes._teleop_emergency = None
-
-    def stop(self):
-        if self.node is None:
-            return
-        if self._executor is not None:
-            self._executor.shutdown()
-            self._worker.join()
-        self.node.destroy_node()
-        self.node = self._executor = self._worker = None
 
 
 class A3Nodes:
@@ -773,11 +723,6 @@ class A3Nodes:
         self.streams = {}
         self._joint_cache = {}
         self._joint_cache_lock = threading.RLock()
-        self._arm_received_at = None
-        self._teleop_emergency_lock = threading.Lock()
-        self._teleop_emergency = None
-        teleop_enabled = bool(config.get("plugins", {}).get("teleop_control", {}).get("enabled"))
-        self._arm_command_lock = threading.Lock() if teleop_enabled else None
         # Joint feedback can be high-rate. Give it a separate mutually
         # exclusive group so it cannot serialize IMU/BMS/estop callbacks on
         # the robot executor's default group.
@@ -860,7 +805,7 @@ class A3Nodes:
                     print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
 
         def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
-                   re_encode=None, *, node=None):
+                   re_encode=None):
             core_topic = _core_topic(namespace, key)
             as_json = fmt == "data/json"
             if key == "lidar_cloud":
@@ -876,7 +821,6 @@ class A3Nodes:
                 self._json_stream_pubs[key] = pub
 
             def callback(msg):
-                joint_sample = None
                 if (re_encode is not None or key in ("lidar_cloud", "mic", "ext_mic")
                         or (self._jazzy_relay and key.startswith("camera_"))):
                     count = self._media_received.get(key, 0) + 1
@@ -885,14 +829,9 @@ class A3Nodes:
                     if count == 1 or count % interval == 0:
                         print(f"[media] received={count} key={key} topic={robot_topic}", flush=True)
                 if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
-                    received_at = time.monotonic_ns() if key == "arm_state" else None
-                    joint_sample = jsonable(msg)
                     with self._joint_cache_lock:
-                        self._joint_cache[key] = joint_sample
-                        if received_at is not None:
-                            self._arm_received_at = received_at
-                    # 控臂读取只等待缓存更新。全身可视化编码和发布在锁外进行。
-                    self._publish_joint_streams()
+                        self._joint_cache[key] = jsonable(msg)
+                        self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
                     # The IMU quaternion is the root orientation in the
@@ -951,10 +890,7 @@ class A3Nodes:
                     return
                 if as_json:
                     try:
-                        if json_filter:
-                            value = json_filter(msg)
-                        else:
-                            value = joint_sample if joint_sample is not None else jsonable(msg)
+                        value = json_filter(msg) if json_filter else jsonable(msg)
                     except Exception as exc:
                         count = self._stream_errors.get(key, 0) + 1
                         self._stream_errors[key] = count
@@ -978,12 +914,7 @@ class A3Nodes:
                     re_encode is not None or key == "lidar_cloud" or is_relay_camera
                 ) else None
             kwargs = {"callback_group": callback_group} if callback_group is not None else {}
-            subscription_node = node
-            if subscription_node is None:
-                # 关节反馈有独立的回调组，仍由机器人执行器调度。相机中继
-                # 切换订阅或媒体执行器异常时，不能连带中断控臂反馈。
-                use_media = callback_group is self._media_callback_group and self.media_robot is not None
-                subscription_node = self.media_robot if use_media else self.robot
+            subscription_node = self.media_robot if (callback_group is not None and self.media_robot is not None) else self.robot
             if self._jazzy_relay and key == "lidar_cloud":
                 msg_type = UInt8MultiArray
                 robot_topic = _core_topic(namespace, "lidar_cloud")
@@ -1092,20 +1023,17 @@ class A3Nodes:
                 self._pb["processed_audio"] = agent_data_pb2.ProcessedAudioOutput
             except (ImportError, AttributeError):
                 pass
-        self._system_feedback = None
         wrapper_type = self._probe_wrapper_type() if self._pb is not None else None
         if self._pb is not None and wrapper_type is not None:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
             estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
-            # 实机上 IMU 等回调仍在更新时，共用执行器的急停和电池订阅可能长期没有回调。
-            # 独立节点使用同一机器人 ROS 域和 BEST_EFFORT，隔离回调调度。
-            state_node = Node("agibot_a3_system_feedback", context=ros2.ctx_robot,
-                              enable_rosout=False, start_parameter_services=False)
+            # BMS/emergency writers on the robot use the sensor-data
+            # (BEST_EFFORT) profile.  Do not force RELIABLE here: DDS treats
+            # that as incompatible and the state stream then stays empty.
             mirror("battery", wrapper_type, bms_topic, "data/json",
-                   json_filter=self._decode_bms, node=state_node)
+                   json_filter=self._decode_bms)
             mirror("estop", wrapper_type, estop_topic, "data/json",
-                   json_filter=self._decode_emergency, node=state_node)
-            self._system_feedback = _SystemFeedbackExecutor(self, state_node)
+                   json_filter=self._decode_emergency)
             mirror("skill_status", wrapper_type, "/skill/pilot/skill_status",
                    "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
@@ -1161,17 +1089,7 @@ class A3Nodes:
             self.face_play_pub = None
             print("[warn] ros2_plugin_proto not importable — loco/waist_control/face_play "
                   "command publishers withheld (install the AimDK dev-kit prebuilt)")
-        arm_qos = 10
-        if teleop_enabled:
-            from rclpy.duration import Duration
-
-            # 连续控臂只保留最新目标，避免接收端在恢复后执行积压的旧命令。
-            arm_qos = QoSProfile(depth=1, lifespan=Duration(nanoseconds=30_000_000))
-            # Discovery Server 可能只向客户端通报与本机订阅匹配的发布者。
-            # 只观察命令主题的端点，让独占检查能看见其他写入端。
-            observer_qos = QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT)
-            self.robot.create_subscription(JointState, ARM_COMMAND_TOPIC, lambda _msg: None, observer_qos)
-        self.arm_command_pub = self.robot.create_publisher(JointState, ARM_COMMAND_TOPIC, arm_qos)
+        self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
         self.hand_command_pub = self.robot.create_publisher(JointState, "/motion/control/hand_joint_command", 10)
 
@@ -1586,8 +1504,6 @@ class A3Nodes:
             try:
                 executor.spin_once(timeout_sec=0.05)
             except Exception as exc:
-                if not ok():
-                    break
                 # A take on a subscription destroyed after dispatch; harmless.
                 if type(exc).__name__ != "InvalidHandle":
                     raise
@@ -1703,8 +1619,8 @@ class A3Nodes:
             step = int(step_value) if isinstance(step_value, (int, float)) else width * 2
             if step < width * 2 or raw.size < step * height:
                 raise ValueError(f"invalid depth layout step={step} width={width} height={height} bytes={raw.size}")
-            rows = raw[:step * height].reshape(height, step)[:, :width * 2]
-            depth = np.ascontiguousarray(rows).view(np.uint16).reshape(height, width)
+            depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
+            depth = depth.view(np.uint16).reshape(height, width)
             # image/depth-zlib carries no shape: the consumer assumes 640x480.
             depth = np.ascontiguousarray(a3_cameras.depth_to_contract(depth))
             out = self._CompressedImage()
@@ -1787,19 +1703,10 @@ class A3Nodes:
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
-        AimDK v3.3 §7.1.5 recommends 100 Hz for arm commands (<=30 ms gap).
-        Velocity/effort are zero. A single dispatch call therefore repeats
+        Dev guide §7.3: joint commands must stream at 100 Hz (<=30 ms gap);
+        velocity/effort must be zero. A single dispatch call therefore repeats
         the same frame for the requested hold window on a background thread.
         """
-        release = None
-        if pub_attr == "arm_command_pub" and self._arm_command_lock is not None:
-            if not self._arm_command_lock.acquire(blocking=False):
-                raise RuntimeError("双臂已有遥操会话或关节命令正在执行")
-            release = self._arm_command_lock.release
-        self._publish_joint_command(pub_attr, positions, duration_ms, frame_id, release)
-
-    def _publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id="", release=None, *,
-                               before_publish=None):
         publisher = getattr(self, pub_attr)
         JointState = self._JointState
 
@@ -1819,120 +1726,31 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
-        def hold(total):
-            try:
+        if pub_attr == "arm_command_pub":
+            from agibot.A3.teleop_output import JointRepeatChannel
+            # Serialise channel creation without taking the general node lock
+            # across publish/join. The path is shared with the future PICO sink.
+            with self.lock:
+                if not hasattr(self, "_arm_repeat_channel"):
+                    path = self.config.get("arm_output_lock", "/tmp/motus-a3-arm-output.lock")
+                    self._arm_repeat_channel = JointRepeatChannel(path)
+                channel = self._arm_repeat_channel
+            channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
+            return
+        publisher.publish(frame())
+        if duration_ms:
+            total = max(int(duration_ms), 0)
+
+            def hold():
                 deadline = time.monotonic() + total / 1000.0
                 while time.monotonic() < deadline:
                     time.sleep(0.01)
-                    publisher.publish(frame())
-            except Exception:
-                pass
-            finally:
-                if release is not None:
-                    release()
+                    try:
+                        publisher.publish(frame())
+                    except Exception:
+                        break
 
-        started = False
-        try:
-            message = frame()
-            if before_publish is not None:
-                before_publish()
-            publisher.publish(message)
-            if duration_ms:
-                total = max(int(duration_ms), 0)
-                threading.Thread(target=hold, args=(total,), daemon=True).start()
-                started = True
-        finally:
-            if release is not None and not started:
-                release()
-
-    def claim_teleop_arms(self):
-        if self._arm_command_lock is None:
-            raise RuntimeError("双臂实时遥操未启用")
-        if not self._arm_command_lock.acquire(blocking=False):
-            raise RuntimeError("双臂已有遥操会话或关节命令正在执行")
-
-    def release_teleop_arms(self):
-        self._arm_command_lock.release()
-
-    def teleop_guard(self, *, diagnostics=None):
-        info = _mc_info(self.rpc, timeout=0.08)
-        if info["action"] != "MOTION" or info["status"] != "RUNNING":
-            return "robot_not_in_motion"
-        local_endpoint = self.robot.get_name(), self.robot.get_namespace()
-        publishers = self.robot.get_publishers_info_by_topic(ARM_COMMAND_TOPIC)
-        if (len(publishers) != 1
-                or (publishers[0].node_name, publishers[0].node_namespace) != local_endpoint):
-            if diagnostics is not None:
-                # 保留同名端点和未解析的端点，不能凭节点名推断服务归属或排除冲突。
-                names = sorted(f"{item.node_namespace.rstrip('/')}/{item.node_name}" for item in publishers)
-                diagnostics["arm_command_publishers"] = names
-                if not names:
-                    hint = "尚未发现本机双臂指令发布者，请检查驱动和 DDS 发现状态。"
-                else:
-                    hint = (f"双臂指令通道未独占，检测到 {len(names)} 个发布者（{'、'.join(names)}）。"
-                            "请松开双握把，核对重复驱动和原厂服务，待现场释放通道后重新确认。")
-                diagnostics["interlock_hint"] = hint
-            return "arm_command_channel_not_exclusive"
-        subscribers = self.robot.get_subscriptions_info_by_topic(ARM_COMMAND_TOPIC)
-        if (self.arm_command_pub.get_subscription_count() <= 1
-                or not any((item.node_name, item.node_namespace) != local_endpoint for item in subscribers)):
-            return "arm_command_subscriber_missing"
-        # 未接通时也清除旧基准和确认计时，恢复后要求松键再确认。
-        return self._teleop_estop_error()
-
-    def teleop_joint_feedback(self):
-        with self._joint_cache_lock:
-            arm = self._joint_cache.get("arm_state", {})
-            received_at = self._arm_received_at
-        if received_at is None or time.monotonic_ns() - received_at >= TELEOP_ARM_FEEDBACK_MAX_NS:
-            raise ValueError("arm_feedback_stale")
-        if not isinstance(arm, dict):
-            raise ValueError("invalid_arm_feedback")
-        names, positions = arm.get("name", ()), arm.get("position", ())
-        try:
-            if len(names) != len(positions) or len(set(names)) != len(names):
-                raise ValueError("invalid_arm_feedback")
-            by_name = dict(zip(names, positions))
-            feedback = {side: tuple(float(by_name[name]) for name in joints)
-                        for side, joints in ARM_JOINTS.items()}
-        except KeyError as exc:
-            raise ValueError("incomplete_arm_feedback") from exc
-        except (TypeError, OverflowError) as exc:
-            raise ValueError("invalid_arm_feedback") from exc
-        if not all(math.isfinite(value) for values in feedback.values() for value in values):
-            raise ValueError("non_finite_arm_feedback")
-        return feedback
-
-    def teleop_estop_status(self):
-        with self._teleop_emergency_lock:
-            emergency = self._teleop_emergency
-        age_ns = None if emergency is None else time.monotonic_ns() - emergency[0]
-        if age_ns is None or not 0 <= age_ns < TELEOP_ESTOP_FEEDBACK_MAX_NS:
-            state = "stale"
-        else:
-            state = "active" if emergency[1] else "clear"
-        return {"state": state, "age_ms": age_ns / 1_000_000 if age_ns is not None else None}
-
-    def _teleop_estop_error(self):
-        state = self.teleop_estop_status()["state"]
-        if state == "active":
-            return "emergency_stop_active"
-        return None if state == "clear" else "estop_feedback_stale"
-
-    def publish_teleop_arms(self, positions, *, before_publish=None):
-        if tuple(positions) != tuple(ARM_JOINTS["left"] + ARM_JOINTS["right"]):
-            raise ValueError("incomplete_arm_command")
-        _check_joint_limits(positions, ARM_JOINT_LIMITS)
-
-        def check_before_publish():
-            # 在 ROS 消息构造完成后复核，避免等待期间急停或截止时间发生变化。
-            emergency = self._teleop_estop_error()
-            if emergency:
-                raise ValueError(emergency)
-            if before_publish is not None:
-                before_publish()
-
-        self._publish_joint_command("arm_command_pub", positions, before_publish=check_before_publish)
+            threading.Thread(target=hold, daemon=True).start()
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -1970,16 +1788,8 @@ class A3Nodes:
         try:
             channel.ParseFromString(self._wrapper_bytes(msg))
         except Exception:
-            with self._teleop_emergency_lock:
-                self._teleop_emergency = None
             self._log_pb_decode_failure("estop", msg)
             return self._wrapper_json(msg)
-        with self._teleop_emergency_lock:
-            if channel.HasField("data"):
-                active = any(value is True for _, value in channel.data.ListFields())
-                self._teleop_emergency = (time.monotonic_ns(), active)
-            else:
-                self._teleop_emergency = None
         return self._protobuf_flat_json(channel)
 
     def _log_pb_decode_failure(self, key, msg):
@@ -2273,8 +2083,6 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
-        if self._system_feedback is not None:
-            self._system_feedback.stop()
         self.set_active_camera_streams(set())
         self.robot.destroy_node()
         self.core.destroy_node()
@@ -3349,10 +3157,7 @@ def _mc_name(value) -> str:
 
 def _mc_info(rpc, timeout=None) -> dict:
     """GetAction → {action, status, stage} with enum prefixes stripped."""
-    reply = rpc.get_action(timeout) if timeout else rpc.get_action()
-    info = reply.get("info") if isinstance(reply, dict) else None
-    if not isinstance(info, dict):
-        info = {}
+    info = (rpc.get_action(timeout) if timeout else rpc.get_action()).get("info") or {}
     stage = info.get("stage")
     return {"action": _mc_name(info.get("current_action")) or "UNKNOWN",
             "status": _strip_prefix(str(info.get("status") or ""), _MC_STATUS_PREFIX).upper() or "UNKNOWN",
@@ -4262,8 +4067,8 @@ class ArmControlPlugin:
 
     对应 /motion/control/arm_joint_command 话题（sensor_msgs/JointState）+
     MotionControlMotionService/{Enable,Disable,Check}ArmCompliance RPC。
-    AimDK v3.3 §7.1.5：
-      - 推荐以 100 Hz 持续下发，指令间隔不要超过 30 ms，避免抖动；
+    开发文档 §7.3 硬性要求：
+      - 需以 100 Hz 持续下发，指令间隔 ≤ 30 ms，否则机械臂将回到阻尼状态；
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
       - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。
@@ -4310,12 +4115,15 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        channel = getattr(self.nodes, "_arm_repeat_channel", None)
+        if channel is not None:
+            channel.stop()
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            self.stop()
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -6926,9 +6734,6 @@ def build_plugins(config, namespace, ros2):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
     plugins = {}
-    # 驱动按注册顺序启动、逆序停止。先启动反馈，等运动卡停稳后再释放订阅。
-    if nodes._system_feedback is not None:
-        plugins["_system_feedback"] = nodes._system_feedback
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
     if enabled("joint_state"):
@@ -6948,40 +6753,6 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
-    if enabled("teleop_control"):
-        from teleop_control import TeleopControlPlugin
-        from teleop_motion import ArmFollower, COMMAND_GAP_NS, COMMAND_PERIOD_S, MAX_JOINT_RATE
-        from teleop_policy import HumanoidPolicy
-        from teleop_solver import ArmIKProcess
-        from teleop_trajectory import DEFAULT_RECORDING_DIR, TrajectoryStore
-
-        model_path = Path(__file__).parent / "resource" / "a3_ultra.urdf"
-        limits = {joint: _joint_limit(joint, ARM_JOINT_LIMITS)
-                  for joints in ARM_JOINTS.values() for joint in joints}
-        trajectory_store = TrajectoryStore(
-            plugins_cfg["teleop_control"].get("recording_dir", DEFAULT_RECORDING_DIR), model_path, limits,
-            max_gap_ns=COMMAND_GAP_NS, max_step=MAX_JOINT_RATE * COMMAND_PERIOD_S + 1e-9,
-        )
-
-        def motion_factory():
-            try:
-                from teleop_kinematics import DualArmKinematics
-            except ImportError as error:
-                raise RuntimeError("双臂运动学需要镜像中的 NumPy") from error
-            return ArmFollower(DualArmKinematics(model_path, ARM_JOINTS, limits), ARM_JOINTS, nodes,
-                               solver=ArmIKProcess(model_path, ARM_JOINTS, limits))
-
-        policy = None
-        if plugins_cfg["teleop_control"].get("manage_humanoid_policy") is True:
-            policy = HumanoidPolicy(command_lock=nodes._arm_command_lock)
-        plugins["teleop_control"] = TeleopControlPlugin(
-            nodes.core, nodes._String, namespace, motion_factory=motion_factory,
-            trajectory_store=trajectory_store, estop_status=nodes.teleop_estop_status, policy=policy,
-        )
-        from teaching import teaching_plugin
-        plugins["a3_teaching"] = teaching_plugin(
-            plugins["teleop_control"], trajectory_store, nodes.teleop_guard, nodes.teleop_joint_feedback,
-        )
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)
@@ -7007,6 +6778,10 @@ def build_plugins(config, namespace, ros2):
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
+    if enabled("teleop_control"):
+        from agibot.A3.teleop_process import TeleopProcessCard
+        plugins["teleop_control"] = TeleopProcessCard(
+            plugins_cfg["teleop_control"], namespace, ros2.executor_core)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):

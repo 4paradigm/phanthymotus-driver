@@ -1,4 +1,7 @@
 mcp_port: 15719
+# All Motus arm writers on this host must use the same shared inode.
+# Advisory locking does not control vendor/external publishers.
+arm_output_lock: /opt/phanthy-motus/data/a3-arm-output.lock
 # Explicit, not blank: a blank value falls back to socket.gethostname(), which under Docker
 # is the container's random hex short ID -- ROS topic names cannot start with a digit, so
 # roughly 5/8 of container (re)starts crashed on the very first create_publisher() call
@@ -62,12 +65,6 @@ plugins:
     enabled: true
   estop:
     enabled: true
-  teleop_control:
-    enabled: true
-    # 仅在画布遥操或执行回放时暂停 ADU 上正在运行的 humanoid_policy，结束后恢复。
-    manage_humanoid_policy: true
-    # 保存双臂关节轨迹。驱动重启后仍可列出已保存的文件。
-    recording_dir: "/opt/phanthy-motus/data/agibot-a3/recordings"
   vision_capture:
     enabled: true
     # 拍照/录像卡（胸前 D457 RGB）：照片存 photos/（JPEG），录像存 videos/
@@ -110,6 +107,11 @@ plugins:
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
+  teleop_control:
+    enabled: true
+    # Canvas default is live 14-DOF teleop (actively verifies MDU motion_player port 56444 is closed,
+    # MOTION mode, estop clear, and no external arm commands); pass mode=preview for read-only IK.
+    default_mode: "live"
   hand_control:
     enabled: true
   head_control:
