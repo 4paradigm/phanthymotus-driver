@@ -449,7 +449,8 @@ clear. The runtime checks only the target so an initial collision envelope
 overlap does not by itself prevent recovery. It does not sample the path.
 Arm moves and lift commands issued through this driver are mutually exclusive.
 The lift reserves the interlock before checking clearance and releases it only
-after fresh feedback confirms it has settled at the target. Missing feedback
+after fresh feedback shows motion followed by a stable stop, even away from
+the target. Missing feedback or an unconfirmed start
 does not release it, and the lift card's `stop` does not cancel the controller's
 position command.
 Runtime geometry is loaded from

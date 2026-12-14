@@ -533,9 +533,19 @@ class PantherDevice:
             active["last_feedback_at"] = received
             position = msg.position[0] if msg.position else math.nan
             velocity = msg.velocity[0] if msg.velocity else 0.0
-            if (not fresh(received) or not abs(position - active["target_m"]) <= LIFT_SETTLE_POSITION_M
-                    or not abs(velocity) <= LIFT_SETTLE_VELOCITY_M_S):
+            if not fresh(received) or not (math.isfinite(position) and math.isfinite(velocity)):
                 active["settled"] = None
+                return
+            initial = active["initial_position"]
+            if initial is None:
+                active["initial_position"] = initial = position
+            if abs(velocity) > LIFT_SETTLE_VELOCITY_M_S:
+                active["motion_seen"] = True
+                active["settled"] = None
+                return
+            if abs(position - initial) > LIFT_SETTLE_POSITION_M:
+                active["motion_seen"] = True
+            if not active["motion_seen"]:
                 return
             settled = active["settled"]
             if (settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S)
@@ -1731,7 +1741,8 @@ class PantherDevice:
                 raise RuntimeError("arm motion is active; wait for it to finish before lifting")
             if self._lift_active is not None:
                 raise RuntimeError("lifting is already active; wait for it to settle")
-            active = {"target_m": position, "published_at": None, "last_feedback_at": None, "settled": None}
+            active = {"initial_position": None, "motion_seen": False, "published_at": None,
+                      "last_feedback_at": None, "settled": None}
             self._lift_active = active
         try:
             self._check_lifting_motion(position)
@@ -1739,6 +1750,10 @@ class PantherDevice:
             message.header.stamp = self._node.get_clock().now().to_msg()
             message.name = [""]; message.position = [position]
             message.velocity = []; message.effort = []
+            feedback, received = self._get("lifting")
+            if (feedback is not None and fresh(received) and feedback.position
+                    and math.isfinite(feedback.position[0])):
+                active["initial_position"] = feedback.position[0]
         except Exception:
             with self._arm_lock:
                 self._lift_active = None

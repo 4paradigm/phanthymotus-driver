@@ -122,11 +122,19 @@ class PantherDriverTest(unittest.TestCase):
         active = device._lift_active
         start = active["published_at"]
         with patch.object(device_module, "fresh", return_value=True):
-            for dt, velocity in ((-0.1, 0.0), (0.1, 0.0), (0.2, 0.01), (1.0, 0.0), (1.8, 0.0), (2.1, 0.0)):
-                device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[velocity]), start + dt)
+            def feedback(dt, position, velocity=0.0):
+                device._update_lift_interlock(SimpleNamespace(position=[position], velocity=[velocity]), start + dt)
+
+            feedback(-0.1, 0.5, 0.01)
+            for dt in (0.1, 0.4, 0.7):
+                feedback(dt, 0.5)
+            reject_arm()  # Stationary feedback before motion must not release the lock.
+            feedback(0.8, 0.51, 0.01)
+            for dt in (1.0, 1.8, 2.1):
+                feedback(dt, 0.55)
             reject_arm()
-            device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[0.0]), start + 2.2)
-            device._update_lift_interlock(SimpleNamespace(position=[0.6], velocity=[0.0]), start + 2.35)
+            feedback(2.2, 0.55)
+            feedback(2.35, 0.55)  # Stopped 5 cm short of the target.
         device._run_arm = lambda *_: None
         self.assertEqual(device.arm(arm_request)["state"], "queued")
 
