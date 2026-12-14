@@ -27,25 +27,24 @@ except ModuleNotFoundError as exc:
     TeachingPlugin = module.TeachingPlugin
 
 from .live import LiveExecutor
-from .model import ARM_NAMES, HEAD_NAMES, SIDES
+from .model import ARM_NAMES, SIDES
 from .teach import MAX_BYTES, Player, Recorder, SCHEMA, list_recordings, read_recording
 
 
 class KuavoTeachingAdapter:
-    title = "库瓦索 5-W · 双臂与头部"
+    title = "库瓦索 5-W · 双臂"
     resources = ["arm_l", "arm_r"]
     completion_timeout = 750
     presentation = {
         "session_start": "controller",
-        "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7},
-                         {"label": "头部", "count": 2}],
-        "grippers": False, "recording_label": "双臂与头部 · 16 关节",
+        "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
+        "grippers": False, "recording_label": "双臂 · 14 关节",
         "prepare_hint": "检查本体反馈、运行时模型、控制状态和 PICO 通道。",
         "next_hint": "在画布启动遥操，双握建立实测基准；松握后开始录制，再双握示范。",
         "trial_hint": "恢复物体布置。先低速移动到录制起点，再按原时间回放。",
         "conditions_placeholder": "例如：物体位置与示教时一致，移向起点及录制动作的路径畅通。",
     }
-    replay_instruction = ("由库瓦索原遥操执行器限速移动到录制起点，再按录制时间回放双臂和头部。"
+    replay_instruction = ("由库瓦索原遥操执行器限速移动到录制起点，再按录制时间回放双臂。"
                           "确认须覆盖移向起点的路径和录制动作空间。停止仅确认停止发送指令，"
                           "不表示机器人已物理静止；动作效果仍需现场确认。")
     checks = (("feedback", "本体反馈"), ("model", "运行时模型"),
@@ -153,8 +152,8 @@ class KuavoTeachingAdapter:
     def compatibility(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
         return {"manufacturer": "lejurobot", "model": "Kuavo-5W",
-                "labels": ["库瓦索 5-W", "双臂与头部", "16 关节"],
-                "joint_names": [n for side in SIDES for n in ARM_NAMES[side]] + list(HEAD_NAMES),
+                "labels": ["库瓦索 5-W", "双臂", "14 关节"],
+                "joint_names": [n for side in SIDES for n in ARM_NAMES[side]],
                 "model_sha256": snapshot['model_sha256'], "recording_schema": SCHEMA,
                 "driver": "lejurobot/kuavo5-w", "tool": "kuavo5w_teaching",
                 "requires_local_trial": True}
@@ -199,17 +198,17 @@ class KuavoTeachingAdapter:
         return {"filename": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "binding": binding, "frames": len(frames), "duration_seconds": frames[-1]["t_ns"]/1e9,
                 "preview": [{"t": f["t_ns"]/1e9, "kind": "target",
-                             "joints": [math.degrees(v) for v in f["arms"]+f["head"]]}
+                             "joints": [math.degrees(v) for v in f["arms"]]}
                             for f in frames[::stride]]}
 
     def start_difference(self, filename):
         try:
             _, frames = read_recording(self._path(filename))
             q = self.bundle.sensors.joint_positions()[0]
-            measured = list(q[4:20])
-            target = frames[0]["arms"] + frames[0]["head"]
+            measured = list(q[4:18])
+            target = frames[0]["arms"]
             return {"ready": True, "can_trial": True, "mode": "move_to_start",
-                    "message": "将先限速移动到录制起点，请确认双臂和头部移动路径畅通。",
+                    "message": "将先限速移动到录制起点，请确认双臂移动路径畅通。",
                     "target_joints_deg": [math.degrees(v) for v in target],
                     "joint_delta_deg": [math.degrees(a-b) for a,b in zip(target, measured)]}
         except Exception as exc:

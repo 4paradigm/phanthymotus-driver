@@ -1,10 +1,9 @@
 """Record the joint commands a live teleop session actually sends, then replay them.
 
-Recording captures what the card published (degrees on the ROS1 topics), not what
-the robot measured, so a replay reproduces the operator's command path. Playback
-is a different authority from a live session: it takes the same channel leases,
-refuses to start while teleop is streaming, clamps the first frame to the
-measured pose, and honours the controller's joint limits on every frame.
+Recording stores the dual-arm commands in radians plus measured head metadata
+for the existing file schema. Playback only sends the arms; it takes the same
+channel leases, refuses to start while teleop is streaming, moves to the first
+frame at a bounded rate, and validates arm targets on every frame.
 """
 from __future__ import annotations
 
@@ -18,14 +17,12 @@ from uuid import uuid4
 
 SCHEMA = 'kuavo5w.teleop.recording/1'
 ARM_TOPIC = '/kuavo_arm_traj'
-HEAD_TOPIC = '/robot_head_motion_data'
-CHANNELS = ('arms', 'head', 'lower_body', 'base')
+CHANNELS = ('arms', 'lower_body', 'base')
 MODES = (3,)
 MAX_FRAMES = 20000
 MAX_STEP_RAD = .005      # per frame at speed 1, i.e. 0.3 rad/s at 60 Hz
 MAX_TRACKING_RAD = 1.0   # measured vs commanded before playback aborts
 MAX_BYTES = 64 * 1024 * 1024
-HEAD_LIMITS_DEG = (30., 25.)
 
 
 class AcceptedActionId(str):
@@ -304,42 +301,33 @@ class Player:
 
     def _publish(self, frame):
         self.bundle.sensors.validate_joint_target('arm', frame['arms'])
-        head = [max(-math.radians(limit), min(math.radians(limit), v))
-                for v, limit in zip(frame['head'], HEAD_LIMITS_DEG)]
         self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
             'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
             'name': [f'joint{i}' for i in range(1, 15)],
             'position': [math.degrees(v) for v in frame['arms']], 'velocity': [], 'effort': []})
-        self.bundle.ros1.publish(HEAD_TOPIC, 'kuavo_msgs/robotHeadMotionData',
-                                 {'joint_data': [math.degrees(v) for v in head]})
 
-    def _send_checked(self, arms, head):
+    def _send_checked(self, arms):
         with self.bundle.tracker.lock:
             if self._stop.is_set() or not all(self.bundle.tracker.current(c, aid)
                                               for c, aid in self._leases.items()):
                 raise RuntimeError('playback_lease_cancelled')
             self.bundle.state.require_motion(MODES)
             q = self.bundle.sensors.joint_positions()[0]
-            self._tracking = max(abs(a-b) for a,b in zip(q[4:20], arms+head))
+            self._tracking = max(abs(a-b) for a,b in zip(q[4:18], arms))
             if self._tracking > MAX_TRACKING_RAD:
                 raise RuntimeError(f'playback_tracking_error:err={self._tracking:.2f}rad')
-            self._publish({'arms': arms, 'head': head})
+            self._publish({'arms': arms})
             self._published += 1
 
     def _approach(self, first):
         q = self.bundle.sensors.joint_positions()[0]
-        arms, head = list(q[4:18]), list(q[18:20])
-        if any(abs(v) > math.radians(d) for v,d in zip(head, HEAD_LIMITS_DEG)):
-            raise RuntimeError('measured_head_outside_card_limits')
-        target_head = [max(-math.radians(d), min(math.radians(d), v))
-                       for v,d in zip(first['head'], HEAD_LIMITS_DEG)]
-        while max(abs(a-b) for a,b in zip(arms+head, first['arms']+target_head)) > 1e-6:
+        arms = list(q[4:18])
+        while max(abs(a-b) for a,b in zip(arms, first['arms'])) > 1e-6:
             if self._stop.wait(1/60):
                 break
             arms = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a)) for a,b in zip(arms, first['arms'])]
-            head = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a)) for a,b in zip(head, target_head)]
-            self._send_checked(arms, head)
-        return {'arms': arms, 'head': head}
+            self._send_checked(arms)
+        return arms
 
     def _run(self, frames, speed, start):
         try:
@@ -363,18 +351,13 @@ class Player:
                     break
                 # Even a malformed recording gap cannot turn into one large
                 # joint command. Interpolate at a bounded motor command rate.
-                target_head = [max(-math.radians(d), min(math.radians(d), v))
-                               for v,d in zip(frame['head'], HEAD_LIMITS_DEG)]
-                while max(abs(a-b) for a,b in zip(previous['arms']+previous['head'],
-                                                  frame['arms']+target_head)) > 1e-6:
+                while max(abs(a-b) for a,b in zip(previous, frame['arms'])) > 1e-6:
                     if self._stop.wait(1/60):
                         break
                     arms = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a))
-                            for a,b in zip(previous['arms'], frame['arms'])]
-                    head = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a))
-                            for a,b in zip(previous['head'], target_head)]
-                    self._send_checked(arms, head)
-                    previous = {'arms': arms, 'head': head}
+                            for a,b in zip(previous, frame['arms'])]
+                    self._send_checked(arms)
+                    previous = arms
                 previous_t = frame['t_ns']
             outcome = 'cancelled' if self._stop.is_set() else 'completed'
         except Exception as exc:

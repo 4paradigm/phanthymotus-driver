@@ -57,8 +57,8 @@ class KuavoTeleopPlugin:
     def get_tool(self):
         """Card face mirrors the G1 teleop_control card: same actions and params."""
         description = (
-            "库瓦索 5-W 双臂与头部遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
-            "启动项目后双臂自然下垂，双握接通即可跟随，松任一握把暂停；需要重建映射时松手握持 X+A 一秒。"
+            "库瓦索 5-W 双臂遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
+            "启动项目后保持当前实测手臂位置，双握接通即可跟随，松任一握把暂停；需要重建映射时松手握持 X+A 一秒。"
             "支持轨迹录制与回放：play 只需文件名，调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
             "本卡启动项目时自动恢复控制；松握只停止下发指令，不代表机器人已物理停止。")
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
@@ -202,6 +202,7 @@ class KuavoTeleopPlugin:
         result = {"transport": bus.status() if bus is not None else {"state": "stopped"}}
         if self._executor is not None:
             result["live"] = self._executor.status()
+            result["recording"] = self._executor.recorder.status()
         if self._live_error:
             result["live_error"] = self._live_error
         return result
@@ -222,10 +223,18 @@ class KuavoTeleopPlugin:
                 self.stop()
                 return self.dispatch("info", {})
             if action == "record_start":
+                if self._executor is None:
+                    raise ValueError(self._live_error or 'recording_requires_live_teleop')
+                if not self.session.running:
+                    raise ValueError('start_teleop_control_before_recording')
                 meta = {"source": "teleop_control"}
                 if self._bundle is not None:
                     meta['binding'] = {'model_sha256': self._bundle.sensors.teleop_snapshot()['model_sha256']}
-                return self._recorder().start(meta)
+                result = self._recorder().start(meta)
+                result.update(streaming=self._executor.status()['streaming'],
+                              published=self._executor.status()['published'],
+                              note='双握 PICO 手柄才会开始双臂遥操；record_start 只开始录制')
+                return result
             if action == "record_stop":
                 return self._recorder().stop()
             if action == "recordings":

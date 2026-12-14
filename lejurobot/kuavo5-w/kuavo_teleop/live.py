@@ -1,4 +1,4 @@
-"""ROS1 dual-arm/head streaming from a measured runtime-URDF baseline.
+"""ROS1 dual-arm streaming from a measured runtime-URDF baseline.
 
 Canvas start prepares BaseArm. Pausing stops new commands; finishing a software
 lease is not proof of a physical stop.
@@ -15,8 +15,7 @@ from .model import ARM_NAMES, BODY_NAMES, HEAD_NAMES, PreviewModel, SIDES
 from .teach import Recorder
 
 ARM_TOPIC = '/kuavo_arm_traj'
-HEAD_TOPIC = '/robot_head_motion_data'
-CHANNELS = ('arms', 'head', 'lower_body', 'base')
+CHANNELS = ('arms', 'lower_body', 'base')
 MODES = (3,)
 TARGET_GRACE_NS = 750_000_000
 FEEDBACK_GRACE_MAX_S = 3.0
@@ -47,7 +46,6 @@ class LiveExecutor:
             raise ValueError('raw_runtime_urdf_mapping_required: remove joint_signs and joint_offsets_rad; calibration uses measured raw q')
         self.rate_hz = float(cfg.get('rate_hz', 30.))
         self.max_speed = float(cfg.get('max_joint_speed_rad_s', .3))
-        self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
         self.max_tracking = float(cfg.get('max_tracking_error_rad', 1.))
         # Feedback older than this is never used for a command: an old measured
@@ -56,7 +54,6 @@ class LiveExecutor:
         self.feedback_grace = float(cfg.get('max_feedback_age_s', 1.))
         for name, value, ceiling in (('rate_hz', self.rate_hz, 30.),
                                      ('max_joint_speed_rad_s', self.max_speed, .6),
-                                     ('max_head_speed_rad_s', self.head_speed, .6),
                                      ('max_engage_jump_rad', self.max_jump, .5),
                                      ('max_tracking_error_rad', self.max_tracking, 2.),
                                      ('max_feedback_age_s', self.feedback_grace, FEEDBACK_GRACE_MAX_S)):
@@ -65,7 +62,7 @@ class LiveExecutor:
         self._lock = threading.RLock()
         self._leases = {}
         self._baseline = None
-        self._last = self._last_head = None
+        self._last = None
         self._last_mono = None
         self._published = self._refused = 0
         self._error = None
@@ -77,7 +74,10 @@ class LiveExecutor:
         self._measurement_error = None
         self._output_active = False
         self._faulted = False
-        self._tracking = {'arm': 0., 'head': 0.}
+        self._tracking = {'arm': 0.}
+        self._last_measured_arm = None
+        self._last_commanded_arm = None
+        self._limited_joints = 0
         self.recorder = Recorder(cfg.get('recording_dir') or None)
         # The teaching card drives this same recorder; one owner per bundle.
         try:
@@ -113,7 +113,7 @@ class LiveExecutor:
                         raise RuntimeError('measured_joint_outside_runtime_urdf:' + name)
             self._baseline = {'model_sha256': snapshot['model_sha256'],
                               'connection': connection, 'body': q[:4], 'model': model}
-            self._last = self._last_head = None
+            self._last = None
             self._last_mono = None
             self._faulted = False
             self._error = None
@@ -132,6 +132,7 @@ class LiveExecutor:
         self._measured_poses = {s: forward[s][0] for s in SIDES}
         self._measurement_ns = snapshot['capture_ns']
         self._measurement_error = None
+        self._last_measured_arm = list(q[4:18])
         return snapshot, q
 
     def prepare(self, *, keep_baseline=False):
@@ -176,6 +177,9 @@ class LiveExecutor:
                     'max_tracking_error_rad': self.max_tracking,
                     'max_feedback_age_s': self.feedback_grace,
                     'tracking_error_rad': dict(self._tracking),
+                    'limited_joints': self._limited_joints,
+                    'last_measured_arm_rad': self._last_measured_arm,
+                    'last_commanded_arm_rad': self._last_commanded_arm,
                     'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
                     'measured_poses': self._measured_poses,
                     'measurement_error': self._measurement_error,
@@ -214,7 +218,7 @@ class LiveExecutor:
         if b.ros1.connection != self._baseline['connection']:
             raise RuntimeError('robot_connection_changed_recalibrate')
 
-    def _acquire(self, q, target, head):
+    def _acquire(self, q, target):
         if self._leases:
             if not all(self.bundle.tracker.current(c, aid) for c, aid in self._leases.items()):
                 raise RuntimeError('teleop_lease_cancelled_recalibrate')
@@ -222,9 +226,8 @@ class LiveExecutor:
         # Never demand more than max_jump away from the measured pose. Clamp
         # instead of refusing: the slew limit then walks the arm from where it
         # actually is towards the operator's target, and connecting cannot jump.
-        for values, measured, name in ((target, q[4:18], 'arm'), (head, q[18:20], 'head')):
-            for i, (want, now) in enumerate(zip(list(values), measured)):
-                values[i] = max(now - self.max_jump, min(now + self.max_jump, want))
+        for i, (want, now) in enumerate(zip(list(target), q[4:18])):
+            target[i] = max(now - self.max_jump, min(now + self.max_jump, want))
         # Freeze lower-body/base resources while using a base-relative baseline.
         # Reserve all channels atomically under the same lock as global pause.
         try:
@@ -234,7 +237,7 @@ class LiveExecutor:
         except Exception:
             self.stop_publishing('resource_busy')
             raise
-        self._last, self._last_head = q[4:18], q[18:20]
+        self._last = q[4:18]
         self._last_mono = None
 
     def _fresh_target(self, preview):
@@ -274,13 +277,18 @@ class LiveExecutor:
                 target = self.command(preview)
                 if not all(preview['arms'][s].get('converged') is True for s in SIDES):
                     raise RuntimeError('ik_not_converged')
-                model = self._baseline['model']
-                head = _numbers(preview['head']['radians'], 2, 'head_target')
-                head = [max(max(model.limits[n][0], -math.radians(deg)),
-                            min(min(model.limits[n][1], math.radians(deg)), v))
-                        for n, deg, v in zip(HEAD_NAMES, (30., 25.), head)]
+                # The runtime controller may impose narrower limits than its
+                # URDF. Project IK output into those verified limits instead of
+                # losing the whole frame when the hand reaches an edge.
+                bounds = self.bundle.sensors.joint_bounds('arm')
+                if len(bounds) != len(target):
+                    raise RuntimeError('runtime_arm_limit_count_mismatch')
+                limited = [max(low, min(high, value))
+                           for value, (low, high) in zip(target, bounds)]
+                self._limited_joints = sum(abs(a-b) > 1e-9 for a, b in zip(target, limited))
+                target = limited
                 self.bundle.sensors.validate_joint_target('arm', target)
-                self._acquire(q, target, head)
+                self._acquire(q, target)
                 now = time.monotonic() if now_mono is None else now_mono
                 # The transport ticks at 30 Hz; a strict 1/rate gate would then
                 # publish every second tick, halving the real output rate.
@@ -291,19 +299,12 @@ class LiveExecutor:
                 if self._last_mono is not None and dt > 1.0:
                     raise RuntimeError('teleop_output_loop_gap_recalibrate')
                 arm_error = max(abs(a-b) for a, b in zip(q[4:18], self._last))
-                head_error = max(abs(a-b) for a, b in zip(q[18:20], self._last_head))
-                self._tracking = {'arm': round(arm_error, 3), 'head': round(head_error, 3)}
+                self._tracking = {'arm': round(arm_error, 3)}
                 if arm_error > self.max_tracking:
                     raise RuntimeError(f'arm_tracking_error_recalibrate:err={arm_error:.2f}rad'
                                        f',limit={self.max_tracking:.2f}')
-                if head_error > self.max_tracking:
-                    raise RuntimeError(f'head_tracking_error_recalibrate:err={head_error:.2f}rad'
-                                       f',limit={self.max_tracking:.2f}')
                 arms = self.slew(target, dt)
-                head = self.slew(head, dt, previous=self._last_head, speed=self.head_speed)
                 self.bundle.sensors.validate_joint_target('arm', arms)
-                if any(abs(v) > math.radians(d) for v, d in zip(head, (30., 25.))):
-                    raise RuntimeError('measured_head_outside_card_limits')
                 # Recheck expiry after validation/acquisition, before any write.
                 self._fresh_target(preview)
                 try:
@@ -311,17 +312,16 @@ class LiveExecutor:
                         'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
                         'name': [f'joint{i}' for i in range(1, 15)],
                         'position': [math.degrees(v) for v in arms], 'velocity': [], 'effort': []})
-                    self.bundle.ros1.publish(HEAD_TOPIC, 'kuavo_msgs/robotHeadMotionData',
-                                             {'joint_data': [math.degrees(v) for v in head]})
                 except Exception:
                     self.bundle.state.motion_blocked = True
                     self.bundle.state.motion_send_uncertain = True
                     raise
                 if self.recorder.status()['recording']:
-                    self.recorder.append(arms, head)
-                self._last, self._last_head, self._last_mono = arms, head, now
-                self._measured = [model.forward(s, q[4+i*7:11+i*7])[1] for i, s in enumerate(SIDES)]
-                self._measurement_ns = snapshot['capture_ns']
+                    # Preserve the recording schema; head is measured metadata,
+                    # never a command from this dual-arm card.
+                    self.recorder.append(arms, q[18:20])
+                self._last, self._last_mono = arms, now
+                self._last_commanded_arm = list(arms)
                 self._published += 1
                 self._output_active = True
                 self._error = None
@@ -344,7 +344,7 @@ class LiveExecutor:
                 self.bundle.tracker.finish(channel, aid, 'teleop_control', 'cancelled',
                                            {'reason': reason, 'physical_stop_confirmed': False})
             self._leases.clear()
-            self._last = self._last_head = None
+            self._last = None
             self._last_mono = None
             self._output_active = False
 

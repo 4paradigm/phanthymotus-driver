@@ -524,8 +524,8 @@ class RecordingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             rec = Recorder(folder)
             rec.start({})
-            rec.append([0.0] * 14, [0.0, 0.0])
-            rec.append([0.9] * 14, [0.0, 0.0])
+            rec.append([0.0] * 14, [0.8, 0.5])
+            rec.append([0.9] * 14, [0.8, 0.5])
             name = rec.stop()["file"]
             bundle = FakeBundle([0.] * 20)
             player = Player(bundle, folder)
@@ -537,6 +537,8 @@ class RecordingTest(unittest.TestCase):
             self.assertTrue(all(abs(b-a) <= .0050001 for a,b in zip(positions, positions[1:])))
             self.assertAlmostEqual(positions[-1], .9, places=5)
             self.assertIsNone(player.status()['error'])
+            self.assertTrue(all(topic != '/robot_head_motion_data'
+                                for topic, _, _ in bundle.ros1.published))
 
     def test_playback_aborts_when_the_robot_does_not_follow(self):
         import json
@@ -676,7 +678,7 @@ class TeachingCardTest(unittest.TestCase):
             self.assertEqual(ui['html'], TeachingPlugin(KuavoTeachingAdapter(bundle, plugin.recorder),
                                                        folder, 'reference').dispatch('ui', {})['html'])
             info = plugin.dispatch('info', {})
-            self.assertEqual([g['count'] for g in info['presentation']['joint_groups']], [7, 7, 2])
+            self.assertEqual([g['count'] for g in info['presentation']['joint_groups']], [7, 7])
             self.assertEqual(bundle.ros1.published, [])
 
     def test_trial_save_preview_and_run_complete_on_the_same_action(self):
@@ -1034,6 +1036,7 @@ class FakeSensors:
     def __init__(self, q):
         self.q = list(q)
         self.validated = 0
+        self.bounds = [(-3., 3.)] * 14
 
     def teleop_snapshot(self):
         from kuavo_teleop.model import ARM_NAMES, BODY_NAMES, HEAD_NAMES
@@ -1045,9 +1048,16 @@ class FakeSensors:
     def joint_positions(self):
         return (list(self.q), time.monotonic(), time.monotonic_ns())
 
+    def joint_bounds(self, card):
+        if card != 'arm':
+            raise ValueError('only arms are used by teleop')
+        return list(self.bounds)
+
     def validate_joint_target(self, card, target):
-        if len(target) != 14:
+        if card != 'arm' or len(target) != 14:
             raise ValueError("bad target size")
+        if any(not low <= value <= high for value, (low, high) in zip(target, self.bounds)):
+            raise ValueError('target outside verified arm limits')
         self.validated += 1
 
 
@@ -1130,7 +1140,7 @@ class LiveExecutorTest(unittest.TestCase):
             executor.tick(self.preview(.2), True, now_mono=start + i / 20)
         topics = [entry[0] for entry in bundle.ros1.published]
         self.assertIn("/kuavo_arm_traj", topics)
-        self.assertIn("/robot_head_motion_data", topics)
+        self.assertNotIn("/robot_head_motion_data", topics)
         arms = next(e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj")
         self.assertEqual(len(arms[2]["position"]), 14)
         last = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][-1]
@@ -1168,19 +1178,78 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertTrue(bundle.tracker.finished)
         self.assertEqual(bundle.tracker.finished[0][4]["reason"], "disengaged")
 
-    def test_head_target_is_clamped_to_card_limits(self):
+    def test_head_outside_card_limits_does_not_block_arm_recording_or_move_head(self):
+        import tempfile
+        from kuavo_teleop.teach import read_recording
         q = [0.] * 20
-        q[18], q[19] = .5, .4
-        executor, bundle = self.make(q, max_head_speed_rad_s=.6, max_engage_jump_rad=.5)
+        q[18], q[19] = .7, .5  # Valid URDF pose, beyond the old ±30°/±25° card limits.
+        with tempfile.TemporaryDirectory() as folder:
+            executor, bundle = self.make(q, recording_dir=folder)
+            self.baseline(executor)
+            plugin = KuavoTeleopPlugin({'mode': 'live'}, 'test', None,
+                                       bundle=bundle, executor_factory=lambda *_: executor)
+            self.assertEqual(plugin.dispatch('record_start', {})['error'],
+                             'start_teleop_control_before_recording')
+            plugin.session.start('/teleop/command')
+            name = plugin.dispatch('record_start', {})['file']
+            start = time.monotonic()
+            for i in range(4):
+                executor.tick(self.preview(head=(3.0, 3.0)), True, now_mono=start + i/30)
+            self.assertEqual(executor.status()['published'], 4)
+            self.assertIsNone(executor.status()['error'])
+            self.assertTrue(all(channel != 'head' for channel, _ in bundle.tracker.active))
+            self.assertTrue(all(topic != '/robot_head_motion_data'
+                                for topic, _, _ in bundle.ros1.published))
+            self.assertEqual(plugin.dispatch('record_stop', {})['frames'], 4)
+            _, frames = read_recording(Path(folder)/name)
+            self.assertEqual(frames[0]['head'], [.7, .5])
+
+    def test_ik_target_is_projected_into_runtime_arm_limits_and_keeps_streaming(self):
+        executor, bundle = self.make()
+        bundle.sensors.bounds = [(-.05, .05)] * 14
         self.baseline(executor)
         start = time.monotonic()
-        for i in range(200):
-            executor.tick(self.preview(head=(3.0, 3.0)), True, now_mono=start + i / 20)
-        head = [e for e in bundle.ros1.published if e[0] == "/robot_head_motion_data"][-1]
-        yaw, pitch = head[2]["joint_data"]
-        self.assertLessEqual(abs(yaw), 30. + 1e-6)
-        self.assertLessEqual(abs(pitch), 25. + 1e-6)
-        self.assertAlmostEqual(yaw, 30., places=3)
+        for i in range(20):
+            executor.tick(self.preview(.2), True, now_mono=start + i/30)
+        status = executor.status()
+        self.assertEqual(status['published'], 20)
+        self.assertEqual(status['limited_joints'], 14)
+        self.assertIsNone(status['error'])
+        last = bundle.ros1.published[-1][2]['position']
+        self.assertTrue(all(math.radians(value) <= .05 + 1e-9 for value in last))
+
+    def test_double_grip_streams_both_arms_and_measured_feedback_while_recording(self):
+        import tempfile
+        q = [0.] * 20
+        q[18], q[19] = .7, .5
+        with tempfile.TemporaryDirectory() as folder:
+            executor, bundle = self.make(q, recording_dir=folder)
+            session = PreviewSession(clock_id='offline-demo', require_chord=False)
+            session.baseline_provider = executor.baseline
+            session.start('/teleop/command')
+            plugin = KuavoTeleopPlugin({'mode': 'live'}, 'test', None, session=session,
+                                       bundle=bundle, executor_factory=lambda *_: executor)
+            started = plugin.dispatch('record_start', {})
+            self.assertFalse(started['streaming'])
+            start = time.monotonic()
+            for i in range(12):
+                frame = sample(i + 1, time.monotonic_ns(), grip=1.)
+                frame['left']['position'][0] += i * .005
+                frame['right']['position'][0] += i * .004
+                self.assertTrue(session.receive(frame))
+                session.step()
+                preview, engaged = session.output()
+                executor.tick(preview, engaged, now_mono=start + i/30)
+                session.set_execution(executor.status())
+            self.assertTrue(session.info()['preview_engaged'])
+            self.assertEqual(executor.status()['published'], 12)
+            self.assertEqual(len(session.feedback()['visualization']['measured']), 2)
+            self.assertTrue(any(abs(value) > .001 for value in
+                                bundle.ros1.published[-1][2]['position'][:7]))
+            self.assertTrue(any(abs(value) > .001 for value in
+                                bundle.ros1.published[-1][2]['position'][7:]))
+            self.assertEqual(plugin.dispatch('record_stop', {})['frames'], 12)
+            self.assertTrue(all(topic == '/kuavo_arm_traj' for topic, _, _ in bundle.ros1.published))
 
     def test_a_slow_headset_keeps_streaming_without_faulting(self):
         executor, bundle = self.make()

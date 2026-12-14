@@ -519,7 +519,7 @@ class PreviewSession:
                     "operator_session_id": None, "mapping_epoch": self.mapping_epoch,
                     "state": state, "reason": reason,
                     "mode": "live" if execution else "shadow",
-                    "capabilities": ["dual_arm", "head" if execution else "head_preview"],
+                    "capabilities": ["dual_arm"],
                     "execution": {"mode": "live" if execution else "shadow",
                                   "armed": bool(execution and execution['calibrated'] and not execution['faulted']),
                                   "started": streaming, "actuation_enabled": streaming}, "receipts": [],

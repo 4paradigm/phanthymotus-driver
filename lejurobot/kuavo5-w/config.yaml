@@ -67,7 +67,6 @@ plugins:
       require_chord: false
       rate_hz: 30
       max_joint_speed_rad_s: 0.3
-      max_head_speed_rad_s: 0.3
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}
