@@ -23,12 +23,13 @@ def json_publisher(nodes, topic):
 
 class QueryCard:
     def __init__(self, name, desc, cfg, query, *, namespace, nodes=None,
-                 publish=None, stream_query=None, reset_stream=None):
+                 publish=None, stream_query=None, reset_stream=None, stream_format=None):
         self.name, self.desc, self.cfg, self.query = name, desc, cfg, query
         self.topic = f"/{namespace}/lynx_m20/{name}"
         self._publish = publish if publish is not None else json_publisher(nodes, self.topic)
         self._stream_query = stream_query if stream_query is not None else query
         self._reset_stream = reset_stream
+        self._stream_format = stream_format
         self._query_lock = threading.Lock()
         self._stream_lock = self._query_lock if stream_query is None else threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -67,7 +68,7 @@ class QueryCard:
                 if halt.is_set():
                     break
                 try:
-                    self._publish(sample)
+                    self._publish(self._stream_format(sample) if self._stream_format else sample)
                     self._latest = sample
                 except Exception:
                     self._latest = {"state": "error", "available": False,
@@ -101,7 +102,11 @@ class QueryCard:
             self._halt = threading.Event()
             self._worker = threading.Thread(target=self._run, args=(self._halt, 1 / frequency),
                                             name=f"m20-{self.name}-stream", daemon=True)
-            self._worker.start()
+            try:
+                self._worker.start()
+            except RuntimeError:
+                self._worker = self._halt = None
+                return {"state": "error", "error": "could not start sampling thread"}
             return {"state": "running"}
 
     def stop(self):
