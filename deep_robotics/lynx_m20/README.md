@@ -106,3 +106,7 @@ can temporarily publish low-rate ISAPI JPEGs; `info` then reports
 its own decoder. It uses the existing credential Secret for Digest RTSP and
 the verified certificate for HTTPS snapshot requests. The decoder's
 credential input stays on its private stdin and is absent from process args.
+
+## PTZ status
+
+Optional read-only ptz_state uses the shared QueryCard at 1 Hz, channel 1. start/stop own only this sampling thread; no hardware control is sent. info is passive while idle, query requests a live sample. Raw azimuth/elevation/absoluteZoom are retained; degree scales, zoom ratio and motion state remain unknown. A failed read clears the previous position.
