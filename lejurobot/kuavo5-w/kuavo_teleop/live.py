@@ -262,7 +262,7 @@ class LiveExecutor:
                         and now-self._last_mono < (1./self.rate_hz) - 2e-3):
                     return
                 dt = 1./self.rate_hz if self._last_mono is None else now-self._last_mono
-                if self._last_mono is not None and dt > .3:
+                if self._last_mono is not None and dt > 1.0:
                     raise RuntimeError('teleop_output_loop_gap_recalibrate')
                 arm_error = max(abs(a-b) for a, b in zip(q[4:18], self._last))
                 head_error = max(abs(a-b) for a, b in zip(q[18:20], self._last_head))

@@ -1045,6 +1045,13 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertFalse(executor.status()["faulted"])
         self.assertGreaterEqual(executor.status()["published"], 2)
 
+    def test_transient_failures_are_classified(self):
+        from kuavo_teleop.transport import _transient
+        self.assertTrue(_transient(RuntimeError('teleop_target_stale')))
+        self.assertTrue(_transient(RuntimeError('teleop_output_loop_gap_recalibrate')))
+        self.assertFalse(_transient(RuntimeError('control is paused/unknown')))
+        self.assertFalse(_transient(RuntimeError('live_faulted_recalibrate:x')))
+
     def test_the_default_output_rate_matches_the_transport_loop(self):
         executor, bundle = self.make()
         self.assertEqual(executor.status()["rate_hz"], 30.)
