@@ -393,7 +393,10 @@ The model is built in the background when the live description arrives.
 `arm_control info` reports `collision_model_ready`, and arm commands require
 the model to be ready. Action completion reports `collision_check_ms` including
 the wait for fresh controller references but excluding model construction.
-The sweep checks for contact with no added clearance margin.
+The sweep checks for contact with no added clearance margin. The original
+vendor meshes preserve tight assembly gaps; a blanket 10 mm margin would block
+the observed clear torso-to-left-shoulder resting gap (about 4.39 mm). This is
+a nominal self-contact check and does not budget for tracking or model error.
 The Compose service mounts the host's `/opt/ros/humble/share` read-only at
 `/opt/vendor-ros-share`, preserving both `mh3_description/meshes` and
 `pmm_urdf/meshes` layouts. The host must have the mesh package referenced by

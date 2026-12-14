@@ -55,6 +55,12 @@ def test_clear_sweep(detector):
     assert detector.collision(start, {"joint_la0": 1.0}) is None
 
 
+def test_zero_margin_accepts_a_clear_five_mm_gap():
+    detector = ArmCollision(f'<robot name="test"><link name="base_link"/>'
+                            f'{_arm("la", 0)}{_arm("ra", 1.085)}</robot>')
+    assert detector.collision({"joint_la0": 0.0, "joint_ra0": math.pi}, {}) is None
+
+
 def test_base_footprint_root_preserves_base_link_transform():
     detector = ArmCollision(f'''
       <robot name="test">
