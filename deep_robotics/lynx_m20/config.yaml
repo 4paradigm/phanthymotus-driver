@@ -3,6 +3,13 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+plugins:
+  battery:
+    enabled: true
+    poll_interval_s: 1.0        # 必须在 [0.2, 5.0]，越界启动即 ValueError
+    # capacity_wh: 0            # 供应商未给额定能量；配置后才输出剩余续航估算
+    # min_pack_voltage_v: 18.0  # 可选包电压下限，真机确认后填入
+    # max_pack_voltage_v: 54.0  # 可选包电压上限，真机确认后填入
 ros:
   robot_domain_id: 0
   core_domain_id: 42

@@ -7,6 +7,8 @@ import json
 import threading
 import time
 
+import battery_spec
+
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -56,6 +58,24 @@ class M20Nodes:
             "camera_front": {"url": f"rtsp://{self.native.host}:8554/video1", "format": "video/h265"},
             "camera_rear": {"url": f"rtsp://{self.native.host}:8554/video2", "format": "video/h265"},
         }
+        battery_cfg = config.get("plugins", {}).get("battery", {})
+        self.battery_topic = f"/{namespace}/lynx_m20/battery"
+        self.battery_pub = self.core.create_publisher(String, self.battery_topic, 10)
+        self._battery_interval = battery_spec.validate_poll_interval(
+            battery_cfg.get("poll_interval_s", 1.0)
+        )
+        capacity_wh = battery_cfg.get("capacity_wh")
+        # 积分步长跟着轮询周期走：留两倍周期，能容忍一次调度延迟或一次丢帧，
+        # 再长就是真的断流，该丢掉这段积分。
+        self.battery_power = battery_spec.BatteryPower(
+            capacity_wh=capacity_wh, max_gap_s=self._battery_interval * 2.0
+        )
+        self._battery_min_v = battery_cfg.get("min_pack_voltage_v")
+        self._battery_max_v = battery_cfg.get("max_pack_voltage_v")
+        self._battery_running = False
+        self._battery_stopped = threading.Event()
+        self._battery_generation = 0
+        self._battery_thread = None
         self._motion_thread = threading.Thread(
             target=self._motion_stream_loop,
             daemon=True,
@@ -119,6 +139,79 @@ class M20Nodes:
                     self._last_gait = gait
                     self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
+
+    def start_battery_polling(self):
+        """启动 1002/5 电池轮询；generation 防止 stop→start 后双线程发布。"""
+        if self._battery_running:
+            return
+        self._battery_stopped.clear()
+        self._battery_running = True
+        self._battery_generation += 1
+        self._battery_thread = threading.Thread(
+            target=self._battery_loop,
+            args=(self._battery_generation,),
+            daemon=True,
+            name="m20-battery",
+        )
+        self._battery_thread.start()
+
+    def stop_battery_polling(self):
+        self._battery_running = False
+        self._battery_stopped.set()
+        if self._battery_thread and self._battery_thread.is_alive():
+            self._battery_thread.join(timeout=1.0)
+        self._battery_thread = None
+
+    def read_battery(self, generation: int | None = None) -> dict:
+        """读一次原生设备状态并构造扁平 payload；读失败发 stale 样本。
+
+        ``generation`` 非 None 时，读到一半被 ``stop``/重启打断就不再写回快照：
+        一次 TCP 请求最长 1.5 s，而 ``stop`` 只 join 1 s，旧循环完全可能在
+        「已经报 idle」之后把这一拍的数据塞进 ``values``。
+        """
+        try:
+            response = self.native.request(1002, 5)
+            records = battery_spec.find_battery_records(battery_spec.extract_items(response))
+            if not records:
+                raise ValueError("1002/5 响应里未找到电池字段")
+            voltage, current, soc = battery_spec.aggregate_inputs(records)
+            derived = self.battery_power.update(voltage, current, soc, time.monotonic())
+            payload = battery_spec.build_battery_payload(
+                records, derived, min_v=self._battery_min_v, max_v=self._battery_max_v
+            )
+            self.native.last_error = None
+        except Exception as exc:
+            self.native.last_error = str(exc)
+            payload = battery_spec.build_battery_payload(
+                [], self.battery_power.stale(),
+                min_v=self._battery_min_v, max_v=self._battery_max_v,
+            )
+            payload["error"] = str(exc)[:180]
+        with self.lock:
+            if not self._battery_still_current(generation):
+                return payload
+            self.values["battery"] = payload
+        return payload
+
+    def _battery_still_current(self, generation: int | None) -> bool:
+        """这一拍是否还属于当前在跑的那次轮询。"""
+        if generation is None:
+            return True
+        return self._battery_running and generation == self._battery_generation
+
+    def _battery_loop(self, generation: int):
+        from std_msgs.msg import String as BatteryString
+        while self._battery_running and generation == self._battery_generation:
+            payload = self.read_battery(generation)
+            # read 期间可能被 stop 或被下一次 start 顶掉；这里必须再确认一次，
+            # 否则会替已经停掉的卡再发一拍。
+            if not self._battery_still_current(generation):
+                break
+            message = BatteryString()
+            message.data = json.dumps(payload, ensure_ascii=False)
+            self.battery_pub.publish(message)
+            if self._battery_stopped.wait(self._battery_interval):
+                break
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
@@ -318,6 +411,7 @@ class M20Nodes:
         return values
 
     def close(self):
+        self.stop_battery_polling()
         self.stop_velocity(reason="driver_shutdown")
         with self._motion_condition:
             self._motion_shutdown = True
@@ -374,6 +468,41 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+
+
+class M20BatteryPlugin:
+    """独立电池卡：轮询原生 1002/5，发布双电池与功率派生字段。"""
+
+    def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self):
+        return [{"topic": self.nodes.battery_topic, "format": "data/json"}]
+
+    def get_tool(self):
+        return tool(
+            "battery", "sensor",
+            "山猫 M20 双电池：SOC/电压/温度/SOH/循环 + 包电压校验、瞬时放电功率、"
+            "180 秒时间加权平均功率、累计放电能量与剩余续航（需配置 capacity_wh 才估算）。"
+            "读不到 1002/5 或字段未映射时派生值为 null、fresh=false，并保留已累计能量",
+            topic_out=self._topic_out(),
+        )
+
+    def start(self):
+        self.nodes.start_battery_polling()
+        return {"state": "running" if self.nodes._battery_running else "unavailable"}
+
+    def stop(self):
+        self.nodes.stop_battery_polling()
+        return {"state": "idle"}
+
+    def dispatch(self, action, args):
+        if action == "start": return self.start()
+        if action == "stop": return self.stop()
+        if action == "info":
+            with self.nodes.lock:
+                payload = dict(self.nodes.values.get("battery", {}))
+            return {**payload, "state": "running" if self.nodes._battery_running else "idle", "topic_out": self._topic_out()}
+        return self.nodes.read_battery()
 
 
 class M20MotionPlugin:
@@ -549,5 +678,11 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("battery", {}).get("enabled", False):
+        plugins.append(M20BatteryPlugin(nodes))
+        print("[bundle] M20BatteryPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20BatteryPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
