@@ -305,6 +305,27 @@ class PreviewBridge:
                 thread.join(.5)
 
 
+def subscribe_pnc_raw_monitor(node, qos, emit, get_message=None):
+    """Subscribe to raw PNC arm commands when official joint_msgs type support is available.
+
+    Never infers vendor-specific PD fields; any raw packet emits external_command.
+    If the container lacks joint_msgs, logs a warning and returns None so live
+    mode remains operable alongside the standard arm_joint_command monitor.
+    """
+    try:
+        if get_message is None:
+            from rosidl_runtime_py.utilities import get_message
+        kind = get_message("joint_msgs/msg/JointCommand")
+        def on_pnc_raw(raw):
+            emit({"kind": "external_command", "topic": "/motion/control/pnc/arm_joint_command",
+                  "serialized_bytes": len(raw)})
+        return node.create_subscription(kind, "/motion/control/pnc/arm_joint_command",
+                                        on_pnc_raw, qos, raw=True)
+    except Exception as exc:
+        print(f"[warn] pnc_raw_monitor_unavailable: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
 def serve(role, protocol):
     # Both normal streams are logs, never JSON IPC. The dedicated inherited
     # socket preserves large packets without logsafe truncation/scrubbing.
@@ -404,6 +425,9 @@ def serve(role, protocol):
                           "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
             subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
                 on_arm_command, qos))
+            pnc_sub = subscribe_pnc_raw_monitor(node, qos, emit)
+            if pnc_sub is not None:
+                subscriptions.append(pnc_sub)
             def mode_poll():
                 while not stop.is_set():
                     started = time.monotonic_ns()

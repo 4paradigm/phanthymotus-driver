@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_card import TeleopPreviewCard
 from agibot.A3.teleop_pipeline import OfflinePipeline
 from agibot.A3.teleop_kinematics import A3Kinematics, JOINT_NAMES, WAIST_NAMES
-from agibot.A3.teleop_bridge import PreviewBridge, JointSamples, core_environment, serve
+from agibot.A3.teleop_bridge import PreviewBridge, JointSamples, core_environment, serve, subscribe_pnc_raw_monitor
 from common.teleop_contract import validate_feedback
 import test_teleop_session as fixtures
 
@@ -714,6 +714,40 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.pipeline.session.engaged)
         self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
         self.assertIsNone(self.card.executor.lease)
+
+    def test_live_mode_halts_immediately_on_external_pnc_command(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append({
+            "kind": "external_command", "topic": "/motion/control/pnc/arm_joint_command",
+            "serialized_bytes": 48})
+        self.card.step()
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.pipeline.session.reason, "external_arm_command_detected")
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_pnc_raw_monitor_subscribes_raw_and_emits_external_command(self):
+        emitted = []
+        created = []
+        class FakeNode:
+            def create_subscription(self, kind, topic, cb, qos, **kw):
+                created.append((kind, topic, cb, qos, kw))
+                return "sub"
+        sub = subscribe_pnc_raw_monitor(FakeNode(), "qos", emitted.append,
+                                        get_message=lambda name: ("msg", name))
+        self.assertEqual(sub, "sub")
+        self.assertEqual(created[0][1], "/motion/control/pnc/arm_joint_command")
+        self.assertTrue(created[0][4]["raw"])
+        created[0][2](b"raw-cdr-payload")
+        self.assertEqual(emitted, [{
+            "kind": "external_command",
+            "topic": "/motion/control/pnc/arm_joint_command",
+            "serialized_bytes": 15}])
+        # Missing joint_msgs degrades safely without crashing.
+        def missing(name):
+            raise ModuleNotFoundError("joint_msgs")
+        self.assertIsNone(subscribe_pnc_raw_monitor(FakeNode(), "qos", emitted.append, get_message=missing))
 
     def test_live_mode_rejects_when_motion_player_port_is_still_listening(self):
         def still_open():
