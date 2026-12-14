@@ -1789,6 +1789,17 @@ class KuavoBundle:
                 return plugin.dispatch(action, args)
         return None
 
+    def action_response_sent(self, action_id):
+        for plugin in self.plugins:
+            hook = getattr(plugin, 'response_sent', None)
+            if hook is None:
+                continue
+            try:
+                hook(action_id)
+            except Exception as exc:
+                print(f'[bundle] {type(plugin).__name__} response hook failed: {_safe_log(str(exc))}',
+                      flush=True)
+
     def close(self):
         with self.tracker.lock:
             if self._closing:

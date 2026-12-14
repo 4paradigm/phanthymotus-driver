@@ -704,6 +704,65 @@ class TeachingCardTest(unittest.TestCase):
             self.assertFalse(bundle.tracker.active)
             plugin.stop()
 
+    def test_http_trial_reply_confirms_playback_and_allows_save(self):
+        import io
+        import tempfile
+        from email.message import Message
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            bundle.plugins = [plugin]
+            name = self.record(plugin)
+            draft = plugin.dispatch('new', {'filename': name})
+            preview = plugin.dispatch('trial', {'draft_id': draft['id']})
+
+            # Exercise the real bundle response hook without importing ROS.
+            tree = ast.parse((DRIVER / 'device.py').read_text())
+            node = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                        and n.name == 'KuavoBundle')
+            node.body = [method for method in node.body if isinstance(method, ast.FunctionDef)
+                         and method.name == 'action_response_sent']
+            namespace = {'_safe_log': str}
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(DRIVER / 'device.py'), 'exec'), namespace)
+            bundle.action_response_sent = types.MethodType(
+                namespace['KuavoBundle'].action_response_sent, bundle)
+            bundle.dispatch = lambda tool, args: plugin.dispatch(
+                args['action'], {key: value for key, value in args.items() if key != 'action'})
+
+            spec = importlib.util.spec_from_file_location('kuavo_http_test', DRIVER / 'main.py')
+            main = importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules, {'yaml': types.ModuleType('yaml')}):
+                spec.loader.exec_module(main)
+            main._bundle = bundle
+            arguments = {'action': 'trial', 'draft_id': draft['id'], 'execute': True,
+                         'preview_id': preview['preview_id'], 'workspace_clear': True,
+                         'take_control': True}
+            body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                               'params': {'name': 'kuavo5w_teaching',
+                                          'arguments': arguments}}).encode()
+            handler_class = main._handler()
+            handler = handler_class.__new__(handler_class)
+            handler.client_address = ('127.0.0.1', 12345)
+            handler.server = types.SimpleNamespace(server_port=15749)
+            handler.path = '/mcp'
+            handler.headers = Message()
+            handler.headers.add_header('Host', 'localhost:15749')
+            handler.headers.add_header('Content-Length', str(len(body)))
+            handler.rfile, handler.wfile = io.BytesIO(body), io.BytesIO()
+            handler.send_response = lambda status: None
+            handler.send_header = lambda *args: None
+            handler.end_headers = lambda: None
+            handler.do_POST()
+            response = json.loads(handler.wfile.getvalue())
+            result = json.loads(response['result']['content'][0]['text'])
+            self.assertEqual(result['status'], 'running')
+            plugin.workbench.observer.join(3)
+            self.assertEqual(plugin.workbench.draft['trial']['status'], 'completed')
+            self.assertIsNone(plugin.workbench.draft['trial']['result']['reason'])
+            saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '双臂测试',
+                                             'conditions': '活动范围清空',
+                                             'effect_confirmed': True})
+            self.assertIn('skill', saved)
+
     def test_trial_refuses_missing_confirmation_and_mistyped_token(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:

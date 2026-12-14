@@ -239,7 +239,8 @@ class Player:
                     'error': self._error, 'playing': self._state == 'playing',
                     'action_id': str(self._action_id) if self._action_id else None,
                     'status': self._outcome,
-                    'result': {'error': self._error, 'physical_stop_confirmed': False,
+                    'result': {'error': self._error, 'reason': self._error,
+                               'physical_stop_confirmed': False,
                                'published': self._published},
                     'tracking_error_rad': round(self._tracking, 3)}
 
@@ -367,7 +368,8 @@ class Player:
         finally:
             if self.await_response and not self._response_sent.wait(5):
                 outcome = 'error'
-                self._error = 'playback_response_not_confirmed'
+                if self._error is None:
+                    self._error = 'playback_response_not_confirmed'
             with self._lock, self.bundle.tracker.lock:
                 for channel, aid in reversed(list(self._leases.items())):
                     if self.bundle.tracker.current(channel, aid):
