@@ -1678,7 +1678,20 @@ def _stop_card(monkeypatch):
     calls = []
     ctrl = types.SimpleNamespace(publish_cmd=lambda *args: calls.append(args))
     loco = module.LocoPlugin({}, "robot", None, ctrl)
-    return module.EmergencyStopPlugin(loco), loco, calls
+    return module.EmergencyStopPlugin({}, "robot", None, loco=loco), loco, calls
+
+
+def test_emergency_stop_plugin_contract(monkeypatch):
+    card, loco, _ = _stop_card(monkeypatch)
+    assert loco.emergency_stop is card
+    tool = card.get_tool()
+    assert tool["name"] == card.PREFIX == "emergency_stop"
+    schema = tool["inputSchema"]
+    actions = schema["x-action-params"]
+    assert set(actions) == set(schema["properties"]["action"]["enum"])
+    for action in ("start", "stop", "engage", "info"):
+        assert actions[action]["params"] == []
+        assert actions[action]["description"].strip()
 
 
 def test_emergency_stop_exposes_release_parameters(monkeypatch):

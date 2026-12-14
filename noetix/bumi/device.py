@@ -401,7 +401,9 @@ class StatePlugin:
 class EmergencyStopPlugin:
     """Process-local latch for Bumi commands sharing the loco SDK writer."""
 
-    def __init__(self, loco):
+    PREFIX = "emergency_stop"
+
+    def __init__(self, plugin_config: dict, namespace: str, executor, loco):
         self.loco = loco
         self.latched = False
         self._requests = threading.Lock()
@@ -419,7 +421,7 @@ class EmergencyStopPlugin:
 
     def get_tool(self):
         return {
-            "name": "emergency_stop", "type": "actuator", "multiInstance": False,
+            "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": "Bumi 底盘软件急停。锁定驱动指令，实际停车需独立确认。不能替代硬件急停。",
             "inputSchema": {
                 "type": "object",
@@ -431,6 +433,8 @@ class EmergencyStopPlugin:
                 },
                 "required": ["action"],
                 "x-action-params": {
+                    "start": {"params": [], "description": "将卡片置为就绪，保留当前急停状态"},
+                    "stop": {"params": [], "description": "将卡片置为空闲，不触发或解除急停。底盘急停请调用 engage"},
                     "engage": {"params": [], "description": "锁定底盘并请求零速度"},
                     "info": {"params": [], "description": "查询锁定与请求状态"},
                     "release": {
