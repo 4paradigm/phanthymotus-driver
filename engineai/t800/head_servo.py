@@ -201,7 +201,6 @@ class HeadServoPlugin:
             topics_cfg.get("joint_override", DEFAULT_OVERRIDE_TOPIC)
         )
         self._ns = str(namespace or "t800").strip("/") or "t800"
-        self._activity_topic = f"/{self._ns}/state/head_servo/events"
         self._ros2 = ros2
         self._state = state
         self._conflict = conflict or (lambda: "")
@@ -287,7 +286,6 @@ class HeadServoPlugin:
         self._sink = None
         self._sub_node = None
         self._cmd_sub = None
-        self._activity_pub = None
         self._pub_node = None
         self._cmd_pub = None
         self._watchdog_stop = threading.Event()
@@ -297,7 +295,7 @@ class HeadServoPlugin:
         self._last_apply_at: float | None = None
         self._held_axes: set[int] = set()
         self._desired_command: list[float] = [0.0] * 6
-        self._output_velocity: list[float] = [0.0] * 6
+        self._requested_nonzero: tuple[bool, bool] = (False, False)
         self._lease_expires_at_ms: float | None = None
         self._session_stamp_ms = 0
         self._last_published: dict | None = None
@@ -406,13 +404,6 @@ class HeadServoPlugin:
                 {
                     "format": "control/velocity",
                     "desc": "motus.control/1 twist 速度流（使用 wy 俯仰与 wz 偏航）",
-                }
-            ],
-            "topic_out": [
-                {
-                    "topic": self._activity_topic,
-                    "format": "data/json",
-                    "desc": "头部伺服状态切换活动流（watchdog_hold、resumed_from_watchdog、paused、resumed_from_pause）",
                 }
             ],
             "configSchema": {
@@ -579,7 +570,7 @@ class HeadServoPlugin:
         if switching_mode and self._sink is not None:
             self._sink.rebase([0.0] * 6)
             self._desired_command = [0.0] * 6
-            self._output_velocity = [0.0] * 6
+            self._requested_nonzero = (False, False)
             self._lease_expires_at_ms = None
             self._session_stamp_ms = int(time.time() * 1000)
             self._target_rad = None
@@ -591,12 +582,6 @@ class HeadServoPlugin:
             self._hold()
         return None
 
-    def _admission_descriptor(self):
-        # 输入只做准入校验；加速度按执行周期的真实 dt 限制，避免再按视觉帧限一次斜坡。
-        descriptor = copy.deepcopy(self._descriptor)
-        descriptor["limits"]["max_delta_per_step"] = None
-        return parse_descriptor(descriptor)
-
     def _config(self, args: dict) -> dict:
         with self._lock:
             err = self._apply_config(args)
@@ -604,7 +589,7 @@ class HeadServoPlugin:
                 return {"state": "error", "error": err}
             if self._sink is not None:
                 try:
-                    self._sink.reconfigure(self._admission_descriptor())
+                    self._sink.reconfigure(self._parsed_descriptor)
                 except ValueError as exc:
                     return {"state": "error", "error": str(exc)}
         return self._info()
@@ -639,7 +624,7 @@ class HeadServoPlugin:
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
             self._session_stamp_ms = int(time.time() * 1000)
             self._sink = ControlSink(
-                self._admission_descriptor(),
+                self._parsed_descriptor,
                 self._stage_command,
                 on_watchdog=self._hold,
                 on_abort=self._hold,
@@ -658,7 +643,7 @@ class HeadServoPlugin:
             self._last_apply_at = None
             self._held_axes.clear()
             self._desired_command = [0.0] * 6
-            self._output_velocity = [0.0] * 6
+            self._requested_nonzero = (False, False)
             self._lease_expires_at_ms = None
             self._last = None
             self._last_error = ""
@@ -712,16 +697,6 @@ class HeadServoPlugin:
         if len(self._events) > 32:
             del self._events[:-32]
         print(msg, flush=True)
-        pub = self._activity_pub
-        if pub is not None:
-            try:
-                from std_msgs.msg import String
-
-                ros_msg = String()
-                ros_msg.data = json.dumps(entry, ensure_ascii=False)
-                pub.publish(ros_msg)
-            except (ImportError, RuntimeError, OSError, ValueError, TypeError, AttributeError) as exc:
-                print(f"[head_servo] activity publish error: {exc}", flush=True)
         cb = self._on_activity
         if cb is not None:
             try:
@@ -772,7 +747,7 @@ class HeadServoPlugin:
             self._last_apply_at = None
             self._held_axes.clear()
             self._desired_command = [0.0] * 6
-            self._output_velocity = [0.0] * 6
+            self._requested_nonzero = (False, False)
             self._lease_expires_at_ms = None
             self._session_stamp_ms = int(time.time() * 1000)
             if self._sink is not None:
@@ -884,10 +859,6 @@ class HeadServoPlugin:
             return {
                 "state": state,
                 "input_topic": self._input_topic,
-                "activity_topic": self._activity_topic,
-                "topic_out": [
-                    {"topic": self._activity_topic, "format": "data/json"}
-                ],
                 "max_ttl_ms": MAX_TTL_MS,
                 "control_rate_hz": self._control_hz,
                 "control_thread_alive": (
@@ -962,12 +933,8 @@ class HeadServoPlugin:
         # Persistent domain-42 node; only the velocity subscription is cycled.
         if self._sub_node is None:
             sub_node = Node("t800_head_servo_sub", context=self._ros2.ctx_core)
-            activity_pub = sub_node.create_publisher(
-                String, self._activity_topic, reliable_qos
-            )
             self._ros2.executor_core.add_node(sub_node)
             self._sub_node = sub_node
-            self._activity_pub = activity_pub
         self._destroy_subscription(self._cmd_sub)
         self._cmd_sub = self._sub_node.create_subscription(
             String, topic, self._on_message, cmd_qos
@@ -1030,12 +997,12 @@ class HeadServoPlugin:
     # ── callbacks & control execution ────────────────────────────────────────
 
     def _stage_command(self, values, _gripper=None) -> None:
-        """只保存通过准入的期望，硬件发布由执行循环负责。"""
+        """只保存经 ControlSink 准入与步进钳位后的速度，硬件积分发布由执行循环负责。"""
         self._desired_command = list(values)
 
     def _block_output(self, reason: str) -> None:
         self._desired_command = [0.0] * 6
-        self._output_velocity = [0.0] * 6
+        self._requested_nonzero = (False, False)
         self._lease_expires_at_ms = None
         self._last_apply_at = None
         self._held_axes.clear()
@@ -1096,6 +1063,17 @@ class HeadServoPlugin:
             outcome = sink.submit(payload)
             if outcome.applied:
                 self._lease_expires_at_ms = outcome.expires_at_ms
+                raw_vals = payload.get("values") if isinstance(payload, dict) else None
+                if isinstance(raw_vals, (list, tuple)) and len(raw_vals) == 6:
+                    self._requested_nonzero = (
+                        abs(float(raw_vals[4])) >= 1e-6,
+                        abs(float(raw_vals[5])) >= 1e-6,
+                    )
+                else:
+                    self._requested_nonzero = (
+                        abs(self._desired_command[4]) >= 1e-6,
+                        abs(self._desired_command[5]) >= 1e-6,
+                    )
                 self._counts["accepted"] += 1
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
@@ -1133,17 +1111,7 @@ class HeadServoPlugin:
                 if self._override_active:
                     self._apply([0.0] * 6)
                 return
-            delta = self._angular_accel * self._control_dt(now)
-            values = [0.0] * 6
-            for idx in (4, 5):
-                limit = self._max_wy if idx == 4 else self._max_wz
-                desired = _clamp(self._desired_command[idx], -limit, limit)
-                baseline = _clamp(self._output_velocity[idx], -limit, limit)
-                values[idx] = (
-                    0.0 if abs(desired) < 1e-6 else
-                    _clamp(desired, baseline - delta, baseline + delta)
-                )
-            self._apply(values)
+            self._apply(list(self._desired_command))
 
     def _safety_check(self) -> tuple[str | None, dict[int, float] | None]:
         if self._state is None:
@@ -1217,7 +1185,6 @@ class HeadServoPlugin:
             self._integrate_target(
                 wy, wz, now, actual=None if stale else actual, require_status=False
             )
-            self._output_velocity = list(values)
             self._counts["dry_run_commands"] += 1
             self._last_error = ""
             self._last = {"verdict": "DRY_RUN", "reason": ""}
@@ -1260,14 +1227,23 @@ class HeadServoPlugin:
             wz=velocities[1],
         )
         if published:
-            self._output_velocity = [0.0, 0.0, 0.0, 0.0, *velocities]
+            if (
+                self._sink is not None
+                and (
+                    abs(velocities[0] - wy) > 1e-9
+                    or abs(velocities[1] - wz) > 1e-9
+                )
+            ):
+                self._sink.rebase([0.0, 0.0, 0.0, 0.0, *velocities])
             self._announce_resume()
             if not any(velocities):
                 self._last = {"verdict": "HOLD", "reason": "zero or limited velocity"}
         else:
             self._desired_command = [0.0] * 6
-            self._output_velocity = [0.0] * 6
+            self._requested_nonzero = (False, False)
             self._lease_expires_at_ms = None
+            if self._sink is not None:
+                self._sink.rebase([0.0] * 6)
 
     def _announce_resume(self) -> None:
         if self._holding_state == "watchdog_hold" and self._lease_expires_at_ms is not None:
@@ -1317,9 +1293,14 @@ class HeadServoPlugin:
             self._target_rad[HEAD_YAW_INDEX] + wz * dt, yaw_min, yaw_max
         )
 
-        # 只有请求停轴时才锚定实测角；换向斜坡经过零速时沿用上一拍的目标角。
-        for index, velocity, desired in zip(HEAD_INDICES, (wy, wz), self._desired_command[4:6]):
-            if abs(velocity) < 1e-6 and abs(desired) < 1e-6:
+        # 只有显式请求停轴时才锚定实测角；换向被 ControlSink 步进钳位经过零速时沿用上一拍目标角。
+        for index, velocity, desired, req_nonzero in zip(
+            HEAD_INDICES,
+            (wy, wz),
+            self._desired_command[4:6],
+            self._requested_nonzero,
+        ):
+            if abs(velocity) < 1e-6 and abs(desired) < 1e-6 and not req_nonzero:
                 if index not in self._held_axes and has_status:
                     self._target_rad[index] = measured[index]
                 self._held_axes.add(index)
@@ -1460,7 +1441,7 @@ class HeadServoPlugin:
         """撤销运动租约；到期发送真实零速保持，中断/停机释放覆盖。"""
         self._counts["holds"] += 1
         self._desired_command = [0.0] * 6
-        self._output_velocity = [0.0] * 6
+        self._requested_nonzero = (False, False)
         self._lease_expires_at_ms = None
         self._last_apply_at = None
         if self._sink is not None:

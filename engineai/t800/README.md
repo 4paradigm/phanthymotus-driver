@@ -115,8 +115,7 @@ Gesture/Head 的 planner cancel 无论发布
 剩余租约必须 > 0）后积分转换为 Domain 69 的
 `/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。状态切换
 （`watchdog_hold`、`resumed_from_watchdog`、`paused`、`resumed_from_pause`）
-会同步上报至 `MotionEventsPlugin` 并发布到 Domain 42 活动流话题
-`/{ns}/state/head_servo/events`（`data/json`），不逐帧刷屏。默认开启
+会同步上报至 `MotionEventsPlugin` 活动流，不额外暴露卡片 `topic_out` 也不逐帧刷屏。默认开启
 `dry_run=true` 供首次上机空跑验流；启用、启动或恢复真机输出（`dry_run=false`）
 必须显式传入 `confirm=true`，且要求机器人处于 `lower_body_balance` 且
 `/motion/motion_state`、`/hardware/joint_state`、`/hardware/power_info` 与
@@ -126,9 +125,11 @@ Gesture/Head 的 planner cancel 无论发布
 释放头部覆盖；若释放包发送失败则保持 fail-closed 门禁直到重试成功。
 
 视觉输入的 `expected_hz`（默认 15 Hz）与关节执行的 `control_rate_hz`（默认
-100 Hz，配置范围 `[50, 200]`）独立。接收回调只校验并保存期望角速度及剩余租约，
-执行循环按真实周期限制角加速度、积分并裁剪软限位/位置前瞻，每周期复核状态与
-头部仲裁。限位后的速度与有效位置增量保持一致，不再朝限位外施加速度参考。
+100 Hz，配置范围 `[50, 200]`）独立。输入帧的新鲜度、仲裁、步进钳位
+（`limits.max_delta_per_step = angular_acceleration / expected_hz`）与硬限位
+统一由共享 `ControlSink` 按公开描述符执行并维护基线/rebase；执行循环仅在有效
+租约内按真实周期将已准入速度积分转换为连续关节目标，并裁剪软限位/位置前瞻、
+每周期复核状态与头部仲裁。限位后的速度与有效位置增量保持一致，不再朝限位外施加速度参考。
 调度落后时最多积分两个执行周期，不补跑积压周期，也不通过重复发送来延长输入租约。
 运行中收紧速度、角度或前瞻限制会撤销旧租约并真实保持，需新输入重新准入。
 新角度范围若排除了当前实际角度或已有目标则拒绝配置；执行期间实际角度已在软限位外

@@ -53,40 +53,53 @@ def servo_clock(monkeypatch):
 
 def test_sparse_input_generates_continuous_acceleration_limited_output(servo_clock):
     s = servo_clock
+    # ControlSink clamps 0.6 rad/s to max_delta_per_step = 3.0 / 15.0 = 0.2 rad/s,
+    # then the 100 Hz loop densifies position targets inside the active lease.
     s.send(wz=0.6)
     assert s.published == []
+    assert s.plugin._sink.counters.get("clamped") == 1
     assert s.plugin._info()["last_command"] == [0.0] * 6
     for _ in range(8):
         s.advance()
     assert len(s.published) == 8
     assert s.plugin._counts["received"] == 1
     velocities = [msg.velocity[1] for msg in s.published]
-    assert velocities == pytest.approx([0.03 * i for i in range(1, 9)])
+    assert velocities == pytest.approx([0.2] * 8)
     targets = [msg.position[1] for msg in s.published]
     assert all(b > a for a, b in pairwise(targets))
-    assert max(b - a for a, b in pairwise(targets)) < 0.003
+    assert max(b - a for a, b in pairwise(targets)) == pytest.approx(0.002, abs=1e-6)
     info = s.plugin._info()
     assert info["control_rate_hz"] == 100.0
-    assert info["desired_command"][5] == 0.6
-    assert info["last_command"][5] == pytest.approx(velocities[-1])
+    assert info["desired_command"][5] == pytest.approx(0.2)
+    assert info["last_command"][5] == pytest.approx(0.2)
     assert info["last_published"]["position_rad"] == s.published[-1].position
 
 
 def test_reversal_integrates_through_zero_with_lagging_feedback(servo_clock):
     s = servo_clock
-    # 反馈停在原位，目标角保持在前瞻范围内。两轴以相反方向开始换向。
-    s.send(wy=-0.3, wz=0.3, ttl_ms=300)
-    for _ in range(10):
+    # 反馈停在原位，目标角保持在前瞻范围内。两轴以相反方向开始换向，
+    # 步进钳位由 ControlSink 负责（0.2 -> 0.0 -> -0.2），经过零速时不重置目标角。
+    s.send(wy=-0.2, wz=0.2, ttl_ms=300)
+    for _ in range(5):
         s.advance()
-    assert s.published[-1].velocity == pytest.approx([-0.3, 0.3])
+    assert s.published[-1].velocity == pytest.approx([-0.2, 0.2])
+    peak_position = list(s.published[-1].position)
+    assert peak_position[0] < 0 < peak_position[1]
 
-    s.send(wy=0.3, wz=-0.3, ttl_ms=300)
-    for step in range(1, 13):
+    # First reversal packet is step-clamped by ControlSink onto exact zero;
+    # target position must stay anchored at peak_position rather than snapping to 0.
+    s.send(wy=0.2, wz=-0.2, ttl_ms=300)
+    s.advance()
+    assert s.published[-1].velocity == pytest.approx([0.0, 0.0], abs=1e-9)
+    assert s.published[-1].position == pytest.approx(peak_position, abs=1e-9)
+
+    # Next reversal packet steps smoothly to (+0.2, -0.2) from peak_position.
+    s.send(wy=0.2, wz=-0.2, ttl_ms=300)
+    for _ in range(5):
         previous = s.published[-1]
         s.advance()
         current = s.published[-1]
-        yaw_speed = 0.3 - step * 0.03
-        assert current.velocity == pytest.approx([-yaw_speed, yaw_speed], abs=1e-9)
+        assert current.velocity == pytest.approx([0.2, -0.2], abs=1e-9)
         for axis in (0, 1):
             assert current.position[axis] - previous.position[axis] == pytest.approx(
                 current.velocity[axis] * 0.01, abs=1e-9
@@ -187,8 +200,8 @@ def test_scheduler_overrun_does_not_jump_a_whole_missing_interval(servo_clock):
     before = s.published[-1]
     s.advance(0.1)
     after = s.published[-1]
-    assert after.velocity[1] - before.velocity[1] <= 0.06 + 1e-9
-    assert after.position[1] - before.position[1] < 0.003
+    assert after.velocity[1] == pytest.approx(0.2)
+    assert after.position[1] - before.position[1] == pytest.approx(0.2 * 0.02, abs=1e-6)
     assert len(s.published) == 2
 
 
@@ -306,9 +319,10 @@ def test_max_lead_clamp_does_not_keep_velocity_pointing_outward(servo_clock):
 def test_tightening_velocity_limit_cancels_cached_command_and_publishes_hold(servo_clock):
     s = servo_clock
     s.send(wz=0.8, ttl_ms=500)
-    for _ in range(12):
-        s.advance()
-    assert s.published[-1].velocity[1] == pytest.approx(0.36)
+    s.advance()
+    s.send(wz=0.8, ttl_ms=500)
+    s.advance()
+    assert s.published[-1].velocity[1] == pytest.approx(0.4)
     result = s.plugin.dispatch("config", {"max_wz": 0.1})
     assert result["state"] == "running"
     assert s.published[-1].velocity == [0.0, 0.0]
@@ -390,7 +404,7 @@ def test_pause_resume_cannot_restart_old_input_or_queued_commands(servo_clock):
     assert len(s.published) == before
     s.send()
     s.advance()
-    assert s.published[-1].velocity[1] == pytest.approx(0.03)
+    assert s.published[-1].velocity[1] == pytest.approx(0.2)
 
 
 def test_publish_failure_keeps_last_successful_output_and_stops_motion(servo_clock, monkeypatch):

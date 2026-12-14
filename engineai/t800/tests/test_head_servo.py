@@ -179,13 +179,12 @@ def test_descriptor_and_tool_contract():
     assert tool["inputSchema"]["x-resource"] == ["head"]
     assert tool["inputSchema"]["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert tool["topic_in"][0]["format"] == "control/velocity"
-    assert tool["topic_out"][0]["topic"] == "/ubuntu/state/head_servo/events"
-    assert tool["topic_out"][0]["format"] == "data/json"
+    assert "topic_out" not in tool
 
     info = plugin._info()
     assert info["max_ttl_ms"] == HS.MAX_TTL_MS
-    assert info["activity_topic"] == "/ubuntu/state/head_servo/events"
-    assert info["topic_out"] == [{"topic": "/ubuntu/state/head_servo/events", "format": "data/json"}]
+    assert "activity_topic" not in info
+    assert "topic_out" not in info
     desc = info["control_interface"]
     assert desc["control_interface"] == "motus.control/1"
     assert desc["mode"] == "twist"
@@ -276,7 +275,7 @@ def test_control_sink_requires_fresh_observation_and_bounded_ttl(monkeypatch):
         plugin.stop()
 
 
-def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monkeypatch):
+def test_watchdog_resume_activity_wired_to_motion_events(monkeypatch):
     import json as _json
 
     pub, published = _install_fake_interface_protocol(monkeypatch)
@@ -336,12 +335,6 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
             recorded_motion_events.append(kwargs)
             return kwargs
 
-    activity_topic_messages = []
-
-    class FakeActivityPub:
-        def publish(self, msg):
-            activity_topic_messages.append(_json.loads(msg.data))
-
     bundle = object.__new__(MAIN.T800DeviceBundle)
     bundle._motion_events = RecordingMotionEvents()
     bundle._motion_interrupt_group = None
@@ -358,7 +351,6 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
     servo._cmd_pub = pub
-    servo._activity_pub = FakeActivityPub()
 
     try:
         started = servo.dispatch("start", {"confirm": True})
@@ -369,9 +361,8 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
         servo._tick()
         assert len(published) == 1
         assert recorded_motion_events == []
-        assert activity_topic_messages == []
 
-        # 2) Silence beyond WATCHDOG_MS triggers watchdog_hold once on both paths.
+        # 2) Silence beyond WATCHDOG_MS triggers watchdog_hold once on MotionEvents.
         now_mono[0] += (HS.WATCHDOG_MS + 100) / 1000.0
         servo._tick()
         now_mono[0] += (HS.WATCHDOG_MS + 100) / 1000.0
@@ -382,17 +373,15 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
         assert recorded_motion_events[0]["source_tool"] == "head_servo"
         assert recorded_motion_events[0]["severity"] == "warning"
         assert recorded_motion_events[0]["phase"] == "holding"
-        assert [m["event"] for m in activity_topic_messages] == ["watchdog_hold"]
 
         # 3) Safety-blocked command while holding must NOT announce resume.
         state.motion = "pd_stand"
         servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=2))))
         assert servo._info()["holding_state"] == "watchdog_hold"
         assert [e["event_type"] for e in recorded_motion_events] == ["watchdog_hold"]
-        assert [m["event"] for m in activity_topic_messages] == ["watchdog_hold"]
 
         # 4) Return to lower_body_balance and send two fresh valid commands ->
-        #    resumed_from_watchdog emitted exactly ONCE to MotionEvents & activity topic.
+        #    resumed_from_watchdog emitted exactly ONCE to MotionEvents.
         state.motion = "lower_body_balance"
         now_mono[0] += 0.1
         servo._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.2, -0.2, seq=3))))
@@ -410,11 +399,6 @@ def test_watchdog_resume_activity_wired_to_motion_events_and_activity_topic(monk
         assert resume_ev["source_tool"] == "head_servo"
         assert resume_ev["severity"] == "warning"
         assert resume_ev["phase"] == "resumed"
-        assert [m["event"] for m in activity_topic_messages] == [
-            "watchdog_hold",
-            "resumed_from_watchdog",
-        ]
-        assert activity_topic_messages[-1]["source"] == "head_servo"
     finally:
         servo.stop()
 
@@ -727,18 +711,68 @@ def test_safety_blocked_messages_do_not_advance_sink_ramp_or_watchdog(monkeypatc
     assert plugin._sink._active is False
     assert plugin._sink._last_values == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    # 开门后由执行循环从零起坡，执行频率 100Hz 与视觉期望 15Hz 分离。
+    # 开门后由共享 ControlSink 按公开描述符 max_delta_per_step = 3.0 / 15.0 = 0.2 rad/s 钳位起坡。
     state.motion = "lower_body_balance"
     raw_open = types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 1.0, seq=6)))
     plugin._on_message(raw_open)
     assert len(published) == 0
+    assert plugin._sink.counters.get("clamped") == 1
+    assert plugin._sink._last_values == pytest.approx((0.0, 0.0, 0.0, 0.0, 0.2, 0.2))
     plugin._tick()
 
     assert len(published) == 1
     assert plugin._counts["accepted"] == 1
-    assert published[-1].velocity[0] == pytest.approx(0.03, abs=1e-4)
-    assert published[-1].velocity[1] == pytest.approx(0.03, abs=1e-4)
+    assert published[-1].velocity[0] == pytest.approx(0.2, abs=1e-4)
+    assert published[-1].velocity[1] == pytest.approx(0.2, abs=1e-4)
+
+    # 第二条同类高速度指令继续由 ControlSink 从 0.2 钳位至 0.4，不绕过共享描述符。
+    now_mono[0] += 0.07
+    plugin._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 1.0, seq=7))))
+    assert plugin._sink.counters.get("clamped") == 2
+    assert plugin._sink._last_values == pytest.approx((0.0, 0.0, 0.0, 0.0, 0.4, 0.4))
+    plugin._tick()
+    assert published[-1].velocity[0] == pytest.approx(0.4, abs=1e-4)
+    assert published[-1].velocity[1] == pytest.approx(0.4, abs=1e-4)
     plugin.stop()
+
+
+def test_control_sink_uses_published_max_delta_per_step_on_start_and_reconfigure(monkeypatch):
+    import json as _json
+
+    pub, published = _install_fake_interface_protocol(monkeypatch)
+    state = FakeState(motion="lower_body_balance")
+    plugin = _make_plugin(
+        dry_run=False,
+        expected_hz=15.0,
+        angular_acceleration=3.0,
+        max_wy=0.6,
+        max_wz=1.0,
+        state=state,
+    )
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    plugin._cmd_pub = pub
+
+    try:
+        started = plugin.dispatch("start", {"confirm": True})
+        assert started["state"] == "running"
+        expected_step = tuple(started["control_interface"]["limits"]["max_delta_per_step"])
+        assert expected_step == pytest.approx((0.2,) * 6)
+        assert plugin._sink.descriptor.max_delta_per_step == expected_step
+
+        # Step clamp is performed by ControlSink itself using the published descriptor.
+        plugin._on_message(types.SimpleNamespace(data=_json.dumps(_twist_msg(0.6, 0.9, seq=1))))
+        assert plugin._sink.counters.get("clamped") == 1
+        assert plugin._desired_command[4:6] == pytest.approx([0.2, 0.2])
+        plugin._tick()
+        assert published[-1].velocity == pytest.approx([0.2, 0.2])
+
+        # Reconfiguring limits keeps max_delta_per_step intact inside ControlSink.
+        reconfigured = plugin.dispatch("config", {"max_wz": 0.8})
+        assert reconfigured["state"] == "running"
+        assert plugin._sink.descriptor.max_delta_per_step == expected_step
+    finally:
+        plugin.stop()
 
 
 def test_info_never_sets_top_level_error_and_clears_last_error_on_recovery(monkeypatch):
@@ -852,14 +886,14 @@ def test_open_ros_registers_persistent_nodes_on_both_executors(monkeypatch):
     plugin._open_ros("/actucore/navi/cmd")
     assert len(added_robot) == 1 and added_robot[0].name == "t800_head_servo_pub"
     assert len(added_core) == 1 and added_core[0].name == "t800_head_servo_sub"
-    assert added_core[0].pubs == ["/ubuntu/state/head_servo/events"]
+    assert added_core[0].pubs == []
     first_sub = plugin._cmd_sub
 
     # Second start reuses persistent nodes without re-adding them.
     plugin._open_ros("/actucore/navi/head_cmd")
     assert len(added_robot) == 1
     assert len(added_core) == 1
-    assert added_core[0].pubs == ["/ubuntu/state/head_servo/events"]
+    assert added_core[0].pubs == []
     assert first_sub.destroyed is True
     assert plugin._cmd_sub.topic == "/actucore/navi/head_cmd"
 
