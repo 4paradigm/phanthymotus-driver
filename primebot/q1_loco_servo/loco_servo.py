@@ -224,7 +224,11 @@ class LocoServoCard:
             return
         try:
             if self.stream is stream:
-                stream.submit(message)
+                was_holding = stream.sink.holding
+                result = stream.submit(message)
+                resumed = was_holding and not stream.sink.holding
+                if resumed and result["verdict"] in ("applied", "clamped"):
+                    print("[loco_servo] velocity stream resumed after watchdog hold", flush=True)
         finally:
             self.lock.release()
 

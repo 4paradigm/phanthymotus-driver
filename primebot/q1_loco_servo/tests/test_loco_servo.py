@@ -174,6 +174,30 @@ class CardTest(unittest.TestCase):
         self.assertNotEqual(stream.velocity, ZERO)
         self.assertFalse(stream.info()["holding"])
 
+    def test_watchdog_resume_emits_one_bounded_log_event(self):
+        now = 10.0
+        stream = VelocityStream(clock=lambda: now, wall_clock=lambda: now + 10)
+        card = LocoServoCard(Mock())
+        card.stream = stream
+
+        with patch("builtins.print") as log_event:
+            card._receive(stream, json.dumps(command()))
+            now += .21
+            card._watchdog(stream)
+            self.assertTrue(stream.sink.holding)
+
+            now += .1
+            fresh_stamp = round((now + 10) * 1000)
+            card._receive(stream, json.dumps(command(2, fresh_stamp)))
+            self.assertFalse(stream.sink.holding)
+
+            now += .06
+            fresh_stamp = round((now + 10) * 1000)
+            card._receive(stream, json.dumps(command(3, fresh_stamp)))
+
+        log_event.assert_called_once_with(
+            "[loco_servo] velocity stream resumed after watchdog hold", flush=True)
+
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()
         card = LocoServoCard(ros)

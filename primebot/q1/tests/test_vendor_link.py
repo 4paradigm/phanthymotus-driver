@@ -277,6 +277,40 @@ class VendorLinkTest(unittest.TestCase):
         finally:
             link.close()
 
+    def test_velocity_ack_uses_link_request_id_and_releases_next_frame(self):
+        link = VendorLink(93)
+        transport, child_events, motion = FakeTransport(), [], Mock()
+        motion.set_servo_velocity.return_value = {"accepted": True}
+        session = LinkSession(transport, child_events.append, motion)
+        conn = Mock()
+        try:
+            first = {"seq": 9001, "values": [0.2, 0.0, 0.0]}
+            link.offer_velocity(first)
+            link._send_latest_velocity(conn)
+            kind, first_rid, payload, deadline = conn.send.call_args.args[0]
+            self.assertEqual((kind, payload), ("velocity", first))
+            self.assertNotEqual(first_rid, payload["seq"])
+
+            session.handle(kind, first_rid, payload, deadline)
+            first_ack = child_events.pop()
+            self.assertEqual(first_ack[:2], ("velocity_ack", first_rid))
+            link._route(first_ack)
+
+            second = {"seq": 9002, "values": [0.0, 0.0, 0.0]}
+            link.offer_velocity(second)
+            link._send_latest_velocity(conn)
+            self.assertEqual(conn.send.call_count, 2)
+            kind, second_rid, payload, deadline = conn.send.call_args_list[-1].args[0]
+            self.assertEqual((kind, payload), ("velocity", second))
+            self.assertNotEqual(second_rid, payload["seq"])
+
+            session.handle(kind, second_rid, payload, deadline)
+            second_ack = child_events.pop()
+            self.assertEqual(second_ack[:2], ("velocity_ack", second_rid))
+            link._route(second_ack)
+        finally:
+            link.close()
+
     def test_a_dead_link_reports_its_running_motion_as_unknown(self):
         link = VendorLink(93, target=lost_link)
         done = []

@@ -54,7 +54,7 @@ class LinkSession:
                     result = self.motion.set_servo_velocity(payload) if self.motion else {"accepted": False}
             except Exception as exc:  # malformed frames must not kill the vendor link
                 result = {"accepted": False, "reason": str(exc)}
-            self.send(("velocity_ack", payload.get("seq"), result))
+            self.send(("velocity_ack", rid, result))
             return
         if kind == "locomotion":
             action, args = payload
