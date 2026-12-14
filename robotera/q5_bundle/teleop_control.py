@@ -519,31 +519,34 @@ class Plugin:
         command_topic = (self._binding or {}).get("command_topic", COMMAND_TOPIC)
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
-            "description": "Q5 双臂遥操（当前仅 shadow）：PICO 输入帧经相对映射+逆解计算双臂目标，先 start，再 calibrate 确认基准，之后逐帧 submit_frame。只计算、不向 Q5 下发任何运动命令；live 路径在真机 latency/stop 标定完成前结构性不可用。",
+            "description": "Q5 双臂遥操（当前仅 shadow）：支持轨迹录制、检查与回放，PICO 输入帧经相对映射+逆解计算双臂目标。录制/回放需要 live 映射遥操；live 路径在真机 latency/stop 标定完成前结构性不可用。",
             "configSchema": {"type": "object", "additionalProperties": False,
                              "properties": {"usage_guide": usage_guide}},
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
                 "properties": {
                     "action": {"type": "string", "enum": [
-                        "start", "calibrate", "submit_frame", "stop", "info"]},
+                        "info", "config", "start", "stop", "record_start",
+                        "record_stop", "recordings", "inspect",
+                        "start_difference", "play", "action_status"]},
                     "input_topic": {"type": "string"},
-                    "frame": {"type": "object", "description": "PICO 输入帧：head_reference/left/right，各含 tracked、position、orientation_xyzw"},
+                    "filename": {"type": "string"},
+                    "action_id": {"type": "string"},
                 },
                 "x-resource": ["arm_l", "arm_r"],
                 "x-action-params": {
-                    "start": {"params": ["input_topic"]},
-                    "calibrate": {"params": ["frame"]},
-                    "submit_frame": {"params": ["frame"]},
-                    "stop": {"params": []},
-                    "info": {"params": []},
+                    "info": {"params": []}, "config": {"params": []},
+                    "start": {"params": ["input_topic"]}, "stop": {"params": []},
+                    "record_start": {"params": []},
+                    "record_stop": {"params": []},
+                    "recordings": {"params": []},
+                    "inspect": {"params": ["filename"]},
+                    "start_difference": {"params": ["filename"]},
+                    "play": {"params": ["filename"]},
+                    "action_status": {"params": ["action_id"]},
                 },
-                # live calibrate 是后台 worker（厂商位置直控准备十几秒），返回
-                # action_id 后经 ACP 回 completed/error/cancelled；不声明 x-completion
-                # 时 Agent Core 没有 pending 可关联，回执会落空。shadow 校准同步返回、
-                # 不带 action_id，按 ACP 约定不注册 pending，直接放行。超时覆盖三段
-                # 厂商服务等待 + 动作队列，留足余量。
-                "x-completion": {"actions": ["calibrate"], "timeout": 120},
+                # 与 G1 对齐：play 是长动作，直放（filename 即可）。
+                "x-completion": {"actions": ["play"], "timeout": 620},
             },
             # Canvas needs the same port metadata G1 advertises: without it the
             # PICO output port and this card's command input cannot be wired.
@@ -1039,6 +1042,7 @@ class Plugin:
                                if self._sink is not None else {}),
             "router": self._router.status() if self._available else None,
             "binding": self._binding,
+            **self.trajectory.info(),
             **{k: self.get_tool()[k] for k in ("topic_in", "topic_out")},
         }
 
@@ -1081,16 +1085,23 @@ class Plugin:
 
     def dispatch(self, action, args):
         try:
+            if action in ("info", "config"):
+                return self.info()
             if action == "start":
                 return self.begin_session(args)
+            # 与 G1 对齐的轨迹动作，直接复用同一个 TrajectoryControl；
+            # calibrate/submit_frame 仍保留为 bridge 内部动作，不进入下拉。
+            if action in ("record_start", "record_stop", "recordings",
+                          "inspect", "start_difference", "play", "action_status"):
+                if action == "play":
+                    args = dict(args, _tool=CARD)
+                return self.trajectory.dispatch(action, args)
             if action == "calibrate":
                 return self.calibrate(args.get("frame"))
             if action == "submit_frame":
                 return self.submit_frame(args.get("frame"))
             if action == "stop":
                 return self.stop()
-            if action == "info":
-                return self.info()
             return None
         except (ValueError, RuntimeError, OSError) as exc:
             return _failure("TELEOP_ERROR", str(exc))

@@ -972,6 +972,15 @@ def t_tool_exposes_teleop_ports():
     assert schema["x-resource"] == ["arm_l", "arm_r"]
     assert "input_topic" in schema["properties"]
     assert schema["x-action-params"]["start"]["params"] == ["input_topic"]
+    # 卡面动作集与 G1 对齐；calibrate/submit_frame 仅保留为 bridge 内部动作。
+    assert schema["properties"]["action"]["enum"] == [
+        "info", "config", "start", "stop", "record_start", "record_stop",
+        "recordings", "inspect", "start_difference", "play", "action_status"]
+    assert set(schema["x-action-params"]) == {
+        "info", "config", "start", "stop", "record_start", "record_stop",
+        "recordings", "inspect", "start_difference", "play", "action_status"}
+    assert plugin.dispatch("config", {})["ok"] is True
+    assert isinstance(plugin.dispatch("recordings", {})["recordings"], list)
 
 
 def t_start_binding_input_topic():
@@ -986,15 +995,14 @@ def t_start_binding_input_topic():
     assert plugin.get_tool()["topic_in"][0]["topic"] == "/teleop/command"
 
 
-# calibrate 必须声明异步 completion：live 走后台 worker 并回 ACP 终态，
-# 不声明 x-completion 时 Agent Core 不会登记 pending，回执无处关联。
-def t_calibrate_declares_completion():
+# 与 G1 对齐：play 是长动作，声明异步 completion。
+def t_play_declares_completion():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
     schema = plugin.get_tool()["inputSchema"]
     completion = schema.get("x-completion")
-    assert completion is not None, "calibrate 异步回执必须在 schema 声明"
-    assert completion["actions"] == ["calibrate"]
-    assert completion["timeout"] >= 60
+    assert completion is not None, "play 异步回执必须在 schema 声明"
+    assert completion["actions"] == ["play"]
+    assert completion["timeout"] >= 600
     info = plugin.info()
     assert info["live_available"] is False
     assert "pending" in info["live_blocked_reason"]
@@ -1405,7 +1413,7 @@ CASES = [
     ("代次回退拦截", t_old_generation_rejected),
     ("info 暴露 descriptor", t_info_exposes_descriptor),
     ("tool 声明 teleop 端口", t_tool_exposes_teleop_ports),
-    ("calibrate 声明 x-completion", t_calibrate_declares_completion),
+    ("play 声明 x-completion", t_play_declares_completion),
     ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),

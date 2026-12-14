@@ -164,6 +164,7 @@ class TrajectoryControl:
             if self.control._mode != "live" or self.control._sink is None:
                 raise ValueError("live_replay_required")
             ident = secrets.token_hex(16)
+            tool = args.get("_tool", TEACHING_OWNER)
             with self.control._lock:
                 if generation != self.control._generation:
                     raise ValueError("replay_cancelled")
@@ -173,7 +174,7 @@ class TrajectoryControl:
                 self.cancel.clear()
                 self.last_action = {"action_id": ident, "status": "running",
                                     "phase": "moving_to_start", "result": {}}
-                self.thread = threading.Thread(target=self._run, args=(ident, recording),
+                self.thread = threading.Thread(target=self._run, args=(ident, recording, tool),
                                                name="q5-replay", daemon=True)
                 self.thread.start()
             return {"action_id": ident, "status": "running"}
@@ -233,7 +234,7 @@ class TrajectoryControl:
                       for p, t in zip(current, target)]
             self._send_frame(dict(first, target_q=current))
 
-    def _run(self, ident, recording):
+    def _run(self, ident, recording, tool=TEACHING_OWNER):
         status, result = "error", {}
         trajectory_completed = False
         try:
@@ -284,7 +285,7 @@ class TrajectoryControl:
             self.last_action = {"action_id": ident, "status": status, "result": result}
             # 与 q5_acp.notify(action_id, status, result, tool) 的签名一致；
             # 回放是从 q5_teaching 卡发起的，终态必须带回该卡名。
-            self.notify(ident, status, result, TEACHING_OWNER)
+            self.notify(ident, status, result, tool)
 
     def stop(self):
         self.cancel.set()
