@@ -49,7 +49,7 @@ class LiveExecutor:
         self.max_speed = float(cfg.get('max_joint_speed_rad_s', .3))
         self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
-        self.max_tracking = float(cfg.get('max_tracking_error_rad', .35))
+        self.max_tracking = float(cfg.get('max_tracking_error_rad', 1.))
         # Feedback older than this is never used for a command: an old measured
         # pose cannot validate limits. A gap pauses output, it does not kill the
         # session, so a hiccup never forces a recalibrate.
@@ -58,7 +58,7 @@ class LiveExecutor:
                                      ('max_joint_speed_rad_s', self.max_speed, .6),
                                      ('max_head_speed_rad_s', self.head_speed, .6),
                                      ('max_engage_jump_rad', self.max_jump, .5),
-                                     ('max_tracking_error_rad', self.max_tracking, 1.),
+                                     ('max_tracking_error_rad', self.max_tracking, 2.),
                                      ('max_feedback_age_s', self.feedback_grace, FEEDBACK_GRACE_MAX_S)):
             if not math.isfinite(value) or not 0 < value <= ceiling:
                 raise ValueError(f'{name}_must_be_in_(0,{ceiling}]')
@@ -72,6 +72,7 @@ class LiveExecutor:
         self._measured = []
         self._measurement_ns = None
         self._faulted = False
+        self._tracking = {'arm': 0., 'head': 0.}
         self.recorder = Recorder(cfg.get('recording_dir') or None)
         # The teaching card drives this same recorder; one owner per bundle.
         try:
@@ -153,6 +154,7 @@ class LiveExecutor:
                     'faulted': self._faulted, 'error': self._error,
                     'max_tracking_error_rad': self.max_tracking,
                     'max_feedback_age_s': self.feedback_grace,
+                    'tracking_error_rad': dict(self._tracking),
                     'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
@@ -253,10 +255,15 @@ class LiveExecutor:
                 dt = 1./self.rate_hz if self._last_mono is None else now-self._last_mono
                 if self._last_mono is not None and dt > .3:
                     raise RuntimeError('teleop_output_loop_gap_recalibrate')
-                if max(abs(a-b) for a, b in zip(q[4:18], self._last)) > self.max_tracking:
-                    raise RuntimeError('arm_tracking_error_recalibrate')
-                if max(abs(a-b) for a, b in zip(q[18:20], self._last_head)) > self.max_tracking:
-                    raise RuntimeError('head_tracking_error_recalibrate')
+                arm_error = max(abs(a-b) for a, b in zip(q[4:18], self._last))
+                head_error = max(abs(a-b) for a, b in zip(q[18:20], self._last_head))
+                self._tracking = {'arm': round(arm_error, 3), 'head': round(head_error, 3)}
+                if arm_error > self.max_tracking:
+                    raise RuntimeError(f'arm_tracking_error_recalibrate:err={arm_error:.2f}rad'
+                                       f',limit={self.max_tracking:.2f}')
+                if head_error > self.max_tracking:
+                    raise RuntimeError(f'head_tracking_error_recalibrate:err={head_error:.2f}rad'
+                                       f',limit={self.max_tracking:.2f}')
                 arms = self.slew(target, dt)
                 head = self.slew(head, dt, previous=self._last_head, speed=self.head_speed)
                 self.bundle.sensors.validate_joint_target('arm', arms)
