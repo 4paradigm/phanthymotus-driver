@@ -11,6 +11,8 @@ Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
 from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
+from common.control.bridge import sign_frame, validate_frame
+from primebot.q1.servo_protocol import shape_velocity
 
 
 def command(seq=1, stamp=20_000, **overrides):
@@ -91,21 +93,26 @@ class AdmissionTest(unittest.TestCase):
 
 
 class CardTest(unittest.TestCase):
-    def test_schema_and_live_start_rejected_even_with_legacy_confirmation(self):
+    def test_schema_and_live_start_require_hardware_enablement(self):
         card = LocoServoCard(Mock())
         definition = card.get_tools()[0]
         schema = definition["inputSchema"]
         self.assertEqual(LocoServoCard.PREFIX, "loco_servo")
         self.assertEqual(definition["name"], LocoServoCard.PREFIX)
         self.assertEqual(definition["topic_in"][0]["format"], "control/velocity")
-        self.assertEqual(schema["properties"]["dry_run"]["enum"], [True])
-        self.assertNotIn("confirm", schema["properties"])
-        self.assertNotIn("x-resource", schema)
+        self.assertEqual(schema["properties"]["dry_run"]["default"], True)
+        self.assertIn("confirm_hardware", schema["properties"])
+        self.assertEqual(schema["x-resource"], ["base"])
         self.assertIn("input_topic", schema["x-action-params"]["start"]["params"])
-        self.assertEqual(card.dispatch("info", {})["control_interface"], DESCRIPTOR)
+        self.assertEqual(card.dispatch("info", {})["control_interface"], {**DESCRIPTOR, "dry_run": True})
         with patch.object(card, "_subscription_node") as subscribe:
-            for dry_run in (False, 1, "false"):
-                result = card.dispatch("start", {"input_topic": "/test", "dry_run": dry_run, "confirm": True})
+            card.hardware_enabled = False
+            result = card.dispatch("start", {"input_topic": "/test", "dry_run": False,
+                                              "confirm_hardware": True})
+            self.assertEqual(result["state"], "error")
+            for dry_run in (1, "false"):
+                result = card.dispatch("start", {"input_topic": "/test", "dry_run": dry_run,
+                                                  "confirm_hardware": True})
                 self.assertEqual(result["state"], "error")
             subscribe.assert_not_called()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
@@ -193,3 +200,59 @@ class CardTest(unittest.TestCase):
             self.assertEqual(card.dispatch("info", {})["holder"], "navi")
         card.stop()
         next_node.destroy_node.assert_called_once()
+
+
+class BridgeProtocolTest(unittest.TestCase):
+    TOKEN = "q1-test-bridge-token-that-is-at-least-32-bytes"
+
+    def frame(self, **overrides):
+        return {"schema": "phanthy.q1.velocity/1", "source": "primebot-q1-loco-servo",
+                "seq": 7, "stamp_ms": 10_000, "obs_stamp_ms": 9_900,
+                "ttl_ms": 500, "values": [0.2, 0.0, -0.2], **overrides}
+
+    def test_signed_fresh_frame_is_accepted(self):
+        signed = sign_frame(self.frame(), self.TOKEN)
+        self.assertIsNone(validate_frame(signed, self.TOKEN, now_ms=10_100))
+
+    def test_tampered_frame_and_wrong_secret_are_rejected(self):
+        signed = sign_frame(self.frame(), self.TOKEN)
+        signed["values"][0] = 0.25
+        self.assertIn("signature mismatch", validate_frame(signed, self.TOKEN, now_ms=10_100))
+        self.assertIn("signature mismatch", validate_frame(sign_frame(self.frame(), self.TOKEN),
+                                                             "different-token-with-at-least-32-chars",
+                                                             now_ms=10_100))
+
+    def test_expired_future_and_over_limit_frames_are_rejected(self):
+        self.assertIn("expired", validate_frame(sign_frame(self.frame(), self.TOKEN),
+                                                  self.TOKEN, now_ms=10_501))
+        future = sign_frame(self.frame(stamp_ms=11_000, obs_stamp_ms=11_000), self.TOKEN)
+        self.assertIn("future", validate_frame(future, self.TOKEN, now_ms=10_000))
+        overspeed = sign_frame(self.frame(values=[0.31, 0.0, 0.0]), self.TOKEN)
+        self.assertIn("envelope", validate_frame(overspeed, self.TOKEN, now_ms=10_100))
+        oversized = sign_frame(self.frame(values=[10**4000, 0.0, 0.0]), self.TOKEN)
+        self.assertIn("values are invalid", validate_frame(oversized, self.TOKEN, now_ms=10_100))
+
+    def test_live_card_signs_the_frame_before_publishing(self):
+        card = LocoServoCard(Mock())
+        card.bridge_token = self.TOKEN
+        card.publisher = Mock()
+        class String:
+            def __init__(self):
+                self.data = ""
+        with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=String)}):
+            card._publish_velocity(self.frame())
+        encoded = card.publisher.publish.call_args.args[0].data
+        signed = json.loads(encoded)
+        self.assertIsNone(validate_frame(signed, self.TOKEN, now_ms=10_000))
+
+
+class ServoShapingTest(unittest.TestCase):
+    def test_ramp_and_direction_reversal_respect_gait_floor_and_step(self):
+        self.assertEqual(shape_velocity(ZERO, (0.3, 0.0, 0.3)), (0.2, 0.0, 0.2))
+        self.assertEqual(shape_velocity((0.3, 0.0, 0.3), (-0.3, 0.0, -0.3)),
+                         (0.2, 0.0, 0.2))
+        self.assertEqual(shape_velocity((0.2, 0.0, 0.2), (-0.3, 0.0, -0.3)), ZERO)
+        self.assertEqual(shape_velocity(ZERO, (-0.3, 0.0, -0.3)), (-0.2, 0.0, -0.2))
+
+    def test_explicit_zero_is_an_immediate_stop(self):
+        self.assertEqual(shape_velocity((0.3, 0.0, -0.3), ZERO), ZERO)

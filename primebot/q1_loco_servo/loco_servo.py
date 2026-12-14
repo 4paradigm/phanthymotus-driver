@@ -1,7 +1,8 @@
-"""Dry-run Q1 velocity stream validation on the Core DDS domain."""
+"""Q1 velocity stream validation and guarded Core-to-vendor bridge."""
 from copy import deepcopy
 import json
 import math
+import os
 import threading
 import time
 
@@ -16,6 +17,9 @@ MIN_SPEED = .20
 ACTIVE_AXIS_STEP = MIN_SPEED
 PINNED_AXIS_STEP = 1e-6
 MAX_PAYLOAD = 4096
+OUTPUT_TOPIC = "/primebot_q1/loco_servo/velocity"
+BRIDGE_SCHEMA = "phanthy.q1.velocity/1"
+BRIDGE_SOURCE = "primebot-q1-loco-servo"
 ZERO = (0., 0., 0.)
 DESCRIPTOR = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
@@ -36,12 +40,18 @@ DESCRIPTOR = {
 class VelocityStream:
     """One subscription's simulated output and command admission state."""
 
-    def __init__(self, *, clock=None, wall_clock=None):
+    def __init__(self, *, clock=None, wall_clock=None, output=None, dry_run=True):
         self.clock = clock or time.monotonic
         wall_clock = wall_clock or time.time
         self.velocity = ZERO
+        self.output = output or (lambda velocity: None)
+        self.dry_run = bool(dry_run)
         self.last_apply = -math.inf
         self.last = {}
+        # Keep the sequence monotonic across container restarts so the Q1
+        # controller's replay guard does not reject a newly started card.
+        self.bridge_seq = time.monotonic_ns()
+        self._pending_frame = None
         self.sink = ControlSink(
             DESCRIPTOR, self.apply, clock=lambda: self.clock() * 1000,
             wall_clock=lambda: wall_clock() * 1000, require_observation=True,
@@ -55,9 +65,24 @@ class VelocityStream:
         vx, vy, wz = self.velocity
         self.sink.rebase((vx, vy, 0., 0., 0., wz))
 
+    def _emit(self, velocity, frame=None):
+        wall_ms = int(time.time() * 1000)
+        source = frame or {}
+        self.bridge_seq += 1
+        self.output({
+            "schema": BRIDGE_SCHEMA,
+            "source": BRIDGE_SOURCE,
+            "seq": self.bridge_seq,
+            "stamp_ms": wall_ms,
+            "obs_stamp_ms": source.get("obs_stamp_ms", wall_ms),
+            "ttl_ms": min(int(source.get("ttl_ms", WATCHDOG_MS)), WATCHDOG_MS),
+            "values": list(velocity),
+        })
+
     def watchdog(self):
-        """Stand down the simulated output and reset the slew baseline."""
+        """Publish an authenticated zero frame and reset the slew baseline."""
         self.velocity = ZERO
+        self._emit(ZERO)
         self.rebase()
 
     def tick(self):
@@ -70,6 +95,7 @@ class VelocityStream:
             vx, vy = vx * LINEAR_LIMIT / norm, vy * LINEAR_LIMIT / norm
         # The timed-motion SDK path only accepts zero or at least 0.2 per axis.
         self.velocity = tuple(v if abs(v) >= MIN_SPEED else 0. for v in (vx, vy, wz))
+        self._emit(self.velocity, self._pending_frame)
 
     def submit(self, message):
         # Precheck the envelope before ControlSink's arbitration can change
@@ -89,7 +115,11 @@ class VelocityStream:
         if any(values) and now - self.last_apply < 1 / DESCRIPTOR["rate"]["max_hz"]:
             self.last = {"verdict": "dropped", "reason": "速度流超过接收频率"}
             return self.last
-        outcome = self.sink.submit(message)
+        self._pending_frame = message
+        try:
+            outcome = self.sink.submit(message)
+        finally:
+            self._pending_frame = None
         self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
         if outcome.applied:
             # The next frame must slew from the shaped output, even when a
@@ -100,7 +130,7 @@ class VelocityStream:
 
     def info(self):
         stats = self.sink.stats()
-        return {"state": "running", "dry_run": True, "output": list(self.velocity),
+        return {"state": "running", "dry_run": self.dry_run, "output": list(self.velocity),
                 "last_command": self.last, "holder": stats["holder"],
                 "holding": stats["holding"], "stood_down": stats["stood_down"],
                 "watchdog_strikes": stats["watchdog_strikes"], "counters": stats["counters"]}
@@ -114,22 +144,31 @@ class LocoServoCard:
         self.lock = threading.RLock()
         self.executor = getattr(ros, "executor_core", None) or getattr(ros, "executor_robot", None)
         self.context = getattr(ros, "ctx_core", None) or getattr(ros, "ctx_robot", None)
-        self.stream = self.topic = self.node = None
+        self.stream = self.topic = self.node = self.publisher = None
+        self.hardware_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.bridge_token = os.environ.get("Q1_SERVO_BRIDGE_TOKEN", "")
+
+    def _descriptor(self, dry_run=True):
+        descriptor = deepcopy(DESCRIPTOR)
+        descriptor["dry_run"] = bool(dry_run)
+        return descriptor
 
     def get_tools(self):
         properties = {
             "input_topic": {"type": "string", "description": "上游 control/velocity 话题"},
-            "dry_run": {"type": "boolean", "enum": [True], "default": True, "description": "仅支持空跑"},
+            "dry_run": {"type": "boolean", "default": True, "description": "true 仅空跑；false 请求启用 Q1 底盘"},
+            "confirm_hardware": {"type": "boolean", "default": False, "description": "实机启动确认；仅 dry_run=false 时必填 true"},
         }
         schema = action_schema({
-            "start": (list(properties), "订阅速度流"),
-            "stop": ([], "停止速度流空跑"),
-            "info": ([], "查看速度接口与模拟输出"),
+            "start": (list(properties), "订阅速度流并按确认模式执行"),
+            "stop": ([], "停止速度流并发送零速度"),
+            "info": ([], "查看速度接口与输出状态"),
         }, properties)
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
-        definition = tool(self.PREFIX, "actuator", "Q1 连续速度空跑，检查速度、来源优先级和超时。", schema,
+        definition = tool(self.PREFIX, "actuator", "Q1 连续速度控制；默认空跑，实机模式须在画布和机器人端分别启用。", schema,
                           topic_in=[{"format": "control/velocity", "desc": "motus.control/1 机身速度"}])
+        definition["inputSchema"]["x-resource"] = ["base"]
         return [definition]
 
     def start(self):
@@ -146,15 +185,29 @@ class LocoServoCard:
         node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
+            if not stream.dry_run:
+                self.publisher = node.create_publisher(String, OUTPUT_TOPIC, 1)
+                stream.output = self._publish_velocity
             node.create_subscription(String, topic, lambda msg: self._receive(stream, msg.data),
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
             node.create_timer(WATCHDOG_POLL_S, lambda: self._watchdog(stream),
                               clock=Clock(clock_type=ClockType.STEADY_TIME))
             self.executor.add_node(node)
         except Exception:
+            self.publisher = None
             node.destroy_node()
             raise
         return node
+
+    def _publish_velocity(self, frame):
+        if self.publisher is None:
+            return
+        from common.control.bridge import sign_frame
+        from std_msgs.msg import String
+        message = String()
+        signed = sign_frame(frame, self.bridge_token)
+        message.data = json.dumps(signed, separators=(",", ":"), sort_keys=True)
+        self.publisher.publish(message)
 
     def _receive(self, stream, data):
         if len(data) > MAX_PAYLOAD:
@@ -187,6 +240,9 @@ class LocoServoCard:
 
     def _stop(self):
         node = self.node
+        if self.stream is not None and not self.stream.dry_run:
+            self.stream.watchdog()
+        self.publisher = None
         self.node = self.topic = self.stream = None
         if node is not None:
             self.executor.remove_node(node)
@@ -197,24 +253,33 @@ class LocoServoCard:
         with self.lock:
             if action in (self.PREFIX, "info"):
                 status = self.stream.info() if self.stream else {"state": "idle", "dry_run": True}
-                return {**status, "control_interface": deepcopy(DESCRIPTOR), "input_topic": self.topic}
+                return {**status, "hardware_enabled": self.hardware_enabled,
+                        "control_interface": self._descriptor(status.get("dry_run", True)),
+                        "input_topic": self.topic}
             if action == "stop":
                 return self._stop()
             if action != "start":
                 return None
-            if args.get("dry_run", True) is not True:
-                return {"state": "error", "message": "loco_servo 当前仅支持空跑"}
+            dry_run = args.get("dry_run", True)
+            if type(dry_run) is not bool:
+                return {"state": "error", "message": "dry_run 必须是布尔值"}
+            if not dry_run and args.get("confirm_hardware") is not True:
+                return {"state": "error", "message": "实机控制必须同时设置 dry_run=false、confirm_hardware=true"}
+            if not dry_run and not self.hardware_enabled:
+                return {"state": "error", "message": "容器未设置 Q1_ENABLE_LIVE_SERVO=1，实机控制入口保持关闭"}
+            if not dry_run and len(self.bridge_token) < 32:
+                return {"state": "error", "message": "实机控制还需要配置共享密钥 Q1_SERVO_BRIDGE_TOKEN（至少32字符）"}
             topic = args.get("input_topic")
             if not isinstance(topic, str) or not topic.startswith("/"):
                 return {"state": "error", "message": "请连接 control/velocity 或填写绝对 ROS 话题名"}
             if self.executor is None or self.context is None:
                 return {"state": "error", "message": "ROS 2 DDS 未启用"}
             self._stop()
-            stream = VelocityStream()
+            stream = VelocityStream(output=lambda _velocity: None, dry_run=dry_run)
             try:
                 self.node = self._subscription_node(topic, stream)
             except Exception as exc:
                 return {"state": "error", "message": f"无法订阅速度流：{exc}"}
             self.stream, self.topic = stream, topic
-            return {"state": "running", "input_topic": topic, "dry_run": True,
-                    "control_interface": deepcopy(DESCRIPTOR)}
+            return {"state": "running", "input_topic": topic, "dry_run": dry_run,
+                    "control_interface": self._descriptor(dry_run)}

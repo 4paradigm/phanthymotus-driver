@@ -10,7 +10,9 @@ from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
 from vendor_link import VendorLink, run_link
+from velocity_bridge import Q1VelocityBridge
 from vision_capture import VisionCaptureCard
+
 
 def build_plugins(config, namespace, ros):
     state = LocoStateCard(namespace, ros)
@@ -21,6 +23,7 @@ def build_plugins(config, namespace, ros):
     return [
         state,
         BatteryCard(namespace, ros, link),
+        Q1VelocityBridge(ros, link),
         PresetPosturesCard(link),
         mic,
         loco,

@@ -1,9 +1,12 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
 import math
+import os
 import time
 from threading import Event, Lock, Thread
 
 from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
+from servo_protocol import shape_velocity
+from common.control.bridge import validate_frame
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -16,6 +19,10 @@ WALK = "BIPED_WALK_RUN"
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
 ZERO = (0.0, 0.0, 0.0)
+SERVO_MAX_LINEAR = 0.30
+SERVO_MAX_YAW = 0.30
+SERVO_LEASE_S = 0.50
+SERVO_REFRESH_S = 0.05
 
 
 def timed_publish_duration(args):
@@ -53,6 +60,15 @@ class MotionController:
         self.disabled_tools = set()
         self.active_tool = None
         self.cleanup_source = True
+        self.servo_active = False
+        self.servo_velocity = ZERO
+        self.servo_deadline = 0.0
+        self.servo_last_publish = 0.0
+        self.servo_last_seq = -1
+        self.servo_rearm_required = False
+        self.servo_enabled = os.environ.get("Q1_ENABLE_LIVE_SERVO", "0").strip() == "1"
+        self.servo_token = os.environ.get("Q1_SERVO_BRIDGE_TOKEN", "")
+        self.servo_external_motion = False
         self.state = {"state": "idle", "busy": False}
 
     def observe(self, msg):
@@ -97,6 +113,9 @@ class MotionController:
                     self.state = {**self.state, "state": "stopping"}
                 return {"state": "idle"}
             if action == "stop_move":
+                if self.servo_active:
+                    self.servo_rearm_required = True
+                    self._stop_servo_locked()
                 if self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
@@ -105,6 +124,13 @@ class MotionController:
                 return {"error": "移动卡已停用", "state": "idle"}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
+            if self.servo_external_motion:
+                return {"error": "Q1 姿态动作正在执行，底盘暂不可用于移动", "state": "busy"}
+            if self.servo_active:
+                self._stop_servo_locked()
+            # Require a fresh zero before a navigation stream may reacquire
+            # the base after a call-shaped locomotion action.
+            self.servo_rearm_required = True
             self.active_tool = tool_name
             try:
                 self.standing_mode()
@@ -190,16 +216,133 @@ class MotionController:
             self.cancel.wait(.1)
         raise MotionCancelled()
 
-    def input_source(self, action, missing_ok=False):
+    def input_source(self, action, missing_ok=False, timeout_ms=1000):
         req = SetMcInputSource.Request()
         req.action.value = action
         req.input_source.name = SOURCE
         if action == McInputAction.INPUTACTION_ADD:
             req.input_source.priority = 60
-            req.input_source.timeout = 1000
+            req.input_source.timeout = timeout_ms
         response = self.call(self.source, req).response
         if not missing_ok and (response.header.code or response.state.value not in (CommonState.UNKNOWN, CommonState.SUCCESS)):
             raise RuntimeError(f"SetMcInputSource({action}) 返回 code={response.header.code}, state={response.state.value}")
+
+    def _servo_ready(self):
+        sample = self.sample
+        if sample is None or time.monotonic() - sample[0] > .5:
+            raise ValueError("运控状态过期，拒绝连续速度控制")
+        msg = sample[1]
+        if msg.is_fallen or msg.lift_state.is_lifted or msg.form_state.current_form != McFormState.BIPEDAL:
+            raise ValueError("Q1 跌倒、被提起或不在双足形态，拒绝连续速度控制")
+        roll, pitch = msg.posture.roll, msg.posture.pitch
+        if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
+            raise ValueError("Q1 机身未直立，拒绝连续速度控制")
+        info = msg.action_info
+        if info.action_desc != WALK or info.status.value != McActionStatus.RUNNING:
+            raise ValueError("Q1 未处于已就绪的 WALK 模式；请先通过 loco 卡切换并站稳")
+
+    def set_servo_velocity(self, frame):
+        """Admit only an authenticated, fresh frame before applying the Q1 limit."""
+        if not self.servo_enabled:
+            return {"accepted": False, "reason": "Q1_ENABLE_LIVE_SERVO=1 未启用，实机速度入口保持关闭"}
+        reason = validate_frame(frame, self.servo_token)
+        if reason:
+            return {"accepted": False, "reason": reason}
+        try:
+            values = frame["values"]
+            seq = frame["seq"]
+            vx, vy, wz = (float(value) for value in values)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return {"accepted": False, "reason": "速度帧格式无效"}
+
+        with self.lock:
+            if seq <= self.servo_last_seq:
+                return {"accepted": False, "reason": "速度帧序号回退或重复"}
+            # Consume every authenticated fresh sequence, including frames
+            # refused by an ownership/readiness guard, so a captured frame
+            # cannot be replayed after the other motion releases the base.
+            self.servo_last_seq = seq
+            if self.state["busy"]:
+                return {"accepted": False, "reason": "loco 动作正在执行，底盘由 loco 卡占用"}
+            if self.servo_external_motion:
+                return {"accepted": False, "reason": "Q1 姿态动作正在执行，伺服速度暂不可用"}
+            if not any((vx, vy, wz)):
+                if self.servo_active:
+                    self._stop_servo_locked()
+                if not self.state["busy"]:
+                    self.servo_rearm_required = False
+                return {"accepted": True, "stopped": True}
+            if self.servo_rearm_required:
+                return {"accepted": False, "reason": "底盘刚由 loco 卡控制；请先停止/重启导航并发送零速度帧"}
+            try:
+                self._servo_ready()
+                if not self.servo_active:
+                    self.input_source(McInputAction.INPUTACTION_ADD, timeout_ms=250)
+                    self.servo_active = True
+                self.servo_velocity = shape_velocity(self.servo_velocity, (vx, vy, wz))
+                if not any(self.servo_velocity):
+                    return {"accepted": False, "reason": "速度经步长和步态死区处理后为零"}
+                self.servo_deadline = time.monotonic() + SERVO_LEASE_S
+                self._publish_servo_locked()
+                return {"accepted": True}
+            except Exception as exc:
+                if self.servo_active:
+                    self._stop_servo_locked()
+                return {"accepted": False, "reason": str(exc)}
+
+    def begin_external_motion(self):
+        """Pause velocity ownership before preset/posture actions use the chassis."""
+        with self.lock:
+            if self.state["busy"]:
+                return {"accepted": False, "reason": "Q1 locomotion action is already active"}
+            if self.servo_external_motion:
+                return {"accepted": False, "reason": "another Q1 posture action already owns the base"}
+            try:
+                if self.servo_active:
+                    self.servo_rearm_required = True
+                    self._stop_servo_locked()
+                self.servo_external_motion = True
+                return {"accepted": True}
+            except Exception as exc:
+                self.servo_external_motion = False
+                return {"accepted": False, "reason": f"could not stop velocity stream: {exc}"}
+
+    def end_external_motion(self):
+        with self.lock:
+            self.servo_external_motion = False
+
+    def _publish_servo_locked(self):
+        self.publish(self.servo_velocity)
+        self.servo_last_publish = time.monotonic()
+
+    def _stop_servo_locked(self):
+        was_active = self.servo_active
+        self.servo_velocity = ZERO
+        try:
+            self.publish(ZERO)
+        finally:
+            self.servo_active = False
+            self.servo_deadline = 0.0
+            if was_active:
+                try:
+                    self.input_source(McInputAction.INPUTACTION_DELETE, missing_ok=True)
+                except Exception as exc:
+                    print(f"[loco-servo] source cleanup failed: {exc}", flush=True)
+
+    def servo_tick(self):
+        with self.lock:
+            if not self.servo_active:
+                return
+            if time.monotonic() >= self.servo_deadline:
+                self._stop_servo_locked()
+                return
+            try:
+                self._servo_ready()
+                if time.monotonic() - self.servo_last_publish >= SERVO_REFRESH_S:
+                    self._publish_servo_locked()
+            except Exception as exc:
+                print(f"[loco-servo] standing guard stopped velocity: {exc}", flush=True)
+                self._stop_servo_locked()
 
     def publish(self, velocity):
         msg = McLocomotionVelocity()
@@ -308,5 +451,11 @@ class MotionController:
         self.cancel.set()
         if self.worker:
             self.worker.join()
+        with self.lock:
+            if self.servo_active:
+                try:
+                    self._stop_servo_locked()
+                except Exception as exc:
+                    print(f"[loco-servo] shutdown stop failed: {exc}", flush=True)
         self.executor.shutdown()
         self.node.destroy_node()

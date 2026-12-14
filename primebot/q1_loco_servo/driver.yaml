@@ -6,7 +6,7 @@ hardware_model: q1
 image_name: primebot-q1-loco-servo
 port: 15752
 mcp_url: "http://localhost:15752/mcp"
-description: PrimeBot Q1 continuous velocity stream validation in dry-run mode
+description: PrimeBot Q1 continuous velocity control with dry-run default and guarded live mode
 build_context_extras:
   - ../../common
 cards:

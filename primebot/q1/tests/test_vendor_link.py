@@ -160,6 +160,57 @@ class SessionTest(unittest.TestCase):
         motion.handle.assert_not_called()
         completion.close.assert_called_once()
 
+    def test_posture_guard_is_held_until_tracker_finishes(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        motion.state = {"busy": False}
+        motion.begin_external_motion.return_value = {"accepted": True}
+        session = LinkSession(transport, sent.append, motion)
+        tracker = Mock()
+        session._tracker_type = Mock(return_value=tracker)
+        controller = Mock()
+        controller.execute.side_effect = [
+            {"state": "accepted", "task_id": 7, "previous_action": {"value": 1005}},
+            {"state": "accepted"},
+        ]
+        session._controller = lambda *_args: controller
+        deadline = time.monotonic() + 5
+
+        session.handle("motion", "r1", ("wave", "a1"), deadline)
+        self.assertEqual(sent[-1][2]["tracking"], "a1")
+        motion.begin_external_motion.assert_called_once_with()
+        motion.end_external_motion.assert_not_called()
+
+        # A second posture request is refused without acquiring or releasing
+        # the guard owned by the already-running tracker.
+        session.handle("motion", "r2", ("boxing", "a2"), deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+        motion.begin_external_motion.assert_called_once_with()
+        motion.end_external_motion.assert_not_called()
+
+        # Stopping an active posture must retain the same guard through the
+        # stop RPC; tick() releases it only after tracker completion is seen.
+        tracker.update.return_value = ("cancelled", {"execution_confirmed": True})
+        session.handle("stop_motion", "r3", None, deadline)
+        motion.end_external_motion.assert_not_called()
+        session.tick()
+        motion.end_external_motion.assert_called_once_with()
+        self.assertIsNone(session.tracker)
+        self.assertEqual(sent[-1][0:3], ("done", "a1", "cancelled"))
+
+    def test_stop_without_tracker_releases_its_temporary_servo_guard(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        motion.state = {"busy": False}
+        motion.begin_external_motion.return_value = {"accepted": True}
+        session = LinkSession(transport, sent.append, motion)
+        controller = Mock()
+        controller.execute.return_value = {"state": "accepted"}
+        session._controller = lambda *_args: controller
+
+        session.handle("stop_motion", "r1", None, time.monotonic() + 5)
+
+        motion.begin_external_motion.assert_called_once_with()
+        motion.end_external_motion.assert_called_once_with()
+
     def test_rejected_request_is_not_tracked(self):
         transport, sent = FakeTransport(mode=2), []
         session = LinkSession(transport, sent.append)

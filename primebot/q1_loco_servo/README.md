@@ -6,21 +6,28 @@
 Connect a producer that publishes `motus.control/1` twist frames on the configured
 `control/velocity` topic. The card checks the six-axis envelope, source priority,
 sequence, timestamps, observation freshness, rate, command TTL and per-frame slew.
-It reports the simulated output through `info` and never sends a chassis command.
+By default it reports a simulated output through `info`; it publishes a bounded
+three-axis velocity stream to the integrated Q1 Driver only in explicitly enabled
+live mode.
 
-The dry-run output limits planar translation to `0.30 m/s` and yaw to `0.30 rad/s`.
+The output limits planar translation to `0.30 m/s` and yaw to `0.30 rad/s`.
 Nonzero pinned axes are rejected and speeds below the `0.20` deadband are cleared.
 A 50 ms timer drives the shared `ControlSink` watchdog. When a command or
 observation expires, the sink clears the output and enters a recoverable hold; a
 new valid command can resume the dry-run stream without restarting the card.
 
-This card is independent of Q1's `loco` and `loco_relative_move` cards. The dry-run
-simulator does not claim base control and does not provide cross-container motion
-arbitration. Any future live-motion implementation must add an explicit controller
-lease, timeout stop, cross-container arbitration, and measured Q1 hardware validation.
+Live mode requires `Q1_ENABLE_LIVE_SERVO=1` and the same private
+`Q1_SERVO_BRIDGE_TOKEN` (at least 32 characters) in both the `loco_servo` and Q1
+Driver deployments, plus `dry_run=false` and `confirm_hardware=true` on `start`.
+The bridge authenticates each short-lived frame, and the Q1 vendor controller
+checks it again before applying its own slew and speed limits.
+The Q1 vendor-domain controller checks fresh telemetry, upright biped WALK mode,
+velocity bounds, a 500 ms input lease and mutual exclusion with call-shaped `loco`
+actions. A fresh zero frame is required before navigation can reacquire the base
+after a `loco` action. These controls are software safeguards; the initial velocity
+limits still require low-speed, attended validation on the actual Q1.
 
-The card accepts `motus.control/1`; the navigation preview diagnostic format
-`motus.navi_preview/1` cannot be connected directly.
+The card accepts the standard `motus.control/1` stream produced by Q1 `navi`.
 
 ## Image dependencies
 
