@@ -38,6 +38,7 @@ class SolveJob:
 class OfflinePipeline:
     FEEDBACK_AGE_NS = 200_000_000
     SOLVE_BUDGET_NS = 150_000_000
+    WAIST_DRIFT_LIMIT_RAD = .15
 
     LIVE_TRANSLATION_STEP_M = .04
     LIVE_ROTATION_STEP_RAD = .25
@@ -142,7 +143,7 @@ class OfflinePipeline:
             raise ValueError("geometric_baseline_required")
         if feedback.epoch != baseline.epoch:
             raise ValueError("feedback_epoch_changed")
-        if max(abs(a-b) for a, b in zip(feedback.waist, baseline.waist)) > .01:
+        if max(abs(a-b) for a, b in zip(feedback.waist, baseline.waist)) > self.WAIST_DRIFT_LIMIT_RAD:
             raise ValueError("waist_changed_recalibrate")
         return feedback
 
@@ -275,7 +276,7 @@ class OfflinePipeline:
         # A new observation does not refresh a job's original source deadline.
         return (feedback.epoch == job.feedback.epoch
                 and max(abs(a-b) for a, b in zip(feedback.joints, job.feedback.joints)) <= .05
-                and max(abs(a-b) for a, b in zip(feedback.waist, job.feedback.waist)) <= .01)
+                and max(abs(a-b) for a, b in zip(feedback.waist, job.feedback.waist)) <= self.WAIST_DRIFT_LIMIT_RAD)
 
     def poll(self):
         with self.lock:

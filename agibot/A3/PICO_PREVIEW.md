@@ -1,16 +1,38 @@
-# A3 PICO 无运动预览镜像
+# A3 Ultra PICO 4 Ultra 双臂遥操部署与实测说明
 
-## 范围
+## 范围与能力
 
-默认Docker构建现在选择最后的production阶段；明确列出预览运行模块，不复制teleop_behavior/probe/evidence。实际行为试验可通过同一Dockerfile的 `--target engineering` 工程阶段提供，默认只显示帮助。工程镜像须单独构建、标记和批准，不能把bot默认生产镜像当作仍带行为工具的旧版本运行。
+`teleop_control` 支持两种运行模式，共用同一套隔离协调进程（`teleop_process.py`）、ROS 域隔离桥接（`teleop_bridge.py`）、T3D0 独立数值子进程（`teleop_worker.py`）和参考执行器（`teleop_executor.py`）：
 
-也可通过独立的 `engineering/Dockerfile` 基于已经验证的本次 production 镜像构建工程镜像，无需重装运行依赖。构建、无网络类型预检与 ADU 短只读命令见 [engineering/README.md](engineering/README.md)。
+- **`live` 模式（`config.yaml` 默认启用，用于真机 14 关节双臂遥操）**：
+  - 启动前强制主动探测 MDU `10.42.10.12:56444`，确认 `motion_player` 未监听（端口开放或不可达则 fail-closed 拒绝启动）。
+  - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
+  - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`，默认限速 `0.5 rad/s` + `120 ms` 平滑）。
+  - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
+  - 生产 Dockerfile 仅打包正式运行模块，不包含离线工程脚本（`teleop_behavior.py`、`teleop_probe.py`、`teleop_evidence.py`）。
+- **`preview` 模式（显式传入 `mode=preview` 或在无机器人环境下默认）**：
+  - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
-工程入口engineering/run_behavior.sh先查现有官方joint_msgs类型支持，缺失时仅查只读挂载的/opt/agibot及/agibot-devkit内ament索引并加载已有local_setup；不安装宿主包、不猜JointCommand字段。若Python/ROS ABI不兼容或不存在该包，退出42，不能声称依赖已自动修好。PD监视使用官方消息类型的raw=True订阅，仅记录消息到达/序列化长度，不解包版本相关数组；未建监视不准实际输出。宿主官方类型支持仍需在同一工程镜像一次验证，属于环境前提，不再重复PICO模拟测试。
+本版本尚不包含头显 A3 骨架绘制和示教录制/Skill 回放（属里程碑 B）。
 
-`teleop_control` 当前只接收 PICO 输入、订阅双臂/腰部反馈并计算 IK。机器人域子进程不创建发布器，不切换运控模式，不启动或停止 motion_player。输出参考只记录到内存，头显反馈明确为 preview/hold。
+## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
-本版本没有 A3 骨架绘制、真实双臂控制或示教录制回放。已有 A3 其他卡片保持原行为，因此请仅手动连接本次测试需要的卡片。
+1. **受保护行为验证（2026-12-11）**：
+   - 同姿态接管 + `HOLD` + `CUT`（`behavior-20261211T101141Z`）：持续 20.5 s、下发 1791 帧、`first_fault=null`、`max_gap=21.99 ms`（`over_30ms=0`）、`HOLD→CUT` 12 s 最大漂移 `0.00153 rad`、`CUT→+5s` 最大漂移 `0.01862 rad`（断流后原地保持，无下坠泄力）。
+   - 单关节微幅跟随（`behavior-move-20261211T101353Z`）：跑满 30 s 预算、2627 帧、`first_fault=null`、`max_gap=21.43 ms`；`MOVE left_wrist_yaw_joint +0.015` 实测跟踪 `+0.01404 rad`（误差 `< 0.001 rad`）。
+2. **PICO 4 Ultra 真机实时双臂遥操（2026-12-14，镜像 `release.261211.262b000`）**：
+   - 完整跑通配对 → X+A 标定 → 双 Grip 接通 → 右臂独立向上抬升 **22 cm**（`base_R Z=-0.234 m` → 实测 `meas_R Z=-0.015 m`，左臂保持原位 `±1 cm`）。
+   - 实测性能：882 次 IK 求解均值 **1.60 ms**（P95 **3.73 ms**，**0 次拒绝**），881 次安装端到端均值 **16.89 ms**（P95 **23.92 ms**），1360 帧 100 Hz 输出间隔均值 **10.007 ms**、最大 **24.67 ms**（**0 次 > 30 ms**）。
+
+## ARM64 镜像体积实测（ADU）
+
+- 实测镜像：`bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agibot/a3-ultra:release.261211.262b000`（`sha256:c1f8311aa97688fb5c33dfec0ccb7cbeb96f65b7d3b4c43d761cedb7208cfce1`）
+- 镜像总大小：`1,950,804,589` bytes（约 1.95 GB / 1.82 GiB）
+- `docker history --no-trunc` 实测各层增量：
+  - `requirements-teleop.txt`（Pinocchio 3.4.0 / NumPy 2.2.6 / CMeel / Boost / URDFDOM / Coal / Eigenpy，用于 14-DOF 实时 FK/IK，`ros-base:latest` 未自带）：**`497 MB`**
+  - 既有 `requirements.media.lock`（ffmpeg）：`131 MB`
+  - 既有 `requirements.txt` + `a3_aimdk`：`39.4 MB`
+  - `colcon build`（`audio_msgs` + `ros2_plugin_proto`）：`2.96 MB`
 
 ## 局部参考与原始目标
 

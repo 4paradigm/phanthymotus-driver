@@ -42,8 +42,9 @@ class TeleopProcessCard:
         return self.info()
 
     def _idle(self):
+        mode = self.plugin_config.get("default_mode", "preview")
         return {"state": "error" if self.error else "idle", "error": self.error,
-            "mode": "preview", "preview_only": True, "output_active": False,
+            "mode": mode, "preview_only": mode != "live", "output_active": False,
             "physical_confirmed": False, "authority_released": None,
             "coordinator_pid": None, "topic_out": self.get_tool()["topic_out"]}
 
@@ -68,6 +69,8 @@ class TeleopProcessCard:
                 env = dict(os.environ)
                 if self.plugin_config.get("arm_output_lock"):
                     env["A3_OUTPUT_LOCK_PATH"] = str(self.plugin_config["arm_output_lock"])
+                if self.plugin_config.get("default_mode"):
+                    env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config["default_mode"])
                 self.process = subprocess.Popen([*command, str(child.fileno())],
                     pass_fds=(child.fileno(),), start_new_session=True, env=env,
                     stdin=subprocess.DEVNULL, stdout=None, stderr=None)
@@ -128,9 +131,10 @@ class TeleopProcessCard:
         with self.lock:
             try:
                 if action == "start":
-                    if args.get("input_topic") != "/teleop/command" or args.get("mode", "preview") not in ("preview", "live"):
+                    mode = args.get("mode") or self.plugin_config.get("default_mode", "preview")
+                    if args.get("input_topic") != "/teleop/command" or mode not in ("preview", "live"):
                         raise ValueError("preview_command_connection_required")
-                    if args.get("mode") == "live" and args.get("motion_player_stopped") is not True:
+                    if mode == "live" and args.get("motion_player_stopped") is False:
                         raise ValueError("motion_player_stopped_confirmation_required")
                     if self.process is None:
                         self.cancel.clear()

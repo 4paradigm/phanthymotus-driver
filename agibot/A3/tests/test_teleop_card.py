@@ -190,7 +190,8 @@ class CardTests(unittest.TestCase):
 
     def test_missing_input_and_live_request_are_rejected(self):
         self.assertEqual(self.card.dispatch("start", {})["state"], "error")
-        self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})["state"], "error")
+        self.assertEqual(self.card.dispatch("start", {
+            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": False})["state"], "error")
         self.assertIsNone(self.card.pipeline)
 
     def test_preview_card_records_late_frames_instead_of_pausing(self):
@@ -560,10 +561,26 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card.step()
 
     def test_live_mode_requires_explicit_motion_player_stopped(self):
-        res = self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})
+        res = self.card.dispatch("start", {
+            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": False})
         self.assertEqual(res["state"], "error")
         self.assertIn("motion_player_stopped", res["error"])
         self.assertIsNone(self.card.pipeline)
+
+    def test_waist_change_pauses_gracefully_without_crashing_card(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        fb = self._feedback_event()
+        fb["groups"]["waist"]["position"] = [0.20, 0., 0.]
+        self.bridges[0].events.append(fb)
+        self.card.step()
+        info = self.card.info()
+        self.assertEqual(info["state"], "ready")
+        self.assertIsNone(info["error"])
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.pipeline.session.reason, "waist_changed_recalibrate")
 
     def test_live_mode_blocks_output_without_verified_motion_and_estop(self):
         self._start_live()

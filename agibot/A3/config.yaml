@@ -109,7 +109,9 @@ plugins:
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   teleop_control:
     enabled: true
-    # Defaults to preview (read-only); live 14-DOF output requires explicit mode=live and motion_player_stopped=true.
+    # Canvas default is live 14-DOF teleop (actively verifies MDU motion_player port 56444 is closed,
+    # MOTION mode, estop clear, and no external arm commands); pass mode=preview for read-only IK.
+    default_mode: "live"
   hand_control:
     enabled: true
   head_control:

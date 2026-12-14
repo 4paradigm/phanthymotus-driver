@@ -188,7 +188,12 @@ class PipelineTests(unittest.TestCase):
 
     def test_waist_change_does_not_silently_reanchor(self):
         self.engage()
+        # Small standing-balance waist sway (<0.15 rad) is absorbed by live FK.
         self.feedback(waist=dict(zip(WAIST_NAMES, (.02, 0., 0.))))
+        self.assertTrue(self.pipeline.submit_latest())
+        self.result()
+        # Deliberate large waist rotation (>0.15 rad) pauses and requests recalibration.
+        self.feedback(waist=dict(zip(WAIST_NAMES, (.20, 0., 0.))))
         with self.assertRaisesRegex(ValueError, "waist_changed_recalibrate"):
             self.pipeline.submit_latest()
         self.assertFalse(self.pipeline.session.engaged)

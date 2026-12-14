@@ -44,18 +44,13 @@ class ImageTests(unittest.TestCase):
 
     def test_default_image_excludes_engineering_entry_points(self):
         source = (A3/"Dockerfile").read_text()
-        runtime, rest = source.split("FROM runtime AS engineering", 1)
-        engineering, production = rest.split("FROM runtime AS production", 1)
-        self.assertNotIn("COPY teleop_*.py", runtime)
-        for name in ("teleop_behavior.py", "teleop_probe.py", "teleop_evidence.py"):
-            self.assertNotIn(name, runtime)
-            self.assertIn(name, engineering)
-            self.assertNotIn(name, production)
-        self.assertIn("engineering/run_behavior.sh", engineering)
-        self.assertIn("main.py", production)
+        self.assertNotIn("COPY teleop_*.py", source)
+        for name in ("teleop_behavior.py", "teleop_probe.py", "teleop_evidence.py", "engineering/"):
+            self.assertNotIn(name, source)
+        self.assertIn("main.py", source)
 
     def test_runtime_copies_all_relative_teleop_dependencies(self):
-        source = (A3/"Dockerfile").read_text().split("FROM runtime AS engineering", 1)[0]
+        source = (A3/"Dockerfile").read_text()
         copied = {word for line in source.splitlines() if line.startswith("COPY ")
                   for word in line.split()[1:-1] if word.startswith("teleop_")}
         for filename in copied:

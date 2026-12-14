@@ -14,13 +14,18 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
-                 motion_player_probe=None, clock=time.monotonic_ns, background=True, lock_path=None):
+                 motion_player_probe=None, default_mode=None,
+                 clock=time.monotonic_ns, background=True, lock_path=None):
         self.clock = clock
         self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
             "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
         self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
         self.bus_factory = bus_factory
         self.motion_player_probe = motion_player_probe
+        resolved_default = default_mode or os.environ.get("A3_TELEOP_DEFAULT_MODE", "preview")
+        if resolved_default not in ("preview", "live"):
+            raise ValueError("unsupported_teleop_mode")
+        self.default_mode = resolved_default
         self.lock_path = lock_path or os.environ.get(
             "A3_OUTPUT_LOCK_PATH", "/opt/phanthy-motus/data/a3-arm-output.lock")
         self.background = background
@@ -28,7 +33,7 @@ class TeleopPreviewCard:
         self.management = threading.Lock()
         self.cancel = threading.Event()
         self.thread = self.pipeline = self.bridge = self.executor = None
-        self.mode = "preview"
+        self.mode = self.default_mode
         self.control_cache = None
         self.last_external_command_ns = None
         self.running = False
@@ -46,7 +51,7 @@ class TeleopPreviewCard:
 
     def get_tool(self):
         return {"name": "teleop_control", "type": "actuator", "multiInstance": False,
-                "description": "A3 PICO 双臂遥操：默认 preview 只读预览；显式传入 mode=live 且 motion_player_stopped=true 时启用 14 关节实时双臂遥操。",
+                "description": "A3 PICO 双臂遥操：支持 14 关节实时双臂控制（自动校验 MOTION/急停/motion_player 端口）与只读 preview 模式。",
                 "inputSchema": {"type": "object", "required": ["action"], "properties": {
                     "action": {"type": "string", "enum": ["info", "start", "stop", "prepare"]},
                     "input_topic": {"type": "string"}, "instance_id": {"type": "string"},
@@ -118,12 +123,12 @@ class TeleopPreviewCard:
         return self.control_cache.observation()
 
     def start_preview(self, args):
-        mode = args.get("mode", "preview")
+        mode = args.get("mode") or self.default_mode
         if mode not in ("preview", "live"):
             raise ValueError("unsupported_teleop_mode")
         if args.get("input_topic") != "/teleop/command":
             raise ValueError("connect_teleop_device_command_required")
-        if mode == "live" and args.get("motion_player_stopped") is not True:
+        if mode == "live" and args.get("motion_player_stopped") is False:
             raise ValueError("motion_player_stopped_confirmation_required")
         with self.management:
             if self.cancel.is_set():
@@ -332,43 +337,53 @@ class TeleopPreviewCard:
             if intent is None:
                 self.executor.pause("operator_not_engaged")
             else:
-                feedback = self.pipeline._feedback_for_mapping()
-                if self.mode == "live":
-                    obs = self._live_observation()
-                    mode_name = "MOTION" if obs.motion is True else "UNKNOWN"
-                    controller_free = (obs.external_writer_absent is True and obs.motion_player_stopped is True)
-                    context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
-                        feedback.epoch, mode_name, obs.estop, controller_free, True)
-                else:
-                    context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
-                        feedback.epoch, "MOTION", False, True, True)
-                install_start = self.clock()
-                with self.executor.lock:
-                    self.trace.observe("executor_lock_wait", self.clock()-install_start)
+                try:
+                    feedback = self.pipeline._feedback_for_mapping()
+                except ValueError as exc:
+                    session.pause(str(exc))
+                    self.executor.pause(str(exc))
+                    feedback = None
+                if feedback is not None:
+                    if self.mode == "live":
+                        obs = self._live_observation()
+                        mode_name = "MOTION" if obs.motion is True else "UNKNOWN"
+                        controller_free = (obs.external_writer_absent is True and obs.motion_player_stopped is True)
+                        context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
+                            feedback.epoch, mode_name, obs.estop, controller_free, True)
+                    else:
+                        context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
+                            feedback.epoch, "MOTION", False, True, True)
+                    install_start = self.clock()
+                    with self.executor.lock:
+                        self.trace.observe("executor_lock_wait", self.clock()-install_start)
+                        if self.executor.state == "fault":
+                            session.pause(self.executor.reason)
+                        elif session.accepts_inflight(intent[0]):
+                            if self.executor.lease is None:
+                                try:
+                                    self.executor.arm(context)
+                                except ValueError as exc:
+                                    session.pause(str(exc))
+                            else:
+                                self.executor.update_context(context)
+                            if self.executor.lease is not None and result and result["accepted"]:
+                                if self.executor.offer(OfflineTarget.from_result(result)):
+                                    self.last_result["installed_in_reference_executor"] = True
+                                    self.last_installed_result = self.last_result
+                                    installed_ns = self.clock()
+                                    self.last_result["stage_timing"]["installed_ns"] = installed_ns
+                                    self.trace.observe("poll_to_install", installed_ns-result["stage_timing"]["polled_ns"])
+                    try:
+                        self.pipeline.submit_latest()
+                    except ValueError as exc:
+                        session.pause(str(exc))
+                        self.executor.pause(str(exc))
+                    if session.engaged and not self.background:
+                        self.executor.tick()
+                    elif not session.engaged:
+                        self.executor.pause("operator_not_engaged")
                     if self.executor.state == "fault":
                         session.pause(self.executor.reason)
-                    elif session.accepts_inflight(intent[0]):
-                        if self.executor.lease is None:
-                            try:
-                                self.executor.arm(context)
-                            except ValueError as exc:
-                                session.pause(str(exc))
-                        else:
-                            self.executor.update_context(context)
-                        if self.executor.lease is not None and result and result["accepted"]:
-                            if self.executor.offer(OfflineTarget.from_result(result)):
-                                self.last_result["installed_in_reference_executor"] = True
-                                self.last_installed_result = self.last_result
-                                installed_ns = self.clock()
-                                self.last_result["stage_timing"]["installed_ns"] = installed_ns
-                                self.trace.observe("poll_to_install", installed_ns-result["stage_timing"]["polled_ns"])
-                self.pipeline.submit_latest()
-                if session.engaged and not self.background:
-                    self.executor.tick()
-                elif not session.engaged:
-                    self.executor.pause("operator_not_engaged")
-                if self.executor.state == "fault":
-                    session.pause(self.executor.reason)
             if self.pipeline.session.latest is not None:
                 publish_start = self.clock()
                 self.bridge.publish(self.feedback())
@@ -451,7 +466,7 @@ class TeleopPreviewCard:
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
-                self.mode = "preview"
+                self.mode = self.default_mode
 
     def info(self):
         with self.lock:
