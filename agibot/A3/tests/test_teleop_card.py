@@ -582,6 +582,40 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.pipeline.session.engaged)
         self.assertEqual(self.card.pipeline.session.reason, "waist_changed_recalibrate")
 
+    def test_live_mode_halts_when_motion_player_starts_mid_session(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append({
+            "kind": "authority", "motion_player_stopped": False, "received_ns": self.input.now})
+        self.card.step()
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.pipeline.session.reason, "motion_player_active_detected")
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_live_stop_fails_closed_when_bridge_unhealthy(self):
+        self._start_live()
+        self._calibrate_and_grip(with_conditions=True)
+        deadline = time.monotonic() + 2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.input.now += 10_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.bridges[0].events.append(self._feedback_event())
+        self.card.step()
+        self.assertGreaterEqual(len(self.published), 1)
+        # Simulate bridge fault before release: stop_strategy must NOT return confirmed=True.
+        self.bridges[0].fault = "robot_live_pipe_broken"
+        self.card.executor.pause("operator_not_engaged")
+        self.assertEqual(self.card.executor.state, "fault")
+        self.assertEqual(self.card.executor.reason, "arm_stop_unconfirmed")
+        self.assertIsNotNone(self.card.executor.lease)
+        self.bridges[0].fault = None
+
     def test_live_mode_blocks_output_without_verified_motion_and_estop(self):
         self._start_live()
         self._calibrate_and_grip(with_conditions=False)

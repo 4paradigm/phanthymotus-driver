@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
 from .teleop_kinematics import finite_vector
-from .teleop_output import RosJointReferenceWriter, decode_emergency
+from .teleop_output import RosJointReferenceWriter, decode_emergency, verify_motion_player_stopped
 
 
 class JointSamples:
@@ -97,6 +97,7 @@ class PreviewBridge:
         self.latest_feedback = None
         self.latest_mode = None
         self.latest_estop = None
+        self.latest_authority = None
         self.pending_state = queue.Queue(maxsize=1)
         self.fault = None
         self.closed = threading.Event()
@@ -169,6 +170,8 @@ class PreviewBridge:
                         self.latest_mode = value
                     elif value.get("kind") == "estop" and role == "robot_live":
                         self.latest_estop = value
+                    elif value.get("kind") == "authority" and role == "robot_live":
+                        self.latest_authority = value
                     else:
                         if len(self.events) == self.events.maxlen:
                             raise ValueError("preview_input_overflow")
@@ -190,10 +193,24 @@ class PreviewBridge:
             if self.latest_estop:
                 events.insert(0, self.latest_estop)
                 self.latest_estop = None
+            if self.latest_authority:
+                events.insert(0, self.latest_authority)
+                self.latest_authority = None
             if self.latest_mode:
                 events.insert(0, self.latest_mode)
                 self.latest_mode = None
             return events
+
+    def stop_arm_output(self):
+        if not self.live:
+            return
+        self.check()
+        payload = json.dumps({"kind": "arm_stop"}, separators=(",", ":")) + "\n"
+        with self.arm_write_lock:
+            if self.closed.is_set() or len(self.children) < 2 or self.children[1].poll() is not None:
+                raise ValueError("robot_live_bridge_unavailable")
+            self.children[1].stdin.write(payload)
+            self.children[1].stdin.flush()
 
     def send_arm_reference(self, names, positions, velocities, efforts):
         if not self.live:
@@ -362,6 +379,16 @@ def serve(role, protocol):
                         emit({"kind": "mode", "value": payload, "received_ns": started})
                     except Exception as exc:
                         emit({"kind": "mode", "value": {}, "received_ns": started, "error": str(exc)})
+                    mp_ts = time.monotonic_ns()
+                    try:
+                        verify_motion_player_stopped()
+                        mp_stopped = True
+                        mp_error = None
+                    except ValueError as exc:
+                        mp_stopped = False
+                        mp_error = str(exc)
+                    emit({"kind": "authority", "motion_player_stopped": mp_stopped,
+                          "error": mp_error, "received_ns": mp_ts})
                     stop.wait(4.)  # Stay below the 5s bus observation age cap.
             threading.Thread(target=mode_poll, daemon=True).start()
             def arm_reader():
@@ -373,6 +400,8 @@ def serve(role, protocol):
                         cmd = json.loads(line)
                         if cmd.get("kind") == "arm_command":
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
+                        elif cmd.get("kind") == "arm_stop":
+                            pass  # Explicit software write boundary acknowledged.
                     except Exception as exc:
                         emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
                         return

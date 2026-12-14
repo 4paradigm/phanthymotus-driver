@@ -36,6 +36,7 @@ class TeleopPreviewCard:
         self.mode = self.default_mode
         self.control_cache = None
         self.last_external_command_ns = None
+        self.motion_player_probe_sample = None
         self.running = False
         self.error = None
         self.instance_id = "teleop_control"
@@ -113,12 +114,15 @@ class TeleopPreviewCard:
         now = self.clock()
         quiet = (self.last_external_command_ns is None
                  or now - self.last_external_command_ns >= 1_000_000_000)
+        sample = self.motion_player_probe_sample
+        mp_stopped = bool(sample is not None and sample[0] is True
+                          and 0 <= now - sample[1] <= 5_000_000_000)
         old = self.control_cache.samples.get("authority")
         if old is None or now > old[1]:
             self.control_cache.update_authority(
                 external_writer_absent=quiet,
-                motion_player_stopped=True,
-                evidence_id="operator_motion_player_stopped+live_arm_monitor",
+                motion_player_stopped=mp_stopped,
+                evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
                 received_ns=now)
         return self.control_cache.observation()
 
@@ -165,11 +169,21 @@ class TeleopPreviewCard:
                         mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
+                    self.motion_player_probe_sample = (True, self.clock())
                     def verified_a3_cut_stop():
-                        # Field-verified on A3_ULTRA_T3D0 (2026-12-11): stopping JointState
-                        # publication holds arms safely in place (<=0.0186 rad drift over 5s).
+                        # Verify bridge health and flush explicit stop marker before releasing lease.
+                        # If the bridge failed or an external arm writer was active, fail closed.
+                        try:
+                            bridge.check()
+                            if hasattr(bridge, "stop_arm_output"):
+                                bridge.stop_arm_output()
+                        except Exception as exc:
+                            return {"confirmed": False, "reason": "bridge_stop_unconfirmed: " + str(exc)}
+                        if (self.last_external_command_ns is not None
+                                and self.clock() - self.last_external_command_ns < 1_000_000_000):
+                            return {"confirmed": False, "reason": "external_arm_command_active_during_stop"}
                         return {"confirmed": True, "strategy": "a3_t3d0_cut_hold_verified",
-                                "evidence": "field_verified_20261211"}
+                                "evidence": "field_verified_20261211_cut_drift_0.0186rad_5s"}
                     if self.bus_factory is not None:
                         bus = self.bus_factory(bridge=bridge, observe=self._live_observation,
                                                stop_strategy=verified_a3_cut_stop,
@@ -303,6 +317,15 @@ class TeleopPreviewCard:
                     old = self.control_cache.samples.get("estop")
                     if old is None or stamp > old[1]:
                         self.control_cache.update_estop(event.get("value"), received_ns=stamp)
+                elif kind == "authority" and self.mode == "live":
+                    stamp = event.get("received_ns")
+                    if stamp is None:
+                        stamp = self.clock()
+                    stopped = bool(event.get("motion_player_stopped"))
+                    self.motion_player_probe_sample = (stopped, stamp)
+                    if not stopped:
+                        self.pipeline.session.pause("motion_player_active_detected")
+                        self.executor.pause("motion_player_active_detected")
                 elif kind == "external_command" and self.mode == "live":
                     self.last_external_command_ns = self.clock()
                     self.pipeline.session.pause("external_arm_command_detected")
@@ -466,6 +489,7 @@ class TeleopPreviewCard:
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
+                self.motion_player_probe_sample = None
                 self.mode = self.default_mode
 
     def info(self):
