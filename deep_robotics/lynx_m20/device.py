@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("localization_status", {}).get("enabled", False) is True:
+        from localization_status import build as build_localization_status
+        plugins.append(build_localization_status(nodes, namespace, config.get("localization_status", {})))
     return plugins
