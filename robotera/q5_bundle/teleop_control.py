@@ -369,6 +369,8 @@ class Plugin:
         self._escalated = False
         self._last_guard = None
         self._last = None
+        # 只读诊断指标：最近一次 submit_frame 的耗时与双臂 IK 质量。
+        self._last_submit = None
         # 输入帧防重放基线：identity=(device_id, connection_epoch, space_epoch)
         self._input_identity = None
         self._input_sequence = -1
@@ -937,6 +939,7 @@ class Plugin:
         if not self._calibrated:
             return _failure("NOT_CALIBRATED", "请先 calibrate 再 submit_frame")
         result = {"mode": self._mode, "arms": {}}
+        started = time.perf_counter()
         with self._lock:
             targets = self._mapping.targets(frame)
             values14 = []
@@ -964,6 +967,17 @@ class Plugin:
             self._frames += 1
             if all_solved:
                 self._record_frame(frame, values14)
+            # 仅用于诊断：区分映射目标不可达、IK 迭代过多、还是 CPU/超时。
+            self._last_submit = {
+                "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                "ik_solved": bool(all_solved),
+                "arms": {
+                    side: {key: arm[key] for key in (
+                        "position_residual", "rotation_residual",
+                        "ik_iterations", "ik_solved", "joints_deg")}
+                    for side, arm in result["arms"].items()
+                },
+            }
             if self._mode == "live":
                 if not all_solved:
                     # 残差超差：拒绝下发，不把局部解/停滞解发给硬件。
@@ -1019,6 +1033,7 @@ class Plugin:
             "watchdog_held": self._watchdog_held,
             "escalated": self._escalated,
             "last_guard": self._last_guard,
+            "last_submit": self._last_submit,
             "descriptor": self._descriptor_raw,
             "sink_counters": (dict(self._sink.counters)
                                if self._sink is not None else {}),

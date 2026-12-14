@@ -369,7 +369,30 @@ def t_submit_response_serializable():
         assert isinstance(arm["position_residual"], float)
         assert isinstance(arm["rotation_residual"], float)
         assert isinstance(arm["ik_solved"], bool)
+
+
+# info 暴露最近一次 submit 的耗时/迭代/残差，用于区分 IK 慢还是目标不可达。
+def t_info_exposes_last_submit():
+    plugin = Plugin({"mode": "shadow", "position_scale": 0.5}, "", None,
+                    MockClient(False))
+    joints = {n: 0.0 for n in plugin._joint_order}
+    plugin._client = MockClient(True, joints)
+    _arm_test_clock(plugin, 1_033_000_000)
+    plugin.begin_session()
+    assert plugin.calibrate(make_frame(1, 1_000_000_000)).get("ok")
+    assert plugin.submit_frame(make_frame(2, 1_033_000_000)).get("ok")
+
+    last = plugin.info()["last_submit"]
+    assert isinstance(last["duration_ms"], float) and last["duration_ms"] >= 0
+    assert isinstance(last["ik_solved"], bool)
+    assert set(last["arms"]) == {"left", "right"}
+    for arm in last["arms"].values():
         assert isinstance(arm["ik_iterations"], int)
+        assert isinstance(arm["position_residual"], float)
+        assert isinstance(arm["rotation_residual"], float)
+        assert isinstance(arm["ik_solved"], bool)
+        assert len(arm["joints_deg"]) == 7
+    json.dumps(plugin.info())
 
 
 # ---- Plugin：未校准拦截 ----
@@ -1346,6 +1369,7 @@ CASES = [
     ("无新鲜反馈拒绝校准", t_no_feedback),
     ("shadow 只算不发", t_shadow_flow),
     ("submit 返回可 JSON 序列化", t_submit_response_serializable),
+    ("info 暴露 last_submit 指标", t_info_exposes_last_submit),
     ("未校准拦截", t_not_calibrated),
     ("stop 返回 idle", t_stop_idle),
     ("rebase 后首帧钳制", t_step_clamp),
