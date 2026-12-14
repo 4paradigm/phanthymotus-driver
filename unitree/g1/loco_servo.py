@@ -38,9 +38,9 @@ DEFAULT_CMD_DURATION_S = 0.5
 STANDING_FSMS = frozenset((500, 501, 801, 802))
 FSM_MAX_AGE_S = 1.0
 
-# Measured on G1 with swing/arm clearance margin (0.30 m half-width).
+# Measured on G1 with swing/arm clearance margin (0.30 m half-width, 0.24 m half-length).
 FOOTPRINT_HALF_WIDTH_M = 0.30
-FOOTPRINT_HALF_LENGTH_M = 0.12
+FOOTPRINT_HALF_LENGTH_M = 0.24
 FOOTPRINT_HEIGHT_M = 1.32
 
 # SI acceleration limits (m/s^2 and rad/s^2); divided by expected_hz in
