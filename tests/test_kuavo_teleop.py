@@ -227,19 +227,6 @@ class SessionTest(unittest.TestCase):
         self.assertFalse(plugin.session.engaged)
         self.assertFalse(plugin.session.must_release_buttons if hasattr(plugin.session, 'must_release_buttons') else plugin.session._must_release_buttons)
 
-    def test_teaching_stop_closes_an_open_recording(self):
-        import tempfile
-        from kuavo_teleop.teaching import KuavoTeachingPlugin
-        with tempfile.TemporaryDirectory() as folder:
-            bundle = FakeBundle([0.] * 20)
-            plugin = KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle)
-            plugin.dispatch("record_start", {})
-            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
-            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
-            plugin.stop()
-            self.assertFalse(plugin.recorder.status()["recording"])
-            self.assertEqual(len(plugin.dispatch("recordings", {})["recordings"]), 1)
-
     def test_chord_can_be_disabled_for_a_plain_double_grip(self):
         from kuavo_teleop.offline import sample, VirtualClock
         clock = VirtualClock()
@@ -595,60 +582,68 @@ class TeachingCardTest(unittest.TestCase):
         bundle = FakeBundle([0.] * 20)
         return KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle), bundle
 
-    def test_teleop_card_records_inspects_and_replays(self):
+    def record(self, plugin, frames=2):
+        plugin.recorder.start({})
+        for i in range(frames):
+            plugin.recorder.append([0.01 * i] * 14, [0.0, 0.0])
+        return plugin.recorder.stop()["file"]
+
+    def test_card_face_matches_the_g1_teaching_card(self):
         import tempfile
-        from kuavo_teleop import KuavoTeleopPlugin
-        from kuavo_teleop.teach import Recorder
         with tempfile.TemporaryDirectory() as folder:
-            bundle = FakeBundle([0.] * 20)
-            bundle.teleop_recorder = Recorder(folder)
-            plugin = KuavoTeleopPlugin({"live": {"recording_dir": folder}}, "test", None,
-                                       bundle=bundle)
-            self.assertTrue(plugin.dispatch("record_start", {})["recording"])
-            plugin._recorder().append([0.05] * 14, [0.0, 0.0])
-            plugin._recorder().append([0.10] * 14, [0.0, 0.0])
-            summary = plugin.dispatch("record_stop", {})
-            name = summary["file"]
-            info = plugin.dispatch("inspect", {"filename": name})
-            self.assertEqual(info["frames"], 2)
-            diff = plugin.dispatch("start_difference", {"filename": name})
-            self.assertIn("start_difference_rad", diff)
-            played = plugin.dispatch("play", {"filename": name, "speed": 2.})
-            self.assertEqual(played["state"], "playing")
+            plugin, _ = self.make(folder)
+            tool = plugin.get_tool()
+            enum = tool["inputSchema"]["properties"]["action"]["enum"]
+            self.assertEqual(enum, ["start", "info", "preview", "run", "stop"])
+            self.assertEqual(set(tool["inputSchema"]["x-action-params"]), set(enum))
+            self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["run"], "timeout": 610})
+            self.assertIn("x-workbench", tool["inputSchema"])
+            self.assertIn("asset_id", tool["inputSchema"]["properties"])
+
+    def test_preview_is_read_only_and_run_needs_a_fresh_token(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            name = self.record(plugin)
+            preview = plugin.dispatch("preview", {"asset_id": name})
+            self.assertEqual(preview["state"], "preview")
+            self.assertEqual(preview["frames"], 2)
+            self.assertTrue(preview["confirmation_required"])
+            self.assertEqual(bundle.ros1.published, [])
+            refused = plugin.dispatch("run", {"asset_id": name, "execute": True,
+                                              "workspace_clear": True, "take_control": True,
+                                              "preview_id": "invented"})
+            self.assertEqual(refused["state"], "error")
+            self.assertIn("preview_id", refused["error"])
+            started = plugin.dispatch("run", {"asset_id": name, "execute": True,
+                                              "workspace_clear": True, "take_control": True,
+                                              "preview_id": preview["preview_id"]})
+            self.assertEqual(started["state"], "playing")
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and not bundle.ros1.published:
                 time.sleep(.02)
             self.assertTrue(bundle.ros1.published)
             plugin.stop()
-            self.assertEqual(plugin.dispatch("action_status", {})["state"], "idle")
 
-    def test_record_then_play_from_the_teaching_card(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            plugin, bundle = self.make(folder)
-            self.assertIn("teaching", plugin.get_tool()["name"])
-            self.assertEqual(plugin.dispatch("info", {})["recordings"], [])
-            self.assertEqual(plugin.dispatch("start", {})["state"], "ready")
-            self.assertEqual(plugin.dispatch("stop", {})["state"], "idle")
-            self.assertTrue(plugin.dispatch("record_start", {})["recording"])
-            plugin.recorder.append([0.1] * 14, [0.0, 0.0])
-            plugin.recorder.append([0.2] * 14, [0.0, 0.0])
-            summary = plugin.dispatch("record_stop", {})
-            self.assertEqual(summary["frames"], 2)
-            self.assertEqual(len(plugin.dispatch("recordings", {})["recordings"]), 1)
-            played = plugin.dispatch("play", {})
-            self.assertEqual(played["state"], "playing")
-            plugin.stop()
-            self.assertTrue(bundle.ros1.published)
-
-    def test_empty_recording_is_rejected_and_play_says_so(self):
+    def test_run_requires_the_confirmation_flags(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
             plugin, _ = self.make(folder)
-            plugin.dispatch("record_start", {})
-            summary = plugin.dispatch("record_stop", {})
-            self.assertEqual(summary["error"], "recording_too_short")
-            self.assertIn("no_recordings", plugin.dispatch("play", {})["error"])
+            name = self.record(plugin)
+            preview = plugin.dispatch("preview", {"asset_id": name})
+            for args in ({"execute": True, "workspace_clear": False, "take_control": True},
+                         {"execute": True, "workspace_clear": True, "take_control": False},
+                         {"execute": False, "workspace_clear": True, "take_control": True}):
+                result = plugin.dispatch("run", dict(args, asset_id=name,
+                                                     preview_id=preview["preview_id"]))
+                self.assertEqual(result["state"], "error")
+
+    def test_unknown_asset_is_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, _ = self.make(folder)
+            result = plugin.dispatch("preview", {"asset_id": "kuavo5w-missing.jsonl"})
+            self.assertEqual(result["state"], "error")
 
 
 class ModelTest(unittest.TestCase):
