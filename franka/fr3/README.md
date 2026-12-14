@@ -236,3 +236,13 @@ in the error before connecting to hardware. Optional `min_width_mm` and
 22 mm is converted to SDK inner/outer tolerances of 2 mm each (total span 4 mm).
 An omitted lower/upper bound uses target minus/plus 5 mm, bounded to 0–80 mm.
 The limits describe acceptable grasp width, not extra move commands.
+
+## Optional garment detection
+
+Place the trusted Bingsu/adetailer checkpoint at
+`/opt/phanthy-motus/models/garment/deepfashion2_yolov8s-seg.pt` on the host.
+Keep the directory restricted to trusted writers. The service mounts it read-only
+at `/opt/models`. Verify SHA256
+`c319c15e86443ea61f70b40620909d737c47ff2a39381536503ac5c54772f8ac`.
+The image does not download weights. Only starting garment detection requires them.
+Connect one ext_camera RGB stream. Output is for visual review in image pixels only.

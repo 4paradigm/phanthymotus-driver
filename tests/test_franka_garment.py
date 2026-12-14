@@ -59,3 +59,15 @@ class TestGarment(unittest.TestCase):
         import numpy as np
         from franka.fr3.garment_detection import collar_center
         self.assertIsNone(collar_center(np.zeros((200,200,3), np.uint8), [100,20], 160))
+
+
+class TestMountedWeights(unittest.TestCase):
+    def test_missing_weights(self):
+        from franka.fr3.garment_plugin import load_detector
+        with self.assertRaisesRegex(ValueError, "Missing garment"):
+            load_detector(None)
+
+    def test_reject_invalid_checkpoint(self):
+        from franka.fr3.garment_plugin import load_detector
+        with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+            load_detector(__file__)

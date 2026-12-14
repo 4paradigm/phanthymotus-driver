@@ -6,6 +6,7 @@ franka-fr3:
   extra_hosts:
     - phanthy-motus:127.0.0.1
   volumes:
+    - /opt/phanthy-motus/models/garment:/opt/models:ro
     - /opt/phanthy-motus/franka-ip-sync:/opt/phanthy-motus/franka-ip-sync
     - /opt/phanthy-motus/franka-controller-access:/opt/phanthy-motus/franka-controller-access:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
