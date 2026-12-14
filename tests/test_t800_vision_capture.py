@@ -277,7 +277,25 @@ class VideoContractTest(Harness):
             # The default camera cannot change under a running recording; a
             # no-op "change" to the current default is still accepted.
     def test_stop_recording_when_idle_is_harmless(self):
-        self.assertEqual(self.plugin.dispatch("stop_recording", {}), {"ok": True, "state": "idle"})
+        end = self.plugin.dispatch("stop_recording", {})
+        self.assertTrue(end["ok"])
+        self.assertEqual(end["action"], "stop_recording")
+        self.assertEqual(end["state"], "idle")
+        self.assertFalse(end["stop_requested"])
+        self.assertNotIn("action_id", end)
+        self.assertEqual(self.notifications, [])
+
+    def test_stop_recording_during_cancellation_is_not_accepted(self):
+        cancel = threading.Event()
+        cancel.set()
+        active = {"finished": False, "cancel": cancel}
+        with mock.patch.object(self.plugin, "_active_recording", active):
+            end = self.plugin.dispatch("stop_recording", {})
+        self.assertFalse(end["ok"])
+        self.assertEqual(end["action"], "stop_recording")
+        self.assertEqual(end["state"], "stopping")
+        self.assertFalse(end["stop_requested"])
+        self.assertEqual(end["code"], "RECORD_CANCELLED")
         self.assertEqual(self.notifications, [])
 
     def test_stop_recording_before_first_frame_is_not_a_successful_video(self):
@@ -297,10 +315,19 @@ class VideoContractTest(Harness):
 
         with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
                 mock.patch.object(self.plugin, "_record_video", side_effect=worker):
-            start = self.plugin.dispatch("record_video", {})
+            start = self.plugin.dispatch("record_video", {"camera": "right", "duration_s": 10})
             for _ in range(2):
                 end = self.plugin.dispatch("stop_recording", {})
-                self.assertEqual(end, {"ok": True, "state": "finalizing", "action_id": start["action_id"]})
+                self.assertTrue(end["ok"])
+                self.assertEqual(end["action"], "stop_recording")
+                self.assertEqual(end["state"], "finalizing")
+                self.assertTrue(end["stop_requested"])
+                self.assertIn("已收到停止录制请求", end["message"])
+                self.assertEqual(end["camera"], "right")
+                self.assertEqual(end["requested_duration_s"], 10)
+                self.assertEqual(end["action_id"], start["action_id"])
+                self.assertNotIn("recorded_duration_s", end)
+                self.assertNotIn("stopped_early", end)
             self.plugin.stop()
         self.assertEqual(len(self.notifications), 1)
         self.assertEqual(self.notifications[0][:2], (start["action_id"], "cancelled"))

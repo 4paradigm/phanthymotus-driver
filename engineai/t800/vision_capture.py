@@ -458,14 +458,21 @@ class VisionCapturePlugin:
         with self._recording_lock:
             active = self._active_recording
             if active is None or active["finished"]:
-                return {"ok": True, "state": "idle"}
+                return {"ok": True, "action": "stop_recording", "state": "idle",
+                        "stop_requested": False, "message": "当前没有正在进行的录像。"}
             if active["cancel"].is_set():
-                return {"ok": False, "state": "stopping", "code": "RECORD_CANCELLED"}
+                return {"ok": False, "action": "stop_recording", "state": "stopping",
+                        "stop_requested": False, "code": "RECORD_CANCELLED",
+                        "message": "录像正在取消，无法保存本次片段。"}
             active["state"] = "finalizing"
             active["finish"].set()
         with self._condition:
             self._condition.notify_all()
-        return {"ok": True, "state": "finalizing", "action_id": active["action_id"]}
+        return {"ok": True, "action": "stop_recording", "state": "finalizing",
+                "stop_requested": True,
+                "message": "已收到停止录制请求，正在处理视频。",
+                "camera": active["camera"], "requested_duration_s": active["duration_s"],
+                "action_id": active["action_id"]}
 
     # ── lifecycle and dispatch ───────────────────────────────────────────────
 
