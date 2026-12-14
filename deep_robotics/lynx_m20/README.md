@@ -32,6 +32,16 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 高层运动（loco）及共享事件
+
+公开 Card 从 motion 迁移为 loco（旧画布实例需迁移，不重复注册）；原有运动动作和归一化输入包络、0 秒持续至显式停止契约保留。工作模式 normal/navigation/assist 从 device 原子迁移至 loco.mode，要求 confirm=true，仅通过已知原生命令 1101/5，回复不代表实测模式；device 暂保留灯光直到同事 led #724 合并，避免丢失能力。
+
+姿态及步态通过同一 /MOTION_INFO 的接收序号、新鲜度与目标状态确认，使用公共 ACP CompletionGate/acp_notify 及 runtime response_sent 钩子。原生明确协议错误不视为受理；收到无法判定的回包只标记 reply_received。ROS 起立第二阶段仅在请求后的新鲜 state=1 且未取消时下发 state=17。ACP completed 只代表观察到请求目标状态，不证明物理动作无风险。模式、速度流和零帧发送没有可靠独立物理完成证据，分别返回请求回复或流状态，不伪造 ACP 完成。既有定时流、看门狗和重复零帧保持单一实现；停止失败时清除本地流，不重播旧非零指令。
+
+motion_events 保留原 topic，统一请求 ID、事件顺序、首帧观测/变化、动作回执及速度流终止；start/stop 仅管理卡片消费状态，不停止共享事件采样。旧消费者可能依赖旧事件名/载荷，迁移待验收。
+
+本 PR 只处理底盘共享锁与本地导航占用协调：导航请求发送前保留占用，明确取消回复后释放；不把超时当作实际停止，不改变原厂导航算法。外部遥控、实际导航停止、硬急停枚举仍未验证。#725 loco_servo/#770 loco_state 未合并，必须在集成时协调同一锁、pending_motion_transition 及新鲜度；#725 的 start/resume/逐帧闸门需检查 pending transition，不能以本 PR 单独测试代替联合验收。禁止把 Draft 直接部署为生产运动控制。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
