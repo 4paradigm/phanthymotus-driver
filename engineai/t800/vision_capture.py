@@ -104,7 +104,7 @@ class VisionCapturePlugin:
     # ── tool definition ──────────────────────────────────────────────────────
 
     def get_tool(self) -> dict:
-        # Core holds the camera from admission through the completion callback.
+        # Track the background recording through the terminal ACP callback.
         # All frame writes share one overrun allowance, not one per frame.
         completion_timeout = math.ceil(
             _FIRST_FRAME_TIMEOUT_S
@@ -141,20 +141,17 @@ class VisionCapturePlugin:
                     "capture_photo": {"params": ["camera"],
                                       "description": "等待所选相机的下一帧新画面并保存为 JPG，返回 file_path。"},
                     "record_video": {"params": ["duration_s", "camera"],
-                                     "description": "录制所选相机的无声 H.264 MP4，默认 5 秒；立即返回 file_path，录完经 ACP 通知完成。"},
+                                     "description": "后台录制无声 H.264 MP4，默认 5 秒；file_path 仅为目标路径，确认原任务 completed 后才能使用。"},
                     "stop_recording": {"params": [], "description": "提前结束并保存录像；以原录像的 ACP 完成结果为准。"},
                     "info": {"params": [], "description": "查看默认相机、保存目录、画面新鲜度、编码器与录像状态。"},
                     "stop": {"params": [], "description": "取消正在进行的录像并删除未完成的文件。"},
                 },
                 "x-hooks": {"on_interrupt_recording": {"action": "stop_recording"}},
-                # record_video is asynchronous: Core holds the camera channel
-                # until the driver posts the terminal ACP outcome.
+                # A foreground ACP would block this tool's own stop calls.
+                # Relayed JPEGs are shared; _recording_lock guards the one encoder.
                 "x-completion": {"actions": ["record_video"],
+                                 "background": True,
                                  "timeout": completion_timeout},
-                # Moves nothing, so it shares no physical channel with any
-                # motion card; the dedicated label keeps a photo from queueing
-                # behind a gesture (an undeclared actuator waits on every
-                # pending action), while two recordings still serialise.
                 "x-resource": "camera",
             },
         }
@@ -428,7 +425,7 @@ class VisionCapturePlugin:
             active["state"] = status
             active["finished"] = True
         try:
-            # Releases Core's pending barrier on the camera channel.
+            # Only the original recording reports a terminal result.
             self._acp_notify(active["action_id"], status, result, CARD)
         except Exception as exc:
             log.warning("[vision_capture] ACP completion failed: %s", exc)

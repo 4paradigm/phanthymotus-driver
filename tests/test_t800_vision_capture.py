@@ -7,6 +7,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import json
 import os
@@ -138,6 +139,7 @@ class ContractTest(Harness):
         self.assertEqual(set(schema["x-action-params"]), set(schema["properties"]["action"]["enum"]))
         # Only the video is asynchronous; the photo returns its file directly.
         self.assertEqual(schema["x-completion"]["actions"], ["record_video"])
+        self.assertIs(schema["x-completion"]["background"], True)
         self.assertEqual(schema["x-resource"], "camera")
         json.dumps(tool)
 
@@ -235,6 +237,73 @@ class VideoContractTest(Harness):
             for value in (True, 1.5, "2", None, 0, 31):
                 self.assertEqual(self.plugin.dispatch("record_video", {"duration_s": value})["code"],
                                  "INVALID_DURATION", value)
+
+    def test_normal_stop_calls_through_agent_core_acp(self):
+        # Use a fresh Core module per case so pending tables cannot leak across tests.
+        src = os.environ.get("AGENT_CORE_SRC")
+        path = (Path(src) if src else ROOT.parent / "phanthymotus/agent-core/src") / "mcp_client.py"
+        if not src and not path.is_file():
+            self.skipTest("set AGENT_CORE_SRC to a local agent-core/src checkout")
+
+        async def exercise(stop_action, expected):
+            spec = importlib.util.spec_from_file_location("t800_test_core", path)
+            core = importlib.util.module_from_spec(spec)
+            # Only the network and application imports are stubbed, not the ACP scheduler.
+            with mock.patch.dict(sys.modules, {k: mock.Mock() for k in
+                                              ("aiohttp", "jsonschema", "config", "event_bus")}):
+                spec.loader.exec_module(core)
+            schema = self.plugin.get_tool()["inputSchema"]
+            meta = {"resource": core.parse_resources(schema["x-resource"]),
+                    "completion": schema["x-completion"]}
+
+            async def call(action, **params):
+                # Same agent, same camera, ordinary calls: no interrupt hook or concurrent flag.
+                await asyncio.wait_for(core.await_pending(scoped=True, want=meta["resource"]), 0.5)
+                result = self.plugin.dispatch(action, params)
+                if result.get("action_id") and core._should_await_completion(meta["completion"], action):
+                    core._register_pending(result["action_id"], tool_name="vision_capture", meta=meta,
+                                           args={"action": action, **params}, result=result)
+                return result
+
+            def encode(active):
+                if not active["finish"].wait(3):
+                    return {"ok": False, "code": "RECORD_FAILED"}
+                if active["cancel"].is_set():
+                    return {"ok": False, "code": "RECORD_CANCELLED"}
+                return {"ok": True, "stopped_early": True, "file_path": str(active["path"])}
+
+            self.notifications.clear()
+            with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                    mock.patch.object(self.plugin, "_record_video", side_effect=encode):
+                start = await call("record_video", duration_s=30)
+                aid = start["action_id"]
+                thread = self.plugin._active_recording["thread"]
+                self.assertEqual(core.get_pending_actions(), [aid])
+                self.assertIsNone(core.pending_result(aid))
+                if stop_action == "duplicate":
+                    duplicate = await call("record_video", duration_s=30)
+                    self.assertEqual(duplicate["code"], "RECORD_IN_PROGRESS")
+                    self.assertEqual(core.get_pending_actions(), [aid])
+                    stop_action = "stop_recording"
+                result = await call(stop_action)
+                self.assertEqual(result["action_id"], aid)
+                if stop_action == "stop_recording":
+                    self.assertTrue(result["stop_requested"])
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(len(self.notifications), 1)
+                completed_id, status, payload, _ = self.notifications[0]
+                self.assertEqual((completed_id, status), (aid, expected))
+                self.assertTrue(core.mark_action_complete(completed_id, {"status": status, "result": payload}))
+                self.assertEqual(core.pending_result(aid)["status"], expected)
+
+        for action, outcome in (("stop_recording", "completed"), ("stop", "cancelled"),
+                                ("duplicate", "completed")):
+            with self.subTest(action=action):
+                try:
+                    asyncio.run(exercise(action, outcome))
+                finally:
+                    self.plugin.stop()
 
     def test_max_duration_timeout_covers_full_recording_pipeline(self):
         schema = self.plugin.get_tool()["inputSchema"]

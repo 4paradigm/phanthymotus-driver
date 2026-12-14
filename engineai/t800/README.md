@@ -59,6 +59,13 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
+`vision_capture.record_video` 使用后台 ACP（需要支持 `x-completion.background` 的 Agent Core）。
+普通 `stop_recording`（提前保存）和 `stop`（取消）不会等待本次录像结束，也不依赖系统中断钩子。
+录像不阻塞其他相机调用，驱动拒绝并发录像（`RECORD_IN_PROGRESS`）。首次返回的 `file_path`
+仅是目标路径，`finalizing` 不是成功回执；使用文件前须确认同一 `action_id` 的 ACP 或
+`info.last_recording` 为 `completed`。设置 `AGENT_CORE_SRC` 指向可信的 `agent-core/src`
+目录后，运行 `python3 tests/test_t800_vision_capture.py VideoContractTest` 可包含真实调度回归。
+
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
 `rl_basic`、旧固件的 `walk` 或 `lower_body_balance`，运行中一旦离开这些
 状态会立即归零停流。
