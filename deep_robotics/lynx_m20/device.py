@@ -613,6 +613,11 @@ def build_plugins(config, namespace, ros2):
             camera = build(nodes, namespace, config["inspection_camera"])
             camera.prepare_core()
             plugins.append(camera)
+        if config.get("thermal_camera", {}).get("enabled") is True:
+            from thermal_camera import build
+            camera = build(nodes, namespace, config["thermal_camera"])
+            camera.prepare_core()
+            plugins.append(camera)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:
