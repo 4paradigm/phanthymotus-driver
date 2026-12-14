@@ -167,14 +167,14 @@ class OfficialSDKJogTests(unittest.TestCase):
                                                "joint": "left_elbow", "delta_deg": 1})
         self.assertEqual(rejected["code"], "invalid_input")
         jogged = self.card.dispatch("jog", {"session_id": owner, "seq": 1,
-                                             "joint": "right_elbow", "delta_deg": math.degrees(0.045)})
+                                             "joint": "right_elbow", "delta_deg": 1})
         self.assertEqual(jogged["control_state"], "MOVING")
         for _ in range(16):
             self.tick(tuple(m.q for m in self.frames[-1].motor_cmd))
         self.assertEqual(self.info()["control_state"], "HOLDING")
         self.assertTrue(self.info()["measured_arrival"])
         last = tuple(m.q for m in self.frames[-1].motor_cmd)
-        self.assertAlmostEqual(last[27], self.pose[27] + 0.045)
+        self.assertAlmostEqual(last[27], self.pose[27] + math.radians(1))
         self.assertEqual(last[:27] + last[28:], self.pose[:27] + self.pose[28:])
         self.assertEqual(self.card.dispatch("stop", {"session_id": owner})["control_state"], "STOPPING")
         self.tick(last)

@@ -1,4 +1,4 @@
-"""Adam Pro Dry-run jog controller and read-only LowState workbench."""
+"""Adam Pro right elbow workbench and offline jog simulator."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from arm_jog_sdk import OfficialArmJogBackend
 
 
 CARD = "adam-keyboard-teleop"
-TITLE = "Adam Pro 双臂点动调试"
+TITLE = "Adam Pro 右肘点动"
 PROTOCOL = "motus.workbench/1"
 ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop", "clear_fault")
 READ_ONLY_ACTIONS = ("open", "info", "stop")
@@ -164,6 +164,8 @@ class _Move:
 
 
 class ArmJogPlugin:
+    PREFIX = CARD
+
     def __init__(self, config, joint_order, arm_controls, *, mock=None, lowstate_subscriber=None,
                  variant="pro", clock=time.monotonic, vendor_backend: VendorJogBackend | None = None):
         self._mode = validate_jog_mode(config, variant=variant)
@@ -171,10 +173,10 @@ class ArmJogPlugin:
         self._real_blocker = None
         if self._mode == REAL_CONTROL:
             self._configured_readiness = _real_config_diagnostics(config)
-            right = {name for name in arm_indices(joint_order) if name.endswith("_Right")}
-            arm_controls = {key: value for key, value in arm_controls.items() if value[1] in right}
-            if len(arm_controls) != len(right) or {value[1] for value in arm_controls.values()} != right:
-                raise ValueError(f"{CARD}: real_control requires all seven right arm joints")
+            elbow = arm_controls["right_elbow"]
+            if elbow[1] != "elbow_Right" or arm_indices(joint_order)[elbow[1]] != 27:
+                raise ValueError(f"{CARD}: invalid Adam Pro right elbow mapping")
+            arm_controls = {"right_elbow": elbow}
             if not config.get("enable_real_motion", False):
                 self._real_blocker = "motion_disabled"
             else:
@@ -184,10 +186,12 @@ class ArmJogPlugin:
                 if vendor_backend is None:
                     self._real_blocker = "vendor_adapter_unavailable"
                 else:
-                    self._real = RealJogSession(
-                        joint_order, {key: value[1] for key, value in arm_controls.items()},
-                        vendor_backend, clock=clock,
-                    )
+                    policy = vendor_backend.motion_policy
+                    # An unchanged elbow must not qualify as arrival for a 1° step.
+                    if not policy.arrival_position_rad < math.radians(1) <= policy.max_step_rad:
+                        self._real_blocker = "one_degree_unsupported"
+                    else:
+                        self._real = RealJogSession(joint_order, vendor_backend, clock=clock)
         self._joints = {
             key: (label, joint_order.index(name), math.radians(lo), math.radians(hi))
             for key, (label, name, lo, hi) in arm_controls.items()
@@ -223,29 +227,41 @@ class ArmJogPlugin:
 
     def get_tool(self):
         actions = ACTIONS if self._mode == DRY_RUN else REAL_ACTIONS if self._real else READ_ONLY_ACTIONS
-        title = "Adam Pro 右臂点动" if self._mode == REAL_CONTROL else TITLE
+        params = {
+            "open": {"params": [], "description": "打开右肘点动卡片"},
+            "start": {"params": [], "description": "启动反馈读取"},
+            "info": {"params": [], "description": "读取反馈和点动状态"},
+            "prepare": {"params": [], "description": "检查联锁并申请控制会话"},
+            "jog": {"params": ["session_id", "seq", "joint", "delta_deg"],
+                    "description": "按当前实测角度点动右肘 1°" if self._real else "模拟相对点动"},
+            "renew": {"params": ["session_id", "seq"] if self._real else ["session_id"],
+                      "description": "维持当前会话"},
+            "stop": {"params": ["session_id"] if "prepare" in actions else [],
+                     "description": "停止指定会话，省略会话时停止卡片"},
+            "clear_fault": {"params": [], "description": "清除模拟故障"},
+        }
         description = {DRY_RUN: "Dry-run", REAL_READ_ONLY: "Real read-only", REAL_CONTROL: "Real control"}[self._mode]
         return {
             "name": CARD, "type": "actuator",
-            "description": f"{title}（{description}）",
+            "description": f"{TITLE}（{description}）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string", "enum": [*actions, "start"],
-                        "oneOf": [{"const": action, "title": f"打开{title}" if action == "open" else action}
+                        "oneOf": [{"const": action, "title": f"打开{TITLE}" if action == "open" else action}
                                   for action in (*actions, "start")],
                     },
                     "instance_id": {"type": "string"},
                     "session_id": {"type": "string"},
                     "seq": {"type": "integer", "minimum": 1},
                     "joint": {"type": "string", "enum": list(self._joints)},
-                    "delta_deg": {"type": "number"},
+                    "delta_deg": {"type": "number", "enum": [-1, 1]} if self._real else {"type": "number"},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
-                "x-action-params": {"open": {"params": []}},
-                "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": title,
+                "x-action-params": {key: params[key] for key in (*actions, "start")},
+                "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": TITLE,
                                 "actions": list(actions)},
             },
         }
@@ -260,7 +276,7 @@ class ArmJogPlugin:
                 self._shutdown.clear()
                 self._thread = threading.Thread(target=self._run, name="adam_arm_jog", daemon=True)
                 self._thread.start()
-            return {"state": "running"}
+            return {"state": "ready"}
 
     def stop(self):
         with self._lifecycle:
@@ -515,11 +531,11 @@ class ArmJogPlugin:
                 approval_instance=backend.approval_instance, handoff_state=backend.handoff_state,
                 release_confirmation_source="site_operator",
             )
+        elbow = status["joints"]["right_elbow"]
+        bounds = motion.policy.limits_rad[elbow["index"]]
+        elbow["limits_deg"] = [math.degrees(bound) for bound in bounds]
         if motion.plan and motion.owner and not motion.release_pending:
-            for joint in status["joints"].values():
-                if joint["index"] == motion.plan.index:
-                    joint["target_deg"] = math.degrees(motion.plan.target)
-                    break
+            elbow["target_deg"] = math.degrees(motion.plan.target)
 
     @staticmethod
     def _reject(code):

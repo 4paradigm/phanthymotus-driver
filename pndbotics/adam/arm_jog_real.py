@@ -1,4 +1,4 @@
-"""Server-side right arm session and the vendor integration contract."""
+"""Server-side right elbow session and the vendor integration contract."""
 
 import math
 from typing import Protocol
@@ -27,14 +27,13 @@ class VendorJogBackend(ConfirmedJogActuator, Protocol):
 class RealJogSession:
     """Accessed under the card's lock by MCP dispatch and the feedback loop."""
 
-    def __init__(self, joint_order, joints, backend: VendorJogBackend, *, clock):
+    def __init__(self, joint_order, backend: VendorJogBackend, *, clock):
         if (not finite_number(backend.period_s) or not 0 < backend.period_s <= backend.motion_policy.max_cycle_s
                 or not finite_number(backend.lease_s) or not backend.period_s < backend.lease_s):
             raise ValueError("invalid vendor jog timing")
         self.clock = clock
         self.backend = backend
         self.period_s = backend.period_s
-        self.joints = joints
         self.motion = JogMotionController(joint_order, backend.motion_policy, clock=clock,
                                           actuator=backend, right_only=True, hold_on_ready=True)
         self.session_id = None
@@ -103,13 +102,13 @@ class RealJogSession:
             self._renew()
             return None
         joint, delta = args.get("joint"), args.get("delta_deg")
-        if not isinstance(joint, str) or joint not in self.joints or not finite_number(delta):
+        if joint != "right_elbow" or not finite_number(delta) or abs(delta) != 1:
             return "invalid_input"
         evidence = self._evidence(sample)
         self._expire()
         if self.session_id is None:
             return "invalid_session"
-        error = self.motion.jog(self.joints[joint], math.radians(delta), evidence)
+        error = self.motion.jog("elbow_Right", math.radians(delta), evidence)
         if self.motion.state == "FAULT":
             self.session_id = self.deadline = None
         if error is None:

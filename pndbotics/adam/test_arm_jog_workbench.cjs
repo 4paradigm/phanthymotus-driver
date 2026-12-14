@@ -1,189 +1,198 @@
-// Offline Workbench contract checks with a fixture DOM and host MessagePort.
+// Run the actual inline script against a fixture MessagePort. No device I/O.
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
-
 const html = readFileSync(join(__dirname, 'arm_jog_workbench.html'), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture() {
   const elements = new Map();
-  const groups = {'[data-dry-run]': [], '[data-real-feedback]': [], '[data-motion]': [], '[data-target]': []};
-  for (const tag of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
-    const element = {
-      options: [], files: [], value: '', listeners: {}, hidden: /\bhidden\b/.test(tag[0]),
-      addEventListener(type, callback) { this.listeners[type] = callback; },
-      replaceChildren(...options) { this.options = options; this.value = options[0]?.value ?? ''; },
-      reportValidity() { return true; },
-    };
-    for (const name of Object.keys(groups)) {
-      if (tag[0].includes(name.slice(1, -1))) groups[name].push(element);
-    }
-    elements.set(tag[1], element);
+  for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
+    elements.set(id, {addEventListener(type, callback) { this[type] = callback; }});
   }
   const get = id => elements.get(id);
-  get('side').value = 'left';
-  const parent = {};
-  const events = {};
-  let poll;
+  const parent = {}, events = {}, calls = [], timers = new Map();
+  let poll, now = 0;
+  const document = {
+    getElementById: get, hidden: false,
+    addEventListener(type, callback) { events[type] = callback; },
+  };
   vm.runInNewContext(script, {
-    document: {
-      getElementById: get, querySelectorAll: selector => groups[selector],
-      addEventListener() {},
-    },
-    Option: class { constructor(label, value) { this.label = label; this.value = String(value); } },
-    window: {addEventListener(type, callback) { events[type] = callback; }},
-    parent,
-    performance,
+    document, parent, window: {addEventListener(type, callback) { events[type] = callback; }},
+    performance: {now: () => now},
     setInterval(callback) { poll = callback; },
-    setTimeout,
-    clearTimeout,
+    setTimeout(callback, ms) { timers.set(callback, ms); return callback; },
+    clearTimeout(callback) { timers.delete(callback); },
   });
-  const calls = [];
   const port = {postMessage: request => calls.push(request)};
   events.message({source: parent, data: {protocol: 'motus.workbench/1'}, ports: [port]});
-  const respond = async result => {
-    port.onmessage({data: {id: calls.at(-1).id, result}});
-    await new Promise(resolve => setImmediate(resolve));
-  };
-  return {get, calls, respond, poll: () => poll()};
+  async function respond(result, request = calls.at(-1)) {
+    port.onmessage({data: {id: request.id, result}});
+    await flush();
+  }
+  async function advance(ms) {
+    now += ms;
+    for (const [callback, delay] of [...timers]) {
+      if (delay <= ms) { timers.delete(callback); callback(); }
+      else timers.set(callback, delay - ms);
+    }
+    await flush();
+  }
+  return {get, calls, poll, respond, advance, events, document,
+    actions: () => calls.map(request => request.args.action)};
 }
 
-const feedback = {
-  success: true, mode: 'real_read_only', control_state: 'READ_ONLY', feedback_fresh: true,
-  feedback_age_ms: 12.1, lowstate_tick: 93, lowstate_mode_pr: 1,
-  joints: {left_elbow: {
-    label: '左肘', index: 20, measured_deg: 25, dq_rad_s: 0.5, ddq_rad_s2: -0.2,
-    tau_est_nm: 2.75, motor_mode: 2, motor_state: 312,
-  }},
+const joints = measured_deg => ({right_elbow: {index: 27, measured_deg, target_deg: -10, limits_deg: [-100, 10]}});
+const idle = {
+  success: true, mode: 'real_control', state: 'running', feedback_fresh: true,
+  control_state: 'IDLE', motion_available: true, busy: false, joints: joints(-11),
+  step_range_deg: [0, 2], renew_after_ms: 200,
 };
+const ready = {...idle, busy: true, control_state: 'READY', initial_hold_pending: false};
+const prepared = {...ready, session_id: 'session'};
+const moving = {...ready, control_state: 'MOVING', command_generated: true, measured_arrival: false};
+const holding = {...moving, control_state: 'HOLDING', measured_arrival: true, joints: joints(-10.07)};
+const stopping = {...moving, control_state: 'STOPPING', control_authority: 'release_pending'};
 
-test('real feedback displays dynamics and removes expired values without enabling controls', async () => {
-  const {get, calls, respond, poll} = fixture();
-  await respond(feedback);
-  assert.match(get('mode').textContent, /REAL READ-ONLY/);
-  assert.equal(get('motion-readiness').hidden, true);
-  assert.equal(get('jog-controls').hidden, true);
-  assert.equal(get('actual').textContent, '25.00°');
-  assert.equal(get('velocity').textContent, '0.500 rad/s');
-  assert.equal(get('acceleration').textContent, '-0.200 rad/s²');
-  assert.equal(get('torque').textContent, '2.750 N·m');
-  assert.equal(get('feedback-age').textContent, '12.1 ms');
-  assert.match(get('raw-state').textContent, /tick 93.*state 312/);
-  assert.equal(get('prepare').disabled, true);
-  assert.equal(get('plus').disabled, true);
-  get('plus').listeners.click();
-
-  const pending = poll();
-  await respond({...feedback, feedback_fresh: false, feedback_error: 'feedback_stale'});
-  await pending;
-  for (const id of ['actual', 'velocity', 'acceleration', 'torque', 'raw-state']) {
-    assert.equal(get(id).textContent, '不可用');
+test('only three buttons and no manual fields, simulated values never appear as measurements', async () => {
+  assert.equal(html.match(/<button\b/g).length, 3);
+  assert.doesNotMatch(html, /<(?:input|select|textarea|details)\b/);
+  for (const [overrides, expected] of [
+    [{mode: 'dry_run'}, '—'],
+    [{mode: 'real_read_only'}, '-11.00°'],
+    [{motion_available: false, motion_blocker: 'site_authorization_pending'}, '-11.00°'],
+    [{joints: {left_elbow: {measured_deg: 90}}}, '—'],
+    [{feedback_fresh: false}, '—'],
+    [{joints: joints(NaN)}, '—'],
+    [{step_range_deg: [0, 0.5]}, '-11.00°'],
+    [{...holding}, '-10.07°'],
+  ]) {
+    const f = fixture();
+    await f.respond({...idle, ...overrides});
+    assert.equal(f.get('actual').textContent, expected);
+    for (const id of ['minus', 'plus']) {
+      assert.equal(f.get(id).disabled, true);
+      await f.get(id).click();
+    }
+    assert.deepEqual(f.actions(), ['info']);
   }
-  assert.match(get('fault').textContent, /已过期/);
-  assert.deepEqual(calls.map(call => call.args.action), ['info', 'info']);
 });
 
-test('local diagnostic report has separate milestones and never sends an MCP action', async () => {
-  const {get, calls, respond} = fixture();
-  await respond(feedback);
-  const diagnostic = {state: 'STOPPING', authority: 'release_pending', joint: 'elbow_Right',
-    command_generated: true, measured_arrival: true, holding: false, released: false,
-    non_target_joints: ['neckPitch'], feedback_sequence: 42, motor_state: 102};
-  const file = get('diagnostic-file');
-  file.files = [{size: 512, text: async () => JSON.stringify({
-    schema: 'adam-jog-offline/1', steps: [diagnostic, {...diagnostic, state: 'IDLE', released: true}],
-  })}];
-  await file.listeners.change();
-  assert.equal(get('diagnostic-result').hidden, false);
-  assert.equal(get('diagnostic-state').textContent, 'STOPPING · release_pending');
-  assert.equal(get('diagnostic-milestones').textContent, '是 / 是 / 否 / 否');
-  assert.equal(get('diagnostic-anomalies').textContent, 'neckPitch');
-  assert.match(get('diagnostic-fault').textContent, /tick 42.*state 102/);
-  const step = get('diagnostic-step');
-  step.value = '1';
-  step.listeners.change();
-  assert.equal(get('diagnostic-milestones').textContent, '是 / 是 / 否 / 是');
-  file.files = [{size: 16, text: async () => '{}'}];
-  await file.listeners.change();
-  assert.equal(get('diagnostic-result').hidden, true);
-  assert.match(get('diagnostic-status').textContent, /无法读取/);
-  assert.deepEqual(calls.map(call => call.args.action), ['info']);
+test('a direction outside the site limits never starts a control session', async () => {
+  const f = fixture();
+  await f.respond({...idle, joints: joints(9.1)});
+  assert.equal(f.get('plus').disabled, true);
+  assert.equal(f.get('minus').disabled, false);
+  await f.get('plus').click();
+  assert.deepEqual(f.actions(), ['info']);
 });
 
-test('blocked real mode displays right arm feedback with no control requests', async () => {
-  const {get, calls, respond} = fixture();
-  get('side').value = 'left';
-  await respond({...feedback, joints: {right_elbow: feedback.joints.left_elbow},
-    mode: 'real_control', motion_available: false,
-    motion_blocker: 'motion_disabled', control_state: 'BLOCKED',
-    motion_readiness: {
-      real_motion_enabled: false, sdk_adapter_initialized: false, motion_policy: 'incomplete',
-      site_authorized: null, missing_parameters: ['motion_policy.max_step_rad'],
-      incomplete_joint_limits: [24, 27],
-    }});
-  assert.match(get('mode').textContent, /REAL CONTROL/);
-  assert.equal(get('motion-readiness').hidden, false);
-  assert.match(get('motion-blocker').textContent, /开关已关闭/);
-  assert.equal(get('real-motion-setting').textContent, '已关闭');
-  assert.equal(get('sdk-adapter').textContent, '未初始化');
-  assert.equal(get('policy-status').textContent, '未填写完整');
-  assert.equal(get('site-authorization').textContent, '尚不可核验');
-  assert.equal(get('live-feedback').textContent, 'LowState 新鲜');
-  assert.equal(get('authority').textContent, '未验证');
-  assert.match(get('missing-parameters').textContent, /max_step_rad.*#24、#27/);
-  assert.equal(get('side-label').hidden, true);
-  assert.equal(get('joint').value, 'right_elbow');
-  assert.equal(get('actual').textContent, '25.00°');
-  assert.equal(get('target').textContent, '—');
-  for (const id of ['step-control', 'jog-controls', 'session-controls']) assert.equal(get(id).hidden, false);
-  for (const id of ['step', 'prepare', 'minus', 'plus', 'stop']) assert.equal(get(id).disabled, true);
-  get('prepare').listeners.click();
-  get('plus').listeners.click();
-  await get('stop').listeners.click();
-  assert.deepEqual(calls.map(call => call.args.action), ['info']);
-});
-
-test('enabled real view uses the host session and displays measured arrival separately', async () => {
-  const {get, calls, respond, poll} = fixture();
-  const idle = {...feedback, joints: {right_elbow: feedback.joints.left_elbow},
-    mode: 'real_control', motion_available: true, state: 'running',
-    control_state: 'IDLE', step_range_deg: [0, 2], renew_after_ms: 200,
-    motion_readiness: {real_motion_enabled: true, sdk_adapter_initialized: true,
-      sdk_publisher_initialized: false, motion_policy: 'validated', site_authorized: true}};
+test('one click waits for initial hold, sends one jog and waits for measured arrival', async () => {
+  const {get, calls, actions, poll, respond, advance} = fixture();
   await respond(idle);
-  assert.equal(get('step').value, '');
-  assert.equal(get('prepare').disabled, false);
-  assert.equal(get('step').disabled, false);
-  assert.equal(get('stop').disabled, true);
-  assert.equal(get('site-authorization').textContent, '现场许可有效');
-  assert.match(get('sdk-adapter').textContent, /发布器尚未打开/);
-  assert.equal(get('missing-parameters').hidden, true);
-  const prepare = get('prepare').listeners.click();
-  const ready = {...idle, control_state: 'READY', busy: true, control_authority: 'session_active'};
-  await respond({...ready, session_id: 'session'});
-  await prepare;
-  get('step').valueAsNumber = 0.5;
-  get('plus').listeners.click();
-  const {action, joint, session_id, seq, delta_deg} = calls.at(-1).args;
-  assert.deepEqual([action, joint, session_id, seq, delta_deg], ['jog', 'right_elbow', 'session', 1, 0.5]);
-  await respond({...ready, control_state: 'MOVING', command_generated: true,
-    joints: {right_elbow: {...feedback.joints.left_elbow, target_deg: 25.5}}});
-  assert.equal(get('target').textContent, '25.50°');
-  assert.match(get('arrival').textContent, /等待实测/);
-
-  const pending = poll();
-  await respond({...ready, motion_available: false, motion_blocker: 'site_authorization_pending',
-    motion_readiness: {...ready.motion_readiness, site_authorized: false}});
-  await pending;
-  assert.equal(get('site-authorization').textContent, '当前实例未获有效许可');
-  assert.equal(get('plus').disabled, true);
+  get('plus').click();
+  get('plus').click();
   assert.equal(get('stop').disabled, false);
-  const stop = get('stop').listeners.click();
-  assert.equal(calls.at(-1).args.action, 'stop');
-  await respond({...ready, control_state: 'STOPPING', control_authority: 'release_pending'});
-  await stop;
-  assert.match(get('authority').textContent, /等待设备/);
+  await respond({...prepared, initial_hold_pending: true});
+  assert.deepEqual(actions(), ['info', 'prepare']);
+  await advance(40);
+  await respond(ready);
+  assert.deepEqual(actions(), ['info', 'prepare', 'info', 'jog']);
+  assert.deepEqual({...calls.at(-1).args},
+    {action: 'jog', joint: 'right_elbow', delta_deg: 1, session_id: 'session', seq: 1});
+  await respond(moving);
+  assert.equal(get('actual').textContent, '-11.00°');
+  assert.equal(get('minus').disabled, true);
+  get('minus').click();
+  assert.equal(calls.length, 4);
+  poll();
+  await respond({...moving, joints: joints(-10.15)});
+  assert.equal(get('actual').textContent, '-10.15°');
+  assert.equal(get('plus').disabled, true);
+  await advance(200);
+  poll();
+  await respond(holding);
+  assert.equal(calls.at(-1).args.action, 'renew');
+  await respond(holding);
+  assert.equal(get('actual').textContent, '-10.07°');
+  assert.equal(get('status').textContent, '实测到位');
+  get('minus').click();
+  assert.deepEqual({...calls.at(-1).args},
+    {action: 'jog', joint: 'right_elbow', delta_deg: -1, session_id: 'session', seq: 3});
+  await respond(moving);
+  get('stop').click();
+  assert.deepEqual({...calls.at(-1).args}, {action: 'stop', session_id: 'session'});
+  await respond(stopping);
+  assert.equal(get('plus').disabled, true);
+  assert.match(get('status').textContent, /正在停止/);
+});
+
+test('stop, hiding the page or timeout cancels a late prepare without any jog', async () => {
+  for (const event of ['stop', 'hide', 'timeout']) {
+    const f = fixture();
+    await f.respond(idle);
+    f.get('plus').click();
+    if (event === 'stop') f.get('stop').click();
+    if (event === 'hide') { f.document.hidden = true; f.events.visibilitychange(); }
+    if (event === 'timeout') await f.advance(1400);
+    await f.respond(prepared);
+    assert.deepEqual(f.actions(), ['info', 'prepare', 'stop']);
+    await f.respond(stopping);
+    assert.equal(f.get('plus').disabled, true);
+  }
+});
+
+test('stop interrupts initial hold and in-flight jog, late replies cannot restart motion', async () => {
+  for (const waiting of [true, false]) {
+    const f = fixture();
+    await f.respond(idle);
+    f.get('plus').click();
+    await f.respond({...prepared, initial_hold_pending: waiting});
+    if (waiting) await f.advance(40);
+    const pending = f.calls.at(-1);
+    f.get('stop').click();
+    assert.equal(f.calls.at(-1).args.action, 'stop');
+    await f.respond(stopping);
+    await f.respond(waiting ? ready : moving, pending);
+    await f.advance(500);
+    assert.equal(f.actions().filter(action => action === 'jog').length, waiting ? 0 : 1);
+    assert.equal(f.get('minus').disabled, true);
+    assert.match(f.get('status').textContent, /正在停止/);
+  }
+});
+
+test('permission or feedback loss during initial hold stops the session', async () => {
+  for (const changes of [{motion_available: false}, {feedback_fresh: false}]) {
+    const f = fixture();
+    await f.respond(idle);
+    f.get('minus').click();
+    await f.respond({...prepared, initial_hold_pending: true});
+    await f.advance(40);
+    await f.respond({...ready, ...changes});
+    assert.deepEqual(f.actions(), ['info', 'prepare', 'info', 'stop']);
+    await f.respond({...stopping, ...changes});
+    if (changes.feedback_fresh === false) assert.equal(f.get('actual').textContent, '—');
+  }
+});
+
+test('feedback loss during motion hides the angle and stops without retrying the step', async () => {
+  const f = fixture();
+  await f.respond(idle);
+  f.get('plus').click();
+  await f.respond(prepared);
+  await f.respond(moving);
+  f.poll();
+  await f.respond({...moving, feedback_fresh: false, feedback_error: 'feedback_stale'});
+  assert.equal(f.get('actual').textContent, '—');
+  assert.equal(f.get('plus').disabled, true);
+  assert.deepEqual(f.actions(), ['info', 'prepare', 'jog', 'info', 'stop']);
+  await f.respond({...stopping, feedback_fresh: false});
+  f.poll();
+  await f.respond({...idle, motion_available: false, control_released: true});
+  assert.equal(f.get('actual').textContent, '-11.00°');
+  assert.equal(f.get('plus').disabled, true);
+  assert.equal(f.actions().filter(action => action === 'jog').length, 1);
 });

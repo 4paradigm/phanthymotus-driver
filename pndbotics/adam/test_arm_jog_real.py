@@ -1,5 +1,6 @@
 """Exercise the real-feedback/session route without a robot or DDS writer."""
 
+from dataclasses import replace
 import math
 import unittest
 from unittest.mock import patch
@@ -75,8 +76,8 @@ class ArmJogRealTests(unittest.TestCase):
     def action(self, action, **args):
         return self.card.dispatch(action, {"session_id": self.session, **args})
 
-    def jog(self, sequence=1, joint="right_elbow"):
-        return self.action("jog", joint=joint, delta_deg=math.degrees(0.09), seq=sequence)
+    def jog(self, sequence=1, joint="right_elbow", delta=1):
+        return self.action("jog", joint=joint, delta_deg=delta, seq=sequence)
 
     def test_config_alone_or_adapter_alone_does_not_authorize_motion(self):
         for enabled, backend, blocker in (
@@ -90,8 +91,7 @@ class ArmJogRealTests(unittest.TestCase):
                 self.assertTrue(info["feedback_fresh"])
                 self.assertFalse(info["motion_available"])
                 self.assertEqual(info["motion_blocker"], blocker)
-                self.assertEqual(len(info["joints"]), 7)
-                self.assertTrue(all(key.startswith("right_") for key in info["joints"]))
+                self.assertEqual(list(info["joints"]), ["right_elbow"])
                 self.assertEqual(card.get_tool()["inputSchema"]["x-workbench"]["actions"], ["open", "info", "stop"])
                 for action in ("prepare", "jog", "renew"):
                     self.assertEqual(card.dispatch(action, {"enable_real_motion": True})["code"], blocker)
@@ -106,6 +106,53 @@ class ArmJogRealTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be boolean"):
             configured_jog_mode(config)
 
+    def test_policy_must_distinguish_one_degree_from_no_motion_before_acquire(self):
+        for change in ({"max_step_rad": math.radians(0.5)}, {"arrival_position_rad": math.radians(1)}):
+            backend = VendorDouble(lambda: self.now)
+            backend.motion_policy = replace(POLICY, **change)
+            card = self.make_card(True, backend)
+            self.tick(card=card)
+            self.assertEqual(card.dispatch("prepare", {})["code"], "one_degree_unsupported")
+            self.assertIsNone(backend.owner)
+            self.assertEqual(backend.frames, [])
+
+    def test_demo_rejects_other_joints_and_steps_before_writing(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["joint"]["enum"], ["right_elbow"])
+        self.assertEqual(schema["properties"]["delta_deg"]["enum"], [-1, 1])
+        self.assertEqual(set(schema["x-action-params"]), set(schema["properties"]["action"]["enum"]))
+        self.prepare()
+        before = len(self.backend.frames)
+        self.assertEqual(self.jog(joint="right_wrist_roll")["code"], "invalid_input")
+        for delta in (True, None, "1", 0, 0.5, -2, float("nan"), float("inf")):
+            self.assertEqual(self.jog(delta=delta)["code"], "invalid_input")
+        self.assertEqual(self.info()["control_state"], "READY")
+        self.assertEqual(len(self.backend.frames), before)
+
+    def test_second_step_uses_new_measurement_even_when_previous_goal_differs(self):
+        self.prepare()
+        self.assertTrue(self.jog()["success"])
+        self.assertEqual(self.jog(sequence=2)["code"], "not_ready")
+        self.tick()
+        actual = list(self.pose)
+        actual[27] += math.radians(0.93)
+        for _ in range(4):
+            self.tick(actual)
+        self.assertTrue(self.info()["measured_arrival"])
+        result = self.jog(sequence=2, delta=-1)
+        elbow = result["joints"]["right_elbow"]
+        self.assertAlmostEqual(elbow["measured_deg"], math.degrees(actual[27]))
+        self.assertAlmostEqual(elbow["target_deg"], math.degrees(actual[27]) - 1)
+        self.assertFalse(result["measured_arrival"])
+
+    def test_one_degree_step_does_not_clip_at_site_limit(self):
+        pose = list(self.pose)
+        pose[27] = POLICY.limits_rad[27][1] - math.radians(0.4)
+        self.pose = tuple(pose)
+        self.prepare()
+        self.assertEqual(self.jog()["code"], "joint_limit")
+        self.assertIsNone(self.info()["joints"]["right_elbow"]["target_deg"])
+
     def test_right_only_closed_loop_with_identical_whole_body_hold_and_explicit_release(self):
         self.assertEqual(self.prepare()["control_state"], "READY")
         self.assertEqual(self.jog(joint="left_elbow")["code"], "invalid_input")
@@ -113,7 +160,7 @@ class ArmJogRealTests(unittest.TestCase):
         self.assertEqual(self.jog(sequence=1)["code"], "stale_request")
         result = self.jog(sequence=2)
         self.assertEqual(result["control_state"], "MOVING")
-        self.assertAlmostEqual(result["joints"]["right_elbow"]["target_deg"], math.degrees(0.36))
+        self.assertAlmostEqual(result["joints"]["right_elbow"]["target_deg"], math.degrees(0.27) + 1)
         self.assertAlmostEqual(result["joints"]["right_elbow"]["measured_deg"], math.degrees(0.27))
         self.tick()
         self.tick()
