@@ -5236,10 +5236,12 @@ class AdamDeviceBundle:
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
         jog_cfg = plugins_cfg.get("arm_jog", {})
-        shared_jog = False
+        shared_jog = standing_jog = False
         if jog_cfg.get("enabled", False):
-            from arm_jog import ArmJogPlugin, configured_jog_mode, uses_arm_control
-            shared_jog = uses_arm_control(configured_jog_mode(config), jog_cfg)
+            from arm_jog import STANDING, ArmJogPlugin, configured_jog_mode, uses_arm_control
+            mode = configured_jog_mode(config)
+            standing_jog = mode == STANDING
+            shared_jog = uses_arm_control(mode, jog_cfg)
         self._ros2_enabled = bool(
             HAS_ROS2
             and executor is not None
@@ -5358,7 +5360,10 @@ class AdamDeviceBundle:
             from adam_mic import MicPlugin
             self._plugins.append(MicPlugin(mic_cfg, namespace, executor))
 
-        if jog_cfg.get("enabled", False):
+        if standing_jog:
+            from standing_jog import StandingJogPlugin
+            self._plugins.append(StandingJogPlugin(jog_cfg, ROS2_UPPER_BODY_JOINTS))
+        elif jog_cfg.get("enabled", False):
             self._plugins.append(ArmJogPlugin(
                 jog_cfg, ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS,
                 lowstate_subscriber=dds_jog_lowstate_sub, variant=variant,

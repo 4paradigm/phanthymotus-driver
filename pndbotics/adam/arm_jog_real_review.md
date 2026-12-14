@@ -1,10 +1,36 @@
 # Adam Pro 右肘 1° 点动
 
-网页显示右肘实测角度、−1°、+1° 和停止。角度来自 `rt/lowstate` 的 `elbow_Right`（#27）。反馈缺失、无效或过期时显示「—」并禁用点动。默认配置自动订阅真机反馈，与其他卡片使用独立的读取通道。打开或重新打开网页即可读取角度，不会自动申请控制权。已有的隔离配置 `deploy/arm-jog-read-only.yaml` 仍可用于单独验收。显式 `dry_run` 只供离线 MCP 测试，网页不显示模拟角度。
+网页显示右肘实测角度、−1°、+1° 和停止。站立模式与开发者模式互斥，默认配置不变。
+
+## 传统站立模式（仅完成离线验证）
+
+2026-12-14 只读核查了 Adam Pro 运控板。PndControl V1.4.0 的启动日志记录了 `StateRetargetImpl` 构造、加载 `adam_sp_pro.urdf` 和 gRPC 监听 6666。两次状态查询均返回 RL / Stop。现场日志中有进入 Stand 的记录，本次未在 Stand 下观测遥操。运控脚本和已安装的遥操工具都使用 `ROS_LOCALHOST_ONLY=1`。在本机回环上检查 ROS Domain 0 时没有发现目标话题。没有主动切换模式、启动遥操或发布命令。
+
+| 通道 | 约束 |
+| --- | --- |
+| [传统 MPC](https://github.com/pndbotics/pnd_grpc/blob/master/mpc_client/proto/adam_control.proto) | 只向本机回环 6666 发送 GetControlState、GetRobotState。要求 Traditional、Stand、静止、无动作和动态站立任务。这里的 domain_id 表示运控范式，与 ROS 域分开处理。 |
+| [反馈](https://github.com/pndbotics/pnd_adam_ros2_publish/blob/master/src/robot_state_subscriber/robot_state_subscriber/robot_state_subscriber_node.py) | 预期 `/adam_joint_state_publisher` 发布 `/robot_states`，类型为 `sensor_msgs/msg/JointState`。按名称提取 `dof_pos/elbow_Right`。拒绝重放、过期、无效时间戳及多源反馈。 |
+| [上肢遥操](https://github.com/pndbotics/pnd_adam_ros2_publish/blob/master/src/robot_state_publisher/robot_state_publisher/robot_state_publisher_node.py) | 预期 `/adam_joint_state_subscriber` 订阅 `/joint_states`，同为 JointState。接收库含这些名称，活跃端点仍待确认。SPPRO 命令包含腰 0–2、颈 3–4、左臂 5–11、右臂 12–18、身高 19 和手指 20–31。右肘索引为 15，单位为弧度，现场限位为 [−2, 0]。 |
+
+**部署边界**。站立后端须与厂商运控共享本机回环网络。现场运控板已有使用主机网络和 Domain 42 的 Motus Core。仅更新 Jetson 镜像无法跨机使用回环话题。后续如获准部署，需使用适配运控主机架构的驱动环境，包含 ROS 2 Humble、rclpy 和 sensor_msgs。站立实例的 MCP 只监听回环地址，不应与已有实例争用端口或重复注册同名卡片。驱动运行时无需公司公网。
+
+**现场核验顺序**
+
+1. 使用原有隔离配置 `deploy/arm-jog-read-only.yaml` 的插件组合，仅将 `plugins.arm_jog.mode` 选为 `standing`。保留只读，在该驱动进程启动环境使用 `ROS_LOCALHOST_ONLY=1`。Motus 的 `ROS_DOMAIN_ID=42` 保持不动。独立 ROS Context 只读时默认尝试域 0。禁止使用域 42 发送遥操命令。此路径不创建 ArmControlPlugin、LowCmd、RL 或 PAC 客户端。
+2. 由现场负责人按[厂商说明](https://wiki.pndbotics.com/robot/motion_control_interface_ROS2/)确认传统站立、外部遥操接收状态及实体急停。只读核对实际 ROS 域、端点名称、QoS、反馈时间戳、速度和位置的语义，确认右肘是实测反馈。尤其需检查手指和身高是否存在、单位是否与命令一致。现场手部配置中两种手部控制均关闭，尚未取得实帧。缺项不能用示例值或零补齐。
+3. 先由厂商或现场负责人确认失流后的保持、停机及交接行为，确认独占权限和调用范围。6666 状态没有明确的遥操授权位，ROS 订阅匹配也不能证明现场已许可。只有完成核验并获得许可后，才可在原 `arm_jog` 段明确指定 `upper_body_domain` 和启用 `enable_real_motion`。程序不会自行切换模式或开启接收。
+4. 首次点击后才创建上肢发布器。每步从最新实测快照计算 ±1°，运动期间按厂商 100 Hz 示例发送固定目标，其他位置原样保留。下半身由厂商控制。到位使用发送后连续 3 个新样本，位置误差不超过 0.5°、速度不超过 2°/秒。反馈时限 250 ms，会话和单步期限各 3 秒。以上是离线验证的判断条件，尚需实测确认。身高和手指没有经验证的容差，变化时停流。检查网页返回值与独立实测值一致，并确认其他关节及站姿无非预期变化。
+5. 网页停止会结束本次发送并销毁发布器。收到停止响应只确认软件停止输出，不代表机器人已物理停止。需要现场确认交接并结束外部接收。故障时不自动恢复发送。不可用下文的开发者模式路径替代站立控制。
+
+离线回归见 `test_standing_jog.py`。测试执行原网页脚本，用本机 gRPC 服务检查协议，以模拟 ROS 端点检查真实后端生成的消息。未在运控板安装或运行此驱动。
+
+## 原有开发者模式与默认读取
+
+角度来自 `rt/lowstate` 的 `elbow_Right`（#27）。反馈缺失、无效或过期时显示「—」并禁用点动。默认配置自动订阅真机反馈，与其他卡片使用独立的读取通道。打开或重新打开网页即可读取角度，不会自动申请控制权。已有的隔离配置 `deploy/arm-jog-read-only.yaml` 仍可用于单独验收。显式 `dry_run` 只供离线 MCP 测试，网页不显示模拟角度。
 
 默认 `auto` 在真实运动未启用时只读。启用真实运动时与 `real_control` 使用相同的隔离检查，只有通过既有现场许可和反馈联锁才允许点动。首次点击申请会话并等待初始保持帧，随后只提交一次相对点动。每次以驱动收到的最新有效实测角度计算目标。实测位置和速度连续稳定后才允许下一次点击。停止会取消待发点动并请求交接，软件停止不能替代实体急停。
 
-## 统一执行路径
+## 开发者模式统一执行路径
 
 `AdamDeviceBundle` 只创建一个 `ArmControlPlugin`。真机点动和手臂、腰、头卡片共用该实例及 `adam_upper_body` 资源。只暴露点动卡片时，驱动保留内部手臂实例，首次通过许可检查后才初始化写入器。默认只读配置维持原行为。
 

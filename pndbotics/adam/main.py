@@ -239,10 +239,11 @@ def main():
     cfg           = _load_config()
     jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
     jog_mode = None
-    need_jog_lowstate = shared_jog = False
+    need_jog_lowstate = shared_jog = standing_jog = False
     if jog_cfg.get("enabled", False):
-        from arm_jog import REAL_CONTROL, REAL_READ_ONLY, configured_jog_mode, uses_arm_control
+        from arm_jog import REAL_CONTROL, REAL_READ_ONLY, STANDING, configured_jog_mode, uses_arm_control
         jog_mode = configured_jog_mode(cfg)
+        standing_jog = jog_mode == STANDING
         shared_jog = uses_arm_control(jog_mode, jog_cfg)
         need_jog_lowstate = jog_mode in (REAL_READ_ONLY, REAL_CONTROL) and not shared_jog
 
@@ -269,13 +270,16 @@ def main():
             and jog_cfg.get("enable_real_motion") and jog_cfg.get("official_sdk") is not None
             and (dds_domain_id != 1 or network_iface != "eno1")):
         raise ValueError("site SDK jog requires DDS Domain 1 and eno1")
+    plugins_cfg = cfg.get("plugins", {})
+    need_sdk = not standing_jog or plugins_cfg.get("hand_state", {}).get("enabled", True)
     try:
-        from pndbotics_sdk_py.core.channel import ChannelFactoryInitialize
-        if network_iface:
-            ChannelFactoryInitialize(dds_domain_id, network_iface)
-        else:
-            ChannelFactoryInitialize(dds_domain_id)
-        print(f"[adam] DDS initialized (domain={dds_domain_id}, iface={network_iface or 'auto'})")
+        if need_sdk:
+            from pndbotics_sdk_py.core.channel import ChannelFactoryInitialize
+            if network_iface:
+                ChannelFactoryInitialize(dds_domain_id, network_iface)
+            else:
+                ChannelFactoryInitialize(dds_domain_id)
+            print(f"[adam] DDS initialized (domain={dds_domain_id}, iface={network_iface or 'auto'})")
     except Exception as exc:
         print(f"[adam] WARNING: DDS init unavailable, DDS features disabled: {exc}")
 
@@ -288,7 +292,6 @@ def main():
     dds_handstate_sub = None
     dds_hand_pub = None
     dds_lowcmd_pub = arm_writer_factory = None
-    plugins_cfg = cfg.get("plugins", {})
     need_lowstate = plugins_cfg.get("state", {}).get("enabled", True)
     need_arm = plugins_cfg.get("arm", {}).get("enabled", True)
     need_handstate = (
@@ -297,8 +300,9 @@ def main():
     )
     need_hand_pub = plugins_cfg.get("hand", {}).get("enabled", True)
     try:
-        from pndbotics_sdk_py.core.channel import ChannelSubscriber, ChannelPublisher
-        from pndbotics_sdk_py.idl.pnd_adam.msg.dds_ import LowState_, LowCmd_, HandState_, HandCmd_
+        if need_sdk:
+            from pndbotics_sdk_py.core.channel import ChannelSubscriber, ChannelPublisher
+            from pndbotics_sdk_py.idl.pnd_adam.msg.dds_ import LowState_, LowCmd_, HandState_, HandCmd_
 
         def _init_channel(label, factory):
             channel = None
@@ -355,7 +359,7 @@ def main():
     grpc_client = None
     need_rl = any(plugins_cfg.get(name, {}).get("enabled", name == "loco")
                   for name in ("loco", "motion", "tracking_motion"))
-    if not (need_jog_lowstate or shared_jog) or need_rl:
+    if not (need_jog_lowstate or shared_jog or standing_jog) or need_rl:
         grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
         loco_cfg = cfg.get("plugins", {}).get("loco", {})
         grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
@@ -420,7 +424,8 @@ def main():
     _start_registration(mcp_port, driver_name, "driver")
 
     # MCP HTTP server
-    server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    # Standing mode is consumed by the same-host Motus Core.
+    server = ThreadingHTTPServer(("127.0.0.1" if standing_jog else "", mcp_port), make_handler())
     print(f"[adam] MCP server → http://localhost:{mcp_port}")
 
     def _shutdown(signum, frame):

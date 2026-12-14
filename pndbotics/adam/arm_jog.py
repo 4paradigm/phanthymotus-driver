@@ -25,6 +25,7 @@ PROTOCOL = "motus.workbench/1"
 ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop", "clear_fault")
 READ_ONLY_ACTIONS = ("open", "info", "stop")
 REAL_ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop")
+STANDING = "standing"
 AUTO = "auto"
 DRY_RUN = "dry_run"
 REAL_READ_ONLY = "real_read_only"
@@ -42,12 +43,12 @@ SETTLE_SAMPLES = 3
 
 def validate_jog_mode(config, *, variant="pro"):
     mode = config.get("mode", DRY_RUN)
-    if mode in (AUTO, REAL_CONTROL) and type(config.get("enable_real_motion", False)) is not bool:
+    if mode in (AUTO, REAL_CONTROL, STANDING) and type(config.get("enable_real_motion", False)) is not bool:
         raise ValueError(f"{CARD}: enable_real_motion must be boolean")
     if mode == AUTO:
         mode = REAL_CONTROL if config.get("enable_real_motion") else REAL_READ_ONLY
-    if mode not in (DRY_RUN, REAL_READ_ONLY, REAL_CONTROL):
-        raise ValueError(f"{CARD}: only mode=dry_run, auto, real_read_only or real_control is supported")
+    if mode not in (DRY_RUN, REAL_READ_ONLY, REAL_CONTROL, STANDING):
+        raise ValueError(f"{CARD}: only mode=dry_run, auto, real_read_only, real_control or standing is supported")
     if mode != DRY_RUN and str(variant).lower() != "pro":
         raise ValueError(f"{CARD}: {mode} requires Adam Pro's 31-joint layout")
     return mode
@@ -67,9 +68,12 @@ def configured_jog_mode(config):
     mode = validate_jog_mode(jog, variant=config.get("variant", "sp"))
     # In the normal bundle the card is a subscriber alongside arm_control.
     # An explicitly isolated profile or any motion backend still needs sole use.
-    if mode == REAL_CONTROL or jog.get("mode") == REAL_READ_ONLY:
+    if mode in (REAL_CONTROL, STANDING) or jog.get("mode") == REAL_READ_ONLY:
         motion_defaults = {"arm": True, "hand": True, "loco": True,
                            "motion": False, "tracking_motion": False}
+        if mode == STANDING:
+            # These two plugins can also access PAC. Keep this profile local.
+            motion_defaults.update(state=True, estop=True)
         if uses_arm_control(mode, jog):
             # arm/waist/head share the same lock and writer. Other controllers
             # still cannot run alongside an authorized jog session.
@@ -177,12 +181,58 @@ class _Move:
     settled_samples: int = 0
 
 
+def workbench_tool(mode, joints, real, resource):
+    actions = ACTIONS if mode == DRY_RUN else REAL_ACTIONS if real else READ_ONLY_ACTIONS
+    params = {
+        "open": {"params": [], "description": "打开右肘点动卡片"},
+        "start": {"params": [], "description": "启动反馈读取"},
+        "info": {"params": [], "description": "读取反馈和点动状态"},
+        "prepare": {"params": [], "description": "检查联锁并申请控制会话"},
+        "jog": {"params": ["session_id", "seq", "joint", "delta_deg"],
+                "description": "按当前实测角度点动右肘 1°" if real else "模拟相对点动"},
+        "renew": {"params": ["session_id", "seq"] if real else ["session_id"],
+                  "description": "维持当前会话"},
+        "stop": {"params": ["session_id"] if "prepare" in actions else [],
+                 "description": "停止指定会话，省略会话时停止卡片"},
+        "clear_fault": {"params": [], "description": "清除模拟故障"},
+    }
+    description = {DRY_RUN: "Dry-run", REAL_READ_ONLY: "Real read-only", REAL_CONTROL: "Real control",
+                   STANDING: "Standing ROS 2"}[mode]
+    return {
+        "name": CARD, "type": "actuator",
+        "description": f"{TITLE}（{description}）",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string", "enum": [*actions, "start"],
+                    "oneOf": [{"const": action, "title": f"打开{TITLE}" if action == "open" else action}
+                              for action in (*actions, "start")],
+                },
+                "instance_id": {"type": "string"},
+                "session_id": {"type": "string"},
+                "seq": {"type": "integer", "minimum": 1},
+                "joint": {"type": "string", "enum": list(joints)},
+                "delta_deg": {"type": "number", "enum": [-1, 1]} if real else {"type": "number"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+            "x-action-params": {key: params[key] for key in (*actions, "start")},
+            **({"x-resource": ["adam_upper_body"]} if resource else {}),
+            "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": TITLE,
+                            "actions": list(actions)},
+        },
+    }
+
+
 class ArmJogPlugin:
     PREFIX = CARD
 
     def __init__(self, config, joint_order, arm_controls, *, mock=None, lowstate_subscriber=None,
                  variant="pro", clock=time.monotonic, arm_control=None):
         self._mode = validate_jog_mode(config, variant=variant)
+        if self._mode == STANDING:
+            raise ValueError("standing requires StandingJogPlugin")
         self._control = arm_control if uses_arm_control(self._mode, config) else None
         self._real = None
         self._real_blocker = None
@@ -240,46 +290,7 @@ class ArmJogPlugin:
         self._last_tick = None
 
     def get_tool(self):
-        actions = ACTIONS if self._mode == DRY_RUN else REAL_ACTIONS if self._real else READ_ONLY_ACTIONS
-        params = {
-            "open": {"params": [], "description": "打开右肘点动卡片"},
-            "start": {"params": [], "description": "启动反馈读取"},
-            "info": {"params": [], "description": "读取反馈和点动状态"},
-            "prepare": {"params": [], "description": "检查联锁并申请控制会话"},
-            "jog": {"params": ["session_id", "seq", "joint", "delta_deg"],
-                    "description": "按当前实测角度点动右肘 1°" if self._real else "模拟相对点动"},
-            "renew": {"params": ["session_id", "seq"] if self._real else ["session_id"],
-                      "description": "维持当前会话"},
-            "stop": {"params": ["session_id"] if "prepare" in actions else [],
-                     "description": "停止指定会话，省略会话时停止卡片"},
-            "clear_fault": {"params": [], "description": "清除模拟故障"},
-        }
-        description = {DRY_RUN: "Dry-run", REAL_READ_ONLY: "Real read-only", REAL_CONTROL: "Real control"}[self._mode]
-        return {
-            "name": CARD, "type": "actuator",
-            "description": f"{TITLE}（{description}）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string", "enum": [*actions, "start"],
-                        "oneOf": [{"const": action, "title": f"打开{TITLE}" if action == "open" else action}
-                                  for action in (*actions, "start")],
-                    },
-                    "instance_id": {"type": "string"},
-                    "session_id": {"type": "string"},
-                    "seq": {"type": "integer", "minimum": 1},
-                    "joint": {"type": "string", "enum": list(self._joints)},
-                    "delta_deg": {"type": "number", "enum": [-1, 1]} if self._real else {"type": "number"},
-                },
-                "required": ["action"],
-                "additionalProperties": False,
-                "x-action-params": {key: params[key] for key in (*actions, "start")},
-                **({"x-resource": ["adam_upper_body"]} if self._control else {}),
-                "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": TITLE,
-                                "actions": list(actions)},
-            },
-        }
+        return workbench_tool(self._mode, self._joints, self._real, self._control)
 
     def start(self):
         if self._control:

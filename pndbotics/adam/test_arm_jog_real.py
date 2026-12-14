@@ -16,6 +16,27 @@ from test_arm_jog import adam_joint_definitions, lowstate
 from test_arm_jog_sdk import SharedJogFixture
 
 
+WORKBENCH_BRIDGE = """
+const {fixture} = require('./test_arm_jog_workbench.cjs');
+const input = require('node:readline').createInterface({input:process.stdin});
+let f;
+input.on('line', async line => {
+  const msg = JSON.parse(line);
+  if (msg.html) f = fixture(msg.html.split('<script>')[1].split('</script>')[0]);
+  else {
+    const before = f.calls.length;
+    await f.respond(msg.result);
+    if (msg.press && f.calls.length === before && !f.get(msg.press).disabled) {
+      f.get(msg.press).click();
+    } else msg.press = null;
+    await f.advance(120);
+    if (f.calls.length === before) f.poll();
+    if (f.calls.length !== before + 1) throw Error('expected one request');
+  }
+  console.log(JSON.stringify({press:msg.press, args:f.calls.at(-1).args, actual:f.get('actual').textContent}));
+});
+"""
+
 class ArmJogRealTests(SharedJogFixture):
     expose_arm = True
 
@@ -308,27 +329,7 @@ class ArmJogRealTests(SharedJogFixture):
             page = self.bundle.dispatch(CARD, {"action": "open"})
         # Execute the script returned by open using the same MessagePort fixture
         # as the browser contract tests. Only transport and device I/O are fake.
-        bridge = """
-const {fixture} = require('./test_arm_jog_workbench.cjs');
-const input = require('node:readline').createInterface({input:process.stdin});
-let f;
-input.on('line', async line => {
-  const msg = JSON.parse(line);
-  if (msg.html) f = fixture(msg.html.split('<script>')[1].split('</script>')[0]);
-  else {
-    const before = f.calls.length;
-    await f.respond(msg.result);
-    if (msg.press && f.calls.length === before && !f.get(msg.press).disabled) {
-      f.get(msg.press).click();
-    } else msg.press = null;
-    await f.advance(120);
-    if (f.calls.length === before) f.poll();
-    if (f.calls.length !== before + 1) throw Error('expected one request');
-  }
-  console.log(JSON.stringify({press:msg.press, args:f.calls.at(-1).args, actual:f.get('actual').textContent}));
-});
-"""
-        with (subprocess.Popen(["node", "-e", bridge], cwd=Path(__file__).parent,
+        with (subprocess.Popen(["node", "-e", WORKBENCH_BRIDGE], cwd=Path(__file__).parent,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc,
               patch.object(self.arm, "jog_relative", wraps=self.arm.jog_relative) as relative,
               patch.object(self.arm, "_stage_targets", wraps=self.arm._stage_targets) as stage):
