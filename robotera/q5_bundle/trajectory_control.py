@@ -258,6 +258,9 @@ class TrajectoryControl:
             status = "cancelled" if self.cancel.is_set() else "error"
             result = {"reason": str(exc)}
         finally:
+            # control.stop() 会调用 trajectory.stop() 置 cancel；必须在此之前
+            # 记下是否真的被外部取消，否则正常完成也会被误判成 cancelled。
+            cancelled = self.cancel.is_set()
             result["trajectory_completed"] = trajectory_completed
             self.last_action.update(phase="releasing", result=copy.deepcopy(result))
             try:
@@ -269,10 +272,12 @@ class TrajectoryControl:
                 result["failure_stage"] = "release"
                 result["message"] = ("录制轨迹已结束，停止交权尚未确认。请查询同一次交权状态，不要重复执行动作。"
                     if trajectory_completed else "轨迹未完整结束，停止交权也未确认。请检查设备状态，不要重复执行动作。")
-            if status == "completed" and self.cancel.is_set():
+            if status == "completed" and cancelled:
                 status = "cancelled"
             self.last_action = {"action_id": ident, "status": status, "result": result}
-            self.notify(ident, status, result)
+            # 与 q5_acp.notify(action_id, status, result, tool) 的签名一致；
+            # 回放是从 q5_teaching 卡发起的，终态必须带回该卡名。
+            self.notify(ident, status, result, TEACHING_OWNER)
 
     def stop(self):
         self.cancel.set()

@@ -239,6 +239,34 @@ def t_replay_routes_through_control_sink():
         assert "replay_requires_live_session" in str(exc)
 
 
+# ---- 回放终态通知必须匹配 q5_acp.notify 的四参数签名，且正常完成不被误判 ----
+def t_replay_completion_notify_shape():
+    plugin, _ = make_plugin()
+    calls = []
+
+    def notify(action_id, status, result, tool):
+        # 与 q5_acp.notify(action_id, status, result, tool) 同形。
+        calls.append((action_id, status, dict(result), tool))
+
+    plugin.trajectory.notify = notify
+    plugin.trajectory.last_action = {
+        "action_id": "replay-1", "status": "running",
+        "phase": "moving_to_start", "result": {}}
+    plugin.trajectory.last_q = [0.0] * 14
+    recording = {
+        "filename": "terminal.jsonl", "sha256": "deadbeef", "duration_ns": 0,
+        "frames": [{"kind": "target", "target_q": [0.0] * 14, "t_ns": 0}],
+    }
+    plugin.trajectory._run("replay-1", recording)
+
+    assert len(calls) == 1, calls
+    action_id, status, result, tool = calls[0]
+    assert action_id == "replay-1"
+    assert status == "completed"
+    assert result["trajectory_completed"] is True
+    assert tool == "q5_teaching"
+
+
 if __name__ == "__main__":
     check("teaching 装配与工具声明", t_registration)
     check("compatibility 机型/关节/绑定", t_compatibility)
@@ -247,6 +275,7 @@ if __name__ == "__main__":
     check("工作台保存门控", t_workbench_gates)
     check("动作包导出导入与兼容拒绝", t_package_roundtrip)
     check("回放经 ControlSink 钳制下发", t_replay_routes_through_control_sink)
+    check("回放终态通知四参数与 completed", t_replay_completion_notify_shape)
     failed = 0
     for name, ok, detail in RESULTS:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}{'' if ok else ' — ' + detail}")
