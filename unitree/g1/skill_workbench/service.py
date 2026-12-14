@@ -117,6 +117,11 @@ class TeachingPlugin:
                             "import": (["package"], "检查上传的动作包并创建待验证草稿；随后打开录制技能继续试运行")})
             actions.update({"draft_list": ([], "列出本机待验证导入"),
                             "draft_open": (["draft_id"], "继续验证导入草稿，不执行动作")})
+        if getattr(self.adapter, "presentation", {}).get("manage_recordings"):
+            actions.update({
+                "name_recording": (["draft_id", "name"], "命名当前录制文件"),
+                "delete_recording": (["filename", "execute", "preview_id"], "预览或确认删除未被技能引用的录制"),
+            })
         persistent = hasattr(self.adapter, 'execution_binding')
         if persistent:
             actions['execution_binding'] = (['asset_id'], '读取设备及已验证动作的绑定，不执行动作')
@@ -314,7 +319,7 @@ class TeachingPlugin:
                               "preview_id": result["preview_id"], **({} if automatic else {"workspace_clear": False, "take_control": False})})
         return result
 
-    def _read_asset(self, asset_id):
+    def _asset_metadata(self, asset_id):
         if not isinstance(asset_id, str) or not re.fullmatch(r"[a-f0-9]{32}", asset_id):
             raise ValueError("invalid_teaching_asset_id")
         fd = os.open(self.directory / (asset_id + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -325,6 +330,10 @@ class TeachingPlugin:
             asset = json.load(stream)
         if asset.get("schema") != ASSET_SCHEMA or asset.get("id") != asset_id or asset.get("adapter") != self.name:
             raise ValueError("incompatible_teaching_asset")
+        return asset
+
+    def _read_asset(self, asset_id):
+        asset = self._asset_metadata(asset_id)
         recording = self.adapter.inspect(asset["recording"]["filename"])
         if (recording["sha256"] != asset["recording"]["sha256"] or
                 recording["binding"] != asset["recording"]["binding"]):

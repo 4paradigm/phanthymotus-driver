@@ -20,7 +20,7 @@ from common.snapshot_archive import CompletionGate, acp_notify
 from .teleop_card import TeleopPreviewCard
 from .teleop_motion_player import MotionPlayerHandoff
 from .teleop_output import ArmLease
-from .teleop_trajectory import DEFAULT_RECORDING_DIR, trajectory_store
+from .teleop_trajectory import DEFAULT_RECORDING_DIR, RECORDING_NAME, trajectory_store
 from .teleop_worker import DeadlineSocket, python_command
 
 
@@ -297,10 +297,10 @@ class TeleopProcessCard:
                 self._spawn()
             if self.auto_motion_player and (initial or reclaim):
                 if reclaim and action == "play":
-                    # A bad file or start pose should not interrupt the restored player.
-                    check = self._rpc("start_difference", args, 3.)
-                    if not check.get("ready"):
-                        return {"state": "error", "error": check.get("error") or "replay_start_pose_mismatch"}
+                    # Check file integrity and feedback before interrupting the restored player.
+                    check = self._rpc("start_difference", args, 25.)
+                    if check.get("can_trial") is not True:
+                        return {"state": "error", "error": check.get("error") or "replay_preflight_failed"}
                 rollback = True
                 try:
                     self._switch_player(restore=False)
@@ -340,6 +340,7 @@ class TeleopProcessCard:
                 self.parked = False
                 return self._admit_replay(args["filename"])
             elif action in ("record_stop", "finish"):
+                result = self._latest_recording(result) or {"complete": False, "reason": "no_recording"}
                 self.last_recording = result
             return {**result, "coordinator_pid": self.process.pid}
         except Exception as exc:
@@ -349,6 +350,14 @@ class TeleopProcessCard:
             if rollback:
                 self._restore_player()
             return self._idle()
+
+    def _latest_recording(self, result):
+        # The worker can still report its old path after a workbench rename/delete.
+        filename = (result or {}).get("filename")
+        if (filename and result.get("complete") and RECORDING_NAME.fullmatch(filename)
+                and not (self.store.directory / filename).is_file()):
+            return self.last_recording
+        return result or self.last_recording
 
     def info(self):
         with self.lock:
@@ -361,6 +370,7 @@ class TeleopProcessCard:
                 if self.error:
                     value.update(state="error", error=self.error)
                 return {**value, "coordinator_pid": self.process.pid, "last_action": self.last_action,
+                        "last_recording": self._latest_recording(value.get("last_recording")),
                         "session_id": self.epoch, "motion_player": self.handoff.status(), "parked": self.parked}
             except Exception as exc:
                 self.error = str(exc)
@@ -388,7 +398,7 @@ class TeleopProcessCard:
                 try:
                     result = self._rpc("stop", {}, 5.)
                     released = result.get("released", result.get("state") == "idle") is True
-                    self.last_recording = result.get("last_recording") or self.last_recording
+                    self.last_recording = self._latest_recording(result.get("last_recording"))
                     if result.get("state") == "idle":
                         self.error = None
                     else:

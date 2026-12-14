@@ -53,6 +53,35 @@ class ProcessCardTests(unittest.TestCase):
         self.assertEqual(card.info()["coordinator_pid"], pid)
         self.assertEqual(card.dispatch("action_status", {"action_id": "bad"})["state"], "error")
 
+    def test_restarted_coordinator_keeps_the_stop_time_recording_until_superseded(self):
+        card = self.card()
+        saved = {"filename": "previous.json", "complete": True}
+        current = {"filename": "current.json", "complete": True}
+        with patch.object(card, "_interrupt"), patch.object(card, "_reap"), patch.object(
+                card, "_rpc", side_effect=[{"state": "idle", "last_recording": saved},
+                                           {"last_recording": None}, {"last_recording": current}]):
+            card.process = Mock()
+            card.process.poll.return_value = None
+            try:
+                card.stop()
+                card.process = Mock()
+                card.process.poll.return_value = None
+                card.epoch = "replacement"
+                self.assertEqual(card.info()["last_recording"], saved)
+                self.assertEqual(card.info()["last_recording"], current)
+            finally:
+                card.process = None
+
+    def test_worker_cannot_resurrect_a_renamed_or_deleted_recording(self):
+        card = self.card()
+        previous = {"filename": "a3-" + "a" * 32 + ".json", "complete": True}
+        renamed = {**previous, "filename": "a3-举手-" + "a" * 32 + ".json"}
+        with patch.object(card.store, "directory", Path(__file__).parent):
+            card.last_recording = renamed
+            self.assertEqual(card._latest_recording(previous), renamed)
+            card.last_recording = None
+            self.assertIsNone(card._latest_recording(previous))
+
     def test_replay_notifies_once_after_response_and_reports_completed_status(self):
         card = self.card()
         card._signal_group = Mock()

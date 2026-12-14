@@ -632,8 +632,102 @@ class LiveTeleopCardTests(unittest.TestCase):
         delta = self.card.dispatch("start_difference", args)
         self.assertFalse(delta["ready"])
         self.assertAlmostEqual(delta["joint_delta_rad"][0], .06)
-        self.assertEqual(self.card.dispatch("play", args)["error"], "replay_start_pose_mismatch")
+        self.assertTrue(delta["can_trial"])
+        self.assertEqual(delta["mode"], "move_to_start")
         self.assertEqual(len(self.published), 2)
+        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self._live_tick()
+        self.assertEqual(len(self.published), 3)
+        self.assertAlmostEqual(self.published[-1][1][0], self.positions[0] - .001)
+        self.assertEqual(self.card.info()["replay"]["reason"], "moving_to_start")
+
+    def _start_teaching_capture(self):
+        self._start_live()
+        self._calibrate_and_grip()
+        mapping = self.card.info()["session"]["mapping_epoch"]
+        result = self.card.dispatch("record_start", {"expected_mapping": mapping})
+        return {"filename": result["recording"]["filename"], "expected_mapping": mapping}
+
+    def _send_teaching_frames(self):
+        self.card.pipeline.future.result(timeout=2)
+        self._live_tick()
+        self._live_tick()
+        self._live_tick()
+        self._live_tick(grips=(0., 0.))
+        status = self.card.info()["recording"]
+        self.assertTrue(status["active"] and status["paused"], status)
+        self.assertIsNone(self.card.executor.bus.owner)
+        return status
+
+    def test_teaching_can_regrip_and_recalibrate_without_splitting_a_recording(self):
+        args = self._start_teaching_capture()
+        first = self._send_teaching_frames()
+        # Remain idle with fresh input. No held frames should fill the timeline.
+        for _ in range(40):
+            self._live_tick(grips=(0., 0.))
+        self.assertEqual(self.card.info()["recording"], first)
+        self._live_tick(grips=(1., 1.))
+        second = self._send_teaching_frames()
+        self.assertGreater(second["sent_frames"], first["sent_frames"])
+        self._calibrate_and_grip()
+        third = self._send_teaching_frames()
+        self.assertEqual(third["filename"], args["filename"])
+        self.assertGreater(third["sent_frames"], second["sent_frames"])
+        self.assertLess(third["duration_s"], .4)
+        self.assertGreater(self.card.info()["session"]["mapping_epoch"], args["expected_mapping"])
+        wrong = dict(args, expected_mapping=args["expected_mapping"] + 1)
+        self.assertEqual(self.card.dispatch("finish", wrong)["error"], "teaching_session_changed")
+        saved = self.card.dispatch("finish", args)
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(saved["frames"], third["frames"])
+        self.assertEqual(self.card.store.names(), [args["filename"]])
+        self.assertFalse(self.card.info()["session"]["mapped"])
+
+    def test_teaching_recalibration_before_first_frame_keeps_the_capture(self):
+        args = self._start_teaching_capture()
+        self._live_tick(grips=(0., 0.))
+        self.assertEqual(self.card.info()["recording"]["frames"], 0)
+        self._calibrate_and_grip()
+        self._send_teaching_frames()
+        saved = self.card.dispatch("finish", args)
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(saved["filename"], args["filename"])
+
+    def test_teaching_recalibration_while_paused_can_finish_without_another_grip(self):
+        args = self._start_teaching_capture()
+        first = self._send_teaching_frames()
+        self._calibrate_and_grip()
+        self._live_tick(grips=(0., 0.))
+        self.assertEqual(self.card.info()["recording"]["sent_frames"], first["sent_frames"])
+        saved = self.card.dispatch("finish", args)
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(saved["frames"], first["frames"])
+
+    def test_finish_after_limit_releases_the_mapping_that_continued_recording(self):
+        args = self._start_teaching_capture()
+        self._send_teaching_frames()
+        self._calibrate_and_grip()
+        self.card.pipeline.future.result(timeout=2)
+        for _ in range(3):
+            self._live_tick()
+        self.assertTrue(self.card.info()["output_active"])
+        self.card.executor.capture.finish("recording_limit")
+        self.assertTrue(self.card.dispatch("finish", args)["complete"])
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertFalse(self.card.info()["session"]["mapped"])
+
+    def test_finish_after_limit_does_not_interrupt_an_unrelated_later_mapping(self):
+        args = self._start_teaching_capture()
+        first = self._send_teaching_frames()
+        self.card.executor.capture.finish("recording_limit")
+        self._calibrate_and_grip()
+        current = self.card.executor.bus.owner
+        self.assertIsNotNone(current)
+        saved = self.card.dispatch("finish", args)
+        self.assertTrue(saved["complete"])
+        self.assertEqual(saved["frames"], first["frames"])
+        self.assertIs(self.card.executor.bus.owner, current)
+        self.assertTrue(self.card.info()["session"]["mapped"])
 
     def test_teaching_finish_only_stops_its_own_mapping_and_recording(self):
         args = self._capture_live_frames()

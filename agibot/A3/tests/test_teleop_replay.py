@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_executor import OfflineBus
 from agibot.A3.teleop_kinematics import JOINT_NAMES
 from agibot.A3.teleop_output import ControlObservation, RobotReferenceBus
-from agibot.A3.teleop_replay import Replay
+from agibot.A3.teleop_replay import COMPLETION_TIMEOUT, Replay
 
 
 def pose(angle=0.):
@@ -96,6 +96,99 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.writes[-1][1][0], .5)
         self.assertEqual(self.tick(), "replay_completed")
 
+    def test_both_arms_approach_from_feedback_before_the_recording_clock_starts(self):
+        self.start(((0, 0.), (20, .01)))
+        measured = pose(.12)[:7] + pose(-.18)[:7]
+        for ms in [10, 15, 25] + [10] * 180:
+            reason = self.tick(ms=ms, measured=measured)
+            command = self.writes[-1][1]
+            step = .1 * min(ms, 20) / 1000
+            for previous, current in zip(measured, command):
+                self.assertAlmostEqual(abs(current - previous), min(abs(previous), step))
+                self.assertLessEqual(abs(current), abs(previous))
+            if reason == "replaying":
+                break
+            self.assertEqual(reason, "moving_to_start")
+            self.assertEqual(self.replay.status()["frame"], 0)
+            measured = command
+        self.assertEqual(self.writes[-1][1], pose())
+        self.assertEqual(self.replay.status()["frame"], 1)
+        self.assertEqual(self.tick(), "replaying")
+        self.assertEqual(self.writes[-1][1], pose(.005))
+        self.assertEqual(self.tick(), "settling")
+        self.assertEqual(self.writes[-1][1], pose(.01))
+        self.assertEqual(self.tick(), "replay_completed")
+
+    def test_full_range_approach_and_all_3001_frames_fit_with_slow_ticks_and_settling(self):
+        frames = [(i * 10, 2.875 - .005 * (i % 2)) for i in range(3001)]
+        for ms in (15, 30):
+            with self.subTest(ms=ms):
+                self.writes.clear()
+                began = self.now
+                self.start(frames)
+                self.tick(ms, measured=pose(-2.875))
+                for _ in range(4000):
+                    if self.writes[-1][1] == pose(2.875):
+                        break
+                    lag = pose(2.825) if self.writes[-1][1][0] > 2.85 else None
+                    self.tick(ms, measured=lag)
+                self.assertEqual(self.writes[-1][1], pose(2.875))
+                for _ in range(450 // ms):
+                    self.assertEqual(self.tick(ms, measured=pose(2.825)), "moving_to_start")
+                self.assertEqual(self.tick(ms), "replaying")
+                deadline = self.replay._expires
+                self.assertLess(deadline - began, COMPLETION_TIMEOUT * 1_000_000_000)
+                for _ in range(3000):
+                    self.tick(ms)
+                self.assertEqual([q[0] for _, q, _, _ in self.writes[-3001:]], [q for _, q in frames])
+                for _ in range(450 // ms):
+                    self.assertEqual(self.tick(ms, measured=pose(2.825)), "settling")
+                self.assertEqual(self.tick(ms), "replay_completed")
+                self.assertEqual(self.replay._expires, deadline)
+                self.assertGreater(self.now - began, 90_000_000_000)
+                self.assertIsNone(self.bus.owner)
+
+    def test_ten_minutes_at_100hz_can_play_to_completion_after_a_slow_approach(self):
+        began = self.now
+        self.start([(i * 10, .2) for i in range(60_001)])
+        self.tick(ms=15, measured=pose(-.2))
+        for _ in range(61_000):
+            if not self.replay.active:
+                break
+            self.tick(ms=15)
+        self.assertEqual(self.replay.reason, "replay_completed")
+        self.assertEqual(self.replay.status()["frame"], 60_001)
+        self.assertGreater(self.now - began, 900_000_000_000)
+        self.assertLess(self.replay._expires - began, COMPLETION_TIMEOUT * 1_000_000_000)
+        self.assertIsNone(self.bus.owner)
+
+    def test_short_recording_keeps_original_total_timeout(self):
+        self.start()
+        self.assertEqual(self.tick(), "replaying")
+        self.assertEqual(self.tick(ms=89_990), "replay_timeout")
+        self.stop_ack.assert_called_once()
+
+    def test_delayed_start_feedback_holds_origin_until_a_new_sample_arrives(self):
+        self.start()
+        for _ in range(60):
+            self.assertEqual(self.tick(measured=pose(.06)), "moving_to_start")
+        self.assertEqual(self.writes[-1][1], pose())
+        self.assertEqual(self.tick(age=10_000_000), "moving_to_start")
+        self.assertEqual(self.tick(), "replaying")
+        self.assertEqual(self.writes[-1][1], pose())
+        self.assertEqual(self.tick(), "settling")
+        self.assertEqual(self.tick(), "replay_completed")
+
+    def test_start_pose_timeout_never_advances_the_recording(self):
+        self.start()
+        for _ in range(60 + 49):
+            self.assertEqual(self.tick(measured=pose(.06)), "moving_to_start")
+        self.assertEqual(self.tick(measured=pose(.06)), "replay_start_pose_timeout")
+        self.assertEqual(self.replay.status()["frame"], 0)
+        self.assertEqual(self.writes[-1][1], pose())
+        self.assertIsNone(self.bus.owner)
+        self.stop_ack.assert_called_once()
+
     def test_bad_positions_and_times_cannot_claim(self):
         with self.assertRaisesRegex(ValueError, "live_reference_bus_required"):
             Replay("demo", [(0, pose()), (1, pose())], OfflineBus())
@@ -105,8 +198,7 @@ class ReplayTest(unittest.TestCase):
         outside = (0., -.087268) + (0.,) * 12
         with self.assertRaisesRegex(ValueError, "arm_joint_limit"):
             Replay("bad", [(0, pose()), (10_000_000, outside)], self.bus)
-        for measured, age, reason in ((pose(.05001), 0, "replay_start_pose_mismatch"),
-                                      (pose(float("nan")), 0, "invalid_arm_joints"),
+        for measured, age, reason in ((pose(float("nan")), 0, "invalid_arm_joints"),
                                       (outside, 0, "arm_joint_limit"),
                                       (pose(), -1, "arm_feedback_stale"),
                                       (pose(), 150_000_000, "arm_feedback_stale")):
@@ -134,8 +226,8 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.tick(), "stopped")
         self.assertFalse(self.writes)
         self.start()
-        self.assertEqual(self.tick(measured=pose(.05)), "moving_to_start")
-        self.assertAlmostEqual(self.writes[-1][1][0], .049)
+        self.assertEqual(self.tick(measured=pose(.65)), "moving_to_start")
+        self.assertAlmostEqual(self.writes[-1][1][0], .649)
         self.replay.stop()
         self.replay.stop()
         self.assertEqual(self.tick(), "stopped")
@@ -144,19 +236,22 @@ class ReplayTest(unittest.TestCase):
         self.stop_ack.assert_called_once()
 
     def test_estop_and_feedback_faults_stop_before_next_output(self):
-        for fault in ("real_control_conditions_unverified", "arm_feedback_deviation", "arm_feedback_stale"):
-            with self.subTest(fault=fault):
-                self.state = replace(self.state, estop=False)
-                self.start()
-                self.tick(measured=pose())
-                before = len(self.writes)
-                self.state = replace(self.state, estop=fault == "real_control_conditions_unverified")
-                reason = self.tick(measured=pose(.151 if fault == "arm_feedback_deviation" else 0.),
-                                   age=150_000_000 if fault == "arm_feedback_stale" else 0)
-                self.assertEqual(reason, fault)
-                self.assertEqual(len(self.writes), before)
-                self.assertIsNone(self.bus.owner)
-        self.assertEqual(self.stop_ack.call_count, 3)
+        for initial in (0., .4):
+            for fault in ("real_control_conditions_unverified", "arm_feedback_deviation",
+                          "arm_feedback_stale", "command_deadline_missed"):
+                with self.subTest(initial=initial, fault=fault):
+                    self.state = replace(self.state, estop=False)
+                    self.start()
+                    self.tick(measured=pose(initial))
+                    before = len(self.writes)
+                    self.state = replace(self.state, estop=fault == "real_control_conditions_unverified")
+                    reason = self.tick(ms=31 if fault == "command_deadline_missed" else 10,
+                                       measured=pose(initial + .151 if fault == "arm_feedback_deviation" else initial),
+                                       age=150_000_000 if fault == "arm_feedback_stale" else 0)
+                    self.assertEqual(reason, fault)
+                    self.assertEqual(len(self.writes), before)
+                    self.assertIsNone(self.bus.owner)
+        self.assertEqual(self.stop_ack.call_count, 8)
 
     def test_gap_and_total_deadlines(self):
         self.start()

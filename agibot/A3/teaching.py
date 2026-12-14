@@ -5,7 +5,7 @@ import secrets
 import time
 
 from unitree.g1.skill_workbench import TeachingPlugin
-from .teleop_replay import REPLAY_START_TOLERANCE
+from .teleop_replay import COMPLETION_TIMEOUT
 
 
 def _degrees(values):
@@ -15,17 +15,27 @@ def _degrees(values):
 class A3TeachingAdapter:
     title = "智元 A3 Ultra · 双臂"
     resources = ["arm_l", "arm_r"]
-    completion_timeout = 620
+    completion_timeout = COMPLETION_TIMEOUT
     presentation = {
         "session_start": "controller",
         "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
         "grippers": False,
+        "manage_recordings": True,
         "recording_label": "双臂 · 14 关节",
         "prepare_hint": "先连接 PICO 与 teleop_control 并启动画布项目，再检查本体反馈和运控状态。",
         "next_hint": "松开双握把，长按 X+A 一秒确认基准，松键后开始录制。",
-        "trial_hint": "请先将双臂恢复至录制起点附近，确认活动空间后按录制速度试运行。",
+        "record_hint": "松握暂停，双松后可长按 X+A 重新标定。松键再双握续录。单段 10 分钟，暂停不计时。",
+        "trial_hint": "确认执行后，双臂会先低速移动到录制起点，再回放轨迹。请确认移至起点、续录衔接和回放路径均畅通。",
+        "conditions_placeholder": "例如：物体位置与示教时一致，双臂移至起点和回放的路径畅通。",
     }
-    replay_instruction = "先在画布启动 A3 遥操，检查起点差值，确认本次双臂接管与活动空间。"
+    replay_instruction = ("先在画布启动 A3 遥操。执行时双臂先低速移动到录制起点，再回放轨迹。"
+                          "本次接管确认须覆盖移到起点和回放的完整路径。起点差值仅供显示。")
+    checks = (
+        ("feedback", "双臂与腰部反馈", "请检查本体连接及关节反馈。"),
+        ("model", "机型与标定", "请检查 A3 Ultra 双臂模型和关节配置。"),
+        ("control", "控制状态", "请检查运控状态与双臂控制权。"),
+        ("transport", "VR 通道", "请连接 PICO 和 teleop_control，并启动实机画布项目。"),
+    )
 
     def __init__(self, control):
         self.control, self.store = control, control.store
@@ -52,7 +62,13 @@ class A3TeachingAdapter:
         ready = bool(live and value.get("feedback_fresh") and value.get("control_ready")
                      and not value.get("output_fault"))
         fresh = bool(value.get("input_fresh"))
-        if value.get("parked"):
+        if saved.get("complete"):
+            hint = "上次录制已自动保存，请点「结束录制」查看轨迹。"
+        elif capture.get("reason") == "recording_limit":
+            hint = "已达到单段录制上限，请点击「结束录制」保存。"
+        elif capture and not recording:
+            hint = "本段采样已结束，请点击结束录制保存。"
+        elif value.get("parked"):
             hint = "回放已结束。继续遥操请重新执行 teleop_control 的 start。"
         elif not live:
             hint = "请连接 teleop_device 与 teleop_control，在画布启动实机遥操。"
@@ -60,33 +76,35 @@ class A3TeachingAdapter:
             hint = "等待双臂反馈与运控就绪，请检查控制卡状态。"
         elif not fresh:
             hint = "等待 PICO 实时输入，请检查头显和左右手柄跟踪。"
-        elif capture and not recording:
-            hint = "本段采样已结束，请点击结束录制保存。"
         elif not mapped:
             hint = self.presentation["next_hint"]
         else:
-            hint = "按住双握把示范，松开任一握把结束本段采样。"
+            hint = "可以开始录制。按住双握把示范，松握暂停。"
         return {
             "state": "teleop" if live else value["state"], "reason": value.get("error") or session.get("reason"),
             "busy": busy, "can_prepare": not busy, "session_id": value.get("session_id"),
             "mapping_epoch": session.get("mapping_epoch"), "mapped": mapped, "input_fresh": fresh,
-            "can_record": bool(ready and mapped and fresh and not capture and not replay),
+            "can_record": bool(ready and mapped and fresh and value.get("session_id")
+                               and not capture and not replay and not saved.get("complete")),
             "recording": {**(capture or saved), "recording": recording,
                           "complete": bool(capture and not recording or saved.get("complete"))},
             "teleop_hint": hint, "last_action": value.get("last_action"),
-            "recordings": [{"filename": f, "complete": True} for f in self.store.names()],
+            "checks": [{"id": k, "label": label, "ok": None} for k, label, _ in self.checks],
+            "recordings": [{"filename": f, "name": self.store.title(f), "complete": True} for f in self.store.names()],
         }
 
     def check(self):
         status = self.control.info()
         live = status["state"] == "ready" and status["mode"] == "live" and not status.get("parked")
-        checks = [
-            {"id": "control", "label": "画布实机遥操", "ok": live,
-             "reason": status.get("error") or "请在画布启动 teleop_control"},
-            {"id": "feedback", "label": "双臂与腰部反馈", "ok": bool(status.get("feedback_fresh"))},
-            {"id": "motion", "label": "运控与双臂控制权",
-             "ok": bool(status.get("control_ready") and not status.get("output_fault"))},
-        ]
+        try:
+            model = bool(self.compatibility())
+        except (ValueError, KeyError, OSError):
+            model = False
+        results = {"feedback": bool(status.get("feedback_fresh")), "model": model,
+                   "control": bool(status.get("control_ready") and not status.get("output_fault")),
+                   "transport": live}
+        checks = [{"id": key, "label": label, "ok": results[key], "help": help_text}
+                  for key, label, help_text in self.checks]
         return {"ready": all(item["ok"] for item in checks), "checks": checks}
 
     def begin(self, args):
@@ -94,6 +112,8 @@ class A3TeachingAdapter:
 
     def record(self):
         status = self.info()
+        if status["recording"]["complete"]:
+            raise ValueError("请先点「结束录制」查看上一次录制。")
         if not status["can_record"]:
             raise ValueError("live_mapped_teleop_required")
         session, mapping = status["session_id"], status["mapping_epoch"]
@@ -130,7 +150,7 @@ class A3TeachingAdapter:
 
     def inspect(self, filename):
         recording = self.store.inspect(filename)
-        return {**recording, "preview": [
+        return {**recording, "name": self.store.title(filename), "preview": [
             {"t": frame["t"], "joints": _degrees(frame["target_q"])} for frame in recording["preview"]]}
 
     def start_difference(self, filename):
@@ -139,11 +159,10 @@ class A3TeachingAdapter:
         except ValueError as exc:
             return {"ready": False, "can_trial": False, "error": str(exc),
                     "message": "请先启动画布遥操并检查双臂反馈。"}
-        ready = result["ready"]
-        return {"ready": ready, "can_trial": ready, "target_joints_deg": _degrees(result["target_q"]),
+        return {"ready": result["ready"], "can_trial": True, "mode": "move_to_start",
+                "target_joints_deg": _degrees(result["target_q"]),
                 "joint_delta_deg": _degrees(result["joint_delta_rad"]),
-                "tolerance_label": f"每关节 ±{math.degrees(REPLAY_START_TOLERANCE):.2f}°",
-                "message": "✓ 起点匹配" if ready else "起点不匹配，请手动恢复到录制起点附近再复查。"}
+                "message": "将先低速移动到录制起点，请确认移动路径畅通。"}
 
     def play(self, filename, args):
         status = self.info()
@@ -153,9 +172,7 @@ class A3TeachingAdapter:
         if status["busy"]:
             raise ValueError("robot_busy_wait_for_completion")
         if args.get("execute") is not True:
-            check = self._call("start_difference", session, filename=filename, expected_checksum=recording["sha256"])
-            if not check["ready"]:
-                raise ValueError("replay_start_pose_mismatch")
+            self._call("start_difference", session, filename=filename, expected_checksum=recording["sha256"])
             token = secrets.token_hex(16)
             self.preview = token, time.monotonic() + 60, signature
             return {"preview_id": token, "executed": False, "duration_seconds": recording["duration_seconds"],
@@ -184,6 +201,91 @@ class A3TeachingAdapter:
 
 
 class A3TeachingPlugin(TeachingPlugin):
+    delete_preview = None
+
+    def _check_references(self, filename):
+        if self.adapter.capture and self.adapter.capture[2] == filename:
+            raise ValueError("请先点击「结束录制」取回这段轨迹。")
+        # Read only the small manifests, never deserialize every referenced trajectory.
+        for directory, read in ((self.directory, self._asset_metadata),
+                                (self.directory / "drafts", self._load_draft)):
+            for path in directory.glob("*.json"):
+                if read(path.stem)["recording"]["filename"] == filename:
+                    raise ValueError("录制已被保存的技能或待验证动作引用，不能改名或删除。")
+
+    def _manage_recording(self, action, args):
+        self._idle()
+        store, control = self.adapter.store, self.adapter.control
+        renaming = action == "name_recording"
+        draft = self._current(args) if renaming else self.draft or {}
+        current = draft.get("recording") or {}
+        filename = current.get("filename") if renaming else args.get("filename")
+        if not filename:
+            raise ValueError("complete_recording_required")
+        selected = current.get("filename") == filename
+        if selected and (draft.get("saved") or draft.get("imported")):
+            raise ValueError("录制已被技能或导入动作引用。")
+        identity = store.identity(filename)
+        self._check_references(filename)
+        clip = store.inspect(filename)
+        if selected and current["sha256"] != clip["sha256"]:
+            raise ValueError("recording_changed_record_again")
+        if not renaming:
+            signature = (filename, identity, clip["sha256"], draft.get("id"))
+            if args.get("execute") is not True:
+                token = secrets.token_hex(16)
+                self.delete_preview = token, time.monotonic() + 60, signature
+                return {"filename": filename, "name": store.title(filename), "preview_id": token,
+                        "duration_seconds": clip["duration_seconds"], "frames": clip["frames"], "executed": False}
+            preview, self.delete_preview = self.delete_preview, None
+            if (not preview or args.get("preview_id") != preview[0] or time.monotonic() >= preview[1]
+                    or signature != preview[2]):
+                raise ValueError("删除确认已失效，请重新选择录制。")
+        # Serialize the final file operation with direct Control play requests.
+        # Keep the large checksum read outside the controller's lock.
+        with control.lock:
+            if (control.last_action or {}).get("status") == "running":
+                raise ValueError("robot_busy_wait_for_completion")
+            if renaming:
+                new = store.rename(filename, args.get("name"), identity)
+                current.update(filename=new, name=store.title(new))
+            else:
+                store.delete(filename, identity)
+                if selected:
+                    self.draft = self.record_started = None
+            if (control.last_recording or {}).get("filename") == filename:
+                control.last_recording = dict(control.last_recording, filename=new) if renaming else None
+        self.adapter.preview = self.delete_preview = None
+        if renaming:
+            return {"filename": new, "name": current["name"]}
+        return {"filename": filename, "deleted": True}
+
+    def dispatch(self, action, args):
+        if action not in ("record", "new", "draft_open", "import", "name_recording", "delete_recording"):
+            return super().dispatch(action, args)
+        with self.lock:
+            if action in ("new", "draft_open", "import"):
+                result = super().dispatch(action, args)
+                # A different draft cannot finish this draft's auto-saved clip.
+                self.adapter.capture = None
+                self.delete_preview = None
+                return result
+
+            self._validate(action, args)
+            if self.closed:
+                raise RuntimeError("teaching_service_closed")
+            if action in ("name_recording", "delete_recording"):
+                return self._manage_recording(action, args)
+            draft = self._current(args)
+            if draft.get("recording") or draft.get("saved"):
+                raise ValueError("已有录制，请点「重新录制」创建新草稿。")
+            # A3 restarts its coordinator with a new session ID. An empty draft
+            # follows the session that actually accepted this explicit start.
+            result = self.adapter.record()
+            draft["teleop_id"] = self.adapter.capture[0]
+            self.record_started = time.monotonic()
+            return result
+
     def _play(self, recording, args, purpose, draft_id=None):
         # Carry the exact digest validated against the draft/asset into the
         # coordinator. A replacement file must never inherit a prior trial.

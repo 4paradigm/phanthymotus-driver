@@ -61,6 +61,7 @@ class TeleopPreviewCard:
         self.output_released = False
 
     def get_tool(self):
+        from .teleop_replay import COMPLETION_TIMEOUT
         actions = {
             "info": [], "config": [], "start": ["input_topic"], "stop": [],
             "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
@@ -72,15 +73,16 @@ class TeleopPreviewCard:
                 "A3 Ultra 双臂遥操。添加 teleop_device 并连接本卡，在设备卡齿轮页查看 App 下载和配对入口。"
                 "启动项目后双方双臂下垂，松开双握把并长按 X+A 一秒确认基准，"
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
-                "长按 Y+B 一秒结束本轮。用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
-                "play 会实际移动双臂，请先确认起点和活动空间。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
+                "用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
+                "松握或重新长按 X+A 可暂停并续录同一段，单段 10 分钟，暂停不计时。长按 Y+B 一秒结束本轮。"
+                "play 先低速移至录制起点再回放，请确认两段路径畅通。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
             "inputSchema": {"type": "object", "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
                 "filename": {"type": "string"}, "action_id": {"type": "string"}},
-                "x-completion": {"actions": ["play"], "timeout": 620},
+                "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
                 "x-resource": ["arm_l", "arm_r"],
                 "x-action-params": {action: {"params": params} for action, params in actions.items()}},
             "topic_in": [{"port_id": "command", "format": "data/teleop-cmd",
@@ -163,6 +165,11 @@ class TeleopPreviewCard:
         if action == "play" and args.get("resume_after_handoff"):
             self._refresh_authority()
         with self.management:
+            # Validate long recordings without blocking the feedback/input loop.
+            # Replay acquires the bus only on the first admitted tick.
+            replay = None
+            if action == "play" and self.mode == "live" and self.executor is not None:
+                replay = Replay(filename, frames, self.executor.bus, self.clock)
             with self.lock:
                 if not self.running or self.preparing:
                     raise ValueError("start_teleop_before_recording_or_replay")
@@ -171,24 +178,18 @@ class TeleopPreviewCard:
                 if frames:
                     feedback = self.pipeline._fresh_feedback()
                     delta = [q - start for q, start in zip(feedback.joints, frames[0][1])]
-                    ready = max(map(abs, delta)) <= REPLAY_START_TOLERANCE
                     if action == "start_difference":
-                        return {"ready": ready, "joint_delta_rad": delta, "target_q": frames[0][1],
+                        return {"ready": max(map(abs, delta)) <= REPLAY_START_TOLERANCE,
+                                "can_trial": True, "mode": "move_to_start",
+                                "joint_delta_rad": delta, "target_q": frames[0][1],
                                 "current_q": feedback.joints}
                 if self.mode != "live":
                     raise ValueError("live_mode_required")
                 executor = self.executor
-                if "expected_mapping" in args and self.pipeline.session.mapping_epoch != args["expected_mapping"]:
-                    raise ValueError("teaching_session_changed")
                 if action == "finish":
-                    # End just this demonstration. Keep the feedback bridge alive for inspection.
-                    if executor.capture is None or executor.capture.filename != filename:
-                        raise ValueError("teaching_recording_changed")
-                    self.pipeline.session.stop()
-                    executor.pause("teaching_finished")
-                    if executor.bus.owner is not None:
-                        raise ValueError("arm_stop_unconfirmed")
-                    self.pipeline.session.start()
+                    self._end_demonstration(executor, filename, args.get("expected_mapping"))
+                elif "expected_mapping" in args and self.pipeline.session.mapping_epoch != args["expected_mapping"]:
+                    raise ValueError("teaching_session_changed")
                 if action == "record_start":
                     with executor.lock:
                         if "expected_mapping" in args:
@@ -197,7 +198,7 @@ class TeleopPreviewCard:
                             if not self.pipeline.session.mapped or not self._input_fresh():
                                 raise ValueError("live_mapped_teleop_required")
                         if executor.capture is None:
-                            executor.capture = Capture()
+                            executor.capture = Capture(teaching_mapping=args.get("expected_mapping"))
                         elif executor.capture.reason is not None:
                             raise ValueError("save_previous_recording_first")
                         return {"recording": executor.capture.status()}
@@ -206,9 +207,8 @@ class TeleopPreviewCard:
                         raise ValueError("stop_following_and_recording_before_replay")
                     if executor.bus.fault is not None or executor.bus.owner is not None:
                         raise ValueError("arm_output_unavailable")
-                    if not ready:
-                        raise ValueError("replay_start_pose_mismatch")
-                    replay = Replay(filename, frames, executor.bus, self.clock)
+                    if replay is None or executor.bus is not replay.bus:
+                        raise ValueError("arm_output_unavailable")
                     # 回放不继承手柄输入和未完成的 IK。结束后重新确认基准。
                     self.pipeline.session.stop()
                     self.park_after_replay = bool(args.get("park_after_replay"))
@@ -216,6 +216,28 @@ class TeleopPreviewCard:
                     self.replay = replay
                     return {"state": "running", "replay": replay.status()}
             return self._finish_recording(executor)
+
+    def _end_demonstration(self, executor, filename, mapping):
+        session = self.pipeline.session
+        with executor.lock:
+            capture = executor.capture
+            if capture is None or capture.filename != filename:
+                raise ValueError("teaching_recording_changed")
+            if capture.teaching_mapping is not None:
+                # X+A changes the live reference, not the identity of this
+                # recording. Match the mapping accepted when recording began.
+                if mapping != capture.teaching_mapping:
+                    raise ValueError("teaching_session_changed")
+                if capture.last_mapping != session.mapping_epoch:
+                    # An already closed clip cannot stop a later mapping.
+                    return
+            elif mapping is not None and mapping != session.mapping_epoch:
+                raise ValueError("teaching_session_changed")
+        session.stop()
+        executor.pause("teaching_finished")
+        if executor.bus.owner is not None:
+            raise ValueError("arm_stop_unconfirmed")
+        session.start()
 
     def _live_observation(self):
         # Scheduler, input loop and status reads share this evidence. Keep the
@@ -399,13 +421,24 @@ class TeleopPreviewCard:
                         reason=self.pipeline.session.reason, sequence=value.get("sequence"))
                 if self.pipeline.session.mapping_epoch != previous_epoch:
                     self.first_rejection = None
+                    with self.executor.lock:
+                        capture = self.executor.capture
+                        if capture is not None and capture.reason is None:
+                            capture.last_mapping = self.pipeline.session.mapping_epoch
                 # Every edge is processed before simulated output can resume.
                 if not self.pipeline.session.engaged:
-                    self.executor.pause("operator_not_engaged")
+                    self._pause_operator()
             except Exception:
                 self.pipeline.session.pause("invalid_input")
                 self.executor.pause("invalid_input")
                 raise
+
+    def _pause_operator(self):
+        reason = self.pipeline.session.reason
+        if reason in ("operator_pause", "regrip_required", "release_buttons_then_regrip",
+                      "input_stale", "tracking_lost"):
+            reason = "operator_not_engaged"
+        self.executor.pause(reason)
 
     def _robot_feedback(self, value):
         from .teleop_kinematics import JOINT_NAMES, WAIST_NAMES
@@ -522,7 +555,7 @@ class TeleopPreviewCard:
                 session.pause(self.executor.reason)
             intent = session.intent()
             if intent is None:
-                self.executor.pause("operator_not_engaged")
+                self._pause_operator()
             else:
                 try:
                     feedback = self.pipeline._feedback_for_mapping()
@@ -568,7 +601,7 @@ class TeleopPreviewCard:
                     if session.engaged and not self.background:
                         self.executor.tick()
                     elif not session.engaged:
-                        self.executor.pause("operator_not_engaged")
+                        self._pause_operator()
                     if self.executor.state == "fault":
                         session.pause(self.executor.reason)
             if self.pipeline.session.latest is not None:

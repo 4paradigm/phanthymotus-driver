@@ -6,13 +6,19 @@ import time
 from .teleop_executor import ReferenceExecutor, ReferenceFrame
 from .teleop_kinematics import JOINT_NAMES, finite_vector
 from .teleop_output import RobotReferenceBus
-from .teleop_trajectory import model_limits
+from .teleop_trajectory import MAX_DURATION_NS, model_limits
 
 
-REPLAY_START_TOLERANCE = .05
+REPLAY_START_TOLERANCE = .05  # 起点差异的显示参考，回放从当前实测姿态低速接近。
+START_SPEED_RAD_S = .1
+REPLAY_SPEED_RAD_S = .5
 FEEDBACK_AGE_NS = 150_000_000
 TIMEOUT_NS = 90_000_000_000
+# Reserve for a 100 Hz recording played one frame per allowed scheduler tick.
+MAX_PLAYBACK_NS = MAX_DURATION_NS * ReferenceExecutor.MAX_GAP_NS // ReferenceExecutor.PERIOD_NS
+COMPLETION_TIMEOUT = (TIMEOUT_NS + MAX_PLAYBACK_NS) // 1_000_000_000 + 60
 SETTLE_NS = 500_000_000
+SETTLE_TOLERANCE_RAD = .03
 ZERO = (0.,) * len(JOINT_NAMES)
 
 
@@ -32,6 +38,19 @@ def _approach(previous, goal, step):
                  for p, q in zip(previous, goal))
 
 
+def _playback_budget_ns(frames):
+    # 到达一帧的录制时刻后，按最小步长估算最多还需要几拍，每拍预留允许的最大间隔。
+    # 长录制逐帧估算一次，给起点过渡和最终交权分别预留时间。
+    step = REPLAY_SPEED_RAD_S * ReferenceExecutor.PERIOD_NS / 1e9
+    elapsed = 0
+    previous = frames[0][1]
+    for stamp, target in frames[1:]:
+        ticks = max(1, math.ceil((_distance(previous, target) - 1e-12) / step))
+        elapsed = max(elapsed, stamp) + ticks * ReferenceExecutor.MAX_GAP_NS
+        previous = target
+    return min(elapsed, MAX_PLAYBACK_NS) + SETTLE_NS
+
+
 class Replay:
     """由卡片串行调用 tick/stop。每次最多下发一帧，所有实发和交权都经过 live 总线。"""
 
@@ -46,7 +65,8 @@ class Replay:
             raise ValueError("trajectory_time")
         self.active, self.reason = True, "moving_to_start"
         self._owner = self._previous = self._last_write = None
-        self._started = self._end = None
+        self._start_sent = self._started = self._end = None
+        self._playback_budget = _playback_budget_ns(self.frames)
         self._expires = clock() + TIMEOUT_NS
         self._index = 0
 
@@ -80,8 +100,6 @@ class Replay:
         if type(feedback_ns) is not int or not 0 <= now - feedback_ns < FEEDBACK_AGE_NS:
             raise ValueError("arm_feedback_stale")
         if self._last_write is None:
-            if _distance(measured, self.frames[0][1]) > REPLAY_START_TOLERANCE:
-                raise ValueError("replay_start_pose_mismatch")
             self._owner = self.bus.claim()
             self._previous = measured
             gap = ReferenceExecutor.PERIOD_NS
@@ -100,7 +118,7 @@ class Replay:
         if self._end is not None:
             if now - self._end >= SETTLE_NS:
                 raise ValueError("replay_end_pose_timeout")
-            if feedback_ns > self._end and _distance(measured, self._previous) <= .03:
+            if feedback_ns > self._end and _distance(measured, self._previous) <= SETTLE_TOLERANCE_RAD:
                 # 这一拍不再 record，也不能把末帧之后出现的急停等故障报告为成功。
                 self.bus._check()
                 self.stop("replay_completed")
@@ -109,9 +127,16 @@ class Replay:
             position, advance = self._previous, False
         else:
             stamp, target = self.frames[self._index]
+            dt = min(gap / 1e9, .02)
             if self._index == 0:
-                position = _approach(self._previous, target, .001)
-                advance = position == target
+                # 从实测角度逐步过渡，起点确认后才启动录制时间轴。
+                position = _approach(self._previous, target, START_SPEED_RAD_S * dt)
+                advance = position == target and _distance(measured, target) <= SETTLE_TOLERANCE_RAD
+                if self._start_sent is not None:
+                    if now - self._start_sent >= SETTLE_NS:
+                        raise ValueError("replay_start_pose_timeout")
+                    deadline = min(deadline, self._start_sent + SETTLE_NS)
+                    advance = advance and feedback_ns > self._start_sent
             else:
                 # 用录制时间轴上的相邻帧插值。调度迟到仍按真实发令间隔限速，不跨帧追赶。
                 prior_stamp, prior = self.frames[self._index - 1]
@@ -121,15 +146,19 @@ class Replay:
                     waypoint = tuple(p + ratio * (q - p) for p, q in zip(prior, target))
                 else:
                     waypoint = target
-                position = _approach(self._previous, waypoint, .5 * min(gap / 1e9, .02))
+                position = _approach(self._previous, waypoint, REPLAY_SPEED_RAD_S * dt)
                 advance = position == target and elapsed >= stamp
 
         frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, self._index, now, deadline, offline=False)
         self.bus.record(self._owner, frame)
         self._previous, self._last_write = position, now
+        if self._index == 0 and self._start_sent is None and position == self.frames[0][1]:
+            self._start_sent = now
         if advance:
             if self._index == 0:
                 self._started = now
+                # 仅在过渡结束时按需延长一次。短片仍受原 90 秒总时限保护。
+                self._expires = max(self._expires, now + self._playback_budget)
             self._index += 1
             if self._index == len(self.frames):
                 self._end, self.reason = now, "settling"

@@ -206,9 +206,7 @@ class OfflineExecutor:
             self.trace.event("executor_armed", generation=context.token.generation,
                              sequence=context.token.sequence)
 
-    def _halt(self, reason, state="hold"):
-        if self.capture is not None and self.capture.frames:
-            self.capture.finish(reason)
+    def _halt(self, reason, state="hold", *, pause_capture=False):
         if state == "fault" and self.first_fault is None:
             now = self.clock()
             self.first_fault = {"reason": reason, "at_ns": now,
@@ -228,10 +226,19 @@ class OfflineExecutor:
         try:
             self.bus.release(self.lease)
         except Exception:
+            if self.capture is not None:
+                self.capture.finish("arm_stop_unconfirmed")
             self.target = self.next_due_ns = None
             self.state, self.reason = "fault", "arm_stop_unconfirmed"
             self.trace.freeze("arm_stop_unconfirmed")
             return
+        # Resume only after a recoverable operator hold and confirmed handback.
+        # Context errors and deadline faults still end the recording.
+        if self.capture is not None:
+            if pause_capture:
+                self.capture.pause()
+            elif self.capture.frames or state == "fault" or self.lease is not None:
+                self.capture.finish(reason)
         self.lease = self.target = None
         self.next_due_ns = None
         self.state, self.reason = state, reason
@@ -397,7 +404,7 @@ class OfflineExecutor:
 
     def pause(self, reason="operator_pause"):
         with self.lock:
-            self._halt(reason)
+            self._halt(reason, pause_capture=reason == "operator_not_engaged")
 
     def stop(self):
         with self.lock:

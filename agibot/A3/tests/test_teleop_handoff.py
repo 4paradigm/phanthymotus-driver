@@ -19,7 +19,7 @@ class HandoffTests(unittest.TestCase):
         self.operations = []
         self.done = threading.Event()
         self.released = True
-        self.ready = True
+        self.feedback_fresh = True
         self.card._spawn = self.spawn
         self.card._rpc = Mock(side_effect=self.rpc)
         self.card._signal_group = Mock()
@@ -51,7 +51,9 @@ class HandoffTests(unittest.TestCase):
             self.assertTrue(args.get("park_after_replay"))
             return {"state": "running"}
         if action == "start_difference":
-            return {"ready": self.ready}
+            if not self.feedback_fresh:
+                return {"state": "error", "error": "feedback_stale"}
+            return {"ready": False, "can_trial": True, "mode": "move_to_start"}
         if action == "start":
             self.assertEqual(self.player, "stopped")
         return {"state": "ready", "mode": "live"}
@@ -96,11 +98,11 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.play()["status"], "completed")
         self.assertTrue(self.card.info()["parked"])
         self.assertEqual(self.player, "active")
-        self.ready = False
+        self.feedback_fresh = False
         for args in ({"filename": "file"}, {"filename": "file", "execute": False}):
             self.assertEqual(self.card.dispatch("play", args)["state"], "error")
         self.assertEqual(self.operations, ["stop_app", "start_app"])
-        self.ready = True
+        self.feedback_fresh = True
         self.assertEqual(self.play()["status"], "completed")
         self.assertEqual(self.operations, ["stop_app", "start_app"] * 2)
         self.start()

@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_executor import ExecutionContext, OfflineBus, OfflineExecutor, OfflineTarget
 from agibot.A3.teleop_kinematics import JOINT_NAMES, MODEL_SHA256
 from agibot.A3.teleop_session import IntentToken
+from agibot.A3.teleop_trajectory import Capture
 
 
 class ExecutorTests(unittest.TestCase):
@@ -141,6 +142,88 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(fault["last_target_install"]["remaining_ms"], 20.)
         self.executor.pause("operator_not_engaged")
         self.assertEqual(self.executor.status()["first_fault"], fault)
+
+    def test_grip_release_keeps_capture_and_resumes_only_on_new_successful_write(self):
+        capture = self.executor.capture = Capture()
+        self.arm()
+        self.executor.offer(self.target())
+        self.tick()
+        self.tick()
+        self.executor.pause("operator_not_engaged")
+        self.executor.pause("operator_not_engaged")
+        self.assertTrue(capture.paused)
+        self.assertIsNone(self.executor.lease)
+        self.assertIsNone(self.executor.target)
+        self.assertIsNone(self.tick(65_000_000_000))
+        self.assertEqual(len(self.bus.frames), 2)
+        self.assertEqual(len(capture.frames), 2)
+        self.context = replace(self.context, feedback_ns=self.now,
+            joints=(.22,) + (0.,) * 13,
+            token=replace(self.token, received_ns=self.now, generation=3, sequence=2))
+        self.arm()
+        self.assertIsNone(self.tick())
+        self.executor.offer(self.target(.5))
+        self.assertTrue(capture.paused)
+        first = self.tick()
+        self.assertAlmostEqual(first.positions[0], .225)  # Live commands still start at feedback.
+        self.assertEqual(first.deadline_ns, self.executor.target.deadline_ns)
+        self.assertFalse(capture.paused)
+        self.assertIsNone(capture.reason)
+        self.assertEqual([q for _, q in capture.frames], [f.positions for f in self.bus.frames])
+        self.assertEqual(len(self.bus.frames), 3)
+        self.assertGreater(capture.status()["transition_frames"], 0)
+        self.executor.pause("operator_not_engaged")
+        self.executor.stop()
+        self.assertEqual(capture.reason, "stopped")
+        self.assertFalse(capture.paused)
+
+    def test_capture_ends_on_fault_even_when_regrip_does_not_emit_a_frame(self):
+        capture = self.executor.capture = Capture()
+        self.arm()
+        self.executor.offer(self.target())
+        self.tick()
+        self.executor.pause("operator_not_engaged")
+        self.context = replace(self.context, token=replace(self.token, generation=3))
+        self.arm()
+        self.executor.offer(self.target(deadline_ns=self.now + 10_000_000))
+        self.assertIsNone(self.tick())
+        self.executor.pause("operator_not_engaged")
+        self.assertFalse(capture.paused)
+        self.assertEqual(capture.reason, "executor_target_expired")
+        self.context = replace(self.context, token=replace(self.token, generation=5))
+        self.arm()
+        self.executor.offer(self.target())
+        self.assertIsNotNone(self.tick())
+        self.assertEqual(len(capture.frames), 1)
+
+    def test_inferred_operator_loss_is_not_a_confirmed_grip_release(self):
+        capture = self.executor.capture = Capture()
+        self.arm()
+        self.executor.offer(self.target())
+        self.tick()
+        with self.assertRaisesRegex(ValueError, "operator_not_engaged"):
+            self.executor.update_context(replace(self.context, engaged=False))
+        self.assertFalse(capture.paused)
+        self.assertEqual(capture.reason, "operator_not_engaged")
+
+    def test_unconfirmed_release_ends_capture_and_retry_cannot_reopen_it(self):
+        capture = self.executor.capture = Capture()
+        self.arm()
+        self.executor.offer(self.target())
+        self.tick()
+        release = self.bus.release
+        def failed_release(owner):
+            raise RuntimeError("simulated_stop_failure")
+        self.bus.release = failed_release
+        self.executor.pause("operator_not_engaged")
+        self.assertEqual(self.executor.state, "fault")
+        self.assertFalse(capture.paused)
+        self.assertEqual(capture.reason, "arm_stop_unconfirmed")
+        self.bus.release = release
+        self.executor.pause("operator_not_engaged")
+        self.assertIsNone(self.executor.lease)
+        self.assertFalse(capture.status()["active"])
+        self.assertFalse(capture.paused)
 
     def test_fresh_context_does_not_extend_installed_target(self):
         self.arm()
