@@ -1090,7 +1090,6 @@ def test_vslot_dock_slows_down_and_stops_on_arrival():
         return state["n"] >= 4
 
     worker._on_dock = on_dock
-    worker._charging_now = lambda: False
     job = {"cancel": threading.Event()}
 
     result = asyncio.run(worker._vslot_dock(
@@ -1140,7 +1139,6 @@ def test_vslot_dock_never_exceeds_cap():
     worker = object.__new__(Worker)
     worker.nav = Nav()
     worker._on_dock = lambda: False
-    worker._charging_now = lambda: False
     job = {"cancel": threading.Event()}
 
     result = asyncio.run(worker._vslot_dock(

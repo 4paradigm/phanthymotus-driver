@@ -527,8 +527,9 @@ class Worker:
           - Third-party speed control at >20 Hz; chassis obstacle stopping stays
             active.  Speed is a *command*, re-evaluated every tick, not a fixed
             move that runs to completion.
-          - Dual stop signals read live each tick: charge-arrive (`_on_dock`)
-            and charging current.  Either one stops the reverse immediately.
+          - Live stop signal read every tick: VMR-native `charge_arrive`
+            (`_on_dock`), which asserts when the V-block is seated and the
+            charging contacts close.  It stops the reverse immediately.
           - Distance is a SAFETY CAP only (default 0.6 m), never the target:
             the base stops on the live signal well before it.  The cap is
             pre-checked before each command so not even one tick overshoots.
@@ -563,8 +564,9 @@ class Worker:
                 if job["cancel"].is_set():
                     reason = "cancelled"
                     break
-                # Live stop signals first: arrival or charging current.
-                if self._on_dock() or self._charging_now():
+                # Live VMR-native stop signal: charge-arrive asserts when the
+                # V-block is seated and charging contacts close.
+                if self._on_dock():
                     reason = "on_dock"
                     break
                 now = time.monotonic()
@@ -611,16 +613,6 @@ class Worker:
                 f"(zero={stop_confirmed}, release={release_confirmed})")
         return {"state": "completed", "distance_m": round(travelled, 3),
                 "reason": reason, "duration_s": round(time.monotonic() - started, 2)}
-
-    def _charging_now(self):
-        """True when chassis telemetry already reports charging current."""
-        charger = getattr(self, "charger", None)
-        if charger is None:
-            return False
-        try:
-            return bool(charger.snapshot().get("charging"))
-        except Exception:
-            return False
 
     async def _charge_async(self, job_id, pose, timeout, approach=True,
                             avoidance=None, coarse_dock=True, coarse_max_distance=0.3,

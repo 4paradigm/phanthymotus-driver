@@ -16,10 +16,20 @@ Standalone MCP actuator card for charging-point management and VMR auto-charging
 - `undock`: stop charging and move backward 0.1–1.5 m with an angle in -180..180 degrees
 - `charger` sensor: SOC, current, voltage, `charge_arrive`, on-dock and confirmed-charge state
 
-Docks are stored per map in a SQLite database. The card uses the vendor VMR
-`robot_task.async_charge_task`; final V-block/radar docking is performed by the
-base. `go_home` requires `confirm_move=true`, live charger telemetry with `motor_enable=1`,
-and localized pose health (`localization_ok_statuses`, confidence and age limits).
+Docks are stored per map in a SQLite database. `go_home` first free-navigates
+(`nav.async_NavigateTo`) to the dock pose, then performs the final approach with
+the V-block dock (`dock_method: vslot`, default): a low-speed straight reverse,
+decided frame-by-frame, that stops immediately on the VMR-native `charge_arrive`
+signal. Two speed tiers (default 0.15 -> 0.05 m/s), a hard distance cap, and a
+confirmed zero-speed command before releasing SDK control keep the reverse safe.
+No point-cloud subscription is used, so the worker's RPC thread stays responsive.
+`async_charge_task` is issued after the approach; VMR owns motor enablement.
+
+`go_home` requires `confirm_move=true` and localized pose health
+(`localization_ok_statuses`, confidence and age limits). It does **not** gate on
+`motor_enable`: the chassis reports 0 even in auto mode under the idle-guard, so
+that field is not an auto-mode flag. Charger telemetry is used for charge
+confirmation after motion, not as a navigation precondition.
 
 ## Deployment
 
