@@ -494,6 +494,12 @@ class LocoServoPlugin:
         }
 
     def dispatch(self, action: str, args: dict):
+        gate = getattr(self._loco, "emergency_stop", None)
+        if gate is not None and action in ("start", "resume"):
+            return gate.guard(self._dispatch, action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action == "config":
             return self._config(args)
         if action == "start":
@@ -849,7 +855,7 @@ class LocoServoPlugin:
         from std_msgs.msg import String
 
         node = Node(f"bumi_loco_servo_{abs(hash(topic)) % 100000}")
-        node.create_subscription(String, topic, self._on_message, 1)
+        node.create_subscription(String, topic, lambda msg: self._on_message(msg, node), 1)
         self._executor.add_node(node)
         return node
 
@@ -862,13 +868,16 @@ class LocoServoPlugin:
         except Exception:                                     # noqa: BLE001
             pass
 
-    def _on_message(self, message):
+    def _on_message(self, message, source=None):
         try:
             command = json.loads(message.data)
         except Exception:  # noqa: BLE001
             return
 
         with self._lock:
+            # A callback queued before stop must not feed a new subscription.
+            if source is not None and source is not self._sub_node:
+                return
             sink = self._sink
             if sink is None or self._paused:
                 return

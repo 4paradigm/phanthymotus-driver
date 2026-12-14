@@ -901,3 +901,16 @@ def test_repeat_publish_cannot_outlive_explicit_pause():
         if pauser is not None:
             pauser.join(timeout=2)
         card._stop_repeat()
+
+
+def test_emergency_stop_blocks_stream_restart_and_stale_callback():
+    loco = FakeLoco()
+    card = _card(loco=loco)
+    loco.emergency_stop = SimpleNamespace(guard=lambda *args: {"state": "error"})
+    for action in ("start", "resume"):
+        assert card.dispatch(action, {}) == {"state": "error"}
+    card._sub_node = object()
+    card._sink = _sink(card)
+    card._running = True
+    card._submit = lambda *_: pytest.fail("old subscription wrote to new sink")
+    card._on_message(SimpleNamespace(data=json.dumps(_command([0.1] * 6))), object())

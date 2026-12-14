@@ -147,6 +147,9 @@ class BumiDeviceBundle:
                 plugins_cfg["loco"], namespace, executor, high_ctrl)
             self._plugins.append(loco_plugin)
             print("[bundle] LocoPlugin loaded")
+            if plugins_cfg.get("emergency_stop", {}).get("enabled", False):
+                from device import EmergencyStopPlugin
+                self._plugins.append(EmergencyStopPlugin(loco_plugin))
 
         if (plugins_cfg.get("loco_servo", {}).get("enabled", False)
                 and high_ctrl is not None):

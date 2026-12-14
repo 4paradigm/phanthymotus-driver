@@ -1322,19 +1322,21 @@ def test_bundle_exposes_loco_relative_move_card(monkeypatch, tmp_path):
     # 在类定义处会立刻求值并报 TypeError（机器人镜像是 3.10+）。按
     # tests/test_go2_remote_controller.py 的做法以 annotations 标志编译，运行时
     # 行为不变（注解仅延迟为字符串）。
-    exec(compile(main_path.read_text(), str(main_path), 'exec',
+    exec(compile(main_path.read_text(encoding='utf-8'), str(main_path), 'exec',
                  flags=__future__.annotations.compiler_flag),
          main.__dict__)
 
     bundle = main.BumiDeviceBundle(
-        {'plugins': {'loco': {'enabled': True}}},
+        {'plugins': {'loco': {'enabled': True}, 'emergency_stop': {'enabled': True}}},
         'robot', types.SimpleNamespace(add_node=lambda n: None),
         FakeHighCtrl(), media_ctrl=None)
     names = [t['name'] for t in bundle.get_all_tools()]
+    assert 'emergency_stop' in names
+    assert bundle.dispatch('emergency_stop', {'action': 'info'})['latched'] is False
     assert 'loco_relative_move' in names                   # bundle 对外暴露该卡
 
     driver = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / 'driver.yaml').read_text())
+        (Path(__file__).resolve().parents[1] / 'driver.yaml').read_text(encoding='utf-8'))
     assert {'name': 'loco_relative_move', 'type': 'actuator'} in driver['cards']
 
 
@@ -1668,3 +1670,60 @@ def test_preset_action_from_whole_body_walking_returns_to_walking_first(monkeypa
     prepared = plugin._prepare_workmode(2, "wave")
     assert prepared["state"] == "completed" and prepared["workmode"] == 2
     assert [step["command"] for step in prepared["steps"]] == ["WALK"]
+
+
+def _stop_card(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    monkeypatch.setattr(module, "_get_default_cmd", lambda: "default")
+    calls = []
+    ctrl = types.SimpleNamespace(publish_cmd=lambda *args: calls.append(args))
+    loco = module.LocoPlugin({}, "robot", None, ctrl)
+    return module.EmergencyStopPlugin(loco), loco, calls
+
+
+def test_emergency_stop_filters_and_never_replays(monkeypatch):
+    card, loco, calls = _stop_card(monkeypatch)
+    stopped = []
+    loco.attach_servo(types.SimpleNamespace(stop=lambda: stopped.append(True)))
+    token = card.dispatch("engage", {})["stop_id"]
+    assert stopped and loco._move_stop_event.is_set() and loco._rotate_stop_event.is_set()
+    assert card.dispatch("info", {})["physical_stop"] == "unknown"
+    assert loco.dispatch("move", {"_tool_name": "loco"})["state"] == "error"
+    loco.publish_velocity(0.2, 0, 0)
+    loco._publish_cmd(0, 0, 0, "preset")
+    assert calls == [(0, 0, 0, "default", 0)]
+    card.dispatch("stop", {})
+    assert card.dispatch("start", {})["latched"]
+    current = card.dispatch("engage", {})["stop_id"]
+    for key, confirm in [(token, True), (current, "true"), (current, False)]:
+        assert card.dispatch("release", {"stop_id": key, "confirm": confirm})["latched"]
+    assert not card.dispatch("release", {"stop_id": current, "confirm": True})["latched"]
+    assert len(calls) == 2
+    loco.publish_velocity(0.1, 0, 0)
+    assert calls[-1][0] == 0.1
+
+
+def test_emergency_stop_failed_write_stays_locked(monkeypatch):
+    card, loco, _ = _stop_card(monkeypatch)
+
+    def fail(*args):
+        raise OSError()
+
+    loco._high_ctrl.publish_cmd = fail
+    result = card.dispatch("engage", {})
+    assert result["state"] == "error" and not result["zero_sent"]
+    assert card.dispatch("release", dict(stop_id=result["stop_id"], confirm=True))["latched"]
+
+
+def test_emergency_stop_inflight_dispatch(monkeypatch):
+    card, loco, calls = _stop_card(monkeypatch)
+
+    def running(action, args):
+        result = card.dispatch("engage", {})
+        assert card.dispatch("release", dict(stop_id=result["stop_id"], confirm=True))["latched"]
+        loco._move_stop_event.clear()
+        loco.publish_velocity(0, 0, 0.3)
+
+    card.guard(running, "move", {})
+    assert loco._move_stop_event.is_set()
+    assert len(calls) == 1

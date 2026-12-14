@@ -19,6 +19,7 @@ cards:
   - { name: model,             type: resource }
   - { name: loco,              type: actuator }
   - { name: loco_relative_move,       type: actuator }
+  - { name: emergency_stop,    type: actuator }
   - { name: loco_servo,        type: actuator }
   - { name: stand_up_lie_prone, type: actuator }
   - { name: semantic_action,   type: actuator }
