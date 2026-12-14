@@ -989,10 +989,117 @@ class ArmWorkbenchExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.callbacks[0]['result']['at_home'])
         self.assertIsNone(self.adapter.motion.active)
 
+    async def test_non_upper_limb_valid_home_reset_skips_dach_workbench_routing(self):
+        # An unidentified (mode='unknown') 16-joint robot with a valid matching
+        # home.json must keep direct 1-stage reset and never evaluate DACH FK or
+        # send DACH WORKBENCH_INTERMEDIATE_Q.
+        unknown_serial = 'CUSTOM_ARM_001'
+        unknown_reader = RobotReader(settings(serial=unknown_serial))
+        pkt = info(unknown_serial)
+        pkt['data']['sw_version'] = 'TEST_FW'
+        unknown_reader.accept_info(pkt)
+        self.assertEqual(unknown_reader.configuration.get('mode'), 'unknown')
+        unknown_reader.ws = types.SimpleNamespace(closed=False)
+        unknown_home = Path(self.tmp.name) / 'unknown_home.json'
+
+        def write_unknown_home(target_q):
+            pose = {
+                'schema': 'tron2-arms-reset-pose-v1',
+                'scope': 'arms_only',
+                'unit': 'rad',
+                'joint_names': ARM_NAMES,
+                'accid': unknown_serial,
+                'firmware': 'TEST_FW',
+                'target_q': list(target_q),
+                'head_policy': 'unchanged',
+                'gripper_policy': 'unchanged',
+            }
+            unknown_home.write_text(json.dumps(pose))
+            return hashlib.sha256(unknown_home.read_bytes()).hexdigest()
+
+        unknown_adapter = Adapter(
+            lambda *a: None,
+            settings(enabled_cards=['joint_state', 'arm_control'], home_file=str(unknown_home)),
+            reader=unknown_reader,
+            session=self.session,
+        )
+        try:
+            for label, start_q, target_q in (
+                ('ready_to_hanging', list(WORKBENCH_READY_Q), list(DEFAULT_NATURAL_HOME_Q)),
+                ('hanging_to_ready', list(DEFAULT_NATURAL_HOME_Q), list(WORKBENCH_READY_Q)),
+            ):
+                with self.subTest(case=label):
+                    digest = write_unknown_home(target_q)
+                    sent = []
+                    cur = list(start_q) + [0.0, 0.0]
+                    stamp = 200
+
+                    def push_fb(q):
+                        nonlocal stamp
+                        stamp += 1
+                        unknown_reader.joints = joint_state(joints(q=q, dq=[0.0] * 16, timestamp=stamp))
+                        unknown_reader.joints_at = time.monotonic()
+                        unknown_reader.joints_received = time.time()
+                        unknown_reader.info_at = time.monotonic()
+
+                    push_fb(cur)
+
+                    async def fake_send(q, duration):
+                        nonlocal cur
+                        sent.append((list(q), duration))
+                        cur = list(q) + [0.0, 0.0]
+                        return {'status': 'accepted', 'motion_sent': True, 'arrival_verified': False}
+
+                    unknown_reader.send_movej = AsyncMock(side_effect=fake_send)
+                    self.callbacks.clear()
+                    self.callback_event.clear()
+
+                    async def pump_unknown():
+                        while True:
+                            push_fb(cur)
+                            await asyncio.sleep(0.015)
+
+                    pumper = asyncio.create_task(pump_unknown())
+                    try:
+                        with patch('workbench.needs_intermediate_for_reset') as routing_check, \
+                                patch('reset.duration_for_change', return_value=0.1):
+                            admission = await unknown_adapter.execute_tool('arm_control', {'action': 'reset'})
+                            routing_check.assert_not_called()
+                        self.assertFalse(admission['routed_via_intermediate'])
+                        self.assertEqual(admission['stages_total'], 1)
+                        self.assertEqual(admission['pose_sha256'], digest)
+                        await asyncio.wait_for(self.callback_event.wait(), 2.0)
+                        await unknown_adapter.motion.task
+                    finally:
+                        pumper.cancel()
+                        await asyncio.gather(pumper, return_exceptions=True)
+
+                    self.assertEqual(len(sent), 1)
+                    self.assertEqual(sent[0][0], target_q)
+                    self.assertNotEqual(sent[0][0], list(WORKBENCH_INTERMEDIATE_Q))
+                    cb = self.callbacks[0]
+                    self.assertEqual(cb['status'], 'completed')
+                    self.assertTrue(cb['result']['reset_verified'])
+                    self.assertTrue(cb['result']['at_home'])
+                    self.assertFalse(cb['result']['routed_via_intermediate'])
+                    self.assertEqual(cb['result']['pose_sha256'], digest)
+                    self.assertIsNone(unknown_adapter.motion.active)
+        finally:
+            await unknown_adapter.motion.close()
+
     async def test_schema_contract_and_head_timeout_isolation(self):
         tools = {t['name']: t for t in self.adapter.tools()}
         arm = tools['arm_control']['inputSchema']
         self.assertEqual(arm['properties']['action']['enum'], ['move', 'raise_to_workbench', 'reset'])
+        self.assertEqual(arm['properties']['time']['minimum'], 0.1)
+        self.assertEqual(arm['properties']['time']['maximum'], 60)
+        self.assertEqual(arm['properties']['time']['default'], 8.0)
+        self.assertEqual(arm['allOf'], [
+            {
+                'if': {'properties': {'action': {'const': 'raise_to_workbench'}}, 'required': ['action']},
+                'then': {'properties': {'time': {'minimum': 2.0, 'default': 4.0}}},
+            },
+        ])
         self.assertEqual(arm['x-completion'], {'actions': ['move', 'raise_to_workbench', 'reset'], 'timeout': ARM_ACP_TIMEOUT})
         self.assertEqual(ARM_ACP_TIMEOUT, 200)
         self.assertEqual(arm['x-resource'], ['arm_l', 'arm_r'])

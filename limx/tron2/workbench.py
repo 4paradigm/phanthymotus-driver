@@ -155,11 +155,16 @@ def plan_raise_to_workbench(current_q, stage_duration=RAISE_TO_WORKBENCH_DEFAULT
     }
 
 
-def plan_reset_stages(reset_data):
-    """Build a 1-stage or inverse 2-stage workbench-safe MoveJ plan from ResetPose output."""
+def plan_reset_stages(reset_data, *, enable_workbench_routing=True):
+    """Build a 1-stage or workbench-safe 2-stage MoveJ plan from ResetPose output.
+
+    DACH workbench intermediate routing uses tron2_dach.urdf FK and DACH
+    _second_joint; callers must only enable it on an identified DACH
+    (upper_limb) configuration.
+    """
     current_q = reset_data['current_q']
     target_q = list(reset_data['target_q'])
-    routed = needs_intermediate_for_reset(current_q, target_q)
+    routed = enable_workbench_routing and needs_intermediate_for_reset(current_q, target_q)
     stages = []
     if routed:
         inter_q = list(WORKBENCH_INTERMEDIATE_Q)

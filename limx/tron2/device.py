@@ -167,6 +167,12 @@ class Adapter:
                     **metadata_properties(),
                 },
                 'required': ['action'],
+                'allOf': [
+                    {
+                        'if': {'properties': {'action': {'const': 'raise_to_workbench'}}, 'required': ['action']},
+                        'then': {'properties': {'time': {'minimum': 2.0, 'default': 4.0}}},
+                    },
+                ],
                 'x-completion': {'actions': ['move', 'raise_to_workbench', 'reset'], 'timeout': ARM_ACP_TIMEOUT},
                 'x-resource': ['arm_l', 'arm_r'],
                 'x-action-params': {
@@ -446,7 +452,10 @@ class Adapter:
                 return plan_raise_to_workbench(current_q, stage_time)
             if action == 'reset':
                 reset_data = self.reset.call('execute', allow_builtin_fallback=True)
-                return plan_reset_stages(reset_data)
+                return plan_reset_stages(
+                    reset_data,
+                    enable_workbench_routing=self.reader.configuration.get('mode') == 'upper_limb',
+                )
             if action != 'move':
                 raise ValueError('Unsupported actuator action')
             joint = args.get('joint')
