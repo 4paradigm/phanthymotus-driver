@@ -253,10 +253,11 @@ class VmrClient:
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
-               coarse_max_distance=0.3):
+               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None):
         args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout,
                 "approach": bool(approach), "coarse_dock": bool(coarse_dock),
-                "coarse_max_distance": float(coarse_max_distance)}
+                "coarse_max_distance": float(coarse_max_distance),
+                "dock_method": str(dock_method), "dock_opts": dock_opts or {}}
         if dock_type is not None:
             args["dock_type"] = int(dock_type)
         if stop_dist is not None:

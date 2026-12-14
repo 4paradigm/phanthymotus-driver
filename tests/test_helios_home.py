@@ -82,11 +82,13 @@ class FakeClient:
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
-               coarse_max_distance=0.3):
+               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None):
         self.charged = (x, y, theta, dock_type, timeout)
         self.avoidance = (stop_dist, slow_dist, approach)
         self.coarse_dock = coarse_dock
         self.coarse_max_distance = coarse_max_distance
+        self.dock_method = dock_method
+        self.dock_opts = dock_opts
         return self.job
 
     def cancel(self, job_id):
@@ -957,13 +959,17 @@ def test_coarse_dock_stays_off_without_cloud_subscription(home):
     assert calls == []
 
 
-def test_default_config_disables_coarse_dock():
-    """Shipped config must not advertise the disabled coarse-dock feature."""
+def test_default_config_uses_safe_vslot_dock():
+    """Shipped config must use the safe V-slot reverse dock with bounded speeds."""
     import yaml
     from pathlib import Path
     cfg = yaml.safe_load(
         (Path(__file__).parents[1] / "rokae/helios_home/config.yaml").read_text())
-    assert cfg.get("coarse_dock") is False
+    assert cfg.get("dock_method") == "vslot"
+    assert cfg.get("coarse_dock") is True
+    # Safety bounds must be present and slow.
+    assert 0 < cfg.get("vslot_slow_speed_mps", 0) < cfg.get("vslot_fast_speed_mps", 0) <= 0.3
+    assert 0 < cfg.get("vslot_max_distance_m", 0) <= 1.0
 
 
 def test_point_cloud_callback_is_bounded(home):
@@ -1032,6 +1038,116 @@ def test_reverse_align_respects_near_expired_budget():
         max_duration=20.0, tick=0.01))
     assert result["duration_s"] < 0.5
     assert len(worker.nav.commands) <= 6
+
+
+def test_vslot_dock_slows_down_and_stops_on_arrival():
+    """V-slot dock: two speed tiers, stop on live signal, confirm zero speed."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class L:
+        def __init__(self):
+            self.x = 0.0
+            self.y = 0.0
+
+    class Twist:
+        def __init__(self):
+            self.linear = L()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+            self.zeros = 0
+            self.closed = False
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            self.closed = True
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            if twist.linear.x == 0.0:
+                self.zeros += 1
+            else:
+                self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    # Stop on arrival after a few ticks.
+    state = {"n": 0}
+
+    def on_dock():
+        state["n"] += 1
+        return state["n"] >= 4
+
+    worker._on_dock = on_dock
+    worker._charging_now = lambda: False
+    job = {"cancel": threading.Event()}
+
+    result = asyncio.run(worker._vslot_dock(
+        job, 5.0, max_distance=0.6, fast_speed=0.15, slow_speed=0.05,
+        slow_when_remaining=0.2, tick=0.01))
+    assert result["reason"] == "on_dock"
+    assert worker.nav.commands  # issued reverse commands
+    assert all(s < 0 for s in worker.nav.commands)  # all negative (reverse)
+    assert worker.nav.zeros >= 1  # zero speed confirmed
+    assert worker.nav.closed  # control released
+
+
+def test_vslot_dock_never_exceeds_cap():
+    """Even with no stop signal, reverse distance never exceeds the cap."""
+    from rokae.helios_home.vmr_worker import Worker
+
+    class L:
+        def __init__(self):
+            self.x = 0.0
+            self.y = 0.0
+
+    class Twist:
+        def __init__(self):
+            self.linear = L()
+            self.angular = type("A", (), {"z": 0.0})()
+
+    class Nav:
+        def __init__(self):
+            self.commands = []
+
+        def has_nav_dev(self):
+            return True
+
+        def async_set_third_speed_ctrl(self):
+            return True
+
+        def async_close_third_speed_ctrl(self):
+            return True
+
+        def Twist(self):
+            return Twist()
+
+        def async_send_third_expected_speed(self, twist):
+            self.commands.append(twist.linear.x)
+            return True
+
+    worker = object.__new__(Worker)
+    worker.nav = Nav()
+    worker._on_dock = lambda: False
+    worker._charging_now = lambda: False
+    job = {"cancel": threading.Event()}
+
+    result = asyncio.run(worker._vslot_dock(
+        job, 5.0, max_distance=0.1, fast_speed=0.3, slow_speed=0.05,
+        slow_when_remaining=0.2, tick=0.01))
+    assert result["reason"] == "cap_reached"
+    assert result["distance_m"] <= 0.11  # hard bounded, no runaway
 
 
 def test_reverse_align_fails_when_zero_speed_unconfirmed():

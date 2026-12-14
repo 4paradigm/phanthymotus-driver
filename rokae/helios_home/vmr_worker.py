@@ -372,15 +372,20 @@ class Worker:
         timeout = float(args.get("timeout", 900))
         approach = bool(args.get("approach", True))
         coarse_dock = bool(args.get("coarse_dock", True))
+        dock_method = str(args.get("dock_method", "vslot"))
+        dock_opts = args.get("dock_opts") or {}
+        if not isinstance(dock_opts, dict):
+            dock_opts = {}
         with self.jobs_lock:
             self.jobs[job_id] = {"handle": None, "loop": None,
                                  "cancel": threading.Event(),
                                  "done": threading.Event()}
         threading.Thread(target=self._run_charge,
                          args=(job_id, pose, timeout, approach, avoidance, coarse_dock,
-                               coarse_max_distance),
+                               coarse_max_distance, dock_method, dock_opts),
                          name="helios-home-charge", daemon=True).start()
-        return {"job_id": job_id, "accepted": True, "avoidance": avoidance}
+        return {"job_id": job_id, "accepted": True, "avoidance": avoidance,
+                "dock_method": dock_method}
 
     async def _navigate_async(self, job, pose, timeout):
         """Explicit free-space leg: auto-plan a path that avoids obstacles."""
@@ -513,8 +518,113 @@ class Worker:
         except Exception:
             return False
 
+    async def _vslot_dock(self, job, timeout, max_distance=0.6,
+                          fast_speed=0.15, slow_speed=0.05,
+                          slow_when_remaining=0.2, tick=0.05):
+        """Low-speed reverse into the V-block dock, decided frame-by-frame.
+
+        Safety design (no hard reverse into the post):
+          - Third-party speed control at >20 Hz; chassis obstacle stopping stays
+            active.  Speed is a *command*, re-evaluated every tick, not a fixed
+            move that runs to completion.
+          - Dual stop signals read live each tick: charge-arrive (`_on_dock`)
+            and charging current.  Either one stops the reverse immediately.
+          - Distance is a SAFETY CAP only (default 0.6 m), never the target:
+            the base stops on the live signal well before it.  The cap is
+            pre-checked before each command so not even one tick overshoots.
+          - Two speed tiers: fast while far, slow for the last stretch, then
+            zero the instant a stop signal appears.
+          - On exit, zero speed is commanded and CONFIRMED before releasing SDK
+            control, so the base cannot keep the last reverse velocity after
+            control is handed back.  Cancel is checked every tick.
+
+        Returns a dict describing how far it went and why it stopped.
+        """
+        nav = self.nav
+        if nav is None or not getattr(nav, "has_nav_dev", lambda: True)():
+            return {"state": "skipped", "reason": "nav device unavailable"}
+        bound = _task_error(nav.async_set_third_speed_ctrl(), "VMR speed-control bind")
+        if bound:
+            return {"state": "skipped", "reason": bound}
+
+        started = time.monotonic()
+        last = started
+        travelled = 0.0
+        reason = "cap_reached"
+        stop_confirmed = False
+        release_confirmed = False
+
+        # Safety cap must exceed nothing weird, and speed tiers must be sane.
+        max_distance = max(0.05, min(float(max_distance), 1.0))
+        fast_speed = abs(float(fast_speed))
+        slow_speed = abs(float(slow_speed))
+        try:
+            while time.monotonic() - started < max(0.1, float(timeout)):
+                if job["cancel"].is_set():
+                    reason = "cancelled"
+                    break
+                # Live stop signals first: arrival or charging current.
+                if self._on_dock() or self._charging_now():
+                    reason = "on_dock"
+                    break
+                now = time.monotonic()
+                elapsed = max(0.0, now - last)
+                last = now
+                travelled += fast_speed * elapsed  # conservative (over-)estimate
+                remaining = max_distance - travelled
+                if remaining <= 0:
+                    reason = "cap_reached"
+                    break
+                # Speed tier: fast far away, slow for the final stretch.  Never
+                # command more than the remaining distance allows this tick.
+                speed = slow_speed if remaining <= slow_when_remaining else fast_speed
+                step = min(speed, remaining / max(tick, 0.01))
+                twist = nav.Twist()
+                twist.linear.x = -step
+                twist.linear.y = 0.0
+                twist.angular.z = 0.0  # straight reverse; V-block does the centring
+                if _task_error(nav.async_send_third_expected_speed(twist),
+                               "VMR speed command"):
+                    reason = "speed_command_rejected"
+                    break
+                await asyncio.sleep(tick)
+        finally:
+            # CRITICAL: command + CONFIRM zero before releasing SDK control.
+            try:
+                zero = nav.Twist()
+                for _ in range(3):
+                    if not _task_error(nav.async_send_third_expected_speed(zero),
+                                       "VMR zero-speed"):
+                        stop_confirmed = True
+                        break
+                    await asyncio.sleep(0.05)
+            except Exception:
+                stop_confirmed = False
+            try:
+                closed = nav.async_close_third_speed_ctrl()
+                release_confirmed = not _task_error(closed, "VMR release speed ctrl")
+            except Exception:
+                release_confirmed = False
+        if not (stop_confirmed and release_confirmed):
+            raise RuntimeError(
+                "VMR V-slot reverse stop not confirmed "
+                f"(zero={stop_confirmed}, release={release_confirmed})")
+        return {"state": "completed", "distance_m": round(travelled, 3),
+                "reason": reason, "duration_s": round(time.monotonic() - started, 2)}
+
+    def _charging_now(self):
+        """True when chassis telemetry already reports charging current."""
+        charger = getattr(self, "charger", None)
+        if charger is None:
+            return False
+        try:
+            return bool(charger.snapshot().get("charging"))
+        except Exception:
+            return False
+
     async def _charge_async(self, job_id, pose, timeout, approach=True,
-                            avoidance=None, coarse_dock=True, coarse_max_distance=0.3):
+                            avoidance=None, coarse_dock=True, coarse_max_distance=0.3,
+                            dock_method="vslot", dock_opts=None):
         with self.jobs_lock:
             job = self.jobs.get(job_id)
         if job is None:
@@ -530,11 +640,25 @@ class Worker:
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()
-            has_cloud = (self.point_cloud is not None
-                         and (self.sensors.get("point_cloud") or {}).get("points", 0) > 0)
-            if coarse_dock and has_cloud and coarse_budget > 0:
-                coarse = await self._reverse_align(
-                    job, coarse_budget, max_distance=coarse_max_distance)
+            opts = dock_opts or {}
+            if coarse_dock and coarse_budget > 0:
+                if dock_method == "vslot":
+                    # V-block mechanical guide: slow straight reverse, stop on
+                    # live arrival/current signal.  No point-cloud subscription
+                    # needed, so the worker RPC thread stays responsive.
+                    coarse = await self._vslot_dock(
+                        job, coarse_budget,
+                        max_distance=opts.get("max_distance", 0.6),
+                        fast_speed=opts.get("fast_speed", 0.15),
+                        slow_speed=opts.get("slow_speed", 0.05),
+                        slow_when_remaining=opts.get("slow_when_remaining", 0.2))
+                else:
+                    # Legacy point-cloud corridor alignment (kept for opt-in).
+                    has_cloud = (self.point_cloud is not None
+                                 and (self.sensors.get("point_cloud") or {}).get("points", 0) > 0)
+                    if has_cloud:
+                        coarse = await self._reverse_align(
+                            job, coarse_budget, max_distance=coarse_max_distance)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
         remaining = deadline - time.monotonic()
@@ -575,11 +699,13 @@ class Worker:
         return result
 
     def _run_charge(self, job_id, pose, timeout, approach=True, avoidance=None,
-                    coarse_dock=True, coarse_max_distance=0.3):
+                    coarse_dock=True, coarse_max_distance=0.3,
+                    dock_method="vslot", dock_opts=None):
         try:
             result = asyncio.run(self._charge_async(job_id, pose, timeout,
                                                     approach, avoidance, coarse_dock,
-                                                    coarse_max_distance))
+                                                    coarse_max_distance, dock_method,
+                                                    dock_opts))
             self._emit({"event": "charge_done", "job_id": job_id,
                         "ok": True, "result": _jsonable(result)})
         except Exception as exc:

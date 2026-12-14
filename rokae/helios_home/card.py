@@ -64,6 +64,14 @@ class HomeCard:
         self.approach_first = bool(config.get("navigate_approach", True))
         self.coarse_dock = bool(config.get("coarse_dock", True))
         self.coarse_max_distance = float(config.get("coarse_max_distance_m", 0.3))
+        self.dock_method = str(config.get("dock_method", "vslot"))
+        # V-slot reverse: safety-capped, frame-by-frame, stop on live signal.
+        self.dock_opts = {
+            "max_distance": float(config.get("vslot_max_distance_m", 0.6)),
+            "fast_speed": float(config.get("vslot_fast_speed_mps", 0.15)),
+            "slow_speed": float(config.get("vslot_slow_speed_mps", 0.05)),
+            "slow_when_remaining": float(config.get("vslot_slow_when_remaining_m", 0.2)),
+        }
         self._lock = threading.RLock()
         self._pool = None
         self._job = None
@@ -404,6 +412,7 @@ class HomeCard:
                 stop_dist=self.stop_dist, slow_dist=self.slow_dist,
                 approach=self.approach_first, coarse_dock=self.coarse_dock,
                 coarse_max_distance=self.coarse_max_distance,
+                dock_method=self.dock_method, dock_opts=self.dock_opts,
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id
