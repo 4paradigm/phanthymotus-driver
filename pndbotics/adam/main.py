@@ -239,11 +239,12 @@ def main():
     cfg           = _load_config()
     jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
     jog_mode = None
-    need_jog_lowstate = False
+    need_jog_lowstate = shared_jog = False
     if jog_cfg.get("enabled", False):
-        from arm_jog import REAL_CONTROL, REAL_READ_ONLY, configured_jog_mode
+        from arm_jog import REAL_CONTROL, REAL_READ_ONLY, configured_jog_mode, uses_arm_control
         jog_mode = configured_jog_mode(cfg)
-        need_jog_lowstate = jog_mode in (REAL_READ_ONLY, REAL_CONTROL)
+        shared_jog = uses_arm_control(jog_mode, jog_cfg)
+        need_jog_lowstate = jog_mode in (REAL_READ_ONLY, REAL_CONTROL) and not shared_jog
 
     # Adam exposes its low-state DDS bus on the robot-facing Ethernet NIC.
     # Prefer an explicit CLI override, then deployment environment and config,
@@ -286,7 +287,7 @@ def main():
     dds_arm_lowstate_sub = None
     dds_handstate_sub = None
     dds_hand_pub = None
-    dds_lowcmd_pub = None
+    dds_lowcmd_pub = arm_writer_factory = None
     plugins_cfg = cfg.get("plugins", {})
     need_lowstate = plugins_cfg.get("state", {}).get("enabled", True)
     need_arm = plugins_cfg.get("arm", {}).get("enabled", True)
@@ -325,17 +326,18 @@ def main():
                 "rt/lowstate jog read-only reader",
                 lambda: ChannelSubscriber("rt/lowstate", LowState_),
             )
-        # Separate reader: DDS readers consume samples independently, and the
-        # arm controller must retain its own startup state for full-body hold.
-        if need_arm:
+        # The shared controller is the only consumer of this reader and the
+        # only owner of LowCmd. In a jog-only deployment initialization is lazy.
+        if need_arm or shared_jog:
             dds_arm_lowstate_sub = _init_channel(
                 "rt/lowstate arm reader",
                 lambda: ChannelSubscriber("rt/lowstate", LowState_),
             )
-            dds_lowcmd_pub = _init_channel(
-                "rt/lowcmd writer",
-                lambda: ChannelPublisher("rt/lowcmd", LowCmd_),
-            )
+            def arm_writer_factory():
+                return _init_channel("rt/lowcmd writer", lambda: ChannelPublisher("rt/lowcmd", LowCmd_))
+
+            if need_arm:
+                dds_lowcmd_pub = arm_writer_factory()
         if need_handstate:
             dds_handstate_sub = _init_channel(
                 "rt/handstate reader",
@@ -353,7 +355,7 @@ def main():
     grpc_client = None
     need_rl = any(plugins_cfg.get(name, {}).get("enabled", name == "loco")
                   for name in ("loco", "motion", "tracking_motion"))
-    if not need_jog_lowstate or need_rl:
+    if not (need_jog_lowstate or shared_jog) or need_rl:
         grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
         loco_cfg = cfg.get("plugins", {}).get("loco", {})
         grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()
@@ -397,6 +399,7 @@ def main():
                                dds_handstate_sub=dds_handstate_sub,
                                dds_hand_pub=dds_hand_pub,
                                dds_lowcmd_pub=dds_lowcmd_pub,
+                               arm_writer_factory=arm_writer_factory if not need_arm else None,
                                ros2_enabled=ros2_enabled,
                                dds_jog_lowstate_sub=dds_jog_lowstate_sub)
     _bundle.start_all()
@@ -438,7 +441,6 @@ def main():
             ("rt/lowstate reader", dds_lowstate_sub),
             ("rt/lowstate jog read-only reader", dds_jog_lowstate_sub),
             ("rt/lowstate arm reader", dds_arm_lowstate_sub),
-            ("rt/lowcmd writer", dds_lowcmd_pub),
             ("rt/handcmd writer", dds_hand_pub),
         ):
             if channel is not None:

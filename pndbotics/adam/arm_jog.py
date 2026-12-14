@@ -15,8 +15,8 @@ from arm_jog_feedback import (
     complete_positions, finite_number as _finite, uint32_advanced,
 )
 from arm_jog_motion import arm_indices
-from arm_jog_real import RealJogSession, VendorJogBackend
-from arm_jog_sdk import OfficialArmJogBackend
+from arm_jog_real import RealJogSession
+from arm_jog_sdk import JogSitePolicy
 
 
 CARD = "adam-keyboard-teleop"
@@ -53,6 +53,11 @@ def validate_jog_mode(config, *, variant="pro"):
     return mode
 
 
+def uses_arm_control(mode, jog):
+    return (mode == REAL_CONTROL and jog.get("enable_real_motion") is True
+            and jog.get("official_sdk") is not None)
+
+
 def configured_jog_mode(config):
     """Validate the workbench profile before any transport is started."""
     plugins = config.get("plugins", {})
@@ -65,6 +70,10 @@ def configured_jog_mode(config):
     if mode == REAL_CONTROL or jog.get("mode") == REAL_READ_ONLY:
         motion_defaults = {"arm": True, "hand": True, "loco": True,
                            "motion": False, "tracking_motion": False}
+        if uses_arm_control(mode, jog):
+            # arm/waist/head share the same lock and writer. Other controllers
+            # still cannot run alongside an authorized jog session.
+            del motion_defaults["arm"]
         enabled = [name for name, default in motion_defaults.items()
                    if plugins.get(name, {}).get("enabled", default)]
         if enabled:
@@ -172,8 +181,9 @@ class ArmJogPlugin:
     PREFIX = CARD
 
     def __init__(self, config, joint_order, arm_controls, *, mock=None, lowstate_subscriber=None,
-                 variant="pro", clock=time.monotonic, vendor_backend: VendorJogBackend | None = None):
+                 variant="pro", clock=time.monotonic, arm_control=None):
         self._mode = validate_jog_mode(config, variant=variant)
+        self._control = arm_control if uses_arm_control(self._mode, config) else None
         self._real = None
         self._real_blocker = None
         if self._mode == REAL_CONTROL:
@@ -184,26 +194,25 @@ class ArmJogPlugin:
             arm_controls = {"right_elbow": elbow}
             if not config.get("enable_real_motion", False):
                 self._real_blocker = "motion_disabled"
+            elif self._control is None:
+                self._real_blocker = "vendor_adapter_unavailable"
             else:
-                sdk_config = config.get("official_sdk")
-                if vendor_backend is None and sdk_config is not None:
-                    vendor_backend = OfficialArmJogBackend(sdk_config, joint_order, clock=clock)
-                if vendor_backend is None:
-                    self._real_blocker = "vendor_adapter_unavailable"
+                site = JogSitePolicy(config["official_sdk"], joint_order)
+                policy = site.motion_policy
+                if not policy.arrival_position_rad < math.radians(1) <= policy.max_step_rad:
+                    self._real_blocker = "one_degree_unsupported"
                 else:
-                    policy = vendor_backend.motion_policy
-                    # An unchanged elbow must not qualify as arrival for a 1° step.
-                    if not policy.arrival_position_rad < math.radians(1) <= policy.max_step_rad:
-                        self._real_blocker = "one_degree_unsupported"
-                    else:
-                        self._real = RealJogSession(joint_order, vendor_backend, clock=clock)
+                    self._real = RealJogSession(self._control, site)
         self._joints = {
             key: (label, joint_order.index(name), math.radians(lo), math.radians(hi))
             for key, (label, name, lo, hi) in arm_controls.items()
         }
         self._actuator: JogActuator | None = None
-        self._feedback_source: FeedbackSource
-        if self._mode != DRY_RUN:
+        self._feedback_source: FeedbackSource | None
+        if self._control:
+            # The arm reader and writer own the real session's entire data path.
+            self._feedback_source = None
+        elif self._mode != DRY_RUN:
             self._feedback_source = LowStateFeedback(lowstate_subscriber, clock=clock)
         else:
             if mock is None:
@@ -212,8 +221,8 @@ class ArmJogPlugin:
                     middle[index] = (lo + hi) / 2
                 mock = MockJogDDS(middle)
             self._feedback_source = self._actuator = mock
-        self._clock = clock
-        self._lock = threading.Lock()
+        self._clock = self._control._clock if self._control else clock
+        self._lock = self._control._lock if self._control else threading.Lock()
         self._lifecycle = threading.Lock()
         self._shutdown = threading.Event()
         self._thread = None
@@ -266,12 +275,20 @@ class ArmJogPlugin:
                 "required": ["action"],
                 "additionalProperties": False,
                 "x-action-params": {key: params[key] for key in (*actions, "start")},
+                **({"x-resource": ["adam_upper_body"]} if self._control else {}),
                 "x-workbench": {"protocol": PROTOCOL, "entry": "open", "title": TITLE,
                                 "actions": list(actions)},
             },
         }
 
     def start(self):
+        if self._control:
+            error = self._control.start()
+            if error:
+                return error
+            with self._lock:
+                self._enabled = True
+            return {"state": "ready"}
         with self._lifecycle, self._lock:
             if not self._enabled:
                 if self._mode == DRY_RUN:
@@ -296,22 +313,14 @@ class ArmJogPlugin:
                     self._state = "IDLE"
                 if self._real is not None:
                     self._real.stop("driver_stopped")
-                    backend = self._real.backend
-                    if isinstance(backend, OfficialArmJogBackend) and not backend.shutdown():
-                        self._real.motion.mark_release_timeout()
             self._shutdown.set()
             if self._thread is not None:
                 self._thread.join()
                 self._thread = None
 
     def _run(self):
-        period = self._real.period_s if self._real is not None else PERIOD_S
-        wait = period
-        while not self._shutdown.wait(wait):
-            started = self._clock()
+        while not self._shutdown.wait(PERIOD_S):
             self.tick()
-            if self._real is not None:
-                wait = max(0.0, period - (self._clock() - started))
 
     def _release(self):
         if self._owner is not None:
@@ -343,6 +352,8 @@ class ArmJogPlugin:
         return None
 
     def tick(self):
+        if self._control:
+            return
         if self._mode != DRY_RUN:
             self._read_lowstate()
             return
@@ -368,10 +379,7 @@ class ArmJogPlugin:
 
     def _read_lowstate(self):
         with self._lock:
-            polling_release = self._real is not None and self._real.motion.release_pending
-            if not self._enabled and not polling_release:
-                if self._real is not None:
-                    self._real.tick(None)
+            if not self._enabled:
                 return
             epoch = self._read_epoch
         # An SDK read must not block MCP info or lifecycle stop.
@@ -382,8 +390,7 @@ class ArmJogPlugin:
             sample = None
             error = str(exc)
         with self._lock:
-            polling_release = self._real is not None and self._real.motion.release_pending
-            if epoch != self._read_epoch or (not self._enabled and not polling_release):
+            if epoch != self._read_epoch or not self._enabled:
                 return
             if error:
                 self._real_feedback_error = error
@@ -392,8 +399,6 @@ class ArmJogPlugin:
             if sample is not None and (previous is None or uint32_advanced(sample.sequence, previous.sequence)):
                 self._feedback = sample
                 self._real_feedback_error = None
-            if self._real is not None:
-                self._real.tick(self._feedback, self._native_feedback_problem(self._clock(), polling_release))
 
     def _check_session(self, now):
         if self._owner is None:
@@ -442,21 +447,22 @@ class ArmJogPlugin:
         move.command = command
         move.feedback_sequence = sample.sequence
 
-    def _native_feedback_problem(self, now, polling_release=False):
-        if not self._enabled and not polling_release:
+    def _native_feedback_problem(self, now):
+        if not self._enabled:
             return "feedback_stopped"
+        if self._control:
+            return self._real.feedback_problem(now) if self._real else self._control._feedback_problem(now)
         if self._real_feedback_error:
             return self._real_feedback_error
         sample = self._feedback
         if sample is None:
             return "feedback_missing"
-        max_age = self._real.motion.policy.feedback_age_s if self._real else FEEDBACK_MAX_AGE_S
-        if not 0 <= now - sample.received_at <= max_age:
+        if not 0 <= now - sample.received_at <= FEEDBACK_MAX_AGE_S:
             return "feedback_stale"
         return None
 
     def _status(self, now):
-        sample = self._feedback
+        sample = self._control._sample if self._control else self._feedback
         native = self._mode != DRY_RUN
         is_complete = sample is not None and complete_positions(sample.q)
         problem = self._native_feedback_problem(now) if native else self._feedback_problem(sample, now)
@@ -516,34 +522,35 @@ class ArmJogPlugin:
         if self._real is None:
             return
         readiness.update(motion_policy="validated", missing_parameters=[], incomplete_joint_limits=[])
-        motion = self._real.motion
+        session, arm = self._real, self._control
+        authorized = session.authorized
+        busy = arm._active or arm._streaming or arm._writing or arm._jog is not None
+        blocked = (busy and not session.owns) or arm._stop_event.is_set() or bool(arm._last_error)
+        readiness.update(site_authorized=authorized, sdk_publisher_initialized=(
+            arm._publisher is not None and not arm._writer_suspended))
         status.update(
-            control_state=motion.state, busy=motion.owner is not None,
-            state={"FAULT": "error", "STOPPING": "stopping"}.get(motion.state, status["state"]),
-            fault_code=motion.fault or motion.release_error, release_error=motion.release_error,
-            control_authority="release_pending" if motion.release_pending else
-                              "released" if motion.released else "session_active" if motion.owner else "unverified",
-            command_generated=motion.command_generated, measured_arrival=motion.measured_arrival,
-            holding=motion.state == "HOLDING", control_released=motion.released,
-            initial_hold_pending=motion.state == "READY" and motion.initial_hold_pending,
-            step_range_deg=[0, math.degrees(motion.policy.max_step_rad)],
-            renew_after_ms=self._real.backend.lease_s * 1000 / 3,
+            control_state=session.state, busy=busy,
+            state={"FAULT": "error", "STOPPING": "stopping"}.get(session.state, status["state"]),
+            fault_code=session.fault or session.release_error, release_error=session.release_error,
+            control_authority="released" if session.released else "session_active" if session.session_id else
+                              "release_pending" if session.owns else "unverified",
+            command_generated=session.state in ("MOVING", "HOLDING") and arm._final_written_at is not None,
+            measured_arrival=session.state == "HOLDING" and arm._settled_locked(self._clock()),
+            holding=session.state == "HOLDING", control_released=session.released,
+            initial_hold_pending=session.initial_hold_pending,
+            step_range_deg=[0, math.degrees(session.policy.max_step_rad)],
+            renew_after_ms=session.site.lease_s * 1000 / 3,
+            motion_available=authorized and not blocked,
+            motion_blocker="site_authorization_pending" if not authorized else "resource_busy" if blocked else None,
+            approval_instance=session.site.approval_instance, handoff_state=session.handoff_state,
+            release_confirmation_source="site_operator",
         )
-        if isinstance(self._real.backend, OfficialArmJogBackend):
-            backend = self._real.backend
-            authorized = backend.authorized
-            readiness.update(site_authorized=authorized, sdk_publisher_initialized=backend.publisher_initialized)
-            status.update(
-                motion_available=authorized,
-                motion_blocker=None if authorized else "site_authorization_pending",
-                approval_instance=backend.approval_instance, handoff_state=backend.handoff_state,
-                release_confirmation_source="site_operator",
-            )
         elbow = status["joints"]["right_elbow"]
-        bounds = motion.policy.limits_rad[elbow["index"]]
-        elbow["limits_deg"] = [math.degrees(bound) for bound in bounds]
-        if motion.plan and motion.owner and not motion.release_pending:
-            elbow["target_deg"] = math.degrees(motion.plan.target)
+        lo, hi = session.policy.limits_rad[session.index]
+        _, _, lower, upper = self._joints["right_elbow"]
+        elbow["limits_deg"] = [math.degrees(max(lower, lo)), math.degrees(min(upper, hi))]
+        if session.state in ("MOVING", "HOLDING"):
+            elbow["target_deg"] = math.degrees(arm._target_q[session.index])
 
     @staticmethod
     def _reject(code):
@@ -612,17 +619,16 @@ class ArmJogPlugin:
             return self._status(now)
         if self._real is None:
             return self._reject(self._real_blocker)
-        if (action == "prepare" and isinstance(self._real.backend, OfficialArmJogBackend)
-                and not self._real.backend.authorized):
-            return self._reject("site_authorization_pending")
         if not self._enabled and action != "stop":
             return self._reject("feedback_stopped")
-        error = self._real.dispatch(action, args, self._feedback, self._native_feedback_problem(now))
+        error = self._real.dispatch(action, args)
         if error:
             return self._reject(error)
         status = self._status(self._clock())
         if action == "prepare":
             status["session_id"] = self._real.session_id
+        if action == "jog":
+            status["write_confirmed"] = True
         return status
 
     def _prepare(self, now):

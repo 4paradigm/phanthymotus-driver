@@ -2,13 +2,14 @@
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
-const {test} = require('node:test');
+const test = require.main === module ? require('node:test').test : () => {};
 const vm = require('node:vm');
 const html = readFileSync(join(__dirname, 'arm_jog_workbench.html'), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture() {
+module.exports = {fixture};
+function fixture(source = script) {
   const elements = new Map();
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     elements.set(id, {addEventListener(type, callback) { this[type] = callback; }});
@@ -20,7 +21,7 @@ function fixture() {
     getElementById: get, hidden: false,
     addEventListener(type, callback) { events[type] = callback; },
   };
-  vm.runInNewContext(script, {
+  vm.runInNewContext(source, {
     document, parent, window: {addEventListener(type, callback) { events[type] = callback; }},
     performance: {now: () => now},
     setInterval(callback) { poll = callback; },

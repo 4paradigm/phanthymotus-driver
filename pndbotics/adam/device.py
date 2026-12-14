@@ -1523,12 +1523,17 @@ class ArmControlPlugin:
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  grpc_client=None, dds_lowcmd_pub=None,
-                 dds_arm_lowstate_sub=None, variant="pro", **kwargs):
+                 dds_arm_lowstate_sub=None, variant="pro", *, writer_factory=None, **kwargs):
         if str(variant).lower() != "pro":
             raise ValueError(
                 "arm_control currently supports only Adam Pro's 31-DOF lowcmd layout")
         self._namespace = namespace
         self._publisher = dds_lowcmd_pub
+        self._writer_factory = writer_factory
+        self._writer_suspended = False
+        self._jog = None
+        self._stable_samples = 0
+        self._clock = lambda: time.monotonic()
         self._reader = LowStateFeedback(dds_arm_lowstate_sub) if dds_arm_lowstate_sub is not None else None
         self._reader_thread = None
         self._sample = None
@@ -1562,7 +1567,7 @@ class ArmControlPlugin:
         self._seg_current = [0.0] * self._DOF
         self._seg_start = {}
         self._seg_span = self._DEFAULT_TRANSITION_SECONDS
-        self._seg_started_at = time.monotonic()
+        self._seg_started_at = self._clock()
 
     @staticmethod
     def _joint_index(joint_name: str) -> int:
@@ -1604,6 +1609,85 @@ class ArmControlPlugin:
                 -value if axis in cls._MIRROR_NEGATED_AXES else value)
         return mirrored
 
+    def ensure_arm_writer(self):
+        """Use the bundle's single LowCmd channel. Called with the arm lock."""
+        if self._publisher is None and self._writer_factory is not None:
+            self._publisher = self._writer_factory()
+        if self._publisher is None:
+            return False
+        if self._writer_suspended:
+            self._publisher.Init()
+            self._writer_suspended = False
+        return True
+
+    def suspend_arm_writer(self):
+        if self._publisher is not None and not self._writer_suspended:
+            try:
+                self._publisher.Close()
+            except Exception:
+                return False
+            self._writer_suspended = True
+        return True
+
+    def begin_elbow_jog(self, session):
+        """Take one fresh full-body hold snapshot under the shared arm lock."""
+        self._jog = session
+        self._hold_q = list(session.snapshot)
+        self._seg_current = self._hold_q.copy()
+        self._target_q.clear()
+        self._stage_targets({"elbow_Right": self._hold_q[session.index]})
+
+    def end_elbow_jog(self, session):
+        if self._jog is not session:
+            return
+        self._jog = self._release_started_at = self._final_written_at = None
+        self._active = self._streaming = self._has_output = False
+        self._target_q.clear()
+        self._seg_start.clear()
+        # A later ordinary arm command must first capture a new reference.
+        self._state_ready.clear()
+        self._feedback_error = "feedback_missing"
+
+    def jog_relative(self, session, delta_deg):
+        """Resolve and stage one relative step atomically with LowState updates."""
+        from arm_jog_motion import plan_jog
+        if (self._jog is not session or not session.session_id
+                or type(delta_deg) not in (int, float) or delta_deg not in (-1, 1)):
+            return "invalid_session"
+        if self._writing:
+            return "resource_busy"
+        index = session.index
+        lo, hi = session.policy.limits_rad[index]
+        _, joint, lower, upper = ARM_JOINT_CONTROLS["right_elbow"]
+        try:
+            plan = plan_jog(index, math.radians(delta_deg), self._sample.q,
+                            max(lo, math.radians(lower)), min(hi, math.radians(upper)),
+                            session.policy.max_step_rad)
+        except ValueError as exc:
+            return str(exc)
+        speed = min(self._MAX_VELOCITY_RAD_S, session.policy.command_speed_rad_s)
+        self._stage_targets({joint: plan.target}, velocity_limit=speed)
+        session.state = "MOVING"
+        session.motion_deadline = self._clock() + session.policy.motion_timeout_s
+        error = self._await_segment_write()
+        if error:
+            if session.session_id is not None:
+                session.stop("write_failed")
+            return session.fault or "invalid_session"
+        return None
+
+    def _settled_locked(self, now):
+        if (not self._active or not self._target_q or self._last_error or self._release_started_at is not None
+                or self._stable_since is None or self._feedback_problem(now)):
+            return False
+        span = self._sample.received_at - self._stable_since
+        if self._jog:
+            policy = self._jog.policy
+            if (self._jog.state not in ("MOVING", "HOLDING") or self._jog.feedback_problem(now) or self._stable_samples < policy.arrival_samples
+                    or span < policy.arrival_time_s):
+                return False
+        return span >= 1.0 / self._rate_hz
+
     def _feedback_problem(self, now):
         if self._feedback_error:
             return self._feedback_error
@@ -1614,11 +1698,13 @@ class ArmControlPlugin:
     def _read_feedback(self):
         # The SDK can wait for data. Never read on the periodic LowCmd thread.
         try:
-            sample = self._reader.sample(time.monotonic(), 0.0)
+            sample = self._reader.sample(self._clock(), 0.0)
         except FeedbackReadError as exc:
             with self._lock:
                 self._feedback_error = str(exc)
                 self._stable_since = None
+                if self._jog:
+                    self._jog.stop(self._feedback_error)
             return
         if sample is None:
             return
@@ -1628,7 +1714,8 @@ class ArmControlPlugin:
             previous = self._sample
             if previous and not uint32_advanced(sample.sequence, previous.sequence):
                 return
-            if self._feedback_problem(sample.received_at):
+            if (self._feedback_problem(sample.received_at)
+                    or (self._jog and self._jog.feedback_problem(sample.received_at))):
                 self._stable_since = None
             self._sample = sample
             self._feedback_error = None
@@ -1640,15 +1727,31 @@ class ArmControlPlugin:
                 self._state_ready.set()
             # Only independent observations after the final successful target
             # write count. Check every target, including shared waist/head axes.
+            position, speed = self._POSITION_TOLERANCE, self._SETTLE_SPEED_RAD_S
+            if self._jog:
+                if self._jog.session_id:
+                    problem = self._jog._check_pose(self._clock())
+                    if problem:
+                        self._jog.stop(problem)
+                        return
+                position = min(position, self._jog.policy.arrival_position_rad)
+                speed = min(speed, self._jog.policy.arrival_speed_rad_s)
             if (self._final_written_at is None or sample.received_at <= self._final_written_at
                     or not self._active or self._release_started_at is not None or self._last_error
                     or not self._target_q or any(
-                        abs(sample.q[i] - target) >= self._POSITION_TOLERANCE
-                        or abs(sample.dq[i]) >= self._SETTLE_SPEED_RAD_S
+                        abs(sample.q[i] - target) >= position
+                        or abs(sample.dq[i]) >= speed
                         for i, target in self._target_q.items())):
                 self._stable_since = None
-            elif self._stable_since is None:
-                self._stable_since = sample.received_at
+            else:
+                if self._stable_since is None:
+                    self._stable_since = sample.received_at
+                    self._stable_samples = 0
+                self._stable_samples += 1
+                if (self._jog and self._jog.state == "MOVING"
+                        and self._clock() < self._jog.motion_deadline
+                        and self._settled_locked(sample.received_at)):
+                    self._jog.state = "HOLDING"
 
     def _poll_feedback(self):
         while not self._stop_event.is_set():
@@ -1669,9 +1772,12 @@ class ArmControlPlugin:
 
     def _write_command(self, dt: float):
         with self._lock:
+            now = self._clock()
+            jog = self._jog
+            if jog and not jog.check(now):
+                return
             if not self._state_ready.is_set() or self._hold_q is None:
                 return
-            now = time.monotonic()
             active = self._active
             streaming = self._streaming
             soft_arms = self._soft_arms
@@ -1721,15 +1827,30 @@ class ArmControlPlugin:
                 motor.q = current_q[index] if index in targets else hold_q[index]
                 motor.dq = 0.0
                 motor.tau = 0.0
-                kp, kd = self._pd_for_joint(joint_name)
+                kp, kd = jog.site.gains[index] if jog else self._pd_for_joint(joint_name)
                 is_arm = joint_name.startswith((
                     "waist", "neck", "shoulder", "elbow", "wrist"))
                 arm_scale = 1.0
-                if is_arm and (soft_arms or release_started_at is not None):
+                ramp_joint = index in jog.site.right if jog else is_arm
+                if ramp_joint and (soft_arms or release_started_at is not None):
                     arm_scale = 1.0 - release_ratio
                 motor.kp = kp * arm_scale
                 motor.kd = kd
                 motor.ki = 0.0
+            if jog:
+                if not self._publisher.IsMatched():
+                    raise RuntimeError("LowCmd subscriber unavailable")
+                with self._write_result:
+                    # Stop or revocation can race frame construction. Discard a
+                    # stale frame before it reaches the shared transport.
+                    if (self._jog is not jog or release_started_at != self._release_started_at
+                            or not jog.check(self._clock())):
+                        self._writing = False
+                        self._write_result.notify_all()
+                        return
+                    if any(not lo <= motor.q <= hi or (i != jog.index and motor.q != jog.snapshot[i])
+                           for i, (motor, (lo, hi)) in enumerate(zip(command.motor_cmd, jog.policy.limits_rad))):
+                        raise RuntimeError("invalid jog command")
             if self._publisher.Write(command) is not True:
                 raise RuntimeError("DDS did not confirm the write")
         except Exception as exc:
@@ -1737,7 +1858,9 @@ class ArmControlPlugin:
                 self._writing = False
                 self._last_error = f"rt/lowcmd write failed: {exc}"
                 self._stable_since = None
-                if not self._has_output and release_started_at is None:
+                if jog:
+                    jog.stop("write_failed")
+                elif not self._has_output and release_started_at is None:
                     # Stop may have arrived during the first (failed) write.
                     self._release_started_at = None
                     self._active = self._streaming = False
@@ -1749,6 +1872,13 @@ class ArmControlPlugin:
             self._writes += 1
             self._has_output = True
             self._seg_current = current_q
+            if jog:
+                jog.last_write = self._clock()
+                jog.initial_hold_pending = False
+                if finish_release:
+                    jog.handoff_state = "damping"
+                    self._write_result.notify_all()
+                    return
             if finish_release:
                 self._stop_event.set()
                 self._release_started_at = None
@@ -1759,14 +1889,14 @@ class ArmControlPlugin:
                   and self._release_started_at is None and not self._last_error):
                 self._accepted_id = segment_id
                 if progress >= 1.0 and self._final_written_at is None:
-                    self._final_written_at = time.monotonic()
+                    self._final_written_at = self._clock()
             self._write_result.notify_all()
 
     def _run(self):
         interval = 1.0 / self._rate_hz
-        previous = time.monotonic()
+        previous = self._clock()
         while not self._stop_event.wait(interval):
-            now = time.monotonic()
+            now = self._clock()
             self._write_command(min(0.1, now - previous))
             previous = now
 
@@ -1927,6 +2057,12 @@ class ArmControlPlugin:
 
     def _stop_workers(self, shutdown):
         with self._write_result:
+            if self._jog:
+                if not shutdown:
+                    self._jog.stop()
+                    return {"success": True, "state": "stopping"}
+                self._jog.stop("driver_stopped")
+                self._active = self._streaming = False
             # If the first frame failed there is no confirmed stream to ramp.
             # Stopping must not initiate a new full-body command stream.
             if (self._last_error and not self._has_output and not self._writing
@@ -1936,7 +2072,7 @@ class ArmControlPlugin:
                 self._last_error = None
             if self._active or self._streaming:
                 if self._release_started_at is None:
-                    self._release_started_at = time.monotonic()
+                    self._release_started_at = self._clock()
                 self._stable_since = None
                 self._write_result.notify_all()
                 self._write_result.wait_for(lambda: self._release_started_at is None,
@@ -1963,12 +2099,14 @@ class ArmControlPlugin:
                 "message": "Arm lowcmd control stopped after gain release"}
 
     def _ready_error(self):
+        if self._jog is not None:
+            return {"success": False, "code": "RESOURCE_BUSY", "message": "Elbow jog owns adam_upper_body"}
         if self._publisher is None:
             return {"success": False, "code": "DDS_UNAVAILABLE",
                     "message": "rt/lowcmd publisher is unavailable"}
         if self._stop_event.is_set() or self._release_started_at is not None:
             return {"success": False, "code": "ARM_STOPPING", "message": "Arm control stopped or releasing"}
-        if not self._state_ready.is_set() or (self._reader and self._feedback_problem(time.monotonic())):
+        if not self._state_ready.is_set() or (self._reader and self._feedback_problem(self._clock())):
             return {"success": False, "code": "LOWSTATE_UNAVAILABLE",
                     "message": "Waiting for a complete rt/lowstate message in developer mode"}
         if self._last_error:
@@ -1992,22 +2130,30 @@ class ArmControlPlugin:
             error = self._ready_error()
             if error:
                 return error
+            if self._writer_suspended:
+                try:
+                    self.ensure_arm_writer()
+                except Exception:
+                    return {"success": False, "code": "DDS_UNAVAILABLE", "message": "Arm writer unavailable"}
             self._stage_targets(targets, preferred_span, velocity_limit)
-            self._write_result.notify_all()
-            segment_id = self._segment_id
-            # A late write for a previous request cannot acknowledge this one.
-            self._write_result.wait_for(
-                lambda: self._accepted_id == segment_id or self._last_error
-                or self._segment_id != segment_id or self._release_started_at is not None
-                or self._stop_event.is_set(), timeout=0.15)
-            if (self._segment_id != segment_id or self._release_started_at is not None
-                    or self._stop_event.is_set()):
-                return {"success": False, "code": "ARM_INTERRUPTED", "message": "Arm request superseded"}
-            if self._accepted_id != segment_id or self._last_error:
-                self._last_error = self._last_error or "rt/lowcmd write timed out"
-                return {"success": False, "code": "DDS_WRITE_FAILED", "message": self._last_error}
-            return None
+            return self._await_segment_write()
 
+    def _await_segment_write(self):
+        """Release the arm lock while waiting for this segment's first DDS result."""
+        self._write_result.notify_all()
+        segment_id = self._segment_id
+        # A late write for a previous request cannot acknowledge this one.
+        self._write_result.wait_for(
+            lambda: self._accepted_id == segment_id or self._last_error
+            or self._segment_id != segment_id or self._release_started_at is not None
+            or self._stop_event.is_set(), timeout=0.15)
+        if (self._segment_id != segment_id or self._release_started_at is not None
+                or self._stop_event.is_set()):
+            return {"success": False, "code": "ARM_INTERRUPTED", "message": "Arm request superseded"}
+        if self._accepted_id != segment_id or self._last_error:
+            self._last_error = self._last_error or "rt/lowcmd write timed out"
+            return {"success": False, "code": "DDS_WRITE_FAILED", "message": self._last_error}
+        return None
     def _stage_targets(self, targets, preferred_span=None, velocity_limit=None):
         """Start a segment under the controller lock."""
         self._segment_id += 1
@@ -2022,7 +2168,7 @@ class ArmControlPlugin:
         self._target_q = target_q
         self._seg_start = {index: self._seg_current[index]
                            for index in self._target_q}
-        self._seg_started_at = time.monotonic()
+        self._seg_started_at = self._clock()
         max_distance = 0.0
         for index in self._target_q:
             max_distance = max(
@@ -2091,7 +2237,7 @@ class ArmControlPlugin:
     def _joint_state(self) -> dict:
         """Report last successful commands separately from measured joint state."""
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             targets = dict(self._target_q)
             commanded = list(self._seg_current)
             span = self._seg_span
@@ -2101,9 +2247,7 @@ class ArmControlPlugin:
             sample = None if problem else self._sample
             last_error = self._last_error
             writes = self._writes
-            settled = bool(active and targets and sample and not last_error
-                           and self._release_started_at is None and self._stable_since is not None
-                           and sample.received_at - self._stable_since >= 1.0 / self._rate_hz)
+            settled = self._settled_locked(now)
         joints = {}
         for control, (label, joint, minimum, maximum) in ARM_JOINT_CONTROLS.items():
             index = self._joint_index(joint)
@@ -5085,16 +5229,17 @@ class AdamDeviceBundle:
                  dds_lowstate_sub=None, dds_handstate_sub=None,
                  dds_hand_pub=None, dds_lowcmd_pub=None,
                  dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None,
-                 *, dds_jog_lowstate_sub=None):
+                 *, dds_jog_lowstate_sub=None, arm_writer_factory=None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
 
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
         jog_cfg = plugins_cfg.get("arm_jog", {})
+        shared_jog = False
         if jog_cfg.get("enabled", False):
-            from arm_jog import ArmJogPlugin, configured_jog_mode
-            configured_jog_mode(config)
+            from arm_jog import ArmJogPlugin, configured_jog_mode, uses_arm_control
+            shared_jog = uses_arm_control(configured_jog_mode(config), jog_cfg)
         self._ros2_enabled = bool(
             HAS_ROS2
             and executor is not None
@@ -5176,14 +5321,19 @@ class AdamDeviceBundle:
 
         # Direct upper-body control is DDS-only and intentionally remains
         # available when ROS2 is absent or isolated on the Jetson.
-        if plugins_cfg.get("arm", {}).get("enabled", True):
-            p = ArmControlPlugin(
+        expose_arm = plugins_cfg.get("arm", {}).get("enabled", True)
+        self._arm_control = None
+        if expose_arm or shared_jog:
+            self._arm_control = ArmControlPlugin(
                 plugins_cfg.get("arm", {}), namespace, executor,
                 grpc_client=grpc_client,
                 dds_lowcmd_pub=dds_lowcmd_pub,
                 dds_arm_lowstate_sub=dds_arm_lowstate_sub,
+                writer_factory=arm_writer_factory,
                 variant=variant,
             )
+        if expose_arm:
+            p = self._arm_control
             self._plugins.append(p)
             if plugins_cfg.get("waist", {}).get("enabled", True):
                 self._plugins.append(WaistControlPlugin(p))
@@ -5212,6 +5362,7 @@ class AdamDeviceBundle:
             self._plugins.append(ArmJogPlugin(
                 jog_cfg, ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS,
                 lowstate_subscriber=dds_jog_lowstate_sub, variant=variant,
+                arm_control=self._arm_control,
             ))
 
         # Build tool map
@@ -5235,6 +5386,8 @@ class AdamDeviceBundle:
                 p.stop()
             except Exception as exc:
                 print(f"[adam] WARNING: plugin stop failed: {exc}", flush=True)
+        if self._arm_control is not None and self._arm_control not in self._plugins:
+            self._arm_control.stop()
         if self._hand_state_cache is not None:
             self._hand_state_cache.stop()
 
@@ -5247,6 +5400,9 @@ class AdamDeviceBundle:
                     close()
                 except Exception as exc:
                     print(f"[adam] WARNING: plugin close failed: {exc}", flush=True)
+        if self._arm_control is not None:
+            with self._arm_control._lock:
+                self._arm_control.suspend_arm_writer()
         if self._hand_state_cache is not None:
             self._hand_state_cache.close()
 
