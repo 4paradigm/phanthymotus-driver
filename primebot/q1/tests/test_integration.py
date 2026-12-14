@@ -15,8 +15,8 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
-                 "VisionCaptureCard")
+                 "PresetPosturesCard", "VendorLink", "Q1VelocityBridge", "LocoCard",
+                 "LocoStateCard", "VisionCaptureCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope['MicCard'].from_ros = Mock(return_value=Mock(pulse_server='pulse-server', source='pulse-source'))
         scope['LocoStateCard'] = Mock(return_value=SimpleNamespace(samples='samples'))
@@ -26,6 +26,7 @@ class IntegratedEntryContract(unittest.TestCase):
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
         result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
+        scope["_ros"] = ros
         return result, scope
 
     def test_dashboard_registers_q1_bundle_without_standalone_servo(self):
@@ -33,8 +34,11 @@ class IntegratedEntryContract(unittest.TestCase):
         state = constructors["LocoStateCard"].return_value
         mic = constructors["MicCard"].from_ros.return_value
         loco = constructors["LocoCard"].return_value
-        self.assertEqual(result, [state, "BatteryCard", "PresetPosturesCard", mic, loco,
+        bridge = constructors["Q1VelocityBridge"].return_value
+        self.assertEqual(result, [state, "BatteryCard", bridge, "PresetPosturesCard", mic, loco,
                                   "JointsCard", "ExpressionCard", "VisionCaptureCard"])
+        constructors["Q1VelocityBridge"].assert_called_once_with(
+            constructors["_ros"], constructors["VendorLink"].return_value)
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
 
