@@ -36,6 +36,7 @@ class TeleopPreviewCard:
         self.mode = self.default_mode
         self.control_cache = None
         self.last_external_command_ns = None
+        self.live_started_ns = None
         self.motion_player_probe_sample = None
         self.running = False
         self.error = None
@@ -107,6 +108,8 @@ class TeleopPreviewCard:
                 finally:
                     with self.lock:
                         self.preparing = False
+                        if self.mode == "live":
+                            self.live_started_ns = self.clock()
                 return self.info()
             raise ValueError("unsupported_preview_action")
         except Exception as exc:
@@ -114,8 +117,10 @@ class TeleopPreviewCard:
 
     def _live_observation(self):
         now = self.clock()
-        quiet = (self.last_external_command_ns is None
-                 or now - self.last_external_command_ns >= 1_000_000_000)
+        quiet_since = (self.last_external_command_ns
+                       if self.last_external_command_ns is not None
+                       else self.live_started_ns)
+        quiet = bool(quiet_since is not None and now - quiet_since >= 1_000_000_000)
         sample = self.motion_player_probe_sample
         mp_stopped = bool(sample is not None and sample[0] is True
                           and 0 <= now - sample[1] <= 5_000_000_000)
@@ -171,6 +176,7 @@ class TeleopPreviewCard:
                         mode_age_ns=5_000_000_000, estop_age_ns=500_000_000)
                     self.control_cache = control_cache
                     self.last_external_command_ns = None
+                    self.live_started_ns = self.clock()
                     self.motion_player_probe_sample = (True, self.clock())
                     def verified_a3_cut_stop():
                         # Require healthy bridge, explicit round-trip stop ack with settled measured
@@ -497,6 +503,7 @@ class TeleopPreviewCard:
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
+                self.live_started_ns = None
                 self.motion_player_probe_sample = None
                 self.input_topic = None
                 self.mode = self.default_mode

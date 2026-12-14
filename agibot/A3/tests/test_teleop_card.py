@@ -658,6 +658,22 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.info()["output_active"])
         self.assertFalse(self.card.pipeline.session.engaged)
 
+    def test_live_mode_requires_startup_quiet_window_before_authority_clear(self):
+        self._start_live()
+        self.bridges[0].events.append(self._mode_event(True))
+        self.bridges[0].events.append(self._estop_event(False))
+        self.card.step()
+        # Immediately after start (<1s observed), authority must not be reported clear.
+        obs_early = self.card._live_observation()
+        self.assertFalse(obs_early.external_writer_absent)
+        # After 1s of quiet observation with fresh estop, authority becomes clear.
+        self.input.now += 1_000_000_000
+        self.bridges[0].events.append(self._estop_event(False))
+        self.card.step()
+        obs_ready = self.card._live_observation()
+        self.assertTrue(obs_ready.external_writer_absent)
+        self.assertTrue(obs_ready.motion_player_stopped)
+
     def test_live_mode_publishes_14_dof_frames_and_supports_release_and_regrip(self):
         self._start_live()
         self._calibrate_and_grip(with_conditions=True)
