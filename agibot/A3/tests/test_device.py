@@ -4608,6 +4608,50 @@ class MirrorStreamTests(unittest.TestCase):
         payload = struct.pack("<512h", *([7] * 512))
         self.assertEqual(device.A3Nodes._normalize_audio_payload(msg, payload), payload)
 
+    def test_speaker_fills_the_nested_audio_playback_message(self):
+        """AudioPlayback.data is an AudioData message, and info describes the PCM."""
+        class AudioData:
+            def __init__(self):
+                self.data = []
+
+        class AudioInfo:
+            channels = sample_rate = 0
+            sample_format = coding_format = ""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.stamps = None
+                self.info = AudioInfo()
+                self._data = AudioData()
+                self.pkg_name = self.token_id = ""
+
+            @property
+            def data(self):
+                return self._data
+
+            @data.setter
+            def data(self, value):  # what the generated message refuses
+                if not isinstance(value, AudioData):
+                    raise TypeError("The 'data' field must be a sub message of type 'AudioData'")
+                self._data = value
+
+        published, subscribed = [], {}
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        nodes._AudioChunk, nodes._AudioPlayback = object, AudioPlayback
+        nodes.speaker_subscription = None
+        nodes.speaker_pub = types.SimpleNamespace(publish=published.append)
+        nodes.core = types.SimpleNamespace(
+            create_subscription=lambda t, topic, cb, depth: subscribed.setdefault("cb", cb))
+        nodes.speaker_start("/perception/tts")
+        pcm = struct.pack("<3h", 1, -2, 3)
+        subscribed["cb"](types.SimpleNamespace(data=list(pcm), format="audio/pcm-16k",
+                                               header=types.SimpleNamespace(stamp="t0")))
+        out = published[0]
+        self.assertEqual(bytes(out.data.data), pcm)
+        self.assertEqual((out.info.channels, out.info.sample_rate, out.info.sample_format,
+                          out.info.coding_format), (1, 16000, "S16LE", "pcm"))
+        self.assertEqual(out.stamps, "t0")
+
     def test_imu_info_lists_both_topic_out_streams(self):
         # 6th PR review: Agent Core treats info() as authoritative for topic
         # inference — the imu card must advertise both mirrored streams.
@@ -5870,13 +5914,22 @@ class SpeakerRegressionTests(unittest.TestCase):
         for payload in (bytes([1, 0]), [255, 127], array.array("B", [0, 128])):
             self.send(payload)
         messages = self.nodes.speaker_pub.published
-        self.assertEqual([msg.data.data for msg in messages],
+        self.assertEqual([bytes(msg.data.data) for msg in messages],
                          [bytes([1, 0]), bytes([255, 127]), bytes([0, 128])])
         self.assertEqual(vars(messages[0].info), dict(channels=1, sample_rate=16000,
-                         sample_format="S16LE", coding_format="PCM"))
+                         sample_format="S16LE", coding_format="pcm"))
         self.assertEqual(messages[0].stamps, 123)
         self.assertEqual(self.nodes.speaker_pub.topic, "/audiohal/audio/playback")
         self.assertEqual(self.nodes.core.subscriptions[-1][0], "/tts/audio")
+
+    def test_invalid_format_log_is_bounded_and_escaped(self):
+        self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
+        with patch("builtins.print") as log:
+            self.send(fmt="bad\n\x1b" + "x" * 10000)
+        line = log.call_args.args[0]
+        self.assertIn(r"bad\n\x1b", line)
+        self.assertLessEqual(len(line.split("unsupported audio format ")[1]), 200)
+        self.assertFalse(self.nodes.speaker_pub.published)
 
     def test_invalid_chunks_allow_subsequent_valid_audio(self):
         self.plugin.dispatch("start", {"input_topic": "/tts/audio"})
@@ -5981,25 +6034,32 @@ class SpeakerRegressionTests(unittest.TestCase):
         from unittest.mock import MagicMock
 
         policies = types.SimpleNamespace(BEST_EFFORT="BEST_EFFORT", RELIABLE="RELIABLE")
-        for requested, expected in ((FakeQoSProfile(5, policies.BEST_EFFORT), policies.BEST_EFFORT),
-                                    (5, policies.RELIABLE)):
+
+        class AudioChunk:
+            pass
+
+        for msg_type, requested, expected in (
+            (AudioChunk, FakeQoSProfile(5, policies.BEST_EFFORT), policies.BEST_EFFORT),
+            (AudioChunk, 5, policies.BEST_EFFORT),
+            (type("String", (), {}), 5, policies.RELIABLE),
+        ):
             with self.subTest(expected=expected):
                 context = MagicMock()
-                subscription = domain_bridge._BridgeSubscription(
-                    context, "/unused", 42, "/audio", FakeMsg, lambda msg: None, requested)
+                domain_bridge._BridgeSubscription(
+                    context, "/unused", 42, "/audio", msg_type, lambda msg: None, requested)
                 args = context.Process.call_args.kwargs["args"]
-                self.assertEqual(args[-2], 5)
+                self.assertEqual(args[-1], 5)
                 node = MagicMock()
                 serialization = types.SimpleNamespace(serialize_message=bytes)
                 with (patch.object(rclpy.qos, "ReliabilityPolicy", policies, create=True),
                       patch.object(sys.modules["rclpy.node"], "Node", return_value=node),
                       patch.object(rclpy, "init", create=True),
                       patch.object(rclpy, "ok", return_value=False, create=True),
-                      patch.dict(sys.modules, {"rclpy.serialization": serialization}),
+                      patch.dict(sys.modules, {"rclpy.serialization": serialization,
+                                               "audio_msgs.msg": types.SimpleNamespace(AudioChunk=AudioChunk)}),
                       patch.object(os.path, "isfile", return_value=False),
                       patch.dict(os.environ)):
-                    domain_bridge._run_subscription(
-                        *args[:5], "std_msgs/msg/String", *args[6:])
+                    domain_bridge._run_subscription(*args)
                 qos = node.create_subscription.call_args.args[3]
                 self.assertEqual(qos.depth, 5)
                 self.assertEqual(qos.reliability, expected)

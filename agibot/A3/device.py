@@ -2013,7 +2013,8 @@ class A3Nodes:
             received += 1
             try:
                 if msg.format != "audio/pcm-16k":
-                    raise ValueError(f"unsupported audio format {msg.format!r}")
+                    preview = ascii(msg.format[:200])[:200]
+                    raise ValueError(f"unsupported audio format {preview}")
                 payload = bytes(msg.data)
                 if not payload:
                     return
@@ -2030,8 +2031,8 @@ class A3Nodes:
             out.info.channels = 1
             out.info.sample_rate = 16000
             out.info.sample_format = "S16LE"
-            out.info.coding_format = "PCM"
-            out.data.data = payload
+            out.info.coding_format = "pcm"
+            out.data.data = array("B", payload)
             out.pkg_name = "phanthymotus"
             out.token_id = "phanthymotus"
             try:
