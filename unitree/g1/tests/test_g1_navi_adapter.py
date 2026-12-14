@@ -356,11 +356,7 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(raw_5hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 5.0)
         self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 10.0)
 
-    def test_live_by_default(self):
-        servo = _TestableServo({}, "ubuntu", _FakeExecutor(), _FakeLocoClient(), lambda: {})
-        self.assertIs(servo._status_summary()["dry_run"], False)
-
-    def test_explicit_dry_run_and_live_safety_gates(self):
+    def test_dry_run_default_and_live_safety_gates(self):
         client = _FakeLocoClient()
         fsm = {"fsm_id": 500, "ts": time.time()}
         servo = _TestableServo(
