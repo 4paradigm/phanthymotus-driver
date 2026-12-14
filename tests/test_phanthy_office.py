@@ -947,3 +947,17 @@ def test_a_job_captures_the_login_before_taking_the_profile(edge, tmp_path, monk
     monkeypatch.setattr(visitor_site, "close_profile_edge", lambda _profile: events.append("close"))
     visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._browser()
     assert events == ["capture", "close"]
+
+
+def test_the_documented_login_snapshot_path_is_the_real_one(tmp_path):
+    assert visitor_site._state_file(tmp_path) == tmp_path / "auth_state.json"
+    assert "data/edge-profile/auth_state.json" in (DRIVER / "README.md").read_text(encoding="utf-8")
+
+
+def test_install_locks_down_the_plaintext_login_snapshot():
+    # The snapshot is an unencrypted JWT; only the interactive account and the
+    # built-in System/Administrators SIDs may read it, even after an upgrade.
+    script = (DRIVER / "windows" / "install.ps1").read_text(encoding="ascii")
+    assert "icacls" in script
+    assert "S-1-5-18" in script and "S-1-5-32-544" in script
+    assert "VISITOR_STATE_ACL_FAILED" in script

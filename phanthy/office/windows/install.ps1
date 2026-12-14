@@ -61,6 +61,24 @@ if (!(Test-Path -LiteralPath (Join-Path $venv 'Scripts\python.exe'))) {
 if ($LASTEXITCODE) { throw 'VISITOR_PIP_FAILED' }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $app 'data\jobs') | Out-Null
+
+# auth_state.json holds the visitor-system JWT in clear text; Edge's own cookie
+# store is OS-encrypted, this snapshot is not. Keep the profile - and every file
+# the worker writes into it - to the interactive account plus the built-in
+# System and Administrators SIDs. Yes/no prompts are avoided by using SIDs, and
+# an upgrade re-applies it because this script runs again on every version bump.
+$profileDir = Join-Path $app 'data\edge-profile'
+New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+& icacls $profileDir /inheritance:r /grant:r `
+    "*$($identity.User.Value):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE) { throw "VISITOR_STATE_ACL_FAILED $LASTEXITCODE" }
+$stateFile = Join-Path $profileDir 'auth_state.json'
+if (Test-Path -LiteralPath $stateFile) {
+    & icacls $stateFile /inheritance:r /grant:r `
+        "*$($identity.User.Value):F" '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE) { throw "VISITOR_STATE_ACL_FAILED $LASTEXITCODE" }
+}
+
 foreach ($name in @('worker.py', 'visitor_site.py', 'run_job.ps1')) {
     Copy-Item -LiteralPath (Join-Path $upload $name) -Destination $app -Force
 }
