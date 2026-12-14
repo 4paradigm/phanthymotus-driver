@@ -155,6 +155,78 @@ class WorkbenchKinematicsTests(unittest.TestCase):
         ):
             self.assertFalse(needs_intermediate_for_reset(q, home))
 
+    def test_reset_routing_accounts_for_both_current_and_target_postures(self):
+        home = list(DEFAULT_NATURAL_HOME_Q)
+        nominal = list(map(math.radians, NOMINAL_HOME))
+        inter = list(WORKBENCH_INTERMEDIATE_Q)
+        ready = list(WORKBENCH_READY_Q)
+        work_high = [-0.5, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0, -0.5, -0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
+        work_low = [0.3, 0.2, 0.0, -1.1, 0.0, 0.0, 0.0, 0.3, -0.2, 0.0, -1.1, 0.0, 0.0, 0.0]
+        low_fwd_elb = [0.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0]
+        low_fwd_pitch = [-0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        asym_l_ready_r_home = ready[:7] + home[7:]
+        asym_l_home_r_ready = home[:7] + ready[7:]
+        near_ready = list(ready)
+        near_ready[0] += math.radians(0.5)
+
+        # Must route via WORKBENCH_INTERMEDIATE_Q (2 stages):
+        # - Hanging/low current -> forward/workbench target (e.g. home.json with WORKBENCH_READY_Q)
+        # - Forward/workbench current -> hanging/low target
+        # - Low-forward current -> hanging, workbench, or distinct low-forward target
+        # - Asymmetric arm crossing between low and forward regions
+        must_route = [
+            ('home_to_ready', home, ready),
+            ('nominal_to_ready', nominal, ready),
+            ('zeros_to_ready', [0.0] * 14, ready),
+            ('home_to_work_high', home, work_high),
+            ('ready_to_home', ready, home),
+            ('work_high_to_home', work_high, home),
+            ('low_fwd_elb_to_home', low_fwd_elb, home),
+            ('low_fwd_elb_to_ready', low_fwd_elb, ready),
+            ('low_fwd_pitch_to_home', low_fwd_pitch, home),
+            ('low_fwd_pitch_to_ready', low_fwd_pitch, ready),
+            ('low_fwd_pitch_to_work_high', low_fwd_pitch, work_high),
+            ('low_fwd_pitch_to_low_fwd_elb', low_fwd_pitch, low_fwd_elb),
+            ('asym_to_ready', asym_l_ready_r_home, ready),
+            ('asym_to_home', asym_l_ready_r_home, home),
+            ('asym_swap', asym_l_ready_r_home, asym_l_home_r_ready),
+        ]
+        for label, cur, tgt in must_route:
+            with self.subTest(must_route=label):
+                self.assertTrue(needs_intermediate_for_reset(cur, tgt))
+                plan = plan_reset_stages({'current_q': cur, 'target_q': tgt, 'duration_seconds': 8.0})
+                self.assertTrue(plan['routed_via_intermediate'])
+                self.assertEqual(plan['stages_total'], 2)
+                self.assertEqual(plan['stages'][0]['target_q'], inter)
+                self.assertEqual(plan['stages'][1]['target_q'], tgt)
+
+        # Must stay 1 stage direct (no redundant swing):
+        # - Already within 1 deg of target
+        # - Hanging -> hanging (including existing unit test fixtures)
+        # - Side-cleared (_second_joint) -> hanging or workbench target
+        # - Any current -> _second_joint (already side-cleared target)
+        # - High workbench -> high workbench
+        must_direct = [
+            ('near_ready_to_ready', near_ready, ready),
+            ('home_to_home', home, home),
+            ('point2_to_point1', [0.2] * 14, [0.1] * 14),
+            ('inter_to_home', inter, home),
+            ('inter_to_ready', inter, ready),
+            ('home_to_inter', home, inter),
+            ('ready_to_inter', ready, inter),
+            ('low_fwd_to_inter', low_fwd_elb, inter),
+            ('work_high_to_ready', work_high, ready),
+            ('work_low_to_ready', work_low, ready),
+            ('ready_to_work_high', ready, work_high),
+        ]
+        for label, cur, tgt in must_direct:
+            with self.subTest(must_direct=label):
+                self.assertFalse(needs_intermediate_for_reset(cur, tgt))
+                plan = plan_reset_stages({'current_q': cur, 'target_q': tgt, 'duration_seconds': 8.0})
+                self.assertFalse(plan['routed_via_intermediate'])
+                self.assertEqual(plan['stages_total'], 1)
+                self.assertEqual(plan['stages'][0]['target_q'], tgt)
+
     def test_validate_raise_time_bounds_and_types(self):
         self.assertEqual(validate_raise_time(2.0), 2.0)
         self.assertEqual(validate_raise_time(RAISE_TO_WORKBENCH_DEFAULT_TIME), 4.0)
@@ -800,6 +872,122 @@ class ArmWorkbenchExecutionTests(unittest.IsolatedAsyncioTestCase):
         reset_plan = self.adapter.call('arm_control', {'action': 'reset'})
         self.assertTrue(reset_plan['routed_via_intermediate'])
         self.assertEqual(reset_plan['stages_total'], 2)
+
+    async def test_two_stage_reset_from_hanging_to_forward_home_json_routes_via_intermediate(self):
+        # PR #852 safety regression: a valid home.json storing a forward/raised
+        # target_q (e.g. WORKBENCH_READY_Q) invoked while arms hang naturally
+        # must route through WORKBENCH_INTERMEDIATE_Q first rather than sweeping
+        # directly into the workbench.
+        digest = self.write_home(target_q=list(WORKBENCH_READY_Q))
+        raw_before = self.home_path.read_bytes()
+        self.set_feedback(list(DEFAULT_NATURAL_HOME_Q) + [0.0, 0.0])
+
+        stage1_done = asyncio.Event()
+
+        async def fake_send(q, duration):
+            stage = len(self.sent_moves) + 1
+            self.sent_moves.append((list(q), duration))
+            if stage == 1:
+                self.assertEqual(q, list(WORKBENCH_INTERMEDIATE_Q))
+                async def reach_stage1():
+                    await asyncio.sleep(0.05)
+                    self.current_q = list(WORKBENCH_INTERMEDIATE_Q) + [0.0, 0.0]
+                    stage1_done.set()
+                asyncio.create_task(reach_stage1())
+            elif stage == 2:
+                self.assertTrue(stage1_done.is_set())
+                self.assertEqual(q, list(WORKBENCH_READY_Q))
+                self.current_q = list(WORKBENCH_READY_Q) + [0.0, 0.0]
+            return {'status': 'accepted', 'motion_sent': True, 'arrival_verified': False}
+
+        self.reader.send_movej = AsyncMock(side_effect=fake_send)
+        self.start_pump()
+        with patch('workbench.duration_for_change', return_value=0.1):
+            error, admission = await self.mcp_call('arm_control', action='reset')
+        self.assertFalse(error)
+        self.assertTrue(admission['routed_via_intermediate'])
+        self.assertEqual(admission['stages_total'], 2)
+        self.assertEqual(admission['stage'], 1)
+        self.assertEqual(admission['stage_target_pose'], 'workbench_intermediate')
+        self.assertEqual(admission['home_source'], 'home_file')
+        self.assertEqual(admission['pose_sha256'], digest)
+        self.assertFalse(admission['reset_verified'])
+        self.assertIsNone(admission['at_home'])
+        self.assertEqual(len(self.sent_moves), 1)
+
+        await asyncio.wait_for(self.callback_event.wait(), 2.0)
+        await self.adapter.motion.task
+
+        self.assertEqual(len(self.sent_moves), 2)
+        self.assertEqual(self.sent_moves[0][0], list(WORKBENCH_INTERMEDIATE_Q))
+        self.assertEqual(self.sent_moves[1][0], list(WORKBENCH_READY_Q))
+        self.assertEqual(len(self.callbacks), 1)
+        cb = self.callbacks[0]
+        self.assertEqual(cb['action_id'], admission['action_id'])
+        self.assertEqual(cb['tool'], 'arm_control')
+        self.assertEqual(cb['status'], 'completed')
+        self.assertTrue(cb['result']['reset_verified'])
+        self.assertTrue(cb['result']['at_home'])
+        self.assertTrue(cb['result']['routed_via_intermediate'])
+        self.assertEqual(cb['result']['stage'], 2)
+        self.assertEqual(cb['result']['completed_stages'], 2)
+        self.assertEqual(cb['result']['pose_sha256'], digest)
+        self.assertEqual(self.home_path.read_bytes(), raw_before)
+        self.assertIsNone(self.adapter.motion.active)
+
+    async def test_two_stage_reset_from_hanging_to_forward_home_json_stage1_failure_blocks_stage2(self):
+        self.write_home(target_q=list(WORKBENCH_READY_Q))
+        self.set_feedback(list(DEFAULT_NATURAL_HOME_Q) + [0.0, 0.0])
+
+        async def send_no_motion(q, duration):
+            self.sent_moves.append((list(q), duration))
+            return {'status': 'accepted', 'motion_sent': True, 'arrival_verified': False}
+
+        self.reader.send_movej = AsyncMock(side_effect=send_no_motion)
+        self.start_pump()
+        with patch('workbench.duration_for_change', return_value=0.1):
+            error, admission = await self.mcp_call('arm_control', action='reset')
+        self.assertFalse(error)
+        self.assertTrue(admission['routed_via_intermediate'])
+        await asyncio.wait_for(self.callback_event.wait(), 2.0)
+        await self.adapter.motion.task
+
+        self.assertEqual(len(self.sent_moves), 1)
+        self.assertEqual(self.sent_moves[0][0], list(WORKBENCH_INTERMEDIATE_Q))
+        self.assertEqual(len(self.callbacks), 1)
+        cb = self.callbacks[0]
+        self.assertEqual(cb['action_id'], admission['action_id'])
+        self.assertEqual(cb['status'], 'error')
+        self.assertFalse(cb['result']['arrival_verified'])
+        self.assertFalse(cb['result']['reset_verified'])
+        self.assertIsNone(cb['result']['at_home'])
+        self.assertTrue(cb['result']['motion_may_continue'])
+        self.assertEqual(self.adapter.motion.active['state'], 'blocked_requires_operator_check')
+
+    async def test_one_stage_reset_when_both_current_and_home_json_are_over_workbench(self):
+        self.write_home(target_q=list(WORKBENCH_READY_Q))
+        work_high = [-0.5, 0.2, 0.0, -1.5, 0.0, 0.0, 0.0, -0.5, -0.2, 0.0, -1.5, 0.0, 0.0, 0.0]
+        self.set_feedback(work_high + [0.0, 0.0])
+
+        async def fake_send(q, duration):
+            self.sent_moves.append((list(q), duration))
+            self.current_q = list(q) + [0.0, 0.0]
+            return {'status': 'accepted', 'motion_sent': True, 'arrival_verified': False}
+
+        self.reader.send_movej = AsyncMock(side_effect=fake_send)
+        self.start_pump()
+        with patch('reset.duration_for_change', return_value=0.1):
+            error, admission = await self.mcp_call('arm_control', action='reset')
+        self.assertFalse(error)
+        self.assertFalse(admission['routed_via_intermediate'])
+        self.assertEqual(admission['stages_total'], 1)
+        await asyncio.wait_for(self.callback_event.wait(), 2.0)
+        await self.adapter.motion.task
+        self.assertEqual(len(self.sent_moves), 1)
+        self.assertEqual(self.sent_moves[0][0], list(WORKBENCH_READY_Q))
+        self.assertEqual(self.callbacks[0]['status'], 'completed')
+        self.assertTrue(self.callbacks[0]['result']['at_home'])
+        self.assertIsNone(self.adapter.motion.active)
 
     async def test_schema_contract_and_head_timeout_isolation(self):
         tools = {t['name']: t for t in self.adapter.tools()}

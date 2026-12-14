@@ -185,7 +185,7 @@ python3 -m pytest tests/test_dockerfile_copies.py -q
 
 `raise_to_workbench` 与 `reset` 基于 `resource/tron2_dach.urdf` 正运动学与关节角判定是否经过侧向过渡位：
 - `raise_to_workbench` 在自然垂下或低位姿态下走两段（先 `_second_joint`，确认正向 MoveJ ACK 及连续推进静止反馈到位后再发 `DEFAULT_INIT_JOINTS`）；若已在侧向过渡位或已在工作台上方，则单段直达 `WORKBENCH_READY_Q`。
-- `reset` 在任一臂前伸/抬起于工作台上方时走逆向两段（先水平侧移至 `WORKBENCH_INTERMEDIATE_Q` 确认到位，再下垂至目标 home），避免直接垂直下落撞击桌面；若已在体侧垂下、已在侧向过渡位或已在目标1°内，则保持单段直达。
+- `reset` 同时检查当前姿态与目标姿态（含 `home.json` 自定义目标），当任一臂需要在低位/垂下区与前伸/工作台区之间跨越时，均自动经侧向过渡位（`WORKBENCH_INTERMEDIATE_Q`）分两段执行（例如从工作台上方回垂下位，或从自然垂下位前往前伸/工作台目标），避免直接穿越桌面；若同处于垂下区、同处于工作台上方、已在侧向过渡位或已在目标1°内，则保持单段直达。
 - 两段式执行使用单一父 `action_id` 与单一终态 ACP 回调（`tool=arm_control`），在 `arm_control.info` / `/health.arm_motion` 暴露 `routed_via_intermediate`、`stage`、`stages_total`、`target_pose`。第一段失败、超时、反馈丢失或收到生命周期 `stop`/退出时绝不发送第二段，运动状态不明时保持 `blocked_requires_operator_check` 并通过 ACP 报告 `error`。
 
 reset优先使用现有`/config/tron2/home.json`（宿主`/opt/phanthy-motus/data/tron2`只读目录挂载），沿用tron2-arms-reset-pose-v1、14项rad、标准顺序、序列号与固件绑定并保留`pose_sha256`；文件存在但损坏、超限、结构错误或序列号/固件不匹配时仍严格拒绝（`motion_sent=false`）。仅当`home.json`文件不存在且当前已识别为DACH（`upper_limb`）上肢构型时，`arm_control.reset` 回退至内置自然垂下目标（`home_source=builtin_dach_default`，`info.home` 标注 `configured=false, fallback_available=true`）；`pose` 卡片仍严格要求有效 `home.json`。升级不重新采集或覆盖home，也不从历史home文件回拷。

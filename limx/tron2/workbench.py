@@ -76,33 +76,46 @@ def validate_raise_time(duration):
     return float(duration)
 
 
+def _arm_is_low(q, ee, side, offset):
+    grasper_z = ee[side]['grasper'][2]
+    tip_z = ee[side]['tip'][2]
+    yaw = q[offset + 2]
+    elbow = q[offset + 3]
+    return (
+        grasper_z < RAISE_GRASPER_LOW_Z_M
+        or tip_z < RAISE_TIP_LOW_Z_M
+        or (abs(yaw) > RAISE_SIDE_YAW_RAD and elbow > RAISE_ELBOW_LOW_RAD)
+    )
+
+
+def _arm_is_forward(q, ee, side, offset):
+    max_x = max(ee[side]['elbow'][0], ee[side]['grasper'][0], ee[side]['tip'][0])
+    yaw = q[offset + 2]
+    elbow = q[offset + 3]
+    return (
+        max_x > RESET_FORWARD_X_M
+        or (abs(yaw) < RESET_SIDE_YAW_RAD and elbow < RESET_ELBOW_BENT_RAD)
+    )
+
+
 def needs_intermediate_for_raise(current_q):
     """Return True when raising directly to WORKBENCH_READY_Q could sweep low arms into the workbench."""
     ee = arm_ee_positions(current_q)
-    for side, offset in (('left', 0), ('right', 7)):
-        grasper_z = ee[side]['grasper'][2]
-        tip_z = ee[side]['tip'][2]
-        yaw = current_q[offset + 2]
-        elbow = current_q[offset + 3]
-        if grasper_z < RAISE_GRASPER_LOW_Z_M or tip_z < RAISE_TIP_LOW_Z_M:
-            return True
-        if abs(yaw) > RAISE_SIDE_YAW_RAD and elbow > RAISE_ELBOW_LOW_RAD:
-            return True
-    return False
+    return any(_arm_is_low(current_q, ee, side, offset) for side, offset in (('left', 0), ('right', 7)))
 
 
 def needs_intermediate_for_reset(current_q, target_q):
-    """Return True when stowing directly to target_q could drop forward/raised arms onto the workbench."""
+    """Return True when moving directly between current_q and target_q crosses between low/hanging and forward/workbench regions."""
     if max(abs(math.degrees(a - b)) for a, b in zip(current_q[:14], target_q[:14])) <= RESET_AT_TARGET_TOLERANCE_DEG:
         return False
-    ee = arm_ee_positions(current_q)
+    cur_ee = arm_ee_positions(current_q)
+    tgt_ee = arm_ee_positions(target_q)
     for side, offset in (('left', 0), ('right', 7)):
-        max_x = max(ee[side]['elbow'][0], ee[side]['grasper'][0], ee[side]['tip'][0])
-        yaw = current_q[offset + 2]
-        elbow = current_q[offset + 3]
-        if max_x > RESET_FORWARD_X_M:
-            return True
-        if abs(yaw) < RESET_SIDE_YAW_RAD and elbow < RESET_ELBOW_BENT_RAD:
+        cur_low = _arm_is_low(current_q, cur_ee, side, offset)
+        cur_fwd = _arm_is_forward(current_q, cur_ee, side, offset)
+        tgt_low = _arm_is_low(target_q, tgt_ee, side, offset)
+        tgt_fwd = _arm_is_forward(target_q, tgt_ee, side, offset)
+        if (cur_fwd and tgt_low) or (cur_low and tgt_fwd):
             return True
     return False
 
