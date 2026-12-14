@@ -68,3 +68,25 @@ respectively. After three seconds without a frame, the card reports stale
 and clears measurements until a new frame arrives. The stream follows
 the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
 The monitor and topic contract are based on PR #799.
+
+## gas_sensor
+
+The discoverable `gas_sensor` reads six verified concentrations from the GOS
+gas-modbus UDP relay: CO/H2S/CO2/NOX in PPM, O2 in %VOL and EX in %LEL.
+`gas_sensor.enabled: false` disables registration. No serial access, Modbus
+writes, alarm interpretation or unverified hardware metrics are provided.
+
+The vendor relay retains only its last receiver. The default denies receiver
+registration. After on-site sole-receiver confirmation, the deployment operator
+may set `M20_GAS_RELAY_EXCLUSIVE=true`; false or invalid environment values
+override YAML and deny access. MCP arguments cannot authorize takeover.
+Driver startup only prepares the DDS publisher; explicit Card `start` registers
+the UDP receiver. `query/info` report the latest data and `stop` releases the
+local worker/socket without destroying the shared Bridge. Stop does not
+guarantee vendor-side unregister. Repeated start does not register twice.
+Samples older than three seconds or invalid/disconnected data expose null
+concentrations and `fresh=false`. Start after stop/disconnect establishes a new
+receiver and waits for a new sample.
+
+The gas publisher shares the bundle's DDS Bridge. The deployment manifest
+adds only the default-false relay authorization setting.

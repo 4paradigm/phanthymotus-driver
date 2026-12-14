@@ -31,3 +31,7 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+gas_sensor:
+  enabled: true
+  allow_exclusive_registration: false

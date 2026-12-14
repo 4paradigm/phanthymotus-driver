@@ -608,6 +608,14 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        gas_cfg = {"enabled": True, **config.get("gas_sensor", {})}
+        if gas_cfg["enabled"] is True:
+            from gas_sensor import GasSensorPlugin
+            gas = GasSensorPlugin(nodes, namespace, gas_cfg)
+            # Declare its lane before Bridge.start; no vendor registration here.
+            if nodes.core_bridge is not None:
+                gas.prepare_publisher()
+            plugins.append(gas)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:

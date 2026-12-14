@@ -181,8 +181,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                             for card in bundle.get_all_tools():
                                 name = card["name"]
                                 with self.subTest(card=name):
-                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    start = "running" if name in ("motion_events", "battery") else "ready"
+                                    self.assertEqual("idle" if name == "gas_sensor" else "ready",
+                                                     bundle.dispatch(name, {"action": "info"})["state"])
+                                    start = ("error" if name == "gas_sensor" else
+                                             "running" if name in ("motion_events", "battery") else "ready")
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
