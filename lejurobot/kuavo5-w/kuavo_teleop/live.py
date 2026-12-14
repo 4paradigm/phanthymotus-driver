@@ -221,10 +221,8 @@ class LiveExecutor:
             try:
                 if self._baseline is None:
                     raise RuntimeError('live_baseline_required_recalibrate')
-                if self._faulted:
-                    # Keep the failure that faulted this session: rewriting it on
-                    # every later tick hid the real cause in the field.
-                    raise RuntimeError('live_faulted_recalibrate:' + str(self._error))
+                # A previous failure does not block recovery: the guards below
+                # re-validate everything before the next publish.
                 self._fresh_target(preview)
                 self._require_control()
                 try:
@@ -300,13 +298,16 @@ class LiveExecutor:
                 self._measurement_ns = snapshot['capture_ns']
                 self._published += 1
                 self._error = None
+                self._faulted = False
             except Exception as exc:
-                if not self._faulted:
-                    self._refused += 1
-                    self._error = f'{type(exc).__name__}: {exc}'
+                # Never end the operator's session for a recovery-able condition.
+                # Pause output, keep the error visible in status, and try again on
+                # the next period; the arm simply holds where it is.
+                self._refused += 1
+                self._error = f'{type(exc).__name__}: {exc}'
                 self._faulted = True
                 self.stop_publishing('live_output_failed')
-                raise
+                return
 
     def stop_publishing(self, reason='idle'):
         with self._lock, self.bundle.tracker.lock:

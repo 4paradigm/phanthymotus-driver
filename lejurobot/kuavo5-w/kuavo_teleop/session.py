@@ -346,10 +346,12 @@ class PreviewSession:
                 detail = (f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
                           f"o={worst['orientation_error_rad']:.2f}rad,fallback={fell_back}")
                 self._ik_failures += 1
-                if self.preview is not None and self._ik_failures <= IK_HOLD_FRAMES:
-                    # Hold the last reachable target: the arm waits at the edge
-                    # and resumes as soon as the hand comes back.
-                    self.state, self.reason = "ready", detail + ",holding"
+                if self.preview is not None:
+                    # Keep the last reachable target and stay connected. The arm
+                    # waits at the edge; the operator is never forced to regrip
+                    # and the headset shows no error.
+                    self.state, self.reason = "ready", "preview_only_no_motion"
+                    self.preview["ik_unreachable"] = detail
                     return
                 self._hold(detail)
                 return

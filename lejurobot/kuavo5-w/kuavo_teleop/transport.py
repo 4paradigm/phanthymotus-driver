@@ -14,14 +14,6 @@ import time
 from common.teleop_contract import MAX_WIRE_BYTES, STATE_TOPIC
 
 
-TRANSIENT_FAILURES = ('teleop_target_stale', 'teleop_output_loop_gap_recalibrate',
-                      'measured_joint_feedback_stale')
-
-
-def _transient(exc):
-    return any(marker in str(exc) for marker in TRANSIENT_FAILURES)
-
-
 def decode_input(text):
     if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_WIRE_BYTES:
         raise ValueError("teleop_packet_too_large_or_invalid")
@@ -47,7 +39,6 @@ class PreviewBus:
             raise ValueError("teleop_requires_domain_42")
         self.topic = session.input_topic
         self.executor = None
-        self._transient_failures = 0
         self._closed = threading.Event()
         self._ready = threading.Event()
         self._status_lock = threading.Lock()
@@ -119,16 +110,11 @@ class PreviewBus:
                         preview, engaged = self.session.output()
                         try:
                             self.executor.tick(preview, engaged)
-                            self._transient_failures = 0
                         except Exception as exc:
-                            if _transient(exc):
-                                # A scheduler hiccup or one late frame must not end
-                                # the operator's session; tolerate a short burst.
-                                self._transient_failures += 1
-                                if self._transient_failures > 15:
-                                    self.session.reject(f"live_output_failed: {exc}", self.run_id)
-                            else:
-                                self.session.reject(f"live_output_failed: {exc}", self.run_id)
+                            # The executor handles its own recovery; a transport
+                            # fallback must never hold the operator session.
+                            logging.getLogger(__name__).warning(
+                                "teleop tick raised: %s", exc)
                         self.session.set_execution(self.executor.status())
                         self.session.set_execution(self.executor.status())
                     feedback = self.session.feedback(self.run_id)

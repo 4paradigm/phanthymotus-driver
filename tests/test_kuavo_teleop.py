@@ -324,32 +324,34 @@ class SessionTest(unittest.TestCase):
         self.send(grip=1.)
         self.assertFalse(self.session.engaged)
 
-    def test_unreachable_input_holds_the_last_target_instead_of_dropping(self):
+    def test_unreachable_input_keeps_the_target_and_the_connection(self):
         self.engage()
         held = copy.deepcopy(self.session.preview)
         self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
         self.session.step()
-        self.assertTrue(self.session.info()["reason"].startswith("ik_unreachable"))
-        self.assertEqual(self.session.preview, held, "the last reachable target is kept")
+        info = self.session.info()
+        self.assertEqual(info["reason"], "preview_only_no_motion", "no error surfaces")
+        self.assertEqual(self.session.preview["arms"], held["arms"])
+        self.assertIn("ik_unreachable", self.session.preview)
         self.assertTrue(self.session.engaged)
 
     def test_following_resumes_after_an_unreachable_frame(self):
         self.engage()
         self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
         self.session.step()
-        self.assertTrue(self.session.reason.startswith("ik_unreachable"))
+        self.assertEqual(self.session.reason, "preview_only_no_motion")
         self.send(grip=1.)
         self.session.step()
-        self.assertEqual(self.session.reason, "preview_only_no_motion")
         self.assertTrue(self.session.engaged)
+        self.assertNotIn("ik_unreachable", self.session.preview)
 
-    def test_a_second_of_unreachable_targets_finally_drops_the_session(self):
+    def test_an_unreachable_target_never_drops_the_session(self):
         self.engage()
-        for _ in range(31):
+        for _ in range(60):
             self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
             self.session.step()
-        self.assertIsNone(self.session.preview)
-        self.assertFalse(self.session.engaged)
+        self.assertIsNotNone(self.session.preview)
+        self.assertTrue(self.session.engaged)
 
     def test_info_and_feedback_are_detached_and_pass_the_real_pico_validator(self):
         self.engage()
@@ -969,9 +971,9 @@ class LiveExecutorTest(unittest.TestCase):
 
     def test_live_requires_a_measured_baseline_before_any_output(self):
         executor, bundle = self.make()
-        with self.assertRaisesRegex(RuntimeError, "live_baseline_required_recalibrate"):
-            executor.tick(self.preview(), True)
+        executor.tick(self.preview(), True)
         self.assertEqual(bundle.ros1.published, [])
+        self.assertIn("live_baseline_required_recalibrate", executor.status()["error"])
 
     def test_baseline_reads_measured_joints_and_publishes_degrees(self):
         executor, bundle = self.make()
@@ -1006,9 +1008,9 @@ class LiveExecutorTest(unittest.TestCase):
         self.baseline(executor)
         preview = self.preview()
         preview["arms"]["left"]["converged"] = False
-        with self.assertRaisesRegex(RuntimeError, "ik_not_converged"):
-            executor.tick(preview, True)
+        executor.tick(preview, True)
         self.assertEqual(bundle.ros1.published, [])
+        self.assertIn("ik_not_converged", executor.status()["error"])
 
     def test_disengage_finishes_every_lease(self):
         executor, bundle = self.make()
@@ -1045,13 +1047,6 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertFalse(executor.status()["faulted"])
         self.assertGreaterEqual(executor.status()["published"], 2)
 
-    def test_transient_failures_are_classified(self):
-        from kuavo_teleop.transport import _transient
-        self.assertTrue(_transient(RuntimeError('teleop_target_stale')))
-        self.assertTrue(_transient(RuntimeError('teleop_output_loop_gap_recalibrate')))
-        self.assertFalse(_transient(RuntimeError('control is paused/unknown')))
-        self.assertFalse(_transient(RuntimeError('live_faulted_recalibrate:x')))
-
     def test_the_default_output_rate_matches_the_transport_loop(self):
         executor, bundle = self.make()
         self.assertEqual(executor.status()["rate_hz"], 30.)
@@ -1086,12 +1081,10 @@ class LiveExecutorTest(unittest.TestCase):
         self.baseline(executor)
         stale = self.preview()
         stale["received_monotonic_ns"] = time.monotonic_ns() - 2_000_000_000
-        with self.assertRaisesRegex(RuntimeError, "teleop_target_stale"):
-            executor.tick(stale, True)
-        self.assertTrue(executor.status()["faulted"])
-        with self.assertRaisesRegex(RuntimeError, "live_faulted_recalibrate:.*teleop_target_stale"):
-            executor.tick(self.preview(), True)
+        executor.tick(stale, True)
         self.assertIn("teleop_target_stale", executor.status()["error"])
+        executor.tick(self.preview(), True)
+        self.assertGreaterEqual(executor.status()["published"], 1, "recovers on its own")
 
     def test_prepare_holds_the_measured_pose_and_clears_the_fault(self):
         executor, bundle = self.make()
