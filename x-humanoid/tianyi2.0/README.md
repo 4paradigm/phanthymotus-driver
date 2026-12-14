@@ -596,7 +596,7 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 ## Head servo card
 
 `head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
-(`head_link`, domain-42 `control/velocity` input -> domain-0 `/head/cmd_pos`
+(`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
 position increments). It accepts `motus.control/1` `twist` messages using `wy`
 (pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
 `vz`, and `wx` are pinned to `[0, 0]`.
@@ -617,9 +617,12 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
   `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
   `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
-  emergency stop. A 500 ms watchdog anchors the target to actual head feedback
-  on stream silence, and live `config` updates call `ControlSink.reconfigure()`
-  in place so sequence arbitration and `max_delta_per_step` baselines survive.
+  emergency stop. Explicit zero-velocity braking after motion, the 500 ms
+  watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
+  command so the motor controller stops immediately without coasting to the
+  `max_lead_deg` lookahead, and live `config` updates call
+  `ControlSink.reconfigure()` in place so sequence arbitration and
+  `max_delta_per_step` baselines survive.
 
 ## Head camera snapshot card
 

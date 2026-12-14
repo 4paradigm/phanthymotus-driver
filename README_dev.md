@@ -648,8 +648,10 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `sensor/mapping` | 2D Occupancy map | `hint === 'sensor/mapping'` |
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
 | `state/extrinsic` | Computation sidecar (no dashboard renderer) | JSON transform sidecar (`motus.camera_mount/1`) |
-| `control/velocity` | Text / KV panel | `motus.control/1` `twist` — see "Continuous Control" |
-| `control/joint` | Text / KV panel | `motus.control/1` joint modes |
+| `control/velocity` | Control bar panel | `motus.control/1` chassis `twist` — see "Continuous Control" |
+| `control/head_velocity` | Control bar panel | `motus.control/1` head `twist` (`wy`/`wz`; separates head from chassis ports) |
+| `control/waist_velocity` | Control bar panel | `motus.control/1` waist `twist` (separates waist from chassis ports) |
+| `control/joint` | Control bar panel | `motus.control/1` joint modes |
 | (no hint) | Activity stream | Fallback when no format specified |
 
 The last three carry a declared schema rather than free-form JSON, and the port

@@ -552,6 +552,8 @@ class TianyiDeviceBundle:
             self._head_servo = HeadServoPlugin(
                 plugins_cfg["head_servo"], namespace, ros2,
                 conflict=self._head_motion_problem)
+            if self._head_gesture is not None:
+                self._head_gesture._head_owner_busy = self._head_servo.reserves_head
             self._plugins.append(self._head_servo)
             print("[bundle] HeadServoPlugin loaded")
 
@@ -641,7 +643,8 @@ class TianyiDeviceBundle:
             "head_gesture": {"nod", "shake", "scan", "tilt", "reset"},
         }
         if head_servo is not None and (
-                tool_name == "head_servo" or tool_name in head_motions):
+                (tool_name == "head_servo" and action != "info")
+                or tool_name in head_motions):
             with self._head_command_lock:
                 if action in head_motions.get(tool_name, set()) and head_servo.reserves_head():
                     return {
