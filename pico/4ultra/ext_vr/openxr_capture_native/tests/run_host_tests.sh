@@ -39,11 +39,6 @@ fi
   -o "$build_dir/overlay_text_test"
 "$build_dir/overlay_text_test"
 
-"${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -pedantic \
-  -I"$project_dir/app/src/main/cpp" "$project_dir/tests/frame_timing_test.cpp" \
-  -o "$build_dir/frame_timing_test"
-"$build_dir/frame_timing_test"
-
 for headset in meta pico; do
   case "$headset" in
     meta)

@@ -1,10 +1,10 @@
-"""A3 双臂示教与 G1 共用工作台。录制、停止和回放均由 teleop_control 执行。"""
+"""A3 双臂示教工作台。录制、停止和回放均由 teleop_control 执行。"""
 
 import math
 import secrets
 import time
 
-from unitree.g1.skill_workbench import TeachingPlugin
+from .skill_workbench import TeachingPlugin
 from .teleop_replay import COMPLETION_TIMEOUT
 
 

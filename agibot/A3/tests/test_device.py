@@ -448,12 +448,13 @@ class ToolInventoryTests(unittest.TestCase):
                     build_bundle_plugins(config)
                 nodes.assert_not_called()
 
-    def test_image_packages_shared_teaching_workbench(self):
+    def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
-        self.assertIn("../../unitree/g1/skill_workbench", manifest["build_context_extras"])
-        # build.sh places each extra under its basename in the temporary Docker context.
+        self.assertEqual(manifest["build_context_extras"], ["../../common"])
+        for filename in ("__init__.py", "service.py", "package.py", "workbench.html"):
+            self.assertTrue((DEVICE_DIR / "skill_workbench" / filename).is_file())
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
-        self.assertIn("COPY skill_workbench/ /work/unitree/g1/skill_workbench/", dockerfile)
+        self.assertIn("COPY skill_workbench/ /work/agibot/A3/skill_workbench/", dockerfile)
         copied = {source for line in dockerfile.splitlines()
                   if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
                   for source in line.split()[1:-1]}

@@ -397,7 +397,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.events[0]["data"], "0")
 
     def test_core_environment_is_loopback_and_clears_robot_discovery(self):
-        profile = Path(__file__).resolve().parents[3]/"pico/4ultra/dds-local.xml"
+        profile = io.StringIO("""<dds xmlns="http://www.eprosima.com"><profiles>
+          <transport_descriptors><transport_descriptor>
+            <transport_id>lo_only</transport_id><type>UDPv4</type>
+            <interfaceWhiteList><address>127.0.0.1</address></interfaceWhiteList>
+          </transport_descriptor></transport_descriptors>
+          <participant is_default_profile="true"><rtps>
+            <userTransports><transport_id>lo_only</transport_id></userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+          </rtps></participant>
+        </profiles></dds>""")
         with patch.dict("os.environ", {"ROS_DISCOVERY_SERVER": "robot", "ROS_SUPER_CLIENT": "TRUE"}):
             env = core_environment(profile)
         self.assertEqual(env["ROS_DOMAIN_ID"], "42")

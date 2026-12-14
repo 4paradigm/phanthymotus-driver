@@ -510,7 +510,7 @@ void OpenXrCapture::CreateSwapchains() {
   }
 }
 
-void OpenXrCapture::PollEvents(FrameTimingWindow& timings) {
+void OpenXrCapture::PollEvents() {
   if (instance_ == XR_NULL_HANDLE) {
     return;
   }
@@ -525,8 +525,6 @@ void OpenXrCapture::PollEvents(FrameTimingWindow& timings) {
       const auto* changed =
           reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
       if (changed->session == session_) {
-        // Loss and regain of focus may arrive in the same poll.
-        if (changed->state != XR_SESSION_STATE_FOCUSED) timings.Reset();
         HandleSessionState(changed->state);
       }
     } else if (event.type == XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB) {
@@ -579,20 +577,16 @@ void OpenXrCapture::HandleSessionState(XrSessionState state) {
   }
 }
 
-bool OpenXrCapture::RenderFrame(FrameSample* sample, FrameTiming& timing) {
+bool OpenXrCapture::RenderFrame(FrameSample* sample) {
   if (!session_running_) {
     return false;
   }
   XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
   XrFrameState frame_state{XR_TYPE_FRAME_STATE};
-  using Clock = FrameTiming::Clock;
-  const auto wait_start = Clock::now();
   Check(xrWaitFrame(session_, &wait_info, &frame_state), "xrWaitFrame");
-  timing.wait = Clock::now() - wait_start;
   XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
   Check(xrBeginFrame(session_, &begin_info), "xrBeginFrame");
 
-  const auto render_start = Clock::now();
   std::vector<XrCompositionLayerProjectionView> projection_views;
   if (frame_state.shouldRender == XR_TRUE) {
     RenderProjection(frame_state.predictedDisplayTime, &projection_views);
@@ -600,11 +594,8 @@ bool OpenXrCapture::RenderFrame(FrameSample* sample, FrameTiming& timing) {
 
   view_visible_ = frame_state.shouldRender == XR_TRUE && !projection_views.empty();
   const bool sample_ready = focused() && sample != nullptr;
-  const auto sync_start = Clock::now();
-  timing.render = sync_start - render_start;
   if (sample_ready) {
     SyncActions(frame_state.predictedDisplayTime, sample);
-    timing.sync = Clock::now() - sync_start;
   }
 
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -626,9 +617,7 @@ bool OpenXrCapture::RenderFrame(FrameSample* sample, FrameTiming& timing) {
       reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthrough_layer), layer};
   end_info.layerCount = view_visible_ ? 2 : 0;
   end_info.layers = view_visible_ ? layers.data() : nullptr;
-  const auto end_start = Clock::now();
   Check(xrEndFrame(session_, &end_info), "xrEndFrame");
-  timing.end = Clock::now() - end_start;
   return sample_ready;
 }
 
@@ -729,6 +718,23 @@ void OpenXrCapture::SyncActions(XrTime predicted_display_time, FrameSample* samp
       sample->left_input.correct_handedness &&
       sample->right_input.correct_handedness;
   sample->monotonic_ns = MonotonicNanoseconds();
+  static std::int64_t last_trace_ns = -2'000'000'000LL;
+  if (*sample->monotonic_ns - last_trace_ns >= 2'000'000'000LL) {
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "MotusOpenXrCapture",
+        "OpenXR sample: tracking=%d/%d/%d active=%d/%d trigger=%.2f/%.2f squeeze=%.2f/%.2f",
+        sample->head.valid,
+        sample->left_controller.valid,
+        sample->right_controller.valid,
+        sample->left_input.active,
+        sample->right_input.active,
+        sample->left_input.buttons[0],
+        sample->right_input.buttons[0],
+        sample->left_input.buttons[1],
+        sample->right_input.buttons[1]);
+    last_trace_ns = *sample->monotonic_ns;
+  }
 }
 
 bool OpenXrCapture::HasAllowedInteractionProfile(

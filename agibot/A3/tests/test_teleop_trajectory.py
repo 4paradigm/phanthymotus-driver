@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3 import teleop_trajectory as trajectory
 from agibot.A3.teleop_trajectory import Capture, MAX_BYTES, MAX_DURATION_NS, MAX_FRAMES, SCHEMA, trajectory_store
-from unitree.g1.skill_workbench.package import pack, unpack
+from agibot.A3.skill_workbench.package import pack, unpack
 
 
 class TrajectoryFiles(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""A3 teaching through the shared workbench, with only the controller replaced."""
+"""Exercise the A3 workbench using a simulated controller."""
 import math
 from pathlib import Path
 import sys

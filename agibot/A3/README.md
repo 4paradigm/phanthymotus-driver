@@ -7,13 +7,13 @@ A3 和 G1 一样在画布提供**两张独立卡片**。两张卡共用 [#699 �
 | 卡片 | 作用 | 画布操作 |
 |---|---|---|
 | `teleop_control`（Control） | 接收手柄输入，控制跟随与轨迹回放 | 连接 `teleop_device`，启动项目 |
-| `a3_teaching`（Teaching） | 打开 G1 共用的「录制技能」工作台 | 添加独立卡片，无需再接一条 PICO 线 |
+| `a3_teaching`（Teaching） | 打开 A3 的「录制技能」工作台，布局和操作步骤沿用 G1 | 添加独立卡片，无需再接一条 PICO 线 |
 
 `teleop_device` 是 PICO 输入源。只跟踪手臂时，项目启动并显示 `ready` 后无需再次点击 Control 的「执行」。
 
 ### 画布操作
 
-1. 头显只能访问 HDU 时，按 [HDU 到 ADU 转发说明](../../scripts/a3-pico-forward/README.md) 配置入口。PICO 通过 HDU 的 15743 端口连接 ADU 上的设备驱动。
+1. 沿用现有 PICO 设备驱动和头显应用。头显只能访问 HDU 时，按 [HDU 到 ADU 转发说明](../../scripts/a3-pico-forward/README.md) 配置入口。PICO 通过 HDU 的 15743 端口连接 ADU 上的设备驱动。
 2. 在画布中把 `teleop_device` 连到 `teleop_control`。设备卡齿轮页提供配对入口，控制卡齿轮页显示“无需配置”。现场准备条件见 [部署说明](PICO_PREVIEW.md#现场运行与检查流程)。默认实机启动会自动关闭正在运行的 `motion_player`，停止项目或回放交权后恢复本次关闭的服务。原来已停的服务保持原状。`humanoid_policy` 不参与交接。
 3. 启动项目，松开两侧握把，长按 X+A 一秒标定。松键后同时握住两侧开始跟随。松开任一侧暂停，双松再双握继续。长按 Y+B 一秒结束本轮。
 4. 松开握把后打开 `a3_teaching` 的「录制技能」，首页显示双臂与腰部反馈、机型与标定、控制状态、VR 通道四项待检查。依次点「检查设备」「进入录制」「开始录制」，双握示范。

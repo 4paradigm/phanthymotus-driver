@@ -18,11 +18,7 @@ class IkOverlayRenderer {
   }
   void Draw(const IkVisualization& value,const XrView& eye,const XrPosef& center,bool connected,bool show_model=false,bool assigned=true) {
     if(!program_) Initialize();
-    // Reuse scratch capacity between eyes and frames, never the old geometry.
-    auto& vertices=vertices_;
-    auto& text_outline=text_outline_;
-    auto& text_fill=text_fill_;
-    vertices.clear();text_outline.clear();text_fill.clear();
+    std::vector<float> vertices, text_outline, text_fill;
     auto* destination=&vertices;
     auto rotate=[](XrQuaternionf q,IkPoint p){
       IkPoint u{q.x,q.y,q.z};
@@ -32,8 +28,6 @@ class IkOverlayRenderer {
       return p;
     };
     const auto inverse=XrQuaternionf{-eye.pose.orientation.x,-eye.pose.orientation.y,-eye.pose.orientation.z,eye.pose.orientation.w};
-    const float left=std::tan(eye.fov.angleLeft),right=std::tan(eye.fov.angleRight);
-    const float down=std::tan(eye.fov.angleDown),up=std::tan(eye.fov.angleUp);
     float alpha=1.f;
     auto vertex=[&](IkPoint p,IkPoint color){
       auto world=rotate(center.orientation,p);
@@ -41,6 +35,8 @@ class IkOverlayRenderer {
       world[1]+=center.position.y-eye.pose.position.y;
       world[2]+=center.position.z-eye.pose.position.z;
       auto view=rotate(inverse,world);
+      const float left=std::tan(eye.fov.angleLeft),right=std::tan(eye.fov.angleRight);
+      const float down=std::tan(eye.fov.angleDown),up=std::tan(eye.fov.angleUp);
       float depth=-view[2];
       destination->insert(destination->end(),{2*view[0]/(right-left)-(right+left)/(right-left)*depth,
                                      2*view[1]/(up-down)-(up+down)/(up-down)*depth,0,depth,
@@ -178,7 +174,6 @@ class IkOverlayRenderer {
     glBindVertexArray(0);glBindBuffer(GL_ARRAY_BUFFER,0);glUseProgram(0);
   }
  private:
-  std::vector<float> vertices_, text_outline_, text_fill_;
   GLuint program_{0},buffer_{0},vao_{0};
   void Initialize(){
     auto shader=[](GLenum type,const char* source){GLuint id=glCreateShader(type);glShaderSource(id,1,&source,nullptr);glCompileShader(id);GLint ok=0;glGetShaderiv(id,GL_COMPILE_STATUS,&ok);if(!ok){glDeleteShader(id);throw std::runtime_error("IK overlay shader compile failed");}return id;};

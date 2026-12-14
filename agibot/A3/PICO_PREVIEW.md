@@ -114,7 +114,7 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 3. 启动后，`teleop_control` 在独立协调进程及隔离域 42/232 桥接进程中运行；启动及每 4 秒持续探测 MDU `:56444` 确认 `motion_player` 未监听，持续监测 `GetAction`（`MOTION`）、三路急停开关和 `/motion/control/arm_joint_command` 外部写入流。任一前提不满足或超时均自动暂停输出。
 4. 松开握把，长按 X+A 1 秒标定。松键后握住两侧 Grip 开始跟随。松开任一握把暂停，双松后重握继续。长按 Y+B 1 秒结束本轮。
 5. 若数值进程异常退出，重新调用画布已有的 `start`。这会重建已退出的求解进程，清除旧目标，等待重新握持。健康会话重复启动不会重建。桥接故障或外部命令侵入时，先查明原因再停止并重启卡片。
-6. 示教请另加 `a3_teaching` 卡片，打开与 G1 共用的工作台。两张卡共用一个遥操会话。参见[两张卡片的使用流程](README.md)。
+6. 示教请另加 `a3_teaching` 卡片，打开 A3 的[本地工作台](skill_workbench/)。工作台从 G1 复制后独立维护，A3 镜像只需要 A3 目录和 `common`。两张卡共用一个遥操会话。参见[两张卡片的使用流程](README.md)。
 
 ### motion_player 自动交接
 

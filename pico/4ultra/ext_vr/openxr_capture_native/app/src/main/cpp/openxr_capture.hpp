@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "motus/openxr_capture/frame_v1.hpp"
-#include "frame_timing.hpp"
 #include "runtime_profile.hpp"
 #include "ik_overlay_renderer.hpp"
 
@@ -28,13 +27,13 @@ class OpenXrCapture final {
   OpenXrCapture& operator=(const OpenXrCapture&) = delete;
 
   void Initialize(android_app* app);
-  void PollEvents(FrameTimingWindow& timings);
+  void PollEvents();
   void SetDevicePanel(bool connected, bool assigned) { paired_connected_ = connected; assigned_ = assigned; }
   void SetVisualization(const IkVisualization& value) { visualization_ = value; }
 
   // Drives xrWaitFrame/xrBeginFrame/xrEndFrame and returns a controller sample
   // only while the runtime grants FOCUSED input ownership.
-  bool RenderFrame(FrameSample* sample, FrameTiming& timing);
+  bool RenderFrame(FrameSample* sample);
 
   [[nodiscard]] bool session_running() const { return session_running_; }
   [[nodiscard]] bool focused() const { return session_state_ == XR_SESSION_STATE_FOCUSED && passthrough_ready_ && view_visible_; }
