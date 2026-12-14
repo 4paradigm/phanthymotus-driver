@@ -41,6 +41,9 @@ WARM_LIFE_S = 2 * 60
 # Edge started from the scheduled task goes down with it, so the worker stays
 # while the login window is open — up to this long.
 LOGIN_WAIT_S = 15 * 60
+# While that window is open, re-snapshot it now and then: the operator may sign
+# in at any moment, and the task takes Edge away with it when it ends.
+LOGIN_CAPTURE_S = 15
 # install.ps1 stops the task after 20 minutes, killing Edge and any print in
 # progress. Leave between jobs while there is still room for the longest one
 # (a print: 150 s by default).
@@ -138,6 +141,7 @@ def main() -> int:
     started_at = time.monotonic()
     idle_since = started_at
     next_login_check = 0.0
+    next_capture = 0.0
     try:
         while True:
             now = time.monotonic()
@@ -148,8 +152,16 @@ def main() -> int:
             visible_site = worker._site is not None and not worker._site._headless
             idle_limit = VISIBLE_IDLE_EXIT_S if visible_site or age >= WARM_LIFE_S else IDLE_EXIT_S
             if idle >= idle_limit and now >= next_login_check:
-                if idle >= LOGIN_WAIT_S or not login_window_open(PROFILE):
+                if idle >= LOGIN_WAIT_S:
                     break
+                if not login_window_open(PROFILE):
+                    break
+                # Keep a snapshot while we wait for the operator. The login
+                # window dies with this task, and a sign-in made just before
+                # that used to be lost because nothing captured it first.
+                if now >= next_capture:
+                    capture_login_state(PROFILE)
+                    next_capture = now + LOGIN_CAPTURE_S
                 next_login_check = now + 5
             pending = sorted(JOBS.glob("*.request.json"), key=lambda p: p.stat().st_mtime)
             if not pending:
@@ -181,6 +193,13 @@ def main() -> int:
             idle_since = time.monotonic()
     finally:
         worker.close()
+        # Best effort: the task is about to take Edge down with it, so save a
+        # login that is still open even when the idle loop never got to it.
+        try:
+            if login_window_open(PROFILE):
+                capture_login_state(PROFILE)
+        except Exception:
+            pass
     return 0
 
 

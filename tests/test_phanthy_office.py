@@ -667,7 +667,8 @@ def test_worker_stays_while_the_login_window_is_open(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "DATA", tmp_path)
     monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(worker, "IDLE_EXIT_S", 0)
-    monkeypatch.setattr(worker, "login_window_open", lambda profile: next(checks))
+    monkeypatch.setattr(worker, "login_window_open", lambda profile: next(checks, False))
+    monkeypatch.setattr(worker, "capture_login_state", lambda profile: True)
     monkeypatch.setattr(worker.time, "sleep", lambda s: None)
     clock = iter(range(0, 10**6, 3))
     monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
@@ -687,6 +688,7 @@ def _run_worker_loop(monkeypatch, tmp_path, ticks, login_open):
     monkeypatch.setattr(worker, "DATA", tmp_path)
     monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
     monkeypatch.setattr(worker, "login_window_open", lambda profile: login_open)
+    monkeypatch.setattr(worker, "capture_login_state", lambda profile: True)
     monkeypatch.setattr(worker.time, "sleep", lambda s: None)
     clock = iter(ticks)
     monkeypatch.setattr(worker.time, "monotonic", lambda: reads.append(1) or next(clock))
@@ -961,3 +963,39 @@ def test_install_locks_down_the_plaintext_login_snapshot():
     assert "icacls" in script
     assert "S-1-5-18" in script and "S-1-5-32-544" in script
     assert "VISITOR_STATE_ACL_FAILED" in script
+
+
+def test_a_login_captured_while_the_window_is_open_is_replayed_later(edge, monkeypatch, tmp_path):
+    """The operator logs in, then the window ends with the task before any job:
+    the idle loop must have snapshotted it, or the next job is logged out."""
+    launched, _ = edge
+    profile = tmp_path / "edge-profile"
+    for name, value in (("PROFILE", profile), ("DATA", tmp_path), ("JOBS", tmp_path / "jobs"),
+                        ("IDLE_EXIT_S", 0)):
+        monkeypatch.setattr(worker, name, value)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    clock = iter(range(0, 10**6, 3))
+    monkeypatch.setattr(worker.time, "monotonic", lambda: next(clock))
+    checks = iter([True, True, False])   # window open, still open, then gone
+    monkeypatch.setattr(worker, "login_window_open", lambda p: next(checks, False))
+    exp = 4_000_000_000
+    token = _jwt(exp)
+    captured = []
+
+    def capture(target):
+        captured.append(target)
+        target.mkdir(parents=True, exist_ok=True)
+        visitor_site._state_file(target).write_text(visitor_site.json.dumps(
+            {"cookies": [{"name": "token", "value": token, "domain": "visit.example",
+                          "path": "/", "expires": exp}], "origins": []}))
+
+    monkeypatch.setattr(worker, "capture_login_state", capture)
+    stdout, stderr = sys.stdout, sys.stderr
+    try:
+        assert worker.main() == 0
+    finally:
+        sys.stdout.close()
+        sys.stdout, sys.stderr = stdout, stderr
+    assert captured, "a login window that ends with the task must be snapshotted"
+    visitor_site.VisitorSite(CONFIG["page_url"], profile)._browser()
+    assert launched[-1].cookies[0]["name"] == "token"
