@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("obstacle_state", {}).get("enabled", False) is True:
+        from obstacle_state import build as build_obstacle_state
+        plugins.append(build_obstacle_state(nodes, namespace, config.get("obstacle_state", {})))
     return plugins
