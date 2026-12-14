@@ -38,12 +38,20 @@ with `loco_state` and reconnect its display stream.
 `loco_servo` is deployed as the independent **PrimeBot Q1 Loco Servo** Driver on
 port `15752`. It is not part of this Explorer Bundle. See
 [`primebot/q1_loco_servo/README.md`](../q1_loco_servo/README.md) for its input,
-dry-run limits and verification steps.
+dry-run defaults, live enablement and validation steps.
 
-The independent card does not coordinate with `loco` or
-`loco_relative_move` through an in-process lock. It remains dry-run only until
-an explicit cross-container control lease, watchdog stop path and measured Q1
-hardware validation are implemented.
+Live motion is disabled by default. Enabling it requires `Q1_ENABLE_LIVE_SERVO=1`
+in both the Q1 and `loco_servo` deployments, the same private
+`Q1_SERVO_BRIDGE_TOKEN` (at least 32 characters) in both containers, and an
+explicit `loco_servo.start` call with `dry_run=false` and
+`confirm_hardware=true`. The signed cross-container bridge validates each
+short-lived velocity frame. The Q1 vendor controller independently checks
+telemetry, WALK mode, velocity limits, a 500 ms command lease and watchdog stop;
+it also blocks servo commands while `loco` or `loco_relative_move` owns the base.
+After such an action, a fresh zero-velocity frame is required before servo motion
+can resume. These software safeguards do not replace attended, low-speed
+validation on the actual robot. See the
+[`loco_servo` deployment and validation notes](../q1_loco_servo/README.md).
 
 ## Factory motions with `preset_postures`
 

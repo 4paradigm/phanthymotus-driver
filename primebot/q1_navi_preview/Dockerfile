@@ -17,7 +17,10 @@ RUN set -eu; missing=""; \
       apt-get install -y --no-install-recommends $missing; \
       rm -rf /var/lib/apt/lists/*; \
     fi; \
-    if ! /usr/bin/python3 -c "import cv2" 2>/dev/null; then \
+    if /usr/bin/python3 -c "import cv2" 2>/dev/null; then \
+      echo "OpenCV is already available in ros-base; skipping the wheel install."; \
+    else \
+      echo "OpenCV is missing from ros-base; installing the pinned headless wheel."; \
       install_opencv() { \
         timeout -k 5s 180s /usr/bin/python3 -m pip install \
           --index-url "$1" --timeout 20 --retries 2 --progress-bar on --no-cache-dir \

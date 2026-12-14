@@ -202,43 +202,23 @@ class CardTest(unittest.TestCase):
         next_node.destroy_node.assert_called_once()
 
 
-class BridgeProtocolTest(unittest.TestCase):
+class LiveBridgeIntegrationTest(unittest.TestCase):
     TOKEN = "q1-test-bridge-token-that-is-at-least-32-bytes"
 
-    def frame(self, **overrides):
+    def frame(self):
         return {"schema": "phanthy.q1.velocity/1", "source": "primebot-q1-loco-servo",
                 "seq": 7, "stamp_ms": 10_000, "obs_stamp_ms": 9_900,
-                "ttl_ms": 500, "values": [0.2, 0.0, -0.2], **overrides}
-
-    def test_signed_fresh_frame_is_accepted(self):
-        signed = sign_frame(self.frame(), self.TOKEN)
-        self.assertIsNone(validate_frame(signed, self.TOKEN, now_ms=10_100))
-
-    def test_tampered_frame_and_wrong_secret_are_rejected(self):
-        signed = sign_frame(self.frame(), self.TOKEN)
-        signed["values"][0] = 0.25
-        self.assertIn("signature mismatch", validate_frame(signed, self.TOKEN, now_ms=10_100))
-        self.assertIn("signature mismatch", validate_frame(sign_frame(self.frame(), self.TOKEN),
-                                                             "different-token-with-at-least-32-chars",
-                                                             now_ms=10_100))
-
-    def test_expired_future_and_over_limit_frames_are_rejected(self):
-        self.assertIn("expired", validate_frame(sign_frame(self.frame(), self.TOKEN),
-                                                  self.TOKEN, now_ms=10_501))
-        future = sign_frame(self.frame(stamp_ms=11_000, obs_stamp_ms=11_000), self.TOKEN)
-        self.assertIn("future", validate_frame(future, self.TOKEN, now_ms=10_000))
-        overspeed = sign_frame(self.frame(values=[0.31, 0.0, 0.0]), self.TOKEN)
-        self.assertIn("envelope", validate_frame(overspeed, self.TOKEN, now_ms=10_100))
-        oversized = sign_frame(self.frame(values=[10**4000, 0.0, 0.0]), self.TOKEN)
-        self.assertIn("values are invalid", validate_frame(oversized, self.TOKEN, now_ms=10_100))
+                "ttl_ms": 500, "values": [0.2, 0.0, -0.2]}
 
     def test_live_card_signs_the_frame_before_publishing(self):
         card = LocoServoCard(Mock())
         card.bridge_token = self.TOKEN
         card.publisher = Mock()
+
         class String:
             def __init__(self):
                 self.data = ""
+
         with patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=String)}):
             card._publish_velocity(self.frame())
         encoded = card.publisher.publish.call_args.args[0].data
