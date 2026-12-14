@@ -68,3 +68,30 @@ respectively. After three seconds without a frame, the card reports stale
 and clears measurements until a new frame arrives. The stream follows
 the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
 The monitor and topic contract are based on PR #799.
+
+## HIKMICRO optical and thermal video
+
+
+The optional Pro cards use separate physical inputs. `inspection_camera`
+previews RTSP 102 (704×576) and snapshots ISAPI 101 (2688×1520).
+`thermal_camera` previews RTSP 202 (640×512) and snapshots ISAPI 201
+(1920×1080). RTSP 101 and 201 are the corresponding main streams. Leave
+the device PIP mode set to its existing `normal` mode for independent views.
+
+Enable each card explicitly in the approved Pro configuration and mount its
+existing HIKMICRO credential JSON and TLS certificate read-only. The
+two previews publish `image/jpeg` on distinct Card topics. Use `start`,
+`info` and `stop` on each Card, then open the corresponding Canvas topic.
+`snapshot` publishes an on-demand full-resolution image on that Card's
+`/snapshot` topic, even while preview is stopped. The thermal image shows
+the device palette and overlays. For numeric temperature data use the
+separate thermometry interface.
+
+`preview_width` and `preview_height` bound the output without cropping or
+upscaling. `target_fps` caps preview rate without generating repeated frames.
+`jpeg_fallback` is disabled by default. When enabled, a failing RTSP stream
+can temporarily publish low-rate ISAPI JPEGs; `info` then reports
+`source=jpeg_fallback` and `degraded=true`. Each Card reconnects and releases
+its own decoder. It uses the existing credential Secret for Digest RTSP and
+the verified certificate for HTTPS snapshot requests. The decoder's
+credential input stays on its private stdin and is absent from process args.

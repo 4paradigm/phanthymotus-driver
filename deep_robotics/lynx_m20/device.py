@@ -608,6 +608,11 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if config.get("inspection_camera", {}).get("enabled") is True:
+            from inspection_camera import build
+            camera = build(nodes, namespace, config["inspection_camera"])
+            camera.prepare_core()
+            plugins.append(camera)
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:
