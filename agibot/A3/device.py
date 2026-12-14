@@ -1851,7 +1851,7 @@ class A3Nodes:
     def release_teleop_arms(self):
         self._arm_command_lock.release()
 
-    def teleop_guard(self):
+    def teleop_guard(self, *, diagnostics=None):
         info = _mc_info(self.rpc, timeout=0.08)
         if info["action"] != "MOTION" or info["status"] != "RUNNING":
             return "robot_not_in_motion"
@@ -1859,6 +1859,16 @@ class A3Nodes:
         publishers = self.robot.get_publishers_info_by_topic(ARM_COMMAND_TOPIC)
         if (len(publishers) != 1
                 or (publishers[0].node_name, publishers[0].node_namespace) != local_endpoint):
+            if diagnostics is not None:
+                # 保留同名端点和未解析的端点，不能凭节点名推断服务归属或排除冲突。
+                names = sorted(f"{item.node_namespace.rstrip('/')}/{item.node_name}" for item in publishers)
+                diagnostics["arm_command_publishers"] = names
+                if not names:
+                    hint = "尚未发现本机双臂指令发布者，请检查驱动和 DDS 发现状态。"
+                else:
+                    hint = (f"双臂指令通道未独占，检测到 {len(names)} 个发布者（{'、'.join(names)}）。"
+                            "请松开双握把，核对重复驱动和原厂服务，待现场释放通道后重新确认。")
+                diagnostics["interlock_hint"] = hint
             return "arm_command_channel_not_exclusive"
         subscribers = self.robot.get_subscriptions_info_by_topic(ARM_COMMAND_TOPIC)
         if (self.arm_command_pub.get_subscription_count() <= 1

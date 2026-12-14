@@ -418,6 +418,8 @@ class ToolInventoryTests(unittest.TestCase):
 
     def test_relay_start_failure_is_fatal_when_cameras_use_host_relay(self):
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertLess(dockerfile.index("main._check_driver_port()"),
+                        dockerfile.index("if ! /work/agibot/A3/jazzy_relay.sh start; then"))
         self.assertIn("if ! /work/agibot/A3/jazzy_relay.sh start; then", dockerfile)
         self.assertIn("[fatal] host Jazzy relay is required for A3 cameras", dockerfile)
         self.assertIn("exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT", dockerfile)
@@ -4363,6 +4365,24 @@ class RobotSubnetIpTests(unittest.TestCase):
         main.socket.socket = FailingSocket
         self.addCleanup(setattr, main.socket, "socket", original_socket)
         self.assertEqual(main._robot_subnet_ip(), "")
+
+    def test_occupied_driver_port_rejects_start_before_dds_or_registration(self):
+        import socket
+
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            listener.listen(1)
+            with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}), \
+                    patch.object(main, "_select_profile") as setup, \
+                    patch("common.vendor_runtime.run_driver") as run:
+                with self.assertRaisesRegex(RuntimeError, str(port)):
+                    main.main()
+                setup.assert_not_called()
+                run.assert_not_called()
+        with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}):
+            main._check_driver_port()
 
     def test_select_profile_writes_profile_and_sets_env(self):
         # Successful path: on a robot-subnet host the profile must actually be

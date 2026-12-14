@@ -37,7 +37,9 @@ class Robot:
     def release_teleop_arms(self):
         self.claimed = False
 
-    def teleop_guard(self):
+    def teleop_guard(self, *, diagnostics):
+        if self.guard == "arm_command_channel_not_exclusive":
+            diagnostics["arm_command_publishers"] = ["/a3_driver", "/aimrt_humanoid_policy_node"]
         return self.guard
 
     def teleop_joint_feedback(self):
@@ -78,7 +80,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.update_guard()
 
     def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
-              finish=False, period_ns=10_000_000, solve=True):
+              finish=False, period_ns=10_000_000, solve=True, missing_button=None):
         self.now += period_ns
         self.sequence += 1
         frame = {
@@ -95,6 +97,8 @@ class ArmFollowerTest(unittest.TestCase):
                 ok: {"available": True, "pressed": confirm},
                 end: {"available": True, "pressed": finish},
             }}
+            if ok == missing_button:
+                frame[side]["controls"]["buttons"][ok] = {"available": False}
         self.follower.observe(frame)
         if solve:
             self.follower._solve_latest()
@@ -102,6 +106,7 @@ class ArmFollowerTest(unittest.TestCase):
 
     def engage(self, *, epoch=1):
         for _ in range(11):
+            self.follower.update_guard()
             self.frame(0., 0., epoch=epoch, confirm=True, period_ns=100_000_000)
         self.follower.update_guard()
         self.frame(0., 0., epoch=epoch)
@@ -285,9 +290,89 @@ class ArmFollowerTest(unittest.TestCase):
         self.robot.guard = None
         self.robot.failure = "emergency_stop_active"
         self.follower.update_guard()
+        self.frame(0., 0.)
         self.engage()
         self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
         self.assertEqual(self.robot.messages, [])
+
+    def test_interlock_prevents_confirmation_and_requires_new_press_after_release(self):
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        self.follower.update_guard()
+        self.engage()
+        status = self.follower.status()
+        self.assertEqual(status["reason"], self.robot.guard)
+        self.assertIn("/aimrt_humanoid_policy_node", status["arm_command_publishers"])
+        self.assertFalse(self.robot.claimed)
+        with self.assertRaisesRegex(ValueError, self.robot.guard):
+            self.follower.record_start()
+        self.robot.guard = None
+        self.follower.update_guard()
+        self.assertNotIn("arm_command_publishers", self.follower.status())
+        # 一直按住组合键不能在通道恢复后自动建立基准。
+        for _ in range(12):
+            self.follower.update_guard()
+            self.frame(0., 0., confirm=True, period_ns=100_000_000)
+        self.assertEqual(self.follower.status()["reason"], "release_controls_after_interlock")
+        self.frame(0., 0.)
+        self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
+        self.frame(1., 1.)
+        self.assertFalse(self.robot.messages)
+        self.engage()
+        self.assertEqual(len(self.robot.messages), 1)
+
+    def test_missing_button_or_held_grip_does_not_count_as_release(self):
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        self.follower.update_guard()
+        self.robot.guard = None
+        self.follower.update_guard()
+        for left, right, missing in ((0., 0., "x"), (0., 0., "a"), (1., 0., None), (0., 1., None)):
+            self.frame(left, right, missing_button=missing)
+            self.assertEqual(self.follower.status()["reason"], "release_controls_after_interlock")
+        self.frame(0., 0.)
+        self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
+        self.assertFalse(self.robot.messages)
+
+    def test_transient_interlock_cancels_confirmed_baseline_before_first_grip(self):
+        for _ in range(11):
+            self.follower.update_guard()
+            self.frame(0., 0., confirm=True, period_ns=100_000_000)
+        self.frame(0., 0.)
+        self.assertEqual(self.follower.status()["reason"], "grip_to_start")
+        for reason in ("arm_command_channel_not_exclusive", None):
+            self.robot.guard = reason
+            self.follower.update_guard()
+        self.frame(1., 1.)
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertFalse(self.robot.messages)
+        self.assertFalse(self.robot.claimed)
+
+    def test_interlock_stops_live_output_without_automatic_resume(self):
+        self.engage()
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        self.follower.update_guard()
+        self.assertFalse(self.robot.claimed)
+        self.assertFalse(self.follower.status()["active"])
+        self.robot.guard = None
+        self.follower.update_guard()
+        self.frame(1., 1.)
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertEqual(len(self.robot.messages), 1)
+
+    def test_interlock_blocks_replay_and_stops_an_existing_trial(self):
+        frames = [(0, (0.,) * 14), (10_000_000, (0.,) * 14)]
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        with self.assertRaisesRegex(ValueError, self.robot.guard):
+            self.follower.prepare_replay("a3-test.json", frames)
+        self.robot.guard = None
+        self.follower.prepare_replay("a3-test.json", frames)
+        self.follower.tick()
+        self.robot.guard = "arm_command_channel_not_exclusive"
+        self.follower.update_guard()
+        self.assertFalse(self.robot.claimed)
+        self.assertFalse(self.follower.status()["replay"]["active"])
+        self.assertEqual(len(self.robot.messages), 1)
 
     def test_lost_input_during_ik_cancels_the_in_flight_target(self):
         self.chains["left"].on_inverse = self.follower.invalidate_input
@@ -496,6 +581,20 @@ class RobotArmSafetyTest(unittest.TestCase):
             SimpleNamespace(node_name="motion_player", node_namespace="/"),
         ]
         self.assertEqual(self.nodes.teleop_guard(), "arm_command_channel_not_exclusive")
+
+    def test_guard_reports_duplicate_unknown_and_policy_publishers_without_filtering(self):
+        publishers = self.nodes.robot.get_publishers_info_by_topic
+        for names in ([], ["a3_driver", "a3_driver"], ["a3_driver", "_NODE_NAME_UNKNOWN_"],
+                      ["a3_driver", "aimrt_humanoid_policy_node"], ["motion_player"]):
+            with self.subTest(names=names):
+                publishers.return_value = [SimpleNamespace(node_name=name, node_namespace="/") for name in names]
+                details = {}
+                self.assertEqual(self.nodes.teleop_guard(diagnostics=details), "arm_command_channel_not_exclusive")
+                self.assertCountEqual(details["arm_command_publishers"], [f"/{name}" for name in names])
+                self.assertIn("双臂指令", details["interlock_hint"])
+                for name in names:
+                    self.assertIn(name, details["interlock_hint"])
+        self.nodes.arm_command_pub.publish.assert_not_called()
 
     def test_publisher_requires_fresh_clear_estop_and_all_arm_joints(self):
         self.nodes._teleop_emergency = None

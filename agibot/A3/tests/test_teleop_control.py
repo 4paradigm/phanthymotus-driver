@@ -143,6 +143,49 @@ class TeleopControlTest(unittest.TestCase):
         self.feedback_sent.clear()
         self.assertFalse(self.feedback()["available"])
 
+    def test_channel_conflict_precedes_pico_ready_and_preserves_input_timeout(self):
+        self.connect()
+        reason = "arm_command_channel_not_exclusive"
+        self.motion.status.return_value = {
+            "active": False, "reason": "grip_to_start", "robot_interlock": reason,
+            "arm_command_publishers": ["/a3_driver", "/aimrt_humanoid_policy_node"],
+        }
+        status = self.send()
+        self.assertEqual(status["reason"], reason)
+        feedback = self.feedback()
+        self.assertEqual((feedback["state"], feedback["reason"]), ("hold", reason))
+        self.assertFalse(feedback["execution"]["output_active"])
+        self.now += INPUT_AGE_NS
+        status = self.dispatch("info")
+        self.assertEqual(status["reason"], "input_timeout")
+        self.assertEqual(status["motion"]["robot_interlock"], reason)
+        self.assertIn("/aimrt_humanoid_policy_node", status["motion"]["arm_command_publishers"])
+
+    def test_teaching_displays_conflict_without_prompting_for_grip_or_recording(self):
+        from teaching import A3TeachingAdapter
+
+        def guard(*, diagnostics):
+            diagnostics["interlock_hint"] = "双臂指令通道未独占（/aimrt_humanoid_policy_node）"
+            return "arm_command_channel_not_exclusive"
+
+        adapter = A3TeachingAdapter(self.plugin, self.store, guard, Mock())
+        check = adapter.check()
+        self.assertFalse(check["ready"])
+        self.assertIn("/aimrt_humanoid_policy_node", check["checks"][0]["reason"])
+        self.factory.assert_not_called()
+        self.connect()
+        details = {}
+        self.motion.status.return_value = {"active": False, "reason": "grip_to_start",
+                                           "robot_interlock": guard(diagnostics=details), **details}
+        self.send()
+        info = adapter.info()
+        self.assertFalse(info["can_record"])
+        self.assertFalse(info["mapped"])
+        self.assertEqual(info["teleop_hint"], details["interlock_hint"])
+        with self.assertRaisesRegex(ValueError, "live_mapped_teleop_required"):
+            adapter.record()
+        self.motion.record_start.assert_not_called()
+
     def test_invalid_clock_source_or_sequence_stops_motion_admission(self):
         self.connect()
         self.assertEqual(self.send()["reason"], "waiting_baseline_confirmation")
@@ -432,7 +475,7 @@ class TeleopControlTest(unittest.TestCase):
         from teaching import teaching_plugin
 
         self.store.directory /= "recordings"
-        teaching = teaching_plugin(self.plugin, self.store, lambda: None, lambda: (0., 0.))
+        teaching = teaching_plugin(self.plugin, self.store, lambda **kwargs: None, lambda: (0., 0.))
         bundle = DriverBundle([self.plugin, teaching])
 
         def call(action, **args):

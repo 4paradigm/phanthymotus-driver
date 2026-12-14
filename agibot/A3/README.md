@@ -101,6 +101,21 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 卡片会核对 DDS 发布者、运控状态和反馈，现场配置仍由操作人员管理。
 [AimDK v3.2 关节示例](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/06-second_develop_quick_start)
 · [AimDK v3.2 运动控制](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control)
+· [AimDK v3.3 运动控制](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)
+
+在共享机器人上，先确认测试时段和唯一运行的 A3 驱动。容器在启动宿主机相机中继前
+检查配置的 MCP 端口（默认 `15719`），主程序在初始化 DDS 前再检查一次。已有服务监听时，
+当前实例拒绝启动。端口检查不能阻止其他版本随后启动，也不能代替双臂通道互锁。
+
+可在 `a3_teaching` 点击「检查设备」查看通道状态，无需握住手柄或启动回放。
+若 `motion.robot_interlock` 为 `arm_command_channel_not_exclusive`，先松开双握把，
+查看 `motion.interlock_hint` 和 `motion.arm_command_publishers`。列表包含驱动自身，
+同名节点可能来自多个实例。未知发布者或未发现本机发布者也会阻止接通。
+即使同时出现 `input_timeout`，仍须单独检查双臂通道和 PICO 输入。
+若出现 `/aimrt_humanoid_policy_node`，请在现场核对服务归属和影响范围。
+两张卡片均不会自动停用 `humanoid_policy` 或 `motion_player`。
+通道恢复后，先松开 X、A 和两个握把，等 `release_controls_after_interlock`
+变为 `waiting_baseline_confirmation`，再重新确认。卡片不会自动恢复之前的跟踪或回放。
 
 启动画布后先松开两只 Grip，长按左 X 与右 A 一秒确认。松开按键后再同时
 握紧 Grip。首次下发采用当时实测的 14 个关节角度，后续用 A3 URDF 求解左右腕目标。

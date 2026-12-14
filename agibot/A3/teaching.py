@@ -18,7 +18,7 @@ class A3TeachingAdapter:
         "grippers": False,
         "recording_label": "双臂 · 14 关节",
         "prepare_hint": "检查本体反馈与运控状态。",
-        "next_hint": "在画布启动 A3 遥操，松开双握把并长按 X+A 建立基准。",
+        "next_hint": "在画布启动 A3 遥操，检查双臂通道后按头显提示建立基准。",
         "trial_hint": "手动恢复到录制起点附近并确认活动空间畅通，再按原速度试运行。",
     }
     replay_instruction = (
@@ -39,30 +39,45 @@ class A3TeachingAdapter:
         motion = status["motion"]
         capture = motion.get("recording", {})
         replay = motion.get("replay", {}).get("active", False)
-        mapped = running and (status["reason"] in {"grip_to_start", "release_confirmation_buttons", "following"}
-                              or motion["active"])
+        blocked = motion.get("robot_interlock")
+        mapped = running and not blocked and (status["reason"] in {
+            "grip_to_start", "release_confirmation_buttons", "following"} or motion["active"])
+        if blocked:
+            hint = motion.get("interlock_hint") or f"双臂控制未就绪（{blocked}），请松开双握把。"
+        elif not running:
+            hint = "请在画布启动 A3 遥操。"
+        elif not fresh:
+            hint = "手柄数据未更新，请检查 PICO 连接和跟踪状态。"
+        elif status["reason"] == "release_controls_after_interlock":
+            hint = "请先松开 X、A 和双握把，等待重新确认基准。"
+        elif not mapped:
+            hint = "松开双握把并长按 X+A 建立基准。"
+        else:
+            hint = "按住双握把示范，松开握把暂停。"
         return {
             "state": "teleop" if running else status["state"], "reason": status["reason"],
             "busy": running or replay, "can_prepare": not (capture or replay),
             "session_id": str(generation) if running else None,
             "input_fresh": fresh, "mapped": mapped,
-            "can_record": mapped and fresh and not capture and not motion.get("robot_interlock"),
+            "can_record": mapped and fresh and not capture,
             "recording": {**capture, "recording": bool(capture.get("active")),
                           "complete": bool(capture and not capture["active"])},
-            "teleop_hint": ("松开双握把并长按 X+A 建立基准。" if running and not mapped else
-                            "请在画布启动 A3 遥操。" if not running else "按住双握把示范，松开握把暂停。"),
+            "teleop_hint": hint,
             "last_action": last_action, "recordings": self.store.names(),
         }
 
     def check(self):
+        details = {}
         try:
-            reason = self.guard()
-            self.feedback()
+            reason = self.guard(diagnostics=details)
+            if not reason:
+                self.feedback()
         except (OSError, RuntimeError, ValueError) as error:
             reason = str(error) or "robot_state_unavailable"
         available = self.info()["can_prepare"]
         return {"ready": not reason and available, "checks": [
-            {"id": "feedback", "label": "本体反馈与运控状态", "ok": not reason, "reason": reason},
+            {"id": "feedback", "label": "本体反馈与运控状态", "ok": not reason,
+             "reason": details.get("interlock_hint", reason)},
             {"id": "control", "label": "示教准备状态", "ok": available},
         ]}
 

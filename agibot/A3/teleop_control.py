@@ -378,7 +378,8 @@ class TeleopControlPlugin:
         elif self._clock_ns() - received_at >= INPUT_AGE_NS:
             reason = "input_timeout"
         else:
-            reason = motion["reason"]
+            # 输入有效时先展示互锁，防止头显在通道尚不可用时提示 X+A 或握把接通。
+            reason = motion.get("robot_interlock") or motion["reason"]
         return {"state": "running", "reason": reason, "motion": motion, **feedback}
 
     def preview_replay(self, filename, frames):

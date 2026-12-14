@@ -116,6 +116,8 @@ class ArmFollower:
         self._deadline_status = None
         self._guard_at = None
         self._guard_reason = "waiting_robot_state"
+        self._guard_details = {}
+        self._require_release = False
         self._reason = "waiting_baseline_confirmation"
         self._capture = None
         self._replay = None
@@ -218,10 +220,22 @@ class ArmFollower:
                 self._inhibit("tracking_lost")
                 return
             released = all(hand["grip"] <= GRIP_RELEASE for hand in controllers)
-            if self._pressed(frame, "y", "b"):
+            if self._buttons_match(frame, "y", "b"):
                 self._inhibit("operator_finished")
                 return
-            if self._pressed(frame, "x", "a"):
+            # 通道被占用时，不能提前积累基准确认时间，也不能保留上次接通资格。
+            interlock = self._guard_error(self._clock())
+            if interlock:
+                self._block_live(interlock)
+                return
+            if self._require_release:
+                if not released or not self._buttons_match(frame, "x", "a", pressed=False):
+                    self._reason = "release_controls_after_interlock"
+                    return
+                self._require_release = False
+                self._reason = "waiting_baseline_confirmation"
+                return
+            if self._buttons_match(frame, "x", "a"):
                 if self._gripping or not released:
                     self._inhibit("release_both_grips")
                     return
@@ -251,17 +265,23 @@ class ArmFollower:
                 self._solve_wake.set()
 
     @staticmethod
-    def _pressed(frame, left, right):
+    def _buttons_match(frame, left, right, *, pressed=True):
+        # 按键不可用或缺少测量值时，既不算按下也不算松开。
         for side, key in (("left", left), ("right", right)):
             button = frame[side].get("controls", {}).get("buttons", {}).get(key, {})
-            if button.get("available") is not True or button.get("pressed") is not True:
+            if button.get("available") is not True or button.get("pressed") is not pressed:
                 return False
         return True
+
+    def _block_live(self, reason):
+        if not self._require_release or self._reason != reason:
+            self._inhibit(reason)
+        self._require_release = True
 
     def status(self):
         with self._lock:
             status = {"active": self._last_write is not None, "reason": self._reason,
-                      "robot_interlock": self._guard_reason}
+                      "robot_interlock": self._guard_reason, **self._guard_details}
             if self._deadline_status is not None:
                 status["last_deadline_miss"] = self._deadline_status.copy()
             if self._capture is not None:
@@ -274,6 +294,9 @@ class ArmFollower:
     def record_start(self):
         with self._lock:
             if self._capture is None:
+                reason = self._guard_error(self._clock())
+                if reason:
+                    raise ValueError(reason)
                 self._capture = Capture()
             elif self._capture.reason is not None:
                 raise ValueError("save_previous_recording_first")
@@ -303,19 +326,30 @@ class ArmFollower:
 
     def update_guard(self):
         checked_at = self._clock()
+        details = {}
         try:
-            reason = self._robot.teleop_guard()
+            reason = self._robot.teleop_guard(diagnostics=details)
         except (OSError, RuntimeError, ValueError) as error:
             reason = str(error) or "robot_state_unavailable"
         with self._lock:
             # 等待控制锁不能延长这次运控状态采样的有效期。
             self._guard_at = checked_at
             self._guard_reason = reason
-            if reason and (self._gripping or (self._replay is not None and self._replay.active)):
-                self._inhibit(reason)
+            self._guard_details = details
+            if self._stop.is_set():
+                return
+            if reason:
+                if self._replay is None:
+                    self._block_live(reason)
+                elif self._replay.active:
+                    self._inhibit(reason)
+            elif self._require_release:
+                self._reason = "release_controls_after_interlock"
 
     def _guard_error(self, now):
-        if self._guard_at is None or now - self._guard_at > GUARD_AGE_NS:
+        if self._guard_at is None:
+            return "waiting_robot_state"
+        if now - self._guard_at > GUARD_AGE_NS:
             return "robot_state_stale"
         return self._guard_reason
 
