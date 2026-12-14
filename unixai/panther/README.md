@@ -457,3 +457,5 @@ Deployment uses the image's `/deploy/service.yml` fragment. The repository
 `deploy/run-pr-image.sh` helper extracts that fragment, substitutes the tested
 image reference, and starts it as an isolated Compose project.
 
+
+Joint skeleton preview publishes up to 30Hz, bounded by the actual `/joint_states` arrival rate. Each message is a measured pose; no interpolation or predicted lift positions are generated. The matching Core skeleton relay uses latest-only buffering for a slow viewer.

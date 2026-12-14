@@ -6,7 +6,7 @@ hardware_model: bunker-mini
 image_name: agilex-bunker-mini
 port: 15744
 mcp_url: "http://localhost:15744/mcp"
-description: "AgileX Bunker Mini v2 differential mobile base over USB SocketCAN."
+description: "AgileX Bunker Mini v2 differential mobile base over USB SocketCAN, with closed-loop loco_relative_move (relative x/y point + heading)."
 build_context_extras:
   - ../../common
 cards:
@@ -15,4 +15,5 @@ cards:
   - { name: remote_controller, type: sensor }
   - { name: odom, type: sensor }
   - { name: base_drive, type: actuator }
+  - { name: loco_relative_move, type: actuator }
   - { name: bunker_servo, type: actuator }

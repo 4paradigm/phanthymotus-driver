@@ -43,6 +43,25 @@ device_module = _load("device")
 audio = _load("audio")
 
 
+class PantherJointCadenceTest(unittest.TestCase):
+    def test_joint_callback_publishes_at_30_hz_limit(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._last_card_publish = {}
+        published = []
+        device._bridge = SimpleNamespace(publish=lambda *args: published.append(args))
+        device._put = lambda *args: 1
+        device._joints_payload = lambda *args: {'sample': 'joints'}
+        with patch.object(device_module.time, 'monotonic') as clock:
+            for index in range(100):
+                clock.return_value = 100 + index * .01
+                device._on_joints(None)
+        # A 100 Hz source emits every fourth sample: 25 Hz, bounded by 30.
+        # The previous 10 Hz setting cannot satisfy this assertion.
+        self.assertEqual(25, len(published))
+        self.assertTrue(all(card == 'joints' for card, payload in published))
+
+
 class PantherAudioContractTest(unittest.TestCase):
     def test_canvas_audio_ports_and_pulse_commands(self):
         config = {"server": "unix:/run/user/1001/pulse/native",

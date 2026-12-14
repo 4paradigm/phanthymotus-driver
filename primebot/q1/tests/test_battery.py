@@ -15,6 +15,7 @@ from std_msgs.msg import String
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.vendor_runtime import DualDomainROS2, DriverBundle
 from battery import BatteryCard
+from vendor_link import VendorLink
 
 
 class BatteryTest(unittest.TestCase):
@@ -36,7 +37,8 @@ class BatteryTest(unittest.TestCase):
         frames = []
         canvas.create_subscription(String, "/test_q1/battery",
                                    lambda msg: frames.append(json.loads(msg.data)), 5)
-        card = BatteryCard("test_q1", ros, 87)
+        link = VendorLink(87)
+        card = BatteryCard("test_q1", ros, link)
         ros.start_spin()
         bundle = DriverBundle([card])
 
@@ -75,11 +77,13 @@ class BatteryTest(unittest.TestCase):
                         "power_w": 13.377, "temperature_c": 30.25,
                         "remaining_capacity_mah": 3390, "cycle_count": 2, "cycle_total_capacity_mah": 8625, "status_bits": 4}
             self.assertEqual({k: data["battery"][k] for k in expected}, expected)
-            with self.subTest("reader restarts after exiting"):
-                card.reader.kill()
-                card.reader.join()
-                card.latest = None
-                deadline = time.monotonic() + 30
+            with self.subTest("link process restarts after exiting"):
+                link._process.kill()
+                deadline = time.monotonic() + 5
+                while link.state() == "ready" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                link._battery = None
+                deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
                     pub.publish(sample)
                     if card.snapshot()["battery"]["state"] == "live":

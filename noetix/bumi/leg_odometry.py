@@ -172,8 +172,13 @@ def foot_position(angles, chain):
 class LegOdometry:
     """Integrate body displacement from successive foot positions."""
 
-    def __init__(self, slip_scale=None):
+    def __init__(self, slip_scale=None, lifted_swing=False):
         self.slip_scale = DISTANCE_SLIP_SCALE if slip_scale is None else float(slip_scale)
+        # Whole-body walking lifts the swing foot clearly and samples less
+        # evenly than 50 Hz: take the lower foot as stance and bound the step
+        # at the same 1 m/s over the real interval. Lower-body walking keeps
+        # the selection its slip factor was calibrated with.
+        self.lifted_swing = lifted_swing
         if not math.isfinite(self.slip_scale) or self.slip_scale <= 0:
             raise ValueError('leg slip scale must be positive and finite')
         self.position = [0.0, 0.0, 0.0]
@@ -248,7 +253,7 @@ class LegOdometry:
                 end = _apply(rotation, current)
                 deltas.append([start[i]-end[i] for i in range(3)])
             lengths = [math.hypot(*delta) for delta in deltas]
-            limit = MAX_STEP_M/max(1.0, self.slip_scale)
+            limit = (MAX_STEP_M/0.02*dt if self.lifted_swing else MAX_STEP_M)/max(1.0, self.slip_scale)
             plausible = [index for index in (0, 1) if lengths[index] <= limit]
             self.foot_gap = feet[0][0]-feet[1][0]
             both_zero = lengths[0] <= 1e-9 and lengths[1] <= 1e-9
@@ -261,8 +266,12 @@ class LegOdometry:
             self.double_support = (len(plausible) == 2
                                    and abs(lengths[0]-lengths[1]) <= DOUBLE_SUPPORT_M
                                    and directions_agree)
+            heights = [_apply(rotation, foot)[2] for foot in feet]
             if plausible:
-                if self.double_support:
+                if (self.lifted_swing and len(plausible) == 2
+                        and abs(heights[0]-heights[1]) > 0.01):
+                    delta = deltas[min(plausible, key=lambda index: heights[index])]
+                elif self.double_support:
                     delta = [(deltas[0][i]+deltas[1][i])/2 for i in range(3)]
                 elif (len(plausible) == 2 and not directions_agree
                       and self._last_step is not None):

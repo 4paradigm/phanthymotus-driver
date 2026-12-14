@@ -4,6 +4,65 @@ ros_namespace: bunker_mini
 can_interface: ""
 max_linear_m_s: 1.0
 max_angular_deg_s: 60
+# Wheel odometry source.
+#
+# "can311" uses the documented 0x311 left/right track counters. Some Mini 2.0
+# firmware builds never advance those counters: on the unit tested on
+# 2026-12-02 they stayed at a constant value across RC driving and CAN
+# commands while the robot really travelled ~0.18 m and ~0.57 m. That makes
+# 0x311 unusable for closed-loop moves, so "pulse" derives left/right travel
+# from the motor position counters in 0x252/0x253 instead: those were
+# observed to track wheel rotation with two sides agreeing to within 1%.
+#
+# The Mini 2.0 manual describes the pulse field but gives no pulses/m value.
+# Keep the existing Mini 2.0 encoder conversion observed on 2026-12-02.
+odometry_source: "pulse"
+wheel_pulses_per_meter: 213973.0
+# Mirrored gearboxes: the left motor counts DOWN while driving forward, so
+# "left_wheel_mm" is built from the negated left counter.
+left_wheel_motor: 3
+right_wheel_motor: 2
+loco_relative_move:
+  # Mini 2.0 manual §1.2: 570 mm overall width minus 100 mm track width.
+  # This gives nominal center spacing, not a slip-adjusted turning width.
+  wheel_track_m: 0.47
+  distance_scale: 1.0
+  geometry_source: manual_nominal
+  calibrated: false
+  # Speeds (m/s and deg/s). Requested reverse travel has its own cap.
+  speed_m_s: 0.3
+  min_speed_m_s: 0.08
+  yaw_speed_deg_s: 25
+  min_yaw_speed_deg_s: 10
+  reverse_correction_speed_m_s: 0.08
+  reverse_speed_m_s: 0.15
+  # Odometry-based completion limits. The internal angular aim is 1.5 deg.
+  position_tolerance_m: 0.02
+  angle_tolerance_deg: 5
+  settle_s: 0.5
+  max_corrections: 2
+  stop_confirm_timeout_s: 2.0
+  # Seconds of coasting predicted when deciding to stop near the goal
+  # (0 = off). Set on site from the stopping-distance test: roughly
+  # coast distance / speed at that moment.
+  stop_lead_s: 0.0
+  # Loop / limits
+  loop_hz: 20
+  lease_s: 0.3
+  max_motion_s: 120
+  stall_s: 10
+  safety:
+    feedback_timeout_s: 0.5
+    position_jump_slack_m: 0.1
+    angle_jump_slack_deg: 10
+    overspeed_hold_s: 0.2
+    speed_factor: 1.5
+    speed_margin_m_s: 0.1
+    yaw_margin_rad_s: 0.2
+    # No IMU on Bunker: roll/pitch are always 0, tilt checks never trigger.
+    tilt_threshold_deg: 25
+    tilt_stop_deg: 35
+    tilt_hold_s: 0.15
 ros:
   robot_domain_id: 0
   core_domain_id: 42
