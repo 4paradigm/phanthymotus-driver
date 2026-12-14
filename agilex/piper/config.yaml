@@ -37,11 +37,25 @@ camera:
     height: 480
     fps: 10
     jpeg_quality: 80
+  depth:
+    # Empty: auto-select only when exactly one RealSense is connected.
+    serial: ""
   # Empty: auto-select only when exactly one RealSense video-index0 exists.
   # For multiple cameras choose the COLOR V4L2 by-id path on the host.
   device: ""
   warmup_seconds: 3
   min_contrast: 8
+# Three-View Live: relays three existing CompressedImage JPEG streams. Set
+# `sources` to the topics the workstation's camera bridge publishes.
+three_view:
+  enabled: false
+  # For full-rate ALOHA video, use robot with ros.robot_domain_id: 222
+  # and /camera_{f,l,r}/color/image_raw/compressed as the front/left/right sources.
+  source_domain: core
+  sources:
+    front: /aloha_lab/camera/front/jpeg
+    left: /aloha_lab/camera/left/jpeg
+    right: /aloha_lab/camera/right/jpeg
 ros:
   robot_domain_id: 42
   core_domain_id: 42

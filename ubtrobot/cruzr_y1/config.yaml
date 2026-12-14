@@ -1,0 +1,73 @@
+mcp_port: 15751
+name: UBTECH Cruzr Y1 Driver
+ros_namespace: ''
+ros:
+  robot_domain_id: 42
+  core_domain_id: 42
+  robot_interface: lo
+external_ros:
+  interface: eno1
+  robot_ip: 192.168.1.4
+  domain_id: 23
+  max_age_s: 1.0
+worker:
+  url: http://127.0.0.1:18748
+  timeout_s: 50.0
+plugins:
+  chest_panel:
+    enabled: true
+  ext_mic:
+    enabled: true
+  speaker:
+    enabled: true
+  battery:
+    enabled: true
+    hz: 1
+  arm_gesture:
+    enabled: true
+  joints:
+    enabled: true
+    hz: 30
+  imu:
+    enabled: true
+    hz: 30
+  estop:
+    enabled: true
+    hz: 10
+  laser_scan:
+    enabled: true
+    hz: 10
+  loco_state:
+    enabled: true
+    hz: 10
+  lifting:
+    enabled: true
+    direct_min_position_m: -0.35
+    direct_max_position_m: 0.4
+    home_position_m: 0.0
+  model:
+    enabled: true
+    urdf_path: ''
+  camera:
+    enabled: true
+    hz: 10
+  camera_left:
+    enabled: true
+    hz: 6
+  camera_right:
+    enabled: true
+    hz: 6
+  base_drive:
+    enabled: true
+    max_linear_speed_mps: 0.8
+    max_angular_speed_rad_s: 1.0
+    watchdog_ms: 100
+  controlled_spatial:
+    enabled: true
+    max_speed_mps: 0.5
+  spatial_map:
+    enabled: true
+  base_servo:
+    enabled: true
+    expected_hz: 10
+    dry_run: true

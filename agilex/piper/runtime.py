@@ -24,6 +24,7 @@ import urllib.request
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.arm import PiperDriver
+from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
 
@@ -321,7 +322,7 @@ class PiperRuntime:
         No operation-gate acquisition and no waiting behind connection changes.
         Missing/stale values remain None with a field-specific reason.
         """
-        result = {
+        return self._read_passive_feedback({
             "device_name": self.config.get("name", self.config.get("can_interface", "PiPER")),
             "can_interface": self.config.get("can_interface", "can0"),
             "connected": self.driver is not None and not self.closed,
@@ -332,13 +333,24 @@ class PiperRuntime:
             "active_object": self.active_object, "active_action": getattr(self, "active_action", None),
             "last_actions": deepcopy(dict(self.last_actions)),
             "reasons": {},
-        }
+        }, include_arm=True)
+
+    def read_gripper_snapshot(self):
+        return self._read_passive_feedback({"gripper": None, "reasons": {}}, include_arm=False)
+
+    def _read_passive_feedback(self, result, *, include_arm):
         if not self.connection_lock.acquire(blocking=False):
             result["reasons"]["connection"] = "连接正在变更，本次监控读取不等待"
             return result
         try:
             if self.driver is None or self.closed:
-                result["reasons"]["connection"] = "尚未连接或驱动已停止；监控不会另开 CAN"
+                result["reasons"]["connection"] = "驱动已停止" if self.closed else "尚未连接；监控不会另开 CAN"
+                return result
+            try:
+                result["gripper"] = fresh_gripper(self.driver.get_gripper())
+            except Exception as exc:
+                result["reasons"]["gripper"] = str(exc)
+            if not include_arm:
                 return result
             try:
                 state = self.driver.get_state()
@@ -359,14 +371,6 @@ class PiperRuntime:
                 result["joint_limits_deg"] = [list(pair) for pair in self.driver.joint_bounds_deg()]
             except Exception as exc:
                 result["reasons"]["joint_limits_deg"] = str(exc)
-            try:
-                grip = self.driver.get_gripper()
-                values = (grip.width_mm, grip.effort_nm, grip.feedback_time)
-                if not all(math.isfinite(value) for value in values) or abs(time.time() - grip.feedback_time) > .5:
-                    raise RuntimeError("夹爪反馈无效或超过 0.5 秒未更新")
-                result["gripper"] = asdict(grip)
-            except Exception as exc:
-                result["reasons"]["gripper"] = str(exc)
             return result
         finally:
             self.connection_lock.release()

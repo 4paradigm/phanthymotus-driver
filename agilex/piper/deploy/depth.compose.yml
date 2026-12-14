@@ -1,0 +1,13 @@
+# Optional override, added together with camera.compose.yml: its camera consent
+# (PIPER_CAMERA_ENABLED=1) also gates depth. librealsense opens the depth
+# interface by its current device number, so map exactly that camera's depth
+# capture node, its metadata node and its USB device node, and recreate the
+# service after the camera re-enumerates.
+services:
+  agilex-piper:
+    devices:
+      - "${PIPER_DEPTH_VIDEO_DEVICE:?Set the RealSense depth V4L2 node}:${PIPER_DEPTH_VIDEO_DEVICE:?Set the RealSense depth V4L2 node}:rw"
+      - "${PIPER_DEPTH_METADATA_DEVICE:?Set its V4L2 metadata node}:${PIPER_DEPTH_METADATA_DEVICE:?Set its V4L2 metadata node}:rw"
+      - "${PIPER_DEPTH_USB_DEVICE:?Set its USB device node}:${PIPER_DEPTH_USB_DEVICE:?Set its USB device node}:rw"
+    environment:
+      - PIPER_DEPTH_ENABLED=1
