@@ -114,10 +114,11 @@ class VelocityStream:
 class LocoServoCard:
     PREFIX = "loco_servo"
 
-    def __init__(self, ros, loco=None):
+    def __init__(self, ros):
         self.ros = ros
-        self.loco = loco
-        self.lock = loco.handoff_lock if loco is not None else threading.RLock()
+        self.lock = threading.RLock()
+        self.executor = getattr(ros, "executor_core", None) or getattr(ros, "executor_robot", None)
+        self.context = getattr(ros, "ctx_core", None) or getattr(ros, "ctx_robot", None)
         self.stream = self.topic = self.node = None
 
     def get_tools(self):
@@ -130,8 +131,6 @@ class LocoServoCard:
             "stop": ([], "停止速度流空跑"),
             "info": ([], "查看速度接口与模拟输出"),
         }, properties)
-        # Core scheduling metadata. A future SDK path needs shared base arbitration.
-        schema["x-resource"] = "base"
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
         definition = tool(self.PREFIX, "actuator", "Q1 连续速度空跑，检查速度、来源优先级和超时。", schema,
@@ -149,14 +148,14 @@ class LocoServoCard:
         from rclpy.qos import QoSProfile, QoSReliabilityPolicy
         from std_msgs.msg import String
 
-        node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.ros.ctx_core,
+        node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(stream, msg.data),
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
             node.create_timer(WATCHDOG_POLL_S, lambda: self._watchdog(stream),
                               clock=Clock(clock_type=ClockType.STEADY_TIME))
-            self.ros.executor_core.add_node(node)
+            self.executor.add_node(node)
         except Exception:
             node.destroy_node()
             raise
@@ -195,7 +194,7 @@ class LocoServoCard:
         node = self.node
         self.node = self.topic = self.stream = None
         if node is not None:
-            self.ros.executor_core.remove_node(node)
+            self.executor.remove_node(node)
             node.destroy_node()
         return {"state": "idle"}
 
@@ -213,12 +212,8 @@ class LocoServoCard:
             topic = args.get("input_topic")
             if not isinstance(topic, str) or not topic.startswith("/"):
                 return {"state": "error", "message": "请连接 control/velocity 或填写绝对 ROS 话题名"}
-            if self.ros.executor_core is None:
-                return {"state": "error", "message": "Core DDS 未启用"}
-            if self.loco is not None:
-                error = self.loco.servo_start_error()
-                if error is not None:
-                    return error
+            if self.executor is None or self.context is None:
+                return {"state": "error", "message": "ROS 2 DDS 未启用"}
             self._stop()
             stream = VelocityStream()
             try:

@@ -1,7 +1,6 @@
 """Motus actions for the Q1 walking controller."""
 import math
 import multiprocessing
-from threading import RLock
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
@@ -53,26 +52,6 @@ class LocoCard:
 
     def __init__(self, link):
         self.link = link
-        self.handoff_lock = RLock()
-        self._servo = None
-        self._motion_may_be_active = False
-
-    def bind_servo(self, servo):
-        self._servo = servo
-
-    def servo_start_error(self):
-        # The caller holds handoff_lock through the subscription setup. Query
-        # the motion worker after an attempted move, including an uncertain IPC
-        # reply. A robot connection is optional for a fresh dry-run session.
-        if not self._motion_may_be_active:
-            return None
-        status = self.request("info", {"_tool_name": self.PREFIX})
-        if status.get("busy") is False and not status.get("error"):
-            self._motion_may_be_active = False
-            return None
-        if status.get("busy") is True:
-            return {"state": "busy", "message": "底盘移动尚未结束，暂不能启动速度流空跑"}
-        return {"state": "error", "message": "暂无法确认底盘移动已结束"}
 
     def get_tools(self):
         timed = action_schema({**TIMED, **CONTROLS}, {
@@ -108,10 +87,6 @@ class LocoCard:
         if action in (tool_name, "status"):
             action = "info"
         if action in CONTROLS:
-            if action in ("stop", "stop_move") and self._servo is not None:
-                with self.handoff_lock:
-                    self._servo.stop()
-                    return self.request(action, {"_tool_name": tool_name})
             return self.request(action, {"_tool_name": tool_name})
         if tool_name == self.PREFIX and action in TIMED:
             values = move_parameters(args)
@@ -134,10 +109,7 @@ class LocoCard:
 
         receiver, sender = multiprocessing.Pipe(duplex=False)
         try:
-            with sender, self.handoff_lock:
-                if self._servo is not None:
-                    self._servo.stop()
-                self._motion_may_be_active = True
+            with sender:
                 reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
             if reply.get("accepted"):
                 action_id = f"q1_{tool_name}_{uuid4().hex}"
