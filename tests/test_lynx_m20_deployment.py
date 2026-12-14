@@ -57,6 +57,10 @@ class DeploymentTests(unittest.TestCase):
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("domain_bridge.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
+        # Logging must remain safe even when started outside Compose.
+        image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
+        self.assertIn("RCUTILS_COLORIZED_OUTPUT=0", image_env.split())
+        self.assertEqual("0", env["RCUTILS_COLORIZED_OUTPUT"])
 
     def test_model_selection_keeps_standard_and_pro_compatibility(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -185,11 +189,24 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         config = {"mcp_port": 15716, "ros": {"robot_domain_id": 0, "core_domain_id": 42}}
         with patch.object(logsafe, "install"), patch.object(runtime, "load_config", return_value=config), patch.object(runtime, "resolve_namespace", return_value="test"), patch.object(runtime, "configure_cyclonedds", return_value="eth0"), patch.object(runtime, "DualDomainROS2") as ros2, patch.object(runtime, "DriverBundle"), patch.object(runtime, "start_registration"), patch.object(runtime, "ThreadingHTTPServer"), patch.object(runtime.signal, "signal"):
-            runtime.run_driver("test.py", "test", "test", Mock())
-            ros2.assert_called_once_with(0, 42)
-            ros2.reset_mock()
+            # Omitted override preserves the default, explicit domain and
+            # null used by existing process-isolated drivers (e.g. S10 Pro).
+            for configured, expected in (({}, 42), ({"core_domain_id": 42}, 42),
+                                         ({"core_domain_id": 17}, 17),
+                                         ({"core_domain_id": None}, None)):
+                with self.subTest(configured=configured):
+                    config["ros"] = {"robot_domain_id": 0, **configured}
+                    runtime.run_driver("test.py", "test", "test", Mock())
+                    ros2.assert_called_once_with(0, expected)
+                    ros2.reset_mock()
+            config["ros"] = {"robot_domain_id": 0, "core_domain_id": 42}
             runtime.run_driver("test.py", "test", "test", Mock(), core_domain_override=None)
             ros2.assert_called_once_with(0, None)
+            self.assertEqual(42, config["ros"]["core_domain_id"])
+            ros2.reset_mock()
+            runtime.run_driver("test.py", "test", "test", Mock(), core_domain_override=17)
+            ros2.assert_called_once_with(0, 17)
+            self.assertEqual(42, config["ros"]["core_domain_id"])
 
     def test_bridge_worker_failure_triggers_existing_shutdown_path(self):
         instance = object.__new__(bridge.CoreBridge)

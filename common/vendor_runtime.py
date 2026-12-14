@@ -426,6 +426,9 @@ def run_driver(
     port = int(config["mcp_port"])
     robot_domain = int(ros_cfg.get("robot_domain_id", 0))
     configured_core_domain = ros_cfg.get("core_domain_id", 42)
+    # Isolated bridge drivers must suppress the parent Core participant even
+    # with an existing config declaring Core domain 42. Omitted overrides keep
+    # every existing caller's configured/default domain unchanged.
     if core_domain_override is not _CORE_DOMAIN_UNSET:
         configured_core_domain = core_domain_override
     core_domain = None if configured_core_domain is None else int(configured_core_domain)
