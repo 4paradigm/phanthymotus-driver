@@ -10,6 +10,7 @@ description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-
 build_context_extras:
   - ../../common
 cards:
+  - {name: action_states, type: sensor}
   - {name: eef, type: actuator}
   - {name: vision_capture, type: actuator}
   - {name: loco_servo_arm, type: actuator}
@@ -19,6 +20,9 @@ cards:
   - {name: camera, type: sensor}
   - {name: camera_left, type: sensor}
   - {name: camera_right, type: sensor}
+  - {name: camera_depth, type: sensor}
+  - {name: camera_left_depth, type: sensor}
+  - {name: camera_right_depth, type: sensor}
   - {name: arm_control, type: actuator}
   - {name: pose, type: actuator}
   - {name: move_head, type: actuator}

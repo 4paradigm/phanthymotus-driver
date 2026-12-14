@@ -1,0 +1,205 @@
+"""Offline unit tests for Tron4BridgeClient (RUA1 wire protocol & ref-counted lifecycle)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import zlib
+
+DRIVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DRIVER.parents[1]))
+sys.path.insert(0, str(DRIVER))
+
+from bridge_client import (
+    CAMERA_PAIR_HEADER,
+    MSG_CAMERA_PAIR,
+    MSG_META,
+    MSG_TELEMETRY,
+    PACKET_HEADER,
+    WIRE_MAGIC,
+    Tron4BridgeClient,
+    resolve_bridge_config,
+)
+
+
+def _pack(msg_type: int, payload: bytes, *, cam_id: int = 0) -> bytes:
+    return PACKET_HEADER.pack(WIRE_MAGIC, msg_type, cam_id, 0, 0, len(payload), time.time_ns()) + payload
+
+
+class _FakeBridgeServer:
+    def __init__(self) -> None:
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(('127.0.0.1', 0))
+        self._srv.listen(4)
+        self._srv.settimeout(0.2)
+        self.port = self._srv.getsockname()[1]
+        self._stop = threading.Event()
+        self.modes_received: list[str] = []
+        self.connections = 0
+        self.client_closed = threading.Event()
+        self._conns: list[socket.socket] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            conn.settimeout(0.2)
+            self._conns.append(conn)
+            threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+
+    def _serve_client(self, conn: socket.socket) -> None:
+        try:
+            meta = {
+                'bridge_version': 2,
+                'cameras': {
+                    'head': {
+                        'rgb_intrinsics': {'width': 640, 'height': 480, 'K': [600.0, 0, 320, 0, 600.0, 240, 0, 0, 1], 'D': [0.0] * 5, 'distortion_model': 'plumb_bob'},
+                        'depth_intrinsics': {'width': 640, 'height': 480, 'K': [380.0, 0, 320, 0, 380.0, 240, 0, 0, 1], 'D': [0.0] * 5, 'distortion_model': 'plumb_bob'},
+                        'depth_to_color': {'rotation': [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'translation': [0.01, 0.0, 0.0]},
+                    },
+                },
+            }
+            conn.sendall(_pack(MSG_META, json.dumps(meta).encode('utf-8')))
+            tel = {'joint_states': {'name': [], 'position': [0.0] * 16, 'recv_ns': time.time_ns()}}
+            conn.sendall(_pack(MSG_TELEMETRY, json.dumps(tel).encode('utf-8')))
+
+            buf = bytearray()
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while b'\n' in buf:
+                    line, _, rest = buf.partition(b'\n')
+                    buf = bytearray(rest)
+                    cmd = json.loads(line.decode('utf-8'))
+                    if cmd.get('cmd') == 'mode':
+                        self.modes_received.append(cmd['mode'])
+                        if cmd['mode'] == 'stream':
+                            jpeg = b'\xff\xd8\xff\xc0\x00\x0b\x08\x01\xe0\x02\x80\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\x02\xff\xd9'
+                            depth_raw = (b'\xe8\x03') * (640 * 480)  # 1000 mm
+                            depth_z = zlib.compress(depth_raw, level=1)
+                            ts = time.time_ns()
+                            body = CAMERA_PAIR_HEADER.pack(ts, ts + 5_000_000, 640, 480, len(jpeg), len(depth_z)) + jpeg + depth_z
+                            conn.sendall(_pack(MSG_CAMERA_PAIR, body, cam_id=0))
+        except OSError:
+            pass
+        finally:
+            self.client_closed.set()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        for c in self._conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class BridgeClientTests(unittest.TestCase):
+    def test_resolve_bridge_config_defaults_and_env_override(self):
+        with patch.dict('os.environ', {}, clear=False):
+            host, port, enabled = resolve_bridge_config({'host': '10.192.1.4', 'port': 19400, 'enabled': True})
+            self.assertEqual((host, port, enabled), ('10.192.1.4', 19400, True))
+        with patch.dict('os.environ', {'TRON2_BRIDGE_HOST': '127.0.0.1', 'TRON2_BRIDGE_PORT': '19501'}):
+            host, port, enabled = resolve_bridge_config({'host': '10.192.1.4', 'port': 19400})
+            self.assertEqual((host, port, enabled), ('127.0.0.1', 19501, True))
+        with self.assertRaises(ValueError):
+            resolve_bridge_config({'port': 99999})
+
+    def test_ref_counted_lifecycle_and_rua1_packet_decoding(self):
+        srv = _FakeBridgeServer()
+        client = Tron4BridgeClient('127.0.0.1', srv.port, reconnect_delay_s=0.1, connect_timeout_s=1.0)
+        received_pairs = []
+        client.add_pair_listener('test', lambda *args: received_pairs.append(args))
+        try:
+            self.assertEqual(client.ref_count, 0)
+            self.assertFalse(client.connected)
+
+            # First consumer (telemetry only) starts connection in telemetry mode.
+            client.acquire('action_states', need_stream=False)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (not client.connected or client.get_metadata() is None or client.get_latest_telemetry() is None):
+                time.sleep(0.02)
+            self.assertTrue(client.connected)
+            self.assertIsNotNone(client.get_metadata())
+            self.assertIsNotNone(client.get_latest_telemetry())
+            self.assertIn('telemetry', srv.modes_received)
+
+            # Second consumer requesting stream switches mode -> stream and delivers MSG_CAMERA_PAIR.
+            client.acquire('depth:head', need_stream=True)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not received_pairs:
+                time.sleep(0.02)
+            self.assertTrue(received_pairs)
+            self.assertEqual(received_pairs[0][0], 'head')
+            self.assertIn('stream', srv.modes_received)
+            self.assertIsNotNone(client.get_latest_rgb('head'))
+            self.assertIsNotNone(client.get_latest_depth_zlib('head'))
+
+            # Releasing stream consumer keeps TCP open in telemetry mode for remaining consumer.
+            client.release('depth:head')
+            self.assertEqual(client.ref_count, 1)
+            self.assertTrue(client.connected)
+
+            # Releasing last consumer stops thread and closes socket cleanly.
+            client.release('action_states')
+            self.assertEqual(client.ref_count, 0)
+            self.assertFalse(client.connected)
+            self.assertTrue(srv.client_closed.wait(timeout=2.0))
+        finally:
+            client.close()
+            srv.close()
+
+    def test_graceful_degradation_when_bridge_offline(self):
+        # Bind and immediately close to get a guaranteed unused local port.
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(('127.0.0.1', 0))
+        unused_port = s.getsockname()[1]
+        s.close()
+
+        client = Tron4BridgeClient('127.0.0.1', unused_port, reconnect_delay_s=0.1, connect_timeout_s=0.2)
+        try:
+            client.acquire('test', need_stream=False)
+            time.sleep(0.25)
+            self.assertFalse(client.connected)
+            self.assertIsNone(client.get_latest_telemetry())
+            self.assertIsNone(client.get_metadata())
+            st = client.status()
+            self.assertFalse(st['connected'])
+            self.assertEqual(st['ref_count'], 1)
+        finally:
+            client.release('test')
+            client.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

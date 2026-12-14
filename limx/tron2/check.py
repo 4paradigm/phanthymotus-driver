@@ -106,14 +106,15 @@ def run_check(timeout=20, camera=False):
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'eef': 'actuator', 'vision_capture': 'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    from depth_camera import DEPTH_CAMERA_SOURCES
+    expected = {**dict.fromkeys(CARDS | {'battery', 'action_states'} | set(CAMERA_SOURCES) | set(DEPTH_CAMERA_SOURCES), 'sensor'), 'eef': 'actuator', 'vision_capture': 'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
     eef_only = bool(names) and names <= {'eef', 'vision_capture'}
     if (not eef_only and not CARDS <= names) or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control/eef and model resource')
     eef_tool = next((tool for tool in tools if tool['name'] == 'eef'), None)
     if eef_tool:
         schema = eef_tool['inputSchema']
-        if (set(schema.get('x-action-params', {})) != {'info', 'move_by', 'move_to', 'cancel'}
+        if (set(schema.get('x-action-params', {})) != {'info', 'move_by', 'move_to', 'set_gripper', 'cancel'}
                 or schema.get('x-resource') != ['arm_l', 'arm_r', 'gripper_l', 'gripper_r']
                 or schema.get('x-is-dangerous') is not True):
             raise ValueError('EEF schema or shared physical resources differ')

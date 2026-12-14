@@ -106,7 +106,11 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests,1)
         self.assertGreater(self.camera.frames_received,self.camera.frames_published)
         self.assertGreaterEqual(len(self.published),3)
-        self.assertLessEqual(len(self.published),4)
+        self.assertLessEqual(len(self.published),5)
+        self.assertEqual(info['publish_fps_limit'],15)
+        self.assertEqual(info['camera_info']['schema'],'motus.camera/1')
+        self.assertEqual(info['camera_info']['format'],'image/jpeg')
+        self.assertIsNone(info['camera_info']['K'])
         self.assertTrue(all(t==TOPIC and d==JPEG for t,d in self.published))
         self.assertEqual((info['width'],info['height']),(640,480))
         stopped=await self.camera.call('stop')
@@ -278,3 +282,76 @@ class ROSImageTests(unittest.TestCase):
                     sinks[topic].publish.assert_called_once()
                 self.assertEqual(qos.QoSProfile.call_args.kwargs['depth'],1)
                 publisher.close(); node.destroy_node.assert_called_once(); rclpy.shutdown.assert_called_once()
+
+    def test_depth_zlib_and_action_states_qos_and_format(self):
+        rclpy=types.ModuleType('rclpy')
+        rclpy.init=MagicMock(); rclpy.ok=MagicMock(return_value=True); rclpy.shutdown=MagicMock()
+        node=MagicMock()
+        depth_topic='/limx_tron2/camera_depth'
+        as_topic='/limx_tron2/action_states/state/joints'
+        sinks={depth_topic:MagicMock(), as_topic:MagicMock()}
+        node.create_publisher.side_effect=lambda kind,topic,qos:sinks[topic]
+        node.get_clock().now().to_msg.return_value='receipt-time'
+        rclpy.create_node=MagicMock(return_value=node)
+        qos=types.ModuleType('rclpy.qos'); qos.QoSProfile=MagicMock()
+        qos.ReliabilityPolicy=types.SimpleNamespace(BEST_EFFORT='best_effort')
+        qos.HistoryPolicy=types.SimpleNamespace(KEEP_LAST='keep_last')
+        qos.DurabilityPolicy=types.SimpleNamespace(VOLATILE='volatile')
+        images=types.ModuleType('sensor_msgs.msg')
+        class CompressedImage:
+            def __init__(self): self.header=types.SimpleNamespace()
+        images.CompressedImage=CompressedImage
+        strings=types.ModuleType('std_msgs.msg'); strings.String=type('String',(),{})
+        modules={'rclpy':rclpy,'rclpy.qos':qos,'std_msgs':types.ModuleType('std_msgs'),
+                 'std_msgs.msg':strings,'sensor_msgs':types.ModuleType('sensor_msgs'),'sensor_msgs.msg':images}
+        with tempfile.TemporaryDirectory() as temp:
+            profile=Path(temp)/'dds.xml'; profile.write_text('<profiles/>')
+            with patch.dict(sys.modules,modules),patch.dict(os.environ,{
+                    'FASTRTPS_DEFAULT_PROFILES_FILE':str(profile),'ROS_DOMAIN_ID':'42','RMW_IMPLEMENTATION':'rmw_fastrtps_cpp'}):
+                publisher=ros2.JsonPublisher([], depth_topics=[depth_topic], action_state_topics=[as_topic])
+                publisher.publish(depth_topic, b'zlib-bytes')
+                dmsg=sinks[depth_topic].publish.call_args[0][0]
+                self.assertEqual(dmsg.format, '16UC1; compressedDepth zlib')
+                self.assertEqual(dmsg.header.frame_id, 'top_depth_optical_frame')
+                self.assertEqual(dmsg.data, b'zlib-bytes')
+                publisher.publish(as_topic, {'dof': 18})
+                amsg=sinks[as_topic].publish.call_args[0][0]
+                self.assertEqual(json.loads(amsg.data), {'dof': 18})
+                publisher.close()
+
+
+class BridgeDualSourceRGBTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rgb_prefers_bridge_and_populates_real_intrinsics(self):
+        class FakeBridge:
+            connected = True
+            def __init__(self):
+                self.listeners = {}
+                self.acquired = {}
+            def acquire(self, cid, *, need_stream=False): self.acquired[cid] = need_stream
+            def release(self, cid): self.acquired.pop(cid, None)
+            def add_pair_listener(self, lid, cb): self.listeners[lid] = cb
+            def remove_pair_listener(self, lid): self.listeners.pop(lid, None)
+            def get_camera_meta(self, cam_name):
+                return {'rgb_frame_id': 'tron2_head_camera',
+                        'rgb_intrinsics': {'width': 640, 'height': 480, 'distortion_model': 'plumb_bob',
+                                           'K': [600.0, 0, 320, 0, 600.0, 240, 0, 0, 1], 'D': [0.0] * 5}}
+            def emit(self):
+                for cb in list(self.listeners.values()):
+                    cb('head', 100, 100, 640, 480, JPEG, b'', 100)
+
+        bridge = FakeBridge()
+        published = []
+        stream = CameraStream('', lambda t, d: published.append((t, d)), None, topic=TOPIC,
+                              bridge=bridge, bridge_cam='head', card_name='camera')
+        with patch.multiple(camera, START_TIMEOUT=0.5, FRAME_TIMEOUT=1.0):
+            start_task = asyncio.create_task(stream.call('start'))
+            await asyncio.sleep(0.02)
+            bridge.emit()
+            info = await start_task
+        self.assertTrue(info['available'])
+        self.assertEqual(info['stream_source'], 'tron4_bridge')
+        self.assertEqual(info['camera_info']['schema'], 'motus.camera/1')
+        self.assertEqual(info['camera_info']['K'][0], 600.0)
+        self.assertEqual(published, [(TOPIC, JPEG)])
+        await stream.call('stop')
+        self.assertEqual(bridge.acquired, {})
