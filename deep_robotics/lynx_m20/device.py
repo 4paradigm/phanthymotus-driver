@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 
+import camera_spec
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -26,6 +28,7 @@ class M20Nodes:
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
         self.is_pro = self.variant == "pro"
+        self.namespace = namespace
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         self.core = Node("lynx_m20_driver_core", context=ros2.ctx_core)
@@ -332,7 +335,6 @@ class M20StatePlugin:
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
@@ -352,17 +354,10 @@ class M20StatePlugin:
                     "state": "ready",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
                 }
-            if name in self.nodes.rtsp_streams:
-                stream = self.nodes.rtsp_streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
-                }
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
-        if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
@@ -374,6 +369,301 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+
+
+class M20CameraPlugin:
+    """前后相机取流卡：ffmpeg 解 RTSP 上的 H.265，按 ``image/jpeg`` 发布。
+
+    供应商只给 RTSP 地址，而画布既没有 RTSP 客户端、也不保证能解 H.265，所以这
+    张卡把「地址声明」升级成真实取流：一帧完整的 JPEG 才会发布，半帧不发给 DDS。
+    源码流仍是 H.265，在 ``source_codec`` 里如实标注，不冒充原生 JPEG。
+    """
+
+    def __init__(self, nodes, options=None):
+        self.nodes = nodes
+        opts = camera_spec.validate_options(
+            (options or {}).get("fps", camera_spec.DEFAULT_FPS),
+            (options or {}).get("max_width", camera_spec.DEFAULT_MAX_WIDTH),
+            (options or {}).get("quality", camera_spec.DEFAULT_QUALITY),
+        )
+        self.options = opts
+        overrides = dict((options or {}).get("rtsp") or {})
+        for lane in overrides:
+            camera_spec.validate_lane(lane)
+        self.sources = {}
+        for lane in camera_spec.LANES:
+            url = overrides.get(lane) or nodes.rtsp_streams[lane]["url"]
+            self.sources[lane] = {"url": url, "topic": f"/{nodes.namespace}/lynx_m20/{lane}"}
+        self.topics = {lane: item["topic"] for lane, item in self.sources.items()}
+        self.declaration_config = dict((options or {}).get("camera_info") or {})
+        self._lock = threading.Lock()
+        self._states = {lane: self._new_state() for lane in camera_spec.LANES}
+        self._publishers = {}
+        # 注入点：单测里换成假进程，不必真的起 ffmpeg 或连相机。
+        self._popen = subprocess.Popen
+
+    @staticmethod
+    def _new_state():
+        return {
+            "thread": None, "process": None, "stop": threading.Event(),
+            # 用显式标志而不是 thread.is_alive()：线程退出前的那一瞬间 is_alive()
+            # 仍为真，会让「重试启动」被误判成「已经在跑」而永久跳过这一路。
+            "running": False,
+            "frames": 0, "restarts": 0, "width": None, "height": None,
+            "last_frame_bytes": None, "last_frame_at": None,
+            "last_error": None, "last_error_at": None,
+        }
+
+    def get_tools(self):
+        return [
+            tool(lane, "sensor",
+                 f"山猫 M20 {'前' if lane == 'camera_front' else '后'}视相机：RTSP H.265 经 ffmpeg 解码后按 image/jpeg 发布",
+                 topic_out=[{"topic": item["topic"], "format": "image/jpeg"}])
+            for lane, item in self.sources.items()
+        ]
+
+    # ── 生命周期 ────────────────────────────────────────────────────────────
+    def start(self):
+        self.start_lanes(list(self.sources))
+        return {"state": "running"}
+
+    def stop(self):
+        self.stop_lanes(list(self.sources))
+        return {"state": "idle"}
+
+    def start_lanes(self, lanes):
+        """按 lane 启动。画布上 camera_front / camera_rear 是两张卡，
+        单独 start 一路不能顺手把另一路也拉起来。"""
+        with self._lock:
+            for lane in lanes:
+                self._spawn_locked(lane)
+        return {"state": "running"}
+
+    def _spawn_locked(self, lane):
+        state = self._states[lane]
+        if state["running"]:
+            return                      # 已经在跑，幂等
+        if state["thread"] is not None:
+            # 上一轮已退出（spawn 失败或被停）：不能因为 thread 非 None 就跳过这一路。
+            state["stop"].set()
+        fresh = self._new_state()
+        self._states[lane] = fresh
+        # 没有 ffmpeg 的镜像里取流必然失败；start 仍成功，原因写进 info 的
+        # last_error，让画布显示原因而不是整张卡启动失败。
+        if not self._which_ffmpeg():
+            fresh["last_error"] = "ffmpeg not found in PATH; image/jpeg output unavailable"
+            fresh["last_error_at"] = time.time()
+            return
+        fresh["running"] = True
+        thread = threading.Thread(
+            target=self._stream_loop,
+            args=(lane, self.sources[lane]["url"], fresh),
+            daemon=True,
+            name=f"m20-camera-{lane}",
+        )
+        fresh["thread"] = thread
+        thread.start()
+
+    def stop_lanes(self, lanes):
+        with self._lock:
+            states = [(lane, self._states[lane]) for lane in lanes]
+            for _, state in states:
+                state["stop"].set()
+                process = state["process"]
+                if process is not None and process.poll() is None:
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+            for lane, state in states:
+                thread = state["thread"]
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=2)
+                self._states[lane] = self._new_state()
+        return {"state": "idle"}
+
+    def _lane_alive(self, lane, state):
+        """这一路的取流线程是否仍是当前那一份（per-lane generation）。"""
+        return not state["stop"].is_set() and self._states.get(lane) is state
+
+    @staticmethod
+    def _which_ffmpeg():
+        import shutil
+        return shutil.which("ffmpeg")
+
+    # ── 取流 ────────────────────────────────────────────────────────────────
+    def _stream_loop(self, lane, url, state):
+        try:
+            self._pump(lane, url, state)
+        finally:
+            # 线程无论怎么退出（被停、spawn 失败、异常），都要把 running 放下，
+            # 否则下一次 start 会把这一路当成「还在跑」而永远不重启。
+            state["running"] = False
+
+    def _pump(self, lane, url, state):
+        while not state["stop"].is_set():
+            process = None
+            try:
+                command = camera_spec.ffmpeg_command(url, **self.options)
+                process = self._popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+                state["process"] = process
+                drain = threading.Thread(
+                    target=self._drain_stderr, args=(lane, state, process),
+                    daemon=True, name=f"m20-camera-err-{lane}",
+                )
+                drain.start()
+                splitter = camera_spec.MjpegSplitter()
+                while not state["stop"].is_set():
+                    chunk = process.stdout.read(65536)
+                    if not chunk:
+                        break
+                    if not self._lane_alive(lane, state):
+                        return
+                    for frame in splitter.feed(chunk):
+                        if not self._lane_alive(lane, state):
+                            return
+                        self._publish(lane, state, frame)
+            except OSError as exc:
+                # 先把这一轮标成结束、再写错误原因。顺序反了会留下一个窗口：外部
+                # 已经看到 last_error、却还被 running 挡着，重试被当成幂等调用吞掉。
+                state["running"] = False
+                self._record_error(lane, state, f"ffmpeg spawn failed: {exc}")
+                return
+            finally:
+                if process is not None:
+                    self._terminate(process)
+                    state["process"] = None
+            if state["stop"].is_set():
+                return
+            # ffmpeg 退出说明流断了（相机重启、网线拔了、地址错了）。记一次重启后
+            # 重连，不要把一次断流变成整卡死亡。
+            state["restarts"] += 1
+            time.sleep(1)
+
+    @staticmethod
+    def _drain_stderr(lane, state, process):
+        """持续读 stderr：不读会让 ffmpeg 阻塞在管道上，读到的最后一行就是失败原因。"""
+        try:
+            for line in iter(process.stderr.readline, b""):
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    state["last_error"] = text[:400]
+                    state["last_error_at"] = time.time()
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _terminate(process):
+        try:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        finally:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def _record_error(self, lane, state, message):
+        state["last_error"] = message[:400]
+        state["last_error_at"] = time.time()
+        print(f"[camera] {lane} {message}", flush=True)
+
+    def _publish(self, lane, state, frame):
+        try:
+            from sensor_msgs.msg import CompressedImage
+            publisher = self._publishers.get(lane)
+            if publisher is None:
+                publisher = self.nodes.core.create_publisher(CompressedImage, self.topics[lane], 1)
+                self._publishers[lane] = publisher
+            message = CompressedImage()
+            message.header.frame_id = lane
+            stamp = time.time()
+            message.header.stamp.sec = int(stamp)
+            message.header.stamp.nanosec = int((stamp % 1) * 1e9)
+            message.format = "jpeg"
+            message.data = frame
+            publisher.publish(message)
+        except Exception as exc:  # noqa: BLE001 - 发布失败不能杀掉取流线程
+            self._record_error(lane, state, f"publish failed: {exc}")
+            return
+        state["frames"] += 1
+        state["last_frame_bytes"] = len(frame)
+        state["last_frame_at"] = time.time()
+        if state["width"] is None:
+            size = camera_spec.jpeg_dimensions(frame)
+            if size is not None:
+                state["width"], state["height"] = size
+
+    # ── 读取 ────────────────────────────────────────────────────────────────
+    def _status(self, lane):
+        item = self.sources[lane]
+        state = self._states[lane]
+        last_frame_at = state["last_frame_at"]
+        running = state["thread"] is not None and state["thread"].is_alive()
+        return {
+            "state": "running" if running else "idle",
+            "lane": lane,
+            "topic": item["topic"],
+            "source_rtsp": item["url"],
+            "source_codec": camera_spec.SOURCE_CODEC,
+            "output_format": "image/jpeg",
+            "decoder": "ffmpeg",
+            "fps": self.options["fps"],
+            "max_width": self.options["max_width"],
+            "quality": self.options["quality"],
+            "frames": state["frames"],
+            "restarts": state["restarts"],
+            "width": state["width"],
+            "height": state["height"],
+            "last_frame_bytes": state["last_frame_bytes"],
+            # 帧龄比「最近有没有发布」有用：画面停住时 frames 还在涨过去的值，
+            # 而 age 一直变大，一眼能看出流已经死了。
+            "last_frame_age_s": round(time.time() - last_frame_at, 3) if last_frame_at else None,
+            "last_error": state["last_error"],
+            "last_error_at": state["last_error_at"],
+            # 给下游的 motus.camera/1 声明：内参未知就诚实地是 unknown，
+            # width/height 在拿到首帧前为 null。
+            "camera_info": camera_spec.declaration(
+                item["url"], lane, item["topic"],
+                width=state["width"], height=state["height"],
+                config=self.declaration_config,
+            ),
+        }
+
+    def dispatch(self, action, args):
+        name = args.get("_tool_name")
+        if name is not None and name not in self.sources:
+            raise ValueError(f"unknown camera card {name!r}; expected one of {sorted(self.sources)}")
+        lane = name if name in self.sources else None
+        lanes = [lane] if lane else list(self.sources)
+        if action == "start":
+            # 画布上两路是两张卡：只 start/stop 被点的那一路，另一路继续出流。
+            return self.start_lanes(lanes)
+        if action == "stop":
+            return self.stop_lanes(lanes)
+        if action == "info":
+            return self._status(lane or next(iter(self.sources)))
+        if lane is None:
+            return {"state": "running" if self._any_alive() else "idle",
+                    "lanes": len(self.sources)}
+        return self._status(lane)
+
+    def _any_alive(self):
+        return any(state["thread"] is not None for state in self._states.values())
 
 
 class M20MotionPlugin:
@@ -549,5 +839,11 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    camera_cfg = config.get("plugins", {}).get("camera", {})
+    if camera_cfg.get("enabled", False):
+        plugins.append(M20CameraPlugin(nodes, camera_cfg))
+        print("[bundle] M20CameraPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20CameraPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins

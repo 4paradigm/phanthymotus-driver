@@ -3,6 +3,16 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+plugins:
+  camera:
+    enabled: true
+    fps: 15                 # 取流帧率，必须在 [1, 30]，越界启动即 ValueError
+    max_width: 640          # 等比缩放后的最大宽度，必须在 [160, 1920]
+    quality: 5              # mjpeg 质量，必须在 [2, 31]，越小越清晰带宽越大
+    # 相机不在 basic_server.host 上时按 lane 覆盖取流地址：
+    # rtsp:
+    #   camera_front: "rtsp://10.21.31.103:8554/video1"
+    #   camera_rear: "rtsp://10.21.31.103:8554/video2"
 ros:
   robot_domain_id: 0
   core_domain_id: 42

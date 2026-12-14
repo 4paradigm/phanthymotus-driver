@@ -157,23 +157,22 @@ class LynxM20ContractTests(unittest.TestCase):
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
                 "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             }
-            rtsp_streams = {
-                "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
-            }
 
+        # 相机 lane 已迁到独立的 M20CameraPlugin（image/jpeg 取流卡），
+        # 不再由 state 插件以 video/h265 声明；覆盖见 test_lynx_m20_camera_card.py。
         plugin = m20.M20StatePlugin(FakeStateNodes())
         static_topics = {
             definition["name"]: definition["topic_out"]
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
                 self.assertIn(output["format"], canvas_formats)
 
-        for name in (*FakeStateNodes.streams, *FakeStateNodes.rtsp_streams):
+        for name in FakeStateNodes.streams:
             info = plugin.dispatch("info", {"_tool_name": name})
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
