@@ -35,3 +35,4 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   - { name: navigation,            type: actuator }
+  - { name: vision_capture,        type: actuator }

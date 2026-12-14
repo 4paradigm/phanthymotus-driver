@@ -11,6 +11,7 @@ import time
 
 from basic_server import BasicServerClient
 from camera import M20CameraPlugin
+from vision_capture import VisionCapturePlugin
 from domain_bridge import CoreBridge
 from common.odom import build_interface, build_sample
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -671,7 +672,10 @@ def build_plugins(config, namespace, ros2):
         plugins.append(M20ProNavigationPlugin(nodes))
     for name, stream in (("camera_front", "video1"), ("camera_rear", "video2")):
         url = f"rtsp://{nodes.native.host}:8554/{stream}"
-        plugins.append(M20CameraPlugin(nodes.core, namespace, name, url, native=nodes.native))
+        camera = M20CameraPlugin(nodes.core, namespace, name, url, native=nodes.native)
+        plugins.append(camera)
+        if name == "camera_front":
+            plugins.append(VisionCapturePlugin(config.get("vision_capture", {}), camera))
     if nodes.core_bridge:
         nodes.core_bridge.start()
     return plugins

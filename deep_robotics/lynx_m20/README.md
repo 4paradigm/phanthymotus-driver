@@ -44,3 +44,39 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 已在 M20 Pro 上读取 `basic_server` 状态上报和 `/ODOM`。两路相机曾返回 RTSP `404`，前后视频仍需在机器人侧恢复推流后联调。运动状态机、速度方向、选配件、充电及 Pro 导航也需真机验证。联调前请确认系统版本和机器人网段，并确保控制时没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## 前相机单次取证（M20 / M20 Pro）
+
+`vision_capture` 是独立 Actuator，仅提供 `capture_photo`、`info`、`start`、`stop`，不提供录像或后相机拍照。先启动 `camera_front`，等待预览流运行，再调用 `capture_photo`。抓拍不会启动、停止或重启预览流。
+
+入参 `photo_name` 可省略；提供时是无 `.jpg` 后缀的 1–100 字符安全名称，仅允许 ASCII 字母、数字、点、下划线和连字符，首字符必须是字母或数字；拒绝 `..`、尾随点及 Windows 保留名称。接口不接受目录或完整路径。默认生成时间戳与 UUID 名称。
+
+输出为配置 `vision_capture.output_dir` 下的 `photos/`；环境变量 `M20_VISION_CAPTURE_OUTPUT_DIR` 可覆盖根目录。默认 `/opt/phanthy-motus/data/vision_capture/photos/`，部署将宿主机 `/opt/phanthy-motus/data` 挂载到容器同路径。`vision_capture.timeout_s` 默认 5 秒，范围 `(0, 30]`。
+
+每次请求记录单调时间，并等待帧序号推进；请求前缓存帧无法满足拍照。未启动相机、断流、解码进程退出或等待超时返回 `{"ok":false,"code":"CAPTURE_FAILED","message":"..."}`。成功返回 `ok`、`media_type: photo`、`file_path`、`captured_at`、`frame_age_s`。时间代表驱动产出 JPEG 的时间，不是机器人曝光时间。
+
+Pillow 的 `verify()`/`load()` 完整解码后，再以 `ffmpeg -loglevel error -xerror -err_detect explode -f image2pipe -vcodec mjpeg` 将帧解码到空输出，并要求进程码为 0 且标准错误为空。该配置拒绝损坏或提前 EOI 的帧，同时忽略 FFmpeg 4.4 在 error 级别以下的无害 warning；Pillow 仅将 `UserWarning` 视为错误。镜像已安装 FFmpeg；Windows 手动运行抓拍也需要 PATH 中有 `ffmpeg`，缺失时返回 `CAPTURE_FAILED`。校验进程最多运行 2 秒，且不超过请求剩余超时；标准库 `subprocess.run` 在超时后杀死并回收子进程。离线单测使用真实 JPEG 和 Pillow，模拟 FFmpeg 的成功、warning、失败、超时及未安装分支。
+
+校验通过后才写盘。同目录临时文件写完并 `flush`/`fsync` 后，以硬链接原子创建目标文件并移除临时文件；已有目标（含符号链接）及并发同名请求拒绝覆盖。文件系统必须支持硬链接（Linux 本地文件系统或 Windows NTFS）；不支持时返回错误，不回退到覆盖式提交。父目录不允许符号链接或 Windows reparse point；Linux 使用目录描述符限定操作，Windows 持有禁止删除共享的目录句柄防止路径替换。零残片保证针对正常执行中可处理的错误，不包含断电、进程被强杀或文件系统拒绝清理。
+
+真机验收：将秒表或移动物体放在镜头前，先在画布启动 `camera_front`，确认预览运行，再连续调用 `vision_capture` 的 `capture_photo`（每次省略名称或使用不同名称），对照照片中的秒表确认逐次更新。具体 MCP HTTP 调用见下面命令（在机器人宿主机执行，工具名以 `tools/list` 返回为准）：
+
+```bash
+curl -s http://localhost:15716/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+curl -s http://localhost:15716/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"camera_front","arguments":{"action":"start"}}}'
+for n in 1 2 3; do
+  curl -s http://localhost:15716/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vision_capture","arguments":{"action":"capture_photo"}}}'
+  sleep 1
+done
+```
+
+停止前相机后拍照应立即报 `CAPTURE_FAILED`；模拟实际断流可在抓拍等待时拔掉相机链路/机器人网线，最迟在配置超时后失败。恢复网络并重新确认预览后可继续抓拍。
+
+```bash
+curl -s http://localhost:15716/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"camera_front","arguments":{"action":"stop"}}}'
+time curl -s http://localhost:15716/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vision_capture","arguments":{"action":"capture_photo","photo_name":"disconnect_should_fail"}}}'
+test ! -e /opt/phanthy-motus/data/vision_capture/photos/disconnect_should_fail.jpg
+find /opt/phanthy-motus/data/vision_capture -type f -name '.capture-*.tmp'
+```
+
+最后一条命令应无输出。相机停止或抓拍卡片启停不应影响 `camera_rear` 预览。

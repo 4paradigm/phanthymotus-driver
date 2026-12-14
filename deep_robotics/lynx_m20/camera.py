@@ -43,6 +43,10 @@ class M20CameraPlugin:
         self.publisher = core_node.create_publisher(CompressedImage, topic, 2)
         self._lifecycle = threading.Lock()
         self._lock = threading.Lock()
+        self._frames = threading.Condition(self._lock)
+        self._sequence = 0
+        self._latest_jpeg = None
+        self._stream_generation = 0
         self._stop = threading.Event()
         self._stop.set()
         self._process = None
@@ -62,6 +66,9 @@ class M20CameraPlugin:
         with self._lifecycle:
             with self._lock:
                 self._stop.set()
+                self._latest_jpeg = None
+                self._stream_generation += 1
+                self._frames.notify_all()
             # The reader checks this event every 250 ms and reaps its own process.
             if self._thread is not None:
                 self._thread.join(timeout=3)
@@ -133,6 +140,9 @@ class M20CameraPlugin:
                             failure = f"ffmpeg exited with {process.returncode}"
                 with self._lock:
                     self._process = None
+                    self._latest_jpeg = None
+                    self._stream_generation += 1
+                    self._frames.notify_all()
                     if failure and not self._stop.is_set():
                         self._last_error = failure
             self._stop.wait(1.0)
@@ -215,7 +225,40 @@ class M20CameraPlugin:
             if not self._stop.is_set():
                 self.publisher.publish(message)
                 self._last_frame_at = time.monotonic()
+                self._sequence += 1
+                self._latest_jpeg = (bytes(frame), self._last_frame_at, self._sequence)
                 self._last_error = None
+                self._frames.notify_all()
+
+    def capture_frame(self, requested_at, timeout_s):
+        """Wait only for a JPEG produced after admission; never start the stream."""
+        deadline = requested_at + timeout_s
+        with self._frames:
+            sequence = self._sequence
+            generation = self._stream_generation
+            while True:
+                now = time.monotonic()
+                frame = self._latest_jpeg
+                if frame and frame[2] > sequence and frame[1] > requested_at:
+                    return frame
+                starting = (
+                    not self._stop.is_set()
+                    and self._last_error is None
+                    and self._thread is not None
+                    and self._thread.is_alive()
+                    and now < self._startup_deadline
+                )
+                if (self._stop.is_set() or self._last_error
+                        or self._stream_generation != generation
+                        or (self._process is None and not starting)
+                        or (self._process is not None and self._process.poll() is not None)):
+                    raise RuntimeError("Front camera unavailable; start camera_front and check RTSP")
+                if now >= deadline:
+                    raise TimeoutError("No fresh JPEG frame before capture timeout")
+                self._frames.wait(min(0.05, deadline - now))
+
+    def stream_status(self):
+        return self._status("info")
 
     def _status(self, action):
         with self._lock:
