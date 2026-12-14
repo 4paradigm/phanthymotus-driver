@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 
+from common import logsafe
 from common.teleop_contract import STATE_TOPIC
 
 
@@ -238,11 +239,7 @@ class _BridgeSubscription:
 
 
 def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
-    try:
-        from common import logsafe
-        logsafe.install()
-    except ImportError:
-        pass
+    logsafe.install(check_fd=False)
     # This worker publishes/subscribes on Agent Core's local domain. The
     # parent driver needs the robot Discovery Server, but this child must use
     # the loopback profile's default discovery to find Agent Core.
@@ -289,11 +286,7 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
 
 
 def _run(messages, profile, domain, lane):
-    try:
-        from common import logsafe
-        logsafe.install()
-    except ImportError:
-        pass
+    logsafe.install(check_fd=False)
     # Do not inherit the robot-domain Discovery Server into domain 42.
     os.environ.pop("ROS_DISCOVERY_SERVER", None)
     os.environ.pop("ROS_SUPER_CLIENT", None)

@@ -51,7 +51,7 @@ class JazzyRelayPreflightTests(unittest.TestCase):
         logsafe = Mock()
 
         def init_ros():
-            logsafe.install.assert_called_once_with()
+            logsafe.install.assert_called_once_with(check_fd=False)
 
         def subscribe(msg_type, topic, callback, profile):
             calls.update(topic=topic, profile=profile)

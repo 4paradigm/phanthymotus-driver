@@ -391,7 +391,7 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual([s for s in settings if s.startswith("ROS_DISCOVERY_SERVER=")],
                          ["ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811"])
 
-    def test_core_workers_clear_robot_discovery_before_ros_init(self):
+    def test_core_workers_install_logsafe_and_clear_robot_discovery_before_ros_init(self):
         import domain_bridge
         import rclpy
 
@@ -404,6 +404,7 @@ class ToolInventoryTests(unittest.TestCase):
         serialization = types.SimpleNamespace(serialize_message=bytes)
         for worker, args in workers:
             with (self.subTest(worker=worker.__name__),
+                  patch.object(domain_bridge.logsafe, "install", autospec=True) as install,
                   patch.dict(os.environ, {"ROS_DISCOVERY_SERVER": "robot-server:11811"}),
                   patch.object(os.path, "isfile", return_value=True),
                   patch.dict(sys.modules, {"rclpy.serialization": serialization}),
@@ -411,6 +412,7 @@ class ToolInventoryTests(unittest.TestCase):
                   patch.object(rclpy, "init", side_effect=StopIteration, create=True) as init):
                 with self.assertRaises(StopIteration):
                     worker(*args)
+                install.assert_called_once_with(check_fd=False)
                 init.assert_called_once()
                 self.assertIsNone(os.environ.get("ROS_DISCOVERY_SERVER"))
                 self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
