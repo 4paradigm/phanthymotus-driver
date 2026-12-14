@@ -18,3 +18,4 @@ cards:
   - { name: gripper, type: actuator }
   - { name: vision_pick_and_drop, type: actuator }
   - { name: controller_configuration, type: sensor }
+  - { name: garment_detection, type: processor }
