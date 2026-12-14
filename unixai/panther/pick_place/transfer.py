@@ -25,7 +25,7 @@ import numpy as np
 
 from .geometry import decode_depth, intrinsics_matrix, pixel, transform
 from .gripper import CLOSED_POSITION, GripperCurve, feedback_position
-from .kinematics import IKError, Chain, straight_path, timed, top_down_rotation
+from .kinematics import IKError, straight_path, timed, top_down_rotation
 from .scene import (SceneError, check_place_area, estimate_object, finger_obstacles, image_directions,
                     table_point)
 

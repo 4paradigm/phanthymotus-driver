@@ -385,6 +385,9 @@ class PickPlacePlugin:
                            selected=active["positions"], displacement_mm=active.get("displacement_mm"),
                            rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m)
             claim = self.device.claim_arm(self._side, self.PREFIX)
+            # Planning and the controller switch take time: the plan is in the photograph's body
+            # frame, so check again that the base and lift have not moved since.
+            check_unchanged(observation, self._lift(), self.device.odom_pose())
             with self._config_lock:
                 if active["cancel"].is_set():
                     raise RuntimeError("Action cancelled")
@@ -449,8 +452,9 @@ class PickPlacePlugin:
         try:
             self.device.release_arm(claim)
         except Exception as exc:
-            print(f"[vision_pick_and_drop] controller restore failed: {exc}", flush=True)
-            return f"{type(exc).__name__}: {exc}"
+            error = f"{type(exc).__name__}: {str(exc)[:200]}"
+            print(f"[vision_pick_and_drop] controller restore failed: {error!r}", flush=True)
+            return error
         return None
 
     def _restored(self, status, result, error):

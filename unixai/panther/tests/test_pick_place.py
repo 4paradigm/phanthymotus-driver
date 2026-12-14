@@ -404,6 +404,7 @@ class FakeDevice:
         self.release_error = None
         self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
         self.lift_fresh = True
+        self.lift_position = 0.6
         self.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
 
     def schema_joint_limits_deg(self):
@@ -419,7 +420,7 @@ class FakeDevice:
         return dict(self.joints)
 
     def lifting_state(self):
-        return {"fresh": self.lift_fresh, "position": [0.6]}
+        return {"fresh": self.lift_fresh, "position": [self.lift_position]}
 
     def odom_pose(self):
         return None if self.odom is None else dict(self.odom)
@@ -696,6 +697,36 @@ class PluginTests(unittest.TestCase):
                 _, status, result, _ = self.wait()
                 self.assertEqual((status, result["code"]), ("error", "REJECTED"))
                 self.assertNotIn(("claim", "right"), self.device.calls)
+
+    def test_body_motion_during_planning_stops_before_the_arm_moves(self):
+        import pick_place
+        original = pick_place.plan
+        for moved in ("lift", "base"):
+            with self.subTest(moved=moved):
+                self.device.odom = {"frame_id": "odom", "x": 0.0, "y": 0.0, "yaw": 0.0}
+                self.device.lift_position = 0.6
+                self.observe()
+
+                def plan_while_moving(*args, **kwargs):
+                    planned = original(*args, **kwargs)
+                    if moved == "lift":
+                        self.device.lift_position = 0.62
+                    else:
+                        self.device.odom = {"frame_id": "odom", "x": 0.05, "y": 0.0, "yaw": 0.0}
+                    return planned
+
+                self.device.calls.clear()
+                with mock.patch("pick_place.plan", side_effect=plan_while_moving):
+                    self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                     "target_point_x": self.place[0],
+                                                     "target_point_y": self.place[1], "confirm_motion": True})
+                    _, status, result, _ = self.wait()
+                self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+                self.assertIn("moved", result["message"])
+                self.assertNotIn("arm", [call[0] for call in self.device.calls])
+                self.assertNotIn("gripper", [call[0] for call in self.device.calls])
+                self.assertEqual(self.device.calls[-1], ("release",))
+                self.assertTrue(result["controllers_restored"])
 
     def test_no_gripper_feedback_stops_before_touching_the_object(self):
         self.device.feedback_lost_after = 0
