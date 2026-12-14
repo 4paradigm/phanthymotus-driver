@@ -368,6 +368,50 @@ class TeleopControlTest(unittest.TestCase):
         self.motion.record_start.return_value = Capture().status()
         self.assertTrue(self.dispatch("record_start")["recording"]["active"])
 
+    def assert_trajectory_boundary(self, frames, extra_frame, *, capture_reason, store_error):
+        capture = Capture()
+        origin = 1_000_000_000
+        for stamp, positions in frames:
+            capture.append(origin + stamp, positions)
+        self.assertTrue(capture.status()["active"])
+        self.assertEqual(capture.frames, frames)
+
+        stamp, positions = extra_frame
+        capture.append(origin + stamp, positions)
+        self.assertFalse(capture.status()["active"])
+        self.assertEqual(capture.status()["reason"], capture_reason)
+        self.assertEqual(capture.frames, frames)
+        self.assertTrue(self.store.save(capture)["complete"])
+        self.assertEqual(self.store.load(capture.filename), frames)
+
+        oversized = Capture()
+        # 绕过录制截断，验证存储层也会独立拒绝越界数据。
+        oversized.frames = [*frames, extra_frame]
+        with self.assertRaisesRegex(ValueError, f"^{store_error}$"):
+            self.store.save(oversized)
+        self.assertEqual(self.store.names(), [capture.filename])
+
+    def test_trajectory_duration_limit_includes_exactly_30_seconds(self):
+        frames = [(index * 20_000_000, (0., 0.)) for index in range(1501)]
+        self.assert_trajectory_boundary(
+            frames, (30_000_000_001, (0., 0.)),
+            capture_reason="recording_limit", store_error="trajectory_time",
+        )
+
+    def test_trajectory_frame_limit_includes_exactly_3001_frames(self):
+        frames = [(index * 5_000_000, (0., 0.)) for index in range(3001)]
+        self.assert_trajectory_boundary(
+            frames, (15_005_000_000, (0., 0.)),
+            capture_reason="recording_limit", store_error="trajectory_frame_count",
+        )
+
+    def test_trajectory_excursion_limit_includes_exactly_point_four_radians(self):
+        frames = [(index * 10_000_000, (-0.2 + index * 0.004, 0.)) for index in range(101)]
+        self.assert_trajectory_boundary(
+            frames, (1_010_000_000, (0.200001, 0.)),
+            capture_reason="recording_excursion_limit", store_error="trajectory_joint_excursion",
+        )
+
     def test_checksummed_file_over_live_excursion_is_rejected_before_motion(self):
         capture = Capture()
         capture.append(1_000_000_000, (0., 0.))
