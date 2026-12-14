@@ -16,12 +16,15 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # service. The driver uses Pillow only for the map PNGs from the A3 RPCs.
 # A manually selected non-relay development run must provide numpy/OpenCV in
 # that interpreter before using the local re-encoding fallback.
-# 双臂逆运动学使用 NumPy。当前基础镜像已提供满足版本约束的 NumPy 1.21.5，
-# pip 会复用已安装的版本，无需额外安装 NumPy wheel。
+# 只在 A3 镜像中锁定基础镜像自带的 NumPy。版本变化时先复核逆运动学兼容性，
+# 避免 pip 静默下载另一份 NumPy 覆盖 ROS 使用的系统包。
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
-RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
+RUN numpy_version=1.21.5 && \
+    python3 -c "import numpy, sys; sys.exit(0 if numpy.__version__ == '${numpy_version}' else 'A3 requires base NumPy ${numpy_version}, got ' + numpy.__version__)" && \
+    python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
-    pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
+    pip3 install --no-cache-dir -i ${PYPI_MIRROR} "numpy==${numpy_version}" \
+        -r /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl && \
     rm -f /tmp/agibot-a3-requirements.txt /tmp/a3_aimdk-3.2.0-py3-none-any.whl
 COPY audio_msgs/ /tmp/a3_ws/src/audio_msgs/
 COPY ros2_plugin_proto/ /tmp/a3_ws/src/ros2_plugin_proto/
