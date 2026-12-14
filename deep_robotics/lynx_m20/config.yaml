@@ -3,6 +3,8 @@ ros_namespace: ""
 name: "云深处山猫 M20"
 model_variant: "standard"
 velocity_command_timeout: 0.5
+# Only add positive fix-quality codes after vendor semantics/outdoor validation.
+gps_verified_fix_qualities: []
 ros:
   robot_domain_id: 0
   core_domain_id: 42
