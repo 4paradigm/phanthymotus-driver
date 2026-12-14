@@ -154,6 +154,23 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
+    def test_default_deploy_mounts_only_the_public_core_cert(self):
+        service_file = Path(__file__).resolve().parents[1] / "deploy" / "service.yml"
+        service = yaml.safe_load(service_file.read_text(encoding="utf-8"))[
+            "primebot-q1-navi-preview"
+        ]
+        env = service["environment"]
+        self.assertEqual(env["AGENT_CORE_URL"], "${AGENT_CORE_URL:-https://phanthy-motus:15678}")
+        self.assertEqual(env["AGENT_CORE_INSECURE_TLS"], "${AGENT_CORE_INSECURE_TLS:-0}")
+        self.assertIn("phanthy-motus:127.0.0.1", service["extra_hosts"])
+        self.assertIn({
+            "type": "bind",
+            "source": "${AGENT_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}",
+            "target": env["AGENT_CORE_CA_BUNDLE"],
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        }, service["volumes"])
+
     def test_registration_tls_insecure_mode_requires_explicit_opt_in(self):
         context = self.registration_context(register_preview, AGENT_CORE_INSECURE_TLS="1")
         self.assertFalse(context.check_hostname)
@@ -211,6 +228,29 @@ class NavigationPreviewTest(unittest.TestCase):
             "status": plugin.policy_mod.ARRIVED, "reason": "已到达",
             "target": "door", "distance_m": 0.1,
         })
+
+    def test_card_stop_cancels_navigation_once_with_or_without_ack(self):
+        for acknowledged in (True, False):
+            with self.subTest(acknowledged=acknowledged):
+                self.assertEqual(self.start_preview()["state"], "running")
+                action_id = self.call("navigate_to", target="door")["action_id"]
+                with patch.object(self.preview, "_post_acp_async") as post:
+                    if acknowledged:
+                        self.bundle.action_response_sent(action_id)
+                    self.assertEqual(self.call("stop")["state"], "idle")
+                    self.assertFalse(self.preview._acp_action_id)
+                    self.assertFalse(self.preview._state.target)
+                    if not acknowledged:
+                        post.assert_not_called()
+                        self.bundle.action_response_sent(action_id)
+                    self.assertEqual(self.call("stop")["state"], "idle")
+                    self.preview._maybe_complete()
+
+                post.assert_called_once_with(str(action_id), "failed", {
+                    "status": "cancelled", "reason": "Navigation card stopped", "target": "door",
+                })
+                self.assertNotIn(str(action_id), self.preview._acp_pending)
+                self.assertNotIn(str(action_id), self.preview._acp_response_sent)
 
     def test_velocity_frame_is_not_emitted_without_capture_timestamps(self):
         self.assertEqual(self.start_preview()["state"], "running")

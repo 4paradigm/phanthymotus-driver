@@ -803,7 +803,7 @@ class NaviPlugin:
             # and the completion later refers back to it. Reading it out of
             # `args` — which is what this did first — finds nothing, so no
             # pending is ever registered and no completion can be matched.
-            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
             arrival = {"stop_distance_m": self._config.stop_distance_m,
                        "stop_tolerance_m": self._config.stop_tolerance_m,
                        "arrival_distance_m": self._config.arrival_distance_m}
@@ -813,7 +813,7 @@ class NaviPlugin:
                # Without it in the reply the action completes instantly as far
                # as the barrier is concerned, and the completion POST below
                # later refers to an id nobody is waiting on.
-               "action_id": NavigationAction(self._acp_action_id),
+               "action_id": NavigationAction(action_id),
                **arrival,
                "degraded": self._degradations()}
 
@@ -900,11 +900,19 @@ class NaviPlugin:
             self._running = False
             self._stopping = True
             self._paused = False
+            action_id, self._acp_action_id = self._acp_action_id, ""
+            target = self._state.target
+            self._state = policy_mod.State()
+            self._last_decision = None
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
             self._publisher = None
 
         try:
+            if action_id:
+                self._complete_action(action_id, "failed", {
+                    "status": "cancelled", "reason": "Navigation card stopped", "target": target,
+                })
             self._stop_view_thread()
             self._cancel_pending_depth_bind(node)
             if timer is not None and node is not None:
@@ -1874,23 +1882,18 @@ class NaviPlugin:
         action that failed sits open until the ACP timeout, holding the barrier
         and telling nobody why.
         """
-        decision = self._last_decision
-        if decision is None:
-            return
-        if decision.status == policy_mod.ARRIVED:
-            status = "completed"
-        elif decision.status == policy_mod.FAILED:
-            status = "failed"
-        else:
-            return
-
         with self._lock:
+            decision = self._last_decision
+            if decision is None or decision.status not in (policy_mod.ARRIVED, policy_mod.FAILED):
+                return
             action_id, self._acp_action_id = self._acp_action_id, ""
+            target = self._state.target
         if not action_id:
             return
 
+        status = "completed" if decision.status == policy_mod.ARRIVED else "failed"
         result = {"status": decision.status, "reason": decision.reason,
-                  "target": self._state.target,
+                  "target": target,
                   "distance_m": decision.distance_m}
         self._complete_action(action_id, status, result)
 

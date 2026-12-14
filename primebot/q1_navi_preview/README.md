@@ -16,7 +16,9 @@
 
 本组件的注册和 ACP 回调访问 `AGENT_CORE_URL` 时都默认校验证书和主机名。其他调用共享注册函数的旧 Driver 保持原有行为；本组件不要求全仓库同步迁移。
 
-自签名 Core 部署时，只为本组件添加只读挂载，例如 `/opt/phanthy-motus/core-ca.pem:/run/certs/core-ca.pem:ro`，再设置 `AGENT_CORE_CA_BUNDLE=/run/certs/core-ca.pem`。该文件必须包含签发 Core 证书的 CA（若 Core 直接使用自签名证书，则是该公开证书），不能挂载私钥。`AGENT_CORE_URL` 中的主机名必须与证书匹配。部署片段透传这些变量，但不会自动挂载 CA。仅在本地临时调试且明确接受中间人风险时，才使用 `AGENT_CORE_INSECURE_TLS=1`。
+标准部署先启动 Agent Core，由 Core 在宿主机 `/opt/phanthy-motus/data/certs/cert.pem` 生成公开证书。预览容器默认只读挂载这个文件，不挂载私钥，且不会在证书缺失时创建目录冒充证书文件。默认使用 `https://phanthy-motus:15678`，容器内将 `phanthy-motus` 指向 `127.0.0.1`，以匹配标准自签名证书的名称。标准部署无需手动编辑 compose。
+
+非标准 Core 部署可用 `AGENT_CORE_CA_HOST_PATH` 指定宿主机上的 CA 文件，并用 `AGENT_CORE_URL` 指定与服务端证书匹配的地址。Core 证书更换后重新创建预览容器，以重新挂载并加载证书。仅在本地临时调试且明确接受中间人风险时，才使用 `AGENT_CORE_INSECURE_TLS=1`。
 
 ## 策略来源和镜像
 
