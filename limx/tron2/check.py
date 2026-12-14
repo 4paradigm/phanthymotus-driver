@@ -141,10 +141,10 @@ def run_check(timeout=20, camera=False):
         raise ValueError('Joint card must use the native sensor/skeleton protocol')
     arm_tool = next((tool for tool in tools if tool['name'] == 'arm_control'), None)
     if arm_tool and (arm_tool['inputSchema'].get('x-completion') != {
-            'actions': ['move', 'reset'], 'timeout': 120}
+            'actions': ['move', 'raise_to_workbench', 'reset'], 'timeout': 200}
             or arm_tool['inputSchema'].get('x-resource') != ['arm_l', 'arm_r']
-            or arm_tool['inputSchema']['properties']['action']['enum'] != ['move', 'reset']
-            or set(arm_tool['inputSchema']['x-action-params']) != {'move', 'reset'}):
+            or arm_tool['inputSchema']['properties']['action']['enum'] != ['move', 'raise_to_workbench', 'reset']
+            or set(arm_tool['inputSchema']['x-action-params']) != {'move', 'raise_to_workbench', 'reset'}):
         raise ValueError('Arm completion tracking or physical resources are missing')
     head_tool = next((tool for tool in tools if tool['name'] == 'move_head'), None)
     if head_tool:
