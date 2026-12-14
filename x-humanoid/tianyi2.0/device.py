@@ -8038,7 +8038,7 @@ class LaserScanPlugin:
         return payload
 
     def _pack_pointcloud(self, laser_points: list) -> bytes:
-        """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=16><u32 N><f32 x,y,z,intensity × N>."""
+        """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=12><u32 N><f32 x,y,z × N>."""
         import struct
         mx = float(self._mount.get("x", 0.0) or 0.0)
         my = float(self._mount.get("y", 0.0) or 0.0)
@@ -8056,8 +8056,8 @@ class LaserScanPlugin:
             a, d = float(ang), float(dist)
             if math.isfinite(a) and math.isfinite(d) and d > 0.0:
                 ab = a + myaw
-                chunks.append(struct.pack("<ffff", mx + d * math.cos(ab), my + d * math.sin(ab), 0.0, 0.0))
-        return struct.pack("<II", 16, len(chunks)) + b"".join(chunks)
+                chunks.append(struct.pack("<fff", mx + d * math.cos(ab), my + d * math.sin(ab), 0.0))
+        return struct.pack("<II", 12, len(chunks)) + b"".join(chunks)
 
     def _poll_loop(self):
         from array import array

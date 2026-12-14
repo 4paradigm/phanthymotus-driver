@@ -687,13 +687,13 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
         {"angle": 0.5, "distance": 1.0, "valid": False},
     ])
     step, count = struct.unpack_from("<II", packed, 0)
-    assert (step, count) == (16, 2)
-    x0, y0, z0, i0 = struct.unpack_from("<ffff", packed, 8)
-    x1, y1, z1, i1 = struct.unpack_from("<ffff", packed, 24)
+    assert (step, count) == (12, 2)
+    x0, y0, z0 = struct.unpack_from("<fff", packed, 8)
+    x1, y1, z1 = struct.unpack_from("<fff", packed, 20)
     assert math.isclose(x0, 2.0, abs_tol=1e-5) and math.isclose(y0, 0.0, abs_tol=1e-5)
-    assert (z0, i0) == (0.0, 0.0)
+    assert z0 == 0.0
     assert math.isclose(x1, 0.0, abs_tol=1e-5) and math.isclose(y1, 1.5, abs_tol=1e-5)
-    assert (z1, i1) == (0.0, 0.0)
+    assert z1 == 0.0
 
     assert plugin.dispatch("unknown_verb", {}) is None
     info = plugin.dispatch("info", {})
