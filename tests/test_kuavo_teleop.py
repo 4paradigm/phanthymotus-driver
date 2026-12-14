@@ -333,6 +333,16 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.session.preview, held, "the last reachable target is kept")
         self.assertTrue(self.session.engaged)
 
+    def test_following_resumes_after_an_unreachable_frame(self):
+        self.engage()
+        self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
+        self.session.step()
+        self.assertTrue(self.session.reason.startswith("ik_unreachable"))
+        self.send(grip=1.)
+        self.session.step()
+        self.assertEqual(self.session.reason, "preview_only_no_motion")
+        self.assertTrue(self.session.engaged)
+
     def test_a_second_of_unreachable_targets_finally_drops_the_session(self):
         self.engage()
         for _ in range(31):

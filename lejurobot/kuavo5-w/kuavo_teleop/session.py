@@ -21,6 +21,7 @@ from .model import PreviewModel, SIDES, multiply, quaternion_matrix, rotate, tra
 
 INPUT_GRACE_NS = 750_000_000  # slow frames pause output but keep the mapping
 IK_HOLD_FRAMES = 30          # 1 s of unreachable targets before dropping
+IK_SCALES = (.7, .5, .3, .15)  # shrink the operator's reach before giving up
 
 
 def host_clock_id():
@@ -323,15 +324,31 @@ class PreviewSession:
                 if all(r["converged"] for r in results.values()):
                     fell_back = True
             if not all(r["converged"] for r in results.values()):
+                # Reach past the workspace: shrink the operator's displacement and
+                # retry, so the arm keeps following as far as it can instead of
+                # stopping dead at the edge.
+                for scale in IK_SCALES:
+                    retried, shrunk_targets = {}, {}
+                    for side in SIDES:
+                        delta = rotate(alignment, [a - b for a, b in zip(
+                            frame[side]["position"], origin[side]["position"])])
+                        initial = self.anchor["poses"][side]
+                        shrunk = [a + scale * .5 * b for a, b in zip(initial[:3], delta)]
+                        shrunk_targets[side] = shrunk + list(targets[side][3:])
+                        retried[side] = self.model.solve(
+                            side, shrunk_targets[side], self._seed[side])
+                    if all(r["converged"] for r in retried.values()):
+                        results, targets = retried, shrunk_targets
+                        break
+            if not all(r["converged"] for r in results.values()):
                 worst = max(results.values(), key=lambda r: r["position_error_m"])
                 side = max(SIDES, key=lambda s: results[s]["position_error_m"])
                 detail = (f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
                           f"o={worst['orientation_error_rad']:.2f}rad,fallback={fell_back}")
                 self._ik_failures += 1
                 if self.preview is not None and self._ik_failures <= IK_HOLD_FRAMES:
-                    # The operator reached past the workspace. Hold the last reachable
-                    # target instead of dropping the session; the arm stays put and
-                    # resumes as soon as the hand comes back.
+                    # Hold the last reachable target: the arm waits at the edge
+                    # and resumes as soon as the hand comes back.
                     self.state, self.reason = "ready", detail + ",holding"
                     return
                 self._hold(detail)
