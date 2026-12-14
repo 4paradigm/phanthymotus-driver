@@ -128,7 +128,12 @@ class ContractTest(Harness):
         self.assertEqual(tool["type"], "actuator")
         schema = tool["inputSchema"]
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
-                         {"start", "capture_photo", "record_video", "list_cameras", "info", "stop"})
+                         {"start", "capture_photo", "record_video", "stop_recording", "info", "stop"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_recording"]["action"], "stop_recording")
+        self.assertEqual(schema["x-action-params"]["stop_recording"]["params"], [])
+        self.assertNotIn("configSchema", tool)
+        self.assertEqual(schema["properties"]["camera"]["default"], "left")
+        self.assertIn("error", self.plugin.dispatch("list_cameras", {}))
         self.assertEqual(schema["properties"]["camera"]["enum"], ["left", "right"])
         self.assertEqual(set(schema["x-action-params"]), set(schema["properties"]["action"]["enum"]))
         # Only the video is asynchronous; the photo returns its file directly.
@@ -154,14 +159,11 @@ class ContractTest(Harness):
         right = self.plugin.dispatch("capture_photo", {"camera": "right"})
         self.assertTrue(right["ok"], right)
         self.assertEqual(Path(right["file_path"]).read_bytes(), JPEG_RIGHT)
-        self.assertEqual(self.plugin._camera, "left")
+        self.assertEqual(self.plugin.dispatch("info", {})["camera"], "left")
 
-    def test_config_switches_default_camera(self):
-        self.publish("right")
-        self.assertTrue(self.plugin.dispatch("config", {"camera": "right"})["ok"])
-        result = self.plugin.dispatch("capture_photo", {})
-        self.assertEqual(Path(result["file_path"]).read_bytes(), JPEG_RIGHT)
-        self.assertEqual(self.plugin.dispatch("config", {"camera": "rear"})["code"], "INVALID_CAMERA")
+    def test_config_does_not_change_camera(self):
+        self.assertIn("error", self.plugin.dispatch("config", {"camera": "right"}))
+        self.assertEqual(self.plugin.dispatch("info", {})["camera"], "left")
 
     def test_cached_frame_before_request_is_not_reused(self):
         # One frame, then silence: a photo must wait for a *new* frame and fail
@@ -218,10 +220,10 @@ class ContractTest(Harness):
         result = self.plugin.dispatch("capture_photo", {"_tool_name": "vision_capture", "_trace_id": "x"})
         self.assertTrue(result["ok"], result)
 
-    def test_rejects_bad_configured_camera(self):
-        with self.assertRaises(ValueError):
-            capture.VisionCapturePlugin(
-                {"plugins": {"vision_capture": {"camera": "rear"}}}, "ubuntu", fake_ros2())
+    def test_video_and_photo_both_offer_camera_selection(self):
+        actions = self.plugin.get_tool()["inputSchema"]["x-action-params"]
+        for action in ("capture_photo", "record_video"):
+            self.assertIn("camera", actions[action]["params"])
 
 
 class VideoContractTest(Harness):
@@ -274,9 +276,34 @@ class VideoContractTest(Harness):
             self.assertNotIn("action_id", duplicate)
             # The default camera cannot change under a running recording; a
             # no-op "change" to the current default is still accepted.
-            self.assertEqual(self.plugin.dispatch("config", {"camera": "right"})["code"],
-                             "RECORD_IN_PROGRESS")
-            self.assertTrue(self.plugin.dispatch("config", {"camera": "left"})["ok"])
+    def test_stop_recording_when_idle_is_harmless(self):
+        self.assertEqual(self.plugin.dispatch("stop_recording", {}), {"ok": True, "state": "idle"})
+        self.assertEqual(self.notifications, [])
+
+    def test_stop_recording_before_first_frame_is_not_a_successful_video(self):
+        with mock.patch.object(self.plugin, "_encoder_available", return_value=True):
+            start = self.plugin.dispatch("record_video", {"duration_s": 30})
+            end = self.plugin.dispatch("stop_recording", {})
+            self.assertEqual(end["action_id"], start["action_id"])
+            self.assertEqual(end["state"], "finalizing")
+            self.assertEqual(self.wait_last_recording(timeout=2)["status"], "error")
+        self.assertFalse(Path(start["file_path"]).exists())
+        self.assertEqual(len(self.notifications), 1)
+
+    def test_repeated_finish_keeps_original_action_and_cancel_wins(self):
+        def worker(active):
+            active["cancel"].wait(2)
+            return {"ok": False, "code": "RECORD_CANCELLED"}
+
+        with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                mock.patch.object(self.plugin, "_record_video", side_effect=worker):
+            start = self.plugin.dispatch("record_video", {})
+            for _ in range(2):
+                end = self.plugin.dispatch("stop_recording", {})
+                self.assertEqual(end, {"ok": True, "state": "finalizing", "action_id": start["action_id"]})
+            self.plugin.stop()
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.notifications[0][:2], (start["action_id"], "cancelled"))
 
     def test_stop_cancels_waiting_recording_and_posts_one_acp_outcome(self):
         with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/ffmpeg"):
@@ -372,6 +399,24 @@ class VideoEncoderTest(Harness):
         self.assertEqual(self.notifications[0][:2], (started["action_id"], "completed"))
         self.assertEqual(self.notifications[0][2], result)
 
+    def test_stop_recording_preserves_short_clip_without_padding(self):
+        self.publish("right", fps=15, data=self.jpeg)
+        start = self.plugin.dispatch("record_video", {"duration_s": 30, "camera": "right"})
+        self.assertTrue(start["ok"], start)
+        time.sleep(1.4)
+        end = self.plugin.dispatch("stop_recording", {})
+        self.assertEqual(end["action_id"], start["action_id"])
+        record = self.wait_last_recording(timeout=8)
+        self.assertEqual(record["status"], "completed", record)
+        result = record["result"]
+        self.assertTrue(result["stopped_early"])
+        self.assertEqual(result["file_path"], start["file_path"])
+        probe = self.probe(result["file_path"], "format=duration:stream=nb_read_frames")
+        self.assertAlmostEqual(float(probe["format"]["duration"]), 1.4, delta=0.6)
+        self.assertEqual(int(probe["streams"][0]["nb_read_frames"]), result["frames"])
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.notifications[0][:2], (start["action_id"], "completed"))
+
     def test_right_camera_is_recorded(self):
         blue = subprocess.check_output([
             "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x120",
@@ -439,6 +484,7 @@ class RepositoryWiringTest(unittest.TestCase):
         config = yaml.safe_load((T800 / "config.yaml").read_text())
         card = config["plugins"]["vision_capture"]
         self.assertTrue(card["enabled"])
+        self.assertNotIn("camera", card)
         self.assertTrue(1 <= card["fps"] <= 15)
         self.assertTrue(1 <= card["max_duration_s"] <= 30)
 

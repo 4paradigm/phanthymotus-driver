@@ -78,9 +78,6 @@ class VisionCapturePlugin:
 
     def __init__(self, config: dict, namespace: str, ros2, acp_notify=None):
         plugin_config = (config.get("plugins", {}) or {}).get(CARD, {}) or {}
-        self._camera = plugin_config.get("camera", "left")
-        if self._camera not in _SIDES:
-            raise ValueError("vision_capture.camera must be left or right")
         self._output_dir = Path(plugin_config.get(
             "output_dir", "/opt/phanthy-motus/data/vision_capture")).expanduser()
         self._fps = max(1, min(15, int(plugin_config.get("fps", 10))))
@@ -91,7 +88,6 @@ class VisionCapturePlugin:
         }
         self._condition = threading.Condition()
         self._streams: dict[str, dict] = {}
-        self._config_lock = threading.Lock()
         self._recording_lock = threading.Lock()
         self._active_recording: dict | None = None
         self._last_recording: dict | None = None
@@ -103,8 +99,8 @@ class VisionCapturePlugin:
 
     def get_tool(self) -> dict:
         camera_property = {
-            "type": "string", "enum": list(_SIDES),
-            "description": "Odin2 双目中的哪一路：left 左目，right 右目；省略时使用卡片配置。",
+            "type": "string", "enum": list(_SIDES), "default": "left",
+            "description": "Odin2 双目中的哪一路：left 左目，right 右目；省略时默认使用左目。",
         }
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
@@ -114,7 +110,7 @@ class VisionCapturePlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "capture_photo", "record_video",
-                                        "list_cameras", "info", "stop"]},
+                                        "stop_recording", "info", "stop"]},
                     "camera": camera_property,
                     "duration_s": {"type": "integer", "minimum": 1,
                                    "maximum": self._max_duration_s,
@@ -129,10 +125,11 @@ class VisionCapturePlugin:
                                       "description": "等待所选相机的下一帧新画面并保存为 JPG，返回 file_path。"},
                     "record_video": {"params": ["duration_s", "camera"],
                                      "description": "录制所选相机的无声 H.264 MP4，默认 5 秒；立即返回 file_path，录完经 ACP 通知完成。"},
-                    "list_cameras": {"params": [], "description": "列出左右两路相机及其画面新鲜度。"},
+                    "stop_recording": {"params": [], "description": "提前结束并保存录像；以原录像的 ACP 完成结果为准。"},
                     "info": {"params": [], "description": "查看默认相机、保存目录、画面新鲜度、编码器与录像状态。"},
                     "stop": {"params": [], "description": "取消正在进行的录像并删除未完成的文件。"},
                 },
+                "x-hooks": {"on_interrupt_recording": {"action": "stop_recording"}},
                 # record_video is asynchronous: Core holds the camera channel
                 # until the driver posts the terminal ACP outcome.
                 "x-completion": {"actions": ["record_video"],
@@ -143,9 +140,6 @@ class VisionCapturePlugin:
                 # pending action), while two recordings still serialise.
                 "x-resource": "camera",
             },
-            "configSchema": {"type": "object", "properties": {
-                "camera": {**camera_property, "default": "left"},
-            }},
         }
 
     def get_tools(self) -> list[dict]:
@@ -185,12 +179,15 @@ class VisionCapturePlugin:
             self._condition.notify_all()
 
     def _frame(self, topic: str, after_sequence: int | None = None,
-               timeout_s: float = _FIRST_FRAME_TIMEOUT_S, cancel: threading.Event | None = None):
+               timeout_s: float = _FIRST_FRAME_TIMEOUT_S, cancel: threading.Event | None = None,
+               finish: threading.Event | None = None):
         deadline = time.monotonic() + timeout_s
         with self._condition:
             while True:
                 if cancel is not None and cancel.is_set():
                     raise RuntimeError("Video recording was cancelled")
+                if finish is not None and finish.is_set():
+                    raise RuntimeError("Recording stopped before the first fresh frame")
                 frame = self._streams[topic]["latest"]
                 if (frame is not None
                         and time.monotonic() - frame[1] <= _MAX_FRAME_AGE_S
@@ -240,7 +237,7 @@ class VisionCapturePlugin:
 
     def _capture_photo(self, args: dict) -> dict:
         path = None
-        side = args.get("camera") or self._camera
+        side = args.get("camera") or "left"
         try:
             if side not in _SIDES:
                 raise ValueError("camera must be left or right")
@@ -297,52 +294,43 @@ class VisionCapturePlugin:
             # Start from a frame that arrives after the request, never a cached one.
             with self._condition:
                 sequence = self._streams[topic]["sequence"]
-            frame = self._frame(topic, sequence, cancel=cancel)
+            finish = active["finish"]
+            frame = self._frame(topic, sequence, cancel=cancel, finish=finish)
+            # Pace input at the output rate. EOF now ends the clip at the last
+            # submitted frame, without ffmpeg padding it to the original preset.
             with tempfile.TemporaryFile() as errors:
                 process = subprocess.Popen([
                     "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-                    "-use_wallclock_as_timestamps", "1", "-f", "mjpeg",
+                    "-f", "mjpeg",
                     "-probesize", "32", "-analyzeduration", "0",
                     "-framerate", str(self._fps), "-i", "pipe:0", "-an",
                     "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-                    # Normalise the timeline, keep real-time playback at a
-                    # constant output rate, and extend the last frame to the
-                    # requested end so a 5 s request yields exactly 5 s.
-                    "-vf", ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
-                            f"setpts=PTS-STARTPTS,fps={self._fps},tpad=stop_mode=clone:stop=-1"),
-                    "-frames:v", str(self._fps * active["duration_s"]),
+                    "-vf", "scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2",
                     "-pix_fmt", "yuv420p", "-color_range", "tv", "-vsync", "vfr",
                     "-movflags", "+faststart", str(path),
                 ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors, bufsize=0)
                 os.set_blocking(process.stdin.fileno(), False)
                 with self._recording_lock:
                     active["process"] = process
-                deadline = time.monotonic() + active["duration_s"]
+                start = time.monotonic()
+                target = self._fps * active["duration_s"]
                 frames = 0
-                while True:
-                    tick = time.monotonic()
+                first_sequence = frame[2]
+                while frames < target and not finish.is_set():
+                    # Reuse a recent frame for a slower camera, but never keep
+                    # encoding a stalled feed for the rest of the recording.
+                    if frames:
+                        with self._condition:
+                            frame = self._streams[topic]["latest"]
+                    if frame is None or time.monotonic() - frame[1] >= _MAX_FRAME_AGE_S:
+                        raise RuntimeError("Camera stream stalled during video recording")
                     self._write_frame(process, frame[0], cancel)
                     frames += 1
-                    cancel.wait(min(max(0.0, 1 / self._fps - (time.monotonic() - tick)),
-                                    max(0.0, deadline - time.monotonic())))
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    try:
-                        frame = self._frame(topic, frame[2], min(remaining, _MAX_FRAME_AGE_S), cancel)
-                    except RuntimeError:
-                        # A healthy source may simply have no new frame exactly
-                        # at the deadline; a stalled one must still fail.
-                        if (not cancel.is_set() and time.monotonic() >= deadline
-                                and time.monotonic() - frame[1] < _MAX_FRAME_AGE_S):
-                            break
-                        raise
-                if frames < min(2, self._fps * active["duration_s"]):
+                    finish.wait(max(0.0, start + frames / self._fps - time.monotonic()))
+                if cancel.is_set():
+                    raise RuntimeError("Video recording was cancelled")
+                if not frames or (frames > 1 and frame[2] == first_sequence):
                     raise RuntimeError("Not enough fresh frames to record video")
-                # The mjpeg demuxer emits a frame only after it sees the start of
-                # the next one; repeat the last frame so the final one is decoded.
-                # `-frames:v` caps the output, so the duration is unchanged.
-                self._write_frame(process, frame[0], cancel)
                 process.stdin.close()
                 encode_deadline = time.monotonic() + 10
                 while process.poll() is None:
@@ -354,12 +342,13 @@ class VisionCapturePlugin:
                     errors.seek(0)
                     raise RuntimeError(errors.read(4096).decode("utf-8", "replace")
                                        or "ffmpeg failed to create MP4")
-            media = self._probe_video(path, active["duration_s"], self._fps)
+            media = self._probe_video(path, frames, self._fps)
             if cancel.is_set():
                 raise RuntimeError("Video recording was cancelled")
             completed = True
             return {"ok": True, "media_type": "video", "camera": active["camera"],
                     "file_path": str(path), "recorded_duration_s": media["duration_s"],
+                    "stopped_early": frames < target, "requested_duration_s": active["duration_s"],
                     "frames": frames, "bytes": path.stat().st_size,
                     "captured_at": _timestamp()}
         except Exception as exc:
@@ -379,8 +368,9 @@ class VisionCapturePlugin:
                 self._remove_partial(path)
 
     @staticmethod
-    def _probe_video(path: Path, requested: int, fps: int) -> dict:
-        """Report completion only once the muxed file has the requested duration."""
+    def _probe_video(path: Path, expected_frames: int, fps: int) -> dict:
+        """Verify both the fixed-duration and early-finish paths to one millisecond."""
+        requested = expected_frames / fps
         metadata = json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "format=duration:stream=duration,nb_frames", "-of", "json", str(path),
@@ -392,7 +382,7 @@ class VisionCapturePlugin:
         stream_duration = float(stream["duration"])
         frames = int(stream["nb_frames"])
         if (abs(duration - requested) > 0.001 or abs(stream_duration - requested) > 0.001
-                or frames != requested * fps):
+                or frames != expected_frames):
             raise RuntimeError(f"Invalid completed video: duration={duration}s, "
                                f"stream={stream_duration}s, frames={frames}")
         return {"duration_s": duration, "frames": frames}
@@ -433,7 +423,7 @@ class VisionCapturePlugin:
         if not self._encoder_available():
             return {"ok": False, "code": "RECORD_FAILED",
                     "message": "ffmpeg and ffprobe are required for record_video"}
-        side = args.get("camera") or self._camera
+        side = args.get("camera") or "left"
         if side not in _SIDES:
             return {"ok": False, "code": "RECORD_FAILED", "message": "camera must be left or right"}
         with self._recording_lock:
@@ -447,6 +437,7 @@ class VisionCapturePlugin:
             active = {"action_id": action_id, "state": "recording", "duration_s": requested,
                       "camera": side, "topic": topic, "started_at": queued_at,
                       "cancel": threading.Event(), "process": None, "path": path,
+                      "finish": threading.Event(),
                       "finished": False}
             thread = threading.Thread(target=self._record_video_async, args=(active,),
                                       daemon=True, name="t800_vision_capture_record_video")
@@ -461,6 +452,20 @@ class VisionCapturePlugin:
                 "media_type": "video", "camera": side, "requested_duration_s": requested,
                 "queued_at": queued_at, "file_path": str(path),
                 "message": "Recording started; file_path is the completed MP4 destination."}
+
+    def _stop_recording(self) -> dict:
+        """Request EOF, leaving finalization and the sole ACP callback to the worker."""
+        with self._recording_lock:
+            active = self._active_recording
+            if active is None or active["finished"]:
+                return {"ok": True, "state": "idle"}
+            if active["cancel"].is_set():
+                return {"ok": False, "state": "stopping", "code": "RECORD_CANCELLED"}
+            active["state"] = "finalizing"
+            active["finish"].set()
+        with self._condition:
+            self._condition.notify_all()
+        return {"ok": True, "state": "finalizing", "action_id": active["action_id"]}
 
     # ── lifecycle and dispatch ───────────────────────────────────────────────
 
@@ -489,6 +494,7 @@ class VisionCapturePlugin:
                 return {"state": "idle"}
             if not active.get("finished"):
                 active["cancel"].set()
+                active["finish"].set()
                 active["state"] = "stopping"
             process = active["process"]
         with self._condition:
@@ -502,7 +508,7 @@ class VisionCapturePlugin:
 
     def _info(self) -> dict:
         cameras = [self._freshness(side) for side in _SIDES]
-        default = next(c for c in cameras if c["camera"] == self._camera)
+        default = next(c for c in cameras if c["camera"] == "left")
         with self._recording_lock:
             active = self._active_recording
             public = ({key: active[key] for key in
@@ -511,7 +517,7 @@ class VisionCapturePlugin:
             last = self._last_recording
         return {"ok": default["ready"],
                 "state": "ready" if default["ready"] else "waiting_for_camera",
-                "camera": self._camera, "cameras": cameras,
+                "camera": "left", "cameras": cameras,
                 "output_dir": str(self._output_dir),
                 "photos_dir": str(self._output_dir / "photos"),
                 "videos_dir": str(self._output_dir / "videos"),
@@ -532,18 +538,6 @@ class VisionCapturePlugin:
             return self._capture_photo(args)
         if action == "record_video":
             return self._start_video_recording(args)
-        if action == "list_cameras":
-            return {"ok": True, "cameras": [self._freshness(side) for side in _SIDES]}
-        if action == "config":
-            camera = args.get("camera", self._camera)
-            if camera not in _SIDES:
-                return {"ok": False, "code": "INVALID_CAMERA",
-                        "message": "camera must be left or right"}
-            with self._recording_lock:
-                if self._active_recording is not None and camera != self._camera:
-                    return {"ok": False, "code": "RECORD_IN_PROGRESS",
-                            "message": "Stop recording before changing the default camera"}
-            with self._config_lock:
-                self._camera = camera
-            return {"ok": True, "camera": camera}
+        if action == "stop_recording":
+            return self._stop_recording()
         return {"error": f"unknown action: {action}"}
