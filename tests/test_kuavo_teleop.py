@@ -997,6 +997,13 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertLessEqual(abs(first), .25 + 1e-6)
         self.assertFalse(executor.status()["faulted"])
 
+    def test_feedback_grace_is_configurable_but_bounded(self):
+        from kuavo_teleop.live import LiveExecutor
+        with self.assertRaises(ValueError):
+            LiveExecutor(FakeBundle([0.] * 20), {"max_feedback_age_s": 20})
+        executor, _ = self.make(max_feedback_age_s=2.5)
+        self.assertEqual(executor.status()["max_feedback_age_s"], 2.5)
+
     def test_config_rejects_legacy_sign_mapping(self):
         from kuavo_teleop.live import LiveExecutor
         with self.assertRaisesRegex(ValueError, "raw_runtime_urdf_mapping_required"):

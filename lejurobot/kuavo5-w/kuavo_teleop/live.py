@@ -19,7 +19,7 @@ HEAD_TOPIC = '/robot_head_motion_data'
 CHANNELS = ('arms', 'head', 'lower_body', 'base')
 MODES = (3,)
 TARGET_GRACE_NS = 750_000_000
-FEEDBACK_GRACE_S = 1.0
+FEEDBACK_GRACE_MAX_S = 3.0
 
 
 def _numbers(value, size, name):
@@ -50,11 +50,16 @@ class LiveExecutor:
         self.head_speed = float(cfg.get('max_head_speed_rad_s', .3))
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
         self.max_tracking = float(cfg.get('max_tracking_error_rad', .35))
+        # Feedback older than this is never used for a command: an old measured
+        # pose cannot validate limits. A gap pauses output, it does not kill the
+        # session, so a hiccup never forces a recalibrate.
+        self.feedback_grace = float(cfg.get('max_feedback_age_s', 1.))
         for name, value, ceiling in (('rate_hz', self.rate_hz, 30.),
                                      ('max_joint_speed_rad_s', self.max_speed, .6),
                                      ('max_head_speed_rad_s', self.head_speed, .6),
                                      ('max_engage_jump_rad', self.max_jump, .5),
-                                     ('max_tracking_error_rad', self.max_tracking, 1.)):
+                                     ('max_tracking_error_rad', self.max_tracking, 1.),
+                                     ('max_feedback_age_s', self.feedback_grace, FEEDBACK_GRACE_MAX_S)):
             if not math.isfinite(value) or not 0 < value <= ceiling:
                 raise ValueError(f'{name}_must_be_in_(0,{ceiling}]')
         self._lock = threading.RLock()
@@ -77,7 +82,7 @@ class LiveExecutor:
     def _snapshot(self):
         snapshot = self.bundle.sensors.teleop_snapshot()
         q = _numbers(snapshot['q'], 20, 'measured_q')
-        if not 0 <= time.monotonic() - snapshot['captured_at'] <= FEEDBACK_GRACE_S:
+        if not 0 <= time.monotonic() - snapshot['captured_at'] <= self.feedback_grace:
             raise RuntimeError('measured_joint_feedback_stale')
         expected = list(BODY_NAMES) + list(ARM_NAMES['left']) + list(ARM_NAMES['right']) + list(HEAD_NAMES)
         if snapshot['joint_names'] != expected:
@@ -147,6 +152,7 @@ class LiveExecutor:
                     'leased': bool(self._leases), 'streaming': bool(self._leases) and not self._faulted,
                     'faulted': self._faulted, 'error': self._error,
                     'max_tracking_error_rad': self.max_tracking,
+                    'max_feedback_age_s': self.feedback_grace,
                     'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
