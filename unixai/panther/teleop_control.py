@@ -22,6 +22,7 @@ import queue
 import secrets
 import threading
 import time
+from collections import Counter, deque
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
@@ -49,6 +50,8 @@ PICO_MCP_PORT = 15742
 BUTTON_HOLD_NS = 1_000_000_000
 BUTTON_GAP_NS = 300_000_000
 GRIP_ENGAGE_THRESHOLD = 0.5
+TELEOP_POS_TOL_M = 0.0004
+JOINT_SMOOTHING_S = 0.020
 GRIPPER_DEADBAND = 0.03
 GRIPPER_MIN_INTERVAL_S = 0.1
 FEEDBACK_INTERVAL_S = 0.05  # 20 Hz state feedback for Canvas & PICO HUD
@@ -181,6 +184,77 @@ def _teleop_bus_worker(
         rclpy.shutdown()
 
 
+class _TeleopTiming:
+    """Session counters and bounded timing samples. Access under the plugin lock."""
+
+    WINDOW = 512
+
+    def __init__(self):
+        self.samples = {key: deque(maxlen=self.WINDOW) for key in (
+            "source_gap", "receive_gap", "input_gap", "input_age", "control_gap",
+            "ik_cost", "output_gap",
+        )}
+        self.last = {}
+        self.pauses = Counter()
+        self.overruns = 0
+        self.skipped_sequences = 0
+        self.active_ticks = 0
+        self.reused_input_ticks = 0
+        self.unchanged_target_ticks = 0
+        self.last_sequence = None
+
+    def mark(self, key, stamp):
+        previous = self.last.get(key)
+        if previous is not None and stamp >= previous:
+            self.samples[key].append(stamp - previous)
+        self.last[key] = stamp
+
+    def admit(self, frame, now, previous):
+        # Only compare timestamps within one clock domain and connection.
+        if previous is not None:
+            self.skipped_sequences += frame["sequence"] - previous["sequence"] - 1
+        for key, stamp in (("source_gap", frame["source_monotonic_ns"]),
+                           ("receive_gap", frame["received_monotonic_ns"]),
+                           ("input_gap", now)):
+            if previous is None:
+                self.last.pop(key, None)
+            self.mark(key, stamp)
+        self.samples["input_age"].append(now - frame["received_monotonic_ns"])
+
+    def output(self, stamp, sequence, continuing, previous, current):
+        self.active_ticks += 1
+        if not continuing:
+            self.last.pop("output_gap", None)
+        else:
+            if self.last_sequence == sequence:
+                self.reused_input_ticks += 1
+            if all(np.array_equal(current[side], previous[side]) for side in current):
+                self.unchanged_target_ticks += 1
+        self.last_sequence = sequence
+        self.mark("output_gap", stamp)
+
+    def snapshot(self):
+        # Keep sorting off the control loop and the periodic feedback path.
+        result = {
+            "window_samples": self.WINDOW,
+            "pause_counts": dict(self.pauses),
+            "control_overrun_count": self.overruns,
+            "skipped_sequences": self.skipped_sequences,
+            "active_ticks": self.active_ticks,
+            "reused_input_ticks": self.reused_input_ticks,
+            "unchanged_target_ticks": self.unchanged_target_ticks,
+        }
+        for key, values in self.samples.items():
+            ordered = sorted(values)
+            count = len(ordered)
+            result[key + "_p95_ms"] = round(ordered[math.ceil(count * 0.95) - 1] / 1e6, 3) if count else None
+            result[key + "_max_ms"] = round(ordered[-1] / 1e6, 3) if count else None
+            if key in ("input_gap", "control_gap", "output_gap"):
+                total = sum(ordered)
+                result[key[:-4] + "_rate_hz"] = round(count * 1e9 / total, 2) if total else None
+        return result
+
+
 class TeleopControlPlugin:
     """Panther dual-arm PICO teleoperation actuator card."""
 
@@ -257,6 +331,7 @@ class TeleopControlPlugin:
         self._cmd_q: dict[str, np.ndarray] | None = None
         self._nominal_q: dict[str, np.ndarray] | None = None
         self._last_step_ns: int | None = None
+        self._timing = _TeleopTiming()
         self._last_feedback_ns = 0
         self._last_gripper_cmd: dict[str, tuple[float, float]] = {}
         self._authority_reserved = False
@@ -781,6 +856,7 @@ class TeleopControlPlugin:
                 self._nominal_q = None
                 self._last_step_ns = None
                 self._last_gripper_cmd.clear()
+                self._timing = _TeleopTiming()
                 self._state = "ready"
                 self._reason = "waiting_baseline_confirmation"
                 self._stop_event.clear()
@@ -866,6 +942,9 @@ class TeleopControlPlugin:
             remaining = period - elapsed
             if remaining > 0.0:
                 self._stop_event.wait(timeout=remaining)
+            else:
+                with self._lock:
+                    self._timing.overruns += 1
 
     def receive(self, value: dict) -> bool:
         """Validate and admit one incoming motus.teleop.command/1 frame."""
@@ -873,10 +952,11 @@ class TeleopControlPlugin:
             if self._binding is None or self._stop_event.is_set() or self._replay is not None:
                 return False
             try:
+                admitted_ns = self._clock()
                 frame = validate_input(
                     value,
                     clock_id=self._clock_id,
-                    now_ns=self._clock(),
+                    now_ns=admitted_ns,
                     instance_id=self._binding["source_instance_id"],
                     max_age_ns=MAX_INPUT_AGE_NS,
                 )
@@ -897,6 +977,7 @@ class TeleopControlPlugin:
                 self._last_error = "non_monotonic_sequence"
                 return False
 
+            self._timing.admit(frame, admitted_ns, self._latest if epochs == self._input_epochs else None)
             if epochs != self._input_epochs:
                 self._buttons.clear()
             if self._mapping_epochs is not None and epochs != self._mapping_epochs:
@@ -906,8 +987,7 @@ class TeleopControlPlugin:
                 self._needs_calibration = True
                 self.mapping.anchor = None
                 self._operator_session_id = None
-                self._state = "hold"
-                self._reason = "space_changed_recalibrate"
+                self._hold("space_changed_recalibrate", admitted_ns)
 
             self._input_epochs = epochs
             self._input_sequence = frame["sequence"]
@@ -1021,6 +1101,14 @@ class TeleopControlPlugin:
         if self._recorder:
             self._recorder.pause(stamp)
 
+    def _hold(self, reason, now_ns, *, active_only=False):
+        if self._state == "active":
+            self._timing.pauses[reason] += 1
+        if self._state == "active" or not active_only:
+            self._state, self._reason = "hold", reason
+        self._last_step_ns = None
+        self._pause_recording(now_ns)
+
     def step(self) -> None:
         """Advance teleop state machine and emit one rate-limited IK command when active."""
         with self._lock:
@@ -1028,15 +1116,12 @@ class TeleopControlPlugin:
                 return
             frame = self._latest
             now_ns = self._clock()
+            self._timing.mark("control_gap", now_ns)
             if frame is None:
                 return
             age_ns = now_ns - int(frame["received_monotonic_ns"])
             if age_ns < 0 or age_ns > MAX_INPUT_AGE_NS:
-                if self._state == "active":
-                    self._state = "hold"
-                    self._reason = "input_stale"
-                self._last_step_ns = None
-                self._pause_recording(now_ns)
+                self._hold("input_stale", now_ns, active_only=True)
                 return
 
             both_grips = (
@@ -1062,19 +1147,12 @@ class TeleopControlPlugin:
                 return
 
             if not (frame["left"]["tracked"] and frame["right"]["tracked"]):
-                self._state = "hold"
-                self._reason = "tracking_lost"
-                self._last_step_ns = None
-                self._pause_recording(now_ns)
+                self._hold("tracking_lost", now_ns)
                 return
 
             if not both_grips:
                 self._release_seen = True
-                if self._state == "active":
-                    self._state = "hold"
-                    self._reason = "operator_pause"
-                self._last_step_ns = None
-                self._pause_recording(now_ns)
+                self._hold("operator_pause", now_ns, active_only=True)
                 return
 
             if not self._release_seen:
@@ -1086,20 +1164,22 @@ class TeleopControlPlugin:
             if self._cmd_q is None:
                 joints = self._read_arm_joints()
                 if joints is None:
-                    self._state = "hold"
-                    self._reason = "joint_state_unavailable"
+                    self._hold("joint_state_unavailable", now_ns)
                     return
                 self._cmd_q = {"left": joints[0].copy(), "right": joints[1].copy()}
                 self._nominal_q = {"left": joints[0].copy(), "right": joints[1].copy()}
 
             left_target, right_target = self.mapping.targets(frame)
-            dt_s = (
-                max(0.005, min(0.1, (now_ns - self._last_step_ns) / 1e9))
-                if self._last_step_ns is not None
-                else (1.0 / max(1.0, self._rate_hz))
-            )
+            # Do not turn a scheduling stall into a large catch-up step.
+            period_s = min(0.1, 1.0 / max(1.0, self._rate_hz))
+            dt_s = period_s
+            if self._state == "active" and self._last_step_ns is not None:
+                dt_s = min(period_s, max(0.0, (now_ns - self._last_step_ns) / 1e9))
             max_step = self._max_joint_speed_rad_s * dt_s
-
+            # Blend toward the current solution from the last committed target.
+            # No queued samples, extrapolation, or filter state to drain on hold.
+            alpha = -math.expm1(-dt_s / JOINT_SMOOTHING_S)
+            ik_start = self._clock()
             next_q: dict[str, np.ndarray] = {}
             for side, target in (("left", left_target), ("right", right_target)):
                 q_prev = self._cmd_q[side]
@@ -1108,11 +1188,19 @@ class TeleopControlPlugin:
                     q_prev,
                     target,
                     q_nominal=self._nominal_q[side] if self._nominal_q else q_prev,
+                    pos_tol_m=TELEOP_POS_TOL_M,
                 )
-                delta = np.clip(q_sol - q_prev, -max_step, max_step)
+                delta = np.clip(alpha * (q_sol - q_prev), -max_step, max_step)
                 next_q[side] = kin.clamp(side, q_prev + delta)
                 self._last_ik_err_m[side] = round(pos_err, 4)
 
+            solved_ns = self._clock()
+            self._timing.samples["ik_cost"].append(solved_ns - ik_start)
+            if self._stop_event.is_set():
+                return
+            if not 0 <= solved_ns - frame["received_monotonic_ns"] <= MAX_INPUT_AGE_NS:
+                self._hold("input_stale", solved_ns)
+                return
             if self.live:
                 q16 = [*next_q["left"].tolist(), *next_q["right"].tolist()]
                 if self._stop_event.is_set():
@@ -1120,12 +1208,12 @@ class TeleopControlPlugin:
                 try:
                     self.device.teleop_publish_arms(q16)
                 except (ValueError, RuntimeError, OSError) as exc:
-                    self._state, self._reason = "hold", "teleop_output_error"
                     self._last_error = str(exc)
-                    self._last_step_ns = None
-                    self._pause_recording(self._clock())
+                    self._hold("teleop_output_error", self._clock())
                     return
 
+            self._timing.output(self._clock(), self._input_sequence, self._state == "active",
+                                self._cmd_q, next_q)
             self._cmd_q = next_q
             self._last_step_ns = now_ns
             self._state, self._reason = "active", None
@@ -1228,6 +1316,7 @@ class TeleopControlPlugin:
                 "effective_config": {"mode": self._mode, "position_scale": self._position_scale,
                                      "enable_gripper": self._enable_gripper},
                 "binding": copy.deepcopy(self._binding),
+                "timing": self._timing.snapshot(),
                 "input_status": input_status,
                 "input_fresh": input_status["state"] == "fresh",
                 "mapping_epoch": self.mapping.epoch,

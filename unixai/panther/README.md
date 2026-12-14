@@ -466,6 +466,32 @@ bundled joint limit intersection and rejects an active PICO session. Completion
 reports that the command sequence finished and the Driver released its arm and
 gripper reservations. Physical tracking accuracy is assessed on the robot.
 
+### Teleop timing
+
+In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends
+the solution toward the new goal from the last accepted joint target (20 ms
+time constant), then enforces speed and joint limits. A late tick gets no
+extra catch-up travel. Grip release, tracking loss and stale input bypass
+smoothing. Recording captures the emitted targets. Playback does not filter
+them again.
+
+Use `info.timing` during or after a run. Each p95 and maximum uses up to
+512 recent samples. Rates describe those windows, not instantaneous activity.
+Session counters reset at the next successful input session start.
+
+- `source_gap` and `receive_gap` measure spacing of the same admitted frames on
+  the headset clock and the host receiver clock, respectively. They do not
+  measure one-way Wi-Fi latency. Skipped sequences include normal coalescing.
+- `input_gap` and `input_age` measure admission spacing and time from host
+  receipt to admission. `control_gap` measures time between control ticks.
+- `ik_cost` covers both arms. `output_gap` measures consecutive active target
+  updates (simulated in shadow), including repeats, excluding pauses.
+- `control_overrun_count` counts cycles that exhausted their time budget.
+  `pause_counts` counts transitions out of active tracking into hold by reason.
+- Compare `reused_input_ticks` (same sequence) with `unchanged_target_ticks`
+  (all 16 targets unchanged) over `active_ticks`. These counts can overlap.
+  Stationary hands also produce identical targets.
+
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.

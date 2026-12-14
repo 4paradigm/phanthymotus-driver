@@ -383,6 +383,155 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
             time.sleep(0.01)
         self.fail("replay did not terminate")
 
+    def test_slow_input_moves_continuously_and_stationary_input_is_quiet(self):
+        for scale in (0.5, 0.7):
+            with self.subTest(scale=scale):
+                plugin, device = self.make_plugin(mode="shadow")
+                plugin.dispatch("config", {"position_scale": scale})
+                self.calibrate(plugin)
+                grips = dict(left_grip=0.85, right_grip=0.85)
+                initial = plugin._cmd_q["right"].copy()
+                for i in range(12):
+                    jitter = (-1) ** i * 0.0001
+                    self.send(plugin, **grips, right_pos=(0.2 + jitter, -0.25, 1.0))
+                    np.testing.assert_array_equal(plugin._cmd_q["right"], initial)
+                changes = []
+                for i in range(1, 41):
+                    before = plugin._cmd_q["right"]
+                    self.send(plugin, **grips, right_pos=(0.2 + i * 0.0008, -0.25, 1.0))
+                    changes.append(np.max(np.abs(plugin._cmd_q["right"] - before)))
+                self.assertGreater(min(changes[5:]), 1e-6)
+                self.assertLess(max(changes[5:]), math.radians(0.15))
+                self.assertEqual(device.arm_cmds, [])
+                self.assertEqual(plugin.info()["timing"]["pause_counts"], {})
+
+    def test_blend_is_bounded_and_never_coasts_on_release_or_reversal(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        self.send(plugin)
+        grips = dict(left_grip=0.85, right_grip=0.85)
+        kin = plugin._get_kinematics()
+        initial = plugin._cmd_q["right"].copy()
+        goal = initial.copy()
+        goal[0] += 0.01
+        with mock.patch.object(kin, "solve_ik", return_value=(goal, 0.0, 0.0)):
+            self.send(plugin, **grips)
+            first = device.arm_cmds[-1][8]
+            self.assertTrue(initial[0] < first < goal[0])
+            goal[0] = initial[0] - 0.5
+            self.send(plugin, advance_ms=100, **grips)
+            second = device.arm_cmds[-1][8]
+            self.assertTrue(0 < first - second <= math.radians(45) / 50 + 1e-10)
+            self.send(plugin)
+            plugin.step()
+            self.assertEqual(len(device.arm_cmds), 2)
+            self.assertEqual(plugin.info()["timing"]["pause_counts"], {"operator_pause": 1})
+
+    def test_timing_separates_clock_domains_rejections_and_connection_epochs(self):
+        plugin, _ = self.make_plugin(mode="shadow")
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+
+        def ingest(seq, source_ms, age_ms, epoch=1):
+            frame = _make_frame(seq=seq, received_ns=self.clock.now_ns - age_ms * 1_000_000,
+                                space_epoch=epoch)
+            frame["source_monotonic_ns"] = (source_ms + 9000000) * 1_000_000
+            return plugin.receive(frame)
+
+        self.assertTrue(ingest(1, 10, 8))
+        plugin.step()
+        self.clock.advance_ms(20)
+        self.assertFalse(ingest(1, 999, 1))
+        self.assertTrue(ingest(3, 26, 4))
+        plugin.step()
+        self.assertTrue(ingest(1, 500, 0, epoch=2))
+        stats = plugin.dispatch("info")["timing"]
+        self.assertEqual(stats["source_gap_max_ms"], 16)
+        self.assertEqual(stats["receive_gap_p95_ms"], 24)
+        self.assertEqual(stats["input_age_max_ms"], 8)
+        self.assertEqual(stats["input_rate_hz"], 50)
+        self.assertEqual(stats["control_rate_hz"], 50)
+        self.assertEqual(stats["skipped_sequences"], 1)
+        self.assertIsNone(stats["output_rate_hz"])
+        plugin.stop()
+        self.assertEqual(plugin.info()["timing"], stats)
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        self.assertIsNone(plugin.info()["timing"]["source_gap_max_ms"])
+
+    def test_short_gap_and_stale_hold_have_distinct_diagnostics(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        grips = dict(left_grip=0.85, right_grip=0.85)
+        self.send(plugin, **grips)
+        self.clock.advance_ms(100)
+        plugin.step()
+        stats = plugin.info()["timing"]
+        self.assertEqual(stats["output_gap_max_ms"], 100)
+        self.assertEqual(stats["pause_counts"], {})
+        self.assertEqual(stats["active_ticks"], 2)
+        self.assertEqual(stats["reused_input_ticks"], 1)
+        self.assertEqual(stats["unchanged_target_ticks"], 1)
+        self.clock.advance_ms(201)
+        plugin.step()
+        plugin.step()
+        self.assertEqual(len(device.arm_cmds), 2)
+        self.send(plugin, **grips)
+        self.send(plugin, **grips, tracked=False)
+        plugin.step()
+        stats = plugin.info()["timing"]
+        self.assertEqual(stats["pause_counts"], {"input_stale": 1, "tracking_lost": 1})
+        self.assertEqual(stats["output_gap_max_ms"], 100)
+        self.assertEqual(len(device.arm_cmds), 3)
+
+    def test_busy_loop_counts_overrun_and_bounds_recent_samples(self):
+        plugin, _ = self.make_plugin(mode="shadow")
+        plugin.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        for _ in range(600):
+            self.clock.advance_ms(20)
+            plugin.step()
+        timing = plugin._timing
+        self.assertEqual(len(timing.samples["control_gap"]), timing.WINDOW)
+        with mock.patch.object(plugin, "step", side_effect=plugin._stop_event.set), \
+                mock.patch("teleop_control.time.monotonic", side_effect=[1.0, 1.025]):
+            plugin._run_loop()
+        self.assertEqual(plugin.info()["timing"]["control_overrun_count"], 1)
+
+    def test_recovery_from_a_short_gap_does_not_jump_to_the_full_ik_solution(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        for ms in range(0, 601, 20):
+            if 500 < ms < 600:
+                self.clock.advance_ms(20)
+                plugin.step()
+            else:
+                self.send(plugin, left_grip=0.85, right_grip=0.85,
+                          right_pos=(0.2 + ms * 0.00004, -0.25, 1.0))
+        step = np.subtract(device.arm_cmds[-1][8:], device.arm_cmds[-2][8:])
+        self.assertGreater(np.max(np.abs(step)), 0.0)
+        self.assertLess(np.max(np.abs(step)), math.radians(0.35))
+        stats = plugin.info()["timing"]
+        self.assertEqual(stats["reused_input_ticks"], 4)
+        self.assertEqual(stats["pause_counts"], {})
+
+    def test_input_expiring_during_ik_cannot_reach_arms_or_grippers(self):
+        plugin, device = self.make_plugin()
+        self.calibrate(plugin)
+        grips = dict(left_grip=0.85, right_grip=0.85)
+        self.send(plugin, **grips)
+        kin = plugin._get_kinematics()
+        solve = kin.solve_ik
+
+        def slow_solve(*args, **kwargs):
+            self.clock.advance_ms(160)
+            return solve(*args, **kwargs)
+
+        with mock.patch.object(kin, "solve_ik", side_effect=slow_solve):
+            self.send(plugin, **grips, left_trigger=0.9)
+        self.assertEqual(len(device.arm_cmds), 1)
+        self.assertEqual(len(device.gripper_cmds), 2)
+        stats = plugin.info()["timing"]
+        self.assertEqual(stats["ik_cost_max_ms"], 320)
+        self.assertEqual(stats["pause_counts"], {"input_stale": 1})
+
     def test_canvas_fields_follow_g1_trajectory_actions(self):
         plugin, _ = self.make_plugin(mode="shadow")
         tool = plugin.get_tool()
