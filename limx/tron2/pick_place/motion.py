@@ -1,4 +1,4 @@
-"""One pick job on the driver's event loop. No retries or automatic recovery."""
+"""One pick job on the driver's event loop. No replay of uncertain commands."""
 import asyncio
 import math
 from asyncio import sleep
@@ -7,7 +7,7 @@ from time import monotonic
 from completion import (ARRIVAL_GRACE, STABILITY_DEG, STABILITY_SECONDS, TOLERANCE_DEG,
                         VELOCITY_RAW_TOLERANCE, arm_feedback)
 from gripper import TOLERANCE, raw_from_mm, state_data
-from pose import Geometry
+from pose import Geometry, HEAD_CENTER, HEAD_KEEP_OUT
 from reset import duration_for_change
 from vendor import motion_readiness, validate_movej, validate_movep
 
@@ -18,12 +18,44 @@ SIDE_Q = [
 ]
 
 
-def _low(q):
+def _chain(points, side):
+    return [points[f'{name}_{side}_Link'] for name in
+            ('elbow', 'wrist_yaw', 'wrist_pitch', 'wrist_roll', 'grasper')] + [
+                points[f'display_hand_gripper_{side}_{finger}_tip_Link'] for finger in 'ab']
+
+
+def _low(q, table_z_min_m):
+    threshold = table_z_min_m + .02
     points = Geometry().positions(q)
-    return any(points[f'grasper_{side}_Link'][2] < -.55
-               or points[f'display_hand_gripper_{side}_a_tip_Link'][2] < -.57
-               or (abs(q[i+2]) > .7 and q[i+3] > -1)
-               for side, i in (('L', 0), ('R', 7)))
+    for side, i in (('L', 0), ('R', 7)):
+        hand, *tips = _chain(points, side)[4:]
+        if (hand[2] < max(-.55, threshold) or min(p[2] for p in tips) < max(-.57, threshold)
+                or (abs(q[i+2]) > .7 and q[i+3] > -1)):
+            return True
+    return False
+
+
+def _check_path(start, goal, floor, side_lift=False):
+    """Sample model links, not a continuous collision or vendor trajectory guarantee."""
+    model = Geometry()
+    n = max(1, math.ceil(_degrees(start, goal) / 2))
+    for i in range(n + 1):
+        points = model.positions([a + (b-a)*i/n for a, b in zip(start, goal)])
+        left, right = (_chain(points, side) for side in 'LR')
+        if any(math.dist(a, b) < .14 for a in left for b in right):
+            raise ValueError('MoveJ arm clearance')
+        for chain in (left, right):
+            # Only the lateral lift may start below the floor, behind the bench.
+            if any(p[2] < floor and (not side_lift or p[0] > .05) for p in chain[4:]):
+                raise ValueError('MoveJ below safety floor')
+            for a, b in (*zip(chain[:5], chain[1:6]), (chain[4], chain[6])):
+                delta = [y-x for x, y in zip(a, b)]
+                length2 = sum(x*x for x in delta)
+                dot = sum((h-x)*d for h, x, d in zip(HEAD_CENTER, a, delta))
+                f = max(0., min(1., dot/length2)) if length2 else 0.
+                nearest = [x + f*d for x, d in zip(a, delta)]
+                if math.dist(HEAD_CENTER, nearest) < HEAD_KEEP_OUT:
+                    raise ValueError('MoveJ head clearance')
 
 
 def _degrees(q, target):
@@ -58,13 +90,15 @@ class Motion:
         self.ws = reader.ws
         self.before_send = self.token = None
         self.motion_sent = self.holding_object_possible = False
-        self.motion_blocked = self.recovery_required = False
+        self.motion_blocked = self.closed_once = self.clean_cancel = False
+        self.ack_until = None
+        self.floor = cfg['table_z_min_m']
         self.grip_stamp = -1
         self.opening = None
         self.open = raw_from_mm(cfg['open_mm'])
         self.close = raw_from_mm(cfg['close_mm'])
         self.target, _ = validate_movej(cfg['observation_q'], .1)
-        if cfg['arm'] != 'left' or _low(self.target):
+        if cfg['arm'] != 'left' or _low(self.target, self.floor):
             raise ValueError('Unsafe observation posture or unsupported arm')
         if reader.move_pending or reader.movep_pending or reader.gripper_pending:
             raise ValueError('Motion transport busy')
@@ -73,8 +107,6 @@ class Motion:
 
     def _check(self):
         r = self.reader
-        if self.cancelled.is_set():
-            raise asyncio.CancelledError
         if (not r.connected or self.ws is None or self.ws.closed or r.ws is not self.ws
                 or r.serial != self.cfg['accid'] or r.serial.split('_', 1)[0] != 'DACH'
                 or r.configuration.get('mode') != 'upper_limb' or r._pose_servo is not self.token
@@ -86,6 +118,26 @@ class Motion:
                 or data.get('motor') != 'OK' or not motion_readiness(data)['ready']):
             raise ValueError('Robot status, firmware or developer mode not ready')
 
+        if self.cancelled.is_set():
+            self.clean_cancel = self.ack_until is not None and not self.closed_once
+            raise asyncio.CancelledError
+
+    async def verify_stopped(self):
+        # Recovery only reads fresh joints and jaw position. It cannot certify an empty claw.
+        with self.reader.pose_feedback():
+            await self._settle(read_only=True)
+
+    async def settle_cancel(self):
+        if not self.clean_cancel or self.reader.ws is not self.ws:
+            raise ValueError('Cancellation requires operator inspection')
+        probe = Motion(self.reader, self.cfg, asyncio.Event())
+        # Never infer a stop from a pause before a delayed command starts moving.
+        while monotonic() < self.ack_until:
+            await sleep(.1)
+            probe._check()
+        await probe.verify_stopped()
+        self.motion_blocked = False
+
     def _joints(self):
         sample, q, dq = arm_feedback(self.reader)
         stamp = sample['data']['robot_timestamp']
@@ -93,20 +145,40 @@ class Motion:
             raise ValueError('Missing joint timestamp or velocity')
         return stamp, q, max(map(abs, dq))
 
-    def _guard(self, closing=False):
+    def _guard(self, closing=False, continuous=False):
         # Called inside the transport send task, not before scheduling it.
+        self._check()
         if self.before_send:
             self.before_send()
         self._check()
         _, q, speed = self._joints()
-        if speed > VELOCITY_RAW_TOLERANCE or _degrees(q, self.q) > STABILITY_DEG:
+        self._check_step(q)
+        if not continuous and (speed > VELOCITY_RAW_TOLERANCE or _degrees(q, self.q) > STABILITY_DEG):
             raise ValueError('Joint drift before command')
-        self.motion_sent = self.motion_blocked = self.recovery_required = True
+        self.motion_sent = self.motion_blocked = True
+        self.clean_cancel = False
+        self.ack_until = None
         if closing:
-            self.holding_object_possible = True
+            self.holding_object_possible = self.closed_once = True
+
+    def _check_step(self, q):
+        if self.token:
+            if _degrees(q[7:], self.peer_q) > TOLERANCE_DEG:
+                raise ValueError('Right arm joint drift')
+            if _degrees(q, self.q) > 25:
+                raise ValueError('MoveP joint jump')
+
+    async def _poses(self, right):
+        tcp, peer = await self.reader.read_move_pose()
+        self._check()
+        if min(tcp[2], peer[2]) < self.floor:
+            raise ValueError('TCP below safety floor')
+        if right and not _near(peer, right, .015, .08):
+            raise ValueError('Right TCP drift')
+        return tcp, peer
 
     async def _settle(self, *, target=None, duration=0., poses=False, left=None, right=None,
-                      grip=None, verify=False):
+                      grip=None, verify=False, refine=False, read_only=False):
         """Require distinct joint samples and correlated, stationary jaw and TCP replies."""
         not_before = monotonic() + duration
         deadline = not_before + ARRIVAL_GRACE
@@ -117,19 +189,17 @@ class Motion:
             await sleep(.1)
             self._check()
             if monotonic() < not_before:
+                if self.token:
+                    self._check_step(self._joints()[1])
                 continue
             if poses:
-                tcp, peer = await self.reader.read_move_pose()
-                self._check()
-                if min(tcp[2], peer[2]) < self.cfg['table_z_min_m'] or (right and not _near(peer, right)):
-                    raise ValueError('TCP below safety floor or right arm drifted')
+                tcp, peer = await self._poses(right)
             jaw = state_data(await self.reader.read_gripper(), 'left')
             self._check()
             stamp, q, speed = self._joints()
             at = self.reader.joints_at
             gs = jaw['vendor_timestamp_ms']
-            if self.token and _degrees(q[7:], self.peer_q) > TOLERANCE_DEG:
-                raise ValueError('Right arm joint drift')
+            self._check_step(q)
             if gs is None or gs <= self.grip_stamp or stamp <= last_stamp or at <= last_at:
                 first = None
                 continue
@@ -141,10 +211,10 @@ class Motion:
             elif grip == 'open':
                 grip_ok = abs(opening - self.open) <= TOLERANCE
             else:
-                grip_ok = self.opening is None or abs(opening - self.opening) <= TOLERANCE
+                grip_ok = read_only or self.opening is None or abs(opening - self.opening) <= TOLERANCE
             if (speed > VELOCITY_RAW_TOLERANCE or jaw['left']['speed'] != 0 or not grip_ok
                     or (target and _degrees(q, target) > TOLERANCE_DEG)
-                    or (left and not _near(tcp, left))):
+                    or (left and not _near(tcp, left, .015 if refine else .003))):
                 if verify:
                     raise ValueError('Observation drifted')
                 first = None
@@ -159,27 +229,33 @@ class Motion:
                     first.update(tcp=tcp, peer=peer)
             first['count'] += 1
             if first['count'] >= 3 and now - first['start'] >= STABILITY_SECONDS and now < deadline:
+                if read_only:
+                    return
                 self.q, self.opening = q, opening
                 if poses:
                     self.tcp, self.right = tcp, peer
                 if grip == 'open':
                     self.holding_object_possible = False
-                self.motion_blocked = self.recovery_required = self.holding_object_possible
+                if not refine or _near(tcp, left):
+                    self.motion_blocked = self.holding_object_possible
                 return
         raise ValueError('No fresh stable feedback before timeout; check robot manually')
 
-    async def _joint(self, target):
+    async def _joint(self, target, *, side_lift=False):
         delta = _degrees(self.q, target)
         if delta <= TOLERANCE_DEG:
             return
+        _check_path(self.q, target, self.floor, side_lift)
         duration = duration_for_change(delta)
         await self.reader.send_movej(target, duration, guard=self._guard)
+        self.ack_until = monotonic() + duration
         await self._settle(target=target, duration=duration)
 
     async def _grip(self, action, right=None):
         data = dict(left_opening=self.close if action == 'close' else self.open,
                     left_speed=self.cfg['speed'], left_force=self.cfg['force'])
         await self.reader.send_gripper(data, guard=lambda: self._guard(action == 'close'))
+        self.ack_until = monotonic()
         await self._settle(grip=action, target=self.q, poses=True, left=self.tcp, right=right or self.right)
 
     async def observe(self):
@@ -187,9 +263,12 @@ class Motion:
             raise ValueError('Operator recovery required')
         with self.reader.pose_feedback():
             await self._settle()
-            if _low(self.q):
-                await self._joint(SIDE_Q)
-                if _low(self.q):
+            if _low(self.q, self.floor):
+                if _low(SIDE_Q, self.floor):
+                    raise ValueError('Side lift too low for this table')
+                _check_path(SIDE_Q, self.target, self.floor)
+                await self._joint(SIDE_Q, side_lift=True)
+                if _low(self.q, self.floor):
                     raise ValueError('Side lift not confirmed')
             await self._joint(self.target)
             await self._settle(target=self.target, poses=True)
@@ -205,15 +284,49 @@ class Motion:
                                left=observation['tcp'], right=observation['right_tcp'])
 
     async def _move(self, goal, right):
-        # Recompute from measured poses. Bound stalled segments; never retry an unknown ACK.
         if _near(self.tcp, goal):
             return
+        # Distances normalized by the per-segment translation and rotation limits.
+        def remaining(p):
+            return max(math.dist(p[:3], goal[:3]) / .020, _angle(p, goal) / .10)
+
+        continuous = False
+        stalled = refinements = 0
         for _ in range(128):
-            waypoint = _segment(self.tcp, goal)
-            await self.reader.send_move_p(waypoint, right, .2, self.token, guard=self._guard)
-            await self._settle(duration=.2, poses=True, left=waypoint, right=right)
+            start = self.tcp
+            waypoint = _segment(start, goal)
+            await self.reader.send_move_p(waypoint, right, .2, self.token,
+                                          guard=lambda: self._guard(continuous=continuous))
+            self.ack_until = monotonic() + .2
             if _near(waypoint, goal, 1e-9, 1e-6):
-                return
+                await self._settle(duration=.2, poses=True, left=goal, right=right, refine=True)
+                if _near(self.tcp, goal):
+                    return
+                if refinements >= 2:
+                    raise ValueError('MoveP endpoint residual after refinement')
+                refinements += 1
+                continuous = False
+                continue
+
+            # Interior segments need fresh progress, not a stop/start at every waypoint.
+            stamp, _, _ = self._joints()
+            at = self.reader.joints_at
+            for _ in range(4):
+                await sleep(.05)
+                self._check()
+                self._check_step(self._joints()[1])
+            tcp, peer = await self._poses(right)
+            new_stamp, q, _ = self._joints()
+            self._check_step(q)
+            if new_stamp <= stamp or self.reader.joints_at <= at:
+                raise ValueError('Stale MoveP joint feedback')
+            if not _near(tcp, waypoint, .025, .15):
+                raise ValueError('MoveP tracking error')
+            stalled = stalled + 1 if remaining(start) - remaining(tcp) < .1 else 0
+            if stalled >= 2:
+                raise ValueError('MoveP stalled')
+            self.tcp, self.right, self.q = tcp, peer, q
+            continuous = True
         raise ValueError('MoveP segment limit reached')
 
     async def transfer(self, observation, steps):
@@ -237,11 +350,13 @@ class Motion:
         with self.reader.pose_feedback():
             with self.reader.pose_servo({'motion_tool': 'vision_pick_and_drop'}) as token:
                 self.token = token
-                for _, goal in steps:
-                    if isinstance(goal, str):
-                        await self._grip(goal, right)
-                    else:
-                        await self._move(goal, right)
-            self.token = None
+                try:
+                    for _, goal in steps:
+                        if isinstance(goal, str):
+                            await self._grip(goal, right)
+                        else:
+                            await self._move(goal, right)
+                finally:
+                    self.token = None
             await self._joint(self.target)
-            await self.verify_observation(observation)
+            await self._settle(target=self.target, grip='open', poses=True)

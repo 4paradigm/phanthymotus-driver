@@ -20,6 +20,7 @@ MAX_DEPTH = 1024 * 1024
 MAX_JSON = 256 * 1024
 HEADER = struct.Struct('>4sBBBBIQ')
 PAIR = struct.Struct('>QQHHII')
+WALL_EPOCH_NS = 1_577_836_800_000_000_000  # 2020-01-01, matching RUA1
 
 
 def output(topic):
@@ -55,10 +56,7 @@ async def packet(reader):
     if (magic != b'RUA1' or kind not in (1, 2, 3, 4) or flags or reserved or not 0 < size <= limit
             or cam not in (0, 1, 2) or (kind != 3 and cam != 0)):
         raise ValueError('Invalid RUA1 header')
-    data = await reader.readexactly(size)
-    if not 0 <= time.time_ns() - stamp < 10**9:
-        raise ValueError('RUA1 clocks not synchronized or stale packet')
-    return kind, cam, data
+    return kind, cam, stamp, await reader.readexactly(size)
 
 
 class DepthCameraStream(CameraStream):
@@ -68,6 +66,7 @@ class DepthCameraStream(CameraStream):
         self.cam = 1 if self.side == 'left' else 2
         self.meta = None
         self.meta_at = self.rgb_stamp = self.depth_stamp = 0
+        self.bridge_stamp = self.last_pub_ns = 0
 
     def _prepare(self):
         self.host = os.environ.get('TRON2_BRIDGE_HOST', '').strip()
@@ -101,7 +100,7 @@ class DepthCameraStream(CameraStream):
 
     async def _frame(self, reader):
         while True:
-            kind, cam, data = await packet(reader)
+            kind, cam, bridge, data = await packet(reader)
             if kind == 1:
                 self._metadata(data)
             if kind == 3 and cam == self.cam:
@@ -109,16 +108,25 @@ class DepthCameraStream(CameraStream):
         if self.meta is None or time.monotonic() - self.meta_at > 5 or len(data) < PAIR.size:
             raise ValueError('Missing current RUA1 metadata or pair')
         rgb, depth, w, h, n, m = PAIR.unpack_from(data)
-        now = time.time_ns()
+        received_ns = time.time_ns()
         if (not 0 < n <= MAX_FRAME or not 0 < m <= MAX_DEPTH or PAIR.size + n + m != len(data)
                 or rgb <= self.rgb_stamp or depth <= self.depth_stamp or abs(rgb - depth) > 22_000_000
-                or not 0 <= now - max(rgb, depth) <= now - min(rgb, depth) < 10**9
-                or jpeg_size(data[PAIR.size:-m]) != (w, h)):
+                or not bridge or bridge < self.bridge_stamp
+                or any(cap >= WALL_EPOCH_NS and not -50_000_000 <= bridge - cap < 10**9
+                       for cap in (rgb, depth))):
             raise ValueError('Invalid or stale RUA1 pair')
+        self.bridge_stamp, self.rgb_stamp, self.depth_stamp = bridge, rgb, depth
+        self.frames_received += 1
+        if self.last_frame_at is not None and time.monotonic() - self.last_frame_at < PUBLISH_INTERVAL:
+            return None
+        # Transport only the bridge-local age, never its absolute clock, to local ROS.
+        # A 1 us step survives conversion from ROS nanoseconds to float epoch seconds.
+        stamp_ns = max(self.last_pub_ns + 1000, received_ns - max(0, min(10**9, bridge - depth)))
+        if jpeg_size(data[PAIR.size:-m]) != (w, h):
+            raise ValueError('Invalid RUA1 RGB size')
         raw = data[-m:]
         await asyncio.to_thread(validate_depth, raw)
-        self.rgb_stamp, self.depth_stamp = rgb, depth
-        return raw
+        return raw, stamp_ns
 
     async def run(self, epoch):
         while self.active and self.epoch == epoch:
@@ -128,18 +136,18 @@ class DepthCameraStream(CameraStream):
                 writer.write(b'{"cmd":"mode","mode":"stream"}\n')
                 await asyncio.wait_for(writer.drain(), FRAME_TIMEOUT)
                 while self.active and self.epoch == epoch:
-                    data = await asyncio.wait_for(self._frame(reader), FRAME_TIMEOUT)
+                    frame = await asyncio.wait_for(self._frame(reader), FRAME_TIMEOUT)
                     if not self.active or self.epoch != epoch:
                         return
-                    self.frames_received += 1
-                    now = time.monotonic()
-                    if self.last_frame_at is not None and now - self.last_frame_at < PUBLISH_INTERVAL:
+                    if frame is None:
                         continue
-                    self.publish(self.topic, data, stamp_ns=self.depth_stamp)
+                    data, stamp_ns = frame
+                    self.publish(self.topic, data, stamp_ns=stamp_ns)
+                    self.last_pub_ns = stamp_ns
                     self.width, self.height = DEPTH_SIZE
                     self.frames_published += 1
                     self.frame_bytes = len(data)
-                    self.received_at, self.last_frame_at = time.time(), now
+                    self.received_at, self.last_frame_at = time.time(), time.monotonic()
                     self.error = None
                     self.first_frame.set()
             except (OSError, EOFError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:

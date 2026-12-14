@@ -21,7 +21,7 @@ MOVE = 'request_movep'
 Q = [.026899, .2612, -.02709991, -1.5477003, .265, .0180999, -.0614999,
      .008999, -.269, .02069998, -1.5567001, -.254, -.02309972, .06469989]
 CFG = dict(accid='DACH_TRON2A_TEST', firmware='test-fw', arm='left', observation_q=Q,
-           open_mm=85, close_mm=0, speed=15, force=30, table_z_min_m=-.1)
+           open_mm=85, close_mm=0, speed=15, force=30, table_z_min_m=-.46)
 START = [.42, .26, .32, 1., 0., 0., 0.]
 RIGHT = [.42, -.26, .32, 1., 0., 0., 0.]
 PICK = [.45, .26, .30, *START[3:]]
@@ -35,6 +35,7 @@ class FakeSocket:
     now = 0.
     stamp = 0
     opening = 0
+    velocity = 0
     freeze = None
     fault = None
 
@@ -47,7 +48,7 @@ class FakeSocket:
     def tick(self):
         self.stamp += 1
         r = self.reader
-        r.joints = joint_state(dict(result='success', q=self.q+[0, 0], dq=[0]*16,
+        r.joints = joint_state(dict(result='success', q=self.q+[0, 0], dq=[self.velocity]+[0]*15,
                                     timestamp=1 if self.freeze == 'joint' else self.stamp))
         r.joints_at = r.info_at = time.monotonic()
         r.joints_received = time.time()
@@ -138,6 +139,16 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         await self.job.observe()
         self.assertEqual([m['title'] for m in self.commands], [CLAW])
 
+    async def test_table_height_selects_lateral_lift_from_same_posture(self):
+        start = motion.SIDE_Q.copy()
+        start[3] = start[10] = -1.3
+        for floor, route in [(-.66, [Q]), (-.40, [motion.SIDE_Q, Q])]:
+            with self.subTest(floor=floor), fake_robot() as r:
+                r.ws.q = start
+                job = motion.Motion(r, dict(CFG, table_z_min_m=floor), asyncio.Event())
+                await job.observe()
+                self.assertEqual([c['data']['joint'] for c in r.commands if c['title'] == 'request_movej'], route)
+
     async def test_low_right_tcp_blocks_open_at_observation(self):
         self.ws.q = Q
         self.ws.pos[9] = CFG['table_z_min_m'] - .001
@@ -158,7 +169,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'safety floor'):
             await self.job.transfer(obs, STEPS)
         self.assertEqual([m['title'] for m in self.commands], [MOVE])
-        self.assertTrue(self.job.motion_blocked and self.job.recovery_required)
+        self.assertTrue(self.job.motion_blocked)
 
     async def test_pre_send_guard_and_pre_cancel_send_nothing(self):
         def changed():
@@ -169,7 +180,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.cancel.set()
         with self.assertRaises(asyncio.CancelledError):
             await self.job.observe()
-        self.assertFalse(self.commands or self.job.motion_sent or self.job.recovery_required)
+        self.assertFalse(self.commands or self.job.motion_sent or self.job.motion_blocked)
 
     async def test_bad_status_or_owner_at_admission(self):
         for change in [dict(motor='FAULT'), dict(sw_version='new'), dict(compliant_enable=True),
@@ -194,9 +205,19 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.commands.clear()
         with self.assertRaises(ValueError):
             await self.job.transfer(obs, STEPS[:-1]+[('invalid', [.9, *START[1:]])])
-        self.ws.pos[7] += .01
+        self.ws.pos[7] += .016
         with self.assertRaises(ValueError):
             await self.job.transfer(obs, STEPS)
+        self.assertFalse(self.commands)
+
+    async def test_observation_allows_peer_drift_but_not_camera_drift(self):
+        obs = await self.job.observe()
+        self.commands.clear()
+        self.ws.pos[7] += .01
+        await self.job.verify_observation(obs)
+        self.ws.pos[0] += .004
+        with self.assertRaises(ValueError):
+            await self.job.verify_observation(obs)
         self.assertFalse(self.commands)
 
     async def test_no_move_after_ack_if_not_stationary_or_stale_mode(self):
@@ -231,12 +252,164 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                 reader.ws.freeze = fault
                 with self.assertRaises((ValueError, asyncio.CancelledError)):
                     await job.transfer(obs, STEPS)
-                self.assertTrue(job.holding_object_possible and job.motion_blocked and job.recovery_required)
+                self.assertTrue(job.holding_object_possible and job.motion_blocked)
                 self.assertEqual(reader.commands[-1]['data']['left_opening'], 0)
                 self.assertEqual(sum(m['title'] == CLAW for m in reader.commands), 1)
                 self.assertIsNone(reader._pose_servo)
                 with self.assertRaises(ValueError):
+                    await job.settle_cancel()
+                with self.assertRaises(ValueError):
                     await job.observe()
+
+    def test_movej_preflight_table_links_and_arm_spacing(self):
+        home = list(map(math.radians, NOMINAL_HOME))
+        floor = CFG['table_z_min_m']
+        self.assertTrue(motion._low(Q, -.33))  # Too little clearance for a higher table.
+        self.assertFalse(motion._low(Q, floor))
+        motion._check_path(home, motion.SIDE_Q, floor, side_lift=True)
+        motion._check_path(motion.SIDE_Q, Q, floor)
+        with self.assertRaisesRegex(ValueError, 'floor'):
+            motion._check_path(home, Q, floor, side_lift=True)  # Low reach beyond rear clearance.
+        points = motion.Geometry().positions(Q)
+        with patch.object(motion.Geometry, 'positions', return_value=points):
+            # Both endpoints are outside the sphere, but the intervening link crosses it.
+            points['elbow_L_Link'] = [-.2, 0, .37]
+            points['wrist_yaw_L_Link'] = [.4, 0, .37]
+            with self.assertRaisesRegex(ValueError, 'head clearance'):
+                motion._check_path(Q, Q, floor)
+            points['elbow_L_Link'] = points['elbow_R_Link']
+            with self.assertRaisesRegex(ValueError, 'arm clearance'):
+                motion._check_path(Q, Q, floor)
+
+    async def test_continuous_move_advances_on_measured_lag_then_settles(self):
+        obs = await self.job.observe()
+        self.commands.clear()
+        times = []
+        guards = []
+        self.job.before_send = lambda: guards.append(self.ws.now)
+
+        def lag(title, reply):
+            if title == MOVE:
+                times.append(self.ws.now)
+                self.ws.velocity = .2 if len(times) == 1 else 0
+                if len(times) == 1:
+                    self.ws.pos = list(self.ws.pos)
+                    self.ws.pos[0] -= .004
+            if title == POSE and self.commands:
+                reply['data']['right_position'][0] += .010  # Allow 10 mm tracking error.
+
+        self.ws.fault = lag
+        await self.job.transfer(obs, STEPS)
+        self.assertAlmostEqual(times[1] - times[0], .2)
+        self.assertGreater(times[2] - times[1], .5)
+        self.assertEqual(len(guards), len(self.commands))
+        self.assertFalse(self.job.motion_blocked)
+
+    async def test_stall_stale_peer_and_joint_jump_block_next_stage(self):
+        for fault, count in [('stall', 2), ('stale', 1), ('peer', 1), ('joint', 1),
+                             ('jump', 1), ('final_jump', 2)]:
+            with self.subTest(fault=fault), fake_robot() as r:
+                job = motion.Motion(r, CFG, asyncio.Event())
+                r.ws.q = Q
+                obs = await job.observe()
+                r.commands.clear()
+
+                def fail(title, reply):
+                    if title != MOVE:
+                        return
+                    if fault == 'stall':
+                        r.ws.pos = [*START[:3], *r.ws.pos[3:]]
+                    elif fault == 'stale':
+                        r.ws.freeze = 'joint'
+                    elif fault == 'peer':
+                        r.ws.pos[7] += .016
+                    elif len(r.commands) == count:
+                        r.ws.q = list(Q)
+                        if fault == 'joint':
+                            r.ws.q[7] += math.radians(1.1)
+                        else:
+                            r.ws.q[0] += math.radians(26)
+
+                r.ws.fault = fail
+                with self.assertRaises(ValueError):
+                    await job.transfer(obs, STEPS)
+                self.assertEqual([c['title'] for c in r.commands], [MOVE]*count)
+                self.assertTrue(job.motion_blocked)
+
+    async def test_refine_endpoint_twice_only_within_bounded_residual(self):
+        for offset, misses, count in [(.005, 2, 3), (.005, 3, 3), (.016, 1, 1)]:
+            with self.subTest(offset=offset, misses=misses), fake_robot() as r:
+                job = motion.Motion(r, CFG, asyncio.Event())
+                r.ws.q = Q
+                obs = await job.observe()
+                r.commands.clear()
+
+                def residual(title, reply):
+                    if title == MOVE and len(r.commands) <= misses:
+                        r.ws.pos = list(r.ws.pos)
+                        r.ws.pos[0] -= offset
+
+                r.ws.fault = residual
+                steps = [('down', [.43, *START[1:]]), *STEPS[1:]]
+                if misses == 2:
+                    await job.transfer(obs, steps)
+                    self.assertEqual(r.commands[count]['title'], CLAW)
+                    self.assertFalse(job.motion_blocked)
+                else:
+                    with self.assertRaises(ValueError):
+                        await job.transfer(obs, steps)
+                    self.assertEqual([m['title'] for m in r.commands], [MOVE]*count)
+                    self.assertTrue(job.motion_blocked)
+
+    async def test_return_checks_joint_target_not_old_tcp_repeatability(self):
+        obs = await self.job.observe()
+        self.commands.clear()
+
+        def drift(title, reply):
+            if title == MOVE:
+                self.ws.q = [Q[0]+.04, *Q[1:]]
+            elif title == 'request_movej':
+                self.ws.pos[0] += .006
+
+        self.ws.fault = drift
+        await self.job.transfer(obs, STEPS)
+        self.assertEqual(self.commands[-1]['data']['joint'], Q)
+        self.assertFalse(self.job.motion_blocked)
+
+    async def test_cancel_after_ack_waits_duration_and_verifies_without_writes(self):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown), fake_robot() as r:
+                job = motion.Motion(r, CFG, asyncio.Event())
+
+                def cancel(title, reply):
+                    if title == 'request_movej':
+                        job.cancelled.set()
+                        if unknown:
+                            reply['guid'] = 'unknown'
+
+                r.ws.fault = cancel
+                with self.assertRaises(MoveError if unknown else asyncio.CancelledError):
+                    await job.observe()
+                self.assertTrue(job.motion_blocked)
+                if unknown:
+                    with self.assertRaises(ValueError):
+                        await job.settle_cancel()
+                    self.assertTrue(job.motion_blocked)
+                else:
+                    await job.settle_cancel()
+                    self.assertGreater(r.ws.now, r.commands[0]['data']['time'] + .5)
+                    self.assertFalse(job.motion_blocked)
+                self.assertEqual(len(r.commands), 1)
+
+    async def test_verify_stopped_read_only_not_an_open_or_unlock_command(self):
+        self.ws.opening = 8
+        self.job.motion_blocked = True
+        await self.job.verify_stopped()
+        self.assertTrue(self.job.motion_blocked)
+        self.ws.velocity = .08
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+            await self.job.verify_stopped()
+        self.assertFalse(self.commands)
 
     async def test_movep_requires_owner_valid_pose_and_matching_reply(self):
         with self.assertRaises(MoveError):

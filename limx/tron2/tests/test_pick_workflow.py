@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pick_place as pick
 
+RECOVER = dict(action='recover', confirm_recovery=True)
 OBSERVE = dict(action='observe', confirm_motion=True)
 BY = dict(action='grab_by', confirm_motion=True, start_point_x=0, start_point_y=0, delta_x=40, delta_y=0)
 TO = dict(action='grab_to', confirm_motion=True, start_point_x=0, start_point_y=0,
@@ -36,7 +37,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.inputs.snapshot = AsyncMock(side_effect=self.capture)
         self.config = Mock(return_value={'secret': 'private'})
         self.commands = []
-        self.motion = SimpleNamespace(motion_sent=False, motion_blocked=False, recovery_required=False,
+        self.motion = SimpleNamespace(motion_sent=False, motion_blocked=False, settle_cancel=AsyncMock(),
                                       holding_object_possible=False, verify_observation=AsyncMock(),
                                       observe=AsyncMock(side_effect=self.observe), transfer=AsyncMock(side_effect=self.transfer))
         self.loop_thread = threading.get_ident()
@@ -108,6 +109,15 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('arm_l', schema['x-resource'])
         self.assertEqual(schema['x-completion']['actions'], ['observe', 'grab_to', 'grab_by'])
         self.assertEqual(schema['x-action-params']['cancel']['params'], [])
+        self.assertEqual(schema['x-action-params']['recover']['params'], ['confirm_recovery'])
+        props = schema['properties']
+        self.assertIn('recover', props['action']['enum'])
+        self.assertIs(props['confirm_recovery']['const'], True)
+        self.assertEqual(props['observation_id']['maxLength'], 128)
+        for axis in ('delta_x', 'delta_y'):
+            self.assertEqual((props[axis]['minimum'], props[axis]['maximum']), (-1500, 1500))
+        for args in (dict(BY, delta_y=-1501), dict(BY, observation_id='x' * 129)):
+            self.assertEqual((await self.reject(args))['code'], 'INVALID_ARGUMENTS')
         for hook in ('on_interrupt_motion', 'on_interrupt_all'):
             self.assertEqual(schema['x-hooks'][hook], {'action': 'cancel'})
         for args in (OBSERVE, TO, BY):
@@ -196,6 +206,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         ack = await self.call(OBSERVE)
         await self.reject(OBSERVE)
         await self.reject(START)
+        await self.reject(RECOVER)
         await self.call({'action': 'cancel'})
         await self.card.close()
         self.assertEqual(self.report.await_args.args[1:3], (ack['action_id'], 'cancelled'))
@@ -208,7 +219,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
 
         async def holding(obs, steps):
-            self.motion.motion_sent = self.motion.holding_object_possible = True
+            self.motion.motion_sent = self.motion.holding_object_possible = self.motion.motion_blocked = True
             self.commands.append('close')
             started.set()
             await self.cancel.wait()
@@ -242,3 +253,142 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.card.observation)
         await self.reject(BY)
         self.report.assert_awaited_once()
+
+    async def test_canvas_metadata_only_on_lifecycle(self):
+        fields = dict(input_topics=START['input_topics'], input_topic=START['input_topics'][0],
+                      camera_info={'serial': 'untrusted'})
+        for action in ('start', 'info', 'stop'):
+            result = await self.call(dict(action=action, **fields))
+            self.assertNotEqual(result['state'], 'error')
+            self.assertNotIn('untrusted', json.dumps(result))
+        self.assertNotIn('camera_info', self.inputs.start.call_args.args[0])
+        self.config.assert_called_with(self.reader, self.depth.camera_meta.return_value)
+        for args in (OBSERVE, TO, BY, RECOVER, dict(action='cancel')):
+            for k, v in fields.items():
+                self.assertEqual((await self.reject(dict(args, **{k: v})))['code'], 'INVALID_ARGUMENTS')
+
+    async def test_recover_requires_confirmation_and_fresh_read_only_check(self):
+        await self.reject(RECOVER)
+        self.report.return_value = False
+        await self.finish(OBSERVE)
+        owner = self.card.active
+        await self.call(dict(action='stop'))
+        for value in (1, 'true', False, None):
+            await self.reject(dict(RECOVER, confirm_recovery=value))
+        await self.reject(dict(action='recover'))
+        self.config.side_effect = ValueError('No camera or profile')
+        self.adapter.pick_busy_reason.return_value = 'No ACP'
+        with patch('pick_place.Motion') as constructor:
+            constructor.side_effect = ValueError('Different robot')
+            await self.reject(RECOVER)
+            constructor.side_effect = None
+            verify = constructor.return_value.verify_stopped = AsyncMock(side_effect=ValueError('Moving'))
+            await self.reject(RECOVER)
+            self.assertTrue(self.card.blocked)
+            self.assertIs(self.card.active, owner)
+            verify.side_effect = None
+            result = await self.call(RECOVER)
+            self.assertEqual(constructor.call_args.args[:2], (self.reader, owner['binding'][0]))
+            self.assertFalse(constructor.call_args.args[2].is_set())
+            self.assertEqual(verify.await_count, 2)
+        self.assertEqual(result['state'], 'idle')
+        self.assertNotIn('action_id', result)
+        self.assertTrue(result['ok'] and result['observation_required'])
+        self.assertFalse(result['motion_sent'] or result['recovery_required'] or result['grasp_verified'])
+        self.assertIsNone(self.card.active)
+        self.assertIsNone(self.card.observation)
+        self.report.assert_awaited_once()
+        self.assertEqual(self.commands, ['observe'])
+
+    async def test_recovery_cannot_bypass_cancel_stop_or_close(self):
+        self.report.return_value = False
+        await self.finish(OBSERVE)
+        for action in ('cancel', 'stop', 'close'):
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def waiting():
+                entered.set()
+                await release.wait()
+
+            with patch('pick_place.Motion') as constructor:
+                constructor.return_value.verify_stopped = waiting
+                recovery = asyncio.create_task(self.call(RECOVER))
+                await asyncio.wait_for(entered.wait(), 1)
+                await self.reject(RECOVER)
+                await self.reject(OBSERVE)
+                if action == 'close':
+                    await self.card.close()
+                else:
+                    await self.call(dict(action=action))
+                self.assertTrue(constructor.call_args.args[2].is_set())
+                release.set()
+                self.assertEqual((await recovery)['state'], 'error')
+                self.assertTrue(self.card.blocked)
+                self.assertIsNotNone(self.card.active)
+        await self.reject(RECOVER)
+        self.report.assert_awaited_once()
+
+    async def cancel_during_motion(self):
+        async def moving():
+            self.motion.motion_sent = self.motion.motion_blocked = True
+            await self.call(dict(action='cancel'))
+            raise asyncio.CancelledError
+
+        self.motion.observe.side_effect = moving
+        return await self.finish(OBSERVE, 'cancelled')
+
+    async def test_cancel_unlock_requires_settle_and_acp_success(self):
+        async def settled():
+            self.motion.motion_blocked = False
+
+        async def report(*args):
+            self.assertIsNotNone(self.card.active)
+            self.assertEqual(self.card.active['state'], 'reporting')
+            await self.reject(RECOVER)
+            await self.reject(OBSERVE)
+            return True
+
+        self.motion.settle_cancel.side_effect = settled
+        self.report.side_effect = report
+        result = await self.cancel_during_motion()
+        self.assertFalse(result['recovery_required'])
+        self.motion.settle_cancel.assert_awaited_once()
+        self.assertIsNone(self.card.active)
+        self.report.side_effect = None
+        self.report.return_value = False
+        await self.cancel_during_motion()
+        self.assertTrue(self.card.blocked)
+        await self.reject(OBSERVE)
+
+    async def test_unknown_ack_or_settle_failure_retains_owner(self):
+        self.motion.settle_cancel.side_effect = ValueError('ACK unknown')
+        result = await self.cancel_during_motion()
+        self.assertTrue(result['recovery_required'] and self.card.blocked)
+        await self.reject(OBSERVE)
+
+    async def test_deadline_is_not_normal_cancellation(self):
+        async def timeout():
+            self.motion.motion_sent = self.motion.motion_blocked = True
+            await self.cancel.wait()
+            raise asyncio.CancelledError
+
+        self.motion.observe.side_effect = timeout
+        with patch('pick_place.ACP_TIMEOUT', 60):
+            result = await self.finish(OBSERVE, 'error')
+        self.assertTrue(result['recovery_required'] and self.card.blocked)
+        self.motion.settle_cancel.assert_not_awaited()
+
+    async def test_peer_fault_after_first_send_stops_remaining_steps(self):
+        async def moving():
+            await self.observe()
+            self.inputs.identity.return_value = 'moving camera'
+            self.motion.before_send()  # No stationary image requirement during motion.
+            self.commands.append('second')
+            self.adapter.pick_busy_reason.return_value = 'Peer fault'
+            self.motion.before_send()
+            self.commands.append('unexpected')
+
+        self.motion.observe.side_effect = moving
+        result = await self.finish(OBSERVE, 'error')
+        self.assertTrue(result['motion_sent'])
+        self.assertEqual(self.commands, ['observe', 'second'])

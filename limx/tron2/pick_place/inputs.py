@@ -121,7 +121,7 @@ class ObservationInputs:
         except Exception:
             sources = None
         now, mono = time.time(), time.monotonic()
-        if sources != self.sources or any(rows and not (0 <= now - rows[-1][0] < MAX_AGE
+        if sources != self.sources or any(rows and not (-.01 <= now - rows[-1][0] < MAX_AGE
                 and 0 <= mono - rows[-1][3] < MAX_AGE) for rows in self.streams.values()):
             self._reset()
             self.sources = sources
@@ -139,7 +139,7 @@ class ObservationInputs:
             if not self.sources:
                 return
             rows = self.streams[topic]
-            if (stamp is None or not 0 <= time.time() - stamp < MAX_AGE or (rows and stamp <= rows[-1][0])
+            if (stamp is None or not -.01 <= time.time() - stamp < MAX_AGE or (rows and stamp <= rows[-1][0])
                     or (topic == RGB and rows and meta != rows[-1][1])):
                 self._reset()
                 self.errors[topic] = 'Invalid, stale or reordered frame'
@@ -182,15 +182,15 @@ class ObservationInputs:
         depth = [row for row in self.streams[DEPTH] if row[0] > cutoff]
         if not rgb or not depth:
             return None
-        rs, size, jpg, _ = rgb[-1]
+        rs, size, _, _ = rgb[-1]
         ds, _, z, _ = min(depth, key=lambda row: abs(row[0] - rs))
         if max(abs(ds - rs), abs(started - rs)) > MAX_SKEW:
             return None
         sync = dict(rgb_timestamp=rs, depth_timestamp=ds, objects_timestamp=published,
                     rgb_depth_skew_ms=round(abs(ds - rs) * 1000, 2),
                     detection_rgb_skew_ms=round(abs(started - rs) * 1000, 2),
-                    timestamp_source='rgb_relay/depth_header/vop_processing', measurement_time_verified=False)
-        return dict(rgb=jpg, rgb_size=size, depth=z, objects=objects, synchronization=sync)
+                    timestamp_source='rgb_relay/depth_relay/vop_processing', measurement_time_verified=False)
+        return dict(rgb_size=size, depth=z, objects=objects, synchronization=sync)
 
     async def snapshot(self, after, cancelled):
         identity = self.identity()

@@ -83,9 +83,21 @@ class InputsTests(unittest.IsolatedAsyncioTestCase):
         sync = result['synchronization']
         self.assertGreater(min(sync[k] for k in ('rgb_timestamp', 'depth_timestamp', 'objects_timestamp')), after)
         self.assertFalse(sync['measurement_time_verified'])
+        self.assertNotIn('rgb', result)
+        self.assertEqual(sync['timestamp_source'], 'rgb_relay/depth_relay/vop_processing')
         self.cancel.set()
         with self.assertRaises(RuntimeError):
             await self.inputs.snapshot(after, self.cancel)
+
+    async def test_small_future_tolerance_does_not_allow_replay(self):
+        now = time.time()
+        with patch.object(ip.time, 'time', return_value=now):
+            self.bus.feed(now + .005)
+            self.inputs.require_ready(CFG)
+            self.bus.feed(now + .005)
+            self.assertFalse(self.inputs.info()['fresh'])
+            self.bus.feed(now + .011)
+            self.assertFalse(self.inputs.info()['fresh'])
 
     async def test_skew_stale_reordered_and_wrong_calibration(self):
         self.bus.feed()
@@ -183,8 +195,9 @@ META = dict(cam_id=1, rs_name='left', serial_number='test', rgb_frame_id='tron2_
             depth_aligned_to_rgb=False, rgb_intrinsics=None, depth_intrinsics=None, depth_to_color=None)
 
 
-def wire(kind, data, cam=0):
-    return dc.HEADER.pack(b'RUA1', kind, cam, 0, 0, len(data), time.time_ns()) + data
+def wire(kind, data, cam=0, bridge=None):
+    stamp = time.time_ns() if bridge is None else bridge
+    return dc.HEADER.pack(b'RUA1', kind, cam, 0, 0, len(data), stamp) + data
 
 
 def pair(stamp, skew=0):
@@ -203,11 +216,13 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             connect.assert_not_called()
             stamp = time.time_ns()
             reader.feed_data(wire(1, json.dumps(dict(cameras=dict(left_wrist=META))).encode()) +
-                             wire(3, pair(stamp), 2) + wire(3, pair(stamp), 1))
-            await asyncio.gather(stream.call('start'), stream.call('start'))
+                             wire(3, pair(stamp), 2) + wire(3, pair(stamp), 1, stamp + 1_000_000))
+            with patch.object(dc.time, 'time_ns', return_value=stamp + 2_000_000):
+                await asyncio.gather(stream.call('start'), stream.call('start'))
             connect.assert_awaited_once_with('fake.test', 19400)
             writer.write.assert_called_once_with(b'{"cmd":"mode","mode":"stream"}\n')
-            send.assert_called_once_with(ip.DEPTH, Z, stamp_ns=stamp)
+            send.assert_called_once_with(ip.DEPTH, Z, stamp_ns=stamp + 1_000_000)
+            self.assertEqual(stream.last_pub_ns, stamp + 1_000_000)
             self.assertEqual(stream.camera_meta(), META)
             generation = stream.generation
             reader.feed_eof()
@@ -219,6 +234,56 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(stream.generation, generation)
             self.assertEqual((await stream.call('stop'))['state'], 'idle')
             writer.close.assert_called_once()
+
+    async def test_bridge_clock_offset_and_capture_limits(self):
+        local = time.time_ns()
+        for offset in (-30, 30):
+            stream = dc.DepthCameraStream('camera_left_depth', Mock())
+            stream._metadata(json.dumps(dict(cameras=dict(left_wrist=META))).encode())
+            bridge = local + offset * 10**9
+            reader = asyncio.StreamReader()
+            for age, skew in ((10**9, 0), (999_000_000, 1_000_000), (-50_000_001, 0), (0, 22_000_001)):
+                reader.feed_data(wire(3, pair(bridge - age, skew), 1, bridge))
+                with self.assertRaises(ValueError):
+                    await stream._frame(reader)
+            with patch.object(dc.time, 'time_ns', return_value=local):
+                reader.feed_data(wire(3, pair(bridge - 20_000_000, 22_000_000), 1, bridge))
+                raw, stamp = await stream._frame(reader)
+                self.assertEqual((raw, stamp), (Z, local - 20_000_000))
+                bus = FakeBus()
+                inputs = ip.ObservationInputs(bus)
+                now = local / 1e9
+                with patch.object(ip.time, 'time', return_value=now - .1):
+                    inputs.start(dict(input_topics=list(ip.TOPICS)))
+                with patch.object(ip.time, 'time', return_value=now):
+                    bus.callbacks[ip.RGB](image(now, jpeg()))
+                    bus.callbacks[ip.DEPTH](image(stamp / 1e9, raw, True))
+                    bus.callbacks[ip.OBJECTS](json.dumps(dict(timestamp=now, count=0, objects=[])))
+                    inputs.require_ready(CFG)
+                reader.feed_data(wire(3, pair(bridge + 50_000_000), 1, bridge))
+                self.assertEqual(await stream._frame(reader), (Z, local))
+
+    async def test_throttle_before_inflation_and_reject_regressions(self):
+        stream = dc.DepthCameraStream('camera_left_depth', Mock())
+        stream._metadata(json.dumps(dict(cameras=dict(left_wrist=META))).encode())
+        reader = asyncio.StreamReader()
+        stream.last_frame_at = time.monotonic()
+        with patch.object(dc, 'validate_depth') as validate:
+            reader.feed_data(wire(3, pair(100), 1, 200))
+            self.assertIsNone(await stream._frame(reader))
+            for stamp, skew, bridge in ((100, 0, 201), (101, 1, 201), (101, 0, 199)):
+                reader.feed_data(wire(3, pair(stamp, skew), 1, bridge))
+                with self.assertRaises(ValueError):
+                    await stream._frame(reader)
+            validate.assert_not_called()
+        stream.last_frame_at = None
+        stream.last_pub_ns = time.time_ns()
+        with patch.object(dc.time, 'time_ns', return_value=stream.last_pub_ns):
+            for stamp in (201, 202):  # Equal local timestamp, then a regressing mapped one.
+                reader.feed_data(wire(3, pair(stamp), 1, stamp))
+                _, mapped = await stream._frame(reader)
+                self.assertEqual(mapped, stream.last_pub_ns + 1000)
+                stream.last_pub_ns = mapped
 
     async def test_invalid_packets_and_depth(self):
         stream = dc.DepthCameraStream('camera_left_depth', Mock())

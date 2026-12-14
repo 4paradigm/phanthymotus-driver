@@ -120,7 +120,6 @@ async def run():
         async with aiohttp.ClientSession(trust_env=False,
                 timeout=aiohttp.ClientTimeout(total=8)) as session:
             adapter = Adapter(publisher.publish, settings, session=session)
-            adapter.publisher = publisher
             adapter.arm_servo.publisher = publisher
             if 'head_visual_follow' in adapter.enabled:
                 from head_follow.runtime import Runtime

@@ -1,4 +1,4 @@
-"""Left-wrist rectified RGB-D and preflight of straight Cartesian TCP segments."""
+"""Left-wrist RGB-D and preflight of straight Cartesian TCP segments."""
 import json
 import math
 import os
@@ -43,11 +43,42 @@ def _intrinsics(camera):
             or not (width / 5 <= k[0] <= width * 5 and height / 5 <= k[4] <= height * 5
                     and 0 <= k[2] < width and 0 <= k[5] < height)
             or list(k[[1, 3, 6, 7, 8]]) != [0, 0, 0, 0, 1]):
-        raise ValueError('Invalid rectified intrinsics')
-    # Both wrist topics are image_rect_raw. RUA1 carries K/D but not rectification R/P.
-    if camera['distortion_model'] != 'plumb_bob' or _array(camera['D'], (5,)).any():
-        raise ValueError('Unsupported distortion for rectified wrist streams')
+        raise ValueError('Invalid wrist intrinsics')
+    if camera['distortion_model'] != 'plumb_bob':
+        raise ValueError('Unsupported wrist distortion model')
+    d = _array(camera['D'], (5,))
+    # The topic name is not evidence of rectification. Reject unusable optics before motion.
+    if d.any():
+        _ray(np.array([0, 0, width-1, width-1]), np.array([0, height-1, 0, height-1]), k, d)
     return k
+
+
+def _distort(x, y, d):
+    if not any(d):
+        return x, y
+    k1, k2, p1, p2, k3 = d
+    with np.errstate(over='ignore', invalid='ignore'):
+        r2 = x*x + y*y
+        radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        u = x*radial + 2*p1*x*y + p2*(r2 + 2*x*x)
+        v = y*radial + p1*(r2 + 2*y*y) + 2*p2*x*y
+    if not (np.isfinite(u).all() and np.isfinite(v).all()):
+        raise ValueError('Non-finite wrist projection')
+    return u, v
+
+
+def _ray(u, v, k, d):
+    x = a = (u - k[2]) / k[0]
+    y = b = (v - k[5]) / k[4]
+    if not any(d):
+        return x, y
+    for _ in range(15):
+        fx, fy = _distort(x, y, d)
+        dx, dy = a - fx, b - fy
+        if (np.abs(dx) < 1e-10).all() and (np.abs(dy) < 1e-10).all():
+            return x, y
+        x, y = x + dx, y + dy
+    raise ValueError('Wrist distortion inversion did not converge')
 
 
 def _calibration(cfg, meta):
@@ -82,9 +113,10 @@ def _calibration(cfg, meta):
                                (live_depth, depth, 'left_depth_optical_frame')):
         k = _intrinsics(live)
         if (live['frame_id'] != frame or _size(live) != _size(saved)
-                or not np.allclose(k, saved['K'], atol=1e-6, rtol=0)):
+                or not np.allclose(k, saved['K'], atol=1e-6, rtol=0)
+                or not np.allclose(live['D'], saved['D'], atol=1e-6, rtol=0)):
             raise ValueError('Wrist intrinsics differ from validated profile')
-        saved['K'] = k.tolist()
+        saved.update(K=k.tolist(), D=list(live['D']))
     # The bridge groups the RealSense column-major array into triples without transposing it.
     flat = _array(live_extr['rotation_flat'], (9,)).reshape(3, 3)
     translation = _array(live_extr['translation'], (3,))
@@ -178,23 +210,39 @@ def align_depth(depth: bytes, rgb_size, cfg) -> np.ndarray:
     y, x = np.nonzero((image > 0) & (image < 65535))
     z = image[y, x] * cfg['depth_scale_m']
     k = _intrinsics(dep)
+    columns = x
+    native_width = dep.get('native_width', w)
     if 'native_K' in dep:
         # INTER_NEAREST selects floor(dst * native / resized), not a subpixel centre.
-        x = x * dep['native_width'] // w
+        x = columns * native_width // w
         y = y * dep['native_height'] // h
         k = dep['native_K']
-    xyz = np.array([(x - k[2]) * z / k[0], (y - k[5]) * z / k[4], z])
-    x, y, z = np.asarray(extr['rotation']) @ xyz + np.asarray(extr['translation'])[:, None]
-    k = _intrinsics(rgb)
-    valid = z > 0
-    with np.errstate(over='ignore'):
-        u = np.rint(x[valid] / z[valid] * k[0] + k[2])
-        v = np.rint(y[valid] / z[valid] * k[4] + k[5])
-    inside = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    a, b = _ray(x, y, k, dep['D'])
+    xyz = np.array([a*z, b*z, z])
+    xc, yc, zc = np.asarray(extr['rotation']) @ xyz + np.asarray(extr['translation'])[:, None]
+    color = _intrinsics(rgb)
+    valid = zc > 0
+    zc = zc[valid]
+    u, v = _distort(xc[valid] / zc, yc[valid] / zc, rgb['D'])
+    u = u * color[0] + color[2]
+    v = np.rint(v * color[4] + color[5])
+    inside = (u >= -.5) & (u < width - .5) & (v >= 0) & (v < height)
     if not inside.any():
         raise ValueError('No depth projects into this observation')
     aligned = np.full((height, width), np.inf)
-    np.minimum.at(aligned, (v[inside].astype(int), u[inside].astype(int)), z[valid][inside])
+    u, v, zc = u[inside], v[inside].astype(int), zc[inside]
+    centre = np.rint(u).astype(int)
+    np.minimum.at(aligned, (v, centre), zc)
+    if width > w:
+        # A sampled column owns at most half the spacing to its neighbour on each side.
+        # Cover the skipped native column (including the last), never bridge a missing sample.
+        col, sample = columns[valid][inside], x[valid][inside]
+        for side in (-1, 1):
+            spacing = np.abs((col + side) * native_width // w - sample)
+            radius = np.minimum(1., .5 * spacing * color[0] / k[0])
+            other = centre + side
+            use = (other >= 0) & (other < width) & (np.abs(other - u) <= radius + 1e-5)
+            np.minimum.at(aligned, (v[use], other[use]), zc[use])
     aligned[~np.isfinite(aligned)] = 0
     return aligned
 
@@ -213,16 +261,16 @@ def validate_args(action, args):
         raise ValueError('Specify a nonzero displacement or rotation')
 
 
-def _surface(depth, u, v, k):
+def _surface(depth, u, v, k, d):
     h, w = depth.shape
     if not (0 <= u < w and 0 <= v < h and .05 <= depth[v, u] <= 1.):
         raise ValueError('No reliable depth at the selected pixel')
     patch = depth[max(0, v - 2):v + 3, max(0, u - 2):u + 3]
     hits = patch[patch > 0]
     if (len(hits) < patch.size * .6 or not np.isfinite(patch).all()
-            or (patch < 0).any() or np.ptp(hits) > .015):
+            or (patch < 0).any() or hits.min() < .05 or hits.max() > 1. or np.ptp(hits) > .015):
         raise ValueError('Sparse depth or occlusion edge at selected pixel')
-    return np.array([(u - k[2]) / k[0], (v - k[5]) / k[4], 1]) * np.median(hits)
+    return np.array([*_ray(u, v, k, d), 1]) * np.median(hits)
 
 
 def _rotation_matrix(quat):
@@ -255,7 +303,7 @@ def _targets(action, args, obs, cfg, tcp, quat):
     def point(name):
         u, v = (min(round((args[name + '_point_' + axis] + 1) * n / 2), n - 1)
                 for axis, n in zip('xy', (width, height)))
-        return origin + camera @ _surface(depth, u, v, k)
+        return origin + camera @ _surface(depth, u, v, k, rgb['D'])
 
     pick = point('start')
     table = cfg['table_z_m']
@@ -273,8 +321,9 @@ def _targets(action, args, obs, cfg, tcp, quat):
             ray = camera.T @ (place - origin)
             if ray[2] <= 0:
                 raise ValueError('Destination behind camera')
-            u, v = round(ray[0] * k[0] / ray[2] + k[2]), round(ray[1] * k[4] / ray[2] + k[5])
-            place[2] = (origin + camera @ _surface(depth, u, v, k))[2]
+            a, b = _distort(ray[0] / ray[2], ray[1] / ray[2], rgb['D'])
+            u, v = round(a * k[0] + k[2]), round(b * k[4] + k[5])
+            place[2] = (origin + camera @ _surface(depth, u, v, k, rgb['D']))[2]
     if abs(place[2] - table) > .01:
         raise ValueError('Destination is not on the calibrated tabletop')
     pick[2] += cfg['grasp_offset_m']

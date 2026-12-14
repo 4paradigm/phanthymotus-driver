@@ -16,7 +16,7 @@ POINT = ['start_point_x', 'start_point_y']
 TARGET = ['target_point_x', 'target_point_y']
 DELTA = ['delta_x', 'delta_y']
 OPTIONAL = ['rotation_deg', 'observation_id']
-PARAMS = {'observe': ['confirm_motion'], 'cancel': [],
+PARAMS = {'observe': ['confirm_motion'], 'cancel': [], 'recover': ['confirm_recovery'],
           'grab_to': POINT + TARGET + OPTIONAL + ['confirm_motion'],
           'grab_by': POINT + DELTA + OPTIONAL + ['confirm_motion']}
 
@@ -37,21 +37,26 @@ class PickPlacePlugin:
             'observe': 'Confirm both hands are empty and the path is clear. Move to observation, open the unloaded left jaw and capture settled RGB-D/VOP.',
             'grab_to': 'Use start and target coordinates from the same observation. Pick, lift, optionally rotate, place, release and return.',
             'grab_by': 'As grab_to, but move by signed table millimetres along the image axes (+X right, +Y down).',
+            'recover': 'After on-site checks only: verify stationary feedback and clear a latched fault. No motion, release or ACP.',
             'cancel': 'Cancel this card only. Suppresses further commands, never releases the jaw. Not a physical emergency stop.'}
         props = {
-            'action': {'type': 'string', 'enum': [*MOTIONS, 'cancel']},
+            'action': {'type': 'string', 'enum': [*MOTIONS, 'cancel', 'recover']},
+            'confirm_recovery': {'type': 'boolean', 'const': True,
+                                 'description': 'Operator has verified the robot is stopped, both jaws are empty and the scene is safe.'},
             'confirm_motion': {'type': 'boolean', 'const': True,
                                'description': 'Explicit confirmation of motion, empty hands, clear surroundings and safe path.'},
-            'observation_id': {'type': 'string', 'description': 'If supplied, must match the latest unconsumed observation.'},
+            'observation_id': {'type': 'string', 'maxLength': 128,
+                               'description': 'If supplied, must match the latest unconsumed observation.'},
             'rotation_deg': {'type': 'number', 'minimum': -180, 'maximum': 180, 'default': 0,
                              'description': 'Extra rotation after lifting, positive clockwise viewed from above.'},
             **{k: {'type': 'number', 'minimum': -1, 'maximum': 1} for k in POINT + TARGET},
-            **{k: {'type': 'number', 'description': 'Table displacement (mm)'} for k in DELTA},
+            **{k: {'type': 'number', 'minimum': -1500, 'maximum': 1500,
+                   'description': 'Table displacement (mm)'} for k in DELTA},
             **{k: {'type': 'string', 'maxLength': 128} for k in ('instance_id', '_trace_id')}}
         schema = {
             'type': 'object', 'required': ['action'], 'additionalProperties': False, 'properties': props,
             'allOf': [{'if': {'properties': {'action': {'const': a}}},
-                       'then': {'required': [k for k in PARAMS[a] if k not in OPTIONAL]}} for a in MOTIONS],
+                       'then': {'required': [k for k in PARAMS[a] if k not in OPTIONAL]}} for a in (*MOTIONS, 'recover')],
             'x-action-params': {a: dict(params=list(PARAMS[a]), description=d) for a, d in descriptions.items()},
             'x-completion': {'actions': list(MOTIONS), 'timeout': ACP_TIMEOUT},
             'x-hooks': {k: {'action': 'cancel'} for k in ('on_interrupt_motion', 'on_interrupt_all')},
@@ -87,7 +92,7 @@ class PickPlacePlugin:
         motion = self.active and self.active.get('motion')
         holding = motion is not None and motion.holding_object_possible
         interrupted = motion is not None and self.active['cancel'].is_set()
-        recovery = self.blocked or (interrupted and (holding or motion.motion_blocked or motion.recovery_required))
+        recovery = self.blocked or (interrupted and (holding or motion.motion_blocked))
         return dict(holding_object_possible=holding, grasp_verified=False,
                     motion_blocked=recovery, recovery_required=recovery)
 
@@ -130,19 +135,45 @@ class PickPlacePlugin:
         if self.task:
             await asyncio.shield(self.task)
 
+    async def _recover(self, args):
+        if args.get('confirm_recovery') is not True:
+            return reject('CONFIRMATION_REQUIRED', 'Confirm on site: robot stopped, both jaws empty and scene safe')
+        job = self.active
+        if (self.closed or not self.blocked or not job or job['state'] != 'blocked_requires_operator_check'
+                or (self.task and not self.task.done())):
+            return reject('RECOVERY_UNAVAILABLE', 'Recovery requires a terminal blocked action')
+        # Keep the old owner and validated profile. Cancel/stop/close interrupt this check too.
+        job['state'] = 'recovering'
+        job['cancel'] = asyncio.Event()
+        try:
+            verifier = Motion(self.adapter.reader, job['binding'][0], job['cancel'])
+            await verifier.verify_stopped()
+            if self.closed or job['cancel'].is_set():
+                raise asyncio.CancelledError
+        except (Exception, asyncio.CancelledError):
+            job['state'] = 'blocked_requires_operator_check'
+            return dict(reject('RECOVERY_FAILED', 'Stationary feedback not confirmed or recovery interrupted'),
+                        **self._safety())
+        self.active = self.observation = None
+        self.blocked = False
+        return dict(ok=True, state='ready' if self.inputs else 'idle', motion_sent=False,
+                    observation_required=True, **self._safety())
+
     async def dispatch(self, args):
         if not isinstance(args, dict) or not isinstance(args.get('action', 'info'), str):
             return reject('INVALID_ARGUMENTS', 'Expected an action')
         action = args.get('action', 'info')
         if action not in (*PARAMS, 'info', 'start', 'stop'):
             return reject('INVALID_ACTION', 'Unknown action')
-        fields = {'input_topic', 'input_topics'} if action in ('start', 'info') else set(PARAMS.get(action, ()))
+        fields = set(PARAMS[action]) if action in PARAMS else {'input_topic', 'input_topics', 'camera_info'}
         if args.keys() - fields - {'action', 'instance_id', '_trace_id'}:
             return reject('INVALID_ARGUMENTS', 'Unexpected action arguments')
         if action == 'info':
             return self._info()
         if action in ('cancel', 'stop'):
             return self._cancel(stop=action == 'stop')
+        if action == 'recover':
+            return await self._recover(args)
         if self.closed or self.blocked:
             return dict(reject('MOTION_BLOCKED', 'Closed or requires operator inspection'),
                         motion_blocked=True, recovery_required=self.blocked)
@@ -152,7 +183,7 @@ class PickPlacePlugin:
             self._cancel(stop=True)
             try:
                 self.inputs = ObservationInputs(self.adapter.publisher)
-                self.inputs.start(args)
+                self.inputs.start({k: v for k, v in args.items() if k != 'camera_info'})
             except Exception:
                 self._cancel(stop=True)
                 return reject('INPUTS_REQUIRED', 'Wire left wrist RGB, its depth and matching VOP objects')
@@ -162,6 +193,9 @@ class PickPlacePlugin:
         if not self.inputs:
             return reject('INPUTS_REQUIRED', 'Start the three inputs before motion')
         if action != 'observe':
+            oid = args.get('observation_id', '')
+            if not isinstance(oid, str) or len(oid) > 128:
+                return reject('INVALID_ARGUMENTS', 'Invalid observation_id')
             try:
                 validate_args(action, args)
             except (TypeError, ValueError, OverflowError):
@@ -228,14 +262,28 @@ class PickPlacePlugin:
     async def _run(self, job, motion, args, obs):
         cancel = job['cancel']
         # Cooperative deadline only: never abandon an in-flight physical command.
-        deadline = asyncio.get_running_loop().call_later(ACP_TIMEOUT - 60, cancel.set)
+        def expire():
+            job['timed_out'] = True
+            cancel.set()
+
+        deadline = asyncio.get_running_loop().call_later(ACP_TIMEOUT - 60, expire)
         result = dict(action=job['action'], completion_protocol='acp', grasp_checked=False, grasp_verified=False)
         if obs:
             result['observation_id'] = obs['id']
         try:
             self._check(job, obs)
             # Motion can await fresh feedback before its first actual command.
-            motion.before_send = lambda: self._check(job, obs) if not motion.motion_sent else None
+            def before_send():
+                if self.closed or cancel.is_set():
+                    raise asyncio.CancelledError
+                if self.active is not job:
+                    raise ValueError('Pick owner changed')
+                if not motion.motion_sent:
+                    self._check(job, obs)
+                elif self.adapter.pick_busy_reason():
+                    raise ValueError('Motion resource unavailable')
+
+            motion.before_send = before_send
             if obs:
                 job['state'] = 'planning'
                 steps = plan_transfer(job['action'], args, obs, job['binding'][0])
@@ -245,17 +293,22 @@ class PickPlacePlugin:
             else:
                 self.observation = await self._observe(job, motion)
                 result.update(copy.deepcopy(self.observation['result']))
-            if cancel.is_set() or motion.motion_blocked or motion.holding_object_possible or motion.recovery_required:
+            if cancel.is_set() or motion.motion_blocked or motion.holding_object_possible:
                 raise RuntimeError('Recovery required')
             status = 'completed'
         except (Exception, asyncio.CancelledError):
-            status = 'cancelled' if cancel.is_set() else 'error'
+            status = 'cancelled' if cancel.is_set() and not job.get('timed_out') else 'error'
             self.observation = None
             result.update(message='Action interrupted or checks failed; do not retry automatically')
         finally:
             deadline.cancel()
             motion.before_send = None
-        self.blocked = motion.motion_blocked or motion.holding_object_possible or motion.recovery_required
+        if status == 'cancelled' and motion.motion_blocked:
+            try:
+                await motion.settle_cancel()
+            except (Exception, asyncio.CancelledError):
+                motion.motion_blocked = True
+        self.blocked = motion.motion_blocked or motion.holding_object_possible
         result.update(ok=status == 'completed', stage=job['state'], motion_sent=motion.motion_sent,
                       observation_required=self.observation is None, holding_object_possible=motion.holding_object_possible,
                       recovery_required=self.blocked, motion_blocked=self.blocked)

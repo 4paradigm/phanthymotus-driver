@@ -1,4 +1,4 @@
-"""Synthetic rectified RGB-D fixture, not a calibration for hardware."""
+"""Synthetic RGB-D fixture, not a calibration for hardware."""
 import json
 import math
 import sys
@@ -110,6 +110,72 @@ class GeometryTests(unittest.TestCase):
         meta['depth_to_color']['rotation_flat'][2] = 1
         with self.assertRaises(ValueError):
             self.load(meta)
+
+    def test_d405_native_plane_occlusion_and_missing_samples(self):
+        # Left color CameraInfo only, not the hand-eye candidate. Simulate matching depth optics.
+        k = [434.6204528808594, 0, 422.2611083984375, 0, 433.6893310546875, 242.20968627929688, 0, 0, 1]
+        d = [-.05235009267926216, .05442330986261368, -.0002377944183535874,
+             -.00021369731985032558, -.017879873514175415]
+        self.cfg['rgb_intrinsics'].update(width=848, K=k, D=d)
+        self.cfg['depth_intrinsics'].update(K=[v * 640 / 848 for v in k[:3]] + k[3:], D=d)
+        meta = bridge_meta(self.cfg)
+        for name in ('rgb_intrinsics', 'depth_intrinsics'):
+            for field in ('K', 'D'):
+                meta[name][field] = [round(v, 6) for v in meta[name][field]]
+        meta['depth_intrinsics'].update(native_width=848, native_K=meta['rgb_intrinsics']['K'],
+                                       resize_interpolation='INTER_NEAREST')
+        cfg = self.load(meta)
+        self.assertEqual(cfg['rgb_intrinsics']['D'], meta['rgb_intrinsics']['D'])
+        image = np.full((480, 640), 350, dtype='<u2')
+        aligned = align_depth(zlib.compress(image.tobytes()), (848, 480), cfg)
+        np.testing.assert_allclose(aligned, .35)  # includes the last column, native 847
+        image[:, 319] = 300
+        image[:, 323] = 0
+        aligned = align_depth(zlib.compress(image.tobytes()), (848, 480), cfg)
+        # At u=423 the nearer return wins the overlap. Native u=427 is truly missing.
+        np.testing.assert_allclose(aligned[240, [422, 423, 424, 427]], [.30, .30, .35, 0.])
+        self.obs.update(rgb_size=(848, 480), aligned_depth=aligned)
+        with self.assertRaisesRegex(ValueError, 'occlusion'):
+            plan_transfer('grab_by', BY, self.obs, cfg)
+        with self.assertRaisesRegex(ValueError, 'No reliable depth'):
+            plan_transfer('grab_by', dict(BY, start_point_x=427/424 - 1), self.obs, cfg)
+        meta['depth_intrinsics']['D'][1] += .001
+        with self.assertRaises(ValueError):
+            self.load(meta)
+
+    def test_depth_inverse_and_color_projection_independently(self):
+        # At x=.5, y=0, radial k1=.04 shifts u by 2 and tangential p1=.01 shifts v by 1.
+        for camera, src, dst in [('depth_intrinsics', (241, 522), (240, 520)),
+                                 ('rgb_intrinsics', (240, 520), (241, 522))]:
+            cfg = profile()
+            for key in ('depth_intrinsics', 'rgb_intrinsics'):
+                cfg[key]['K'] = [400, 0, 320, 0, 400, 240, 0, 0, 1]
+            cfg[camera]['D'] = [.04, 0, .01, 0, 0]
+            image = np.zeros((480, 640), dtype='<u2')
+            image[src] = 350
+            aligned = align_depth(zlib.compress(image.tobytes()), (640, 480), cfg)
+            self.assertAlmostEqual(aligned[dst], .35)
+            self.assertEqual(np.count_nonzero(aligned), 1)
+
+    def test_distorted_surface_and_relative_destination(self):
+        # Ideal x=.5 at z=.30 projects to u=518. After +60 mm, x=.6 at z=.35 -> u=557.
+        rgb = self.cfg['rgb_intrinsics']
+        rgb['K'][0] = 400
+        rgb['D'][0] = -.04
+        cfg = self.load()
+        depth = self.obs['aligned_depth']
+        depth[238:243, 516:521] = .30
+        args = dict(BY, start_point_x=518/320 - 1, delta_x=60)
+        goals = dict(plan_transfer('grab_by', args, self.obs, cfg))
+        np.testing.assert_allclose(goals['descend'][:3], [.57, .26, .005])
+        np.testing.assert_allclose(goals['place'][:3], [.63, .26, .005])
+        depth[240, 557] = 0  # the undistorted pixel u=560 would still pass
+        with self.assertRaisesRegex(ValueError, 'No reliable depth'):
+            plan_transfer('grab_by', args, self.obs, cfg)
+        for k1 in (math.inf, -2):
+            rgb['D'][0] = k1
+            with self.assertRaises(ValueError):
+                self.load()
 
     def test_resized_depth_uses_native_pixels_and_column_major_rotation(self):
         native = [500, 0, 424, 0, 500, 240, 0, 0, 1]
