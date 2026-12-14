@@ -189,6 +189,12 @@ class ContractTest(Harness):
             self.feed("left", data=data, fmt=fmt)
         self.assertIsNone(self.plugin._streams["/ubuntu/vision/camera_left"]["latest"])
 
+    def test_empty_compressed_image_format_accepts_only_jpeg(self):
+        self.feed(data=b"invalid", fmt="")
+        self.assertFalse(self.plugin._freshness("left")["ready"])
+        self.feed(fmt="")
+        self.assertTrue(self.plugin._freshness("left")["ready"])
+
     def test_header_stamp_is_not_required(self):
         # Odin2 frames are stamped by another board's clock; freshness uses
         # local receive time, so a message without a usable stamp still counts.
@@ -202,8 +208,11 @@ class ContractTest(Harness):
         self.assertEqual(list(Path(self.directory.name).rglob("*.jpg")), [])
 
     def test_invalid_camera_argument(self):
-        result = self.plugin.dispatch("capture_photo", {"camera": "rear"})
-        self.assertEqual(result["code"], "CAPTURE_FAILED")
+        with mock.patch.object(self.plugin, "_frame") as frame:
+            for side in ("rear", "", False, None, 0):
+                result = self.plugin.dispatch("capture_photo", {"camera": side})
+                self.assertEqual(result["code"], "CAPTURE_FAILED", side)
+            frame.assert_not_called()
 
     def test_info_reports_freshness_per_side(self):
         info = self.plugin.dispatch("info", {})
@@ -286,9 +295,11 @@ class VideoContractTest(Harness):
                     self.assertEqual(core.get_pending_actions(), [aid])
                     stop_action = "stop_recording"
                 result = await call(stop_action)
-                self.assertEqual(result["action_id"], aid)
                 if stop_action == "stop_recording":
+                    self.assertEqual(result["action_id"], aid)
                     self.assertTrue(result["stop_requested"])
+                else:
+                    self.assertEqual(result, {"state": "idle"})
                 thread.join(1)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(len(self.notifications), 1)
@@ -332,21 +343,67 @@ class VideoContractTest(Harness):
             "ubuntu", fake_ros2(), acp_notify=lambda *a: None)
         schema = plugin.get_tool()["inputSchema"]["properties"]["duration_s"]
         self.assertEqual((schema["maximum"], schema["default"]), (3, 3))
+        self.assertIn("默认3s", schema["description"])
+        self.assertIn("1–3", plugin.get_tool()["description"])
+        self.assertIn("默认 3 秒", plugin.get_tool()["inputSchema"]["x-action-params"]["record_video"]["description"])
         self.assertEqual(plugin.get_tool()["inputSchema"]["x-completion"]["timeout"], 33)
 
     def test_missing_encoder_is_immediate_error_without_action_id(self):
         with mock.patch.object(capture.shutil, "which", return_value=None):
             result = self.plugin.dispatch("record_video", {})
+            self.assertFalse(self.plugin.dispatch("info", {})["encoder_available"])
         self.assertEqual(result["code"], "RECORD_FAILED")
         self.assertNotIn("action_id", result)
         self.assertEqual(self.notifications, [])
-        self.assertFalse(self.plugin.dispatch("info", {})["encoder_available"])
 
     def test_invalid_camera_is_rejected_before_starting(self):
         with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/ffmpeg"):
-            result = self.plugin.dispatch("record_video", {"camera": "rear"})
-        self.assertEqual(result["code"], "RECORD_FAILED")
-        self.assertIsNone(self.plugin._active_recording)
+            for side in ("rear", "", False, None, 0):
+                result = self.plugin.dispatch("record_video", {"camera": side})
+                self.assertEqual(result["code"], "RECORD_FAILED", side)
+                self.assertIsNone(self.plugin._active_recording)
+
+    def test_recording_setup_failure_does_not_admit_an_action(self):
+        for target, operation, error in ((self.plugin, "_new_path", PermissionError("read-only")),
+                                         (threading.Thread, "start", RuntimeError("no threads"))):
+            with self.subTest(operation=operation), \
+                    mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                    mock.patch.object(target, operation, side_effect=error):
+                result = self.plugin.dispatch("record_video", {})
+                self.assertEqual(result["code"], "RECORD_FAILED")
+                self.assertNotIn("action_id", result)
+                self.assertIsNone(self.plugin._active_recording)
+                self.assertEqual(self.notifications, [])
+
+    def test_frame_between_admission_and_worker_survives_encoder_cleanup_timeout(self):
+        self.feed()
+        with mock.patch.object(self.plugin, "_encoder_available", return_value=True), \
+                mock.patch.object(threading.Thread, "start"):
+            start = self.plugin.dispatch("record_video", {})
+        active = self.plugin._active_recording
+        self.addCleanup(setattr, self.plugin, "_active_recording", None)
+        self.feed(data=JPEG_RIGHT)
+        path = Path(start["file_path"])
+        process = mock.Mock()
+        process.stdin.closed = False
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("ffmpeg", 2)
+
+        def fail_write(*args):
+            path.write_bytes(b"partial")
+            raise RuntimeError("write failed")
+
+        with mock.patch.object(capture, "_FIRST_FRAME_TIMEOUT_S", 0), \
+                mock.patch.object(capture.subprocess, "Popen", return_value=process), \
+                mock.patch.object(capture.os, "set_blocking"), \
+                mock.patch.object(self.plugin, "_write_frame", side_effect=fail_write) as write, \
+                self.assertLogs(capture.log, level="WARNING"):
+            self.plugin._record_video_async(active)
+        self.assertEqual(write.call_args.args[1], JPEG_RIGHT)
+        self.assertEqual(self.notifications[0][2]["message"], "write failed")
+        process.stdin.close.assert_called_once()
+        self.assertIsNone(active["process"])
+        self.assertFalse(path.exists())
 
     def test_admission_returns_destination_and_rejects_overlap(self):
         # No frames ever arrive, so the worker waits; the admission response is
@@ -364,8 +421,7 @@ class VideoContractTest(Harness):
             duplicate = self.plugin.dispatch("record_video", {})
             self.assertEqual(duplicate["code"], "RECORD_IN_PROGRESS")
             self.assertNotIn("action_id", duplicate)
-            # The default camera cannot change under a running recording; a
-            # no-op "change" to the current default is still accepted.
+
     def test_stop_recording_when_idle_is_harmless(self):
         end = self.plugin.dispatch("stop_recording", {})
         self.assertTrue(end["ok"])
@@ -435,6 +491,14 @@ class VideoContractTest(Harness):
         self.assertEqual((action_id, status, tool), (started["action_id"], "cancelled", "vision_capture"))
         self.assertEqual(list(Path(self.directory.name).rglob("*.mp4")), [])
 
+    def test_lifecycle_stop_returns_idle_even_when_worker_is_settling(self):
+        active = {"thread": mock.Mock(), "cancel": threading.Event(),
+                  "finish": threading.Event(), "process": None}
+        with mock.patch.object(self.plugin, "_active_recording", active):
+            self.assertEqual(self.plugin.dispatch("stop", {}), {"state": "idle"})
+            self.assertTrue(active["cancel"].is_set())
+            self.assertIs(self.plugin._active_recording, active)
+
     def test_halt_signals_without_waiting(self):
         with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/ffmpeg"):
             self.plugin.dispatch("record_video", {})
@@ -445,8 +509,8 @@ class VideoContractTest(Harness):
         with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/ffmpeg"), \
              mock.patch.object(capture, "_FIRST_FRAME_TIMEOUT_S", 0.2):
             started = self.plugin.dispatch("record_video", {"duration_s": 1})
-        self.assertTrue(started["ok"])
-        record = self.wait_last_recording()
+            self.assertTrue(started["ok"])
+            record = self.wait_last_recording(timeout=2)
         self.assertEqual(record["status"], "error")
         self.assertEqual(record["result"]["code"], "RECORD_FAILED")
         self.assertEqual(self.notifications[0][1], "error")
@@ -493,6 +557,19 @@ class VideoEncoderTest(Harness):
         return json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-count_frames", "-show_entries", entries,
             "-of", "json", path]))
+
+    def test_minimum_fps_and_duration_emit_one_decodable_frame(self):
+        self.plugin._fps = 1
+        self.publish(data=self.jpeg)
+        start = self.plugin.dispatch("record_video", {"duration_s": 1})
+        self.assertTrue(start["ok"], start)
+        record = self.wait_last_recording()
+        self.assertEqual(record["status"], "completed", record)
+        probe = self.probe(start["file_path"], "format=duration:stream=nb_read_frames,codec_name")
+        self.assertEqual(probe["streams"][0]["codec_name"], "h264")
+        self.assertEqual(int(probe["streams"][0]["nb_read_frames"]), 1)
+        self.assertAlmostEqual(float(probe["format"]["duration"]), 1.0, delta=0.001)
+        self.assertEqual(record["result"]["frames"], 1)
 
     def test_records_exact_duration_h264_and_posts_completion(self):
         self.publish("left", fps=15, data=self.jpeg)
