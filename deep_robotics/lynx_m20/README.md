@@ -41,3 +41,6 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## 充电状态
+复用 /CHARGE_STATUS 单订阅，3秒接收时效，ROS原始state/error_code不套用原生枚举；可选 query 使用共享 basic_server 1002/6 的 BasicStatus.Charge（SDK 0–5）。默认禁用主动查询；无检测桩标志，reported_docked/charging 仅厂商报告，不能证明物理充电。当前AOS发布者1、GOS0，本轮无样本，历史AOS 0/0。
