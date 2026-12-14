@@ -310,6 +310,8 @@ class PantherDriverTest(unittest.TestCase):
             device._arm_lock = threading.RLock()
             device._arm_active = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+            device._arm_collision_model = object()
+            device._arm_collision_error = None
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
@@ -393,6 +395,8 @@ class PantherDriverTest(unittest.TestCase):
             device._arm_lock = threading.RLock()
             device._arm_active = None
             device._model_joint_limits = vendor_limits
+            device._arm_collision_model = object()
+            device._arm_collision_error = None
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
             device._cache = {"joints": (joint_msg, time.monotonic())}
@@ -544,6 +548,8 @@ class PantherDriverTest(unittest.TestCase):
 
     def test_render_model_and_joint_indices_share_one_snapshot(self):
         device = object.__new__(device_module.PantherDevice)
+        device._cfg = {}
+        device._urdf = ""
         device._lock = threading.RLock()
         device._cache = {}
         device._callback_errors = {}
@@ -869,6 +875,7 @@ class PantherDriverTest(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         laser = config["plugins"]["laser_scan"]
         device = object.__new__(device_module.PantherDevice)
+        device._cfg = {}
         device._lock = threading.RLock()
         device._laser_lock = threading.Lock()
         device._cache = {}

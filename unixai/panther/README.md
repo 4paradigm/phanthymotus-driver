@@ -375,8 +375,8 @@ wheel-only exception, listed below.
 | `ros-humble-rmw-cyclonedds-cpp` | Robot-facing domain 0 process | Required |
 | `ros-humble-rmw-fastrtps-cpp` | Agent Core domain 42 bridge process | Required |
 | `python3-numpy`, `python3-opencv` | RGB/depth conversion | Apt-only; no duplicate pip wheels |
-| `python3-scipy` | Builds and caches convex hulls from the vendor STL meshes when the live model is first used | Installed from apt in its own layer; adds SciPy and its required libraries |
-| `python-fcl` | Native convex distance queries for the pre-command arm sweep | Ubuntu Jammy provides the C++ FCL library but no `python3-fcl` binding. The Panther requirements file pins the Linux Python 3.10 wheels and their SHA-256 hashes. The download is about 4.5–4.6 MB depending on architecture; only installed wheel files are copied from the builder, with no runtime pip, virtualenv, or duplicate NumPy added by this dependency. |
+| `python3-scipy` | Rotations for the collision model's URDF kinematics | Installed from apt in its own layer; adds SciPy and its required libraries |
+| `python-fcl` | Native triangle-mesh collision and distance queries for the pre-command arm sweep | Ubuntu Jammy provides the C++ FCL library but no `python3-fcl` binding. The Panther requirements file pins the Linux Python 3.10 wheels and their SHA-256 hashes. The download is about 4.5–4.6 MB depending on architecture; only installed wheel files are copied from the builder, with no runtime pip, virtualenv, or duplicate NumPy added by this dependency. |
 | `ffmpeg` | H.264 MP4 encoding for `vision_capture` | Runtime only |
 | `util-linux` | `nsenter` into the host namespaces for the lazy camera source | Required |
 | `systemd` | `systemctl`/`systemd-run` clients for the owned host transient unit | Required; the driver does not run systemd in the container |
@@ -387,6 +387,13 @@ These ROS packages can increase image size when absent from the base; no
 zero-growth claim is made.
 
 The arm collision checker loads mesh paths from the **live** `/robot_description`.
+It builds cached FCL bounding-volume trees over the original STL triangles,
+preserving the collision mesh's concavities as well as its URDF scale and origin.
+The model is built in the background when the live description arrives.
+`arm_control info` reports `collision_model_ready`, and arm commands require
+the model to be ready. Action completion reports `collision_check_ms` including
+the wait for fresh controller references but excluding model construction.
+The sweep checks for contact with no added clearance margin.
 The Compose service mounts the host's `/opt/ros/humble/share` read-only at
 `/opt/vendor-ros-share`, preserving both `mh3_description/meshes` and
 `pmm_urdf/meshes` layouts. The host must have the mesh package referenced by

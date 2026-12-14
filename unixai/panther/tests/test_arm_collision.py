@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from unixai.panther import arm_collision
-from unixai.panther.arm_collision import ArmCollision, _convex
+from unixai.panther.arm_collision import ArmCollision, _triangle_mesh
 
 
 def _arm(suffix, x):
@@ -71,16 +71,19 @@ def test_base_footprint_root_preserves_base_link_transform():
     assert detector.collision(start, {}) == ("tip_la", "tip_ra")
 
 
-def test_convex_geometry_contains_input_vertices():
+def test_triangle_mesh_preserves_gap_and_detects_surface_contact():
     import fcl
     import numpy as np
 
-    points = np.array([[x, y, z] for x in (-1., 1.) for y in (-1., 1.) for z in (-1., 1.)])
-    geometry, _, _ = _convex(points)
+    # Two walls with a gap that would be filled by a convex hull.
+    walls = np.array([[[x, -1., -1.], [x, 1., -1.], [x, 0., 1.]] for x in (-1., 1.)])
+    geometry, _, _ = _triangle_mesh(walls.reshape(-1, 3))
     first = fcl.CollisionObject(geometry)
-    second = fcl.CollisionObject(fcl.Sphere(0.1), fcl.Transform(np.array([1.105, 0., 0.])))
+    second = fcl.CollisionObject(fcl.Sphere(0.1))
     distance = fcl.distance(first, second, fcl.DistanceRequest(), fcl.DistanceResult())
-    assert distance == pytest.approx(0.005, abs=1e-5)
+    assert distance == pytest.approx(0.9, abs=1e-5)
+    second.setTranslation(np.array([0.95, 0., 0.]))
+    assert fcl.collide(first, second, fcl.CollisionRequest(), fcl.CollisionResult())
 
 
 @pytest.mark.parametrize("uri,relative", [

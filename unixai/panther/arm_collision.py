@@ -10,11 +10,10 @@ from urllib.parse import unquote, urlparse
 
 import fcl
 import numpy as np
-from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
 
-CLEARANCE = 0.01
+CLEARANCE = 0.0
 # Resolve ambiguous contact geometrically; this is not a time limit.
 RESOLUTION = 0.00005
 MESH_ROOT = Path("/opt/vendor-ros-share")
@@ -55,20 +54,18 @@ def _stl(uri):
                      if line.lstrip().startswith("vertex ")])
 
 
-def _convex(vertices):
-    vertices = np.unique(vertices, axis=0)
-    hull = ConvexHull(vertices)
-    points = vertices[hull.vertices]
-    index = {int(old): new for new, old in enumerate(hull.vertices)}
-    faces = []
-    for facet, plane in zip(hull.simplices, hull.equations):
-        a, b, c = facet
-        if np.dot(np.cross(vertices[b] - vertices[a], vertices[c] - vertices[a]), plane[:3]) < 0:
-            b, c = c, b
-        faces.extend((3, index[a], index[b], index[c]))
+def _triangle_mesh(vertices):
+    if len(vertices) < 3 or len(vertices) % 3 or not np.isfinite(vertices).all():
+        raise ValueError("invalid collision STL triangles")
+    points, indices = np.unique(vertices, axis=0, return_inverse=True)
+    faces = np.ascontiguousarray(indices.reshape(-1, 3), dtype=np.int32)
     center = (points.min(axis=0) + points.max(axis=0)) * 0.5
     radius = float(np.linalg.norm(points - center, axis=1).max())
-    return fcl.Convex(points, len(hull.simplices), np.array(faces, dtype=np.int32)), center, radius
+    model = fcl.BVHModel()
+    model.beginModel(len(points), len(faces))
+    model.addSubModel(points, faces)
+    model.endModel()
+    return model, center, radius
 
 
 @dataclass
@@ -133,7 +130,7 @@ class ArmCollision:
                 center = np.zeros(3)
                 if kind == "mesh":
                     mesh = _stl(geometry.attrib["filename"]) * _vector(geometry.get("scale", "1 1 1"))
-                    obj, center, radius = _convex(mesh)
+                    obj, center, radius = _triangle_mesh(mesh)
                 elif kind == "box":
                     size = _vector(geometry.attrib["size"])
                     obj, radius = fcl.Box(*size), float(np.linalg.norm(size) / 2)
@@ -174,7 +171,8 @@ class ArmCollision:
                 self.pairs.append((i, j, common))
         if not self.pairs:
             raise ValueError("Panther collision model has no arm collision pairs")
-        self.request = fcl.DistanceRequest(enable_nearest_points=True)
+        self.request = fcl.DistanceRequest()
+        self.contact_request = fcl.CollisionRequest(num_max_contacts=1)
 
     @staticmethod
     def _arm(name):
@@ -264,6 +262,8 @@ class ArmCollision:
                 reach = sum(shifts)
                 if np.linalg.norm(a - b) > first.radius + second.radius + CLEARANCE + reach + RESOLUTION:
                     continue
+                if fcl.collide(a_obj, b_obj, self.contact_request, fcl.CollisionResult()):
+                    return first.link, second.link
                 distance = fcl.distance(a_obj, b_obj, self.request, fcl.DistanceResult())
                 if not math.isfinite(distance):
                     raise RuntimeError("FCL returned an invalid arm clearance")
