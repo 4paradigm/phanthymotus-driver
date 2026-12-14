@@ -8,6 +8,7 @@ import threading
 import time
 
 from basic_server import BasicServerClient
+from hard_estop import HardEstopStatus
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -40,6 +41,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self.hard_estop = HardEstopStatus()
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -91,7 +93,9 @@ class M20Nodes:
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
-            if key.startswith("lidar"):
+            if key == "hard_estop":
+                value = self.hard_estop.update(getattr(msg, "value", None))
+            elif key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
@@ -314,6 +318,7 @@ class M20Nodes:
 
     def snapshot(self):
         with self.lock: values = dict(self.values)
+        values["hard_estop"] = self.hard_estop.snapshot()
         values["basic_server"] = self.native.snapshot()
         return values
 
@@ -345,6 +350,16 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "hard_estop" and name in self.nodes.streams:
+            if action == "stop":
+                return {"state": "idle", "shared_sampling": True}
+            if action not in ("info", "start", "hard_estop"):
+                return None
+            stream = self.nodes.streams[name]
+            sample = self.nodes.hard_estop.snapshot()
+            return {"state": "ready" if sample["sample_status"] == "fresh" else "waiting",
+                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "robot_topic": stream["robot_topic"], "shared_sampling": True, **sample}
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]

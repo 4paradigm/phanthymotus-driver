@@ -32,6 +32,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 硬急停状态（hard_estop）
+
+复用唯一 /HES_STATUS StdMsgInt32 订阅，保留 value 原始码、接收时间、样本年龄及 waiting/fresh/invalid/stale。3 秒仅为样本新鲜度窗口，原厂可能按事件上报；无新样本不等于解除急停。枚举未验真，estop_engaged 始终为 null，meaning_verified/safety_verified 为 false；不执行复位、解除、控制或替代硬件联锁。info 是查询新鲜度的权威入口，Canvas 最后一帧可能保留。停卡不停止底层共享监听。现场安全许可后验证触发和解除两种反馈与发布行为，再确定语义和安全门禁。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
