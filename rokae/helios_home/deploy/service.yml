@@ -16,7 +16,12 @@ rokae-helios-home:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/vendor/vmr-runtime:/opt/vmr-runtime:ro
     - /opt/phanthy-motus/data/helios_home:/var/lib/helios-home
-    - /opt/phanthy-motus/data/certs/cert.pem:/run/helios-core-ca/cert.pem:ro
+    - type: bind
+      source: /opt/phanthy-motus/data/certs/cert.pem
+      target: /run/helios-core-ca/cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
     - PYTHONPATH=/driver
     - PYTHONDONTWRITEBYTECODE=1
