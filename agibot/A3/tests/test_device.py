@@ -656,12 +656,13 @@ class ToolInventoryTests(unittest.TestCase):
         before the recording tap stamps it, so the mic gets its own serial group."""
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
         node = nodes.media_robot or nodes.robot
         group = node.callback_groups.get("/audiohal/audio/capture")
-        if not nodes.audio_topics:
-            self.skipTest("audio_msgs not importable in this environment")
         self.assertIsNotNone(group)
         self.assertIs(group, nodes._audio_callback_group)
         self.assertIsNot(group, nodes._media_callback_group)
@@ -1212,6 +1213,16 @@ class AudioTapTests(unittest.TestCase):
         frame = b"\x00\x01" * 16
         self.nodes._queue_audio_payload(Publisher(), "mic", frame, 987654321)
         self.assertEqual(tap.get_nowait(), (987654321, frame))
+        self.nodes.unregister_audio_tap(tap)
+
+    def test_switch_drops_partial_frames_and_preserves_recording(self):
+        tap = self.nodes.register_audio_tap()
+        self.nodes._audio_threads.update(mic=object(), ext_mic=object())
+        for stamp, key in enumerate(("mic", "ext_mic", "mic"), 1):
+            frame = bytes([stamp]) * 256
+            self.nodes._queue_audio_payload(object(), key, frame, stamp)
+            self.assertEqual(tap.get_nowait(), (stamp, frame))
+            self.assertEqual(self.nodes._audio_buffers[key], frame)
         self.nodes.unregister_audio_tap(tap)
 
     def test_capture_stamp_reads_audio_capture_stamps(self):
@@ -4728,6 +4739,29 @@ class MirrorStreamTests(unittest.TestCase):
                 self.assertEqual(result["state"], "unavailable",
                                  f"{name}.{action} must be explicit in degraded mode")
                 self.assertIn("a3_aimdk", result["reason"])
+
+    def test_hal_mic_switch_routes_each_frame_once_without_reference_audio(self):
+        audio_msgs = types.SimpleNamespace(AudioCapture=FakeMsg, AudioPlayback=FakeMsg,
+                                          AudioChunk=FakeMsg)
+        with patch.dict(sys.modules, {"audio_msgs.msg": audio_msgs}):
+            plugins, _ = build_bundle_plugins(self.config)
+        nodes = find_plugin(plugins, "mic").nodes
+        subscriptions = (nodes.media_robot or nodes.robot).subscriptions
+        capture, = [cb for topic, cb in subscriptions if topic == "/audiohal/audio/capture"]
+        self.assertNotIn("/agent/audio/data/external", dict(subscriptions))
+        with patch.object(nodes, "_queue_audio_payload") as enqueue:
+            for key, channels, refs in (("mic", 8, 2), ("ext_mic", 1, 1), ("ext_mic", 0, 1), ("mic", 8, 2)):
+                samples = [700] * (channels or 1) + [-32000] * refs
+                payload = struct.pack(f"<{len(samples)}h", *samples) * 128
+                msg = types.SimpleNamespace(
+                    mic_channels=channels, ref_channels=refs,
+                    info=types.SimpleNamespace(channels=len(samples), sample_rate=16000),
+                    data=types.SimpleNamespace(data=payload))
+                capture(msg)
+                self.assertEqual(nodes._audio_publishers[key].topic_name, f"/test_ns/{key}/audio")
+                enqueue.assert_called_once_with(nodes._audio_publishers[key], key,
+                                                struct.pack("<h", 700) * 128, None)
+                enqueue.reset_mock()
 
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))

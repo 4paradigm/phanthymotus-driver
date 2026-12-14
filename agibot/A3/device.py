@@ -693,6 +693,7 @@ class A3Nodes:
         self._AudioPlayback = AudioPlayback
         self._AudioChunk = AudioChunk
         self._UInt8MultiArray = UInt8MultiArray
+        self._active_audio_key = None
         self._audio_buffers = {"mic": bytearray(), "ext_mic": bytearray()}
         self._audio_lock = threading.Lock()
         self._audio_received = {"mic": 0, "ext_mic": 0}
@@ -1058,27 +1059,19 @@ class A3Nodes:
         self._audio_publishers = {}
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
-            # This A3 firmware has no writer on /agent/process_audio_output;
-            # its live capture endpoint is /audiohal/audio/capture.  Keep the
-            # external card on its own route rather than duplicating internal
-            # microphone audio into it.
-            for key, topic in (("mic", "/audiohal/audio/capture"),
-                               ("ext_mic", "/agent/audio/data/external")):
+            # HAL switches the physical input on one capture topic.
+            topic = "/audiohal/audio/capture"
+            for key in ("mic", "ext_mic"):
                 core_topic = _core_topic(namespace, f"{key}/audio")
-                pub = self.core.create_publisher(AudioChunk, core_topic, 5)
-                self._audio_publishers[key] = pub
-                try:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._audio_callback_group)
-                except TypeError:
-                    (self.media_robot or self.robot).create_subscription(
-                        AudioCapture, topic,
-                        lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos)
+                self._audio_publishers[key] = self.core.create_publisher(AudioChunk, core_topic, 5)
                 self.audio_topics[key] = {"robot_topic": topic, "topic": core_topic,
                                           "format": "audio/pcm-16k"}
-
+            node = self.media_robot or self.robot
+            try:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos,
+                                         callback_group=self._audio_callback_group)
+            except TypeError:
+                node.create_subscription(AudioCapture, topic, self._publish_audio, audio_qos)
 
         # -- command publishers (robot domain) --
         self.wrapper_available = self._probe_wrapper_type() is not None
@@ -1260,8 +1253,16 @@ class A3Nodes:
             payload = struct.pack("<%dh" % len(resampled), *resampled)
         return payload
 
-    def _publish_audio(self, publisher, key, msg):
-        """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
+    def _publish_audio(self, msg):
+        # HDU hal_audio.yaml: inter_mic has 8 mics + 2 references,
+        # outer_mic has 1 mic + 1 reference. Route each frame independently
+        # so an interaction.mic_external switch needs no driver restart.
+        mics = getattr(msg, "mic_channels", 0)
+        refs = getattr(msg, "ref_channels", 0)
+        if not mics and refs:
+            mics = getattr(getattr(msg, "info", None), "channels", 0) - refs
+        key = "ext_mic" if (mics, refs) == (1, 1) else "mic"
+        publisher = self._audio_publishers[key]
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
         self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
@@ -1307,14 +1308,15 @@ class A3Nodes:
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
-        if key == "mic":
-            # Recording needs every sample, so tap the raw capture payload
-            # before the bounded buffer below drops old audio for live ASR.
-            # Prefer the HAL capture stamp so the tap shares the camera clock;
-            # only fall back to the wall clock when the message carries none.
-            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
+        # Recording follows the selected HAL input. Tap before the bounded
+        # ASR queue drops samples and keep the camera-aligned capture stamp.
+        self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
-            buffer = self._audio_buffers.setdefault(key, bytearray())
+            if self._active_audio_key != key:
+                # Never join a partial frame to a later capture session.
+                self._audio_buffers[key].clear()
+                self._active_audio_key = key
+            buffer = self._audio_buffers[key]
             buffer.extend(payload)
             # Bound latency to roughly 128 ms; old audio is less useful than
             # dropping it when the consumer is behind.
@@ -4998,7 +5000,8 @@ class MicPlugin:
             return tool(self.key, "sensor", "A3 音频输入不可用（容器缺少 audio_msgs.msg.AudioCapture）",
                         {"type": "object", "properties": {}},
                         topic_out=[{"topic": topic, "format": "audio/pcm-16k"}])
-        return tool(self.key, "sensor", "A3 音频输入流（AudioCapture，16 kHz PCM）",
+        source = "外置麦克风" if self.key == "ext_mic" else "内置麦克风"
+        return tool(self.key, "sensor", f"A3 {source}（HDU 选中该拾音源时输出 16 kHz PCM）",
                     {"type": "object", "properties": {}},
                     topic_out=[{"topic": stream["topic"], "format": "audio/pcm-16k"}])
 

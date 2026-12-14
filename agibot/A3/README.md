@@ -1,5 +1,13 @@
 # A3 Ultra sensor notes
 
+The HDU publishes one selected input on `/audiohal/audio/capture`.
+Use `interaction.mic_external` for the USB receiver and connect ASR to
+`/agibot_a3/ext_mic/audio`. Use `interaction.mic_internal` for the built-in
+array and `/agibot_a3/mic/audio`. Check the selection with `interaction.mic_get`.
+Only the selected card receives frames. On this firmware the USB capture
+has one microphone and one reference channel, while the array has eight
+microphones and two references. Both outputs exclude the reference audio.
+
 The two wrist D405 camera topics are advertised by the robot's
 `hal_depth_camera_node`, but on the inspected A3 Ultra they have no image
 samples (four-second best-effort probes returned none). The driver therefore
