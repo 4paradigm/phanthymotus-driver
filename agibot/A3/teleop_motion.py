@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event, Lock, Thread, current_thread
 
+from common.teleop_contract import MAX_INPUT_AGE_NS
 from teleop_trajectory import Capture, exceeds_excursion
 
 COMMAND_PERIOD_S = 0.01
@@ -15,7 +17,10 @@ COMMAND_PERIOD_NS = 10_000_000
 # AimDK 7.1.5 约束相邻指令间隔。手柄目标可以跨多个发令周期求解。
 COMMAND_GAP_NS = 30_000_000
 TARGET_AGE_NS = 50_000_000
-INPUT_AGE_NS = 150_000_000
+INPUT_AGE_NS = MAX_INPUT_AGE_NS  # 与 G1 和 PICO 共用接收时效，不延长可移动目标的寿命。
+# 只识别约 10 Hz 及以上的稳定慢采样。速率突变或传输积压仍须等待连续输入。
+MAX_SAMPLE_GAP_NS = 110_000_000
+SAMPLE_JITTER_NS = 10_000_000
 GUARD_AGE_NS = 250_000_000
 MAX_JOINT_RATE = 0.45  # rad/s，首次实机验证使用的速度上限。
 MAX_FOLLOWING_ERROR = 0.15  # rad
@@ -99,6 +104,7 @@ class ArmFollower:
         self._revision = 0
         self._epoch = None
         self._frame = None
+        self._recent_samples = deque(maxlen=4)
         self._waiting_next_frame = False
         self._confirmed = False
         self._confirm_from = None
@@ -206,6 +212,7 @@ class ArmFollower:
         self._gripping = False
         self._grip_at = None
         self._waiting_next_frame = False
+        self._recent_samples.clear()
         if not self._stop.is_set():
             self._output_wake.clear()
         self._released = False
@@ -226,6 +233,30 @@ class ArmFollower:
             self._frame = None
             self._inhibit("invalid_input")
 
+    def _sample_timing(self, frame):
+        """辨认稳定慢采样和相对积压。头显时钟不参与 ADU 的绝对时限判定。"""
+        samples = self._recent_samples
+        source = frame.get("source_monotonic_ns")
+        if source is None:
+            samples.clear()
+            return False, 0
+        sequence, received = frame["sequence"], frame["received_monotonic_ns"]
+        if samples and source <= samples[-1][1]:
+            samples.clear()
+        samples.append((sequence, source, received))
+        # 快速补发的两帧间隔可能很小，用窗口内相对最快一帧的耗时增量辨认积压。
+        excess = received - source - min(arrival - sampled for _, sampled, arrival in samples)
+        if len(samples) < 3 or sequence != samples[-2][0] + 1:
+            return False, excess
+        # 与前两个间隔之一相符即可，一次抖动后不必重新等待整个窗口。
+        period = source - samples[-2][1]
+        if not TARGET_AGE_NS < period <= MAX_SAMPLE_GAP_NS:
+            return False, excess
+        matches = any(samples[i][0] == samples[i-1][0] + 1
+                      and abs(period - (samples[i][1] - samples[i-1][1])) <= SAMPLE_JITTER_NS
+                      for i in range(1, len(samples) - 1))
+        return matches, excess
+
     def observe(self, frame):
         with self._lock:
             if self._stop.is_set():
@@ -235,9 +266,11 @@ class ArmFollower:
             now = self._clock()
             previous_stamp = self._frame["received_monotonic_ns"] if self._frame is not None else None
             if epoch != self._epoch:
+                if self._epoch is not None:
+                    self._input_needs_release = True
                 self._inhibit("waiting_baseline_confirmation")
                 self._epoch = epoch
-            elif previous_stamp is not None and now - previous_stamp >= INPUT_AGE_NS:
+            elif previous_stamp is not None and now - previous_stamp > INPUT_AGE_NS:
                 # 即使状态线程没观察到断流，恢复帧也不能延续之前的确认或握把状态。
                 self._inhibit("input_timeout")
             self._frame = frame
@@ -249,7 +282,7 @@ class ArmFollower:
             if self._buttons_match(frame, "y", "b"):
                 self._inhibit("operator_finished")
                 return
-            if not 0 <= now - stamp < INPUT_AGE_NS:
+            if not 0 <= now - stamp <= INPUT_AGE_NS:
                 self._inhibit("input_timeout")
                 return
             # 通道被占用时，不能提前积累基准确认时间，也不能保留上次接通资格。
@@ -259,13 +292,14 @@ class ArmFollower:
                 return
             # 积压的握把或确认按键不能建立新基准。跟随中遇到收包间断时，先处理
             # 松手、结束等事件，恢复的第一帧不驱动位移，等后续连续输入再求解。
-            delayed = now - stamp > TARGET_AGE_NS
+            steady, excess = self._sample_timing(frame)
+            delayed = now - stamp + excess > TARGET_AGE_NS
             grip_released = any(hand["grip"] <= GRIP_RELEASE for hand in controllers)
             if delayed and (not self._gripping or grip_released):
                 self._inhibit("input_delayed")
                 return
-            self._waiting_next_frame = self._gripping and (
-                delayed or (previous_stamp is not None and stamp - previous_stamp > TARGET_AGE_NS))
+            gap = previous_stamp is not None and stamp - previous_stamp > TARGET_AGE_NS
+            self._waiting_next_frame = self._gripping and (delayed or (gap and not steady))
             if self._require_release or self._input_needs_release:
                 if not released or not self._buttons_match(frame, "x", "a", pressed=False):
                     self._reason = ("release_controls_after_interlock" if self._require_release
@@ -404,7 +438,7 @@ class ArmFollower:
         guard_error = self._guard_error(now)
         if guard_error:
             return guard_error
-        if self._frame is None or not 0 <= now - self._frame["received_monotonic_ns"] < INPUT_AGE_NS:
+        if self._frame is None or not 0 <= now - self._frame["received_monotonic_ns"] <= INPUT_AGE_NS:
             return "input_timeout"
         if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
             return "command_deadline_missed"
@@ -594,7 +628,7 @@ class ArmFollower:
             age = now - frame["received_monotonic_ns"]
             self._last_target_age_ms = round(age / 1e6, 3)
             previous_at = self._grip_at if self._solution is None else self._solution.received_at
-            if age >= INPUT_AGE_NS or now - previous_at >= INPUT_AGE_NS:
+            if age > INPUT_AGE_NS or now - previous_at > INPUT_AGE_NS:
                 self._inhibit("solved_input_expired")
                 return
             if age > TARGET_AGE_NS:
@@ -620,10 +654,10 @@ class ArmFollower:
                 return
             solution = self._solution
             if solution is None:
-                if now - self._grip_at >= INPUT_AGE_NS:
+                if now - self._grip_at > INPUT_AGE_NS:
                     self._inhibit("solved_input_expired")
                 return
-            if now - solution.received_at >= INPUT_AGE_NS:
+            if now - solution.received_at > INPUT_AGE_NS:
                 self._inhibit("solved_input_expired")
                 return
             revision = self._revision
@@ -678,7 +712,7 @@ class ArmFollower:
                 if reason:
                     return reason
                 age = now - solution.received_at
-                if age >= INPUT_AGE_NS or (not holding and age > TARGET_AGE_NS):
+                if age > INPUT_AGE_NS or (not holding and age > TARGET_AGE_NS):
                     return "solved_input_expired"
                 return None
 

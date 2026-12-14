@@ -139,7 +139,7 @@ class TeleopControlTest(unittest.TestCase):
         blocked = self.feedback()
         self.assertEqual((blocked["state"], blocked["reason"]), ("fault", "estop_feedback_stale"))
         self.assertEqual(self.dispatch("info")["estop_feedback"]["age_ms"], 501)
-        self.now += INPUT_AGE_NS
+        self.now += INPUT_AGE_NS + 1
         self.feedback_sent.clear()
         self.assertFalse(self.feedback()["available"])
 
@@ -155,7 +155,7 @@ class TeleopControlTest(unittest.TestCase):
         feedback = self.feedback()
         self.assertEqual((feedback["state"], feedback["reason"]), ("hold", reason))
         self.assertFalse(feedback["execution"]["output_active"])
-        self.now += INPUT_AGE_NS
+        self.now += INPUT_AGE_NS + 1
         status = self.dispatch("info")
         self.assertEqual(status["reason"], "input_timeout")
         self.assertEqual(status["motion"]["robot_interlock"], reason)
@@ -242,17 +242,17 @@ class TeleopControlTest(unittest.TestCase):
     def test_input_timing_preserves_delivery_and_gap_across_recovery(self):
         self.connect()
         self.send()
-        self.now += 159_999_999
+        self.now += 319_999_999
         self.assertEqual(self.dispatch("info")["reason"], "input_timeout")
         status = self.send(received_monotonic_ns=self.now + 1 - 40_000_000, source_monotonic_ns=10_000_001)
         self.assertEqual(status["reason"], "waiting_baseline_confirmation")
         timing = status["input"]
         self.assertEqual(timing["age_ms"], 40.)
         self.assertEqual(timing["delivery_ms"], 40.)
-        self.assertEqual(timing["gap_ms"], 120.)
+        self.assertEqual(timing["gap_ms"], 280.)
         self.assertEqual(timing["last_timeout"], {"previous_sequence": 1, "sequence": 2,
-                                                  "gap_ms": 120., "delivery_ms": 40.,
-                                                  "sample_gap_ms": 10., "delay_change_ms": 110.})
+                                                  "gap_ms": 280., "delivery_ms": 40.,
+                                                  "sample_gap_ms": 10., "delay_change_ms": 270.})
         self.assertEqual(self.send(source_monotonic_ns=20_000_001)["input"]["last_timeout"], timing["last_timeout"])
         self.dispatch("stop")
         self.assertIsNone(self.connect()["input"]["last_timeout"])
@@ -264,6 +264,8 @@ class TeleopControlTest(unittest.TestCase):
         self.now += 89_999_999
         data = self.send(sequence=4, source_monotonic_ns=source + 30_000_000)["input"]
         self.assertEqual(data["skipped_sequences"], 2)
+        self.assertEqual(data["source_hz"], 100.)
+        self.assertEqual(data["accepted_hz"], 11.11)
         self.assertEqual(data["sample_gap_ms"], 30.)
         self.assertEqual(data["gap_ms"], 90.)
         self.assertEqual(data["delay_change_ms"], 60.)
@@ -275,6 +277,8 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.send(sequence=3)["reason"], "input_out_of_order")
         data = self.send(connection_epoch=2, sequence=0, source_monotonic_ns=1)["input"]
         self.assertIsNone(data["delay_change_ms"])
+        self.assertIsNone(data["source_hz"])
+        self.assertIsNone(data["accepted_hz"])
         self.assertEqual(data["skipped_sequences"], 0)
         self.assertEqual(data["peak_delay_increase_ms"], 0.)
 
@@ -283,14 +287,29 @@ class TeleopControlTest(unittest.TestCase):
         self.send(source_monotonic_ns=1)
         self.now += 169_999_999
         data = self.send(source_monotonic_ns=170_000_001)["input"]
-        self.assertEqual(data["last_timeout"]["sample_gap_ms"], 170.)
-        self.assertEqual(data["last_timeout"]["delay_change_ms"], 0.)
+        self.assertIsNone(data["last_timeout"])
+        self.assertEqual(data["sample_gap_ms"], 170.)
+        self.assertEqual(data["delay_change_ms"], 0.)
+        self.assertEqual(data["source_hz"], 5.88)
+        self.assertEqual(data["accepted_hz"], 5.88)
 
-    def test_exact_timeout_is_rejected_and_cannot_be_reported_as_ready(self):
+    def test_g1_input_window_is_inclusive_through_300_ms(self):
         self.connect()
         self.send()
-        self.now += INPUT_AGE_NS
+        self.assertEqual(INPUT_AGE_NS, 300_000_000)
+        self.now += 300_000_000
+        self.assertEqual(self.dispatch("info")["reason"], "waiting_baseline_confirmation")
+        self.assertTrue(self.plugin.teaching_status()[3])
+        self.feedback_sent.clear()
+        self.assertTrue(self.feedback()["available"])
+        self.now += 1
+        self.assertEqual(self.dispatch("info")["reason"], "input_timeout")
+        self.assertFalse(self.plugin.teaching_status()[3])
+        self.feedback_sent.clear()
+        self.assertFalse(self.feedback()["available"])
         result = self.send(received_monotonic_ns=self.now + 1 - INPUT_AGE_NS)
+        self.assertEqual(result["input"]["age_ms"], 300.)
+        result = self.send(received_monotonic_ns=self.now - INPUT_AGE_NS)
         self.assertEqual(result["reason"], "input_stale")
         self.motion.invalidate_input.assert_called_once()
         self.feedback_sent.clear()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import deque
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import uuid4
@@ -52,6 +53,7 @@ class _InputSession:
         self.delay_change_ms = None
         self.peak_delay_increase_ms = 0.
         self.skipped_sequences = 0
+        self._rate_window = deque(maxlen=33)
         self.last_timeout = None
 
     def admit(self, frame, now_ns):
@@ -61,7 +63,7 @@ class _InputSession:
         received_at = frame["received_monotonic_ns"]
         sampled_at = frame["source_monotonic_ns"]
         # 校验和等待状态锁的耗时也计入年龄，使用 PICO Driver 的原始接收时刻。
-        if not 0 <= now_ns - received_at < INPUT_AGE_NS:
+        if not 0 <= now_ns - received_at <= INPUT_AGE_NS:
             raise ValueError("input_stale")
         if self.source is not None and source != self.source:
             raise ValueError("input_source_changed")
@@ -82,22 +84,37 @@ class _InputSession:
                 self.sample_gap_ms = round(sample_gap / 1e6, 3)
                 self.delay_change_ms = round((gap - sample_gap) / 1e6, 3)
                 self.peak_delay_increase_ms = max(self.peak_delay_increase_ms, self.delay_change_ms)
+            else:
+                self._rate_window.clear()
             # 设备端也会合并待发姿态，跳号不能直接解释成网络丢包。
             self.skipped_sequences += sequence - self.sequence - 1
-            if now_ns - self.received_at >= INPUT_AGE_NS:
+            if now_ns - self.received_at > INPUT_AGE_NS:
+                self._rate_window.clear()
                 self.last_timeout = {"previous_sequence": self.sequence, "sequence": sequence,
                                      "gap_ms": self.gap_ms, "delivery_ms": self.delivery_ms,
                                      "sample_gap_ms": self.sample_gap_ms, "delay_change_ms": self.delay_change_ms}
         else:
+            self._rate_window.clear()
             self.peak_delay_increase_ms = 0.
             self.skipped_sequences = 0
             self.last_timeout = None
+        self._rate_window.append((sequence, sampled_at, received_at))
         self.sampled_at = sampled_at
         self.source, self.epoch, self.sequence, self.received_at = source, epoch, sequence, received_at
         self.tracked = all(frame[key]["tracked"] for key in ("head_reference", "left", "right"))
 
     def timing(self, now_ns):
+        intervals = len(self._rate_window) - 1
+        source_hz = accepted_hz = None
+        if intervals > 0 and 0 <= now_ns - self.received_at <= INPUT_AGE_NS:
+            sequence, sampled, received = self._rate_window[0]
+            # 源帧率按序号增量估算，卡片接收率按实际接纳帧数计算，避免将跳号误诊为降频。
+            source_hz = round((self.sequence - sequence) * 1e9 / (self.sampled_at - sampled), 2)
+            if self.received_at > received:
+                accepted_hz = round(intervals * 1e9 / (self.received_at - received), 2)
         return {
+            "max_age_ms": INPUT_AGE_NS // 1_000_000,
+            "source_hz": source_hz, "accepted_hz": accepted_hz,
             "sequence": self.sequence if self.received_at is not None else None,
             "age_ms": round((now_ns - self.received_at) / 1e6, 3) if self.received_at is not None else None,
             "delivery_ms": self.delivery_ms, "gap_ms": self.gap_ms, "tracked": self.tracked,
@@ -147,11 +164,11 @@ class TeleopControlPlugin:
             "start": (["input_topic"], "启动 PICO 遥操会话"),
             "stop": ([], "停止遥操或轨迹复现并释放双臂控制"),
             "info": ([], "查看遥操、录制与复现状态"),
-            "record_start": ([], "开始录制当前遥操会话成功下发的双臂轨迹"),
-            "record_stop": ([], "结束录制并保存轨迹"),
+            "record_start": ([], "录制当前遥操会话成功下发的双臂轨迹，不接通双臂"),
+            "record_stop": ([], "结束录制并保存轨迹，实时遥操仍保持开启"),
             "recordings": ([], "列出已保存的轨迹文件"),
-            "inspect": (["filename"], "查看轨迹的时长和起始关节角"),
-            "play": (["filename"], "执行选定轨迹的双臂复现"),
+            "inspect": (["filename"], "只读校验轨迹并查看帧数、时长和起始关节角"),
+            "play": (["filename"], "停止实时遥操后使用。实际驱动双臂回放，不需要握把确认"),
         }, {"input_topic": {"type": "string"},
             "filename": {"type": "string", "description": "录制列表返回的文件名"}})
         for action in ("inspect", "play"):
@@ -387,7 +404,7 @@ class TeleopControlPlugin:
             if len(data.encode("utf-8")) > MAX_WIRE_BYTES:
                 raise ValueError("message_too_large")
             frame = validate_input(json.loads(data), clock_id=session.clock_id, now_ns=self._clock_ns(),
-                                   max_age_ns=INPUT_AGE_NS - 1)
+                                   max_age_ns=INPUT_AGE_NS)
             error = None
         except (ValueError, OverflowError, RecursionError) as exc:
             error = str(exc) if type(exc) is ValueError else "invalid_input"
@@ -425,7 +442,7 @@ class TeleopControlPlugin:
             reason = self._input_error
         elif received_at is None:
             reason = "waiting_input"
-        elif not 0 <= now - received_at < INPUT_AGE_NS:
+        elif not 0 <= now - received_at <= INPUT_AGE_NS:
             reason = "input_timeout"
         else:
             # 输入有效时先展示互锁，防止头显在通道尚不可用时提示 X+A 或握把接通。
@@ -444,7 +461,7 @@ class TeleopControlPlugin:
             status = self._status_locked()
             session = self._session
             input_fresh = (session is not None and session.tracked and self._input_error is None
-                           and 0 <= self._clock_ns() - session.received_at < INPUT_AGE_NS)
+                           and 0 <= self._clock_ns() - session.received_at <= INPUT_AGE_NS)
             return status, self._generation, session is not None, input_fresh, self._last_action
 
     def _publish(self, state):
@@ -456,7 +473,7 @@ class TeleopControlPlugin:
         """由同一入站会话生成头显只读反馈，画布状态格式保持兼容。"""
         now = self._clock_ns()
         available = (status["state"] != "idle" and session.tracked and self._input_error is None
-                     and 0 <= now - session.received_at < INPUT_AGE_NS)
+                     and 0 <= now - session.received_at <= INPUT_AGE_NS)
         reason = status["reason"]
         active = status["motion"]["active"]
         estop = status.get("estop_feedback", {}).get("state")

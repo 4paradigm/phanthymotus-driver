@@ -80,7 +80,8 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.update_guard()
 
     def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
-              finish=False, period_ns=10_000_000, solve=True, missing_button=None, delivery_ns=0):
+              finish=False, period_ns=10_000_000, solve=True, missing_button=None, delivery_ns=0,
+              source_ns=None):
         self.now += period_ns
         self.sequence += 1
         frame = {
@@ -92,6 +93,8 @@ class ArmFollowerTest(unittest.TestCase):
             "right": {"tracked": True, "grip": right, "position": [0., 0., 0.],
                       "orientation_xyzw": IDENTITY},
         }
+        if source_ns is not None:
+            frame["source_monotonic_ns"] = source_ns
         for side, ok, end in (("left", "x", "y"), ("right", "a", "b")):
             frame[side]["controls"] = {"buttons": {
                 ok: {"available": True, "pressed": confirm},
@@ -149,7 +152,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
         self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], 31.)
         self.engage()
-        self.now += 160_000_000
+        self.now += 300_000_001
         self.follower.update_guard()
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
@@ -296,7 +299,8 @@ class ArmFollowerTest(unittest.TestCase):
 
     def test_fresh_controller_frames_cannot_keep_an_expired_solution_active(self):
         self.engage()
-        for _ in range(15):
+        for _ in range(31):
+            self.follower.update_guard()
             self.frame(1., 1., offset=.1, solve=False)
         self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
         self.assertFalse(self.follower.status()["active"])
@@ -330,12 +334,13 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(1., 1., offset=.1)
         moved = self.robot.messages[-1]
         self.assertGreater(moved["left_0"], 0.)
-        for _ in range(14):
+        for _ in range(30):
             self.now += 10_000_000
+            self.follower.update_guard()
             self.follower.tick()
             self.assertEqual(self.robot.messages[-1], moved)
         self.assertEqual(self.follower.status()["reason"], "holding_last_command")
-        self.now += 10_000_000
+        self.now += 1
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
         self.assertFalse(self.robot.claimed)
@@ -349,10 +354,105 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(self.follower.status()["reason"], "waiting_fresh_target")
         self.assertFalse(self.robot.claimed)
         # 首帧迟到后，即使手柄继续发帧也不能无限期等待首个有效解。
-        for _ in range(10):
+        for _ in range(25):
+            self.follower.update_guard()
             self.frame(1., 1., solve=False)
         self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
         self.assertFalse(self.robot.messages)
+
+    def slow_frame(self, *, sample_ms=97, gap_ms=97, grip=1., offset=.1, delivery_ms=0):
+        """模拟头显独立时钟和 ADU 定时发令，绝不补发手柄帧。"""
+        self.source_ns += round(sample_ms * 1e6)
+        period = round(gap_ms * 1e6)
+        self.follower.update_guard()
+        while period > 10_000_000:
+            self.now += 10_000_000
+            period -= 10_000_000
+            self.follower.tick()
+        self.frame(grip, 1., offset=offset, source_ns=self.source_ns, period_ns=period,
+                   delivery_ns=round(delivery_ms * 1e6))
+
+    def engage_slow(self):
+        self.source_ns = 8_100_000_000_000
+        for i in range(14):
+            self.follower.update_guard()
+            self.source_ns += 97_000_000
+            grip = 1. if i == 13 else 0.
+            self.frame(grip, grip, confirm=i < 12, period_ns=97_000_000, source_ns=self.source_ns)
+        self.assertTrue(self.robot.claimed)
+
+    def test_steady_low_rate_uses_fresh_targets_once_per_sequence(self):
+        self.engage_slow()
+        # 连续序号的头显采样和 ADU 收包间隔取自现场记录，位姿为模拟值。
+        for sample, gap in [(96.641, 92.534), (96.359, 102.890), (98.436, 96.876),
+                            (96.245, 101.438), (96.784, 92.945), (98.695, 98.033)]:
+            before = len(self.robot.messages)
+            held = self.robot.messages[-1]
+            self.slow_frame(sample_ms=sample, gap_ms=gap)
+            self.assertTrue(self.robot.claimed)
+            self.assertTrue(all(row == held for row in self.robot.messages[before:-1]))
+            self.assertGreater(self.robot.messages[-1]["left_0"], held["left_0"])
+        self.slow_frame(grip=0.)
+        self.assertFalse(self.robot.claimed)
+
+    def test_slow_link_still_holds_on_jumps_backlog_or_network_jitter(self):
+        for changes in ({"gap_ms": 157}, {"sample_ms": 12}, {"sample_ms": 0},
+                        {"sample_ms": 130, "gap_ms": 130}, {"delivery_ms": 55}, {"skip": True}):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.engage_slow()
+                held = self.robot.messages[-1]
+                if changes.get("skip"):
+                    self.sequence += 1
+                    self.slow_frame()
+                else:
+                    self.slow_frame(**changes)
+                self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+                self.assertEqual(self.robot.messages[-1], held)
+
+    def test_slow_link_recovers_after_isolated_jitter_without_losing_confirmation(self):
+        self.engage_slow()
+        self.slow_frame(gap_ms=157)
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.slow_frame(gap_ms=37)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_buffered_slow_frames_do_not_advance_when_they_arrive_in_a_burst(self):
+        self.engage_slow()
+        self.slow_frame(gap_ms=240)
+        self.slow_frame(gap_ms=10)
+        self.assertTrue(self.robot.claimed)
+        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+
+    def test_dropped_sample_blocks_only_the_first_returning_pose(self):
+        self.engage_slow()
+        self.sequence += 1
+        self.slow_frame(sample_ms=194, gap_ms=194)
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.slow_frame()
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_held_confirmation_cannot_carry_across_pico_reconnect(self):
+        self.engage()
+        for _ in range(12):
+            self.follower.update_guard()
+            self.frame(0., 0., confirm=True, period_ns=100_000_000, epoch=2)
+        self.assertEqual(self.follower.status()["reason"], "release_controls_after_input_loss")
+        self.frame(0., 0., epoch=2)
+        self.frame(1., 1., epoch=2)
+        self.assertFalse(self.robot.claimed)
+
+    def test_166ms_pause_holds_without_disarming_and_release_is_immediate(self):
+        self.engage()
+        for _ in range(16):
+            self.now += 10_000_000
+            self.follower.tick()
+        self.frame(1., 1., offset=.1, period_ns=6_000_000)
+        self.assertTrue(self.robot.claimed)
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+        self.frame(0., 1.)
+        self.assertFalse(self.robot.claimed)
 
     def test_network_gap_holds_first_returning_pose_then_uses_fresh_input(self):
         self.engage()
@@ -423,7 +523,8 @@ class ArmFollowerTest(unittest.TestCase):
 
     def test_recovery_requires_new_confirmation_even_with_held_buttons(self):
         self.engage()
-        self.now += 150_000_000
+        self.now += 300_000_001
+        self.follower.update_guard()
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
         for _ in range(12):
@@ -440,7 +541,10 @@ class ArmFollowerTest(unittest.TestCase):
 
     def test_recovery_between_ticks_does_not_keep_old_confirmation(self):
         self.engage()
-        self.frame(0., 0., period_ns=150_000_000)
+        self.follower.update_guard()
+        self.now += 200_000_000
+        self.follower.update_guard()
+        self.frame(0., 0., period_ns=100_000_001)
         self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
         self.frame(1., 1.)
         self.assertFalse(self.robot.claimed)
