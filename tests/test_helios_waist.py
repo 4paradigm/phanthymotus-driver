@@ -266,6 +266,44 @@ def test_metadata_ports_match_and_lifecycle_schema(waist):
     assert waist[0].get_tool()["inputSchema"]["x-resource"] == "waist"
 
 
+def test_registration_rejects_http_and_missing_ca(monkeypatch):
+    from rokae.helios_waist import registration
+    monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
+    with pytest.raises(RuntimeError, match="https"):
+        registration.start_registration(15752, {}, "rokae-helios-waist")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://localhost:15678")
+    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
+        registration.start_registration(15752, {}, "rokae-helios-waist")
+
+
+def test_close_cancels_heartbeat_before_release():
+    async def run():
+        session = controller.InexWaistSession()
+        session.owned = True
+        session.socket = SimpleNamespace(close=AsyncMock())
+        heartbeat_started = threading.Event()
+        release_order = []
+
+        async def heartbeat():
+            heartbeat_started.set()
+            await asyncio.sleep(10)
+
+        async def rpc(method, params, *, lease=True):
+            assert method == "session/release"
+            assert session.keepalive is None
+            release_order.append(method)
+            return {}
+
+        session.keepalive = asyncio.create_task(heartbeat())
+        await asyncio.to_thread(heartbeat_started.wait)
+        session.rpc = rpc
+        await session.close()
+        assert release_order == ["session/release"]
+        assert session.keepalive is None
+
+    asyncio.run(run())
+
+
 def test_worker_socket_ipc_is_independent_of_sdk_stdout(tmp_path, monkeypatch, capfd):
     sdk = tmp_path / "sdk"
     sdk.mkdir()

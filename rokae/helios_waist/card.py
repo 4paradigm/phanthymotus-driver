@@ -9,6 +9,7 @@ import os
 import ssl
 import threading
 import time
+import urllib.parse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -369,6 +370,9 @@ class WaistCard:
             print(f"[waist] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
             return
         url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        if urllib.parse.urlsplit(url).scheme != "https":
+            print(f"[waist] AGENT_CORE_URL must use https; {action_id} not reported", flush=True)
+            return
         context = ssl.create_default_context(cafile=ca)
         context.check_hostname = False
         payload = {"action_id": action_id, "status": status, "result": result,

@@ -5,12 +5,19 @@ import os
 import ssl
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 
 def start_registration(port, config, driver_id, ca_cert=None,
                        advertise_host="localhost"):
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise RuntimeError("AGENT_CORE_URL must use https for registration")
+    if not ca_cert:
+        raise RuntimeError(
+            "AGENT_CORE_CA_CERT is required for authenticated Core registration")
     payload = json.dumps({
         "id": driver_id,
         "name": config.get("name", driver_id),
@@ -18,13 +25,8 @@ def start_registration(port, config, driver_id, ca_cert=None,
         "transport": "http",
         "category": "driver",
     }).encode()
-    if ca_cert:
-        context = ssl.create_default_context(cafile=ca_cert)
-        context.check_hostname = False
-    else:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    context = ssl.create_default_context(cafile=ca_cert)
+    context.check_hostname = False
 
     def loop():
         announced = False

@@ -176,9 +176,14 @@ class InexWaistSession:
         return (await self._native_reply())["result"]
 
     async def close(self):
+        if self.keepalive is not None:
+            self.keepalive.cancel()
+            await asyncio.gather(self.keepalive, return_exceptions=True)
+            self.keepalive = None
         if self.owned and self.socket is not None:
             try:
-                await self.rpc("session/release", {}, lease=False)
+                async with self.lock:
+                    await self.rpc("session/release", {}, lease=False)
             except Exception:
                 pass
             self.owned = False
@@ -192,10 +197,6 @@ class InexWaistSession:
                 await self.native.wait()
             self.native = None
             self.native_reader = self.native_writer = None
-        if self.keepalive is not None:
-            self.keepalive.cancel()
-            await asyncio.gather(self.keepalive, return_exceptions=True)
-            self.keepalive = None
         if self.client is not None:
             if self.socket is not None:
                 try:
