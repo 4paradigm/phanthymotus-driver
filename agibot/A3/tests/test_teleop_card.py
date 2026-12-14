@@ -175,11 +175,15 @@ class CardTests(unittest.TestCase):
 
     def test_all_actions_declare_exact_parameter_sets(self):
         schema = self.card.get_tool()["inputSchema"]
-        self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
-        self.assertEqual(schema["x-action-params"], {
-            "info": {"params": []},
-            "start": {"params": ["input_topic", "instance_id", "mode", "motion_player_stopped"]},
-            "stop": {"params": []}, "prepare": {"params": []}})
+        actions = {
+            "info": [], "config": [], "start": ["input_topic"], "stop": [],
+            "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
+            "start_difference": ["filename"], "play": ["filename"], "action_status": ["action_id"],
+        }
+        self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
+        self.assertEqual(schema["x-action-params"], {name: {"params": args} for name, args in actions.items()})
+        self.assertEqual(schema["x-completion"]["actions"], ["play"])
+        self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
 
     def test_actuator_start_and_repeated_start_return_ready_then_stop_idle(self):
         self.assertEqual(self.card.info()["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
@@ -512,6 +516,7 @@ class LiveTeleopCardTests(unittest.TestCase):
             motion_player_probe=lambda: True,
             clock=lambda: self.input.now,
             background=False,
+            recordings_dir=Path(self.tmp.name) / "recordings",
             lock_path=str(Path(self.tmp.name) / "arm.lock"))
         self.card.clock_id = "boot"
 
@@ -544,10 +549,10 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(res["state"], "ready")
         self.assertEqual(res["mode"], "live")
         self.assertFalse(res["preview_only"])
-        self.assertTrue(self.bridges[0].live)
+        self.assertTrue(self.card.bridge.live)
 
     def _calibrate_and_grip(self, with_conditions=True):
-        bridge = self.bridges[0]
+        bridge = self.card.bridge
         buttons = {"left": ["x"], "right": ["a"]}
         for _ in range(11):
             if with_conditions:
@@ -568,6 +573,96 @@ class LiveTeleopCardTests(unittest.TestCase):
         bridge.events.append(self._feedback_event())
         bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=(1., 1.)))})
         self.card.step()
+
+    def _live_tick(self, grips=None):
+        self.input.now += 10_000_000
+        events = self.card.bridge.events
+        events.extend([self._estop_event(), self._feedback_event()])
+        if grips is not None:
+            events.append({"kind": "input", "data": json.dumps(self.input.frame(grips=grips))})
+        self.card.step()
+
+    def _capture_live_frames(self):
+        self._start_live()
+        recording = self.card.dispatch("record_start", {})["recording"]
+        self.assertTrue(recording["active"])
+        self.assertEqual(recording["frames"], 0)
+        self._calibrate_and_grip()
+        self.card.pipeline.future.result(timeout=2)
+        self._live_tick()  # Install the first target before the next 100 Hz write.
+        self._live_tick()
+        # A small feedback change must not replace the transmitted reference on disk.
+        self.positions[0] += .01
+        self._live_tick()
+        self.positions[0] -= .01
+        self.assertEqual(self.card.info()["recording"]["frames"], 2)
+        return {"filename": recording["filename"]}
+
+    def test_record_stop_saves_only_sent_arm_frames_and_keeps_live_control(self):
+        args = self._capture_live_frames()
+        saved = self.card.dispatch("record_stop", {})
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(saved["filename"], args["filename"])
+        self.assertIsNone(self.card.info()["recording"])
+        self.assertTrue(self.card.info()["output_active"])
+        self.assertEqual(self.card.dispatch("recordings", {})["recordings"], [args["filename"]])
+        inspected = self.card.dispatch("inspect", args)
+        self.assertEqual(inspected["joint_names"], list(JOINT_NAMES))
+        self.assertEqual([f["target_q"] for f in inspected["preview"]], [list(f[1]) for f in self.published])
+        self.assertEqual(self.card.dispatch("play", args)["error"], "stop_following_and_recording_before_replay")
+        self.positions[0] += .06
+        self._live_tick(grips=(0., 0.))
+        delta = self.card.dispatch("start_difference", args)
+        self.assertFalse(delta["ready"])
+        self.assertAlmostEqual(delta["joint_delta_rad"][0], .06)
+        self.assertEqual(self.card.dispatch("play", args)["error"], "replay_start_pose_mismatch")
+        self.assertEqual(len(self.published), 2)
+
+    def test_replay_ignores_pico_and_requires_a_new_baseline(self):
+        args = self._capture_live_frames()
+        self.card.dispatch("record_stop", {})
+        self._live_tick(grips=(0., 0.))
+        self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
+        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self._live_tick(grips=(1., 1.))
+        self.assertTrue(self.card.info()["output_active"])
+        self.assertTrue(self.card.dispatch("action_status", {})["active"])
+        self.assertEqual(self.card.dispatch("record_start", {})["error"], "replay_active")
+        self._live_tick()
+        self._live_tick()
+        info = self.card.info()
+        self.assertEqual(info["replay"]["reason"], "replay_completed")
+        self.assertEqual(self.card.dispatch("action_status", {}), info["replay"])
+        self.assertFalse(info["output_active"])
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertTrue(self.card.executor.bus.last_stop["confirmed"])
+        self.assertEqual(self.published[2:], self.published[:2])
+        self._live_tick(grips=(1., 1.))
+        self.assertFalse(self.card.pipeline.session.mapped)
+        self.assertIsNone(self.card.executor.lease)
+        self.assertEqual(len(self.published), 4)
+
+    def test_stop_saves_pending_recording_and_cancels_later_replay(self):
+        args = self._capture_live_frames()
+        stopped = self.card.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertTrue(stopped["last_recording"]["complete"])
+        self.assertEqual(stopped["last_recording"]["filename"], args["filename"])
+        self._start_live()
+        self.input.now += 1_000_000_000
+        self.card.bridge.events.extend([self._mode_event(), self._estop_event(), self._feedback_event()])
+        self.card.step()
+        self.assertEqual(self.card.dispatch("play", args)["state"], "running")
+        self._live_tick()
+        bus = self.card.executor.bus
+        self.assertTrue(bus.transmitted)
+        stopped = self.card.dispatch("stop", {})
+        self.assertEqual(stopped["replay"]["reason"], "stopped")
+        self.assertFalse(stopped["output_active"])
+        self.assertTrue(bus.last_stop["confirmed"])
+        self.assertIsNone(bus.owner)
+        self.card.step()
+        self.assertEqual(len(self.published), 3)
 
     def test_live_mode_requires_explicit_motion_player_stopped(self):
         res = self.card.dispatch("start", {

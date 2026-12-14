@@ -166,6 +166,8 @@ class PreviewBridge:
                 with self.lock:
                     if value.get("kind") == "ready":
                         self.ready.add(role)
+                    elif value.get("kind") == "startup_error":
+                        self.fault = value["reason"]
                     elif value.get("kind") == "feedback" and role in ("robot", "robot_live"):
                         self.sequence += 1
                         value.update(sequence=self.sequence)
@@ -236,12 +238,13 @@ class PreviewBridge:
                 self.stop_ack_cond.wait(remaining)
             return self.stop_acks.pop(seq)
 
-    def send_arm_reference(self, names, positions, velocities, efforts):
+    def send_arm_reference(self, names, positions, velocities, efforts, *, deadline_ns=None):
         if not self.live:
             raise ValueError("live_mode_required_for_arm_output")
         self.check()
         payload = json.dumps({
             "kind": "arm_command",
+            "deadline_ns": deadline_ns,
             "names": list(names),
             "positions": list(positions),
             "velocities": list(velocities),
@@ -250,6 +253,7 @@ class PreviewBridge:
         with self.arm_write_lock:
             if self.closed.is_set() or len(self.children) < 2 or self.children[1].poll() is not None:
                 raise ValueError("robot_live_bridge_unavailable")
+            _check_arm_deadline(deadline_ns)
             self.children[1].stdin.write(payload)
             self.children[1].stdin.flush()
 
@@ -309,8 +313,8 @@ def subscribe_pnc_raw_monitor(node, qos, emit, get_message=None):
     """Subscribe to raw PNC arm commands when official joint_msgs type support is available.
 
     Never infers vendor-specific PD fields; any raw packet emits external_command.
-    If the container lacks joint_msgs, logs a warning and returns None so live
-    mode remains operable alongside the standard arm_joint_command monitor.
+    If the container lacks joint_msgs, return None so the live bridge can
+    reject startup before creating a command publisher or starting its reader.
     """
     try:
         if get_message is None:
@@ -324,6 +328,11 @@ def subscribe_pnc_raw_monitor(node, qos, emit, get_message=None):
     except Exception as exc:
         print(f"[warn] pnc_raw_monitor_unavailable: {exc}", file=sys.stderr, flush=True)
         return None
+
+
+def _check_arm_deadline(deadline_ns):
+    if type(deadline_ns) is not int or time.monotonic_ns() >= deadline_ns:
+        raise ValueError("arm_command_expired")
 
 
 def serve(role, protocol):
@@ -403,12 +412,23 @@ def serve(role, protocol):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
         if role == "robot_live":
+            pnc_sub = subscribe_pnc_raw_monitor(node, qos, emit)
+            if pnc_sub is None:
+                emit({"kind": "startup_error", "reason": "pnc_raw_monitor_unavailable"})
+                node.destroy_node()
+                rclpy.shutdown()
+                return
+            subscriptions.append(pnc_sub)
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
             live_writer = RosJointReferenceWriter(node, JointState)
             raw_publish = live_writer.publisher.publish
+            arm_deadline = None
             def stamped_publish(msg):
                 msg.header.frame_id = own_frame_id
+                if stop.is_set():
+                    raise ValueError("bridge_closed")
+                _check_arm_deadline(arm_deadline)
                 raw_publish(msg)
             live_writer.publisher.publish = stamped_publish
             def on_estop(msg):
@@ -425,9 +445,6 @@ def serve(role, protocol):
                           "frame_id": getattr(getattr(msg, "header", None), "frame_id", "")})
             subscriptions.append(node.create_subscription(JointState, "/motion/control/arm_joint_command",
                 on_arm_command, qos))
-            pnc_sub = subscribe_pnc_raw_monitor(node, qos, emit)
-            if pnc_sub is not None:
-                subscriptions.append(pnc_sub)
             def mode_poll():
                 while not stop.is_set():
                     started = time.monotonic_ns()
@@ -453,13 +470,19 @@ def serve(role, protocol):
                     stop.wait(4.)  # Stay below the 5s bus observation age cap.
             threading.Thread(target=mode_poll, daemon=True).start()
             def arm_reader():
+                nonlocal arm_deadline
+                failed = False
                 while not stop.is_set():
                     line = sys.stdin.readline(131073)
-                    if not line:
+                    if not line or stop.is_set():
                         return
                     try:
                         cmd = json.loads(line)
                         if cmd.get("kind") == "arm_command":
+                            if failed:
+                                continue  # A failed writer can only acknowledge a stop.
+                            arm_deadline = cmd.get("deadline_ns")
+                            _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                         elif cmd.get("kind") == "arm_stop":
                             # Stop writing and wait for a fresh post-stop arm_joint_state sample
@@ -485,8 +508,8 @@ def serve(role, protocol):
                                   "max_joint_velocity_rad_s": observed_vel,
                                   "reason": "measured_joints_settled" if settled else "joints_not_confirmed_settled"})
                     except Exception as exc:
+                        failed = True
                         emit({"kind": "fault", "reason": "arm_command_write_failed: "+str(exc)})
-                        return
             threading.Thread(target=arm_reader, daemon=True).start()
     emit({"kind": "ready"})
     next_publish = 0.

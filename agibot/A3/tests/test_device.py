@@ -155,13 +155,11 @@ class FakeExecutor:
     def spin(self):
         pass
 
-    def spin_once(self, timeout_sec=None):
-        raise SystemExit  # ends a spin thread quietly; callers fall back to inline
-
 
 class FakeROS2:
     def __init__(self):
-        self.ctx_robot = object()
+        # The default executor is inactive. SpinningExecutor supplies a live context.
+        self.ctx_robot = types.SimpleNamespace(ok=lambda: False)
         self.ctx_core = object()
         self.executor_robot = FakeExecutor(context=self.ctx_robot)
         self.executor_core = FakeExecutor(context=self.ctx_core)
@@ -296,6 +294,21 @@ class RecordingTransport:
     def calls_to(self, service, method):
         marker = f"/rpc/aimdk.protocol.{service}/{method}"
         return [(url, body) for url, body in self.calls if marker in url]
+
+
+@contextmanager
+def missing_ros_module(name):
+    # 只恢复目标模块，避免一并清掉构造插件时首次导入的 NumPy 等原生模块。
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = None
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 
 def build_bundle_plugins(config=None, transport=None, ros2=None):
@@ -585,11 +598,7 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
-        # Degraded startup path: the canvas still gets the complete card inventory;
-        # dispatch fails clearly later when a wrapper command is actually requested.
-        saved = {name: sys.modules.pop(name)
-                 for name in ("ros2_plugin_proto", "ros2_plugin_proto.msg") if name in sys.modules}
-        try:
+        with missing_ros_module("ros2_plugin_proto.msg"):
             config = json.loads(json.dumps(BASE_CONFIG))
             config["plugins"] = FULL_PLUGINS
             plugins, _ = build_bundle_plugins(config)
@@ -606,8 +615,6 @@ class ToolInventoryTests(unittest.TestCase):
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
                          "motion_play", "tts", "skill_play"):
                 self.assertIn(name, names)
-        finally:
-            sys.modules.update(saved)
 
     def test_camera_streams_follow_config(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -4322,6 +4329,24 @@ class RobotSubnetIpTests(unittest.TestCase):
         self.addCleanup(setattr, main.socket, "socket", original_socket)
         self.assertEqual(main._robot_subnet_ip(), "")
 
+    def test_occupied_driver_port_rejects_start_before_dds_or_registration(self):
+        import socket
+
+        # macOS can allow a wildcard bind alongside a loopback listener.
+        # Reserve the same wildcard address as the driver without listening.
+        with socket.socket() as reserved:
+            reserved.bind(("", 0))
+            port = reserved.getsockname()[1]
+            with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}), \
+                    patch.object(main, "_select_profile") as setup, \
+                    patch("common.vendor_runtime.run_driver") as run:
+                with self.assertRaisesRegex(RuntimeError, str(port)):
+                    main.main()
+                setup.assert_not_called()
+                run.assert_not_called()
+        with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}):
+            main._check_driver_port()
+
     def test_select_profile_writes_profile_and_sets_env(self):
         # Successful path: on a robot-subnet host the profile must actually be
         # written (to a directory the Dockerfile creates) and the env var set.
@@ -4661,7 +4686,8 @@ class MirrorStreamTests(unittest.TestCase):
     def test_mic_cards_remain_visible_without_audio_msgs(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
+        with missing_ros_module("audio_msgs.msg"):
+            plugins, _ = build_bundle_plugins(config)
         for name in ("mic", "ext_mic"):
             plugin = find_plugin(plugins, name)
             definition = plugin.get_tool()

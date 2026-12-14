@@ -229,12 +229,13 @@ class RobotReferenceBus:
     offline = False
 
     def __init__(self, *, publish, observe, stop_strategy, clock_id, lock_path,
-                 clock=time.monotonic_ns, max_observation_age_ns=200_000_000):
+                 clock=time.monotonic_ns, max_observation_age_ns=200_000_000, forward_deadline=False):
         if not all(callable(f) for f in (publish, observe, stop_strategy)):
             raise ValueError("real_output_callbacks_required")
         if not clock_id or type(max_observation_age_ns) is not int or not 0 < max_observation_age_ns <= 5_000_000_000:
             raise ValueError("invalid_control_observation_policy")
         self.publish, self.observe, self.stop_strategy = publish, observe, stop_strategy
+        self.forward_deadline = forward_deadline
         self.clock, self.clock_id = clock, clock_id
         self.max_age = max_observation_age_ns
         self.lease = ArmLease(lock_path)
@@ -280,7 +281,8 @@ class RobotReferenceBus:
             # A publisher may send before raising; mark possible activity first.
             self.transmitted = True
             try:
-                self.publish(JOINT_NAMES, q, (0.,)*14, (0.,)*14)
+                kwargs = {"deadline_ns": frame.deadline_ns} if self.forward_deadline else {}
+                self.publish(JOINT_NAMES, q, (0.,)*14, (0.,)*14, **kwargs)
             except Exception:
                 self.fault = "arm_write_result_unknown"
                 raise

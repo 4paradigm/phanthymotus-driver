@@ -37,7 +37,8 @@ class ImageTests(unittest.TestCase):
     def test_numeric_dependencies_are_explicitly_versioned(self):
         lines = [line for line in (A3/"requirements-teleop.txt").read_text().splitlines()
                  if line and not line.startswith("#")]
-        self.assertTrue(all("==" in line for line in lines))
+        self.assertTrue(all("==" in line and " --hash=sha256:" in line for line in lines))
+        lines = [line.split(" --hash=")[0] for line in lines]
         self.assertIn("numpy==2.2.6", lines)
         self.assertIn("pin==3.4.0", lines)
         self.assertFalse(any("casadi" in line for line in lines))

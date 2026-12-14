@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 from .teleop_trace import TimingTrace
+from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 
 from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 
@@ -15,7 +16,7 @@ from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 class TeleopPreviewCard:
     def __init__(self, *, pipeline_factory=None, bridge_factory=None, bus_factory=None,
                  motion_player_probe=None, default_mode=None,
-                 clock=time.monotonic_ns, background=True, lock_path=None):
+                 clock=time.monotonic_ns, background=True, lock_path=None, recordings_dir=None):
         self.clock = clock
         self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
             "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
@@ -51,24 +52,38 @@ class TeleopPreviewCard:
         self.trace = TimingTrace(clock=clock)
         self._previous_step_ns = None
         self.preparing = False
+        self.store = trajectory_store(recordings_dir or os.environ.get("A3_RECORDING_DIR", DEFAULT_RECORDING_DIR))
+        self.last_recording = None
+        self.replay = None
+        self.replay_epoch = None
 
     def get_tool(self):
-        return {"name": "teleop_control", "type": "actuator", "multiInstance": False,
-                "description": "A3 PICO 双臂遥操：支持 14 关节实时双臂控制（自动校验 MOTION/急停/motion_player 端口）与只读 preview 模式。",
-                "inputSchema": {"type": "object", "required": ["action"], "properties": {
-                    "action": {"type": "string", "enum": ["info", "start", "stop", "prepare"]},
-                    "input_topic": {"type": "string"}, "instance_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["preview", "live"]},
-                    "motion_player_stopped": {"type": "boolean"}},
-                    "x-action-params": {
-                        "info": {"params": []},
-                        "start": {"params": ["input_topic", "instance_id", "mode", "motion_player_stopped"]},
-                        "stop": {"params": []},
-                        "prepare": {"params": []}},
-                    "x-resource": ["arm_l", "arm_r"]},
-                "topic_in": [{"port_id": "command", "format": "data/teleop-cmd",
-                              **({"topic": self.input_topic} if getattr(self, "input_topic", None) else {})}],
-                "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}]}
+        actions = {
+            "info": [], "config": [], "start": ["input_topic"], "stop": [],
+            "record_start": [], "record_stop": [], "recordings": [], "inspect": ["filename"],
+            "start_difference": ["filename"], "play": ["filename"], "action_status": ["action_id"],
+        }
+        return {
+            "name": "teleop_control", "type": "actuator", "multiInstance": False,
+            "description": (
+                "A3 Ultra 双臂遥操。添加 teleop_device 并连接本卡，在设备卡齿轮页查看 App 下载和配对入口。"
+                "确认 motion_player 已停止。启动项目后双方双臂下垂，松开双握把并长按 X+A 一秒确认基准，"
+                "松键后双握接通。松开任一握把暂停，双松再双握继续。"
+                "长按 Y+B 一秒结束本轮。record_start 和 record_stop 录制双臂。"
+                "play 填入文件名后会实际移动双臂，执行前确认起点和活动空间。停止项目结束遥操。"),
+            "configSchema": {"type": "object", "additionalProperties": False, "properties": {
+                "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
+                                "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
+            "inputSchema": {"type": "object", "required": ["action"], "properties": {
+                "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
+                "filename": {"type": "string"}, "action_id": {"type": "string"}},
+                "x-completion": {"actions": ["play"], "timeout": 620},
+                "x-resource": ["arm_l", "arm_r"],
+                "x-action-params": {action: {"params": params} for action, params in actions.items()}},
+            "topic_in": [{"port_id": "command", "format": "data/teleop-cmd",
+                          **({"topic": self.input_topic} if getattr(self, "input_topic", None) else {})}],
+            "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}],
+        }
 
     def start(self):
         # Bundle boot must not start acquisition, child processes or simulation.
@@ -88,8 +103,13 @@ class TeleopPreviewCard:
 
     def dispatch(self, action, args):
         try:
-            if action == "info":
+            if action in ("info", "config"):
                 return self.info()
+            if action == "action_status":
+                with self.lock:
+                    return self.replay.status() if self.replay else {"active": False, "reason": "no_replay"}
+            if action in ("record_start", "record_stop", "recordings", "inspect", "start_difference", "play"):
+                return self._trajectory(action, args)
             if action == "start":
                 return self.start_preview(args)
             if action == "stop":
@@ -97,7 +117,7 @@ class TeleopPreviewCard:
                 return self.info()
             if action == "prepare":
                 with self.lock:
-                    if not self.running or self.preparing:
+                    if not self.running or self.preparing or (self.replay and self.replay.active):
                         raise ValueError("preview_not_ready_for_prepare")
                     pipeline = self.pipeline
                     self.preparing = True
@@ -113,7 +133,71 @@ class TeleopPreviewCard:
                 return self.info()
             raise ValueError("unsupported_preview_action")
         except Exception as exc:
-            return {"state": "error", "error": str(exc), "output_active": False}
+            with self.lock:
+                active = bool(self.mode == "live" and self.executor and self.executor.bus.transmitted)
+            return {"state": "error", "error": str(exc), "output_active": active}
+
+    def _finish_recording(self, executor):
+        with executor.lock:
+            capture = executor.capture
+            if capture is None:
+                return self.last_recording or {"complete": False, "reason": "no_recording"}
+            capture.finish("recording_stopped")
+        # 磁盘写入不持有调度锁。失败时保留录制，允许再次保存。
+        result = (self.store.save(capture) if len(capture.frames) >= 2 else
+                  {**capture.status(), "complete": False, "reason": "recording_too_short"})
+        with executor.lock:
+            executor.capture = None
+        self.last_recording = result
+        return result
+
+    def _trajectory(self, action, args):
+        from .teleop_replay import Replay, REPLAY_START_TOLERANCE
+        filename = args.get("filename")
+        if action == "recordings":
+            return {"recordings": self.store.names()}
+        if action == "inspect":
+            return self.store.inspect(filename)
+        if action == "play" and args.get("execute") is False:
+            raise ValueError("use_inspect_before_replay")
+        frames = self.store.load(filename) if action in ("start_difference", "play") else None
+        with self.management:
+            with self.lock:
+                if not self.running or self.preparing:
+                    raise ValueError("start_teleop_before_recording_or_replay")
+                if self.replay and self.replay.active:
+                    raise ValueError("replay_active")
+                if frames:
+                    feedback = self.pipeline._fresh_feedback()
+                    delta = [q - start for q, start in zip(feedback.joints, frames[0][1])]
+                    ready = max(map(abs, delta)) <= REPLAY_START_TOLERANCE
+                    if action == "start_difference":
+                        return {"ready": ready, "joint_delta_rad": delta, "target_q": frames[0][1],
+                                "current_q": feedback.joints}
+                if self.mode != "live":
+                    raise ValueError("live_mode_required")
+                executor = self.executor
+                if action == "record_start":
+                    with executor.lock:
+                        if executor.capture is None:
+                            executor.capture = Capture()
+                        elif executor.capture.reason is not None:
+                            raise ValueError("save_previous_recording_first")
+                        return {"recording": executor.capture.status()}
+                if action == "play":
+                    if executor.capture is not None or executor.lease is not None or self.pipeline.session.engaged:
+                        raise ValueError("stop_following_and_recording_before_replay")
+                    if executor.bus.fault is not None or executor.bus.owner is not None:
+                        raise ValueError("arm_output_unavailable")
+                    if not ready:
+                        raise ValueError("replay_start_pose_mismatch")
+                    replay = Replay(filename, frames, executor.bus, self.clock)
+                    # 回放不继承手柄输入和未完成的 IK。结束后重新确认基准。
+                    self.pipeline.session.stop()
+                    self.replay_epoch = feedback.epoch
+                    self.replay = replay
+                    return {"state": "running", "replay": replay.status()}
+            return self._finish_recording(executor)
 
     def _live_observation(self):
         now = self.clock()
@@ -208,6 +292,7 @@ class TeleopPreviewCard:
                             stop_strategy=verified_a3_cut_stop,
                             clock_id=self.clock_id,
                             clock=self.clock,
+                            forward_deadline=isinstance(bridge, PreviewBridge),
                             lock_path=self.lock_path,
                             max_observation_age_ns=5_000_000_000)
                     executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
@@ -221,6 +306,7 @@ class TeleopPreviewCard:
                     self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
+                    self.replay = None
                     self.last_result = None
                     self.first_rejection = None
                     self.last_accepted_result = None
@@ -246,7 +332,7 @@ class TeleopPreviewCard:
 
     def receive_json(self, raw):
         with self.lock:
-            if not self.running:
+            if not self.running or (self.replay and self.replay.active):
                 return
             try:
                 if not isinstance(raw, str) or len(raw.encode()) > MAX_WIRE_BYTES:
@@ -344,6 +430,8 @@ class TeleopPreviewCard:
                     self.last_external_command_ns = self.clock()
                     self.pipeline.session.pause("external_arm_command_detected")
                     self.executor.pause("external_arm_command_detected")
+                elif kind == "fault":
+                    raise ValueError(event.get("reason") or "preview_bridge_overflow_or_fault")
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
             self.trace.observe("input_feedback_batch", self.clock()-batch_start)
@@ -351,6 +439,15 @@ class TeleopPreviewCard:
                 self.trace.event("bridge_batch", count=len(events),
                     source_sequence=self.pipeline.session.latest["sequence"] if self.pipeline.session.latest else None)
             self.bridge.check()
+            if self.replay and self.replay.active:
+                feedback = self.pipeline.feedback
+                if feedback is None or feedback.epoch != self.replay_epoch:
+                    self.replay.stop("feedback_epoch_changed")
+                else:
+                    self.replay.tick(feedback.joints, feedback.received_ns)
+                if not self.replay.active:
+                    self.pipeline.session.start()
+                return
             # A solver success is not an installation receipt. Observe a
             # scheduler fault before poll(), then recheck atomically at offer.
             if self.executor.state == "fault":
@@ -467,6 +564,8 @@ class TeleopPreviewCard:
             except Exception as exc:
                 with self.lock:
                     self.error = str(exc)
+                    if self.replay and self.replay.active:
+                        self.replay.stop("replay_fault")
                     self.trace.event("card_fault", error=str(exc)[:160])
                     self.trace.freeze("card_fault", error=str(exc)[:160])
                     self.pipeline.session.pause("preview_fault")
@@ -493,6 +592,8 @@ class TeleopPreviewCard:
         with self.management:
             with self.lock:
                 self.running = False
+                if self.replay is not None:
+                    self.replay.stop()
                 thread = self.thread
                 pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
             if thread and thread is not threading.current_thread():
@@ -500,6 +601,11 @@ class TeleopPreviewCard:
                 if thread.is_alive():
                     raise RuntimeError("preview_thread_stop_unconfirmed")
             self._close_resources(executor, bridge, pipeline)
+            if executor is not None:
+                if executor.capture is not None:
+                    self._finish_recording(executor)
+                if not executor.bus.offline and executor.bus.owner is not None:
+                    self.error = "arm_stop_unconfirmed"
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None
@@ -513,11 +619,19 @@ class TeleopPreviewCard:
             live = self.mode == "live"
             output_active = bool(live and self.running and self.executor is not None
                                  and self.executor.lease is not None and self.executor.has_emitted)
+            replay = self.replay.status() if self.replay else None
+            bus = self.executor.bus if live and self.executor else None
+            if replay and bus:
+                output_active = bus.transmitted
+            capture = self.executor.capture if self.executor else None
             tool = self.get_tool()
             return {"state": "error" if self.error else "ready" if self.running else "idle",
                     "error": self.error, "mode": self.mode, "output_active": output_active,
                     "physical_confirmed": False, "authority_released": None,
                     "preview_only": not live, "last_result": self.last_result,
+                    "recording": capture.status() if capture else None,
+                    "output_fault": bus.fault if bus else None, "last_stop": bus.last_stop if bus else None,
+                    "last_recording": self.last_recording, "replay": replay,
                     "first_rejection": self.first_rejection,
                     "last_accepted_result": self.last_accepted_result,
                     "last_installed_result": self.last_installed_result,

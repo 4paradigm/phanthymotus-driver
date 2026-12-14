@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,7 +21,6 @@ SCHEMA = "motus.a3.trajectory/1"
 MAX_DURATION_NS = 30_000_000_000
 MAX_FRAMES = 3001
 MAX_BYTES = 2 * 1024 * 1024
-MAX_JOINT_EXCURSION = 0.4  # rad，相对于每段轨迹的起点。
 RECORDING_NAME = re.compile(r"a3-[0-9a-f]{32}\.json")
 
 
@@ -28,21 +28,24 @@ def _encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
-class TargetLimit(ValueError):
-    """可恢复的目标范围限制，区别于反馈、求解和通信故障。"""
+@lru_cache(maxsize=1)
+def model_limits():
+    from .teleop_kinematics import JOINT_NAMES, MODEL, MODEL_SHA256, POSITION_LIMITS
+    import xml.etree.ElementTree as ET
 
-    def __init__(self, reason, **details):
-        super().__init__(reason)
-        self.details = details
+    raw = MODEL.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != MODEL_SHA256:
+        raise ValueError("a3_model_hash_mismatch")
+    model = {joint.get("name"): joint.find("limit") for joint in ET.fromstring(raw).findall("joint")}
+    return tuple((max(lo, float(model[name].get("lower"))), min(hi, float(model[name].get("upper"))))
+                 for name, (lo, hi) in zip(JOINT_NAMES, POSITION_LIMITS))
 
 
-def beyond_limit(value, maximum):
-    # 矩阵旋转、角度相减和逐步求解在端点可能产生浮点舍入误差。
-    return value > maximum + 1e-12
-
-
-def exceeds_excursion(origin, positions):
-    return any(beyond_limit(abs(q - start), MAX_JOINT_EXCURSION) for start, q in zip(origin, positions))
+def trajectory_store(directory=DEFAULT_RECORDING_DIR):
+    from .teleop_kinematics import JOINT_NAMES, MODEL
+    limits = dict(zip(JOINT_NAMES, model_limits()))
+    # 与 #699 相同，0.5 rad/s，每步最多按 20 ms 积分。
+    return TrajectoryStore(directory, MODEL, limits, max_gap_ns=30_000_000, max_step=.010000001)
 
 
 class Capture:
@@ -62,9 +65,6 @@ class Capture:
         elapsed_ns = stamp_ns - self.origin_ns
         if elapsed_ns > MAX_DURATION_NS or len(self.frames) >= MAX_FRAMES:
             self.reason = "recording_limit"
-            return
-        if self.frames and exceeds_excursion(self.frames[0][1], positions):
-            self.reason = "recording_excursion_limit"
             return
         self.frames.append((elapsed_ns, tuple(positions)))
 
@@ -110,12 +110,10 @@ class TrajectoryStore:
                 previous_ns, previous = validated[-1]
                 gap_ns = stamp_ns - previous_ns
                 # 保留实际时间戳。长间隔仅允许所有关节指令完全不变，回放仍按原周期发令。
-                if not 0 < gap_ns <= MAX_INPUT_AGE_NS or (gap_ns >= self._max_gap_ns and values != previous):
+                if not 0 < gap_ns <= MAX_INPUT_AGE_NS or (gap_ns > self._max_gap_ns and values != previous):
                     raise ValueError("trajectory_time_gap")
                 if any(abs(q - prior) > self._max_step for q, prior in zip(values, previous)):
                     raise ValueError("trajectory_joint_step")
-                if exceeds_excursion(validated[0][1], values):
-                    raise ValueError("trajectory_joint_excursion")
             elif stamp_ns != 0:
                 raise ValueError("trajectory_time_origin")
             validated.append((stamp_ns, values))

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3.teleop_process import TeleopProcessCard
@@ -37,6 +38,66 @@ class ProcessCardTests(unittest.TestCase):
         self.assertIsNone(card.process)
         self.assertEqual(card.dispatch("start", {})["state"], "error")
         self.assertIsNone(card.process)
+
+    def test_action_validation_does_not_interrupt_active_coordinator(self):
+        card = self.card()
+        self.assertEqual(card.dispatch("config", {}), card.info())
+        self.assertEqual(card.dispatch("start", {"input_topic": "/teleop/command"})["state"], "ready")
+        pid = card.process.pid
+        self.assertEqual(card.get_tool()["topic_in"][0]["topic"], "/teleop/command")
+        for action in ("record_start", "record_stop", "play", "inspect", "start_difference"):
+            self.assertEqual(card.dispatch(action, {"filename": "../bad"})["state"], "error")
+        self.assertEqual(card.info()["coordinator_pid"], pid)
+        self.assertEqual(card.dispatch("action_status", {"action_id": "bad"})["state"], "error")
+
+    def test_replay_notifies_once_after_response_and_reports_completed_status(self):
+        card = self.card()
+        card._signal_group = Mock()
+        card.process, card.epoch = Mock(), "mock"
+        done = threading.Event()
+        with patch.object(card, "_rpc", side_effect=[
+                {"state": "running"}, {"active": True},
+                {"active": False, "reason": "replay_completed", "frame": 5}]), \
+                patch("agibot.A3.teleop_process.acp_notify", side_effect=lambda *a, **kw: done.set()) as notify:
+            try:
+                reply = card.dispatch("play", {"filename": "example"})
+                key = {"action_id": str(reply["action_id"])}
+                self.assertEqual(card.dispatch("play", {"filename": "other"})["error"], "replay_active")
+                deadline = time.monotonic() + 1.
+                while time.monotonic() < deadline:
+                    final = card.dispatch("action_status", key)
+                    if final["status"] != "running":
+                        break
+                    time.sleep(.01)
+                self.assertEqual(final["status"], "completed")
+                self.assertEqual(final["result"]["frames"], 5)
+                card.response_sent(key["action_id"])
+                notify.assert_not_called()
+                card.response_sent(reply["action_id"])
+                self.assertTrue(done.wait(1.))
+                notify.assert_called_once_with(key["action_id"], "completed", final["result"],
+                                               "teleop_control", retries=2)
+            finally:
+                card.process = None
+
+    def test_stop_cancels_pending_replay_and_does_not_poll_a_new_process(self):
+        card = self.card()
+        done = threading.Event()
+        with patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, \
+                patch("agibot.A3.teleop_process.acp_notify", side_effect=lambda *a, **kw: done.set()) as notify:
+            with card.lock:
+                card.epoch = "old"
+                result = card._admit_replay("example")
+                card.response_sent(result["action_id"])
+                card.epoch = "new"
+                card._signal_group = Mock()
+                card.process = Mock()
+            try:
+                self.assertTrue(done.wait(1.))
+                rpc.assert_not_called()
+                self.assertEqual(notify.call_args.args[1], "cancelled")
+            finally:
+                card.process = None
 
     def test_dedicated_runtime_keeps_installing_while_parent_is_busy(self):
         card = self.card()

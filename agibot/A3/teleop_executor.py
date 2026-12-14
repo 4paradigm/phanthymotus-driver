@@ -122,6 +122,7 @@ class OfflineExecutor:
                              min(hi, float(joints[name].find("limit").get("upper"))))
                             for name, (lo, hi) in zip(JOINT_NAMES, POSITION_LIMITS))
         self.bus, self.clock = bus, clock
+        self.capture = None
         self.trace = trace or TimingTrace(clock=clock)
         self.velocity, self.smoothing_sec = velocity, smoothing_sec
         self.lock = threading.RLock()
@@ -206,6 +207,8 @@ class OfflineExecutor:
                              sequence=context.token.sequence)
 
     def _halt(self, reason, state="hold"):
+        if self.capture is not None and self.capture.frames:
+            self.capture.finish(reason)
         if state == "fault" and self.first_fault is None:
             now = self.clock()
             self.first_fault = {"reason": reason, "at_ns": now,
@@ -339,6 +342,8 @@ class OfflineExecutor:
                                        self.target.token.sequence, now, self.target.deadline_ns,
                                        offline=self.bus.offline)
                 self.bus.record(self.lease, frame)
+                if self.capture is not None:
+                    self.capture.append(now, values)
             except Exception as exc:
                 self._halt(str(exc), "fault")
                 return None

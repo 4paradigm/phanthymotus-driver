@@ -13,7 +13,11 @@
 - **`preview` 模式（显式传入 `mode=preview` 或在无机器人环境下默认）**：
   - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
-本版本尚不包含头显 A3 骨架绘制和示教录制/Skill 回放（属里程碑 B）。
+在 [#699](https://github.com/4paradigm/phanthymotus-driver/pull/699) 的基础上增加 [G1 风格画布和双臂轨迹录放](README.md#pico-双臂遥操) 及 [PICO 转发](../../scripts/a3-pico-forward/README.md)。下列实测记录和镜像体积来自 #699，不代表本次集成后已通过现场验证。
+
+实机跟踪沿用 300 ms 输入时效、200 ms 反馈时效和 150 ms 求解预算，取各自到期时间中的最早值。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。录制不会延长上述时间。
+
+实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。无需停止 `humanoid_policy`，驱动不会启停它或 `motion_player`。
 
 ## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
@@ -47,13 +51,13 @@ descriptor分别报告裁剪模型SHA和源模型SHA；前者只保护当前FK/I
 现场测试发现，标定后约 26 mm 位移与姿态变化在当前 A3 构型下会使原始直接 IK 生成大幅关节变化。数值链路现分两层：
 
 - `solve()` 是严格完整目标求解，保留 1 mm/1 mrad 残差门槛及 0.35 rad 种子变化上限。连续性约束现参与求解迭代，而非只在求解末尾检查；仅修改 A3 求解器，不修改共享 CLIK 或 G1。
-- 默认数值子进程使用 `solve_reference()`，从本次实测 FK 朝原始目标生成有界中间参考，每轮至多 2 mm/0.02 rad；采用共同插值比例，维持双臂请求的相对推进。若局部求解失败，只允许两次进一步减小参考步长，仍不放宽严格验收门槛。根据模型链长明确超出肩部可达球的输入不通过小步掩盖。
+- 数值子进程使用 `solve_reference()`，采用共同插值比例维持双臂请求的相对推进。预览每轮至多 2 mm / 0.02 rad，实机跟踪每轮至多 4 cm / 0.25 rad。若局部求解失败，最多再减小两次参考步长。明确超出模型可达球的目标仍会被拒绝。
 
 此方式参考 G1 区分“请求目标”与“可执行 IK 目标”、在求解/执行中控制连续性的分层；并非照搬 G1_23 五自由度权重或假手参数。A3 不在 Grip 接通时重新标定，不自动吸附操作者到另一个坐标基准。
 
 `accepted=true` 仅表示当前中间参考通过校验。`error_reference=bounded_reference` 时，position_errors_m/orientation_errors_rad 对应中间参考；`ik_diagnostics.reference` 单独保留原始目标、参考目标、插值比例、原始目标残差及 requested_goal_reached。不能将中间参考的成功解释为完整动作目标已到达。
 
-参考从新鲜实测姿态推进，不从上一次虚拟 IK 解累积。因此预览期间机器人不动，重复求解不会让虚拟参考持续走远；真实运动阶段仍需要独立执行器和现场停止保护。2 mm/0.02 rad 是离线几何步长，不是速度、硬实时或无碰撞保证，后续需 ARM64 与现场验证。接近模型可达球内的局部不可行姿态仍可能被拒绝，尚无全工作空间通过声明。
+预览从新鲜实测姿态推进。实机跟踪在同一轮接通期间使用连续的指令种子。几何步长不保证无碰撞，接近模型可达球内的局部不可行姿态仍可能被拒绝。
 
 info 增加 session 与 first_rejection，首个真实失败在本轮基准内保留，不被之后松握导致的 obsolete_or_expired_result 覆盖；新标定或重启清除首错记录。
 
@@ -167,4 +171,4 @@ curl -fsS --max-time 15 http://127.0.0.1:15719/mcp \
 - `teleop_output.py` 与 `device.py` 中的既有 `arm_control` 共用同一跨进程数据卷文件锁（`/opt/phanthy-motus/data/a3-arm-output.lock`），防止本地多卡并发写臂；同时通过桥接持续监测 MDU `:56444`、`GetAction`、三路急停和外部 arm 命令流，并在停发前检查桥接健康状态与显式发送 `arm_stop`。
 - 后续里程碑（不在本 PR 范围内）：
   1. 头显 A3 实时骨架可视化及末端目标提示。
-  2. 里程碑 B：A3 示教工作台（轨迹录制、起点准备、试运行、保存 Skill、回放及动作包导入导出）。
+  2. A3 示教工作台、保存 Skill 及动作包导入导出。
