@@ -4094,15 +4094,23 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(charging.dispatch("charge_start", {})["auto_charging"], "unavailable")
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
-    def test_auto_charging_lifecycle_stop_returns_idle_while_cancellation_is_pending(self):
+    def test_auto_charging_lifecycle_stop_reports_the_stop_it_actually_sent(self):
         charging = find_plugin(self.plugins, "auto_charging")
         charging._POLL_INTERVAL_S = 0.005
         self._charging_status("Idle")
+        # Nothing armed: a lifecycle stop is inert and says so.
+        self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
         done = threading.Event()
         with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
             start = charging.dispatch("charge_start", {})
             self._charging_status("Navigating")
-            self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
+            # The vendor reply is passed through rather than replaced by a fixed
+            # "idle" — the card must not claim it stopped when it has not.
+            self.assertEqual(charging.dispatch("stop", {}), {"header": {"code": "0"}})
+            # A second lifecycle stop while the cancellation is pending must not
+            # send a second STOP.
+            self.assertEqual(charging.dispatch("stop", {}), {"state": "stopping"})
             calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
             self.assertEqual([body["command"] for _, body in calls],
                              ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
@@ -4112,10 +4120,8 @@ class RpcDispatchTests(unittest.TestCase):
             notify.assert_called_once_with(start["action_id"], "cancelled", {
                 "action": "charge_start", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
 
-    def test_auto_charging_stop_answers_while_a_start_is_being_submitted(self):
-        charging = find_plugin(self.plugins, "auto_charging")
-        charging._POLL_INTERVAL_S = 0.005
-        self._charging_status("Idle")
+    def _blocking_start(self, charging):
+        """Patch `_command` so a charge_start parks until the test releases it."""
         entered, release = threading.Event(), threading.Event()
         original = charging._command
 
@@ -4125,25 +4131,74 @@ class RpcDispatchTests(unittest.TestCase):
                 release.wait(2)
             return original(action)
 
+        return entered, release, patch.object(charging, "_command", side_effect=command)
+
+    def test_auto_charging_stop_during_a_start_submission_is_deferred_not_dropped(self):
+        """A stop in this window must not be answered as a clean shutdown.
+
+        STOP cannot go out under the START — overtaking it would leave the robot
+        docking after a stop was asked for — so it is deferred and sent as soon
+        as START is out. Answering "idle" here and dropping it left the robot
+        driving to the dock with nothing watching it.
+        """
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        entered, release, patched = self._blocking_start(charging)
         done = threading.Event()
-        with patch.object(charging, "_command", side_effect=command), \
-                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
-            worker = threading.Thread(target=charging.dispatch, args=("charge_start", {}), daemon=True)
+        started = {}
+        with patched, patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()):
+            worker = threading.Thread(
+                target=lambda: started.update(charging.dispatch("charge_start", {})), daemon=True)
             worker.start()
             self.assertTrue(entered.wait(1))
-            # The stop must answer now, not queue behind the start RPC; sending
-            # STOP under it could reach the MDU first and leave the robot docking.
-            self.assertEqual(charging.dispatch("interrupt_charge", {})["state"], "busy")
+            # Answers immediately — it must not queue behind the start RPC.
+            for call in ("interrupt_charge", "stop"):
+                with self.subTest(call=call):
+                    self.assertEqual(charging.dispatch(call, {})["state"], "stopping")
             self.assertEqual(charging.dispatch("reset", {})["state"], "rejected")
+            # No STOP on the wire yet: the START has not left.
+            self.assertEqual([body["command"] for _, body in
+                              self.transport.calls_to("SkillPilotService", "AutoCharging")], [])
             release.set()
             worker.join(2)
-            # Let the watcher finish before the patch comes off: its final notify
-            # otherwise lands inside the next test's patch and sets that test's event.
-            self._charging_status("Charging")
+            self.assertEqual(started["state"], "stopping")
+            self._charging_status("Idle")
             self.assertTrue(done.wait(1))
+        # STOP followed START rather than overtaking it, and was sent exactly once.
         self.assertEqual([body["command"] for _, body in
                           self.transport.calls_to("SkillPilotService", "AutoCharging")],
-                         ["AutoChargingCommand_START"])
+                         ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+
+    def test_auto_charging_timeout_stop_ignores_a_state_seen_before_stop_went_out(self):
+        """An Idle produced before STOP reached the MDU is not proof it stopped."""
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging.START_TIMEOUT_S = 0.02
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        entered, release = threading.Event(), threading.Event()
+        original = charging._command
+
+        def command(action):
+            if action == "charge_stop":
+                entered.set()
+                release.wait(2)
+            return original(action)
+
+        done = threading.Event()
+        with patch.object(charging, "_command", side_effect=command), \
+                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            # The watcher timed out and is now submitting STOP.
+            self.assertTrue(entered.wait(1))
+            self._charging_status("Idle")        # predates the STOP
+            release.set()
+            self.assertFalse(done.wait(0.05))    # not accepted as confirmation
+            self._charging_status("Finished")    # a genuinely later sample
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "error", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Finished",
+                "error": "charging did not reach Charging before the deadline"}, "auto_charging")
 
     def test_auto_charging_aimrt_mqtt_packet_unwraps_status(self):
         metadata = b"\x0c\x00aimrt-pub_ts\x03\x00123"

@@ -5904,8 +5904,9 @@ class AutoChargingPlugin:
       两条指令并发就没有顺序可言，STOP 可能先于 START 到达。
 
     这样 `charge_stop` / `interrupt_charge` 最多等一条 RPC（`rpc.timeout`，默认
-    5 秒），不会排在启动前的状态查询后面；启动提交期间到达的停止请求直接返回
-    busy，而不是抢在 START 之前把 STOP 发出去。
+    5 秒），不会排在启动前的状态查询后面；启动提交期间到达的停止请求记在
+    `_stop_requested` 上，由 `_start_charge` 在 START 发出之后立刻补发 STOP ——
+    既不会抢在 START 之前把 STOP 发出去，也绝不把停止请求丢掉。
     """
 
     ACTIONS = {
@@ -5932,6 +5933,7 @@ class AutoChargingPlugin:
         self._submit = threading.Lock()
         self._pending: _ChargingAction | None = None
         self._starting = False
+        self._stop_requested = False
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {})
@@ -5974,6 +5976,7 @@ class AutoChargingPlugin:
             if self._pending is not None or self._starting:
                 return {"state": "rejected", "reason": "auto_charging already in progress"}
             self._starting = True
+            self._stop_requested = False
         try:
             # Both of these are reads and stay outside every lock: a stop that
             # arrives while they run must not wait behind them.
@@ -5994,10 +5997,23 @@ class AutoChargingPlugin:
                 if self._pending is not None:
                     # A stop raced in between; it owns the tracked action now.
                     return {**response, "action_id": None}
-                return {**response, "action_id": self._track("charge_start", after, self.START_TIMEOUT_S)}
+                action_id = self._track("charge_start", after, self.START_TIMEOUT_S)
+                tracked, stop_requested = self._pending, self._stop_requested
+            if not stop_requested:
+                return {**response, "action_id": action_id}
+            # A stop arrived while START was being submitted. It could not be
+            # sent then — a STOP overtaking the START leaves the robot docking
+            # after a stop was asked for — so it was deferred to here. The robot
+            # is moving by now, so this must happen before returning, not be
+            # left to the caller to retry.
+            stopped = self._request_stop(tracked)
+            return {**response, "action_id": action_id, "state": "stopping",
+                    "reason": "stop requested while charge start was in flight",
+                    "stop_response": stopped}
         finally:
             with self._lock:
                 self._starting = False
+                self._stop_requested = False
 
     def _request_stop(self, pending):
         """Ask the vendor to stop a tracked action; never holds `_lock` for the RPC."""
@@ -6026,8 +6042,20 @@ class AutoChargingPlugin:
             return self._request_stop(pending)
         if starting:
             # A START is still being submitted. Sending STOP now could reach the
-            # MDU first, leaving the robot docking after a stop was requested.
-            return {"state": "busy", "reason": "charge start is still being submitted; retry"}
+            # MDU first, leaving the robot docking after a stop was requested, so
+            # it is recorded and `_start_charge` sends it the moment START is out.
+            # Returning plain "busy" here was a real hole: dispatch("stop")
+            # discards this value and answers "idle", so a canvas lifecycle stop
+            # in this window claimed the card had stopped while the START went on
+            # to drive the robot to the dock with nothing left watching it.
+            with self._lock:
+                if self._starting:
+                    self._stop_requested = True
+                    return {"state": "stopping",
+                            "reason": "charge start is in flight; stop will follow it"}
+            # The start finished while this was deciding: fall through and stop
+            # whatever it armed.
+            return self._stop_charge(active_only=active_only)
         if active_only:
             return {"state": "idle"}
         after = time.monotonic()
@@ -6061,11 +6089,17 @@ class AutoChargingPlugin:
                             error = "SkillPilot did not confirm that charging stopped"
                             termination = ("error", f"{pending.error}. {error}" if pending.error else error)
                         else:
-                            # Docking overran: ask the vendor to stop, then keep watching.
+                            # Docking overran: ask the vendor to stop, then keep
+                            # watching. `stop_in_flight` suppresses observation
+                            # until the command is actually out, exactly as
+                            # `_request_stop` does — an Idle produced before STOP
+                            # reached the MDU is not evidence that it stopped, and
+                            # acting on it would release `base` while the robot
+                            # may still be driving to the dock.
                             pending.error = "charging did not reach Charging before the deadline"
                             pending.stopping = True
+                            pending.stop_in_flight = True
                             pending.deadline = time.monotonic() + self.STOP_TIMEOUT_S
-                            pending.after = time.monotonic()
                             stop_now = True
                 if termination is not None:
                     self._pending = None
@@ -6076,6 +6110,10 @@ class AutoChargingPlugin:
                     # A transport failure can still leave STOP in flight.
                     with self._lock:
                         pending.error += f". charge_stop failed: {exc}"
+                finally:
+                    with self._lock:
+                        pending.after = time.monotonic()
+                        pending.stop_in_flight = False
                 continue
             if termination is None:
                 continue
@@ -6090,8 +6128,9 @@ class AutoChargingPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self.stop()
-            return {"state": "idle"}
+            # Report the real outcome. Hardcoding "idle" here is what let a stop
+            # during a start submission look like a clean shutdown.
+            return self._stop_charge(active_only=True)
         if action == "interrupt_charge":
             return self._stop_charge(active_only=True)
         if action == "info":
