@@ -239,6 +239,12 @@ class LiveExecutor:
                     raise RuntimeError('robot_model_changed_recalibrate')
                 if max(abs(a-b) for a, b in zip(q[:4], self._baseline['body'])) > .025:
                     raise RuntimeError('lower_body_moved_recalibrate')
+                # Publish the measured skeleton from the joints just read, so the
+                # headset can show the current pose even while not streaming.
+                model_now = self._baseline['model']
+                self._measured = [model_now.forward(s, q[4+i*7:11+i*7])[1]
+                                  for i, s in enumerate(SIDES)]
+                self._measurement_ns = snapshot['capture_ns']
                 target = self.command(preview)
                 if not all(preview['arms'][s].get('converged') is True for s in SIDES):
                     raise RuntimeError('ik_not_converged')

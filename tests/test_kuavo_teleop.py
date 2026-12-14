@@ -369,6 +369,16 @@ class SessionTest(unittest.TestCase):
         feedback["visualization"]["targets"][0][0] = 99.
         self.assertNotEqual(self.session.preview["targets"]["left"][0], 99.)
 
+    def test_feedback_carries_the_measured_skeleton_when_execution_reports_it(self):
+        self.engage()
+        chain = [[0., 0., 1.], [0., .2, 1.], [0., .4, 1.]]
+        self.session.set_execution({'measured': [chain, chain],
+                                    'measured_monotonic_ns': self.clock(),
+                                    'streaming': False, 'calibrated': True, 'faulted': False})
+        feedback = self.session.feedback()
+        self.assertEqual(feedback['visualization']['measured'], [chain, chain])
+        self.assertTrue(feedback['visualization']['feedback_fresh'])
+
     def test_feedback_marks_itself_stale_once_the_input_ages_out(self):
         self.engage()
         self.clock.now += 301_000_000
