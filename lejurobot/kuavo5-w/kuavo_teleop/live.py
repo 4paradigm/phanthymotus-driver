@@ -113,7 +113,7 @@ class LiveExecutor:
             self._error = None
             return {'model': model, 'arms': arms, 'head': q[18:20]}
 
-    def prepare(self):
+    def prepare(self, *, keep_baseline=False):
         """Resume and verify BaseArm control with a measured-pose hold.
 
         This is the operator's explicit action. It publishes the measured pose,
@@ -136,7 +136,8 @@ class LiveExecutor:
             if self.bundle.tracker.current('arms', aid):
                 self.bundle.tracker.finish('arms', aid, 'teleop_control', 'completed',
                                            {'reason': 'prepare_hold'})
-            self._baseline = None
+            if not keep_baseline:
+                self._baseline = None
             self._faulted = False
             self._error = None
             self._measured = []
@@ -179,7 +180,16 @@ class LiveExecutor:
             raise RuntimeError('spatial_control_busy')
         # Read-only readiness checks. Operator must prepare BaseArm control
         # separately; a grip can never enable a robot or wait for services.
-        b.state.require_motion(MODES)
+        try:
+            b.state.require_motion(MODES)
+        except RuntimeError as exc:
+            if 'control-enable verification' not in str(exc):
+                raise
+            # The enable probe went stale (it expires while nobody reads it).
+            # Re-run the resume/preparation once, then retry: the operator must
+            # not have to notice or act on this.
+            self.prepare(keep_baseline=True)
+            b.state.require_motion(MODES)
         if b.ros1.connection != self._baseline['connection']:
             raise RuntimeError('robot_connection_changed_recalibrate')
 

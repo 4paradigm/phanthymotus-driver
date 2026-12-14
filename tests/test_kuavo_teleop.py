@@ -1108,6 +1108,22 @@ class LiveExecutorTest(unittest.TestCase):
             executor.tick(self.preview(.05), True, now_mono=start + i / 30)
         self.assertEqual(executor.status()["published"], 10)
 
+    def test_a_stale_enable_probe_is_recovered_automatically(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        calls = {"n": 0}
+
+        def require_motion(modes):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("control-enable verification is missing or stale; "
+                                   "wait for read-only probe")
+
+        bundle.state.require_motion = require_motion
+        executor.tick(self.preview(.1), True)
+        self.assertGreaterEqual(executor.status()["published"], 1)
+        self.assertFalse(executor.status()["faulted"])
+
     def test_the_measured_skeleton_is_refreshed_while_disengaged(self):
         executor, bundle = self.make()
         self.baseline(executor)
