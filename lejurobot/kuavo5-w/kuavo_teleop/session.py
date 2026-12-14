@@ -473,7 +473,7 @@ class PreviewSession:
             execution = self.execution_status
             streaming = bool(execution and execution['streaming'] and self.engaged and fresh)
             measured_fresh = bool(execution and execution.get('measured_monotonic_ns') is not None
-                                  and 0 <= self.clock()-execution['measured_monotonic_ns'] <= MAX_INPUT_AGE_NS)
+                                  and 0 <= self.clock()-execution['measured_monotonic_ns'] <= 1_500_000_000)
             return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
                     "control_instance_id": self.instance_id, "server_epoch": self.server_epoch,
                     "sequence": self.feedback_sequence, "emitted_monotonic_ns": self.clock(),

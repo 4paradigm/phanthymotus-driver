@@ -1108,6 +1108,14 @@ class LiveExecutorTest(unittest.TestCase):
             executor.tick(self.preview(.05), True, now_mono=start + i / 30)
         self.assertEqual(executor.status()["published"], 10)
 
+    def test_the_measured_skeleton_is_refreshed_while_disengaged(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        executor.tick(None, False)
+        status = executor.status()
+        self.assertTrue(status["measured"], "pose is readable without engaging")
+        self.assertIsNotNone(status["measured_monotonic_ns"])
+
     def test_a_feedback_gap_skips_the_period_without_faulting(self):
         executor, bundle = self.make()
         self.baseline(executor)

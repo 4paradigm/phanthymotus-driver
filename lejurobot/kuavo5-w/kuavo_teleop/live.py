@@ -215,6 +215,17 @@ class LiveExecutor:
 
     def tick(self, preview, engaged, now_mono=None):
         with self._lock, self.bundle.tracker.lock:
+            if self._baseline is not None and not self._faulted:
+                # Keep the measured skeleton fresh even while disconnected, so the
+                # headset can always show the current pose.
+                try:
+                    snapshot_now, q_now = self._snapshot()
+                    model_now = self._baseline['model']
+                    self._measured = [model_now.forward(side, q_now[4 + i * 7:11 + i * 7])[1]
+                                      for i, side in enumerate(SIDES)]
+                    self._measurement_ns = snapshot_now['capture_ns']
+                except Exception:
+                    pass
             if not engaged or preview is None:
                 self.stop_publishing('disengaged')
                 return
