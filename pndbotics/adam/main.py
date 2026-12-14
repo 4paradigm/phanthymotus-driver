@@ -238,10 +238,12 @@ def main():
 
     cfg           = _load_config()
     jog_cfg = cfg.get("plugins", {}).get("arm_jog", {})
+    jog_mode = None
     need_jog_lowstate = False
     if jog_cfg.get("enabled", False):
         from arm_jog import REAL_CONTROL, REAL_READ_ONLY, configured_jog_mode
-        need_jog_lowstate = configured_jog_mode(cfg) in (REAL_READ_ONLY, REAL_CONTROL)
+        jog_mode = configured_jog_mode(cfg)
+        need_jog_lowstate = jog_mode in (REAL_READ_ONLY, REAL_CONTROL)
 
     # Adam exposes its low-state DDS bus on the robot-facing Ethernet NIC.
     # Prefer an explicit CLI override, then deployment environment and config,
@@ -262,7 +264,7 @@ def main():
 
     # DDS init (pnd_sdk_python) — MUST be before rclpy.init() to avoid CycloneDDS/FastDDS conflict
     dds_domain_id = int(cfg.get("dds_domain_id", 0))
-    if (jog_cfg.get("enabled") and jog_cfg.get("mode") == "real_control"
+    if (jog_mode == "real_control"
             and jog_cfg.get("enable_real_motion") and jog_cfg.get("official_sdk") is not None
             and (dds_domain_id != 1 or network_iface != "eno1")):
         raise ValueError("site SDK jog requires DDS Domain 1 and eno1")
@@ -347,9 +349,11 @@ def main():
     except Exception as exc:
         print(f"[adam] WARNING: DDS channel setup failed: {exc}")
 
-    # The isolated workbench has no controller RPC connection.
+    # The bundled elbow reader must not disconnect the existing RL cards.
     grpc_client = None
-    if not need_jog_lowstate:
+    need_rl = any(plugins_cfg.get(name, {}).get("enabled", name == "loco")
+                  for name in ("loco", "motion", "tracking_motion"))
+    if not need_jog_lowstate or need_rl:
         grpc_host = os.environ.get("GRPC_HOST", cfg.get("grpc_host", "localhost"))
         loco_cfg = cfg.get("plugins", {}).get("loco", {})
         grpc_api = os.environ.get("GRPC_API", loco_cfg.get("grpc_api", "rl")).lower()

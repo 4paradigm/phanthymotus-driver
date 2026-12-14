@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -417,12 +418,69 @@ class ArmJogReadOnlyTests(unittest.TestCase):
         self.plugin.tick()
         self.assertTrue(self.info()["feedback_fresh"])
 
+    def test_reopen_resumes_the_reader_but_requires_an_advancing_tick(self):
+        self.subscriber.sample = lowstate(44)
+        self.plugin.tick()
+        self.assertTrue(self.info()["feedback_fresh"])
+        self.plugin.dispatch("stop", {})
+        self.plugin.dispatch("open", {})
+        self.plugin.tick()
+        self.assertIsNone(self.info()["joints"]["right_elbow"]["measured_deg"])
+        self.subscriber.sample = lowstate(45)
+        self.subscriber.sample.motor_state[27].q = math.radians(-11.25)
+        self.plugin.tick()
+        self.assertAlmostEqual(self.info()["joints"]["right_elbow"]["measured_deg"], -11.25)
+        self.plugin.dispatch("open", {})
+        self.assertTrue(self.info()["feedback_fresh"])
+
     def test_real_mode_requires_pro_layout(self):
         with self.assertRaisesRegex(ValueError, "requires Adam Pro"):
             ArmJogPlugin({"mode": "real_read_only"}, *adam_joint_definitions(), variant="sp")
 
 
 class ArmJogAcceptanceProfileTests(unittest.TestCase):
+    def test_default_bundle_reads_feedback_without_acquiring_arm_control(self):
+        from arm_jog import configured_jog_mode
+        from device import AdamDeviceBundle
+        import yaml
+
+        config = yaml.safe_load(Path(__file__).with_name("config.yaml").read_text())
+        self.assertEqual(configured_jog_mode(config), "real_read_only")
+        reader, writer = FakeLowStateSubscriber(), Mock()
+        reader.sample = lowstate(1)
+        for name, settings in config["plugins"].items():
+            if name not in ("arm", "arm_jog"):
+                settings["enabled"] = False
+        bundle = AdamDeviceBundle(config, "", None, None, dds_lowcmd_pub=writer,
+                                  dds_jog_lowstate_sub=reader, ros2_enabled=False)
+        self.addCleanup(bundle.close_all)
+        self.assertIn("arm_control", bundle._tool_map)
+        with patch("arm_jog.threading.Thread", autospec=True) as thread:
+            for _ in range(2):
+                bundle.dispatch(CARD, {"action": "open"})
+            thread.assert_called_once()
+        bundle._tool_map[CARD].tick()
+        status = bundle.dispatch(CARD, {"action": "info"})
+        self.assertAlmostEqual(status["joints"]["right_elbow"]["measured_deg"], 27)
+        self.assertEqual(bundle.dispatch(CARD, {"action": "prepare"})["code"], "read_only")
+        self.assertEqual(bundle.dispatch(CARD, {"action": "jog", "delta_deg": 1})["code"], "read_only")
+        writer.Write.assert_not_called()
+        self.assertFalse(bundle.dispatch("arm_control", {"action": "info"})["writes"])
+
+        config["plugins"]["arm_jog"]["enable_real_motion"] = True
+        with self.assertRaisesRegex(ValueError, "requires disabling motion plugins: arm"):
+            configured_jog_mode(config)
+
+    def test_auto_control_still_checks_site_network_before_dds(self):
+        import main
+        import yaml
+
+        config = yaml.safe_load(ACCEPTANCE_CONFIG.read_text())
+        config["plugins"]["arm_jog"].update(mode="auto", enable_real_motion=True, official_sdk={})
+        config["dds_domain_id"] = 0
+        with patch.object(main, "_load_config", return_value=config), self.assertRaisesRegex(ValueError, "Domain 1"):
+            main.main()
+
     def test_motion_plugins_block_read_only_startup_before_dds(self):
         from device import AdamDeviceBundle
         import main
@@ -533,7 +591,7 @@ class ArmJogMCPTests(unittest.TestCase):
                 thread.join()
                 bundle.close_all()
 
-    def test_default_config_registers_dry_run_workbench_over_mcp(self):
+    def test_default_config_opens_live_workbench_without_simulation_over_mcp(self):
         def verify(rpc):
             tools = rpc("tools/list", {})["tools"]
             self.assertEqual([tool["name"] for tool in tools], [CARD])
@@ -544,13 +602,34 @@ class ArmJogMCPTests(unittest.TestCase):
             reply = rpc("tools/call", {"name": CARD, "arguments": {"action": workbench["entry"]}})
             page = json.loads(reply["content"][0]["text"])
             self.assertEqual(page["protocol"], PROTOCOL)
-            self.assertIn("离线模拟 / DRY-RUN", page["html"])
+            self.assertIn("右肘实测角度", page["html"])
             reply = rpc("tools/call", {"name": CARD, "arguments": {"action": "info"}})
             info = json.loads(reply["content"][0]["text"])
-            self.assertEqual(info["mode"], "dry_run")
-            self.assertEqual(info["control_state"], "IDLE")
+            self.assertEqual(info["mode"], "real_read_only")
+            self.assertEqual(info["control_state"], "READ_ONLY")
+            self.assertIsNone(info["joints"]["right_elbow"]["measured_deg"])
 
         self._check_loopback(verify)
+
+    def test_open_alone_starts_live_mcp_feedback_after_canvas_stop(self):
+        reader = FakeLowStateSubscriber()
+
+        def verify(rpc):
+            def call(action):
+                reply = rpc("tools/call", {"name": CARD, "arguments": {"action": action}})
+                return json.loads(reply["content"][0]["text"])
+            call("stop")
+            reader.sample = lowstate(100)
+            reader.sample.motor_state[27].q = math.radians(-22.5)
+            call("open")
+            deadline = time.monotonic() + 1
+            while not (info := call("info"))["feedback_fresh"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(info["feedback_source"], "rt/lowstate")
+            self.assertAlmostEqual(info["joints"]["right_elbow"]["measured_deg"], -22.5)
+            self.assertFalse(info["busy"])
+
+        self._check_loopback(verify, lowstate_subscriber=reader)
 
     def test_read_only_bundle_guards_direct_mcp_calls(self):
         def verify(rpc):

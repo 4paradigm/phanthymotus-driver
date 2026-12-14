@@ -25,6 +25,7 @@ PROTOCOL = "motus.workbench/1"
 ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop", "clear_fault")
 READ_ONLY_ACTIONS = ("open", "info", "stop")
 REAL_ACTIONS = ("open", "info", "prepare", "jog", "renew", "stop")
+AUTO = "auto"
 DRY_RUN = "dry_run"
 REAL_READ_ONLY = "real_read_only"
 REAL_CONTROL = "real_control"
@@ -41,12 +42,14 @@ SETTLE_SAMPLES = 3
 
 def validate_jog_mode(config, *, variant="pro"):
     mode = config.get("mode", DRY_RUN)
+    if mode in (AUTO, REAL_CONTROL) and type(config.get("enable_real_motion", False)) is not bool:
+        raise ValueError(f"{CARD}: enable_real_motion must be boolean")
+    if mode == AUTO:
+        mode = REAL_CONTROL if config.get("enable_real_motion") else REAL_READ_ONLY
     if mode not in (DRY_RUN, REAL_READ_ONLY, REAL_CONTROL):
-        raise ValueError(f"{CARD}: only mode=dry_run, real_read_only or real_control is supported")
+        raise ValueError(f"{CARD}: only mode=dry_run, auto, real_read_only or real_control is supported")
     if mode != DRY_RUN and str(variant).lower() != "pro":
         raise ValueError(f"{CARD}: {mode} requires Adam Pro's 31-joint layout")
-    if mode == REAL_CONTROL and type(config.get("enable_real_motion", False)) is not bool:
-        raise ValueError(f"{CARD}: enable_real_motion must be boolean")
     return mode
 
 
@@ -57,7 +60,9 @@ def configured_jog_mode(config):
     if not jog.get("enabled", False):
         return None
     mode = validate_jog_mode(jog, variant=config.get("variant", "sp"))
-    if mode != DRY_RUN:
+    # In the normal bundle the card is a subscriber alongside arm_control.
+    # An explicitly isolated profile or any motion backend still needs sole use.
+    if mode == REAL_CONTROL or jog.get("mode") == REAL_READ_ONLY:
         motion_defaults = {"arm": True, "hand": True, "loco": True,
                            "motion": False, "tracking_motion": False}
         enabled = [name for name, default in motion_defaults.items()
@@ -269,8 +274,11 @@ class ArmJogPlugin:
     def start(self):
         with self._lifecycle, self._lock:
             if not self._enabled:
-                self._feedback = self._last_tick = None
-                self._real_feedback_error = None
+                if self._mode == DRY_RUN:
+                    self._feedback = self._last_tick = None
+                else:
+                    # Retain the last tick across a reopen. A replay is not fresh.
+                    self._real_feedback_error = "feedback_missing"
             self._enabled = True
             if self._thread is None:
                 self._shutdown.clear()
@@ -543,6 +551,9 @@ class ArmJogPlugin:
 
     def dispatch(self, action, args):
         if action == "open":
+            # Canvas stop pauses the reader. Reopening may resume telemetry only.
+            if self._mode != DRY_RUN:
+                self.start()
             html = Path(__file__).with_name("arm_jog_workbench.html").read_text(encoding="utf-8")
             return {"protocol": PROTOCOL, "html": html}
         if action == "start":

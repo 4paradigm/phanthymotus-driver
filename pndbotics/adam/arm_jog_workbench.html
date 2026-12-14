@@ -87,7 +87,7 @@
     }
     if (measured() === null) return reason(state.feedback_error) || '等待实测反馈';
     if (error) return error;
-    if (state.mode === 'real_read_only') return '只读模式';
+    if (state.mode === 'real_read_only') return '已连接真机 · 只读';
     if (state.control_released) return '已停止，控制权已交接';
     if (!state.motion_available) return reason(state.motion_blocker) || '暂不可点动';
     if (state.step_range_deg?.[1] < 1) return reasons.invalid_step;

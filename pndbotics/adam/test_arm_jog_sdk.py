@@ -112,6 +112,16 @@ class OfficialSDKJogTests(unittest.TestCase):
         self.assertIsNone(self.info()["joints"]["right_elbow"]["target_deg"])
         self.writer_factory.assert_not_called()
 
+    def test_open_does_not_spend_site_grant_or_send_an_initial_hold(self):
+        self.approve()
+        self.tick()
+        self.card.dispatch("open", {})
+        self.assertTrue(self.info()["motion_available"])
+        self.assertTrue(self.info()["feedback_fresh"])
+        self.assertEqual(self.info()["control_state"], "IDLE")
+        self.writer_factory.assert_not_called()
+        self.assertEqual(self.frames, [])
+
     def test_driver_cannot_open_publisher_when_flag_is_false(self):
         card = ArmJogPlugin({"mode": REAL_CONTROL, "enable_real_motion": False, "official_sdk": self.sdk_config},
                             *adam_joint_definitions(), lowstate_subscriber=self.reader)

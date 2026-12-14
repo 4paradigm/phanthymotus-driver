@@ -196,3 +196,21 @@ test('feedback loss during motion hides the angle and stops without retrying the
   assert.equal(f.get('plus').disabled, true);
   assert.equal(f.actions().filter(action => action === 'jog').length, 1);
 });
+
+test('a live stream can appear, drop and recover with no connect button or motion calls', async () => {
+  const f = fixture();
+  const reading = {...idle, mode: 'real_read_only', control_state: 'READ_ONLY'};
+  await f.respond({...reading, feedback_fresh: false, feedback_error: 'feedback_missing'});
+  assert.equal(f.get('actual').textContent, '—');
+  f.poll();
+  await f.respond(reading);
+  assert.equal(f.get('actual').textContent, '-11.00°');
+  assert.match(f.get('status').textContent, /只读/);
+  f.poll();
+  await f.respond({...reading, feedback_fresh: false, feedback_error: 'feedback_stale'});
+  assert.equal(f.get('actual').textContent, '—');
+  f.poll();
+  await f.respond({...reading, joints: joints(-12.38)});
+  assert.equal(f.get('actual').textContent, '-12.38°');
+  assert.deepEqual(f.actions(), ['info', 'info', 'info', 'info']);
+});
