@@ -601,11 +601,15 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
-    if nodes.core_bridge is not None:
-        try:
+    try:
+        host_cfg = {"enabled": True, **config.get("host_health", {})}
+        if host_cfg["enabled"] is True:
+            from host_health import build as build_host_health
+            plugins.append(build_host_health(nodes, namespace, host_cfg))
+        if nodes.core_bridge is not None:
             nodes.core_bridge.start()
-        except BaseException:
-            # No native heartbeat or motion command has been started yet.
-            nodes.close(stop_motion=False)
-            raise
+    except BaseException:
+        # No native heartbeat or motion command has been started yet.
+        nodes.close(stop_motion=False)
+        raise
     return plugins
