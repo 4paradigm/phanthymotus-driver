@@ -68,3 +68,14 @@ respectively. After three seconds without a frame, the card reports stale
 and clears measurements until a new frame arrives. The stream follows
 the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
 The monitor and topic contract are based on PR #799.
+
+## host_health
+
+`host_health` is enabled by default, including with older configurations. Set
+`host_health.enabled: false` to disable it. Use `query` for raw CPU, memory, root
+filesystem, thermal zones and fan PWM visible to the Driver. `start` publishes
+flat `data/json` samples at 1 Hz by default, `info` provides raw detail, and
+`stop` ends sampling. CPU usage needs two counter samples. Memory and disk
+capacities in the stream use GiB, and thermal zones report °C. Missing values
+are null. `pwm_raw` is the read-only 0–255 value from the single verified
+`pwmfan` device. Fan RPM and remote AOS/NOS metrics are unavailable.
