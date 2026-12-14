@@ -612,8 +612,14 @@ class LocoServoPlugin:
 
         sink = ControlSink(self._descriptor, self._apply,
                            on_watchdog=self._hold, on_abort=self._hold)
-        # Register before starting, so a concurrent stop can find and cancel it.
+        # Admission may predate an engage that already stopped an idle servo.
+        # Check under the same lock as _stop: either we see the latch or
+        # teardown sees our reservation. Release waits for guard() to drain.
+        gate = getattr(self._loco, "emergency_stop", None)
         with self._lock:
+            if gate is not None and gate.latched:
+                return {"state": "error", "command_sent": False,
+                        "error": "emergency_stop latched"}
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
@@ -639,6 +645,12 @@ class LocoServoPlugin:
 
         with self._lock:
             cancelled = not self._running or self._lifecycle_token != token
+            # Opening a ROS subscription drops the lifecycle lock. Never
+            # publish from this reservation if engage latched in that gap.
+            if not cancelled and gate is not None and gate.latched:
+                self._running = False
+                self._sink = None
+                cancelled = True
             if not cancelled:
                 self._sub_node = node
                 # Publish-thread registration is part of startup. Holding the

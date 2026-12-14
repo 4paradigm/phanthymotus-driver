@@ -1737,3 +1737,52 @@ def test_emergency_stop_inflight_dispatch(monkeypatch):
     card.guard(running, "move", {})
     assert loco._move_stop_event.is_set()
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("phase", ["before_registration", "opening_subscription"])
+def test_emergency_stop_cancels_admitted_servo_start(monkeypatch, phase):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    card, loco, calls = _stop_card(monkeypatch)
+    from loco_servo import LocoServoPlugin
+
+    servo = LocoServoPlugin({}, "robot", object(), loco._high_ctrl, loco_plugin=loco)
+    entered, proceed = threading.Event(), threading.Event()
+    opened, destroyed, repeats, results = [], [], [], []
+
+    def pause(stage):
+        if phase == stage:
+            entered.set()
+            assert proceed.wait(5)
+
+    def open_node(topic):
+        opened.append(object())
+        pause("opening_subscription")
+        return opened[-1]
+
+    monkeypatch.setattr(servo, "_chassis_conflict", lambda: pause("before_registration"))
+    monkeypatch.setattr(servo, "_open", open_node)
+    monkeypatch.setattr(servo, "_destroy_node", lambda node: destroyed.append(node) if node else None)
+    monkeypatch.setattr(servo, "_start_repeat", lambda: repeats.append(True))
+
+    def start():
+        results.append(servo.dispatch("start", {"input_topic": "/velocity"}))
+
+    worker = threading.Thread(target=start)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        stop = card.dispatch("engage", {})
+        assert stop["latched"] and stop["zero_sent"]
+        release = {"stop_id": stop["stop_id"], "confirm": True}
+        assert card.dispatch("release", release)["latched"]
+    finally:
+        proceed.set()
+        worker.join(5)
+
+    assert not worker.is_alive()
+    assert results[0]["state"] in ("error", "idle")
+    assert not servo._running and servo._sink is None and servo._sub_node is None
+    assert not repeats and destroyed == opened
+    assert len(opened) == int(phase == "opening_subscription")
+    assert calls == [(0, 0, 0, "default", 0)]
+    assert not card.dispatch("release", release)["latched"]
