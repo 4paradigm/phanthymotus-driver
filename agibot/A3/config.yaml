@@ -132,8 +132,6 @@ plugins:
     enabled: true
   face_play:
     enabled: true
-  skill_play:
-    enabled: true
   # --- advanced modules, opt-in like X2's slam ---
   controlled_spatial:
     enabled: true

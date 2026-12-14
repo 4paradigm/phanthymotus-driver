@@ -252,7 +252,6 @@ FULL_PLUGINS = {
     "speaker": {"enabled": True},
     "interaction": {"enabled": True},
     "resources": {"enabled": True}, "face_play": {"enabled": True},
-    "skill_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
 }
@@ -538,7 +537,7 @@ class ToolInventoryTests(unittest.TestCase):
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
             "waist_control", "motion_play", "tts", "audio", "interaction",
-            "face_play", "skill_play", "controlled_spatial", "spatial_map", "auto_charging",
+            "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
         }
         for name in expected_actuators:
@@ -564,8 +563,6 @@ class ToolInventoryTests(unittest.TestCase):
         for name in ("battery", "estop"):
             plugin = find_plugin(plugins, name)
             self.assertFalse(plugin.has_stream, f"{name} must not claim a stream without the wheel")
-        skill_play = find_plugin(plugins, "skill_play")
-        self.assertFalse(skill_play.has_stream, "skill_play must not claim a stream without the wheel")
 
     def test_wrapper_command_cards_visible_without_ros2_plugin_proto(self):
         # Degraded startup path: the canvas still gets the complete card inventory;
@@ -587,7 +584,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.assertTrue(nodes.face_play_pub is None)
             # non-wrapper cards all still present
             for name in ("mc_mode", "arm_control", "hand_control", "head_control",
-                         "motion_play", "tts", "skill_play"):
+                         "motion_play", "tts", "auto_charging"):
                 self.assertIn(name, names)
         finally:
             sys.modules.update(saved)
@@ -2895,8 +2892,6 @@ class RpcDispatchTests(unittest.TestCase):
         cases = [
             (find_plugin(self.plugins, "face_play"), "list", "RESOURCE_TYPE_EMOTICON"),
             (find_plugin(self.plugins, "audio"), "list", "RESOURCE_TYPE_AUDIO"),
-            (find_plugin(self.plugins, "skill_play"), "list", "RESOURCE_TYPE_SKILL"),
-            (find_plugin(self.plugins, "skill_play"), "list_offring_work", "RESOURCE_TYPE_OFFRING_WORK"),
         ]
         for plugin, action, expected_type in cases:
             result = plugin.dispatch(action, {})
@@ -3045,7 +3040,6 @@ class RpcDispatchTests(unittest.TestCase):
             "audio": "mouth",
             "interaction": "mouth",
             "face_play": "head",
-            "skill_play": ["base", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"],
             "controlled_spatial": "base",
             "auto_charging": "base",
         }
@@ -4237,200 +4231,6 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["SkillPilotService/AutoCharging"] = {"header": {"code": "8", "msg": "busy"}}
         with self.assertRaisesRegex(device.RpcError, "busy"):
             charging.dispatch("charge_start", {})
-
-    def test_skill_play_start_returns_session(self):
-        skill = find_plugin(self.plugins, "skill_play")
-        self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-1"}}
-        skill.dispatch("play", {"path": "/agibot/data/resources/default/skill/dance"})
-        skill.dispatch("pause", {"session_id": "s-1"})
-        pause_calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-        self.assertEqual(pause_calls[-1][1]["command"], "Pause")
-        self.assertEqual(pause_calls[-1][1]["session_id"], "s-1")
-
-    def test_skill_play_state_without_stream_reports_unknown(self):
-        skill = find_plugin(self.plugins, "skill_play")
-        result = skill.dispatch("state", {})
-        self.assertEqual(result, {"state": "unknown"})
-
-    def test_skill_play_schema_declares_x_completion(self):
-        schema = find_plugin(self.plugins, "skill_play").get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
-
-    def test_skill_play_play_reports_acp_completion(self):
-        # play is a long-running action: dispatch returns immediately with an
-        # action_id and a daemon worker polls the skill_status stream snapshot
-        # until a terminal state, then POSTs the ACP completion.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.02
-            skill.nodes.values["skill_status"] = {"state": "finished"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-9"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            self.assertEqual(result["state"], "playing")
-            self.assertTrue(result["action_id"].startswith("skill_play_"))
-            self.assertEqual(result["session_id"], "s-9")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(payload["session_id"], "s-9")
-            self.assertEqual(payload["final_state"], "finished")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_stop_play_settles_pending_waiter(self):
-        # stop_play must invalidate the polling worker AND post an immediate
-        # cancelled — a silent id clear leaves the ACP barrier pending to timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.2  # long enough to still be polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-2"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            skill.dispatch("stop_play", {"session_id": "s-2"})
-            time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "cancelled")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_framework_stop_stops_last_session(self):
-        # 6th PR review: the framework "stop" action must physically stop the
-        # running skill (SkillPilot Stop with the remembered session_id) and
-        # settle the ACP waiter — stop args carry no session_id.
-        # 7th PR review: settling also means an immediate cancelled post.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 0.2  # long enough to still be polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            self.transport.responses["SkillPilotService"] = {"data": {"session_id": "s-7"}}
-            result = skill.dispatch("play", {"path": "/agibot/skills/dance"})
-            skill.dispatch("stop", {})
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            self.assertEqual(calls[-1][1]["command"], "Stop")
-            self.assertEqual(calls[-1][1]["session_id"], "s-7")
-            time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "cancelled")
-            self.assertEqual(tool_name, "skill_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_second_play_settles_previous_and_stops_old_session(self):
-        # Same concurrency class as motion_play (ThreadingHTTPServer): a second
-        # play must settle the first waiter (immediate cancelled) and physically
-        # Stop the OLD session_id BEFORE the new Start arms — otherwise the
-        # robot runs two skills at once and the first barrier orphans.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 5.0  # keep both workers polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            responses = iter([{"data": {"session_id": "s-1"}},
-                              {"data": {"session_id": "s-2"}}])
-            def skill_handler(url, service):
-                if service.startswith("MotionControlActionService/GetAction"):
-                    return {"info": {"current_action": "MotionControlAction_MOTION"}}
-                if not service.startswith("SkillPilotService/SkillPackage"):
-                    return {"header": {"code": "0"}}
-                body = next(c for u, c in reversed(self.transport.calls)
-                             if "SkillPilotService/SkillPackage" in u)
-                # Start calls consume the queued session_ids; Stop reuses the old one.
-                if body.get("command") == "Start":
-                    return next(responses)
-                return {"data": {"session_id": body.get("session_id", "")}}
-            self.transport.handler = skill_handler
-            first = skill.dispatch("play", {"path": "/agibot/skills/a"})
-            second = skill.dispatch("play", {"path": "/agibot/skills/b"})
-            self.assertEqual(first["session_id"], "s-1")
-            self.assertEqual(second["session_id"], "s-2")
-            self.assertNotEqual(first["action_id"], second["action_id"])
-            time.sleep(0.3)
-            # exactly one post so far: the first action cancelled immediately
-            self.assertEqual([(c[0], c[1], c[3]) for c in captured],
-                             [(first["action_id"], "cancelled", "skill_play")])
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            # SkillPackage order: Start(path=a) … Stop(s-1) then Start(path=b) —
-            # the replacement stopped the OLD session, never the new one.
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            self.assertEqual([(c[1]["command"], c[1].get("session_id"),
-                               c[1].get("path")) for c in calls],
-                             [("Start", "", "/agibot/skills/a"),
-                              ("Stop", "s-1", ""),
-                              ("Start", "", "/agibot/skills/b")])
-            # the second worker is the only one left armed
-            self.assertEqual(skill._play_action_id, second["action_id"])
-            self.assertEqual(skill._last_session_id, "s-2")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_skill_play_simultaneous_plays_never_overlap(self):
-        # 10th PR review: two barrier-released plays must serialise through the
-        # lock-held settle→Stop-old-session→Start→arm transition: distinct ids,
-        # the loser cancelled once, and the OLD session stopped before the new
-        # Start fires.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            skill = find_plugin(self.plugins, "skill_play")
-            skill._POLL_INTERVAL_S = 5.0  # keep the survivor polling
-            skill.nodes.values["skill_status"] = {"state": "running"}
-            sessions = iter(["s-a", "s-b"])
-            def skill_handler(url, service):
-                if service.startswith("MotionControlActionService/GetAction"):
-                    return {"info": {"current_action": "MotionControlAction_MOTION"}}
-                if not service.startswith("SkillPilotService/SkillPackage"):
-                    return {"header": {"code": "0"}}
-                body = next(c for u, c in reversed(self.transport.calls)
-                             if "SkillPilotService/SkillPackage" in u)
-                if body.get("command") == "Start":
-                    return {"data": {"session_id": next(sessions)}}
-                return {"data": {"session_id": body.get("session_id", "")}}
-            self.transport.handler = skill_handler
-            first, second = run_concurrently(
-                lambda: skill.dispatch("play", {"path": "/agibot/skills/a"}),
-                lambda: skill.dispatch("play", {"path": "/agibot/skills/b"}))
-            self.assertEqual(len({first["action_id"], second["action_id"]}), 2)
-            loser = captured[0][0]
-            self.assertEqual(captured[0][1], "cancelled")
-            self.assertEqual(captured[0][2]["reason"], "replaced_by_new_play")
-            loser_result = second if loser == second["action_id"] else first
-            survivor_result = second if loser == first["action_id"] else first
-            self.assertEqual(skill._play_action_id, survivor_result["action_id"])
-            # the stopped session is the loser's, stopped BEFORE the new Start
-            calls = self.transport.calls_to("SkillPilotService", "SkillPackage")
-            stop_calls = [c for c in calls if c[1]["command"] == "Stop"]
-            self.assertEqual([c[1]["session_id"] for c in stop_calls], [loser_result["session_id"]])
-            self.assertLess(calls.index(stop_calls[0]), calls.index(calls[-1]))
-            skill.dispatch("stop", {})
-            time.sleep(0.3)
-            for action_id in (first["action_id"], second["action_id"]):
-                self.assertEqual(len([c for c in captured if c[0] == action_id]), 1)
-        finally:
-            device._acp_notify = original_notify
 
     # -- model resource --
 

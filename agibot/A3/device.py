@@ -1045,7 +1045,7 @@ class A3Nodes:
             print(f"[state] battery/estop subscriptions unavailable: missing {missing}", flush=True)
 
         plugins_cfg = config.get("plugins", {})
-        if any(plugins_cfg.get(name, {}).get("enabled") for name in ("auto_charging", "skill_play")):
+        if plugins_cfg.get("auto_charging", {}).get("enabled"):
             self._start_skill_state(namespace)
 
         # BMS and emergency channels are event/state reports, not high-rate
@@ -2348,12 +2348,6 @@ class A3Rpc:
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
         return self._unit(self.mdu_port, 52893).call("SkillPilotService", "AutoCharging", payload)
-
-    # -- ADU :50583 SkillPilotService --------------------------------------------------
-
-    def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
-        payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "SkillPackage", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -5190,250 +5184,6 @@ class FacePlayPlugin:
         raise ValueError(f"face_play: unknown action {action!r}")
 
 
-class SkillPlayPlugin:
-    """skill_play 卡片：技能包（舞蹈）播放控制 + 技能状态查询 + 技能资源列表
-    （原 skill_status 状态卡并入；resource_list 的 skill/offring_work 类散入）。
-
-      - play / pause / stop_play：ADU SkillPilotService/SkillPackage。path 为
-        skill 资源目录（list → skill）；Start 返回 session_id，Pause/Stop
-        需回传。舞蹈播放需要约 2 米安全净空（开发文档要求）。
-      - list / list_offring_work：GetResourceList skill / offring_work 类。
-      - state：查询 /skill/pilot/state 技能状态流最新快照
-        （核数/电池/自主充电状态；流需要 a3_aimdk protobuf wheel + skillpilot
-        开启 ros2 后端，wheel 缺失时返回 unknown）。
-    """
-
-    ACTIONS = {
-        "list": ([], "列出可用 skill 技能包资源（GetResourceList skill 类）"),
-        "list_offring_work": ([], "列出可用演出作品资源（GetResourceList offring_work 类）"),
-        "play": (["path"], "播放技能包（异步：返回 action_id，完成后回报 ACP）"),
-        "pause": (["session_id"], "暂停技能播放"),
-        "stop_play": (["session_id"], "停止技能播放"),
-        "state": ([], "查询技能状态流最新快照（核数/电池/自主充电状态）"),
-    }
-
-    # 技能（舞蹈）时长上界 —— x-completion 超时与之对齐（g1 导航 180 s 的同款思路）。
-    PLAY_TIMEOUT_S = 600
-    _POLL_INTERVAL_S = 1.0
-
-    # /skill/pilot/state 流快照里可视为“技能已结束”的字段。
-    _TERMINAL_STATES = {"idle", "finished", "complete", "completed", "stop",
-                        "stopped", "stop_play", "error", "failed", "failure"}
-
-    def __init__(self, nodes):
-        self.nodes = nodes
-        self.has_stream = "skill_status" in nodes.streams
-        self._play_action_id = None
-        self._last_session_id = None
-        self._unrecognized_snapshot_logged = False
-        # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
-        # _play_action_id / _last_session_id must be atomic (MotionPlayPlugin 同款).
-        self._play_lock = threading.Lock()
-
-    def get_tool(self):
-        topic_out = None
-        if self.has_stream:
-            stream = self.nodes.streams["skill_status"]
-            topic_out = [{"topic": stream["topic"], "format": stream["format"]}]
-        schema = action_schema(self.ACTIONS, {
-            "path": {"type": "string", "description": "skill 资源目录绝对路径（list → skill）"},
-            "session_id": {"type": "string", "description": "技能会话 id（play 返回）"},
-        })
-        # 技能包/舞蹈驱动全身 —— 与 motion_play 同款全通道声明。
-        schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
-                                "waist", "head"]
-        # play 为长时间动作（舞蹈动辄数十秒）：声明 ACP 完成契约，由后台线程
-        # 轮询 skill_status 流快照判定终态后回报（g1/tianyi 导航同款）。
-        schema["x-completion"] = {"actions": ["play"], "timeout": self.PLAY_TIMEOUT_S}
-        return tool("skill_play", "actuator", "技能包/舞蹈播放控制 + 技能资源列表（SkillPackage + GetResourceList RPC；"
-                                             "播放需 ~2m 安全净空，Start 返回 session_id 供暂停/停止使用；"
-                                             "播放为异步：轮询 skill_status 流回报 ACP 完成事件；"
-                                             "state 查询技能状态流）",
-                    schema, topic_out=topic_out)
-
-    def start(self):
-        pass
-
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        调用方必须持有 _play_lock。返回被结算的 (action_id, session_id)
-        （None 表示无挂起），供调用方在锁外按旧 session_id 执行物理停止。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。
-        """
-        action_id, self._play_action_id = self._play_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "skill_play")
-        return (action_id, self._last_session_id) if action_id is not None else None
-
-    def stop(self):
-        # 插件生命周期卸载：与框架 stop 同款 —— 有技能在跑就先物理停止并结算，
-        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
-        with self._play_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped",
-                                                      "session_id": self._last_session_id or ""})
-        if prior is not None:
-            try:
-                self.nodes.rpc.skill_package("Stop", "", prior[1] or "")
-            except Exception:
-                pass
-
-    # Keys that could carry the skill session's own state. `skill_status` now
-    # carries the MDU's SkillPilotState over MQTT, not the ROS SkillStatus mirror
-    # it used to hold; neither message's field names have been verified against a
-    # vendor proto, so this stays a scan rather than a field read.
-    _STATE_KEYS = ("state", "status", "skill_state", "session_state")
-
-    def _snapshot_has_state_key(self, snapshot):
-        if not isinstance(snapshot, dict):
-            return False
-        for key in self._STATE_KEYS:
-            if key in snapshot:
-                return True
-            nested = snapshot.get("data")
-            if isinstance(nested, dict) and key in nested:
-                return True
-        return False
-
-    def _snapshot_terminal(self, snapshot=None):
-        """Probe the skill_status stream snapshot for a terminal state, defensively.
-
-        Accept a top-level or nested `state`/`status`/`skill_state`/`session_state`
-        string whose value (name or enum-ish int ≥ 3) marks the skill no longer
-        playing. Anything unrecognized counts as still-playing — the timeout is
-        the backstop, and `_play_worker` warns once when the snapshot carries none
-        of these keys at all, which is the case that would otherwise wait out the
-        whole timeout with nothing in the log.
-        """
-        if snapshot is None:
-            snapshot = self.nodes.snapshot("skill_status")
-        if not snapshot:
-            return None
-        for key in self._STATE_KEYS:
-            value = snapshot.get(key) if isinstance(snapshot, dict) else None
-            if isinstance(value, str) and value.strip().lower() in self._TERMINAL_STATES:
-                return value
-            # Common protobuf enum pattern: 0=IDLE 1=RUNNING 2=PAUSED 3+=done/fail.
-            if isinstance(value, int) and value >= 3:
-                return value
-            nested = snapshot.get("data") if isinstance(snapshot, dict) else None
-            if isinstance(nested, dict):
-                inner = nested.get(key)
-                if isinstance(inner, str) and inner.strip().lower() in self._TERMINAL_STATES:
-                    return inner
-        return None
-
-    def _play_worker(self, action_id, session_id, path):
-        # Superseded guard: a newer play took over the stream — never fire a
-        # stale completion (g1 _acp_wait_nav pattern). Terminal posts are
-        # capture-and-clear under the lock so a concurrent cancel and a natural
-        # finish never double-report.
-        with self._play_lock:
-            if self._play_action_id != action_id:
-                return
-        deadline = time.time() + self.PLAY_TIMEOUT_S
-        result = {"path": path, "session_id": session_id}
-        while time.time() < deadline:
-            time.sleep(self._POLL_INTERVAL_S)
-            with self._play_lock:
-                if self._play_action_id != action_id:
-                    return
-            snapshot = self.nodes.snapshot("skill_status")
-            if snapshot and not self._unrecognized_snapshot_logged \
-                    and not self._snapshot_has_state_key(snapshot):
-                # Without this the first real run of a play just sits here until
-                # PLAY_TIMEOUT_S with no explanation.
-                print(f"[skill_play] SkillPilotState has none of "
-                      f"{'/'.join(self._STATE_KEYS)}; completion falls back to the "
-                      f"{self.PLAY_TIMEOUT_S}s timeout", flush=True)
-                self._unrecognized_snapshot_logged = True
-            terminal = self._snapshot_terminal(snapshot)
-            if terminal is not None:
-                result["final_state"] = terminal
-                self._finish(action_id, "completed", result)
-                return
-        result["error"] = f"skill play not finished within {self.PLAY_TIMEOUT_S}s"
-        self._finish(action_id, "error", result)
-
-    def _finish(self, action_id, status, result):
-        """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。"""
-        with self._play_lock:
-            if self._play_action_id != action_id:
-                return  # 已被取消/顶替，终态由对方回报
-            self._play_action_id = None
-        _acp_notify(action_id, status, result, "skill_play")
-
-    def dispatch(self, action, args):
-        if action == "start":
-            return {"state": "ready"}
-        if action == "stop":
-            # Framework stop must physically stop the skill session — otherwise
-            # the skill keeps running and the ACP worker reports completion later.
-            # With nothing armed the call stays inert (canvas lifecycle toggles
-            # must not spam SkillPilot Stop when no skill is playing).
-            with self._play_lock:
-                if self._play_action_id is None:
-                    return {"state": "idle"}
-                prior = self._settle_active(
-                    "cancelled", {"reason": "cancelled_by_framework",
-                                  "session_id": self._last_session_id or ""})
-                stop_session = prior[1] or ""
-            response = jsonable(self.nodes.rpc.skill_package("Stop", "", stop_session))
-            return {"state": "stopped", "response": response}
-        if action == "info":
-            return {"state": "ready", "has_stream": self.has_stream}
-        if action == "list":
-            response = self.nodes.rpc.resource_list("skill")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "list_offring_work":
-            response = self.nodes.rpc.resource_list("offring_work")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "play":
-            path = args.get("path", "")
-            _require(path, "path 不能为空")
-            rejected = _motion_gate(self.nodes.rpc, "skill_play")
-            if rejected:
-                return rejected
-            # 新播放顶替旧播放：先结算旧等待线程（立即 cancelled）并在锁内按旧
-            # session_id 物理停止 —— 顺序不能反，否则 Stop 打断的是新会话
-            # （ThreadingHTTPServer 使并发 play 可达，MotionPlayPlugin 同款）。
-            # 结算→Stop→Start→武装在同一把锁内完成（10th PR review）：并发
-            # play 不会重叠下发，也不会互相顶掉对方的 id。
-            with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_play"})
-                if prior is not None and prior[1]:
-                    try:
-                        self.nodes.rpc.skill_package("Stop", "", prior[1])
-                    except Exception:
-                        pass
-                response = jsonable(self.nodes.rpc.skill_package("Start", path))
-                session_id = (response.get("data") or {}).get("session_id", "")
-                action_id = f"skill_play_{uuid4().hex[:8]}"
-                self._play_action_id = action_id
-                # 记住当前会话：框架 stop 要按它调用 SkillPilot Stop，
-                # 而 stop 入参里并不会带 session_id。
-                self._last_session_id = session_id
-            threading.Thread(target=self._play_worker,
-                             args=(action_id, session_id, path), daemon=True).start()
-            return {"state": "playing", "action_id": action_id,
-                    "session_id": session_id, "path": path, "response": response}
-        if action == "pause":
-            return jsonable(self.nodes.rpc.skill_package("Pause", "", args.get("session_id", "")))
-        if action == "stop_play":
-            # Stopping the session also settles any pending ACP waiter (an
-            # immediate cancelled post, not a silent id clear).
-            with self._play_lock:
-                self._settle_active("cancelled", {"reason": "cancelled_by_request",
-                                                  "session_id": args.get("session_id", "")})
-            return jsonable(self.nodes.rpc.skill_package("Stop", "", args.get("session_id", "")))
-        if action == "state":
-            snapshot = self.nodes.snapshot("skill_status")
-            return snapshot or {"state": "unknown"}
-        raise ValueError(f"skill_play: unknown action {action!r}")
-
-
 class ControlledSpatialPlugin:
     """ADU mapping, relocalization, waypoint management and ACP navigation."""
 
@@ -6956,8 +6706,7 @@ def build_plugins(config, namespace, ros2):
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
     absorbs arm_compliance; tts absorbs media_play; audio absorbs audio_play +
     volume + the audio resource list; interaction absorbs mic_source; motion_play /
-    face_play / skill_play absorb their own resource-list queries (resource_list
-    card dissolved); skill_play absorbs skill_status; controlled_spatial merges
+    face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
@@ -7042,8 +6791,6 @@ def build_plugins(config, namespace, ros2):
         plugins["model"] = ModelPlugin(nodes)
     if enabled("face_play") and wrapper_cmds:
         plugins["face_play"] = FacePlayPlugin(nodes)
-    if enabled("skill_play"):
-        plugins["skill_play"] = SkillPlayPlugin(nodes)
     # --- advanced modules, config-gated (like X2's slam) ---
     if enabled("controlled_spatial"):
         plugins["controlled_spatial"] = ControlledSpatialPlugin(nodes)
