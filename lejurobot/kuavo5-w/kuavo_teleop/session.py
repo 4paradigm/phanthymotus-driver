@@ -116,10 +116,9 @@ class PreviewSession:
                 return
             self.rejected += 1
             self.last_error = str(error)[:256]
-            if str(error) in TRANSIENT_INPUT_ERRORS:
-                # One duplicated or out-of-order frame is noise, not a failure.
-                return
-            self._hold(self.last_error)
+            # No input condition ends the operator session: the frame is simply
+            # dropped and the next good one continues.
+            return
 
     @staticmethod
     def _button_pressed(frame, side, name):
@@ -153,7 +152,12 @@ class PreviewSession:
                             # slow frame rate must not drop an established mapping.
                             self._hold("input_gap", keep_release=True)
                     else:
-                        self._hold("tracking_space_or_connection_changed", invalidate=True)
+                        # A new tracking space or connection is normal (the headset
+                        # re-localised). Re-anchor silently instead of stopping.
+                        self.anchor = None
+                        self.preview = None
+                        self._processed = None
+                        self._seed = self.model.neutral()
                 self.source, self.epochs = source, epochs
                 self.latest, self.last_sequence = frame, frame["sequence"]
                 self.accepted += 1
@@ -306,6 +310,17 @@ class PreviewSession:
             if key == self._processed:
                 return
             self._processed = key
+            try:
+                self._solve_and_preview(frame)
+            except (ValueError, TypeError, ZeroDivisionError) as exc:
+                # A solver edge case must never kill the session or the
+                # transport: hold the measured pose and keep connected.
+                self.last_error = str(exc)[:256]
+                self._hold_measured(frame, str(exc))
+            return
+
+    def _solve_and_preview(self, frame):
+        with self.lock:
             origin, alignment = self.anchor["frame"], self.anchor["alignment"]
             results, targets = {}, {}
             fell_back = False
@@ -386,6 +401,23 @@ class PreviewSession:
                             "received_monotonic_ns": frame["received_monotonic_ns"]}
             self.state, self.reason = "ready", "preview_only_no_motion"
             self.preview["orientation_fallback"] = fell_back
+
+
+    def _hold_measured(self, frame, detail):
+        with self.lock:
+            results, targets = {}, {}
+            for side in SIDES:
+                held_pose = self.model.forward(side, self._seed[side])[0]
+                targets[side] = held_pose
+                results[side] = self.model.solve(side, held_pose, self._seed[side])
+            self.preview = {"arms": results, "targets": targets,
+                            "head": self.model.head(identity(), self._head_seed),
+                            "mapping_epoch": self.mapping_epoch,
+                            "source_sequence": self.last_sequence,
+                            "received_monotonic_ns": frame["received_monotonic_ns"],
+                            "orientation_fallback": False,
+                            "ik_unreachable": detail}
+            self.state, self.reason = "ready", "preview_only_no_motion"
 
     def output(self):
         """Latest preview for an output stage; caller must not mutate it."""

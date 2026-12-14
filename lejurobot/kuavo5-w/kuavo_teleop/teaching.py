@@ -66,7 +66,11 @@ class KuavoTeachingPlugin:
                             "录制在 teleop_control 卡完成，本卡不录制、不改标定。"),
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
-                "properties": {"action": {"type": "string", "enum": list(actions)},
+                "properties": {"action": {"type": "string", "enum": list(actions),
+                                          "oneOf": [{"const": name,
+                                                     "title": {"run": "运行技能",
+                                                               "preview": "预览"}.get(name, name)}
+                                                    for name in actions]},
                                "asset_id": fields["asset_id"], "execute": fields["execute"],
                                "preview_id": fields["preview_id"],
                                "workspace_clear": fields["workspace_clear"],

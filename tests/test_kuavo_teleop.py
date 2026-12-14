@@ -189,8 +189,8 @@ class SessionTest(unittest.TestCase):
                        lambda f: f.update(received_monotonic_ns=self.clock.now+1_000_000)]:
             with self.subTest(mutate=mutate):
                 self.assertFalse(self.send(grip=1., mutate=mutate))
-                self.assertFalse(self.session.engaged)
-                self.assertIsNone(self.session.preview)
+                # A bad frame is dropped; it never ends the operator session.
+                self.assertTrue(self.session.engaged)
 
     def test_sequence_and_receive_time_regression_are_rejected(self):
         self.send()
@@ -205,11 +205,10 @@ class SessionTest(unittest.TestCase):
         self.session.start("/teleop/command")
         self.assertTrue(self.send(mutate=lambda f: f.update(device_id="different-headset")))
 
-    def test_new_connection_can_restart_sequence_and_space_but_needs_calibration(self):
+    def test_a_new_connection_epoch_reanchors_without_stopping(self):
         self.engage()
         self.assertTrue(self.send(grip=1., mutate=lambda f: f.update(connection_epoch=2, space_epoch=0, sequence=0)))
-        self.assertFalse(self.session.info()["mapped"])
-        self.assertFalse(self.session.engaged)
+        self.assertTrue(self.session.engaged, "the session survives a reconnect")
         self.assertFalse(self.send(mutate=lambda f: f.update(connection_epoch=1)))
 
     def test_new_tracking_space_invalidates_the_baseline(self):
