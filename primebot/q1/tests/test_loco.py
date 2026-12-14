@@ -21,7 +21,51 @@ from rclpy.qos import qos_profile_sensor_data
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.vendor_runtime import DriverBundle, DualDomainROS2, make_handler
 from main import build_plugins
-from loco import move_parameters
+from loco import move_parameters, timed_publish_duration
+
+
+class TimingTest(unittest.TestCase):
+    def test_single_axis_calibration(self):
+        for vx, vy, yaw, duration, expected in (
+                (.2, 0, 0, 2, 1.565), (.2, 0, 0, 2.45, 2), (.2, 0, 0, 5, 4.468),
+                (-.2, 0, 0, 2, 2.573), (-.2, 0, 0, 4, 4 + 2 / 15), (-.2, 0, 0, 5, 5),
+                (0, 0, 45, 1, 1.24), (0, 0, -45, 3, 3.9), (0, 0, -45, 4, 5),
+                (0, 0, 45, .5, .62), (0, 0, -45, .5, .65),
+                (0, 0, 45, 4.01, 4.9724), (0, 0, -45, 4.01, 5),
+                (0, 0, 40, 2, 2), (-.21, 0, 0, 2, 2),
+                (.2, 0, 45, 2, 2), (0, .2, 45, 2, 2), (-.2, .2, 0, 2, 2)):
+            with self.subTest(vx=vx, vy=vy, yaw=yaw, duration=duration):
+                self.assertAlmostEqual(timed_publish_duration(vx, vy, yaw, duration), expected)
+
+    def test_short_straight_moves(self):
+        for vx, at_one, at_two in ((.2, .5983333333, 1.565), (-.2, 1.7928333333, 2.573)):
+            with self.subTest(vx=vx):
+                self.assertEqual(timed_publish_duration(vx, 0, 0, .1), .1)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, .55), (.1 + at_one) / 2)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, 1), at_one)
+                self.assertAlmostEqual(timed_publish_duration(vx, 0, 0, 1.5), (at_one + at_two) / 2)
+
+    def test_timing_is_continuous_and_nondecreasing(self):
+        for vx, yaw in ((.2, 0), (-.2, 0), (0, 45), (0, -45)):
+            for t in (1, 2, 2.45, 4):
+                with self.subTest(vx=vx, yaw=yaw, duration=t):
+                    before, at, after = (timed_publish_duration(vx, 0, yaw, t + dt)
+                                         for dt in (-1e-6, 0, 1e-6))
+                    self.assertLessEqual(before, at)
+                    self.assertLessEqual(at, after)
+                    self.assertAlmostEqual(before, after, places=5)
+
+    def test_deployment_overrides(self):
+        with patch.dict(os.environ, Q1_REVERSE_TIMES_S="2.5,4,5", Q1_LEFT_TURN_SCALE="1.1"):
+            self.assertEqual(timed_publish_duration(-.2, 0, 0, 3), 3.25)
+            self.assertEqual(timed_publish_duration(-.2, 0, 0, 1), 1.75)
+            self.assertAlmostEqual(timed_publish_duration(0, 0, 45, 2), 2.2)
+        with patch.dict(os.environ, Q1_FORWARD_TIMES_S="1,2,4", Q1_RIGHT_TURN_SCALE="0.5"):
+            self.assertEqual(timed_publish_duration(.2, 0, 0, 1), .1)
+            self.assertEqual(timed_publish_duration(0, 0, -45, .1), .1)
+        with patch.dict(os.environ, Q1_FORWARD_TIMES_S="1,2,6"):
+            with self.assertRaises(ValueError):
+                move_parameters({"vx": .2, "duration": 2})
 
 
 class LocoTest(unittest.TestCase):
@@ -35,7 +79,7 @@ class LocoTest(unittest.TestCase):
                 callbacks.put((self.path, data))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(json.dumps({"ok": True, "action_id": data["action_id"]}).encode())
 
         core = HTTPServer(("127.0.0.1", 0), Core)
         threading.Thread(target=core.serve_forever, daemon=True).start()
@@ -159,18 +203,13 @@ class LocoTest(unittest.TestCase):
         return result
 
     def test_timed_left_turn_calibration(self):
-        from motion import timed_publish_duration
-
-        for vx, vy, yaw, duration, applied in (
-                (0, 0, 45, 1, 1.24), (0, 0, 45, 5, 5), (0, 0, -45, 2, 2),
-                (0, 0, 40, 2, 2), (.2, 0, 45, 2, 2), (0, .2, 45, 2, 2), (-.2, 0, 0, 2, 2.4)):
-            with self.subTest(vx=vx, vy=vy, yaw=yaw, duration=duration):
-                self.assertAlmostEqual(timed_publish_duration(
-                    {"vx": vx, "vy": vy, "vyaw": yaw, "duration": duration}), applied)
-        result = self.expect_status(self.call("move", vyaw=45, duration=2), "completed")
+        reply = self.call("move", vyaw=45, duration=2)
+        self.assertAlmostEqual(reply["applied_duration_s"], 2.48)
+        result = self.expect_status(reply, "completed")
         self.assertEqual(result["requested_turn_deg"], 90)
         self.assertEqual(result["requested_duration_s"], 2)
         self.assertAlmostEqual(result["applied_duration_s"], 2.48)
+        self.assertAlmostEqual(result["published_duration_s"], 2.48, delta=.1)
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
         self.assertTrue(any(math.isclose(frame[3], math.radians(45)) for frame in self.frames))
 
@@ -186,11 +225,13 @@ class LocoTest(unittest.TestCase):
         moved = self.call("move", vx=.25, duration=.15)
         self.expect_status(moved, "completed")
         self.assertNotEqual(moved["action_id"], failed["action_id"])
-        stopping = self.call("move", vx=.25, duration=5)
+        stopping = self.call("move", vx=-.2, duration=2)
         self.wait(lambda: self.call("info")["state"] == "publishing")
         self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.call("stop"), {"state": "idle"})
-        self.expect_status(stopping, "stopped")
+        stopped = self.expect_status(stopping, "stopped")
+        self.assertAlmostEqual(stopped["applied_duration_s"], 2.573)
+        self.assertLess(stopped["published_duration_s"], stopped["applied_duration_s"])
         self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
         self.assertEqual(self.call("start"), {"state": "ready"})

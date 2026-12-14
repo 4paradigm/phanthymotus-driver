@@ -18,20 +18,6 @@ STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_
 ZERO = (0.0, 0.0, 0.0)
 
 
-def timed_publish_duration(args):
-    duration = args["duration"]
-    if args["vx"] == args["vy"] == 0 and args["vyaw"] == 45.0:
-        # Four 2 s left turns averaged 72.57 degrees against a 90-degree target.
-        return min(5.0, duration * 1.24)
-    if args["vx"] != -0.20 or args["vy"] or args["vyaw"]:
-        return duration
-    # Q1 reverse, 0.20 m/s: the 40 cm tape trial took 2.4 s; 5 s met the
-    # 1 m tolerance. Interpolate smoothly to the original duration bounds.
-    if duration <= 2.0:
-        return duration + 0.4 * (duration - 0.1) / 1.9
-    return duration + 0.4 * (5.0 - duration) / 3.0
-
-
 class MotionCancelled(Exception):
     """The driver stopped dispatching an active mode transition."""
 
@@ -113,6 +99,8 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
+            if action == "move":
+                self.state.update(requested_duration_s=args["duration"], applied_duration_s=args["publish_duration"])
             self.worker = Thread(target=self.run, args=(action, args, completion), daemon=True)
             try:
                 self.worker.start()
@@ -224,6 +212,7 @@ class MotionController:
         self.cleanup_source = True
         self.input_source(McInputAction.INPUTACTION_ADD)
         start_pose = None
+        started = None
         brake = {}
         try:
             if self.cancel.is_set():
@@ -236,20 +225,24 @@ class MotionController:
             start_pose = self.feedback.pose
             if start_pose and time.monotonic() - start_pose[0] > 0.5:
                 start_pose = None
-            publish_duration = timed_publish_duration(args)
-            deadline = time.monotonic() + publish_duration
+            started = time.monotonic()
+            deadline = started + args["publish_duration"]
             while time.monotonic() < deadline:
                 with self.lock:
                     if self.cancel.is_set():
                         break
                     self.publish(velocity)
-                    self.state = {"state": "publishing", "busy": True, "action": action}
+                    self.state["state"] = "publishing"
                 self.cancel.wait(min(0.02, max(0, deadline - time.monotonic())))
         finally:
             try:
                 brake_pose = self.feedback.pose
                 brake_ns = time.time_ns()
                 self.publish(ZERO)
+                if started is not None:
+                    elapsed = time.monotonic() - started
+                    with self.lock:
+                        self.state["published_duration_s"] = elapsed
                 if (start_pose and brake_pose and args.get("vyaw") == 0 and brake_pose[1] > start_pose[1]
                         and time.monotonic() - brake_pose[0] <= 0.5):
                     brake = brake_sample(start_pose, brake_pose, brake_ns)
@@ -260,15 +253,13 @@ class MotionController:
             return
         self.wait_for_standstill()
         if not self.cancel.is_set():
-            return self.timed_result(args, publish_duration, start_pose, brake)
+            return self.timed_result(args, start_pose, brake)
 
-    def timed_result(self, args, publish_duration, start_pose, brake):
-        result = {"requested_duration_s": args["duration"], "applied_duration_s": publish_duration}
+    def timed_result(self, args, start_pose, brake):
         if args["vyaw"] != 0:
-            result["requested_turn_deg"] = args["vyaw"] * args["duration"]
-            return result
+            return {"requested_turn_deg": args["vyaw"] * args["duration"]}
         expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
-        result.update(commanded_x_m=expected_x, commanded_y_m=expected_y)
+        result = {"commanded_x_m": expected_x, "commanded_y_m": expected_y}
         end_pose = self.feedback.pose
         if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
             x, y = displacement(start_pose, end_pose)
