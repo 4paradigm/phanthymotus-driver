@@ -324,11 +324,22 @@ class SessionTest(unittest.TestCase):
         self.send(grip=1.)
         self.assertFalse(self.session.engaged)
 
-    def test_unreachable_input_discards_the_previous_ik_result(self):
+    def test_unreachable_input_holds_the_last_target_instead_of_dropping(self):
         self.engage()
+        held = copy.deepcopy(self.session.preview)
         self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
+        self.session.step()
         self.assertTrue(self.session.info()["reason"].startswith("ik_unreachable"))
+        self.assertEqual(self.session.preview, held, "the last reachable target is kept")
+        self.assertTrue(self.session.engaged)
+
+    def test_a_second_of_unreachable_targets_finally_drops_the_session(self):
+        self.engage()
+        for _ in range(31):
+            self.send(grip=1., mutate=lambda f: f["left"]["position"].__setitem__(0, 8.))
+            self.session.step()
         self.assertIsNone(self.session.preview)
+        self.assertFalse(self.session.engaged)
 
     def test_info_and_feedback_are_detached_and_pass_the_real_pico_validator(self):
         self.engage()

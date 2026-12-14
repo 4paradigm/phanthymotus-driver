@@ -20,6 +20,7 @@ from common.teleop_contract import (
 from .model import PreviewModel, SIDES, multiply, quaternion_matrix, rotate, transpose
 
 INPUT_GRACE_NS = 750_000_000  # slow frames pause output but keep the mapping
+IK_HOLD_FRAMES = 30          # 1 s of unreachable targets before dropping
 
 
 def host_clock_id():
@@ -66,6 +67,7 @@ class PreviewSession:
         self._button_fired = False
         self._must_release_buttons = False
         self._processed = None
+        self._ik_failures = 0
         self._seed = self.model.neutral()
         self._head_seed = [0., 0.]
         self.state, self.reason = "idle", None
@@ -194,6 +196,7 @@ class PreviewSession:
         self._must_release_buttons = True
         self.preview = None
         self._processed = None
+        self._ik_failures = 0
         self._seed = self.model.neutral()
         if button == "reset":
             self.anchor = None
@@ -322,10 +325,18 @@ class PreviewSession:
             if not all(r["converged"] for r in results.values()):
                 worst = max(results.values(), key=lambda r: r["position_error_m"])
                 side = max(SIDES, key=lambda s: results[s]["position_error_m"])
-                self._hold(f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
-                           f"o={worst['orientation_error_rad']:.2f}rad,"
-                           f"fallback={fell_back}")
+                detail = (f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
+                          f"o={worst['orientation_error_rad']:.2f}rad,fallback={fell_back}")
+                self._ik_failures += 1
+                if self.preview is not None and self._ik_failures <= IK_HOLD_FRAMES:
+                    # The operator reached past the workspace. Hold the last reachable
+                    # target instead of dropping the session; the arm stays put and
+                    # resumes as soon as the hand comes back.
+                    self.state, self.reason = "ready", detail + ",holding"
+                    return
+                self._hold(detail)
                 return
+            self._ik_failures = 0
             relative_head = multiply(quaternion_matrix(frame["head_reference"]["orientation_xyzw"]),
                                      transpose(quaternion_matrix(origin["head_reference"]["orientation_xyzw"])))
             head_r = multiply(multiply(alignment, relative_head), transpose(alignment))
