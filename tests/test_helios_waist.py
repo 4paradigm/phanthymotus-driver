@@ -330,6 +330,69 @@ def test_soft_limits_can_use_the_read_only_rpc_path(waist):
     asyncio.run(run())
 
 
+def test_cancelled_move_never_loads_or_starts():
+    async def run():
+        session = controller.InexWaistSession()
+        cancel = threading.Event()
+        cancel.set()
+        session.sample = AsyncMock()
+        session.rpc = AsyncMock()
+        session._native_command = AsyncMock()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await session.move([0, 0, 0, 3], 5, cancel,
+                               timeout=10, start_timeout=2, tolerance=1.0)
+        session.sample.assert_not_awaited()
+        session.rpc.assert_not_awaited()
+        session._native_command.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_cancel_after_load_clears_queue_without_start():
+    async def run():
+        session = controller.InexWaistSession()
+        cancel = threading.Event()
+        calls = []
+
+        async def native(action, args=()):
+            calls.append(action)
+            if action == "load":
+                cancel.set()
+            return {}
+
+        session.sample = AsyncMock(return_value=SimpleNamespace(not_ready=None))
+        session.rpc = AsyncMock(return_value={})
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await session.move([0, 0, 0, 3], 5, cancel,
+                               timeout=10, start_timeout=2, tolerance=1.0)
+        assert calls == ["load", "cancel"]
+
+    asyncio.run(run())
+
+
+def test_safe_stop_rejects_nonempty_queue():
+    async def run():
+        session = controller.InexWaistSession()
+        session.native = object()
+        session.sample = AsyncMock(return_value=SimpleNamespace(
+            planner_state=0, global_active=0, speeds_deg_s=(0, 0, 0, 0)))
+        replies = {
+            "halt": {},
+            "cancel": {},
+            "query": {"global_active": 0, "planner_state": 0, "waypoint_total": 1},
+        }
+
+        async def native(action, args=()):
+            return replies[action]
+
+        session._native_command = native
+        with pytest.raises(RuntimeError, match="still active"):
+            await session.safe_stop()
+
+    asyncio.run(run())
+
+
 def test_async_long_action_returns_id_and_reports_completion(monkeypatch):
     backend = MagicMock()
     backend.feedback.return_value = SimpleNamespace(powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0))

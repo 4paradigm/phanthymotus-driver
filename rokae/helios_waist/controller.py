@@ -385,11 +385,26 @@ class InexWaistSession:
             await asyncio.sleep(0.1)
 
     async def move(self, target, speed_percent, cancel, *, timeout, start_timeout, tolerance):
+        if cancel.is_set():
+            raise RuntimeError("motion cancelled before start")
         sample = await self.sample()
         self.require_ready(sample)
+        if cancel.is_set():
+            raise RuntimeError("motion cancelled before start")
         await self.rpc("robot/set_motion_profile", {"part": PART, "profile": 1})
+        if cancel.is_set():
+            raise RuntimeError("motion cancelled before start")
         await self._native_command("load", (list(target), speed_percent / 100.0))
+        if cancel.is_set():
+            try:
+                await self._native_command("cancel")
+            except Exception as exc:
+                raise RuntimeError("motion cancelled but queue clear failed") from exc
+            raise RuntimeError("motion cancelled before start")
         await self._native_command("start")
+        if cancel.is_set():
+            await self.safe_stop()
+            raise RuntimeError("motion cancelled after start")
         deadline = time.monotonic() + timeout
         start_deadline = time.monotonic() + start_timeout
         started = False
@@ -439,8 +454,8 @@ class InexWaistSession:
             return
         try:
             await self._native_command("halt")
-        except Exception:
-            return
+        except Exception as exc:
+            raise RuntimeError("waist halt failed; queue state is unverified") from exc
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             try:
@@ -453,8 +468,14 @@ class InexWaistSession:
             await asyncio.sleep(0.05)
         try:
             await self._native_command("cancel")
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError("waist cancel failed; queue state is unverified") from exc
+        try:
+            plan = await self._native_command("query")
+        except Exception as exc:
+            raise RuntimeError("waist queue state is unavailable") from exc
+        if plan.get("global_active") or plan.get("waypoint_total"):
+            raise RuntimeError("waist queue is still active after stop")
 
 
 class InexWaistController:
