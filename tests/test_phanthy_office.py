@@ -69,6 +69,8 @@ def test_card_contract():
     schema = definition["inputSchema"]
     assert schema["x-completion"]["actions"] == ["print"]
     assert set(schema["x-action-params"]) >= {"list", "print"}
+    assert schema["x-action-params"]["list"]["params"] == ["status"]
+    assert schema["properties"]["status"]["enum"] == ["未入场", "已入场", "已离场", "all"]
     # Detect is the settings dialog's 检测 button, not a card action: listed, it
     # showed in the action dropdown and was offered to the agent.
     assert "detect" not in schema["properties"]["action"]["enum"]
@@ -82,6 +84,12 @@ def test_card_contract():
     assert config["properties"]["page_url"]["oneOf"] == config["properties"]["printer"]["oneOf"] == []
     # Nothing is detected on its own; the form says how to get choices.
     assert "点右边的「检测」" in config["properties"]["page_url"]["description"]
+
+
+def test_stop_returns_idle_lifecycle_state(plugin):
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    assert plugin.dispatch("info", {}) == {"state": "ready"}
+    assert plugin.dispatch("stop", {}) == {"state": "idle"}
 
 
 def _form(plugin):
@@ -266,6 +274,270 @@ def test_list(plugin):
     plugin.reply = lambda job: {"ok": True, "date": "2026-11-24", "visits": [{"name": "张三"}]}
     assert plugin.dispatch("list", {}) == {"status": "listed", "date": "2026-11-24", "count": 1,
                                            "visits": [{"name": "张三"}]}
+    assert "status" not in plugin.calls[0]
+
+
+def test_list_passes_status_filter_and_rejects_invalid_status(plugin):
+    plugin.reply = lambda job: {"ok": True, "date": "2026-11-24", "visits": [{"name": "李四", "status": "已入场"}]}
+    assert plugin.dispatch("list", {"status": "invalid"})["code"] == "bad_args"
+    assert plugin.calls == []
+    res = plugin.dispatch("list", {"status": "已入场"})
+    assert res["status"] == "listed" and plugin.calls[-1]["status"] == "已入场"
+    res_all = plugin.dispatch("list", {"status": "all"})
+    assert res_all["status"] == "listed" and plugin.calls[-1]["status"] == "all"
+
+
+def test_worker_list_filters_by_status():
+    rows = [
+        visitor_site.Visit(visit_id="1", name="甲", visit_time="2026-12-04 10:00", status=visitor_site.NOT_ADMITTED),
+        visitor_site.Visit(visit_id="2", name="乙", visit_time="2026-12-04 09:30", status=visitor_site.ADMITTED),
+        visitor_site.Visit(visit_id="3", name="丙", visit_time="2026-12-04 09:00", status=visitor_site.LEFT),
+    ]
+
+    class FakeSite:
+        list_url = CONFIG["page_url"]
+
+        def visits(self, day):
+            return rows
+
+        def close(self):
+            pass
+
+    w = worker.Worker()
+    w._site = FakeSite()
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"]})["visits"]] == ["甲"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已入场"})["visits"]] == ["乙"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已离场"})["visits"]] == ["丙"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})["visits"]] == ["丙", "乙", "甲"]
+    with pytest.raises(visitor_site.SiteError) as bad:
+        w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "bad"})
+    assert bad.value.code == "bad_args"
+
+
+def _paginated_site(tmp_path, pages_by_num):
+    import json as _json
+
+    requested = []
+
+    class _QueryPage:
+        def evaluate(self, _script, args):
+            _url, body, _headers = args
+            requested.append(body["pageNum"])
+            payload = pages_by_num[body["pageNum"]]
+            return {"status": 200, "url": _url, "text": _json.dumps(payload, ensure_ascii=False)}
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser = lambda headless=True: _QueryPage()
+    site._load_list = lambda page: {"authorization": "Bearer test"}
+    return site, requested
+
+
+def _booking(code, guest_id, name, visit_time, status_code):
+    return {
+        "code": code,
+        "bookingPerson": "HR",
+        "visitStartDate": visit_time,
+        "visitorStatus": status_code,
+        "visitGuestVOList": [{"id": guest_id, "visitorName": name, "visitorPhone": "13800001234"}],
+    }
+
+
+def test_worker_list_paginates_and_finds_status_beyond_page_one(tmp_path):
+    pages = {
+        1: {"data": {"pages": 3, "total": 4, "list": [
+            _booking("B1", "g1", "一页甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "一页乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"pages": 3, "total": 4, "list": [
+            # Duplicate from page 1 is deduplicated; admitted guest appears only past page 1.
+            _booking("B2", "g2", "一页乙", "2026-12-04 09:30", "0"),
+            _booking("B3", "g3", "二页丙", "2026-12-04 10:00", "1"),
+        ]}},
+        3: {"data": {"pages": 3, "total": 4, "list": [
+            _booking("B4", "g4", "三页丁", "2026-12-04 10:30", "2"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, pages)
+    w = worker.Worker()
+    w._site = site
+
+    admitted = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已入场"})
+    assert [v["name"] for v in admitted["visits"]] == ["二页丙"]
+    assert requested == [1, 2, 3]
+
+    requested.clear()
+    left = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已离场"})
+    assert [v["name"] for v in left["visits"]] == ["三页丁"]
+    assert requested == [1, 2, 3]
+
+    requested.clear()
+    everyone = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})
+    assert [v["name"] for v in everyone["visits"]] == ["一页甲", "一页乙", "二页丙", "三页丁"]
+    assert requested == [1, 2, 3]
+
+
+def test_visitor_site_paginates_with_total_only_and_with_page_size_fallback(tmp_path):
+    # Server caps page size below 100 and reports total without pages.
+    total_only_pages = {
+        1: {"data": {"total": 3, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"total": 3, "list": [
+            _booking("B3", "g3", "丙", "2026-12-04 10:00", "1"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, total_only_pages)
+    assert [v.name for v in site.visits("2026-12-04")] == ["甲", "乙", "丙"]
+    assert requested == [1, 2]
+
+    # Neither pages nor total: follow pageSize and stop on partial page.
+    fallback_pages = {
+        1: {"data": {"pageSize": 2, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"pageSize": 2, "list": [
+            _booking("B3", "g3", "丙", "2026-12-04 10:00", "1"),
+        ]}},
+    }
+    site2, requested2 = _paginated_site(tmp_path, fallback_pages)
+    assert [v.name for v in site2.visits("2026-12-04")] == ["甲", "乙", "丙"]
+    assert requested2 == [1, 2]
+
+    # Server ignores pageNum and repeats page 1 with no pages/total: stops on page 2.
+    repeating_page = {"data": {"pageSize": 1, "list": [
+        _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+    ]}}
+    site3, requested3 = _paginated_site(tmp_path, {1: repeating_page, 2: repeating_page, 3: repeating_page})
+    assert [v.name for v in site3.visits("2026-12-04")] == ["甲"]
+    assert requested3 == [1, 2]
+
+
+def test_visitor_site_rejects_incomplete_query_beyond_max_pages(tmp_path):
+    # Metadata explicitly reports more than _QUERY_MAX_PAGES (50): fail instead of silently truncating.
+    too_many_pages = {
+        1: {"data": {"pages": 51, "total": 5100, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, too_many_pages)
+    w = worker.Worker()
+    w._site = site
+    with pytest.raises(visitor_site.SiteError) as exc:
+        w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})
+    assert exc.value.code == "query_incomplete"
+    assert requested == [1]
+
+    # Without `pages` metadata, hitting the 50-page cap while `total` is still unmet also raises query_incomplete.
+    pages_over_cap = {
+        n: {"data": {"total": 51, "list": [
+            _booking(f"B{n}", f"g{n}", f"访客{n}", "2026-12-04 09:00", "0"),
+        ]}}
+        for n in range(1, visitor_site._QUERY_MAX_PAGES + 2)
+    }
+    site2, requested2 = _paginated_site(tmp_path, pages_over_cap)
+    with pytest.raises(visitor_site.SiteError) as exc2:
+        site2.visits("2026-12-04")
+    assert exc2.value.code == "query_incomplete"
+    assert len(requested2) == visitor_site._QUERY_MAX_PAGES
+
+
+def test_warm_headless_visits_reuses_headers_and_recovers_on_expired_auth(tmp_path):
+    import json as _json
+
+    loads, auth_seen = [], []
+    responses = iter([
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B1", "g1", "甲", "2026-12-04 09:00", "0")]}})},
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B2", "g2", "乙", "2026-12-04 09:30", "1")]}})},
+        {"status": 401, "url": CONFIG["page_url"], "text": "{}"},
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B3", "g3", "丙", "2026-12-04 10:00", "0")]}})},
+    ])
+
+    class _WarmPage:
+        url = CONFIG["page_url"]
+
+        def evaluate(self, _script, args):
+            _url, _body, headers = args
+            auth_seen.append(headers["authorization"])
+            return next(responses)
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser = lambda headless=True: _WarmPage()
+    site._load_list = lambda page: (loads.append("load"), {"authorization": f"Bearer tok-{len(loads)}"})[1]
+
+    assert [v.name for v in site.visits("2026-12-04")] == ["甲"]
+    assert [v.name for v in site.visits("2026-12-04")] == ["乙"]
+    assert len(loads) == 1, "warm second read should reuse captured headers without reloading the SPA"
+    assert auth_seen == ["Bearer tok-1", "Bearer tok-1"]
+
+    # Expired auth triggers a single reload to refresh headers and succeeds.
+    assert [v.name for v in site.visits("2026-12-04")] == ["丙"]
+    assert len(loads) == 2
+    assert auth_seen == ["Bearer tok-1", "Bearer tok-1", "Bearer tok-1", "Bearer tok-2"]
+
+
+def test_refreshed_status_confirms_via_api_without_reloading_page(tmp_path):
+    import json as _json
+
+    reloads, waits = [], []
+    api_replies = iter([
+        {"data": {"pages": 1, "list": [_booking("B1", "g1", "张三", "2026-12-04 09:00", "0")]}},
+        {"data": {"pages": 1, "list": [_booking("B1", "g1", "张三", "2026-12-04 09:00", "1")]}},
+    ])
+
+    class _PrintPage:
+        def evaluate(self, _script, args):
+            _url, _body, _headers = args
+            return {"status": 200, "url": _url, "text": _json.dumps(next(api_replies), ensure_ascii=False)}
+
+        def reload(self, **_):
+            reloads.append("reload")
+
+        def wait_for_timeout(self, ms):
+            waits.append(ms)
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._headers = {"authorization": "Bearer test"}
+    visit = visitor_site.Visit(visit_id="g1", name="张三", phone_tail="1234", booking_code="B1",
+                               status=visitor_site.NOT_ADMITTED)
+    assert site._refreshed_status(_PrintPage(), visit, "2026-12-04") == visitor_site.ADMITTED
+    assert reloads == [], "API confirmation should avoid full-page reloads"
+    assert waits == [500]
+
+
+def test_switching_headless_to_visible_skips_close_profile_edge_unless_launch_fails(edge, tmp_path, monkeypatch):
+    launched, _ = edge
+    close_calls = []
+    monkeypatch.setattr(visitor_site, "close_profile_edge", lambda profile: close_calls.append(profile))
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser(headless=True)
+    assert len(close_calls) == 1
+    site._browser(headless=False)
+    assert len(close_calls) == 1, "switching from own closed context should skip extra PowerShell scan"
+    assert [c.headless for c in launched] == [True, False]
+
+    # If the profile lock lingers on switch, fall back to close_profile_edge and retry once.
+    real_launch = site._pw.chromium.launch_persistent_context
+    attempts = {"n": 0}
+
+    def flaky_launch(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("profile locked")
+        return real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(site._pw.chromium, "launch_persistent_context", flaky_launch)
+    site._browser(headless=True)
+    assert attempts["n"] == 2 and len(close_calls) == 2
+
+
+def test_run_job_script_is_ascii_only():
+    script = (DRIVER / "windows" / "run_job.ps1").read_text(encoding="ascii")
+    assert "Start-Sleep -Milliseconds 100" in script
 
 
 def test_a_missing_or_old_front_desk_is_installed_then_the_job_runs(plugin, monkeypatch):
@@ -405,6 +677,38 @@ def test_worker_stays_while_the_login_window_is_open(monkeypatch, tmp_path):
         sys.stdout, sys.stderr = stdout, stderr
     assert next(checks, "done") == "done"
 
+
+
+def _run_worker_loop(monkeypatch, tmp_path, ticks, login_open):
+    """Run worker.main() with no jobs; return how many clock reads it took."""
+    reads = []
+    monkeypatch.setattr(worker, "DATA", tmp_path)
+    monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(worker, "login_window_open", lambda profile: login_open)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    clock = iter(ticks)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: reads.append(1) or next(clock))
+    stdout, stderr = sys.stdout, sys.stderr
+    try:
+        assert worker.main() == 0
+    finally:
+        sys.stdout.close()
+        sys.stdout, sys.stderr = stdout, stderr
+    return len(reads)
+
+
+def test_an_old_worker_no_longer_stays_warm(monkeypatch, tmp_path):
+    # Past WARM_LIFE_S a worker leaves after the short idle, not the 90 s one,
+    # so a login window is opened by a fresh worker with its full wait ahead.
+    monkeypatch.setattr(worker, "WARM_LIFE_S", 0)
+    assert _run_worker_loop(monkeypatch, tmp_path, range(0, 10**6, 20), login_open=False) == 2
+
+
+def test_the_worker_leaves_before_the_task_limit_even_during_a_login(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "MAX_LIFE_S", 30)
+    monkeypatch.setattr(worker, "LOGIN_WAIT_S", 10**6)
+    reads = _run_worker_loop(monkeypatch, tmp_path, range(0, 10**6, 3), login_open=True)
+    assert reads == len(range(0, 30 + 1, 3))   # clock reads 0, 3, ..., 30: leaves at the cap
 
 # ── Windows side: which Edge a job opens ─────────────────────────────────────
 

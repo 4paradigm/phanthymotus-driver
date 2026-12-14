@@ -89,6 +89,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
+        self.assertIn('Read feedback', arm['description'])
         for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'replaced'):
                 self.call(old)
@@ -103,6 +104,50 @@ class UnifiedTests(unittest.TestCase):
         self.addCleanup(bundle.stop_all)
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
                          {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
+
+    def test_read_feedback_uses_only_the_connected_gripper(self):
+        self.runtime.motion_enabled = False
+        schema = self.runtime.get_tools()[0]['inputSchema']
+        self.assertEqual(schema['x-action-params']['read_feedback']['params'], [])
+        msg = self.sdk.GetArmGripperMsgs()
+        msg.gripper_state.grippers_effort = -175
+        with patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg), patch.object(self.driver, 'get_state') as arm_state:
+            result = self.call('read_feedback', width_mm=50, input_topic='')
+        arm_state.assert_not_called()
+        self.assertEqual(result['state'], 'ok')
+        self.assertEqual(result['gripper']['width_mm'], self.sdk.width)
+        self.assertEqual(result['gripper']['effort_nm'], -0.175)
+        self.assertGreaterEqual(result['feedback_age_ms'], 0)
+        self.assertEqual(self.sdk.calls, [])
+
+    def test_read_feedback_reports_missing_or_stale_samples(self):
+        self.sdk.frozen = True
+        self.assertIn('stale', self.call('read_feedback')['reason'])
+        with patch.object(self.driver, 'get_gripper', side_effect=AttributeError('time_stamp')):
+            self.assertEqual(self.call('read_feedback')['state'], 'unavailable')
+        self.runtime.disconnect()
+        with patch.object(self.runtime, 'connected', side_effect=AssertionError('reconnect')):
+            result = self.call('read_feedback')
+            self.assertIsNone(result['gripper'])
+            self.assertIn('CAN connection', result['reason'])
+
+    def test_read_feedback_rejects_a_future_timestamp(self):
+        msg = self.sdk.GetArmGripperMsgs()
+        now = msg.time_stamp
+        msg.time_stamp = now + .1
+        with patch('agilex.piper.monitor.time.time', return_value=now), \
+                patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg):
+            result = self.call('read_feedback')
+        self.assertEqual(result['state'], 'unavailable')
+        self.assertIsNone(result['gripper'])
+        self.assertIn('future', result['reason'])
+
+    def test_get_status_without_arm_feedback_has_no_fault_snapshot(self):
+        # faults stays None when the arm read fails; Get status must still answer.
+        with patch.object(self.driver, 'get_state', side_effect=RuntimeError('六轴反馈无效')):
+            result = self.call('get_status')
+        self.assertIsNone(result['snapshot']['faults'])
+        self.assertFalse(result['snapshot']['controller_recovery']['required'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')

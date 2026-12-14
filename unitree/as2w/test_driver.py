@@ -2694,6 +2694,70 @@ class TestDriverContracts(unittest.TestCase):
         self.assertNotIn("current", payload)
         self.assertNotIn("current_a", payload)
 
+    @staticmethod
+    def _bms(current_ma=-2000, pack_mv=48000, soc=50, soh=100, cells=None):
+        return types.SimpleNamespace(soc=soc, soh=soh, current=current_ma, cycle=1, temperature=[],
+                                     bmsvoltage=[pack_mv, pack_mv, 0], cell_vol=cells or [])
+
+    def test_battery_power_integrates_discharge_and_estimates_runtime(self):
+        power = self.device._BatteryPower()
+        now = 0.0
+        while now <= 179.95:
+            result = power.update(self._bms(), now)
+            self.assertIsNone(result["remaining_runtime_minutes"])
+            now = round(now + 0.05, 2)
+        result = power.update(self._bms(), now)
+        self.assertEqual((48.0, 96.0, True), (result["voltage_v"], result["power_w"], result["fresh"]))
+        self.assertAlmostEqual(96.0, result["average_power_w_180s"])
+        self.assertAlmostEqual(96.0 * 180 / 3600, result["discharged_energy_wh"], places=6)
+        self.assertEqual(180.0, result["average_power_duration_s"])
+        # 648 Wh x 50 % SOC at 96 W.
+        self.assertAlmostEqual(648 * 0.5 / 96 * 60, result["remaining_runtime_minutes"])
+        result = power.update(self._bms(soh=80), now + 0.05)
+        self.assertAlmostEqual(648 * 0.8 * 0.5 / 96 * 60, result["remaining_runtime_minutes"])
+
+    def test_battery_power_restarts_the_average_but_keeps_energy(self):
+        power = self.device._BatteryPower()
+        for index in range(21):
+            power.update(self._bms(), index * 0.05)
+        energy = power.energy_wh
+        self.assertGreater(energy, 0)
+        for gap, sample in (("gap", self._bms()), ("charging", self._bms(current_ma=500)),
+                            ("implausible voltage", self._bms(pack_mv=60000)),
+                            ("cells disagree", self._bms(cells=[3000] * 12))):
+            with self.subTest(gap):
+                result = power.update(sample, 10.0 if gap == "gap" else power._last[0] + 0.05)
+                self.assertIsNone(result["remaining_runtime_minutes"])
+                self.assertGreaterEqual(power.energy_wh, energy)
+        self.assertFalse(power.update(self._bms(pack_mv=60000), 20.0)["fresh"])
+        self.assertEqual(0.0, power.update(self._bms(current_ma=500), 20.05)["power_w"])
+        self.assertEqual(96.0, power.update(self._bms(cells=[4000] * 12), 20.1)["power_w"])
+        stale = power.stale()
+        self.assertEqual((None, False), (stale["power_w"], stale["fresh"]))
+        self.assertEqual(power.energy_wh, stale["discharged_energy_wh"])
+
+    def test_battery_goes_stale_once_after_a_second_without_bms(self):
+        node = self.device._StateNode.__new__(self.device._StateNode)
+        published = []
+        node.battery = types.SimpleNamespace(publish=lambda message: published.append(message.data))
+        node._latest_lock = threading.Lock()
+        node._battery_power = self.device._BatteryPower()
+        node._bms_generation, node._bms_stale = 0, False
+        node._on_bms(self._bms())
+        fresh = json.loads(published[-1])
+        self.assertTrue(fresh["fresh"])
+        node._maybe_publish_stale_bms()
+        self.assertEqual(1, len(published))
+        bms, power, received = node._latest_bms
+        node._latest_bms = (bms, power, received - 1.5)
+        node._maybe_publish_stale_bms()
+        node._maybe_publish_stale_bms()
+        self.assertEqual(2, len(published))
+        stale = json.loads(published[-1])
+        self.assertEqual((False, None), (stale["fresh"], stale["power_w"]))
+        self.assertEqual(50, stale["soc"])
+        self.assertLess(stale["timestamp_ms"], fresh["timestamp_ms"])
+
     def test_loco_state_does_not_duplicate_imu(self):
         node = self.device._StateNode.__new__(self.device._StateNode)
         published = []

@@ -5,26 +5,33 @@ state_url: ws://192.168.0.161:8888/ws
 battery_state_url: ws://192.168.0.100/ws/AGVInfo
 battery_publish_hz: 1
 battery_stale_timeout_s: 3.0
+odometry_publish_hz: 10
+odometry_stale_timeout_s: 1.0
+odometry_sdk_host: 192.168.0.100
+odometry_sdk_port: 9003
+# loco_relative_move cruise caps; the chassis applies its own physical limits too.
+relative_max_linear_m_s: 0.3
+relative_max_angular_deg_s: 30
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0
 reconnect_delay_s: 1.0
 camera_publish_fps: 15
+depth_publish_fps: 13
+depth_cameras:
+  head: gmsl2-0
+  chest: gmsl2-2
 # Gemini 335Lg IMUs, selected by their GMSL2 link (stable across boots and units).
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
-# Chassis movement (base_drive) via the vendor VMR AMR SDK (bundled in the image; see Dockerfile).
+# base_drive: open-loop timed movement (same SDK host/port as odometry above).
 chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
-chassis_sdk_dir: /opt/vmr-sdk
-chassis_sdk_lib_subdir: lib
-chassis_sdk_python: /opt/sdk-python/bin/python3.12
-chassis_sdk_host: 192.168.0.100
-chassis_sdk_port: 9003
-chassis_command_hz: 50
-chassis_max_linear_m_s: 3.0     # card cap; the chassis applies its own physical limit
+chassis_allow_lateral: false   # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
+chassis_max_linear_m_s: 3.0     # card cap (may only be lowered); the chassis applies its own physical limit
 chassis_max_angular_deg_s: 180
-chassis_allow_lateral: false  # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
-# Estimated braking deceleration for nominal endpoint correction; calibrate on the robot.
+# Effective braking deceleration for the coast prediction, measured on the robot: 0.36 m/s
+# coasted 0.12 m (0.54 m/s²); 11°/s coasted 2.04° (29.7°/s²). Each settled move refines it.
 chassis_linear_decel_m_s2: 0.5
-chassis_angular_decel_deg_s2: 60.0
+chassis_angular_decel_deg_s2: 30
+chassis_decel_learning: true

@@ -29,6 +29,7 @@ PACKAGE_VERSION = hashlib.sha256(b"".join(
     p.read_bytes() for p in sorted(WINDOWS_PACKAGE.iterdir()) if p.is_file())).hexdigest()[:12]
 _CONFIG_KEYS = ("host", "user", "password", "port", "page_url", "printer")
 _CONNECTION_KEYS = ("host", "user", "password", "port")
+_LIST_STATUSES = ("未入场", "已入场", "已离场", "all")
 _ACTION_TITLES = {"list": "列出访客", "print": "打印访客贴"}
 _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，点右边的「检测」"
 # Said instead of the error where the next step differs for detect.
@@ -62,7 +63,8 @@ class VisitorBadgePlugin:
         choices = self._form_choices()
         actions = {
             "start": ([], "启动"), "stop": ([], "停止"), "info": ([], "配置状态"), "config": (list(_CONFIG_KEYS), "保存配置"),
-            "list": ([], "列出今天还没入场的访客（姓名、被访人、时间、手机尾号）"),
+            "list": (["status"], "列出今天的访客（姓名、被访人、时间、来访事由、手机尾号、状态）；"
+                                 "默认只返回未入场，也可传 status 查已入场/已离场/all"),
             "print": (["name", "host"], "给今天一位未入场访客打印访客贴；同名时用 host（被访人）区分。"
                                         "结果异步返回，失败时把 error 原样告诉用户，不要自行重试"),
         }
@@ -72,12 +74,18 @@ class VisitorBadgePlugin:
         schema = action_schema(actions, {
             "name": {"type": "string", "description": "访客姓名"},
             "host": {"type": "string", "description": "被访人姓名，可选"},
+            "status": {
+                "type": "string",
+                "enum": list(_LIST_STATUSES),
+                "default": "未入场",
+                "description": "访客状态筛选，可选；默认「未入场」，可传「已入场」「已离场」或「all」查全部状态",
+            },
         })
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
         # A first print may also install the front desk (a few minutes).
         schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
         definition = tool(self.PREFIX, "actuator",
-                          "前台访客贴打印：查询今天的未入场访客，并在前台打印机上打印访客贴。", schema)
+                          "前台访客查询与访客贴打印：查询今天的访客（默认未入场，也可按状态查已入场或全部），并在前台打印机上打印访客贴。", schema)
         definition["configSchema"] = {
             "type": "object",
             "properties": {
@@ -107,7 +115,9 @@ class VisitorBadgePlugin:
         pass
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("start", "stop", "info"):
+        if action == "stop":
+            return {"state": "idle"}
+        if action in ("start", "info"):
             return {"state": "ready" if self._configured() else "unconfigured"}
         if action == "config":
             with self._lock:
@@ -212,11 +222,16 @@ class VisitorBadgePlugin:
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _list(self, args: dict) -> dict:
+        status = str(args.get("status") or "").strip() or "未入场"
+        if status not in _LIST_STATUSES:
+            return {"status": "error", "code": "bad_args",
+                    "error": f"不支持的访客状态筛选：{status}（可选：{' / '.join(_LIST_STATUSES)}）"}
         if not self._configured():
             return {"status": "error", "code": "not_configured", "error": "请先在卡片设置里填好前台电脑并选择访客列表网页"}
         # Synchronous: must answer inside Agent Core's 60 s limit for an actuator.
+        extra = {"status": status} if status != "未入场" else {}
         result = self._job(self._snapshot(), time.monotonic() + self._list_timeout_s, self._list_timeout_s,
-                           action="list")
+                           action="list", **extra)
         return {"status": "listed", "date": result["date"], "count": len(result["visits"]),
                 "visits": result["visits"]}
 
