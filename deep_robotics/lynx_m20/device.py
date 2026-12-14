@@ -9,6 +9,7 @@ import time
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from m20_pointcloud import FrontLidarBridge
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -20,7 +21,8 @@ class M20Nodes:
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
-        from std_msgs.msg import String
+        from std_msgs.msg import String, UInt8MultiArray
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
         from rclpy.node import Node
 
         self.config = config
@@ -66,7 +68,7 @@ class M20Nodes:
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
-            ("lidar", PointCloud2, "/LIDAR/POINTS", "pointcloud/ros2", 10),
+            ("lidar", PointCloud2, "/LIDAR/POINTS", "sensor/pointcloud", 10),
             ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "pointcloud/ros2", 10),
             ("hard_estop", StdMsgInt32, "/HES_STATUS", "data/json", 10),
             ("charge_status", StdStatus, "/CHARGE_STATUS", "data/json", 10),
@@ -79,18 +81,28 @@ class M20Nodes:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
             as_json = fmt == "data/json"
-            core_msg_type = String if as_json else msg_type
+            core_msg_type = UInt8MultiArray if key == "lidar" else String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            if key == "lidar":
+                self.front_lidar = FrontLidarBridge(pub, UInt8MultiArray, core_topic)
+            subscription_qos = (QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+                                if key == "lidar" else depth)
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                subscription_qos,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
+            if key == "lidar":
+                self.front_lidar.callback(msg)
+                value = self.front_lidar.info()
+                with self.lock:
+                    self.values[key] = value
+                return
             if key.startswith("lidar"):
                 header = getattr(msg, "header", None)
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
@@ -318,6 +330,7 @@ class M20Nodes:
         return values
 
     def close(self):
+        self.front_lidar.stop()
         self.stop_velocity(reason="driver_shutdown")
         with self._motion_condition:
             self._motion_shutdown = True
@@ -345,6 +358,8 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "lidar":
+            return self.nodes.front_lidar.dispatch(action, args)
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
@@ -374,6 +389,7 @@ class M20StatePlugin:
             "unsupported_by_supplied_document": ["dance", "custom_stunt", "joint_position_control"],
             "hardware_validated": False,
         }
+        return {"state": "error", "error": f"Unknown sensor: {name}"}
 
 
 class M20MotionPlugin:

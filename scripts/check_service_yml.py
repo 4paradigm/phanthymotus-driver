@@ -28,9 +28,10 @@ What it enforces, and why each item is worth a check rather than a README line:
   * network_mode: host. Isolation works by confining DDS to loopback, and containers
     share a loopback only under host networking.
 
-KNOWN_GAPS below is the honest part: a driver whose RMW is CycloneDDS is not covered by
-a FastDDS profile at all, and saying so out loud beats letting it pass a check named
-"isolation". Those are reported and counted, but do not fail the run.
+KNOWN_GAPS below records drivers whose isolation is still incomplete: a CycloneDDS
+RMW is not covered by a FastDDS profile, and a shared FastDDS process cannot apply
+the loopback-only profile without also cutting its external robot link. These gaps
+are reported and counted, but do not fail the run.
 """
 
 import os
@@ -73,9 +74,16 @@ REQUIRED_ENV = {
     'deep_robotics/s10_pro': {'NETWORK_INTERFACE', 'ROBOT_NETWORK_CIDR'},
 }
 
-# Drivers a FastDDS profile cannot isolate, with what they would need instead. Reported,
-# not fatal — the point is that the gap stays visible rather than passing as compliant.
+# Drivers the fleet FastDDS profile cannot safely isolate in their current shape,
+# with what they would need instead. Reported, not fatal; a GAP is not compliance.
 KNOWN_GAPS = {
+    'deep_robotics/lynx_m20': 'M20Nodes uses robot-domain-0 and core-domain-42 '
+                            'FastDDS nodes in one process (common/vendor_runtime.py); '
+                            'the fleet loopback-only profile would cut the external '
+                            'robot link, including /LIDAR/POINTS. Both domains still '
+                            'use the default transports on the host network. Strict '
+                            'isolation needs separate processes/profiles, as in '
+                            'deep_robotics/s10_pro/domain_bridge.py.',
     'ubtrobot/u1_pro': 'RMW is rmw_cyclonedds_cpp; the U1 SDK robot domain defaults to '
                        '20 and the driver binds its explicitly configured contexts to '
                        'loopback through CYCLONEDDS_URI. The FastDDS fleet profile is '
@@ -182,7 +190,7 @@ def main(argv):
 
     failed = gaps = 0
     for path in paths:
-        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root)
+        driver = os.path.relpath(os.path.dirname(os.path.dirname(path)), root).replace(os.sep, '/')
         try:
             bad, notes = check(path, driver)
         except Exception as exc:                      # noqa: BLE001 — report, keep going

@@ -6,7 +6,12 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +30,73 @@ def load(name, path):
 
 protocol = load("lynx_m20_basic_server", DRIVER / "basic_server.py")
 m20 = load("lynx_m20_contract", DRIVER / "device.py")
+
+
+@contextmanager
+def registered_nodes(model_variant="standard"):
+    """Run the real registration code, replacing only ROS transports/types."""
+    class Publisher:
+        def __init__(self, message_type, qos):
+            self.message_type = message_type
+            self.qos = qos
+            self.messages = []
+
+        def publish(self, message):
+            self.messages.append(message)
+
+    class Node:
+        def __init__(self, *args, **kwargs):
+            self.publishers = {}
+            self.subscriptions = {}
+
+        def create_publisher(self, message_type, topic, qos):
+            publisher = Publisher(message_type, qos)
+            self.publishers[topic] = publisher
+            return publisher
+
+        def create_subscription(self, message_type, topic, callback, qos):
+            subscription = SimpleNamespace(message_type=message_type, callback=callback, qos=qos)
+            self.subscriptions[topic] = subscription
+            return subscription
+
+        def destroy_node(self):
+            pass
+
+    modules = {}
+    for module, names in {
+        "drdds.msg": "Gait JointsData MotionInfo MotionState NavCmd NavSat StdMsgInt32 StdStatus",
+        "nav_msgs.msg": "Odometry", "sensor_msgs.msg": "Imu PointCloud2",
+        "std_msgs.msg": "String UInt8MultiArray",
+    }.items():
+        stub = ModuleType(module)
+        for name in names.split():
+            setattr(stub, name, type(name, (), {}))
+        modules[module] = stub
+    modules["rclpy.node"] = SimpleNamespace(Node=Node)
+    modules["rclpy.qos"] = SimpleNamespace(
+        QoSProfile=lambda **kwargs: SimpleNamespace(**kwargs),
+        ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
+    )
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+    config["model_variant"] = model_variant
+    config["basic_server"]["enabled"] = False
+    executor = SimpleNamespace(add_node=lambda node: None)
+    ros = SimpleNamespace(ctx_robot=None, ctx_core=None,
+                          executor_robot=executor, executor_core=executor)
+    with patch.dict(sys.modules, modules):
+        nodes = m20.M20Nodes(config, "host", ros)
+        try:
+            yield nodes
+        finally:
+            # No motion commands or heartbeat/socket operations in this fixture.
+            nodes.front_lidar.stop()
+            with nodes._motion_condition:
+                nodes._motion_shutdown = True
+                nodes._motion_condition.notify_all()
+            nodes._motion_thread.join(1)
+            nodes.native.close()
+            nodes.robot.destroy_node()
+            nodes.core.destroy_node()
 
 
 class FakeNative:
@@ -151,32 +223,20 @@ class LynxM20ContractTests(unittest.TestCase):
         )
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
-        class FakeStateNodes:
-            streams = {
-                "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
-                "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
-                "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
+        with registered_nodes() as nodes:
+            plugin = m20.M20StatePlugin(nodes)
+            static_topics = {
+                definition["name"]: definition["topic_out"]
+                for definition in plugin.get_tools()
+                if "topic_out" in definition
             }
-            rtsp_streams = {
-                "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
-            }
-
-        plugin = m20.M20StatePlugin(FakeStateNodes())
-        static_topics = {
-            definition["name"]: definition["topic_out"]
-            for definition in plugin.get_tools()
-            if "topic_out" in definition
-        }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
-
-        for topic_out in static_topics.values():
-            for output in topic_out:
-                self.assertIn(output["format"], canvas_formats)
-
-        for name in (*FakeStateNodes.streams, *FakeStateNodes.rtsp_streams):
-            info = plugin.dispatch("info", {"_tool_name": name})
-            self.assertEqual("ready", info["state"])
-            self.assertEqual(static_topics[name], info["topic_out"])
+            self.assertEqual("sensor/pointcloud", static_topics["lidar"][0]["format"])
+            # The rear card remains the existing raw ROS stream in this PR.
+            self.assertEqual("pointcloud/ros2", static_topics["lidar_rear"][0]["format"])
+            for name in (*nodes.streams, *nodes.rtsp_streams):
+                info = plugin.dispatch("info", {"_tool_name": name})
+                self.assertEqual("ready", info["state"])
+                self.assertEqual(static_topics[name], info["topic_out"])
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         class FakePublisher:
@@ -205,7 +265,11 @@ class LynxM20ContractTests(unittest.TestCase):
         source = (DRIVER / "device.py").read_text()
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
         self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
-        self.assertIn("core_msg_type = String if as_json else msg_type", source)
+        with registered_nodes() as nodes:
+            for stream in nodes.streams.values():
+                if stream["format"] == "data/json":
+                    publisher = nodes.core.publishers[stream["topic"]]
+                    self.assertEqual("String", publisher.message_type.__name__)
 
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
@@ -340,8 +404,11 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
-        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text(encoding="utf-8").lower()]
+        # Other robot rows in the repository index legitimately name that model.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line]
+            stale.extend(str(path) for line in rows if old_model in line.lower())
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):
