@@ -113,9 +113,18 @@ class TrajectoryStore:
                       if RECORDING_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file())
 
     def inspect(self, filename):
-        frames = self.load(filename)
-        return {"filename": filename, "frames": len(frames), "duration_s": frames[-1][0] / 1e9,
-                "start_joints_rad": dict(zip(self._joint_limits, frames[0][1]))}
+        frames, checksum, binding = self.read(filename)
+        duration = frames[-1][0] / 1e9
+        sampled = frames[::math.ceil(len(frames) / 180)]
+        if sampled[-1][0] != frames[-1][0]:
+            sampled.append(frames[-1])
+        # A3 仅录制成功下发的关节参考，预览中没有对应的实测关节角。
+        preview = [{"t": stamp / 1e9, "kind": "target", "target_q": list(values), "feedback_q": None}
+                   for stamp, values in sampled]
+        return {"filename": filename, "frames": len(frames), "duration_s": duration,
+                "start_joints_rad": dict(zip(self._joint_limits, frames[0][1])),
+                "sha256": checksum, "binding": binding, "joint_names": binding["joint_names"],
+                "duration_seconds": duration, "complete": True, "preview": preview}
 
     def save(self, capture):
         frames = self._validate_frames(capture.frames)

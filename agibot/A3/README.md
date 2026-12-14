@@ -80,16 +80,22 @@ and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
 
 ## PICO 双臂遥操
 
-`teleop_control` 是 A3 Ultra Driver 的遥操卡。在同一台 Motus 上位机上
-运行 PICO 和 A3 Driver，在测试画布连接
-`teleop_device → teleop_control`。启动后可在控制卡的「查看数据流」查看
-`/agibot_a3/teleop_control/state`。实时遥操由画布的智能控制启动。查看状态无需选择
-Action 或点击「执行」。`info` 是驱动查询接口，画布可能不显示该选项。
-`record_start` 只用于录制。`waiting_input` 表示还没收到有效帧，
-`input_clock_mismatch` 表示输入与 Driver 的主机时钟不匹配。
-PICO 头显通过 `/teleop/state` 接收当前会话的提示，依次显示 X+A 确认、松开组合键和双握把接通。
-画布和 `info` 的 `estop_feedback` 显示急停反馈状态与接收年龄。反馈缺失或达到 500 毫秒时，
-卡片拒绝下发双臂指令。
+### 连接与设置
+
+1. 在同一台 Motus 上位机上运行 PICO 和 A3 Driver。在画布添加 `teleop_device`
+   和 `teleop_control`，从设备卡的命令输出连到控制卡的命令输入。
+2. 在设备卡齿轮页查看 App 下载与配对入口，连接头显。控制卡齿轮页与
+   [G1](../../unitree/g1/motion/README.md#使用) 一样，仅显示「使用说明（固定，无需配置）」，
+   保留「无需配置」即可。
+3. 确认下方现场条件后启动项目。画布自动传入 `/teleop/command`。控制卡的「查看数据流」
+   与头显共用 `/teleop/state`，收到首个有效输入后显示确认、松键和双握接通提示。
+   无需为实时遥操执行 `record_start` 或 `play`。
+
+`info` 和 `config` 都只读。通过 `input_status` 区分未连线、等待输入与正常收帧。
+`waiting_input` 表示还没收到有效帧，`input_clock_mismatch` 表示主机时钟标识不一致。
+原始诊断继续发布到 `info.diagnostic_topic`，默认 `/agibot_a3/teleop_control/state`。
+该话题和 `info` 的 `estop_feedback` 显示急停反馈状态与接收年龄。反馈缺失或达到
+500 毫秒时，卡片拒绝下发双臂指令。
 
 `a3_teaching` 是独立示教卡，复用同一个 `teleop_control` 实例，可在示教工作台管理录制和复现。
 
@@ -119,7 +125,7 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 通道恢复后，先松开 X、A 和两个握把，等 `release_controls_after_interlock`
 变为 `waiting_baseline_confirmation`，再重新确认。卡片不会自动恢复之前的跟踪或回放。
 
-启动画布后先松开两只 Grip，长按左 X 与右 A 一秒确认。松开按键后再同时
+启动画布后，操作者和机器人双臂自然下垂。松开两只 Grip，长按左 X 与右 A 一秒确认。松开按键后再同时
 握紧 Grip。首次下发采用当时实测的 14 个关节角度，后续用 A3 URDF 求解左右腕目标。
 按键交互参照 [G1 双臂遥操流程](../../unitree/g1/motion/README.md#使用)。模型在躯干坐标系解腕部位姿，
 头显朝向用于建立手柄前向基准。试跑时腕部平移按 0.5 倍映射，每次接通
@@ -128,25 +134,28 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 松开任意一侧 Grip、输入或反馈失效、急停、IK 不收敛或命令错过时限时，
 停止发送控制帧。普通松手后双手松开再握紧即可，以当时实测姿态重新起步。
 发令有短时抖动时，保持双握即可等待新目标继续。输入断流、跟踪丢失、互锁异常或重连后
-需要重新用 X+A 确认。左 Y 与右 B 可结束本轮并取消确认。
+需要重新用 X+A 确认。松开双握把后按左 Y 与右 B 结束本轮并取消确认。A3 检测到组合键即停发，设备仍可继续输入。
 画布状态里的 `motion.active` 显示是否正在发帧，`motion.reason` 与
 `motion.robot_interlock` 可用于定位等待、失效和命令通道冲突。
 
 ### teleop_control 的 Action
 
-选择下拉项不会执行操作。画布可能隐藏由智能控制管理的 `start`、`stop` 和查询接口
-`info`。只想看当前状态时用「查看数据流」，无需执行录制或回放。
+选择下拉项后只显示该项需要的参数，点击「执行」才会调用。下表按 G1 卡片的声明顺序排列。
+画布可能由智能控制管理 `info`、`config`、`start`、`stop`，可见项取决于画布版本。
 
-| Action | 用途 | 对双臂的影响 |
+| Action | 参数 | 用途 |
 | --- | --- | --- |
-| `start` | 启动实时会话，画布从连线传入 `input_topic=/teleop/command` | 开始接收输入，仍需确认基准、松键和双握接通 |
-| `stop` | 停止实时会话或回放，尝试保存未落盘的录制 | 停发并释放双臂控制 |
-| `info` | 查询状态、输入时序、上次录制和回放结果 | 只读 |
-| `record_start` | 在已有实时会话里录制成功下发的 14 个关节目标，从首帧计时，最长 30 秒 | 本身不接通双臂 |
-| `record_stop` | 结束录制并保存，至少需要两帧 | **不停止实时跟随** |
-| `recordings` | 列出已保存的轨迹文件名 | 只读 |
-| `inspect` | 传入 `filename`，校验轨迹并查看帧数、时长、起点关节角（rad） | 只读，不检查机器人当前姿态 |
-| `play` | 先停止实时会话，再传入 `filename`。通过起点等检查后返回动作 ID | **实际驱动双臂回放，不需要头显或握把确认** |
+| `info` | 无 | 查看实时状态、输入时序、上次录制和回放结果 |
+| `config` | 无 | 查看与 `info` 相同的状态和固定设置，不修改会话 |
+| `start` | `input_topic` | 从连线接收输入，仍需确认基准、松键和双握 |
+| `stop` | 无 | 停止遥操或回放，释放双臂控制，尝试保存未落盘的录制 |
+| `record_start` | 无 | 开始录制成功下发的双臂目标，本身不接通双臂 |
+| `record_stop` | 无 | 保存当前录制，至少需要两帧，**不停止实时遥操** |
+| `recordings` | 无 | 列出已保存的文件名 |
+| `inspect` | `filename` | 只读校验文件，返回关节顺序、时长和最多 181 个预览点 |
+| `start_difference` | `filename` | 只读比较起点，`joint_delta_rad` 是实测角减去首帧目标角，单位 rad |
+| `play` | `filename` | **实际驱动双臂回放**，返回 `action_id`，不需要头显或握把确认 |
+| `action_status` | `action_id` | 查看最近一次回放的阶段、状态及结果 |
 
 录到首帧后松开任一握把会结束当前段，仍需执行 `record_stop` 或 `stop` 保存。
 
@@ -213,18 +222,22 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 
 ### 录制与复现双臂轨迹
 
-1. 启动 `teleop_control` 后执行 `record_start`。按实时遥操流程确认并双握 Grip，
-   卡片按成功下发的顺序记录两侧 14 个关节目标，每段最多 30 秒。
-   30 至 300 毫秒的间隔仅在前后 14 个目标角度完全相同时允许保存和读取。
-   保留实际时间戳，复现时按 100 Hz 保持该姿态直到下一帧。
-2. 执行 `record_stop` 保存轨迹。松开 Grip、跟踪丢失或运控异常时，当前段会结束。
-   执行 `stop` 会先停止下发并释放双臂，再保存尚未落盘的轨迹。`record_stop`
-   可以重试失败的保存。`recordings` 返回可选文件名，`inspect` 查看文件的时长和起始关节角。
-3. 复现前执行 `stop` 结束实时遥操，清空手臂活动范围。将机器人置于录制起点附近，
-   在卡片执行 `play` 并填写 `filename`。每关节偏离起点超过 0.05 rad 时会拒绝复现。
-   卡片以不超过 0.1 rad/s 的速度接入首帧，然后按录制顺序下发关节目标，调度延迟时不快进补发。
-   录制和复现的单关节偏移上限都是 0.4 rad，复现也会核对相对于当前实测起点的偏移。
-   复现可在头显断开时运行，点击卡片的 `stop` 可中断本轮。
+1. 启动项目并用 X+A 确认基准。执行 `record_start` 后双握示范。卡片按下发顺序
+   记录两侧 14 个关节目标，从首帧计时，每段最多 30 秒。30 至 300 毫秒的间隔仅在前后
+   14 个目标角度完全相同时允许保存和读取。复现时按 100 Hz 保持该姿态直到下一帧。
+2. 执行 `record_stop`，确认 `complete=true` 后执行 `stop` 结束遥操。保存失败可重试
+   `record_stop`。如果新启动的项目仅在等基准确认，可直接选择已有文件回放。
+3. 从 `recordings` 复制文件名。用 `inspect` 查看 `preview`，每点包含时间 `t`（秒）
+   和 `target_q`（rad）。A3 未记录逐帧实测角，`feedback_q` 为 `null`。
+   用 `start_difference` 查看 `current_q` 和 `target_q`。`ready` 仅表示各关节起点
+   偏差都不超过 0.05 rad。两项查看操作均不发令，也无需提供预检 ID。
+4. 确认运动范围内无人、无障碍后，在 `play` 填入同一 `filename` 并执行。
+   通过起点等检查后，卡片以不超过 0.1 rad/s 的速度接入首帧，按录制时间轴下发，
+   调度延迟时不快进补发。录制和复现的单关节偏移上限都是 0.4 rad，复现也会核对
+   相对于当前实测起点的偏移。旧客户端显式传入 `execute=false` 时不会启动回放。
+5. 将返回的 `action_id` 填入 `action_status`，查看 `moving_to_start`、`replaying`
+   和 `settling` 阶段，以及最终状态 `completed`、`cancelled` 或 `error`。用 `stop`
+   可中断回放。仅保留最近一次动作，旧 ID 返回 `unknown_action_id`。
 
 轨迹默认保存在 `/opt/phanthy-motus/data/agibot-a3/recordings`。文件包含 URDF
 摘要和关节顺序，只能由匹配的 A3 模型复现。轨迹范围仅包含双臂关节，夹爪、头部、腰部

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 import json
 import logging
 import time
@@ -12,9 +13,8 @@ from uuid import uuid4
 
 from common.snapshot_archive import CompletionGate, acp_notify
 from common.teleop_contract import (
-    COMMAND_FORMAT, COMMAND_TOPIC, FEEDBACK_SCHEMA, MAX_WIRE_BYTES, STATE_TOPIC, validate_input,
+    COMMAND_FORMAT, COMMAND_TOPIC, FEEDBACK_FORMAT, FEEDBACK_SCHEMA, MAX_WIRE_BYTES, STATE_TOPIC, validate_input,
 )
-from common.vendor_runtime import action_schema, tool
 from teleop_motion import INPUT_AGE_NS
 
 
@@ -160,30 +160,45 @@ class TeleopControlPlugin:
         self._notify = notify
 
     def get_tool(self):
-        schema = action_schema({
-            "start": (["input_topic"], "启动 PICO 遥操会话"),
-            "stop": ([], "停止遥操或轨迹复现并释放双臂控制"),
-            "info": ([], "查看遥操、录制与复现状态"),
-            "record_start": ([], "录制当前遥操会话成功下发的双臂轨迹，不接通双臂"),
-            "record_stop": ([], "结束录制并保存轨迹，实时遥操仍保持开启"),
-            "recordings": ([], "列出已保存的轨迹文件"),
-            "inspect": (["filename"], "只读校验轨迹并查看帧数、时长和起始关节角"),
-            "play": (["filename"], "停止实时遥操后使用。实际驱动双臂回放，不需要握把确认"),
-        }, {"input_topic": {"type": "string"},
-            "filename": {"type": "string", "description": "录制列表返回的文件名"}})
-        for action in ("inspect", "play"):
-            schema["x-action-params"][action]["required"] = ["filename"]
-        schema["x-resource"] = ["arm_l", "arm_r"]
-        schema["x-completion"] = {"actions": ["play"], "timeout": REPLAY_COMPLETION_TIMEOUT_S}
-        return tool(
-            self.PREFIX, "actuator",
-            "A3 Ultra 双臂实时遥操。松开双握把，长按 X+A 确认，松键后双握接通。"
-            "松开任一握把、输入失效或运控异常时停止下发。Y+B 结束本轮。"
-            "可录制成功下发的双臂轨迹，停止实时遥操后复现。",
-            schema,
-            topic_in=[{"port_id": "command", "format": COMMAND_FORMAT}],
-            topic_out=[{"port_id": "state", "format": "data/json", "topic": self._topic}],
-        )
+        # 画布按声明顺序生成下拉项，齿轮页的固定说明不进入动作表单。
+        actions = {
+            "info": [], "config": [], "start": ["input_topic"], "stop": [],
+            "record_start": [], "record_stop": [], "recordings": [],
+            "inspect": ["filename"], "start_difference": ["filename"],
+            "play": ["filename"], "action_status": ["action_id"],
+        }
+        command = {"port_id": "command", "format": COMMAND_FORMAT}
+        if self._session is not None:
+            command["topic"] = COMMAND_TOPIC
+        return {
+            "name": self.PREFIX, "type": "actuator", "multiInstance": False,
+            "description": (
+                "A3 Ultra 双臂遥操。安装 PICO Driver，在画布添加 teleop_device 并连接本卡，"
+                "在设备卡齿轮页查看 App 下载和配对入口。启动项目后，双方双臂自然下垂，"
+                "松开双握把，长按 X+A 一秒确认基准，松键后双握接通。松开任一握把暂停，"
+                "重新双握继续。松开双握把后按 Y+B 结束本轮，重新用 X+A 确认。"
+                "录制结束后用 record_stop 保存，stop 停止遥操。inspect 查看轨迹，"
+                "start_difference 查看起点差值。play 只需文件名，会实际移动双臂并回放，"
+                "请先确认运动空间无人、无障碍。用 action_status 查询回放进度。"
+            ),
+            "configSchema": {"type": "object", "additionalProperties": False, "properties": {
+                "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
+                                "enum": ["无需配置"], "default": "无需配置", "scope": "instance"},
+            }},
+            "inputSchema": {
+                "type": "object", "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": list(actions)},
+                    "input_topic": {"type": "string"}, "filename": {"type": "string"},
+                    "action_id": {"type": "string"},
+                },
+                "x-completion": {"actions": ["play"], "timeout": REPLAY_COMPLETION_TIMEOUT_S},
+                "x-resource": ["arm_l", "arm_r"],
+                "x-action-params": {key: {"params": params} for key, params in actions.items()},
+            },
+            "topic_in": [command],
+            "topic_out": [{"port_id": "state", "format": FEEDBACK_FORMAT, "topic": STATE_TOPIC}],
+        }
 
     def start(self):
         """Driver 启动时仅注册卡片，等待画布启动控制会话。"""
@@ -205,8 +220,11 @@ class TeleopControlPlugin:
         # 已停止下发，释放生命周期锁后才获取录制锁并写盘。
         return self._save_recording(motion, recording_name=recording_name)
 
-    def _shutdown_locked(self):
+    def _shutdown_locked(self, *, for_replay=False):
         with self._state_lock:
+            # 加载文件期间可能刚好确认基准或开始录制。与输入回调互斥地关闭空闲订阅。
+            if for_replay and self._session is not None:
+                self._check_replay_idle_locked(allow_waiting=True)
             motion, self._motion = self._motion, None
             session = self._session
             self._motion_fault = self._session = None
@@ -277,14 +295,23 @@ class TeleopControlPlugin:
 
     def dispatch(self, action, args):
         try:
+            if action in ("info", "config"):
+                return self._info()
             if action == "start":
+                if not args.get("input_topic"):
+                    return {**self._info(), "state": "error", "code": "input_topic_required",
+                            "reason": "input_topic_required", "error": "没有有效输入 topic，请连接 teleop_device → teleop_control"}
                 self._start_session(args.get("input_topic"))
+                status = self._info()
+                if status["state"] == "running":
+                    status["state"] = "ready"
+                return status
             elif action == "stop":
                 recording = self.stop()
-                return {**self._status(), "last_recording": recording,
-                        "topic_out": self.get_tool()["topic_out"]}
+                return {**self._info(), "last_recording": recording}
             elif action == "record_start":
-                return self._record_start()
+                recording = self._record_start()["recording"]
+                return {**recording, "recording": recording}
             elif action == "record_stop":
                 with self._state_lock:
                     motion = self._motion
@@ -292,33 +319,73 @@ class TeleopControlPlugin:
             elif action == "recordings":
                 return {"recordings": self._trajectory_store.names()}
             elif action == "inspect":
-                filename = args.get("filename")
-                return self._trajectory_store.inspect(filename)
+                return self._trajectory_store.inspect(args.get("filename"))
+            elif action == "start_difference":
+                frames = self._trajectory_store.load(args.get("filename"))
+                return self._motion_factory().start_difference(frames)
             elif action == "play":
+                if args.get("execute") is False:
+                    raise ValueError("use_inspect_before_replay")
                 return self._play(args.get("filename"))
-            elif action != "info":
-                return None
+            elif action == "action_status":
+                with self._state_lock:
+                    if not self._last_action or self._last_action["action_id"] != args.get("action_id"):
+                        raise ValueError("unknown_action_id")
+                    return self._action_locked()
+            return None
         except (OSError, RuntimeError, ValueError) as exc:
-            return {"state": "error", "error": str(exc)}
-        status = self._status()
-        if action == "start" and status["state"] == "running":
-            status["state"] = "ready"
-        if action == "info":
-            status["last_recording"] = self._last_recording
-            with self._state_lock:
-                status["last_action"] = self._last_action
-        return {**status, "topic_out": self.get_tool()["topic_out"]}
+            return {"state": "error", "code": str(exc), "error": str(exc)}
 
-    def _check_replay_idle(self):
+    def _action_locked(self):
+        if not self._last_action:
+            return None
+        action = self._last_action.copy()
+        if action["status"] == "running" and action["generation"] == self._generation and self._motion is not None:
+            action["phase"] = self._motion.status()["reason"]
+        return action
+
+    def _input_status_locked(self):
+        session = self._session
+        if session is None:
+            return {"state": "waiting_binding", "hint": "连接 teleop_device 并启动项目", "age_ms": None}
+        if session.received_at is None:
+            return {"state": "waiting_input", "hint": "已绑定，等待 teleop_device 新输入", "age_ms": None}
+        age = self._clock_ns() - session.received_at
+        fresh = not self._input_error and 0 <= age <= INPUT_AGE_NS
+        return {"state": "fresh" if fresh else "input_stale",
+                "hint": "" if fresh else "请检查 PICO 输入", "age_ms": round(age / 1e6, 3)}
+
+    def _info(self):
         with self._state_lock:
-            if self._session is not None:
+            status = self._status_locked()
+            motion = status["motion"]
+            card = self.get_tool()
+            binding = ({"command_topic": COMMAND_TOPIC, "feedback_topic": STATE_TOPIC}
+                       if self._session is not None else None)
+            input_status = self._input_status_locked()
+            return {**status, "mode": "live", "effective_config": {"usage_guide": "无需配置"},
+                    "binding": binding, "topic_in": card["topic_in"], "topic_out": card["topic_out"],
+                    "diagnostic_topic": self._topic, "input_status": input_status,
+                    "input_fresh": input_status["state"] == "fresh",
+                    "recording": motion.get("recording"), "last_recording": self._last_recording,
+                    "replay_active": motion.get("replay", {}).get("active", False),
+                    "last_action": self._action_locked()}
+
+    def _check_replay_idle_locked(self, *, allow_waiting=False):
+        if self._motion is None:
+            return
+        motion = self._motion.status()
+        if self._session is not None:
+            # 与 G1 一样，画布自动启动后仅在等第一次确认时，可以直接用文件名回放。
+            if (not allow_waiting or self._motion_fault or self._input_error or motion["active"]
+                    or motion.get("recording") or motion["reason"] != "waiting_baseline_confirmation"):
                 raise ValueError("stop_teleop_before_replay")
-            if self._motion is not None and self._motion.status().get("replay", {}).get("active"):
-                raise ValueError("replay_active")
+        elif motion.get("replay", {}).get("active"):
+            raise ValueError("replay_active")
 
     def _play(self, filename, *, generation=None, checksum=None):
-        with self._lifecycle_lock:
-            self._check_replay_idle()
+        with self._lifecycle_lock, self._state_lock:
+            self._check_replay_idle_locked(allow_waiting=generation is None)
             if generation is not None and self._generation != generation:
                 raise ValueError("motion_changed_since_preview")
             generation = self._generation
@@ -333,7 +400,7 @@ class TeleopControlPlugin:
         with self._lifecycle_lock:
             if generation != self._generation:
                 raise ValueError("motion_changed_during_load")
-            self._shutdown_locked()
+            self._shutdown_locked(for_replay=True)
             self._ensure_publisher()
             self._open_locked(motion)
             action_id = f"a3_replay_{uuid4().hex}"
@@ -376,7 +443,8 @@ class TeleopControlPlugin:
         with self._lifecycle_lock:
             if self._session is not None:
                 return
-            self._check_replay_idle()
+            with self._state_lock:
+                self._check_replay_idle_locked()
             self._shutdown_locked()
             clock_id = self._clock_id or BOOT_ID_PATH.read_text().strip()
             if not clock_id:
@@ -472,8 +540,8 @@ class TeleopControlPlugin:
                 **feedback}
 
     def preview_replay(self, filename, frames):
-        with self._lifecycle_lock:
-            self._check_replay_idle()
+        with self._lifecycle_lock, self._state_lock:
+            self._check_replay_idle_locked()
         return self._motion_factory().prepare_replay(filename, frames)
 
     def teaching_status(self):
@@ -491,7 +559,7 @@ class TeleopControlPlugin:
         self._publisher.publish(message)
 
     def _pico_feedback(self, session, status):
-        """由同一入站会话生成头显只读反馈，画布状态格式保持兼容。"""
+        """画布和头显共用实时反馈，A3 原始诊断仍由独立话题发布。"""
         now = self._clock_ns()
         available = (status["state"] != "idle" and session.tracked and self._input_error is None
                      and 0 <= now - session.received_at <= INPUT_AGE_NS)
@@ -511,8 +579,12 @@ class TeleopControlPlugin:
             state, reason = "ready", PICO_READY_REASONS[reason]
         else:
             state = "hold"
+        input_status = self._input_status_locked()
+        text = (f"遥操：{state} | 输入：{input_status['state']} | 输入帧：{session.sequence} | "
+                f"输出：{active} | 原因：{reason or '无'}")
         self._feedback_sequence += 1
         return {"schema": FEEDBACK_SCHEMA, "instance_id": session.source[0],
+                "text": escape(text), "input_status": input_status,
                 "control_instance_id": self._control_instance_id, "server_epoch": self._feedback_epoch,
                 "clock_id": session.clock_id, "sequence": self._feedback_sequence,
                 "emitted_monotonic_ns": now, "source_sequence": session.sequence,

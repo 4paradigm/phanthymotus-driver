@@ -425,6 +425,18 @@ class ArmFollower:
                 capture.finish("recording_stopped")
             return capture
 
+    @staticmethod
+    def _matches_replay_start(measured, target):
+        return not any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, target))
+
+    def start_difference(self, frames):
+        """只读比较首帧与当前反馈。ready 仅表示各关节位于起点容差内。"""
+        measured = self._ordered_feedback()
+        target = frames[0][1]
+        return {"ready": self._matches_replay_start(measured, target),
+                "target_q": list(target), "current_q": list(measured),
+                "joint_delta_rad": [q - start for q, start in zip(measured, target)]}
+
     def prepare_replay(self, filename, frames):
         self.update_guard()
         with self._lock:
@@ -432,7 +444,7 @@ class ArmFollower:
             if reason:
                 raise ValueError(reason)
             measured = self._ordered_feedback()
-            if any(abs(q - start) > REPLAY_START_TOLERANCE for q, start in zip(measured, frames[0][1])):
+            if not self._matches_replay_start(measured, frames[0][1]):
                 raise ValueError("replay_start_pose_mismatch")
             if any(exceeds_excursion(measured, positions) for _, positions in frames):
                 raise ValueError("replay_joint_excursion")
@@ -592,8 +604,7 @@ class ArmFollower:
                 return
             try:
                 if self._last_write is None:
-                    if any(abs(q - start) > REPLAY_START_TOLERANCE
-                           for q, start in zip(measured, replay.frames[0][1])):
+                    if not self._matches_replay_start(measured, replay.frames[0][1]):
                         raise ValueError("replay_start_pose_mismatch")
                     replay.origin = measured
                     replay.previous = measured

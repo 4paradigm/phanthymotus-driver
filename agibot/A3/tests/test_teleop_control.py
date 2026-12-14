@@ -17,7 +17,7 @@ for path in (DRIVER_DIR.parents[1], DRIVER_DIR):
         sys.path.insert(0, str(path))
 
 from common.teleop_contract import (
-    COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC, STATE_TOPIC, TRACKING_FRAME, validate_feedback,
+    COMMAND_FORMAT, COMMAND_SCHEMA, COMMAND_TOPIC, FEEDBACK_FORMAT, STATE_TOPIC, TRACKING_FRAME, validate_feedback,
 )
 from common.vendor_runtime import DriverBundle
 from teleop_control import TeleopControlPlugin
@@ -81,6 +81,49 @@ class TeleopControlTest(unittest.TestCase):
         callback(SimpleNamespace(data=json.dumps(frame)))
         return self.dispatch("info")
 
+    def test_canvas_matches_g1_settings_action_order_and_conditional_fields(self):
+        card, = self.bundle.get_all_tools()
+        self.assertFalse(card["multiInstance"])
+        self.assertIn("teleop_device", card["description"])
+        self.assertEqual(card["configSchema"], {
+            "type": "object", "additionalProperties": False, "properties": {
+                "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
+                                "enum": ["无需配置"], "default": "无需配置", "scope": "instance"},
+            },
+        })
+        schema = card["inputSchema"]
+        actions = ["info", "config", "start", "stop", "record_start", "record_stop", "recordings",
+                   "inspect", "start_difference", "play", "action_status"]
+        self.assertEqual(schema["required"], ["action"])
+        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "action_id"])
+        self.assertEqual(schema["properties"]["action"], {"type": "string", "enum": actions})
+        self.assertEqual(list(schema["x-action-params"]), actions)
+        fields = {"start": "input_topic", "inspect": "filename", "start_difference": "filename",
+                  "play": "filename", "action_status": "action_id"}
+        for name in actions:
+            expected = [fields[name]] if name in fields else []
+            self.assertEqual(schema["x-action-params"][name], {"params": expected})
+        self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
+        self.assertEqual(schema["x-completion"]["actions"], ["play"])
+        self.factory.assert_not_called()
+
+    def test_config_only_reports_settings_and_never_restarts_the_session(self):
+        idle = self.dispatch("info")
+        self.assertEqual(idle["effective_config"], {"usage_guide": "无需配置"})
+        self.assertEqual(idle["input_status"]["state"], "waiting_binding")
+        self.assertEqual(self.dispatch("config", usage_guide="ignored"), idle)
+        self.assertEqual(self.dispatch("start")["code"], "input_topic_required")
+        self.factory.assert_not_called()
+        self.connect()
+        active = self.send()
+        self.assertEqual(active["binding"], {"command_topic": COMMAND_TOPIC, "feedback_topic": STATE_TOPIC})
+        self.assertEqual(active["topic_in"][0]["topic"], COMMAND_TOPIC)
+        self.assertTrue(active["input_fresh"])
+        self.assertEqual(self.dispatch("config", input_topic="/other", position_scale=5), active)
+        self.motion.start.assert_called_once()
+        self.motion.stop.assert_not_called()
+        self.core.create_subscription.assert_called_once()
+
     def test_canvas_start_requires_connection_and_creates_motion(self):
         self.bundle.start_all()
         self.factory.assert_not_called()
@@ -88,7 +131,7 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(card["type"], "actuator")
         self.assertEqual(card["name"], self.plugin.PREFIX)
         self.assertEqual(card["topic_in"][0]["format"], COMMAND_FORMAT)
-        self.assertEqual(card["topic_out"][0]["topic"], "/a3_test/teleop_control/state")
+        self.assertEqual(card["topic_out"], [{"port_id": "state", "format": FEEDBACK_FORMAT, "topic": STATE_TOPIC}])
         self.assertIsNone(self.dispatch("unknown_action"))
         self.assertEqual(self.dispatch("start")["state"], "error")
         started = self.connect()
@@ -96,6 +139,8 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(started["reason"], "waiting_input")
         self.assertFalse(started["motion"]["active"])
         self.assertEqual(started["topic_out"], card["topic_out"])
+        self.assertEqual(started["diagnostic_topic"], "/a3_test/teleop_control/state")
+        self.core.create_publisher.assert_any_call(SimpleNamespace, started["diagnostic_topic"], 1)
         self.assertEqual(self.dispatch("info")["state"], "running")
         self.motion.start.assert_called_once()
         self.send()
@@ -114,6 +159,8 @@ class TeleopControlTest(unittest.TestCase):
         self.send()
         first = self.feedback()
         self.assertEqual((first["state"], first["reason"]), ("ready", "waiting_baseline_confirmation"))
+        self.assertIn("输入帧：1", first["text"])
+        self.assertEqual(first["input_status"]["state"], "fresh")
         self.assertEqual((first["connection_epoch"], first["space_epoch"], first["source_sequence"]), (1, 1, 1))
         self.assertTrue(first["available"])
         for reason, label in (("release_confirmation_buttons", "release_buttons_then_regrip"),
@@ -444,12 +491,45 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(adapter.wait("old")["result"]["reason"], "action_replaced")
         control.stop.assert_called_once_with(generation=1)
 
+    def test_inspect_start_difference_and_action_status_never_start_motion(self):
+        capture = Capture()
+        for index in range(360):
+            capture.append(1_000_000_000 + index * 10_000_000, (index * .0001, -.01))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        filename = capture.filename
+        info = self.dispatch("inspect", filename=filename)
+        self.assertTrue(info["complete"])
+        self.assertEqual(info["joint_names"], ["left", "right"])
+        self.assertEqual(info["duration_seconds"], info["duration_s"])
+        self.assertLessEqual(len(info["preview"]), 181)
+        for i in (0, -1):
+            self.assertEqual(info["preview"][i], {"t": capture.frames[i][0] / 1e9, "kind": "target",
+                                                  "target_q": list(capture.frames[i][1]), "feedback_q": None})
+        self.assertEqual(self.dispatch("action_status", action_id="old")["code"], "unknown_action_id")
+        self.assertEqual(self.dispatch("play", filename=filename, execute=False)["code"], "use_inspect_before_replay")
+        self.assertEqual(self.dispatch("start_difference", filename="../bad")["code"], "invalid_trajectory_filename")
+        self.factory.assert_not_called()
+        difference = {"ready": False, "current_q": [.1, -.01], "target_q": [0., -.01],
+                      "joint_delta_rad": [.1, 0.]}
+        self.motion.start_difference.return_value = difference
+        self.assertEqual(self.dispatch("start_difference", filename=filename), difference)
+        self.motion.start_difference.assert_called_once_with(capture.frames)
+        self.motion.start.assert_not_called()
+        self.motion.prepare_replay.assert_not_called()
+        self.core.create_subscription.assert_not_called()
+        self.core.create_publisher.assert_not_called()
+        self.assertEqual(self.dispatch("info")["state"], "idle")
+
     def test_record_and_replay_use_persistent_files_and_exclude_live_motion(self):
         self.assertEqual(self.dispatch("record_start")["error"], "start_teleop_before_recording")
         self.connect()
+        self.motion.status.return_value.update(active=True, reason="following")
         capture = Capture()
         self.motion.record_start.return_value = capture.status()
-        self.assertTrue(self.dispatch("record_start")["recording"]["active"])
+        started = self.dispatch("record_start")
+        self.assertEqual(started["filename"], capture.filename)
+        self.assertTrue(started["recording"]["active"])
         capture.append(1_000_000_000, (0., 0.))
         capture.append(1_010_000_000, (0.003, -0.003))
         capture.finish("grip_released")
@@ -477,6 +557,13 @@ class TeleopControlTest(unittest.TestCase):
         self.factory.return_value = replay
         accepted = self.dispatch("play", filename=capture.filename)
         self.assertEqual(accepted["state"], "running")
+        action_id = accepted["action_id"]
+        self.assertEqual(self.dispatch("action_status", action_id=action_id)["phase"], "moving_to_start")
+        replay.status.return_value["reason"] = "replaying"
+        self.assertEqual(self.dispatch("action_status", action_id=action_id)["phase"], "replaying")
+        self.assertEqual(self.dispatch("action_status", action_id="wrong")["code"], "unknown_action_id")
+        self.assertTrue(self.dispatch("info")["replay_active"])
+        self.assertFalse(self.notified.is_set())
         self.bundle.action_response_sent(accepted["action_id"])
         self.core.create_subscription.assert_called_once()
         replay.prepare_replay.assert_called_once_with(capture.filename, [(0, (0., 0.)), (10_000_000, (0.003, -0.003))])
@@ -484,8 +571,49 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.dispatch("stop")["state"], "idle")
         replay.stop.assert_called_once()
         self.assertTrue(self.notified.wait(1))
+        self.assertEqual(self.dispatch("action_status", action_id=action_id)["status"], "cancelled")
         self.notify.assert_called_once_with(accepted["action_id"], "cancelled",
             {"filename": capture.filename, "frames": 0, "reason": "stopped"}, "teleop_control", retries=2)
+
+    def test_play_can_replace_an_unconfirmed_canvas_binding_but_never_an_operator(self):
+        self.connect()
+        self.send()
+        capture = Capture()
+        capture.append(1_000_000_000, (0., 0.))
+        capture.append(1_010_000_000, (.003, 0.))
+        capture.finish("recording_stopped")
+        self.store.save(capture)
+        self.assertEqual(self.dispatch("play", filename="../bad")["code"], "invalid_trajectory_filename")
+        self.motion.stop.assert_not_called()
+
+        replay = Mock()
+        replay.status.return_value = {"active": False, "reason": "replay_completed",
+                                      "replay": {"active": False, "frame": 2}}
+        replay.take_recording.return_value = None
+        self.factory.return_value = replay
+        live = self.motion.status.return_value
+        for change in ({"reason": "grip_to_start"}, {"recording": {"active": True}},
+                       {"reason": "following", "active": True}):
+            with self.subTest(change=change):
+                live.clear()
+                live.update(active=False, reason="waiting_baseline_confirmation")
+                replay.prepare_replay.side_effect = lambda *_: live.update(change)
+                self.assertEqual(self.dispatch("play", filename=capture.filename)["code"],
+                                 "stop_teleop_before_replay")
+                self.motion.stop.assert_not_called()
+                replay.start.assert_not_called()
+                self.core.destroy_subscription.assert_not_called()
+
+        live.update(active=False, reason="waiting_baseline_confirmation")
+        replay.prepare_replay.side_effect = None
+        started = self.dispatch("play", filename=capture.filename)
+        self.assertEqual(started["status"], "running")
+        self.bundle.action_response_sent(started["action_id"])
+        self.assertTrue(self.notified.wait(1))
+        self.motion.stop.assert_called_once()
+        self.core.destroy_subscription.assert_called_once()
+        replay.start.assert_called_once()
+        self.assertIsNone(self.dispatch("info")["binding"])
 
     def test_replay_reports_completed_or_error_after_mcp_admission(self):
         card, = self.bundle.get_all_tools()
@@ -524,6 +652,9 @@ class TeleopControlTest(unittest.TestCase):
                 self.notify.assert_called_once_with(action_id, expected,
                     {"filename": capture.filename, "frames": 2, "reason": reason}, "teleop_control", retries=2)
                 self.assertEqual(self.dispatch("info")["last_action"]["status"], expected)
+                self.assertEqual(self.dispatch("action_status", action_id=action_id), self.dispatch("info")["last_action"])
+                for old_id in action_ids - {action_id}:
+                    self.assertEqual(self.dispatch("action_status", action_id=old_id)["code"], "unknown_action_id")
 
     def test_failed_save_can_be_retried_and_modified_files_cannot_play(self):
         self.connect()

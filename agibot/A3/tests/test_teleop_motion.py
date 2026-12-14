@@ -1106,6 +1106,32 @@ class ArmFollowerTest(unittest.TestCase):
             self.assertGreaterEqual(sent_at - previous, 10_000_000)
         self.assertEqual(self.follower.status()["reason"], "replay_completed")
 
+    def test_start_difference_reports_signed_offsets_without_preparing_replay(self):
+        first = (.125,) + (0.,) * 12 + (.125,)
+        frames = [(0, first), (10_000_000, (0.,) * 14)]
+        self.robot.feedback["left"] = (.25,) + (0.,) * 6
+        self.robot.feedback["right"] = (0.,) * 6 + (-.125,)
+        before = self.follower.status()
+        with patch.object(self.robot, "teleop_guard") as guard, \
+                patch.object(self.robot, "claim_teleop_arms") as claim:
+            difference = self.follower.start_difference(frames)
+        self.assertEqual(difference, {"ready": False, "target_q": list(first),
+                                      "current_q": [.25] + [0.] * 12 + [-.125],
+                                      "joint_delta_rad": [.125] + [0.] * 12 + [-.25]})
+        guard.assert_not_called()
+        claim.assert_not_called()
+        self.assertEqual(self.follower.status(), before)
+        self.assertFalse(self.robot.messages)
+
+    def test_start_difference_matches_replay_tolerance_including_boundary(self):
+        frames = [(0, (0.,) * 14)]
+        for offset, ready in ((0., True), (.05, True), (-.05, True), (-.050001, False)):
+            with self.subTest(offset=offset):
+                self.robot.feedback["right"] = (offset,) + (0.,) * 6
+                self.assertIs(self.follower.start_difference(frames)["ready"], ready)
+        self.assertFalse(self.robot.claimed)
+        self.assertFalse(self.robot.messages)
+
     def test_replay_rejects_a_distant_start_and_aborts_on_estop(self):
         first = (0.,) * 14
         frames = [(0, first), (10_000_000, first)]

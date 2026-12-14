@@ -378,10 +378,8 @@ class ToolInventoryTests(unittest.TestCase):
         card = find_plugin(plugins, "teleop_control")
         card.start()
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
-        self.assertEqual(
-            card.get_tool()["topic_out"][0]["topic"],
-            "/test_ns/teleop_control/state",
-        )
+        self.assertEqual(card.get_tool()["topic_out"][0]["topic"], "/teleop/state")
+        self.assertEqual(card.dispatch("config", {})["diagnostic_topic"], "/test_ns/teleop_control/state")
 
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
