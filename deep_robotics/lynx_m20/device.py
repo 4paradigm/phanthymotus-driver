@@ -8,6 +8,7 @@ import threading
 import time
 
 from basic_server import BasicServerClient
+from charging import M20ChargePlugin
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -35,7 +36,6 @@ class M20Nodes:
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
         self.gait_pub = self.robot.create_publisher(Gait, topics.get("gait", "/GAIT"), 10)
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
-        self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
@@ -479,23 +479,6 @@ class M20MotionEventsPlugin:
     def stop(self): pass
     def dispatch(self, action, args):
         return {"state": "running", "topic": self.nodes.motion_event_topic, "format": "data/json"}
-
-
-class M20ChargePlugin:
-    def __init__(self, nodes): self.nodes = nodes
-    def get_tool(self):
-        return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", action_schema(
-            {"start": ([], "进桩充电"), "stop": ([], "退出充电"), "reset": ([], "异常时强制复位")},
-            {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
-        ))
-    def start(self): pass
-    def stop(self): pass
-    def dispatch(self, action, args):
-        value = {"stop": 0, "start": 1, "reset": 2}[action]
-        if args.get("transport", "native") == "native": return self.nodes.native.request(2, 24, {"Charge": value})
-        from drdds.msg import StdMsgInt32
-        msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
-        return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
 
 
 class M20DevicePlugin:

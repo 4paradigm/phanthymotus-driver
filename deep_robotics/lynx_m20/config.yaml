@@ -27,3 +27,8 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+charging:
+  enabled: false
+  dock_verified: false
+  allow_reset: false
