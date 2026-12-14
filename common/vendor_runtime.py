@@ -227,17 +227,15 @@ class DriverBundle:
             return plugin.dispatch(action, args)
         return None
 
-    def action_response_sent(self, action_id):
-        """Tell plugins that the MCP response carrying *action_id* was sent.
-
-        Async actuators must not emit their ACP completion before Agent Core has
-        registered the pending action; an immediate failure otherwise races the
-        dispatch response and the completion is lost.
-        """
+    def action_response_sent(self, action_id, *, delivered=True):
+        """Report response write results; existing markers keep the original hook."""
         if not action_id:
             return
+        name = "response_sent"
+        if not delivered and getattr(type(action_id), "requires_response_delivery", False):
+            name = "response_failed"
         for plugin in self.plugins:
-            hook = getattr(plugin, "response_sent", None)
+            hook = getattr(plugin, name, None)
             if hook is None:
                 continue
             try:
@@ -326,9 +324,11 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     else:
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                        finally:
-                            # Notify even if writing the response failed; the
-                            # card decides what an unconfirmed reply means.
+                        except Exception:
+                            for value in marked:
+                                bundle.action_response_sent(value, delivered=False)
+                            raise
+                        else:
                             for value in marked:
                                 bundle.action_response_sent(value)
                 else:
