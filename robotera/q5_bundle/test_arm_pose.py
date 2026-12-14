@@ -426,7 +426,7 @@ class DepthSubscriptionTests(unittest.TestCase):
         initial, info = self.node.create_subscription.call_args_list
         qos = initial.args[3]
         self.assertEqual(qos.depth, 1)
-        self.assertIs(qos.reliability, self.qos.ReliabilityPolicy.BEST_EFFORT)
+        self.assertIs(qos.reliability, self.qos.ReliabilityPolicy.RELIABLE)
         self.assertIs(qos.history, self.qos.HistoryPolicy.KEEP_LAST)
         self.assertIs(qos.durability, self.qos.DurabilityPolicy.VOLATILE)
         self.assertIs(initial.kwargs["callback_group"], self.group)
@@ -481,7 +481,8 @@ class ArmPoseTests(unittest.TestCase):
         card._router.publish = Mock(side_effect=self.mpc.publish)
         return card
 
-    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, image_xy=None, offset_m=None):
+    def run_move(self, card, target=GOAL, *, feedback_age=0.0, cancel=False, image_xy=None,
+                 offset_m=None, object_name=None):
         now = 1.0
         frame = 1
 
@@ -493,10 +494,10 @@ class ArmPoseTests(unittest.TestCase):
             if cancel and self.mpc.waypoints:
                 self.assertEqual(card.dispatch("stop", {}), {"state": "stopping", "action_id": started["action_id"]})
                 self.assertEqual(card.dispatch("info", {})["state"], "stopping")
-                self.assertEqual(card.dispatch("move", args)["error_code"], "BUSY")
+                self.assertEqual(card.dispatch(action, args)["error_code"], "BUSY")
             return card._cancel.is_set()
 
-        clock = SimpleNamespace(monotonic=lambda: now, sleep=wait)
+        clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 1000 + now, sleep=wait)
         with (patch.object(arm_pose, "time", clock),
               patch.object(card._cancel, "wait", side_effect=wait),
               patch.object(arm_pose, "threading") as threads,
@@ -505,14 +506,21 @@ class ArmPoseTests(unittest.TestCase):
             now += feedback_age
             args = {"side": "right"}
             if image_xy is None:
-                args.update(zip("xyz", target))
-                started = card.dispatch("move", args)
-            else:
-                # Canvas may submit hidden fields from the other actions.
-                args.update(image_x=image_xy[0], image_y=image_xy[1], x=0, y=0, z=0)
-                if offset_m is not None:
-                    args["offset_m"] = offset_m
-                started = card.dispatch("move_to_image", args)
+                # Synthesize the RGB-D surface for the desired initial wrist displacement.
+                palm = arm_pose._palm_position(self.mpc.feedback(1).right_pose)
+                point = {axis: p + goal - start for axis, p, goal, start in zip("xyz", palm, target, START_POSITION)}
+                point["x"] += offset_m if offset_m is not None else 0.04
+                card._camera = Mock()
+                card._camera.locate.return_value = {
+                    "point": point, "camera_origin": {}, "pixel": {"u": 100, "v": 200},
+                    "depth_m": 0.8, "depth_stamp_ns": 123, "transform_source": "test",
+                }
+                image_xy = (0, 0)
+            action = "move_to_object" if object_name is not None else "move_to_image"
+            args.update(image_x=image_xy[0], image_y=image_xy[1], target=object_name or "")
+            if offset_m is not None:
+                args["offset_m"] = offset_m
+            started = card.dispatch(action, args)
             self.assertEqual(started["state"], "moving")
             worker = threads.Thread.call_args.kwargs
             threads.Thread.return_value.start.assert_called_once()
@@ -526,27 +534,123 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move", "move_to_image", "pose", "stop", "info"}
+        actions = {"start", "move_to_object", "move_to_image", "pose", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertNotIn("confirm", schema["properties"])
-        self.assertEqual(schema["x-action-params"]["move"]["params"], ["side", "x", "y", "z"])
+        self.assertEqual(schema["x-action-params"]["move_to_object"]["params"], ["side", "target", "offset_m"])
+        self.assertFalse(set("xyz").intersection(schema["properties"]))
+        self.assertEqual(card.get_tool()["topic_in"][0]["format"], "data/json")
+        self.assertEqual(card.dispatch("move", {})["error_code"], "BAD_ARGUMENT")
         self.assertEqual(schema["x-action-params"]["move_to_image"]["params"],
                          ["side", "image_x", "image_y", "offset_m"])
         self.assertEqual(schema["allOf"][0]["then"]["required"], ["side", "image_x", "image_y"])
         self.assertEqual(schema["properties"]["offset_m"]["default"], 0.04)
         self.assertEqual(schema["x-action-params"]["pose"]["params"], [])
-        self.assertIn("mounting face", card.get_tool()["description"])
+        self.assertIn("palm center", card.get_tool()["description"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(schema["properties"]["image_x"]["maximum"], 1)
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "waist", "leg"})
-        self.assertEqual(schema["x-completion"]["actions"], ["move", "move_to_image"])
+        self.assertEqual(schema["x-completion"]["actions"], ["move_to_object", "move_to_image"])
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
-        reply = card.dispatch("move", {"side": "right", **dict(zip("xyz", GOAL))})
+        reply = card.dispatch("move_to_object", {"side": "right", "target": "cup"})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def object_card(self):
+        self.client.arm_pose_bridge = Mock()
+        card = self.start_card(hardware_enable=True)
+        topic = "/custom/camera/rgb/objects"
+        args = {"input_topic": topic, "input_topics": [topic], "instance_id": "q5"}
+        self.assertEqual(card.dispatch("start", args)["state"], "ready")
+        self.assertEqual(card.dispatch("start", args)["state"], "ready")
+        self.client.arm_pose_bridge.configure_vop.assert_called_once_with(topic)
+        self.assertEqual(card.dispatch("info", {})["topic_in"], [{"topic": topic, "format": "data/json"}])
+        return card
+
+    def test_vop_rebind_stop_and_failed_subscription(self):
+        card = self.object_card()
+        bridge = self.client.arm_pose_bridge
+        self.assertEqual(card.dispatch("start", {"input_topics": ["/other/objects"]})["state"], "ready")
+        bridge.configure_vop.assert_called_with("/other/objects")
+        card.dispatch("stop", {})
+        bridge.configure_vop.assert_called_with(None)
+        self.assertEqual(card.dispatch("info", {})["topic_in"], [])
+        bridge.configure_vop.return_value = False
+        self.assertEqual(card.dispatch("start", {"input_topic": "/failed"})["error_code"], "VOP_UNAVAILABLE")
+        self.assertEqual(self.run_move(card, object_name="cup")[1]["error_code"], "VOP_NOT_CONNECTED")
+        self.assertFalse(self.mpc.commands)
+        self.assertEqual(self.run_move(card)[0], "completed")
+
+    def test_invalid_rebind_discards_previous_vop_before_next_move(self):
+        for invalid in ({"input_topics": ["/a", "/b"]}, {"input_topics": "bad"},
+                        {"input_topics": [""]}, {"input_topic": "relative"}, {"input_topics": [False]},
+                        {"input_topic": "/a", "input_topics": ["/b"]}):
+            with self.subTest(invalid=invalid):
+                card = self.object_card()
+                bridge = self.client.arm_pose_bridge
+                bridge.latest_vop.return_value = (
+                    1, json.dumps({"timestamp": 1001, "objects": [{"name": "cup", "position": [0, 0]}]}))
+                self.assertEqual(card.dispatch("start", invalid)["error_code"], "BAD_ARGUMENT")
+                self.assertEqual(card.dispatch("info", {})["topic_in"], [])
+                bridge.configure_vop.assert_called_with(None)
+                status, result = self.run_move(card, object_name="cup")
+                self.assertEqual((status, result["error_code"]), ("error", "VOP_NOT_CONNECTED"))
+                bridge.latest_vop.assert_not_called()
+                self.assertFalse(self.mpc.commands)
+                self.assertEqual(card.dispatch("start", {"input_topic": "/new/objects"})["state"], "ready")
+                bridge.configure_vop.assert_called_with("/new/objects")
+
+    def test_object_uses_one_frame_and_runs_palm_motion(self):
+        card = self.object_card()
+        frame = {"timestamp": 1000.9, "objects": [{"name": "other"}, {"name": " Bottle ", "position": [-0.2, 0.4]}]}
+        bridge = self.client.arm_pose_bridge
+        bridge.latest_vop.return_value = (0.95, json.dumps(frame).encode())
+        status, result = self.run_move(card, object_name=" bottle ", offset_m=0.05)
+        self.assertEqual(status, "completed", result)
+        self.assertEqual(result["object_name"], "bottle")
+        self.assertEqual(result["offset_m"], 0.05)
+        self.assertLess(math.dist(result["palm_target"], result["palm_reached"]), 0.01)
+        card._camera.locate.assert_called_once_with(-0.2, 0.4)
+        bridge.latest_vop.assert_called_once()
+        self.assertTrue(self.mpc.commands)
+
+    def test_object_rejects_unusable_frames_before_depth_or_motion(self):
+        card = self.object_card()
+        obj = {"name": "cup", "position": [0, 0]}
+        def frame(objects, stamp=1001, received=1):
+            return received, json.dumps({"objects": objects, "timestamp": stamp})
+
+        for packet, code in (
+            (None, "VOP_UNAVAILABLE"), ((1, b"broken"), "VOP_UNAVAILABLE"),
+            (frame([None]), "VOP_UNAVAILABLE"), (frame([obj], 999), "VOP_STALE"),
+            (frame([obj], received=-1), "VOP_STALE"), (frame([obj], 1001000), "VOP_STALE"),
+            (frame([obj], None), "VOP_STALE"), (frame([]), "TARGET_NOT_FOUND"),
+            (frame([{"name": "cups"}]), "TARGET_NOT_FOUND"),
+            (frame([obj, {"name": " CUP "}]), "TARGET_AMBIGUOUS"),
+            (frame([{"name": "cup"}]), "INVALID_TARGET_POSITION"),
+            (frame([{**obj, "position": [False, 0]}]), "INVALID_TARGET_POSITION"),
+            (frame([{**obj, "position": [0, 1.1]}]), "INVALID_TARGET_POSITION"),
+            (frame([{**obj, "position": [0, float("nan")]}]), "INVALID_TARGET_POSITION"),
+        ):
+            with self.subTest(packet=packet):
+                self.client.arm_pose_bridge.latest_vop.return_value = packet
+                status, result = self.run_move(card, object_name="cup")
+                self.assertEqual((status, result["error_code"]), ("error", code))
+                card._camera.locate.assert_not_called()
+                self.assertFalse(self.mpc.commands)
+
+    def test_object_expires_during_depth_wait(self):
+        card = self.object_card()
+        self.client.arm_pose_bridge.latest_vop.return_value = (
+            1, json.dumps({"timestamp": 1001, "objects": [{"name": "cup", "position": [0, 0]}]}))
+        card._camera = Mock()
+        card._camera.locate.side_effect = lambda *_: card._cancel.wait(1.1)
+        status, result = self.run_move(card, object_name="cup", image_xy=(0, 0))
+        self.assertEqual((status, result["error_code"]), ("error", "VOP_STALE"))
+        self.assertFalse(self.mpc.commands)
 
     def test_start_collects_camera_data_before_any_visual_action(self):
         card = arm_pose.make_plugin({}, "", object(), self.client)
@@ -566,20 +670,21 @@ class ArmPoseTests(unittest.TestCase):
 
     def test_rejects_invalid_arguments(self):
         card = self.start_card(hardware_enable=True)
-        for invalid in ({"x": float("nan")}, {"z": True}, {"side": "head"}, {"extra": 1}, {"confirm": False}):
+        for invalid in ({"target": " "}, {"target": True}, {"side": "head"}, {"extra": 1},
+                        {"confirm": False}, {"x": 0}, {"offset_m": float("nan")}):
             with self.subTest(invalid=invalid):
-                args = {"side": "right", **dict(zip("xyz", GOAL)), **invalid}
-                self.assertEqual(card.dispatch("move", args)["error_code"], "BAD_ARGUMENT")
+                args = {"side": "right", "target": "cup", **invalid}
+                self.assertEqual(card.dispatch("move_to_object", args)["error_code"], "BAD_ARGUMENT")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
 
-    def test_move_and_image_require_active_motion_manager(self):
+    def test_object_and_image_require_active_motion_manager(self):
         for lifecycle_state in ("unconfigured", "inactive", "unknown"):
             self.client.lifecycle_state = lifecycle_state
             for image_xy in (None, (0.1, 0.2)):
                 with self.subTest(lifecycle_state=lifecycle_state, image_xy=image_xy):
                     status, result = self.run_move(
                         self.start_card(hardware_enable=True),
-                        image_xy=image_xy,
+                        image_xy=image_xy, object_name="cup" if image_xy is None else None,
                     )
                     self.assertEqual((status, result["error_code"]), ("error", "LIFECYCLE_NOT_ACTIVE"))
                     self.assertFalse(self.mpc.requests or self.mpc.waypoints)
@@ -1057,13 +1162,13 @@ class ArmPoseTests(unittest.TestCase):
         self.assertEqual((status, result["error_code"]), ("error", "MPC_ACTIVE"))
         self.assertEqual(len(self.mpc.commands), 1 + arm_pose.HOLD_REPETITIONS)
 
-    def test_direct_arm_owner_blocks_move_and_image(self):
+    def test_direct_arm_owner_blocks_object_and_image(self):
         card = self.start_card(hardware_enable=True)
         router = self.client._q5_body_command_router
         self.assertTrue(router.acquire("arm_control"))
         for image_xy in (None, (0.1, 0.2)):
             with self.subTest(image_xy=image_xy):
-                status, result = self.run_move(card, image_xy=image_xy)
+                status, result = self.run_move(card, image_xy=image_xy, object_name="cup" if image_xy is None else None)
                 self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
                 self.assertFalse(self.mpc.requests or self.mpc.waypoints)
                 self.assertFalse(router.acquire("arm_gesture"))

@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import islice
 import json
 import math
+import re
 import threading
 import time
 from uuid import uuid4
@@ -53,7 +54,8 @@ PALM_IK_TOLERANCE_M = 0.00005  # 0.05 mm, numerical convergence only
 HAND_EE_OFFSET_M = 0.064
 PALM_OFFSET_M = 0.060
 IMAGE_FIELDS = ("image_x", "image_y")
-ACTION_FIELDS = {"side", "x", "y", "z", *IMAGE_FIELDS, "offset_m"}
+VOP_MAX_AGE_S = 1.0
+ACTION_FIELDS = {"side", "target", "instance_id", *IMAGE_FIELDS, "offset_m"}
 
 
 class InvalidPath(Exception):
@@ -266,7 +268,7 @@ class DepthCamera:
         # Keep both subscriptions in the same group across depth reconnects.
         self._camera_group = MutuallyExclusiveCallbackGroup()
         self._depth_qos = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST,
             depth=1, durability=DurabilityPolicy.VOLATILE)
         self._depth_subscribed_at = time.monotonic()
         self._tf = Buffer()
@@ -463,11 +465,25 @@ class _RosTransport:
             raise MotionError(code, message) from exc
 
 
+def _valid_image_position(position):
+    return (isinstance(position, (list, tuple)) and len(position) == 2
+            and all(type(v) in (int, float) and -1 <= v <= 1 for v in position))
+
+
+def _check_vop_age(received, stamp):
+    now = time.time()
+    if (type(stamp) not in (int, float) or not now - VOP_MAX_AGE_S <= stamp <= now
+            or not 0 <= time.monotonic() - received <= VOP_MAX_AGE_S):
+        raise MotionError("VOP_STALE", "VOP result is expired or has an invalid publication timestamp")
+
+
 class Plugin:
     def __init__(self, config, namespace, executor, client):
         del namespace
         self._executor = executor
         self._client = client
+        self._vop_bridge = getattr(client, "arm_pose_bridge", None)
+        self._vop_topic = None
         self._router = get_router(client, executor)
         self._hardware_enable = config.get("hardware_enable") is True
         self._transport = None
@@ -505,16 +521,17 @@ class Plugin:
     def get_tool(self):
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
+            "topic_in": [{"format": "data/json", "desc": "Optional VOP objects from the Q5 RGB camera"}],
             "description": (
-                "Move a Q5 wrist mounting face to XYZ or its palm center to an image-derived target in base_link (meters), "
+                "Move a Q5 palm center to an image coordinate or a named VOP object in a stationary scene, "
                 "allowing the wrist orientation to adapt along the path. "
-                "In Motus, move reserves both arms, the waist and the legs. "
+                "In Motus, motion reserves both arms, the waist and the legs. "
                 "Head motions can run at the same time."
             ),
             "inputSchema": {
                 "type": "object", "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "move", "move_to_image", "pose", "stop", "info"]},
+                               "enum": ["start", "move_to_object", "move_to_image", "pose", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
                     "image_x": {"type": "number", "minimum": -1, "maximum": 1,
                                 "description": "Normalized Q5 color-image coordinate, positive to the right."},
@@ -523,37 +540,57 @@ class Plugin:
                     "offset_m": {"type": "number", "exclusiveMinimum": 0,
                                  "default": self._palm_clearance_m + self._tolerance,
                                  "description": "Palm standoff in meters along negative base_link X. Surface Y and Z are unchanged. This is not a collision clearance."},
-                    # Absolute wrist mounting-face target in the URDF chassis frame.
-                    # Zero is the base_link origin. Directions are relative to Q5.
-                    "x": {"type": "number", "description": "Mounting-face X in base_link (meters), positive forward."},
-                    "y": {"type": "number", "description": "Mounting-face Y in base_link (meters), positive to the robot's left."},
-                    "z": {"type": "number", "description": "Mounting-face Z in base_link (meters), positive up."},
+                    "target": {"type": "string", "minLength": 1, "description": "Unique VOP object name."},
+                    "input_topic": {"type": "string"},
+                    "input_topics": {"type": "array", "items": {"type": "string"}},
+                    "instance_id": {"type": "string"},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
                 "allOf": [{
                     "if": {"properties": {"action": {"const": "move_to_image"}}},
                     "then": {"required": ["side", *IMAGE_FIELDS]},
+                }, {
+                    "if": {"properties": {"action": {"const": "move_to_object"}}},
+                    "then": {"required": ["side", "target"]},
                 }],
                 "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
-                    "move": {"params": ["side", "x", "y", "z"],
-                             "description": "Move the wrist mounting face to an absolute XYZ target in the Q5 chassis frame."},
+                    "move_to_object": {"params": ["side", "target", "offset_m"],
+                                       "description": "Move once to a unique named object from the connected VOP."},
                     "move_to_image": {"params": ["side", *IMAGE_FIELDS, "offset_m"],
                                       "description": "Move the palm center to (surface_x - offset_m, surface_y, surface_z) in base_link for a stationary scene."},
                     "pose": {"params": [],
                              "description": "Report the current left/right wrist mounting-face centers in base_link; points.hand_ee is the vendor virtual point."},
                     "stop": {"params": []}, "info": {"params": []},
                 },
-                "x-completion": {"actions": ["move", "move_to_image"], "timeout": ACTION_TIMEOUT_S},
+                "x-completion": {"actions": ["move_to_object", "move_to_image"], "timeout": ACTION_TIMEOUT_S},
                 "x-resource": ["arm_l", "arm_r", "waist", "leg"],
             },
         }
 
-    def start(self):
-        # Card startup wires up ROS only. Physical motion begins on move.
+    def _bind_vop(self, topic):
+        if topic == self._vop_topic:
+            return True
+        self._vop_topic = None
+        if self._vop_bridge is None or not self._vop_bridge.configure_vop(topic):
+            return topic is None
+        self._vop_topic = topic
+        return True
+
+    def _reject_vop_input(self, message):
+        # A rejected canvas edit must not leave the previous camera selectable.
         with self._state_lock:
+            self._bind_vop(None)
+        return _error("BAD_ARGUMENT", message)
+
+    def start(self, topic=None):
+        with self._state_lock:
+            if self._active and topic != self._vop_topic:
+                return _error("BUSY", "Cannot change VOP input during arm motion")
+            if not self._bind_vop(topic):
+                return _error("VOP_UNAVAILABLE", "Could not subscribe to the canvas VOP input")
             if self._transport is None and self._executor is not None:
                 try:
                     self._transport = _RosTransport(self._executor, self._on_feedback)
@@ -594,6 +631,7 @@ class Plugin:
     def _cancel_motion(self):
         with self._state_lock:
             self._cancel.set()
+            self._bind_vop(None)
             worker = self._worker
             camera = self._camera
         if camera is not None:
@@ -613,6 +651,7 @@ class Plugin:
         if self._active:
             state = "stopping" if self._cancel.is_set() else "moving"
         return {"state": state,
+                "topic_in": ([{"format": "data/json", "topic": self._vop_topic}] if self._vop_topic else []),
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
                 "action_id": self._active}
 
@@ -640,7 +679,16 @@ class Plugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            return self.start()
+            topics = args.get("input_topics", [])
+            if not isinstance(topics, list):
+                return self._reject_vop_input("input_topics must be an array")
+            single = args.get("input_topic")
+            if single is not None and single != "":
+                topics = [single, *topics]
+            if any(not isinstance(t, str) or not re.fullmatch(r"(/[A-Za-z_][A-Za-z_0-9]*)+", t)
+                   for t in topics) or len(set(topics)) > 1:
+                return self._reject_vop_input("Connect a single absolute VOP objects topic")
+            return self.start(topics[0] if topics else None)
         if action == "stop":
             # Canvas cancellation keeps depth and TF warm until bundle shutdown.
             return self._cancel_motion()
@@ -652,37 +700,31 @@ class Plugin:
             if set(args) - ACTION_FIELDS:
                 return _error("BAD_ARGUMENT", "pose takes no arguments")
             return self._poses()
-        if action not in ("move", "move_to_image"):
-            return _error("BAD_ARGUMENT", "Expected start, move, move_to_image, pose, stop or info")
+        if action not in ("move_to_object", "move_to_image"):
+            return _error("BAD_ARGUMENT", "Expected start, move_to_object, move_to_image, pose, stop or info")
         side = args.get("side")
         if side not in ("left", "right"):
             return _error("BAD_ARGUMENT", "Provide side (left or right)")
         if set(args) - ACTION_FIELDS:
             return _error("BAD_ARGUMENT", "Unexpected arm motion argument")
-        image_offset_m = None
         if action == "move_to_image":
             target = tuple(args.get(field) for field in IMAGE_FIELDS)
-            if any(type(value) not in (int, float) or not -1 <= value <= 1 for value in target):
+            if not _valid_image_position(target):
                 return _error("BAD_ARGUMENT", "Provide image_x and image_y in [-1, 1]")
-            offset = args.get("offset_m", self._palm_clearance_m + self._tolerance)
-            try:
-                if type(offset) not in (int, float):
-                    raise ValueError
-                image_offset_m = float(offset)
-                if not math.isfinite(image_offset_m) or image_offset_m <= 0:
-                    raise ValueError
-            except (ValueError, OverflowError):
-                return _error("BAD_ARGUMENT", "Provide a finite positive offset_m in meters")
         else:
-            try:
-                coordinates = tuple(args[axis] for axis in "xyz")
-                if any(type(value) not in (int, float) for value in coordinates):
-                    raise ValueError
-                target = tuple(float(value) for value in coordinates)
-                if not all(math.isfinite(value) for value in target):
-                    raise ValueError
-            except (KeyError, OverflowError, ValueError):
-                return _error("BAD_ARGUMENT", "Provide finite x, y, z")
+            target = args.get("target")
+            if not isinstance(target, str) or not target.strip():
+                return _error("BAD_ARGUMENT", "Provide a non-empty VOP target name")
+            target = target.strip()
+        offset = args.get("offset_m", self._palm_clearance_m + self._tolerance)
+        try:
+            if type(offset) not in (int, float):
+                raise ValueError
+            image_offset_m = float(offset)
+            if not math.isfinite(image_offset_m) or image_offset_m <= 0:
+                raise ValueError
+        except (ValueError, OverflowError):
+            return _error("BAD_ARGUMENT", "Provide a finite positive offset_m in meters")
         with self._state_lock:
             if self._active:
                 return _error("BUSY", "Another arm_pose move is in progress")
@@ -820,44 +862,72 @@ class Plugin:
         except CameraError as exc:
             raise MotionError(exc.code, str(exc)) from exc
 
-    def _move(self, action_id, channel, target, *, image_offset_m=None):
+    def _object_position(self, name):
+        if not self._vop_topic:
+            raise MotionError("VOP_NOT_CONNECTED", "Connect VOP objects to arm_pose")
+        frame = self._vop_bridge.latest_vop()
+        if frame is None:
+            raise MotionError("VOP_UNAVAILABLE", "No VOP frame received")
+        received, raw = frame
+        try:
+            payload = json.loads(raw)
+            objects = payload.get("objects") if isinstance(payload, dict) else None
+            if not isinstance(objects, list) or not all(
+                    isinstance(obj, dict) and isinstance(obj.get("name"), str) for obj in objects):
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise MotionError("VOP_UNAVAILABLE", "Malformed VOP frame") from exc
+        stamp = payload.get("timestamp")
+        _check_vop_age(received, stamp)
+        matches = [obj for obj in objects if obj["name"].strip().casefold() == name.casefold()]
+        if not matches:
+            raise MotionError("TARGET_NOT_FOUND", f"No VOP object named {name}")
+        if len(matches) != 1:
+            raise MotionError("TARGET_AMBIGUOUS", f"Multiple VOP objects named {name}")
+        position = matches[0].get("position")
+        if not _valid_image_position(position):
+            raise MotionError("INVALID_TARGET_POSITION", "Expected a normalized VOP position")
+        return tuple(position), (received, stamp)
+
+    def _move(self, action_id, channel, target, *, image_offset_m):
         action_deadline = time.monotonic() + ACTION_TIMEOUT_S
         acquired = False
         status = "error"
         vision = {}
-        approach = None
+        observation = None
         try:
             self._guard()
             self._require_active_motion_manager()
             acquired = self._router.acquire(CARD)
             if not acquired:
                 raise MotionError("COMMAND_IN_PROGRESS", "Another Q5 body card owns arm control")
-            if image_offset_m is not None:
-                location = self._image_location(target)
-                self._guard()
-                vision = {"frame_id": FRAME, "surface_point": location["point"], "offset_m": image_offset_m,
-                          "camera_origin": location["camera_origin"],
-                          "pixel": location["pixel"], "depth_m": location["depth_m"],
-                          "depth_stamp_ns": location["depth_stamp_ns"],
-                          "transform_source": location["transform_source"]}
+            if isinstance(target, str):
+                vision["object_name"] = target
+                target, observation = self._object_position(target)
+                vision.update(position=target, vop_timestamp=observation[1])
+            location = self._image_location(target)
+            self._guard()
+            if observation:
+                _check_vop_age(*observation)
+            vision.update(frame_id=FRAME, surface_point=location["point"], offset_m=image_offset_m,
+                          camera_origin=location["camera_origin"], pixel=location["pixel"],
+                          depth_m=location["depth_m"], depth_stamp_ns=location["depth_stamp_ns"],
+                          transform_source=location["transform_source"])
             feedback = self._feedback()
             if feedback is None:
                 raise MotionError("NOT_READY", "No fresh valid base_link /get_pose feedback")
             pose = getattr(feedback[0], channel)
-            start = _xyz(pose)
-            tolerance = self._tolerance
-            if image_offset_m is not None:
-                tolerance = min(tolerance, image_offset_m / 2)
-                surface = location["point"]
-                if surface["x"] <= image_offset_m:
-                    raise MotionError("IMAGE_STANDOFF_UNAVAILABLE", "Palm target must remain in front of base_link")
-                approach = ImageApproach(surface["x"], image_offset_m - tolerance)
-                start = _palm_position(pose)
-                target = (surface["x"] - image_offset_m, surface["y"], surface["z"])
-                vision["palm_target"] = target
-                vision["offset_axis"] = "-base_link.x"
+            tolerance = min(self._tolerance, image_offset_m / 2)
+            surface = location["point"]
+            if surface["x"] <= image_offset_m:
+                raise MotionError("IMAGE_STANDOFF_UNAVAILABLE", "Palm target must remain in front of base_link")
+            approach = ImageApproach(surface["x"], image_offset_m - tolerance)
+            start = _palm_position(pose)
+            target = (surface["x"] - image_offset_m, surface["y"], surface["z"])
+            vision["palm_target"] = target
+            vision["offset_axis"] = "-base_link.x"
             result = self._already_at_target(start, target, tolerance)
-            if result is not None and approach is not None:
+            if result is not None:
                 clearance = approach.palm_clearance(start)
                 if clearance < approach.min_clearance_m:
                     result = None
@@ -868,8 +938,7 @@ class Plugin:
                 self._require_mpc_idle()
                 result = self._follow(channel, target, feedback[0], action_deadline - ACP_RESERVE_S,
                                       tolerance, self._speed, approach=approach)
-            if approach is not None:
-                result["palm_reached"] = result["reached"]
+            result["palm_reached"] = result["reached"]
             status = "completed"
         except MotionError as exc:
             result = _error(exc.code, str(exc))
@@ -915,7 +984,7 @@ class Plugin:
                     self._close_camera()
         notify(action_id, status, {**result, **vision}, CARD)
 
-    def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed, *, approach=None):
+    def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed, *, approach):
         side = channel.removesuffix("_pose")
         other_side = "right" if side == "left" else "left"
         names = _arm_joint_names(side)
@@ -923,26 +992,25 @@ class Plugin:
         joints = self._joint_feedback(names + non_target_names)
         stationary = {name: joints[name] for name in non_target_names}
         start_pose = getattr(baseline, channel)
-        start = _palm_position(start_pose) if approach else _xyz(start_pose)
+        start = _palm_position(start_pose)
         try:
-            chain = FlangeChain(side, joints, palm=approach is not None)
+            chain = FlangeChain(side, joints, palm=True)
         except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
             raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
         self._check_reach(chain, target)
         motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
         points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline,
                             speed=speed, chain=chain)
-        if approach is not None:
-            position, _, _ = chain.forward(points[-1].joints)
-            if approach.palm_clearance(position) < approach.min_clearance_m or math.dist(position, target) > tolerance:
-                raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm position or standoff is outside tolerance")
+        position, _, _ = chain.forward(points[-1].joints)
+        if approach.palm_clearance(position) < approach.min_clearance_m or math.dist(position, target) > tolerance:
+            raise MotionError("IMAGE_CLEARANCE_UNREACHABLE", "Planned palm position or standoff is outside tolerance")
         period = 1.0 / self._rate
         if time.monotonic() + len(points) * period > motion_deadline:
             raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
         current = self._feedback()
         if current is None or math.dist(_xyz(getattr(current[0], channel)), _xyz(start_pose)) > 0.005:
             raise MotionError("NOT_READY", "Starting flange pose changed during preflight")
-        if approach and math.dist(_palm_position(getattr(current[0], channel)), start) > 0.005:
+        if math.dist(_palm_position(getattr(current[0], channel)), start) > 0.005:
             raise MotionError("NOT_READY", "Starting palm pose changed during preflight")
         tracking = {
             "frame_id": FRAME, "side": channel.removesuffix("_pose"),
@@ -965,25 +1033,22 @@ class Plugin:
             current, _, stamps = self._send(baseline, channel, names, stationary, final, tracking, deadline=deadline,
                                              deadline_code="TIMEOUT")
             pose = getattr(current, channel)
-            reached = _palm_position(pose) if approach else _xyz(pose)
+            reached = _palm_position(pose)
             residual = math.dist(reached, target)
-            within_target = residual <= tolerance
-            if approach is not None:
-                clearance = approach.palm_clearance(reached)
-                within_target = within_target and clearance >= approach.min_clearance_m
+            clearance = approach.palm_clearance(reached)
+            within_target = residual <= tolerance and clearance >= approach.min_clearance_m
             if stamps != last_stamp:
                 settled = settled + 1 if within_target else 0
                 last_stamp = stamps
                 if settled >= 3:
                     result = {"state": "done", "target": target, "reached": reached,
                               "residual_m": residual, "frame_id": FRAME}
-                    if clearance is not None:
-                        result["palm_clearance_estimate_m"] = clearance
-                        result["wrist_target"] = final.position
-                        result["wrist_reached"] = _xyz(pose)
+                    result["palm_clearance_estimate_m"] = clearance
+                    result["wrist_target"] = final.position
+                    result["wrist_reached"] = _xyz(pose)
                     return result
             self._cancel.wait(1.0 / self._rate)
-        if approach is not None and clearance is not None and residual <= tolerance and clearance < approach.min_clearance_m:
+        if clearance is not None and residual <= tolerance and clearance < approach.min_clearance_m:
             raise MotionError("IMAGE_CLEARANCE_NOT_REACHED", "Measured palm clearance is below the requested minimum",
                               details={"wrist_reached": _xyz(pose), "palm_clearance_estimate_m": clearance})
         raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")

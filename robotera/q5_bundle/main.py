@@ -288,6 +288,7 @@ def main():
         bridge.start()
         client.publish_audio = bridge.push_audio
         client.publish_media = bridge.push_media
+        client.arm_pose_bridge = bridge
         client.configure_speaker = bridge.configure_speaker
         client.pop_speaker_chunk = bridge.pop_speaker_chunk
         print("[bundle] Q5 media/audio bridge started (Domain 42/FastDDS)", flush=True)
