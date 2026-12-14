@@ -644,6 +644,38 @@ class TeleopControlTest(unittest.TestCase):
             self.store.save(oversized)
         self.assertEqual(self.store.names(), [capture.filename])
 
+    def test_trajectory_preserves_timestamps_for_bounded_holds_only(self):
+        capture = Capture()
+        frames = [(0, (0., 0.)), (29_999_999, (0., 0.002)),
+                  (59_999_999, (0., 0.002)), (359_999_999, (0., 0.002)),
+                  (369_999_999, (0.001, 0.002))]
+        for stamp, positions in frames:
+            capture.append(1_000_000_000 + stamp, positions)
+        capture.finish("recording_stopped")
+        self.assertEqual(self.store.save(capture)["frames"], len(frames))
+        self.assertEqual(self.store.load(capture.filename), frames)
+
+    def test_trajectory_invalid_gaps_rejected_on_save_and_checksummed_read(self):
+        capture = Capture()
+        capture.append(0, (0., 0.))
+        capture.append(10_000_000, (0., 0.))
+        self.store.save(capture)
+        path = self.store.directory / capture.filename
+        header = json.loads(path.read_text())
+        header.pop("sha256")
+        for gap, positions in ((0, (0., 0.)), (30_000_000, (0., 1e-12)),
+                               (97_000_000, (0.001, 0.)), (300_000_000, (0., 0.001)),
+                               (300_000_001, (0., 0.))):
+            with self.subTest(gap=gap, positions=positions):
+                capture.frames = [(0, (0., 0.)), (gap, positions)]
+                with self.assertRaisesRegex(ValueError, "^trajectory_time_gap$"):
+                    self.store.save(capture)
+                payload = {**header, "frames": capture.frames}
+                digest = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+                path.write_text(json.dumps({**payload, "sha256": digest}))
+                with self.assertRaisesRegex(ValueError, "^trajectory_time_gap$"):
+                    self.store.load(capture.filename)
+
     def test_trajectory_duration_limit_includes_exactly_30_seconds(self):
         frames = [(index * 20_000_000, (0., 0.)) for index in range(1501)]
         self.assert_trajectory_boundary(

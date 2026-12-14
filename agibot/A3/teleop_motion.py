@@ -14,7 +14,7 @@ from teleop_trajectory import Capture, exceeds_excursion
 
 COMMAND_PERIOD_S = 0.01
 COMMAND_PERIOD_NS = 10_000_000
-# AimDK 7.1.5 约束相邻指令间隔。手柄目标可以跨多个发令周期求解。
+# AimDK 7.1.5 建议的相邻指令间隔。实时跟随在抖动后先保持，轨迹回放仍严格检查。
 COMMAND_GAP_NS = 30_000_000
 TARGET_AGE_NS = 50_000_000
 INPUT_AGE_NS = MAX_INPUT_AGE_NS  # 与 G1 和 PICO 共用接收时效，不延长可移动目标的寿命。
@@ -119,7 +119,7 @@ class ArmFollower:
         self._last_write = None
         self._applied_sequence = None
         self._grip_at = None
-        self._regrip_window = None
+        self._hold_sent_at = None
         self._late_targets = 0
         self._last_target_age_ms = None
         self._last_solve_ms = None
@@ -175,40 +175,37 @@ class ArmFollower:
     def wait_replay(self, timeout):
         return self._stop.wait(timeout)
 
+    def _note_command_gap(self, now):
+        pending = self._output_feedback_started_at
+        scheduled_at, tick_started_at = self._output_schedule
+        wake_at = now if tick_started_at is None else tick_started_at
+        waiting_lock = self._output_lock_waiting
+        self._deadline_status = {
+            "command_gap_ms": round((now - self._last_write) / 1e6, 3),
+            "detected_by": current_thread().name,
+            "output_start_lag_ms": (round(max(0, wake_at - scheduled_at) / 1e6, 3)
+                                    if scheduled_at is not None else None),
+            "output_tick_ms": (round((now - tick_started_at) / 1e6, 3)
+                               if tick_started_at is not None else None),
+            "last_solve_ms": self._last_solve_ms,
+            "last_target_age_ms": self._last_target_age_ms,
+            "last_solve_feedback_ms": self._last_solve_feedback_ms,
+            "last_output_feedback_ms": self._last_output_feedback_ms,
+            "output_feedback_pending_ms": round((now - pending) / 1e6, 3) if pending is not None else None,
+            "output_first_lock_ms": self._output_lock_ms["first"],
+            "output_relock_ms": self._output_lock_ms["relock"],
+            "output_waiting_lock": waiting_lock[0] if waiting_lock else None,
+            "output_waiting_lock_ms": round((now - waiting_lock[1]) / 1e6, 3) if waiting_lock else None,
+            "last_publish_ms": self._last_publish_ms,
+            "last_dds_publish_ms": self._last_dds_publish_ms,
+        }
+
     def _inhibit(self, reason, *, keep_confirmation=False):
-        self._regrip_window = None
         if reason in ("input_timeout", "invalid_input", "tracking_lost", "input_delayed"):
             self._input_needs_release = True
         missed_deadline = reason == "command_deadline_missed" and self._last_write is not None
         if missed_deadline:
-            now = self._clock()
-            # 仅保留实时会话的确认资格。窗口从末次成功发令起算，不被后续握紧帧续期。
-            if self._replay is None and self._confirmed and now - self._last_write <= INPUT_AGE_NS:
-                keep_confirmation = True
-                self._regrip_window = (now, self._last_write + INPUT_AGE_NS)
-            pending = self._output_feedback_started_at
-            scheduled_at, tick_started_at = self._output_schedule
-            wake_at = now if tick_started_at is None else tick_started_at
-            waiting_lock = self._output_lock_waiting
-            self._deadline_status = {
-                "command_gap_ms": round((now - self._last_write) / 1e6, 3),
-                "detected_by": current_thread().name,
-                "output_start_lag_ms": (round(max(0, wake_at - scheduled_at) / 1e6, 3)
-                                        if scheduled_at is not None else None),
-                "output_tick_ms": (round((now - tick_started_at) / 1e6, 3)
-                                   if tick_started_at is not None else None),
-                "last_solve_ms": self._last_solve_ms,
-                "last_target_age_ms": self._last_target_age_ms,
-                "last_solve_feedback_ms": self._last_solve_feedback_ms,
-                "last_output_feedback_ms": self._last_output_feedback_ms,
-                "output_feedback_pending_ms": round((now - pending) / 1e6, 3) if pending is not None else None,
-                "output_first_lock_ms": self._output_lock_ms["first"],
-                "output_relock_ms": self._output_lock_ms["relock"],
-                "output_waiting_lock": waiting_lock[0] if waiting_lock else None,
-                "output_waiting_lock_ms": round((now - waiting_lock[1]) / 1e6, 3) if waiting_lock else None,
-                "last_publish_ms": self._last_publish_ms,
-                "last_dds_publish_ms": self._last_dds_publish_ms,
-            }
+            self._note_command_gap(self._clock())
         if self._capture is not None and self._capture.frames:
             self._capture.finish(reason)
         if self._replay is not None and self._replay.active:
@@ -221,6 +218,7 @@ class ArmFollower:
         self._confirm_from = None
         self._gripping = False
         self._grip_at = None
+        self._hold_sent_at = None
         self._waiting_next_frame = False
         if not self._stop.is_set():
             self._output_wake.clear()
@@ -308,16 +306,6 @@ class ArmFollower:
             if interlock:
                 self._block_live(interlock)
                 return
-            if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
-                # 输入回调可能先于发令线程发现超时。该帧不能同时充当恢复时的松手。
-                self._inhibit("command_deadline_missed")
-                return
-            if self._regrip_window is not None:
-                paused_at, deadline = self._regrip_window
-                if now > deadline:
-                    self._inhibit("waiting_baseline_confirmation")
-                elif stamp <= paused_at:
-                    return
             # 积压的握把或确认按键不能建立新基准。跟随中遇到收包间断时，先处理
             # 松手、结束等事件，恢复的第一帧不驱动位移，等后续连续输入再求解。
             steady, excess = self._sample_timing(frame)
@@ -337,7 +325,8 @@ class ArmFollower:
                 self._inhibit("input_delayed")
                 return
             gap = previous_stamp is not None and stamp - previous_stamp > TARGET_AGE_NS
-            self._waiting_next_frame = self._gripping and (delayed or (gap and not steady))
+            before_hold = self._hold_sent_at is not None and stamp <= self._hold_sent_at
+            self._waiting_next_frame = self._gripping and (before_hold or delayed or (gap and not steady))
             if self._require_release or self._input_needs_release:
                 if not released or not self._buttons_match(frame, "x", "a", pressed=False):
                     self._reason = ("release_controls_after_interlock" if self._require_release
@@ -353,7 +342,6 @@ class ArmFollower:
                     return
                 if self._confirm_from is None:
                     # 需要连续的新鲜输入，单独一帧无法触发基准确认。
-                    self._regrip_window = None
                     self._confirmed = self._released = False
                     self._reason = "waiting_baseline_confirmation"
                     self._confirm_from = stamp
@@ -376,7 +364,6 @@ class ArmFollower:
             if self._released and all(hand["grip"] >= GRIP_PRESS for hand in controllers):
                 self._released = False
                 self._gripping = True
-                self._regrip_window = None
                 self._grip_at = stamp
                 self._output_wake.set()
                 self._last_solve_ms = self._last_publish_ms = self._last_dds_publish_ms = None
@@ -486,7 +473,7 @@ class ArmFollower:
             return guard_error
         if self._frame is None or not 0 <= now - self._frame["received_monotonic_ns"] <= INPUT_AGE_NS:
             return "input_timeout"
-        if self._last_write is not None and now - self._last_write >= COMMAND_GAP_NS:
+        if self._last_write is not None and now - self._last_write > INPUT_AGE_NS:
             return "command_deadline_missed"
         return None
 
@@ -737,7 +724,9 @@ class ArmFollower:
             self._last_output_feedback_ms = round((feedback_read_at - feedback_started_at) / 1e6, 3)
             # 读反馈时可能已有更新的解完成。复核同一轮次后只使用最新解。
             solution = self._solution
-            expired = self._waiting_next_frame or self._clock() - solution.received_at > TARGET_AGE_NS
+            now = self._clock()
+            expired = (self._waiting_next_frame or now - solution.received_at > TARGET_AGE_NS
+                       or (not first and now - self._last_write >= COMMAND_GAP_NS))
             holding = expired or solution.sequence == self._applied_sequence
             if first and expired:
                 self._reason = "waiting_fresh_target"
@@ -769,7 +758,8 @@ class ArmFollower:
                 age = now - solution.received_at
                 if age > INPUT_AGE_NS or (first and now - self._grip_at > INPUT_AGE_NS):
                     return "solved_input_expired"
-                if not holding and age > TARGET_AGE_NS:
+                if not holding and (age > TARGET_AGE_NS or
+                                    (not first and now - self._last_write >= COMMAND_GAP_NS)):
                     raise _TargetExpired
                 return None
 
@@ -787,7 +777,7 @@ class ArmFollower:
                         self._reference = self._solution = None
                         self._reason = "waiting_fresh_target"
                         return
-                    # 仅在提交前跨过 50 ms 时改发上一姿态。重新检查发令间隔、急停和输入时效。
+                    # 构造消息时目标过期或错过发令周期。仅改发原姿态，仍复核输入、本体和急停。
                     expired = holding = True
                     positions = previous
                     angles = tuple(value for side in self._names for value in positions[side])
@@ -795,6 +785,12 @@ class ArmFollower:
             except (OSError, RuntimeError, ValueError) as error:
                 self._inhibit(str(error) or "arm_command_failed")
                 return
+            if not first and sent_at - self._last_write >= COMMAND_GAP_NS:
+                # 卡顿只丢弃旧位移和在途解。保留接通、握把、参考系和录制，等新输入再推进。
+                self._note_command_gap(sent_at)
+                self._revision += 1
+                self._hold_sent_at = sent_at
+                self._waiting_next_frame = expired = True
             self._previous = positions
             self._last_write, self._applied_sequence = sent_at, solution.sequence
             self._reason = "holding_last_command" if expired else "following"

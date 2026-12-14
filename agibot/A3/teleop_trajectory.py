@@ -12,6 +12,8 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
+from common.teleop_contract import MAX_INPUT_AGE_NS
+
 
 DEFAULT_RECORDING_DIR = "/opt/phanthy-motus/data/agibot-a3/recordings"
 SCHEMA = "motus.a3.trajectory/1"
@@ -90,9 +92,12 @@ class TrajectoryStore:
             if any(type(q) not in (int, float) or not low <= q <= high or not math.isfinite(q)
                    for q, (low, high) in zip(values, limits)):
                 raise ValueError("trajectory_joint_limit")
+            values = tuple(values)
             if validated:
                 previous_ns, previous = validated[-1]
-                if not 0 < stamp_ns - previous_ns < self._max_gap_ns:
+                gap_ns = stamp_ns - previous_ns
+                # 保留实际时间戳。长间隔仅允许所有关节指令完全不变，回放仍按原周期发令。
+                if not 0 < gap_ns <= MAX_INPUT_AGE_NS or (gap_ns >= self._max_gap_ns and values != previous):
                     raise ValueError("trajectory_time_gap")
                 if any(abs(q - prior) > self._max_step for q, prior in zip(values, previous)):
                     raise ValueError("trajectory_joint_step")
@@ -100,7 +105,7 @@ class TrajectoryStore:
                     raise ValueError("trajectory_joint_excursion")
             elif stamp_ns != 0:
                 raise ValueError("trajectory_time_origin")
-            validated.append((stamp_ns, tuple(values)))
+            validated.append((stamp_ns, values))
         return validated
 
     def names(self):

@@ -55,7 +55,7 @@ class A3TeachingAdapter:
         elif status["reason"] in ("release_controls_after_interlock", "release_controls_after_input_loss"):
             hint = "请先松开 X、A 和双握把，等待重新确认基准。"
         elif status["reason"] == "command_deadline_missed":
-            hint = "发令间隔过长，已暂停。请松开双握把，按头显提示重新接通。"
+            hint = "发令中断，已停止。请松开双握把，重新确认基准。"
         elif waiting_target and motion["active"]:
             hint = "正在保持当前姿态，等待新的双臂目标。"
         elif waiting_target:

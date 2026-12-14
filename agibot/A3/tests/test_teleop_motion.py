@@ -146,73 +146,79 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(1., 1., epoch=2, tracked=False)
         self.assertEqual(len(self.robot.messages), 2)
 
-    def test_frame_timeout_and_missed_command_deadline_stop_output(self):
-        self.engage()
-        self.now += 31_000_000
-        self.follower.tick()
-        self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
-        self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], 31.)
-        self.engage()
-        self.now += 300_000_001
-        self.follower.update_guard()
-        self.follower.tick()
-        self.assertEqual(self.follower.status()["reason"], "input_timeout")
-        self.assertEqual(len(self.robot.messages), 2)
-
-    def test_short_output_gap_can_regrip_from_measured_pose_without_replaying_old_work(self):
-        for gap in (30, 37, 39, 41, 48.886):
+    def test_short_output_gap_keeps_grip_and_recording_and_waits_for_post_gap_input(self):
+        for gap in (30, 37, 39, 41, 48.886, 97, 166, 240):
             with self.subTest(gap_ms=gap):
                 self.setUp()
                 self.follower.record_start()
                 self.engage()
                 self.frame(1., 1., offset=.1)
-                self.now += round(gap * 1e6)
-                self.follower.tick()
-                self.assertFalse(self.robot.claimed)
-                # 停发前排队的松手以及一直按住的握把，都不能重新接通。
-                self.frame(0., 0., delivery_ns=11_000_000)
-                self.frame(1., 1., offset=.12)
-                self.assertFalse(self.robot.claimed)
-                self.assertEqual(len(self.robot.messages), 2)
-                self.frame(0., 0.)
-                self.assertEqual(self.follower.status()["reason"], "grip_to_start")
-                self.robot.feedback["left"] = (.02,) * 7
-                self.frame(1., 1., offset=-.1)
-                self.assertTrue(self.robot.claimed)
-                self.assertEqual(self.robot.messages[-1]["left_0"], .02)
-                capture = self.follower.take_recording()
-                self.assertEqual(capture.reason, "command_deadline_missed")
-                self.assertEqual(len(capture.frames), 2)
+                last = self.robot.messages[-1]
+                self.follower.update_guard()
+                self.frame(1., 1., offset=-.1, period_ns=round(gap * 1e6))
+                self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+                self.assertEqual(self.robot.messages[-1], last)
                 self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], gap)
+                self.follower.update_guard()
+                # 持续握紧。迟到的旧目标不可用，保持后新收到的目标才可推进。
+                self.frame(1., 1., offset=-.1, delivery_ns=10_000_000)
+                self.assertEqual(self.robot.messages[-1], last)
+                self.frame(1., 1., offset=.1)
+                self.assertTrue(self.robot.claimed)
+                self.assertEqual(self.follower.status()["reason"], "following")
+                self.assertGreater(self.robot.messages[-1]["left_0"], last["left_0"])
+                self.assertLessEqual(self.robot.messages[-1]["left_0"] - last["left_0"], MAX_JOINT_RATE * .01)
+                self.assertTrue(self.follower.status()["recording"]["active"])
+                self.assertEqual(len(self.follower.take_recording().frames), len(self.robot.messages))
 
-    def test_grace_expires_300ms_from_last_write_even_with_new_input(self):
+    def test_live_output_gap_only_stops_above_300ms_even_with_fresh_input(self):
         for extra in (0, 1):
             with self.subTest(extra_ns=extra):
                 self.setUp()
                 self.engage()
-                self.frame(1., 1., period_ns=40_000_000)
-                self.assertFalse(self.robot.claimed)
-                for _ in range(2):
+                # 输入和求解正常，只有发令线程被调度延迟。
+                for _ in range(29):
                     self.follower.update_guard()
-                    self.frame(1., 1., period_ns=100_000_000)
-                self.follower.update_guard()
-                self.frame(0., 0., period_ns=50_000_000)
-                self.frame(1., 1., period_ns=10_000_000 + extra)
+                    self.frame(1., 1., offset=.1, tick=False)
+                self.now += 10_000_000 + extra
+                self.follower.tick()
                 self.assertEqual(self.robot.claimed, extra == 0)
                 if extra:
-                    self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
+                    self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
+                    self.assertEqual(len(self.robot.messages), 1)
+                else:
+                    self.assertEqual(len(self.robot.messages), 2)
+                    self.assertEqual(self.robot.messages[-1], self.robot.messages[0])
+                    self.frame(1., 1., offset=.1)
+                    self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
 
-    def test_interlock_revokes_short_regrip_window(self):
+    def test_output_gap_drops_in_flight_ik_even_after_new_input(self):
         self.engage()
-        self.frame(1., 1., period_ns=37_000_000)
-        self.robot.guard = "emergency_stop_active"
-        self.follower.update_guard()
-        self.robot.guard = None
-        self.follower.update_guard()
-        self.frame(0., 0.)
-        self.frame(1., 1.)
+        def stalled():
+            self.now += 25_000_000
+            self.follower.tick()
+            self.frame(1., 1., offset=-.1, solve=False, tick=False)
+
+        self.chains["left"].on_inverse = stalled
+        self.frame(1., 1., offset=.1)
+        self.assertTrue(self.robot.claimed)
+        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+        self.chains["left"].on_inverse = None
+        self.frame(1., 1., offset=-.1)
+        self.assertLess(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_release_and_interlock_during_short_gap_still_stop_immediately(self):
+        self.engage()
+        self.frame(0., 1., period_ns=37_000_000)
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), 1)
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.robot.failure = "emergency_stop_active"
+        self.frame(1., 1., period_ns=37_000_000)
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(self.follower.status()["reason"], "emergency_stop_active")
+        self.assertEqual(len(self.robot.messages), 2)
 
     def test_output_loop_does_not_add_a_period_after_a_slow_publish(self):
         self.engage()
@@ -240,7 +246,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(publish_times[1] - publish_times[0], 12_000_000)
         self.assertEqual(waits, [0., 0.01])
 
-    def test_output_loop_reports_late_start_and_still_stops_at_30_ms(self):
+    def test_output_loop_reports_late_start_without_stopping_at_30_ms(self):
         self.engage()
         self.now += 10_000_000
         waits = []
@@ -255,10 +261,10 @@ class ArmFollowerTest(unittest.TestCase):
         with patch.object(self.follower._stop, "wait", side_effect=sleep):
             self.follower._output_loop()
 
-        self.assertEqual(len(self.robot.messages), 2)
-        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 3)
+        self.assertTrue(self.robot.claimed)
         status = self.follower.status()
-        self.assertEqual(status["reason"], "command_deadline_missed")
+        self.assertEqual(status["reason"], "holding_last_command")
         self.assertEqual(status["last_deadline_miss"]["command_gap_ms"], 30.)
         self.assertEqual(status["last_deadline_miss"]["output_start_lag_ms"], 20.)
 
@@ -294,16 +300,16 @@ class ArmFollowerTest(unittest.TestCase):
             lock.__enter__.side_effect = acquire
             self.follower.tick()
 
-        self.assertEqual(len(self.robot.messages), 1)
+        self.assertEqual(len(self.robot.messages), 2)
         status = self.follower.status()
-        self.assertEqual(status["reason"], "command_deadline_missed")
+        self.assertEqual(status["reason"], "holding_last_command")
         diagnostic = status["last_deadline_miss"]
         self.assertEqual(diagnostic["command_gap_ms"], 30.)
         self.assertEqual(diagnostic["output_first_lock_ms"], 2.)
         self.assertEqual(diagnostic["output_relock_ms"], 18.)
         self.assertEqual(diagnostic["last_output_feedback_ms"], 0.)
 
-    def test_live_command_rechecks_deadline_after_message_preparation(self):
+    def test_live_command_rechecks_gap_after_message_preparation(self):
         self.engage()
         publish = self.robot.publish_teleop_arms
 
@@ -313,15 +319,15 @@ class ArmFollowerTest(unittest.TestCase):
 
         with patch.object(self.robot, "publish_teleop_arms", delayed_publish):
             self.frame(1., 1., offset=0.1)
-
-        self.assertEqual(len(self.robot.messages), 1)
-        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 2)
+        self.assertEqual(self.robot.messages[0], self.robot.messages[1])
+        self.assertTrue(self.robot.claimed)
         status = self.follower.status()
-        self.assertEqual(status["reason"], "command_deadline_missed")
+        self.assertEqual(status["reason"], "holding_last_command")
         diagnostic = status["last_deadline_miss"]
-        self.assertEqual(diagnostic["command_gap_ms"], 30.)
+        self.assertEqual(diagnostic["command_gap_ms"], 50.)
         self.assertEqual(diagnostic["last_publish_ms"], 20.)
-        self.assertIsNone(diagnostic["last_dds_publish_ms"])
+        self.assertEqual(diagnostic["last_dds_publish_ms"], 0.)
 
     def test_pending_ik_does_not_block_timed_output_or_move_from_the_last_pose(self):
         self.engage()
@@ -661,29 +667,32 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(1., 1., offset=.1)
         self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
 
-    def test_substituting_a_hold_cannot_bypass_a_real_dds_deadline(self):
+    def test_substituting_a_hold_still_rechecks_robot_state(self):
         self._prepare_target_at_50ms()
         count = len(self.robot.messages)
         publish = self.robot.publish_teleop_arms
+        delays = iter((1, 290_000_000))
 
         def prepare(positions, *, before_publish):
-            self.now += 10_000_000
+            self.now += next(delays)
             publish(positions, before_publish=before_publish)
 
         with patch.object(self.robot, "publish_teleop_arms", prepare):
             self.follower.tick()
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), count)
-        self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
+        self.assertEqual(self.follower.status()["reason"], "robot_state_stale")
 
-    def test_real_output_gap_cannot_use_the_longer_target_age_limit(self):
-        self.engage()
-        self.now += 48_886_000
-        self.follower.tick()
-        self.assertFalse(self.robot.claimed)
-        self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
-        self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], 48.886)
-        self.assertEqual(len(self.robot.messages), 1)
+    def test_replay_of_recorded_stationary_gap_keeps_output_period(self):
+        first = (0.,) * 14
+        last = (.004, *first[1:])
+        self.follower.prepare_replay("a3-test.json", [(0, first), (100_000_000, first), (110_000_000, last)])
+        for _ in range(12):
+            self.now += 10_000_000
+            self.follower.tick()
+        self.assertEqual(len(self.robot.messages), 12)
+        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages[:-1]))
+        self.assertEqual(self.robot.messages[-1]["left_0"], .004)
 
     def test_recovery_requires_new_confirmation_even_with_held_buttons(self):
         self.engage()
