@@ -32,6 +32,18 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## led 卡（前后照明灯）
+
+独立 actuator 卡 `led`，把原生 `basic_server` Type=1101 Cmd=2 的前后灯能力封装成单卡：
+
+- `set` 同时下发 `front`/`rear` 两个布尔开关，映射为 `{"Front": 0|1, "Back": 0|1}`；只接受 `true/false` 或 `0/1`，其他值（含 `2`、`0.5`、`"1"`）抛 `ValueError` 且不发帧，不做 clamp。
+- `start` 返 `{"state": "ready"}`；`stop` 返 `{"state": "idle"}` 且**只结束卡的生命周期**：不发关灯帧，也不清本地记录的开关状态。灯还亮着就报 `front=1`，不会为了「看起来干净」而谎报成 0（如需关灯请显式 `set false/false`）。
+- `info` 返回扁平 `front`/`rear`/`ok`/`native_error_code`；`ok` 来自原生回执里的错误码，非 0 时带 `error` 字段。`request()` 返回的是整包 `{"PatrolDevice": {..., "Items": {"ErrorCode": n}}}`，错误码按 `Items` → 载荷 → 整包 逐层找；回执没声明错误码时按成功处理（原生协议没有统一错误字段，不能凭空判失败）。整包回执不入 payload——`topic_out` 是 `data/json`，必须全标量。
+- 供应商开发指南 V1.1.8 只提供前后灯开关，**未提供 RGB/亮度接口**，本卡不做颜色控制。
+- `inputSchema.x-resource: "lights"`，与底盘 `base` 分开，不与运动卡互相阻塞。
+- 注册守卫：`config.yaml` 的 `plugins.led.enabled` 为真才注册，并在 `build_plugins` 打印 `[bundle] M20LedPlugin loaded`。
+- 故障与 null：原生 `request` 抛错会向上传播，`ok` 在无原生响应时为 `null`。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
