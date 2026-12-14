@@ -168,9 +168,9 @@ async def run():
                 await asyncio.gather(*(stream.close() for stream in adapter.cameras.values()))
                 await asyncio.gather(*(stream.close() for stream in adapter.depth_cameras.values()))
                 if adapter.action_states is not None:
-                    adapter.action_states.stop()
+                    await adapter.action_states.stop_async()
                 if adapter.bridge is not None:
-                    adapter.bridge.close()
+                    await adapter.bridge.close_async()
                 await adapter.motion.close()
                 await adapter.head.close()
                 for owner in adapter.grippers.values():
@@ -186,9 +186,9 @@ async def run():
             if adapter.eef is not None:
                 await adapter.eef.close()
             if adapter.action_states is not None:
-                adapter.action_states.stop()
+                await adapter.action_states.stop_async()
             if adapter.bridge is not None:
-                adapter.bridge.close()
+                await adapter.bridge.close_async()
             await adapter.arm_servo.close()
         if runner:
             await runner.cleanup()

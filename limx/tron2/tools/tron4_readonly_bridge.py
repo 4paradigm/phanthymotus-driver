@@ -226,6 +226,38 @@ def _pack_packet(msg_type: int, payload: bytes, *, cam_id: int = 0, flags: int =
     return PACKET_HEADER.pack(WIRE_MAGIC, msg_type, cam_id, flags, 0, len(payload), stamp) + payload
 
 
+def select_camera_pair(
+    d_buf: List[Tuple[int, int, int, int, int, bytes]],
+    r_buf: List[Tuple[int, int, int, int, int, bytes]],
+    *,
+    last_sent_depth_seq: int,
+    last_sent_rgb_seq: int,
+    now_ns: int,
+    max_age_ns: int = 1_000_000_000,
+    max_skew_ns: int = 22_000_000,
+) -> Optional[Tuple[Tuple[int, int, int, int, int, bytes], Tuple[int, int, int, int, int, bytes]]]:
+    """Select one fresh, unused (depth, rgb) pair strictly within max_skew_ns.
+
+    Never force-pairs outside max_skew_ns and never reuses an already-sent RGB or
+    depth frame. Preserves original capture timestamps (index 1) verbatim.
+    """
+    fresh_depths = [
+        d for d in d_buf
+        if d[0] > last_sent_depth_seq and 0 <= (now_ns - d[2]) < max_age_ns and d[1] > 0
+    ]
+    fresh_rgbs = [
+        r for r in r_buf
+        if r[0] > last_sent_rgb_seq and 0 <= (now_ns - r[2]) < max_age_ns and r[1] > 0
+    ]
+    if not fresh_depths or not fresh_rgbs:
+        return None
+    for d_cand in reversed(fresh_depths[-3:]):
+        best_r = min(fresh_rgbs, key=lambda r: abs(r[1] - d_cand[1]))
+        if abs(best_r[1] - d_cand[1]) <= max_skew_ns:
+            return d_cand, best_r
+    return None
+
+
 class ClientConnection:
     """Single TCP client with bounded non-blocking send queue."""
 
@@ -683,27 +715,18 @@ def _run_bridge_node(args: argparse.Namespace) -> None:
                     d_buf = list(self._depth_buf[name])
                     r_buf = list(self._rgb_buf[name])
                     last_d_seq = self._last_sent_depth_seq[name]
+                    last_r_seq = self._last_sent_rgb_seq[name]
 
-                if not d_buf or not r_buf:
+                pair = select_camera_pair(
+                    d_buf,
+                    r_buf,
+                    last_sent_depth_seq=last_d_seq,
+                    last_sent_rgb_seq=last_r_seq,
+                    now_ns=now_ns,
+                )
+                if pair is None:
                     continue
-
-                fresh_depths = [c for c in d_buf if c[0] > last_d_seq and (now_ns - c[2]) < 1_000_000_000]
-                if not fresh_depths:
-                    continue
-
-                chosen_depth = None
-                chosen_rgb = None
-                for d_cand in reversed(fresh_depths[-3:]):
-                    best_r = min(r_buf, key=lambda r: abs(r[1] - d_cand[1]))
-                    if abs(best_r[1] - d_cand[1]) <= 22_000_000:
-                        chosen_depth = d_cand
-                        chosen_rgb = best_r
-                        break
-                if chosen_depth is None:
-                    chosen_depth, chosen_rgb = min(
-                        ((d_c, min(r_buf, key=lambda r: abs(r[1] - d_c[1]))) for d_c in fresh_depths[-3:]),
-                        key=lambda pair: abs(pair[1][1] - pair[0][1]),
-                    )
+                chosen_depth, chosen_rgb = pair
 
                 d_seq, d_stamp_ns, _d_recv_ns, d_w, d_h, d_raw = chosen_depth
                 depth_zlib = self._encode_depth_frame(d_w, d_h, d_raw)

@@ -13,6 +13,7 @@ CRITICAL: Gripper convention is strictly `opening_0_closed_1_open` (0.0=closed,
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import threading
@@ -163,13 +164,16 @@ def pack_18d(q16: Sequence[float], left_gripper: float, right_gripper: float) ->
     ]
 
 
-def extract_grippers_norm(gripper_msg: Optional[Dict[str, Any]]) -> Tuple[float, float]:
-    """Extract (left_norm, right_norm) from Tron2_ros2.py /gripper_state or /gripper_command."""
+def extract_grippers_norm(gripper_msg: Optional[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Extract (left_norm, right_norm) from Tron2_ros2.py /gripper_state or /gripper_command.
+
+    Returns None when telemetry is missing or invalid (NEVER defaults to closed 0.0).
+    """
     if not isinstance(gripper_msg, dict):
-        return (0.0, 0.0)
+        return None
     pos = gripper_msg.get('position')
     if not isinstance(pos, (list, tuple)) or len(pos) < 2:
-        return (0.0, 0.0)
+        return None
     names = gripper_msg.get('name') or []
     left_raw: Any = pos[0]
     right_raw: Any = pos[1]
@@ -180,7 +184,22 @@ def extract_grippers_norm(gripper_msg: Optional[Dict[str, Any]]) -> Tuple[float,
                 left_raw = val
             elif 'right' in low or low.endswith('_r'):
                 right_raw = val
+    if not (_finite(left_raw) and _finite(right_raw)):
+        return None
     return raw_gripper_to_norm(left_raw), raw_gripper_to_norm(right_raw)
+
+
+def _is_fresh_msg(msg: Any, now_ns: int, max_age_ns: int) -> Optional[int]:
+    """Return validated recv_ns if msg carries a fresh wall-clock receipt timestamp, else None."""
+    if not isinstance(msg, dict):
+        return None
+    recv_ns = msg.get('recv_ns')
+    if not isinstance(recv_ns, int) or isinstance(recv_ns, bool) or recv_ns <= 0:
+        return None
+    age_ns = now_ns - recv_ns
+    if age_ns < -5_000_000_000 or age_ns > max_age_ns:
+        return None
+    return recv_ns
 
 
 def build_state_joints_doc(
@@ -352,6 +371,7 @@ class Tron2ActionStates:
         *,
         eef_controller: Any = None,
         publish_hz: float = PUBLISH_HZ,
+        max_telemetry_age_s: float = 2.0,
         wall_clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -359,13 +379,14 @@ class Tron2ActionStates:
         self._bridge = bridge
         self._eef = eef_controller
         self._publish_hz = float(publish_hz)
+        self._max_telemetry_age_s = float(max_telemetry_age_s)
         self._wall = wall_clock
         self._mono = mono_clock
 
         self._lock = threading.Lock()
         self._active = False
         self._observing = False
-        self._stop_evt = threading.Event()
+        self._stop_evt: Optional[threading.Event] = None
         self._thread: Optional[threading.Thread] = None
         self._seq = 0
         self._frames_published = 0
@@ -402,19 +423,22 @@ class Tron2ActionStates:
         }
 
     def start(self) -> Dict[str, Any]:
+        already_active = False
         with self._lock:
             if self._active:
-                return self.info()
-            self._active = True
-            self._observing = False
-            self._last_error = None
-            self._stop_evt.clear()
-            if self._bridge is not None:
-                self._bridge.acquire('action_states', need_stream=False)
-            self._thread = threading.Thread(
-                target=self._run_loop, name='tron2_action_states_15hz', daemon=True
-            )
-            self._thread.start()
+                already_active = True
+            else:
+                self._active = True
+                self._observing = False
+                self._last_error = None
+                stop_evt = threading.Event()
+                self._stop_evt = stop_evt
+                if self._bridge is not None:
+                    self._bridge.acquire('action_states', need_stream=False)
+                self._thread = threading.Thread(
+                    target=self._run_loop, args=(stop_evt,), name='tron2_action_states_15hz', daemon=True
+                )
+                self._thread.start()
         return self.info()
 
     def stop(self) -> Dict[str, Any]:
@@ -423,7 +447,9 @@ class Tron2ActionStates:
             was_active = self._active
             self._active = False
             self._observing = False
-            self._stop_evt.set()
+            if self._stop_evt is not None:
+                self._stop_evt.set()
+                self._stop_evt = None
             thread = self._thread
             self._thread = None
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
@@ -431,6 +457,10 @@ class Tron2ActionStates:
         if was_active and self._bridge is not None:
             self._bridge.release('action_states')
         return self.info()
+
+    async def stop_async(self) -> Dict[str, Any]:
+        """Non-blocking async teardown wrapper that joins the daemon thread off the event loop."""
+        return await asyncio.to_thread(self.stop)
 
     def call(self, action: str) -> Dict[str, Any]:
         if action == 'info':
@@ -441,10 +471,15 @@ class Tron2ActionStates:
             return self.stop()
         raise ValueError('Unsupported action_states action')
 
-    def _run_loop(self) -> None:
+    async def call_async(self, action: str) -> Dict[str, Any]:
+        if action == 'stop':
+            return await self.stop_async()
+        return self.call(action)
+
+    def _run_loop(self, stop_evt: threading.Event) -> None:
         period = 1.0 / self._publish_hz
         next_t = self._mono()
-        while not self._stop_evt.is_set():
+        while not stop_evt.is_set():
             try:
                 self.tick()
             except Exception as exc:
@@ -458,7 +493,7 @@ class Tron2ActionStates:
                 next_t = now
             sleep_s = next_t - now
             if sleep_s > 0:
-                self._stop_evt.wait(sleep_s)
+                stop_evt.wait(sleep_s)
 
     def _eef_runtime(self) -> Dict[str, Any]:
         if self._eef is not None and hasattr(self._eef, 'runtime_snapshot'):
@@ -476,95 +511,128 @@ class Tron2ActionStates:
         }
 
     def build_sample(self) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]]:
-        """Build 4 paired JSON payloads from latest bridge telemetry + EEF runtime snapshot."""
+        """Build 4 paired JSON payloads from latest bridge telemetry + EEF runtime snapshot.
+
+        Validates per-key recv_ns freshness independently for joints, grippers, and both
+        arms' EEF poses. Drops the entire tick if any required key is missing or stale.
+        """
         if self._bridge is None:
             return None
-        tel = self._bridge.get_latest_telemetry(max_age_s=2.0)
+        tel = self._bridge.get_latest_telemetry(max_age_s=self._max_telemetry_age_s)
         if not isinstance(tel, dict):
             return None
 
+        now_ns = int(self._wall() * 1_000_000_000)
+        max_age_ns = int(self._max_telemetry_age_s * 1_000_000_000)
+
+        # Validate per-key freshness independently for all 4 required state streams.
         js = tel.get('joint_states')
-        if not isinstance(js, dict):
+        gs = tel.get('gripper_state')
+        l_ee = tel.get('left_ee_pose')
+        r_ee = tel.get('right_ee_pose')
+
+        js_ns = _is_fresh_msg(js, now_ns, max_age_ns)
+        gs_ns = _is_fresh_msg(gs, now_ns, max_age_ns)
+        lee_ns = _is_fresh_msg(l_ee, now_ns, max_age_ns)
+        ree_ns = _is_fresh_msg(r_ee, now_ns, max_age_ns)
+        if js_ns is None or gs_ns is None or lee_ns is None or ree_ns is None:
             return None
+
         q16_state = reorder_ros_joints_to_16(js.get('name'), js.get('position'))
         if q16_state is None:
+            return None
+        grippers_state = extract_grippers_norm(gs)
+        if grippers_state is None:
+            return None
+        left_g_state, right_g_state = grippers_state
+
+        left_pose_state = normalize_pose_xyzw(l_ee.get('pose'))
+        right_pose_state = normalize_pose_xyzw(r_ee.get('pose'))
+        if left_pose_state is None or right_pose_state is None:
             return None
 
         dq16 = reorder_ros_joints_to_16(js.get('name'), js.get('velocity'))
         tau16 = reorder_ros_joints_to_16(js.get('name'), js.get('effort'))
 
-        left_g_state, right_g_state = extract_grippers_norm(tel.get('gripper_state'))
-
-        # Joint command (firmware IK target) falls back to measured state when unavailable.
+        # Optional command streams: only use if independently fresh.
         jc = tel.get('joint_command')
-        q16_cmd = reorder_ros_joints_to_16(jc.get('name'), jc.get('position')) if isinstance(jc, dict) else None
-        if q16_cmd is None:
+        q16_cmd = (reorder_ros_joints_to_16(jc.get('name'), jc.get('position'))
+                   if _is_fresh_msg(jc, now_ns, max_age_ns) is not None else None)
+        has_joint_cmd = q16_cmd is not None
+        if not has_joint_cmd:
             q16_cmd = list(q16_state)
-            joint_action_source = 'tron2_ros2_state_hold'
+
+        gc = tel.get('gripper_command')
+        grippers_cmd = (extract_grippers_norm(gc)
+                        if _is_fresh_msg(gc, now_ns, max_age_ns) is not None else None)
+        has_gripper_cmd = grippers_cmd is not None
+        if has_gripper_cmd:
+            left_g_cmd, right_g_cmd = grippers_cmd
         else:
-            joint_action_source = 'tron2_ros2_joint_command'
-
-        left_g_cmd, right_g_cmd = extract_grippers_norm(tel.get('gripper_command'))
-        if not isinstance(tel.get('gripper_command'), dict):
             left_g_cmd, right_g_cmd = left_g_state, right_g_state
-
-        # EEF state poses from 10.192.1.4 /left_arm/ee_pose & /right_arm/ee_pose.
-        l_ee = tel.get('left_ee_pose')
-        r_ee = tel.get('right_ee_pose')
-        left_pose_state = normalize_pose_xyzw(l_ee.get('pose')) if isinstance(l_ee, dict) else None
-        right_pose_state = normalize_pose_xyzw(r_ee.get('pose')) if isinstance(r_ee, dict) else None
-        if left_pose_state is None or right_pose_state is None:
-            return None
 
         l_ee_cmd = tel.get('left_ee_pose_cmd')
         r_ee_cmd = tel.get('right_ee_pose_cmd')
-        left_pose_cmd = normalize_pose_xyzw(l_ee_cmd.get('pose')) if isinstance(l_ee_cmd, dict) else None
-        right_pose_cmd = normalize_pose_xyzw(r_ee_cmd.get('pose')) if isinstance(r_ee_cmd, dict) else None
-        eef_action_source = 'tron2_ros2_ee_pose_cmd'
+        left_pose_cmd = (normalize_pose_xyzw(l_ee_cmd.get('pose'))
+                         if _is_fresh_msg(l_ee_cmd, now_ns, max_age_ns) is not None else None)
+        right_pose_cmd = (normalize_pose_xyzw(r_ee_cmd.get('pose'))
+                          if _is_fresh_msg(r_ee_cmd, now_ns, max_age_ns) is not None else None)
+        has_eef_cmd = left_pose_cmd is not None and right_pose_cmd is not None
         if left_pose_cmd is None:
             left_pose_cmd = list(left_pose_state)
-            eef_action_source = 'tron2_ros2_state_hold'
         if right_pose_cmd is None:
             right_pose_cmd = list(right_pose_state)
-            eef_action_source = 'tron2_ros2_state_hold'
 
         # Link with eef.py runtime snapshot: motion_active, phase, and authoritative targets
         # when phase in ("moving", "settling"). Never drop idle frames!
         rt = self._eef_runtime()
         phase = str(rt.get('phase') or 'idle')
         motion_active = bool(rt.get('motion_active', False))
+        rua_pose_override = False
+        rua_gripper_override = False
         if phase in ('moving', 'settling'):
             rt_poses = rt.get('target_poses') or {}
             if 'left' in rt_poses:
                 norm_l = normalize_pose_xyzw(rt_poses['left'])
                 if norm_l is not None:
                     left_pose_cmd = norm_l
-                    eef_action_source = 'tron2_rua_eef'
+                    rua_pose_override = True
             if 'right' in rt_poses:
                 norm_r = normalize_pose_xyzw(rt_poses['right'])
                 if norm_r is not None:
                     right_pose_cmd = norm_r
-                    eef_action_source = 'tron2_rua_eef'
+                    rua_pose_override = True
             rt_openings = rt.get('target_openings') or {}
             if 'left' in rt_openings:
                 left_g_cmd = clamp_gripper_norm(rt_openings['left'])
-                joint_action_source = 'tron2_rua_movep_ik'
-                eef_action_source = 'tron2_rua_eef'
+                rua_gripper_override = True
             if 'right' in rt_openings:
                 right_g_cmd = clamp_gripper_norm(rt_openings['right'])
-                joint_action_source = 'tron2_rua_movep_ik'
-                eef_action_source = 'tron2_rua_eef'
+                rua_gripper_override = True
+
+        # Accurately label action_source from actual sources of joints/poses and grippers.
+        if has_joint_cmd:
+            joint_action_source = 'tron2_rua_movep_ik' if (rua_pose_override or rua_gripper_override) else (
+                'tron2_ros2_joint_command' if has_gripper_cmd else 'tron2_ros2_joint_command+gripper_state_hold'
+            )
+        else:
+            joint_action_source = 'tron2_ros2_state_hold+rua_gripper' if rua_gripper_override else 'tron2_ros2_state_hold'
+
+        if rua_pose_override:
+            eef_action_source = 'tron2_rua_eef'
+        elif has_eef_cmd:
+            eef_action_source = 'tron2_ros2_ee_pose_cmd+rua_gripper' if rua_gripper_override else 'tron2_ros2_ee_pose_cmd'
+        else:
+            eef_action_source = 'tron2_ros2_state_hold+rua_gripper' if rua_gripper_override else 'tron2_ros2_state_hold'
 
         values_state = pack_18d(q16_state, left_g_state, right_g_state)
         values_action = pack_18d(q16_cmd, left_g_cmd, right_g_cmd)
         velocities_18 = pack_18d(dq16, 0.0, 0.0) if dq16 is not None else None
         efforts_18 = pack_18d(tau16, 0.0, 0.0) if tau16 is not None else None
 
-        wall_ms = int(self._wall() * 1000)
-        obs_ms = int((js.get('recv_ns') or 0) // 1_000_000) or wall_ms
-        if obs_ms <= 0 or abs(wall_ms - obs_ms) > 60_000:
-            obs_ms = wall_ms
-        act_ms = max(wall_ms, obs_ms)
+        # Preserve true observation timestamp (oldest fresh required stream); never overwrite with wall time.
+        obs_ms = min(js_ns, gs_ns, lee_ns, ree_ns) // 1_000_000
+        act_ms = max(now_ns // 1_000_000, obs_ms)
 
         with self._lock:
             self._seq += 1

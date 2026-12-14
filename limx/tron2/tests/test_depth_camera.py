@@ -95,9 +95,11 @@ class DepthFormatTests(unittest.TestCase):
         self.assertFalse(validate_depth_zlib(all_zero))
         self.assertFalse(validate_depth_zlib(all_max))
 
-        # Reject wrong dimensions / corrupt zlib.
+        # Reject wrong dimensions, oversized zip-bomb payload, and corrupt zlib.
         wrong_size = zlib.compress(_make_depth_raw(320, 240, 500), level=1)
+        oversized = zlib.compress(b'\x01' * (DEPTH_BYTES + 1024), level=1)
         self.assertFalse(validate_depth_zlib(wrong_size))
+        self.assertFalse(validate_depth_zlib(oversized))
         self.assertFalse(validate_depth_zlib(b'not-zlib'))
         self.assertFalse(validate_depth_zlib(b''))
 
@@ -160,8 +162,15 @@ class DepthStreamLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(published), 1)
         self.assertEqual(published[0], ('/limx_tron2/camera_left_depth', good_z))
 
+        from common import camera_info as common_camera_info
         self.assertIsInstance(info['camera_info'], list)
         self.assertEqual(len(info['camera_info']), 1)
+        # B4 regression: Depth camera_info passes real common.camera_info.for_topic / parse().
+        parsed = common_camera_info.for_topic(info['camera_info'], '/limx_tron2/camera_left_depth')
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.source, 'vendor-spec')
+        self.assertEqual(parsed.distortion_model, 'pinhole')
+        self.assertAlmostEqual(parsed.K[0], 320.0, places=3)
         ci = info['camera_info'][0]
         self.assertEqual(ci['schema'], 'motus.camera/1')
         self.assertEqual(ci['topic'], '/limx_tron2/camera_left_depth')

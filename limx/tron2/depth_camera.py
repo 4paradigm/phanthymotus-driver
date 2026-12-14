@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import array
 import asyncio
+import inspect
 import sys
 import time
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
+
+from common import camera_info as common_camera_info
+from camera import normalize_distortion_model, _publish_with_stamp
 
 DEPTH_CAMERA_SOURCES: Dict[str, Tuple[str, str, str]] = {
     'camera_depth': ('/limx_tron2/camera_depth', 'head', 'top_depth_optical_frame'),
@@ -83,14 +87,16 @@ def resize_depth_nearest_u16(
 
 
 def validate_depth_zlib(depth_zlib: bytes) -> bool:
-    """Verify zlib depth decompresses to exact 614,400 bytes (<u2 mm) with >=1 valid pixel."""
+    """Verify bounded zlib depth decompresses to exact 614,400 bytes (<u2 mm) with >=1 valid pixel."""
     if not isinstance(depth_zlib, (bytes, bytearray)) or not depth_zlib:
         return False
     try:
-        raw = zlib.decompress(depth_zlib)
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(depth_zlib, DEPTH_BYTES + 1)
     except zlib.error:
         return False
-    if len(raw) != DEPTH_BYTES:
+    if (len(raw) != DEPTH_BYTES or not decompressor.eof
+            or decompressor.unused_data or decompressor.unconsumed_tail):
         return False
     arr = array.array('H')
     arr.frombytes(raw)
@@ -149,24 +155,38 @@ class DepthCameraStream:
             dep_i = None
         if not isinstance(ext, dict):
             ext = None
-        # Ensure D405 native K is proportionally scaled if bridge reported unscaled dimensions.
         k_val = None
-        if dep_i is not None and isinstance(dep_i.get('K'), list):
+        if dep_i is not None and isinstance(dep_i.get('K'), list) and len(dep_i['K']) == 9:
             if (dep_i.get('width') != DEPTH_WIDTH or dep_i.get('height') != DEPTH_HEIGHT) and dep_i.get('width') and dep_i.get('height'):
                 k_val = scale_camera_matrix(dep_i['K'], int(dep_i['width']), int(dep_i['height']), DEPTH_WIDTH, DEPTH_HEIGHT)
             else:
                 k_val = list(dep_i['K'])
-        return {
-            'schema': 'motus.camera/1',
-            'id': self.bridge_cam,
-            'topic': self.topic,
-            'format': DEPTH_TOPIC_FORMAT,
-            'width': DEPTH_WIDTH,
-            'height': DEPTH_HEIGHT,
-            'distortion_model': (dep_i.get('distortion_model') or 'unknown') if dep_i is not None else 'unknown',
-            'D': list(dep_i['D']) if (dep_i is not None and isinstance(dep_i.get('D'), list)) else None,
-            'K': k_val,
-            'frame_id': (meta.get('depth_frame_id') if isinstance(meta, dict) else None) or self.frame_id,
+        d_val = list(dep_i['D']) if (dep_i is not None and isinstance(dep_i.get('D'), list)) else None
+        frame_id = (meta.get('depth_frame_id') if isinstance(meta, dict) else None) or self.frame_id
+        source = 'vendor-spec' if k_val is not None else 'unknown'
+        dist_model = normalize_distortion_model(dep_i.get('distortion_model')) if dep_i is not None else 'unknown'
+        decl = common_camera_info.build(
+            topic=self.topic,
+            id=f'limx/tron2/{self.bridge_cam}_depth',
+            format=DEPTH_TOPIC_FORMAT,
+            width=DEPTH_WIDTH,
+            height=DEPTH_HEIGHT,
+            distortion_model=dist_model,
+            D=d_val,
+            K=k_val,
+            source=source,
+            pipeline=['limx/tron2/depth_camera'],
+            vendor={
+                'frame_id': frame_id,
+                'depth_aligned_to_rgb': False,
+                'depth_scale_m': DEPTH_SCALE_M,
+                'depth_unit': DEPTH_UNIT,
+                'invalid_depth_values': list(INVALID_DEPTH_VALUES),
+                'ros_distortion_model': dep_i.get('distortion_model') if dep_i is not None else None,
+            },
+        )
+        decl.update({
+            'frame_id': frame_id,
             'depth_aligned_to_rgb': False,
             'depth_scale_m': DEPTH_SCALE_M,
             'depth_unit': DEPTH_UNIT,
@@ -174,8 +194,8 @@ class DepthCameraStream:
             'rgb_intrinsics': rgb_i,
             'depth_intrinsics': dep_i,
             'extrinsics': {'depth_to_color': ext} if ext is not None else None,
-            'source': 'tron2_realsense_10.192.1.4' if dep_i is not None else 'unknown',
-        }
+        })
+        return decl
 
     def info(self) -> Dict[str, Any]:
         age = None if self.last_frame_at is None else max(0.0, time.monotonic() - self.last_frame_at)
@@ -207,16 +227,15 @@ class DepthCameraStream:
             'topic_out': [{'topic': self.topic, 'format': DEPTH_TOPIC_FORMAT}],
         }
 
-    def _accept_depth(self, depth_zlib: bytes, now: float) -> None:
+    def _accept_depth(self, depth_zlib: bytes, now: float, *, stamp_ns: Optional[int] = None) -> None:
         if not self.active:
             return
         self.frames_received += 1
         if not validate_depth_zlib(depth_zlib):
             self.bad_frames_skipped += 1
             return
-        if self._last_publish_mono is not None and now - self._last_publish_mono < PUBLISH_INTERVAL:
-            return
-        self.publish(self.topic, depth_zlib)
+        # Bridge already paces at 15 Hz; publish every validated frame without secondary throttle jitter.
+        _publish_with_stamp(self.publish, self.topic, depth_zlib, stamp_ns=stamp_ns)
         self.frame_bytes = len(depth_zlib)
         self._last_publish_mono = self.last_frame_at = now
         self.received_at = time.time()
@@ -225,18 +244,18 @@ class DepthCameraStream:
         if self.first_frame is not None:
             self.first_frame.set()
 
-    def _on_bridge_pair(self, cam_name, _r_ts, _d_ts, _rw, _rh, _rgb_jpeg, depth_zlib, _recv_ns) -> None:
+    def _on_bridge_pair(self, cam_name, _r_ts, d_ts, _rw, _rh, _rgb_jpeg, depth_zlib, _recv_ns) -> None:
         if not self.active or cam_name != self.bridge_cam:
             return
         now = time.monotonic()
         loop = self._loop
         if loop is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(self._accept_depth, depth_zlib, now)
+                loop.call_soon_threadsafe(lambda: self._accept_depth(depth_zlib, now, stamp_ns=d_ts))
                 return
             except RuntimeError:
                 pass
-        self._accept_depth(depth_zlib, now)
+        self._accept_depth(depth_zlib, now, stamp_ns=d_ts)
 
     async def call(self, action: str) -> Dict[str, Any]:
         if action == 'info':
@@ -277,7 +296,10 @@ class DepthCameraStream:
         self.epoch += 1
         if self.bridge is not None:
             self.bridge.remove_pair_listener(f'depth:{self.topic}')
-            self.bridge.release(f'depth:{self.topic}')
+            if hasattr(self.bridge, 'release_async'):
+                await self.bridge.release_async(f'depth:{self.topic}')
+            else:
+                self.bridge.release(f'depth:{self.topic}')
         if self.first_frame is not None:
             self.first_frame.set()
         self.last_frame_at = self.received_at = None

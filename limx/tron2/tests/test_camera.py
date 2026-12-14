@@ -107,13 +107,16 @@ class CameraTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.camera.frames_received,self.camera.frames_published)
         self.assertGreaterEqual(len(self.published),3)
         self.assertLessEqual(len(self.published),5)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from common import camera_info as common_camera_info
         self.assertEqual(info['publish_fps_limit'],15)
         self.assertIsInstance(info['camera_info'],list)
         self.assertEqual(len(info['camera_info']),1)
-        self.assertEqual(info['camera_info'][0]['schema'],'motus.camera/1')
-        self.assertEqual(info['camera_info'][0]['topic'],TOPIC)
-        self.assertEqual(info['camera_info'][0]['format'],'image/jpeg')
-        self.assertIsNone(info['camera_info'][0]['K'])
+        parsed = common_camera_info.for_topic(info['camera_info'], TOPIC)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.source, 'unknown')
+        self.assertEqual(parsed.distortion_model, 'unknown')
+        self.assertIsNone(parsed.K)
         self.assertTrue(all(t==TOPIC and d==JPEG for t,d in self.published))
         self.assertEqual((info['width'],info['height']),(640,480))
         stopped=await self.camera.call('stop')
@@ -312,11 +315,21 @@ class ROSImageTests(unittest.TestCase):
             with patch.dict(sys.modules,modules),patch.dict(os.environ,{
                     'FASTRTPS_DEFAULT_PROFILES_FILE':str(profile),'ROS_DOMAIN_ID':'42','RMW_IMPLEMENTATION':'rmw_fastrtps_cpp'}):
                 publisher=ros2.JsonPublisher([], depth_topics=[depth_topic], action_state_topics=[as_topic])
-                publisher.publish(depth_topic, b'zlib-bytes')
+                import time as _time
+                cap_ns = _time.time_ns() - 10_000_000  # 10ms ago (valid wall-clock domain)
+                class _Stamp:
+                    sec = 0; nanosec = 0
+                dmsg_obj = CompressedImage()
+                dmsg_obj.header.stamp = _Stamp()
+                images.CompressedImage = lambda: type('CI', (), {'header': types.SimpleNamespace(stamp=_Stamp())})()
+                publisher.image_type = images.CompressedImage
+                publisher.publish(depth_topic, b'zlib-bytes', stamp_ns=cap_ns)
                 dmsg=sinks[depth_topic].publish.call_args[0][0]
                 self.assertEqual(dmsg.format, '16UC1; compressedDepth zlib')
                 self.assertEqual(dmsg.header.frame_id, 'top_depth_optical_frame')
                 self.assertEqual(dmsg.data, b'zlib-bytes')
+                self.assertEqual(dmsg.header.stamp.sec, cap_ns // 1_000_000_000)
+                self.assertEqual(dmsg.header.stamp.nanosec, cap_ns % 1_000_000_000)
                 publisher.publish(as_topic, {'dof': 18})
                 amsg=sinks[as_topic].publish.call_args[0][0]
                 self.assertEqual(json.loads(amsg.data), {'dof': 18})
@@ -325,6 +338,9 @@ class ROSImageTests(unittest.TestCase):
 
 class BridgeDualSourceRGBTests(unittest.IsolatedAsyncioTestCase):
     async def test_rgb_prefers_bridge_and_populates_real_intrinsics(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from common import camera_info as common_camera_info
+
         class FakeBridge:
             connected = True
             def __init__(self):
@@ -338,26 +354,31 @@ class BridgeDualSourceRGBTests(unittest.IsolatedAsyncioTestCase):
                 return {'rgb_frame_id': 'tron2_head_camera',
                         'rgb_intrinsics': {'width': 640, 'height': 480, 'distortion_model': 'plumb_bob',
                                            'K': [600.0, 0, 320, 0, 600.0, 240, 0, 0, 1], 'D': [0.0] * 5}}
-            def emit(self):
+            def emit(self, ts=100):
                 for cb in list(self.listeners.values()):
-                    cb('head', 100, 100, 640, 480, JPEG, b'', 100)
+                    cb('head', ts, ts, 640, 480, JPEG, b'', ts)
 
         bridge = FakeBridge()
         published = []
-        stream = CameraStream('', lambda t, d: published.append((t, d)), None, topic=TOPIC,
+        stream = CameraStream('', lambda t, d, stamp_ns=None: published.append((t, d, stamp_ns)), None, topic=TOPIC,
                               bridge=bridge, bridge_cam='head', card_name='camera')
         with patch.multiple(camera, START_TIMEOUT=0.5, FRAME_TIMEOUT=1.0):
             start_task = asyncio.create_task(stream.call('start'))
             await asyncio.sleep(0.02)
-            bridge.emit()
+            bridge.emit(ts=123456789)
             info = await start_task
+            # I2 regression: second rapid bridge frame is NOT dropped by secondary 15 Hz throttle.
+            bridge.emit(ts=123456999)
+            await asyncio.sleep(0.01)
         self.assertTrue(info['available'])
         self.assertEqual(info['stream_source'], 'tron4_bridge')
-        self.assertIsInstance(info['camera_info'], list)
-        self.assertEqual(len(info['camera_info']), 1)
-        self.assertEqual(info['camera_info'][0]['schema'], 'motus.camera/1')
-        self.assertEqual(info['camera_info'][0]['topic'], TOPIC)
-        self.assertEqual(info['camera_info'][0]['K'][0], 600.0)
-        self.assertEqual(published, [(TOPIC, JPEG)])
+        # B4 regression: passes real common.camera_info.for_topic / parse() with normalized enums.
+        parsed = common_camera_info.for_topic(info['camera_info'], TOPIC)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.source, 'vendor-spec')
+        self.assertEqual(parsed.distortion_model, 'pinhole')
+        self.assertEqual(parsed.K[0], 600.0)
+        # I2 & I3: both frames published with preserved bridge capture timestamps.
+        self.assertEqual(published, [(TOPIC, JPEG, 123456789), (TOPIC, JPEG, 123456999)])
         await stream.call('stop')
         self.assertEqual(bridge.acquired, {})

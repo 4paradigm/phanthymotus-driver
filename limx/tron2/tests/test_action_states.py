@@ -70,10 +70,10 @@ def _fake_telemetry(q_offset: float = 0.0, cmd_offset: float = 0.05, left_g_raw:
             'name': ['left_gripper', 'right_gripper'],
             'position': [left_g_raw, right_g_raw],
         },
-        'left_ee_pose': {'pose': [0.47, 0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
-        'right_ee_pose': {'pose': [0.47, -0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
-        'left_ee_pose_cmd': {'pose': [0.48, 0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
-        'right_ee_pose_cmd': {'pose': [0.47, -0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
+        'left_ee_pose': {'recv_ns': now_ns, 'pose': [0.47, 0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
+        'right_ee_pose': {'recv_ns': now_ns, 'pose': [0.47, -0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
+        'left_ee_pose_cmd': {'recv_ns': now_ns, 'pose': [0.48, 0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
+        'right_ee_pose_cmd': {'recv_ns': now_ns, 'pose': [0.47, -0.37, -0.27, 0.0, 0.0, 0.0, 1.0]},
     }
 
 
@@ -182,20 +182,65 @@ class ActionStatesTests(unittest.TestCase):
         self.assertAlmostEqual(ae2['right']['pose'][0], 0.55, places=4)
         self.assertAlmostEqual(ae2['right']['gripper'], 0.95, places=4)
 
-    def test_daemon_thread_15hz_start_stop_lifecycle(self):
+    def test_daemon_thread_default_15hz_and_repeated_start_no_deadlock(self):
         bridge = _FakeBridge()
         published = []
-        card = Tron2ActionStates(lambda t, d: published.append((t, d)), bridge, publish_hz=30.0)
-        info = card.start()
-        self.assertEqual(info['state'], 'running')
+        card = Tron2ActionStates(lambda t, d: published.append((t, d)), bridge)
+        self.assertEqual(card._publish_hz, 15.0)
+        info1 = card.start()
+        # B1 regression: repeated start() must NEVER deadlock on non-reentrant lock.
+        info2 = card.start()
+        self.assertEqual(info1['state'], 'running')
+        self.assertEqual(info2['state'], 'running')
         self.assertIn('action_states', bridge.acquired)
         self.assertFalse(bridge.acquired['action_states'])  # telemetry-only lease
-        time.sleep(0.15)
+        time.sleep(0.22)
         stopped = card.stop()
         self.assertEqual(stopped['state'], 'idle')
         self.assertNotIn('action_states', bridge.acquired)
-        self.assertGreaterEqual(len(published), 8)  # >= 2 full 4-topic ticks
+        self.assertGreaterEqual(len(published), 8)  # >= 2 full 4-topic ticks at 15 Hz
         self.assertEqual(len(published) % 4, 0)
+
+    def test_per_key_staleness_and_missing_gripper_drop_tick(self):
+        # B3 regression: stale recv_ns on any required key drops the entire tick.
+        for stale_key in ('joint_states', 'gripper_state', 'left_ee_pose', 'right_ee_pose'):
+            bridge = _FakeBridge()
+            tel = _fake_telemetry()
+            tel[stale_key]['recv_ns'] = time.time_ns() - 5_000_000_000  # 5s stale
+            bridge.telemetry = tel
+            card = Tron2ActionStates(lambda *a: None, bridge)
+            self.assertIsNone(card.build_sample(), f'expected drop when {stale_key} is stale')
+
+        # B3: obs_stamp_ms preserves oldest required recv_ns (never overwritten with wall time).
+        bridge = _FakeBridge()
+        tel = _fake_telemetry()
+        older_ns = time.time_ns() - 400_000_000  # 400ms ago (still fresh)
+        tel['left_ee_pose']['recv_ns'] = older_ns
+        bridge.telemetry = tel
+        card = Tron2ActionStates(lambda *a: None, bridge)
+        sj, aj, se, ae = card.build_sample()
+        self.assertEqual(sj['stamp_ms'], older_ns // 1_000_000)
+        self.assertEqual(aj['obs_stamp_ms'], older_ns // 1_000_000)
+
+        # I6 regression: missing/invalid gripper_state drops tick (never defaults to 0.0 closed).
+        bridge = _FakeBridge()
+        tel = _fake_telemetry()
+        tel['gripper_state']['position'] = []
+        bridge.telemetry = tel
+        card = Tron2ActionStates(lambda *a: None, bridge)
+        self.assertIsNone(card.build_sample())
+
+        # I6: accurate action_source when joint_command is stale/missing but RUA overrides gripper.
+        bridge = _FakeBridge()
+        tel = _fake_telemetry()
+        tel['joint_command'] = None
+        bridge.telemetry = tel
+        eef_fake = _FakeEef()
+        eef_fake.snap = {'motion_active': True, 'phase': 'moving', 'target_poses': {}, 'target_openings': {'right': 0.5}}
+        card = Tron2ActionStates(lambda *a: None, bridge, eef_controller=eef_fake)
+        _, aj, _, ae = card.build_sample()
+        self.assertEqual(aj['action_source'], 'tron2_ros2_state_hold+rua_gripper')
+        self.assertEqual(ae['action_source'], 'tron2_ros2_ee_pose_cmd+rua_gripper')
 
     def test_check_tron2_record_invariants_compatibility(self):
         """Verify all 10 topics, formats, 18D schema, and 614,400B depth satisfy check_tron2_record.py."""

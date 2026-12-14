@@ -166,7 +166,7 @@ class Adapter:
                 pass
             if attempt < 2:
                 await asyncio.sleep(.5 * 2 ** attempt)
-        LOG.warning('Completion delivery failed; local motion owner retained')
+        LOG.warning('Completion delivery failed for %s (%s); local motion owner retained', tool, action_id)
         return False
 
     def _arm_control_tool(self):
@@ -634,7 +634,7 @@ class Adapter:
         if name in depth_cameras:
             data = await depth_cameras[name].call(args.get('action', 'info'))
         if name == 'action_states' and getattr(self, 'action_states', None) is not None:
-            data = self.action_states.call(args.get('action', 'info'))
+            data = await self.action_states.call_async(args.get('action', 'info'))
         if name == 'arm_control' and data.get('action') in ('move', 'reset'):
             action = data['action']
             target = data['joint'] if action == 'move' else data['target_q']

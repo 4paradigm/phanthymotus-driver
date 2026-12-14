@@ -369,8 +369,8 @@ def tool(metadata=None):
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
             'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（set_gripper 亦支持毫米 0~85 mm），'
             '姿态为 xyzw 单位四元数。内置闭环限速分段 MoveP（0.020 m / 0.10 rad 每 0.20 s，末端自动闭环收敛）、轻柔夹爪控制与稳定检测；'
-            'move_by / move_to / set_gripper 立即返回 accepted 与 action_id，并在稳定后通过 ACP 上报实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口。'
-            '如需获取最新三视角 RGB 画面，请使用独立的同步工具 vision_capture。'
+            'move_by / move_to / set_gripper 立即返回 accepted 与 action_id，并在稳定后通过 ACP 上报完成状态与耗时（elapsed_s）。'
+            '完成后如需读取双臂实测 TCP 位姿、朝向轴和夹爪开口请调用 eef(action="info")，如需获取最新 RGB 画面请调用 vision_capture。'
             '视觉伺服推荐每次 move_by 平移不超过 0.10 m、旋转不超过 0.52 rad（30°），并配合 set_gripper 开合夹爪。'
         ),
         'inputSchema': {
@@ -393,17 +393,17 @@ def tool(metadata=None):
                 'move_by': {
                     'params': ['arm', *DELTA_FIELDS, 'capture_cameras'],
                     'required': ['arm'],
-                    'description': '在所选臂当前实测 TCP 位姿或夹爪开口上叠加相对增量并执行；平移超出工作空间边界时沿方向截断。可传 capture_cameras 在稳定后自动附带返回新鲜双视角图。',
+                    'description': '在所选臂当前实测 TCP 位姿或夹爪开口上叠加相对增量并异步执行；超出边界时沿方向截断。立即返回 accepted/action_id，稳定后通过 ACP 上报完成与耗时（elapsed_s）；实测位姿用 action="info"，拍照用 vision_capture。',
                 },
                 'move_to': {
                     'params': ['arm', *POSE_FIELDS, 'opening_m', 'capture_cameras'],
                     'required': ['arm'],
-                    'description': '设定完整 TCP 绝对位姿（x_m..qw）、绝对夹爪开口（opening_m）或两者并执行。可传 capture_cameras 在稳定后自动附带返回新鲜双视角图。',
+                    'description': '设定完整 TCP 绝对位姿（x_m..qw）、绝对夹爪开口（opening_m）或两者并异步执行。立即返回 accepted/action_id，稳定后通过 ACP 上报完成与耗时（elapsed_s）；实测位姿用 action="info"，拍照用 vision_capture。',
                 },
                 'set_gripper': {
                     'params': ['arm', 'opening_mm', 'opening_m', 'capture_cameras'],
                     'required': ['arm'],
-                    'description': '仅控制指定手臂的夹爪绝对开口（优先传 opening_mm 0~85，或 opening_m 0~0.085），不触发手臂位姿移动；接触物体提前停住时会保持夹持力并返回实测开口。可传 capture_cameras 动后自动回图。',
+                    'description': '仅异步控制指定手臂的夹爪绝对开口（优先传 opening_mm 0~85，或 opening_m 0~0.085），不触发手臂位姿移动；接触物体停住时保持夹持力。立即返回 accepted/action_id，稳定后通过 ACP 上报完成与耗时（elapsed_s）；实测开口用 action="info"，拍照用 vision_capture。',
                 },
                 'cancel': {
                     'params': [],
@@ -628,6 +628,8 @@ class EefController:
         return await self._start_move(action, args)
 
     async def _send_segment_with_retry(self, left, right, token, cancel_event):
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
         try:
             await self.reader.send_move_p(left, right, MOVE_TIME_S, token)
             return
@@ -688,13 +690,13 @@ class EefController:
                 }
 
             if now >= deadline:
-                if cancel_event.is_set() or _window_bounded(window, is_gripper=False):
+                if _window_bounded(window, is_gripper=False):
                     return {
                         'pose': latest_arm, 'moved': moved, 'reached': reached,
                         'peer_drifted': None, 'outcome_unknown': False,
                         'hold_sent': hold_sent,
                     }
-                if hold_sent:
+                if cancel_event.is_set() or hold_sent:
                     return {
                         'pose': latest_arm, 'moved': moved, 'reached': reached,
                         'peer_drifted': None, 'outcome_unknown': True,
@@ -736,22 +738,22 @@ class EefController:
 
             elapsed = now - started
             if cancel_event.is_set():
-                return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': False}
-            if ((moved or reached or elapsed >= START_GRACE_S)
+                deadline = min(deadline, now + HOLD_TIMEOUT_S)
+            if ((moved or reached or cancel_event.is_set() or elapsed >= START_GRACE_S)
                     and _settled(window, SETTLED_S, is_gripper=True)):
                 return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': False}
             if now >= deadline:
                 bounded = _window_bounded(window, is_gripper=True)
                 return {
                     'opening': latest, 'moved': moved, 'reached': reached,
-                    'outcome_unknown': False if (cancel_event.is_set() or bounded) else True,
+                    'outcome_unknown': not bounded,
                 }
-            await _wait_interruptible(cancel_event, GRIPPER_POLL_S)
+            if cancel_event.is_set():
+                await asyncio.sleep(GRIPPER_POLL_S)
+            else:
+                await _wait_interruptible(cancel_event, GRIPPER_POLL_S)
 
     async def _start_move(self, action, args):
-        if (self.active is not None and self.active.get('state') == 'reporting'
-                and self.active.get('arrival_verified') and self.task is not None):
-            await asyncio.shield(self.task)
         if self.active is not None:
             raise MoveError('EEF 正在执行其他运动，请等待完成或先 cancel', False, 'eef_busy')
         self._check_ready(check_peers=True)
@@ -920,6 +922,9 @@ class EefController:
                                 step_pose, is_final = _plan_segment(cur_arm, goal_pose)
                                 left_cmd, right_cmd = ((step_pose, held_peer) if arm == 'left'
                                                        else (held_peer, step_pose))
+                                if cancel_event.is_set():
+                                    cancelled = True
+                                    break
                                 self._set_runtime(
                                     motion_active=True, phase='moving', arm=arm,
                                     action=action, action_id=action_id,
@@ -996,7 +1001,9 @@ class EefController:
                             final_opening = start_opening
                         except (ValueError, MoveError, OSError, asyncio.TimeoutError):
                             pass
-                    if abs(goal_opening - start_opening) > 1e-6:
+                    if cancel_event.is_set():
+                        cancelled = True
+                    elif abs(goal_opening - start_opening) > 1e-6:
                         gripper_reached = False
                         cmd = gripper_command(
                             'open',
@@ -1009,15 +1016,18 @@ class EefController:
                             target_poses=target_poses, target_openings=target_openings,
                         )
                         try:
-                            self._check_ready(check_peers=False)
-                            await self.reader.send_gripper(cmd)
-                            motion_sent = True
+                            if cancel_event.is_set():
+                                cancelled = True
+                            else:
+                                self._check_ready(check_peers=False)
+                                await self.reader.send_gripper(cmd)
+                                motion_sent = True
                         except MoveError as exc:
                             gripper_error = str(exc)
                             outcome_unknown = (exc.motion_sent is None or exc.code == 'outcome_unknown')
                             if exc.motion_sent is not False:
                                 motion_sent = True
-                        if not gripper_error:
+                        if not gripper_error and not cancelled:
                             self._set_runtime(
                                 motion_active=False, phase='settling', arm=arm,
                                 action=action, action_id=action_id,

@@ -1,7 +1,10 @@
 """Independent on-demand RGB relays (15 Hz): bridge-synced with HTTP MJPEG fallback."""
 import asyncio
+import inspect
 import time
 import aiohttp
+
+from common import camera_info as common_camera_info
 
 CAMERA_SOURCES = {
     'camera': ('/limx_tron2/camera', '/camera/top/color/image_raw/compressed'),
@@ -21,6 +24,32 @@ START_TIMEOUT = 8
 PUBLISH_FPS_LIMIT = 15
 PUBLISH_INTERVAL = 1.0 / PUBLISH_FPS_LIMIT
 BRIDGE_FRESH_S = 1.5
+
+
+def normalize_distortion_model(model):
+    """Map ROS CameraInfo distortion_model strings onto motus.camera/1 enum."""
+    raw = str(model or '').strip().lower()
+    if raw in ('pinhole', 'plumb_bob', 'rational_polynomial'):
+        return 'pinhole'
+    if raw in ('fisheye', 'kannala_brandt'):
+        return 'fisheye'
+    if raw == 'equidistant':
+        return 'equidistant'
+    return 'unknown'
+
+
+def _publish_with_stamp(publish, topic, data, stamp_ns=None):
+    if stamp_ns is not None:
+        try:
+            sig = inspect.signature(publish)
+            if 'stamp_ns' in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                publish(topic, data, stamp_ns=stamp_ns)
+                return
+        except (TypeError, ValueError):
+            pass
+    publish(topic, data)
 
 
 def jpeg_size(data):
@@ -116,26 +145,42 @@ class CameraStream:
                 and (time.monotonic() - self._last_bridge_at) < BRIDGE_FRESH_S)
 
     def camera_info(self):
-        """Return motus.camera/1 metadata using real bridge intrinsics when available, never fabricated."""
+        """Return motus.camera/1 declaration validated by common.camera_info.build()."""
         meta = self.bridge.get_camera_meta(self.bridge_cam) if (self.bridge is not None and self.bridge_cam) else None
         rgb_i = meta.get('rgb_intrinsics') if isinstance(meta, dict) else None
         if not isinstance(rgb_i, dict):
             rgb_i = None
-        return {
-            'schema': 'motus.camera/1',
-            'id': self.bridge_cam or self.card_name,
-            'topic': self.topic,
-            'format': 'image/jpeg',
-            'width': rgb_i.get('width') if rgb_i is not None else self.width,
-            'height': rgb_i.get('height') if rgb_i is not None else self.height,
-            'distortion_model': (rgb_i.get('distortion_model') or 'unknown') if rgb_i is not None else 'unknown',
-            'D': list(rgb_i['D']) if (rgb_i is not None and isinstance(rgb_i.get('D'), list)) else None,
-            'K': list(rgb_i['K']) if (rgb_i is not None and isinstance(rgb_i.get('K'), list)) else None,
-            'frame_id': (meta.get('rgb_frame_id') if isinstance(meta, dict) else None)
-                        or CAMERA_FRAME_IDS.get(self.topic, 'unknown'),
-            'source': 'tron2_realsense_10.192.1.4' if rgb_i is not None else (
-                self.stream_source or 'unknown'),
-        }
+        k_raw = rgb_i.get('K') if (rgb_i is not None and isinstance(rgb_i.get('K'), list) and len(rgb_i['K']) == 9) else None
+        d_raw = rgb_i.get('D') if (rgb_i is not None and isinstance(rgb_i.get('D'), list)) else None
+        width = rgb_i.get('width') if rgb_i is not None else self.width
+        height = rgb_i.get('height') if rgb_i is not None else self.height
+        if width is not None and width <= 0:
+            width = None
+        if height is not None and height <= 0:
+            height = None
+        frame_id = ((meta.get('rgb_frame_id') if isinstance(meta, dict) else None)
+                    or CAMERA_FRAME_IDS.get(self.topic, 'unknown'))
+        source = 'vendor-spec' if k_raw is not None else 'unknown'
+        dist_model = normalize_distortion_model(rgb_i.get('distortion_model')) if rgb_i is not None else 'unknown'
+        decl = common_camera_info.build(
+            topic=self.topic,
+            id=f'limx/tron2/{self.bridge_cam or self.card_name}',
+            format='image/jpeg',
+            width=width,
+            height=height,
+            distortion_model=dist_model,
+            D=d_raw,
+            K=k_raw,
+            source=source,
+            pipeline=['limx/tron2/camera'],
+            vendor={
+                'frame_id': frame_id,
+                'stream_source': self.stream_source or 'unknown',
+                'ros_distortion_model': rgb_i.get('distortion_model') if rgb_i is not None else None,
+            },
+        )
+        decl['frame_id'] = frame_id
+        return decl
 
     def info(self):
         age = None if self.last_frame_at is None else max(0, time.monotonic()-self.last_frame_at)
@@ -152,16 +197,17 @@ class CameraStream:
                 'camera_info': [self.camera_info()],
                 'topic_out': [{'topic': self.topic, 'format': 'image/jpeg'}]}
 
-    def _accept_frame(self, data, dimensions, *, source, now=None):
+    def _accept_frame(self, data, dimensions, *, source, now=None, stamp_ns=None):
         now = time.monotonic() if now is None else now
         self.frames_received += 1
         self.last_frame = (data, dimensions, now)
         self.frame_seq += 1
         for waiter in list(self._frame_waiters):
             waiter.set()
-        if self._last_publish_mono is not None and now - self._last_publish_mono < PUBLISH_INTERVAL:
+        # Bridge already paces at 15 Hz; apply strict 15 Hz throttle only to HTTP MJPEG fallback.
+        if source != 'tron4_bridge' and self._last_publish_mono is not None and now - self._last_publish_mono < PUBLISH_INTERVAL:
             return
-        self.publish(self.topic, data)
+        _publish_with_stamp(self.publish, self.topic, data, stamp_ns=stamp_ns)
         self.width, self.height = dimensions
         self.frame_bytes = len(data)
         self._last_publish_mono = self.last_frame_at = now
@@ -172,7 +218,7 @@ class CameraStream:
         if self.first_frame is not None:
             self.first_frame.set()
 
-    def _on_bridge_pair(self, cam_name, _r_ts, _d_ts, _rw, _rh, rgb_jpeg, _depth_zlib, _recv_ns):
+    def _on_bridge_pair(self, cam_name, r_ts, _d_ts, _rw, _rh, rgb_jpeg, _depth_zlib, _recv_ns):
         if not self.active or cam_name != self.bridge_cam:
             return
         try:
@@ -184,11 +230,13 @@ class CameraStream:
         loop = self._loop
         if loop is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(lambda: self._accept_frame(rgb_jpeg, dimensions, source='tron4_bridge', now=now))
+                loop.call_soon_threadsafe(
+                    lambda: self._accept_frame(rgb_jpeg, dimensions, source='tron4_bridge', now=now, stamp_ns=r_ts)
+                )
                 return
             except RuntimeError:
                 pass
-        self._accept_frame(rgb_jpeg, dimensions, source='tron4_bridge', now=now)
+        self._accept_frame(rgb_jpeg, dimensions, source='tron4_bridge', now=now, stamp_ns=r_ts)
 
     async def call(self, action):
         if action == 'info':
@@ -244,7 +292,10 @@ class CameraStream:
         self.epoch += 1
         if self.bridge is not None and self.bridge_cam:
             self.bridge.remove_pair_listener(f'rgb:{self.topic}')
-            self.bridge.release(f'rgb:{self.topic}')
+            if hasattr(self.bridge, 'release_async'):
+                await self.bridge.release_async(f'rgb:{self.topic}')
+            else:
+                self.bridge.release(f'rgb:{self.topic}')
         if self.first_frame is not None:
             self.first_frame.set()  # wake a start waiter before discarding its event
         if self.task:

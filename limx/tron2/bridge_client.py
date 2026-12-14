@@ -11,6 +11,7 @@ Wire protocol (server -> client):
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 import json
 import logging
@@ -83,14 +84,24 @@ def resolve_bridge_config(config_bridge: Optional[Dict[str, Any]] = None) -> Tup
     return host, port, enabled
 
 
-def _recv_exact(sock: socket.socket, n: int, stop_evt: threading.Event) -> Optional[bytes]:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    stop_evt: threading.Event,
+    *,
+    deadline_mono: Optional[float] = None,
+) -> Optional[bytes]:
     buf = bytearray()
     while len(buf) < n:
         if stop_evt.is_set():
             return None
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return None
         try:
             chunk = sock.recv(n - len(buf))
         except socket.timeout:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                return None
             continue
         except OSError:
             return None
@@ -111,16 +122,18 @@ class Tron4BridgeClient:
         enabled: bool = True,
         reconnect_delay_s: float = 2.0,
         connect_timeout_s: float = 3.0,
+        read_idle_timeout_s: float = 10.0,
     ) -> None:
         self.host = str(host)
         self.port = int(port)
         self.enabled = bool(enabled)
         self._reconnect_delay_s = float(reconnect_delay_s)
         self._connect_timeout_s = float(connect_timeout_s)
+        self._read_idle_timeout_s = float(read_idle_timeout_s)
 
         self._lifecycle_lock = threading.Lock()
         self._consumers: Dict[str, bool] = {}  # consumer_id -> need_stream
-        self._stop = threading.Event()
+        self._stop_evt: Optional[threading.Event] = None
         self._thread: Optional[threading.Thread] = None
 
         self._sock_lock = threading.Lock()
@@ -163,9 +176,10 @@ class Tron4BridgeClient:
         with self._lifecycle_lock:
             self._consumers[str(consumer_id)] = bool(need_stream)
             if self._thread is None or not self._thread.is_alive():
-                self._stop.clear()
+                stop_evt = threading.Event()
+                self._stop_evt = stop_evt
                 self._thread = threading.Thread(
-                    target=self._run_loop, name='tron4_bridge_client', daemon=True
+                    target=self._run_loop, args=(stop_evt,), name='tron4_bridge_client', daemon=True
                 )
                 self._thread.start()
         self._sync_mode_now()
@@ -176,7 +190,9 @@ class Tron4BridgeClient:
         with self._lifecycle_lock:
             self._consumers.pop(str(consumer_id), None)
             if not self._consumers:
-                self._stop.set()
+                if self._stop_evt is not None:
+                    self._stop_evt.set()
+                    self._stop_evt = None
                 self._close_socket()
                 stop_thread = self._thread
                 self._thread = None
@@ -188,11 +204,17 @@ class Tron4BridgeClient:
         else:
             self._sync_mode_now()
 
+    async def release_async(self, consumer_id: str) -> None:
+        """Non-blocking async teardown wrapper that joins the worker off the event loop."""
+        await asyncio.to_thread(self.release, consumer_id)
+
     def close(self) -> None:
         """Force-release all consumers and stop the background thread."""
         with self._lifecycle_lock:
             self._consumers.clear()
-            self._stop.set()
+            if self._stop_evt is not None:
+                self._stop_evt.set()
+                self._stop_evt = None
             self._close_socket()
             stop_thread = self._thread
             self._thread = None
@@ -200,6 +222,10 @@ class Tron4BridgeClient:
             stop_thread.join(timeout=3.0)
         with self._data_lock:
             self._connected = False
+
+    async def close_async(self) -> None:
+        """Non-blocking async close wrapper."""
+        await asyncio.to_thread(self.close)
 
     def add_pair_listener(self, listener_id: str, cb: CameraPairCallback) -> None:
         with self._cb_lock:
@@ -241,15 +267,15 @@ class Tron4BridgeClient:
             except OSError:
                 pass
 
-    def _run_loop(self) -> None:
-        while not self._stop.is_set():
+    def _run_loop(self, stop_evt: threading.Event) -> None:
+        while not stop_evt.is_set():
             sock: Optional[socket.socket] = None
             try:
                 sock = socket.create_connection((self.host, self.port), timeout=self._connect_timeout_s)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.settimeout(0.5)
+                sock.settimeout(min(0.5, max(0.05, self._read_idle_timeout_s / 4.0)))
                 with self._sock_lock:
-                    if self._stop.is_set():
+                    if stop_evt.is_set():
                         sock.close()
                         return
                     self._sock = sock
@@ -262,20 +288,28 @@ class Tron4BridgeClient:
                 self._sync_mode_now()
 
                 last_mode_check = time.monotonic()
-                while not self._stop.is_set():
-                    if time.monotonic() - last_mode_check >= 1.0:
+                last_rx_mono = last_mode_check
+                while not stop_evt.is_set():
+                    now_m = time.monotonic()
+                    if now_m - last_mode_check >= 1.0:
                         self._sync_mode_now()
-                        last_mode_check = time.monotonic()
+                        last_mode_check = now_m
 
-                    hdr = _recv_exact(sock, PACKET_HEADER.size, self._stop)
+                    deadline = last_rx_mono + self._read_idle_timeout_s
+                    hdr = _recv_exact(sock, PACKET_HEADER.size, stop_evt, deadline_mono=deadline)
                     if hdr is None:
+                        if not stop_evt.is_set() and time.monotonic() >= deadline:
+                            raise TimeoutError('Bridge TCP read idle timeout (half-open connection)')
                         break
                     magic, mtype, cam_id, _flags, _res, plen, _bts = PACKET_HEADER.unpack(hdr)
                     if magic != WIRE_MAGIC or plen > 16 * 1024 * 1024:
                         raise ValueError(f'Invalid TRON4 bridge packet header: magic={magic!r} len={plen}')
-                    payload = _recv_exact(sock, plen, self._stop)
+                    payload = _recv_exact(sock, plen, stop_evt, deadline_mono=time.monotonic() + self._read_idle_timeout_s)
                     if payload is None:
+                        if not stop_evt.is_set():
+                            raise TimeoutError('Bridge TCP payload read timed out or closed')
                         break
+                    last_rx_mono = time.monotonic()
                     self._handle_packet(mtype, cam_id, payload)
             except Exception as exc:
                 msg = f'{type(exc).__name__}: {exc}' if str(exc) else type(exc).__name__
@@ -292,11 +326,12 @@ class Tron4BridgeClient:
                         sock.close()
                     except OSError:
                         pass
-                with self._data_lock:
-                    self._connected = False
+                if self._stop_evt is stop_evt:
+                    with self._data_lock:
+                        self._connected = False
 
-            if not self._stop.is_set():
-                self._stop.wait(self._reconnect_delay_s)
+            if not stop_evt.is_set():
+                stop_evt.wait(self._reconnect_delay_s)
 
     def _handle_packet(self, mtype: int, cam_id: int, payload: bytes) -> None:
         now_mono = time.monotonic()

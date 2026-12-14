@@ -701,6 +701,91 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res['segments_sent'], 2)
         self.assertLess(res['position_error_m'], 0.002)
 
+    async def test_cancel_during_feedback_read_sends_zero_motion(self):
+        """B2 regression: cancelling while awaiting initial feedback sends no MoveP or gripper command."""
+        adapter, reader = self._make_adapter()
+        in_read = asyncio.Event()
+        release_read = asyncio.Event()
+        orig_read = reader.read_move_pose
+
+        async def _slow_read():
+            in_read.set()
+            await release_read.wait()
+            return await orig_read()
+
+        reader.read_move_pose = _slow_read
+        with _fast_timing():
+            accepted = await adapter.execute_tool('eef', {
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.05, 'opening_delta_m': 0.01,
+            })
+            await asyncio.wait_for(in_read.wait(), 1.0)
+            cancel_task = asyncio.create_task(adapter.execute_tool('eef', {'action': 'cancel'}))
+            await asyncio.sleep(0.01)
+            release_read.set()
+            await cancel_task
+            await adapter.eef.task
+        self.assertEqual(reader.movep_calls, [])
+        self.assertEqual(reader.gripper_calls, [])
+        _, status, res = self._completions[-1]
+        self.assertEqual(status, 'cancelled')
+        self.assertFalse(res['motion_sent'])
+
+    async def test_slow_acp_reporting_rejects_concurrent_move_immediately(self):
+        """B6 regression: concurrent move during slow ACP HTTP retry returns eef_busy immediately."""
+        adapter, reader = self._make_adapter()
+        in_report = asyncio.Event()
+        release_report = asyncio.Event()
+
+        async def _slow_report(action_id, status, result):
+            in_report.set()
+            await release_report.wait()
+            self._completions.append((action_id, status, result))
+            return True
+
+        adapter.eef.report = _slow_report
+        with _fast_timing():
+            await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'right', 'dx_m': 0.01})
+            await asyncio.wait_for(in_report.wait(), 1.0)
+            t0 = time.monotonic()
+            with self.assertRaises(MoveError) as ctx:
+                await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'left', 'dx_m': 0.01})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.code, 'eef_busy')
+            self.assertFalse(ctx.exception.motion_sent)
+            self.assertLess(elapsed, 0.2)
+            release_report.set()
+            await adapter.eef.task
+
+    async def test_cancel_while_unsettled_reports_outcome_unknown(self):
+        """I1 regression: cancelling while TCP is still actively drifting reports outcome_unknown."""
+        adapter, reader = self._make_adapter()
+        first_sent = asyncio.Event()
+        orig_read = reader.read_move_pose
+        drift = {'n': 0}
+
+        async def _drifting_read():
+            out = await orig_read()
+            if reader.movep_calls:
+                drift['n'] += 1
+                # Drift by 25mm per read (> TIMEOUT_BOUNDED_POS_M=15mm) so window is NOT bounded.
+                out['right_position'] = [out['right_position'][0] + 0.025 * drift['n'], *out['right_position'][1:]]
+            return out
+
+        async def _hook(left, right, duration):
+            first_sent.set()
+
+        reader.on_movep = _hook
+        reader.read_move_pose = _drifting_read
+        with _fast_timing():
+            await adapter.execute_tool('eef', {'action': 'move_by', 'arm': 'right', 'dx_m': 0.20})
+            await asyncio.wait_for(first_sent.wait(), 1.0)
+            await adapter.execute_tool('eef', {'action': 'cancel'})
+            await adapter.eef.task
+        _, status, res = self._completions[-1]
+        self.assertEqual(status, 'error')
+        self.assertEqual(res['detail_status'], 'outcome_unknown')
+        self.assertFalse(res['arrival_verified'])
+
 
 class VendorMovePWireTests(unittest.IsolatedAsyncioTestCase):
     async def test_robot_reader_read_and_send_movep_wire_format(self):

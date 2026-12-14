@@ -200,6 +200,82 @@ class BridgeClientTests(unittest.TestCase):
             client.release('test')
             client.close()
 
+    def test_half_open_tcp_triggers_read_idle_reconnect(self):
+        """I4 regression: silent half-open TCP socket triggers read_idle_timeout_s reconnect."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(4)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+        accepted = []
+        stop = threading.Event()
+
+        def _accept():
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                    accepted.append(c)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+        client = Tron4BridgeClient(
+            '127.0.0.1', port, reconnect_delay_s=0.05, connect_timeout_s=0.5, read_idle_timeout_s=0.2,
+        )
+        try:
+            client.acquire('test', need_stream=False)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(accepted) < 2:
+                time.sleep(0.02)
+            self.assertGreaterEqual(len(accepted), 2, 'Expected half-open TCP socket to reconnect')
+        finally:
+            client.close()
+            stop.set()
+            for c in accepted:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+            t.join(timeout=1.0)
+
+    def test_bridge_select_camera_pair_strict_tolerance_and_no_reuse(self):
+        """B5 regression: reject stale, out-of-tolerance (>22ms), and already-used RGB frames."""
+        from tools.tron4_readonly_bridge import select_camera_pair
+
+        now_ns = 1_700_000_000_000_000_000
+        # Tuple layout: (seq, capture_stamp_ns, recv_ns, width, height, payload)
+        d_fresh = (10, now_ns - 5_000_000, now_ns - 2_000_000, 640, 480, b'd')
+        r_good = (20, now_ns - 15_000_000, now_ns - 2_000_000, 640, 480, b'r')  # 10ms skew <= 22ms
+        r_far = (21, now_ns - 80_000_000, now_ns - 2_000_000, 640, 480, b'r_far')  # 75ms skew > 22ms
+        r_stale = (22, now_ns - 10_000_000, now_ns - 2_000_000_000, 640, 480, b'r_stale')  # recv_ns 2s old
+
+        # 1. Fresh pair within 22ms succeeds and preserves exact capture timestamps.
+        pair = select_camera_pair([d_fresh], [r_good], last_sent_depth_seq=9, last_sent_rgb_seq=19, now_ns=now_ns)
+        self.assertIsNotNone(pair)
+        self.assertEqual(pair[0][1], d_fresh[1])
+        self.assertEqual(pair[1][1], r_good[1])
+
+        # 2. Already-used RGB seq is NOT reused even when depth advances.
+        d_next = (11, now_ns - 4_000_000, now_ns - 1_000_000, 640, 480, b'd2')
+        self.assertIsNone(
+            select_camera_pair([d_next], [r_good], last_sent_depth_seq=10, last_sent_rgb_seq=20, now_ns=now_ns)
+        )
+
+        # 3. Out-of-tolerance (>22ms) RGB is rejected (never force-paired).
+        self.assertIsNone(
+            select_camera_pair([d_fresh], [r_far], last_sent_depth_seq=9, last_sent_rgb_seq=19, now_ns=now_ns)
+        )
+
+        # 4. Stale RGB (recv_ns > 1s old) is rejected.
+        self.assertIsNone(
+            select_camera_pair([d_fresh], [r_stale], last_sent_depth_seq=9, last_sent_rgb_seq=19, now_ns=now_ns)
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

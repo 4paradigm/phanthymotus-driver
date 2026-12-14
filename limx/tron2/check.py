@@ -185,7 +185,9 @@ def run_check(timeout=20, camera=False):
         if set(schema.get('x-action-params', {})) != {'capture_photo', 'list_cameras', 'info'}:
             raise ValueError('vision_capture schema differs from expected capture actions')
     for name in (names & {'eef', 'vision_capture', 'arm_control', 'move_head', 'gripper', 'pose'}) if mode == 'upper_limb' else ():
-        for action in ('info', 'start', 'stop'):
+        # Never call stop on eef during read-only check (stop cancels active motion).
+        actions = ('info',) if name == 'eef' else ('info', 'start', 'stop')
+        for action in actions:
             reply = rpc('tools/call', {'name': name, 'arguments': {'action': action,
                 '_trace_id': 'readonly-check-trace', 'instance_id': 'readonly-check'}})
             if reply.get('isError'):

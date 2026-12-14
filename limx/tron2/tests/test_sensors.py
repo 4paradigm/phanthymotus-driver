@@ -853,12 +853,12 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','eef.py','vision_capture.py','bridge_client.py','depth_camera.py','action_states.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, vendor, eef, vision_capture, bridge_client, depth_camera, action_states, state, ros2, common, skeleton; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')
@@ -870,10 +870,26 @@ class PackagingTests(unittest.TestCase):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
+        self.assertEqual(len(calls),8)
         payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertEqual({p['title'].value for p in literal}, {
+            'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj',
+        })
+        dynamic = [p for p in payloads if not isinstance(p['title'], ast.Constant)]
+        self.assertEqual(len(dynamic), 2)
+        # Validate MoveP/pose query title constants in vendor.py AST.
+        all_request_strings = {
+            n.value for n in ast.walk(source)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            and n.value.startswith('request_') and len(n.value) > len('request_')
+        }
+        self.assertTrue({'request_get_move_pose', 'request_movep'} <= all_request_strings)
+        self.assertEqual(all_request_strings, {
+            'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh',
+            'request_servoj', 'request_get_move_pose', 'request_movep',
+            'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd',
+        })
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):
