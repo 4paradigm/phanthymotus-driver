@@ -285,3 +285,18 @@ def test_in_process_media_plugins_emit_and_update_camera_info():
     assert all(item["kind"] == "camera_info" for item in sent)
     assert parse(rgb.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"
     assert parse(depth.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"
+
+    # Non-default RGB profile propagates to in-process CameraDepthPlugin pre-stream fallback
+    # regardless of plugin instantiation order.
+    prev_profile = ld._Q5_RGB_COLOR_PROFILE
+    try:
+        ld._Q5_RGB_COLOR_PROFILE = ""
+        depth_first = ld.CameraDepthPlugin({}, "q5", executor, client)
+        rgb_640 = ld.CameraRgbPlugin({"remote_start": {"color_profile": "640x480x30"}}, "q5", executor, client)
+        rgb_info = parse(rgb_640.dispatch("info", {})["camera_info"][0])
+        depth_info = parse(depth_first.dispatch("info", {})["camera_info"][0])
+        assert (rgb_info.width, rgb_info.height) == (640, 480)
+        assert (depth_info.width, depth_info.height) == (640, 480)
+        assert depth_info.half_fov_rad == pytest.approx(rgb_info.half_fov_rad)
+    finally:
+        ld._Q5_RGB_COLOR_PROFILE = prev_profile

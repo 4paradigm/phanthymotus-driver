@@ -87,6 +87,7 @@ _Q5_DEVELOPER_SUDO_PASSWORD = "developer"
 _Q5_XOS_CHAT_LOCK = threading.RLock()
 _Q5_SPEAKER_PLUGIN = None
 _Q5_MIC_PLUGIN = None
+_Q5_RGB_COLOR_PROFILE = ""
 
 
 def _stop_active_speaker_plugin() -> None:
@@ -879,6 +880,9 @@ class _Q5MediaPlugin:
             self._camera_intrinsics = parsed
         self._send_media({"kind": "camera_info", "intrinsics": dict(parsed)})
 
+    def _effective_color_profile(self):
+        return getattr(self, "_color_profile", "")
+
     def _camera_info_declarations(self):
         if not self._camera_spec_tool:
             return []
@@ -889,7 +893,7 @@ class _Q5MediaPlugin:
             self._topic,
             self._format,
             intrinsics=intrinsics,
-            color_profile=getattr(self, "_color_profile", ""),
+            color_profile=self._effective_color_profile(),
         )
 
     def dispatch(self, action, args):
@@ -925,6 +929,7 @@ class CameraRgbPlugin(_Q5MediaPlugin):
     _camera_spec_tool = "camera_rgb"
 
     def __init__(self, plugin_config, namespace, executor, client):
+        global _Q5_RGB_COLOR_PROFILE
         self._source_topic = str(plugin_config.get("source_topic", "/camera/camera/color/image_raw"))
         self._info_topic = str(plugin_config.get("camera_info_topic", "/camera/camera/color/camera_info"))
         self._topic = f"/{namespace}/camera/rgb"
@@ -936,8 +941,11 @@ class CameraRgbPlugin(_Q5MediaPlugin):
         self._lock = threading.Lock()
         self._encoder = None
         self._info_subscription = None
-        self._remote_start = dict(plugin_config.get("remote_start") or {})
+        remote_start = plugin_config.get("remote_start")
+        self._remote_start = dict(remote_start) if isinstance(remote_start, dict) else {}
         self._color_profile = str(self._remote_start.get("color_profile") or "")
+        if self._color_profile:
+            _Q5_RGB_COLOR_PROFILE = self._color_profile
         super().__init__(plugin_config, namespace, executor, client)
 
     def get_tool(self):
@@ -1115,6 +1123,9 @@ class CameraDepthPlugin(_Q5MediaPlugin):
         self._encoder = None
         self._info_subscription = None
         super().__init__(plugin_config, namespace, executor, client)
+
+    def _effective_color_profile(self):
+        return self._color_profile or _Q5_RGB_COLOR_PROFILE
 
     def get_tool(self):
         return {
