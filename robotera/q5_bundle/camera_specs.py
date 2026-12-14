@@ -118,7 +118,7 @@ def intrinsics_from_ros_camera_info(msg) -> dict | None:
         k = [float(v) for v in k_raw]
     except (TypeError, ValueError):
         return None
-    if len(k) < 9 or not all(math.isfinite(v) for v in k):
+    if len(k) != 9 or not all(math.isfinite(v) for v in k):
         return None
     fx, ppx, fy, ppy = k[0], k[2], k[4], k[5]
     if fx <= 0.0 or fy <= 0.0:
@@ -168,8 +168,9 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
         coeffs = []
 
     model_name = str(intrinsics.get("model") or "")
-    rectified = bool(coeffs) and all(abs(c) < 1e-9 for c in coeffs)
-    model = "pinhole" if (rectified or model_name in ("none", "")) else "unknown"
+    has_nonzero = any(abs(c) >= 1e-9 for c in coeffs)
+    rectified = bool(coeffs) and not has_nonzero
+    model = "pinhole" if (rectified or (not coeffs and model_name in ("none", ""))) else "unknown"
 
     vendor = dict(spec.get("vendor") or {})
     vendor["ros_distortion_model"] = model_name or "unspecified"
@@ -230,3 +231,24 @@ def declare(
             **fields,
         )
     ]
+
+
+def safe_declare(
+    tool_name: str,
+    topic: str,
+    fmt: str,
+    intrinsics: dict | None = None,
+    color_profile: str | None = None,
+) -> list[dict]:
+    """Best-effort wrapper around ``declare()`` for live ``info()`` handlers."""
+    try:
+        return declare(
+            tool_name,
+            topic,
+            fmt,
+            intrinsics=intrinsics,
+            color_profile=color_profile,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[camera_specs] failed to build declaration for {tool_name}: {exc}", flush=True)
+        return []

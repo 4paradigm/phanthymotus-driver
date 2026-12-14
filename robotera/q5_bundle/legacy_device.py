@@ -884,7 +884,7 @@ class _Q5MediaPlugin:
             return []
         with self._lock:
             intrinsics = dict(self._camera_intrinsics) if self._camera_intrinsics else None
-        return camera_specs.declare(
+        return camera_specs.safe_declare(
             self._camera_spec_tool,
             self._topic,
             self._format,

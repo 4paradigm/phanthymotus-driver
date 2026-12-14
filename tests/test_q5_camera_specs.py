@@ -117,12 +117,35 @@ def test_runtime_ros_camera_info_replaces_fallback_and_matches_live_q5_fov():
     assert derived_h == pytest.approx(fallback.half_fov_rad, rel=0.05)
 
 
-def test_rectified_ros_camera_info_marks_pinhole():
-    parsed = camera_specs.intrinsics_from_ros_camera_info(
+def test_rectified_ros_camera_info_marks_pinhole_and_nonzero_empty_model_stays_unknown():
+    rectified = camera_specs.intrinsics_from_ros_camera_info(
         _d455_ros_msg(d=[0.0, 0.0, 0.0, 0.0, 0.0])
     )
-    info = parse(camera_specs.declare("camera_rgb", RGB_TOPIC, "image/jpeg", intrinsics=parsed)[0])
-    assert info.distortion_model == "pinhole"
+    assert parse(camera_specs.declare("camera_rgb", RGB_TOPIC, "image/jpeg", intrinsics=rectified)[0]).distortion_model == "pinhole"
+
+    # Non-zero distortion coeffs with empty distortion_model must NOT claim pinhole
+    unlabeled_distorted = camera_specs.intrinsics_from_ros_camera_info(
+        _d455_ros_msg(distortion_model="", d=[-0.05, 0.02, 0.0, 0.0, 0.0])
+    )
+    assert parse(camera_specs.declare("camera_rgb", RGB_TOPIC, "image/jpeg", intrinsics=unlabeled_distorted)[0]).distortion_model == "unknown"
+
+
+def test_uppercase_and_non_finite_or_wrong_length_camera_info_handling():
+    # Uppercase K/D works
+    upper_msg = types.SimpleNamespace(
+        width=848, height=480, distortion_model="none",
+        K=[427.0, 0.0, 424.0, 0.0, 427.0, 240.0, 0.0, 0.0, 1.0],
+        D=[],
+    )
+    parsed = camera_specs.intrinsics_from_ros_camera_info(upper_msg)
+    assert parsed is not None and parsed["fx"] == 427.0
+
+    # Non-finite D drops coeffs safely without throwing away valid K
+    nan_d = camera_specs.intrinsics_from_ros_camera_info(_d455_ros_msg(d=[0.0, float("nan"), 0.0]))
+    assert nan_d is not None and nan_d["coeffs"] == []
+
+    # Reject wrong-length K
+    assert camera_specs.intrinsics_from_ros_camera_info(_d455_ros_msg(k=[427.0] * 10)) is None
 
 
 def test_invalid_ros_camera_info_falls_back_conservatively():
@@ -139,7 +162,7 @@ def test_invalid_ros_camera_info_falls_back_conservatively():
     assert info.source == "manual"
 
 
-def test_camera_worker_and_proxy_surface_camera_info_without_forwarding_media():
+def test_camera_worker_and_proxy_preserve_camera_info_despite_media_flooding():
     configs = {
         "namespace": "q5",
         "plugins": {
@@ -156,21 +179,25 @@ def test_camera_worker_and_proxy_surface_camera_info_without_forwarding_media():
     )
     with patch.object(worker_mod.mp, "get_context", return_value=fake_ctx):
         worker = worker_mod.CameraWorker(configs)
+    client = worker_mod._WorkerClient(worker._media, worker._camera_info_queue)
 
     rgb_proxy = worker_mod.CameraProxy({"topic": RGB_TOPIC}, worker, "rgb")
     depth_proxy = worker_mod.CameraProxy({"topic": DEPTH_TOPIC}, worker, "depth")
     pc_proxy = worker_mod.CameraProxy({"topic": "/q5/camera/pointcloud"}, worker, "pointcloud")
 
-    # Pre-stream fallback before CameraInfo arrives
-    pre_rgb = parse(rgb_proxy.dispatch("info", {})["camera_info"][0])
-    assert pre_rgb.source == "manual"
-    assert (pre_rgb.width, pre_rgb.height) == (848, 480)
+    # Pre-stream fallback covers info/start/stop
+    for action in ("info", "start", "stop"):
+        pre_rgb = parse(rgb_proxy.dispatch(action, {})["camera_info"][0])
+        assert pre_rgb.source == "manual"
+        assert (pre_rgb.width, pre_rgb.height) == (848, 480)
     assert "camera_info" not in pc_proxy.dispatch("info", {})
 
-    # Worker drains runtime CameraInfo without forwarding it as a media frame
+    # Flood _media past maxsize (12) AFTER publishing camera_info: media eviction must NOT lose camera_info
     intrinsics = camera_specs.intrinsics_from_ros_camera_info(_d455_ros_msg())
-    worker._media.put({"kind": "camera_info", "intrinsics": intrinsics})
-    worker._media.put({"kind": "rgb", "data": b"jpeg"})
+    client.publish_media({"kind": "camera_info", "intrinsics": intrinsics})
+    for idx in range(25):
+        client.publish_media({"kind": "rgb", "data": f"frame-{idx}".encode()})
+
     forwarded = []
     worker.drain(forwarded.append)
     assert [f["kind"] for f in forwarded] == ["rgb"]
@@ -180,6 +207,18 @@ def test_camera_worker_and_proxy_surface_camera_info_without_forwarding_media():
     assert post_rgb.source == "derived-from-K"
     assert post_depth.source == "derived-from-K"
     assert post_rgb.id == post_depth.id == "robotera/q5/camera_rgb"
+
+
+def test_camera_worker_handles_null_remote_start_and_missing_topic_safely():
+    fake_ctx = types.SimpleNamespace(Queue=lambda maxsize=0: queue.Queue(maxsize=maxsize))
+    with patch.object(worker_mod.mp, "get_context", return_value=fake_ctx):
+        worker = worker_mod.CameraWorker({"plugins": {"camera_rgb": {"remote_start": None}}})
+    assert worker.color_profile() == ""
+
+    # Missing topic must degrade cleanly instead of crashing dispatch
+    broken_proxy = worker_mod.CameraProxy({"topic": ""}, worker, "rgb")
+    res = broken_proxy.dispatch("info", {})
+    assert "camera_info" not in res
 
 
 def test_dockerfile_copies_camera_specs():
@@ -241,7 +280,8 @@ def test_in_process_media_plugins_emit_and_update_camera_info():
     msg = _d455_ros_msg()
     rgb._on_camera_info(msg)
     rgb._on_camera_info(msg)  # duplicate message is ignored (no spam)
-    assert len(sent) == 1
-    assert sent[0]["kind"] == "camera_info"
+    depth._on_camera_info(msg)
+    assert len(sent) == 2
+    assert all(item["kind"] == "camera_info" for item in sent)
     assert parse(rgb.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"
-
+    assert parse(depth.dispatch("info", {})["camera_info"][0]).source == "derived-from-K"

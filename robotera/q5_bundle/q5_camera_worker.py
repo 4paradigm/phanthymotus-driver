@@ -18,6 +18,7 @@ class CameraWorker:
         self._ctx = mp.get_context("spawn")
         self._commands = self._ctx.Queue()
         self._media = self._ctx.Queue(maxsize=12)
+        self._camera_info_queue = self._ctx.Queue(maxsize=4)
         self._configs = configs
         self._process = None
         self._running = False
@@ -27,11 +28,11 @@ class CameraWorker:
         self._latest_frames = {}
         self._frame_sequences = {}
         self._latest_camera_info = None
-        self._color_profile = str(
-            (((configs or {}).get("plugins") or {}).get("camera_rgb") or {})
-            .get("remote_start", {})
-            .get("color_profile") or ""
-        )
+        rgb_cfg = ((configs or {}).get("plugins") or {}).get("camera_rgb") or {}
+        remote_start = rgb_cfg.get("remote_start") if isinstance(rgb_cfg, dict) else {}
+        if not isinstance(remote_start, dict):
+            remote_start = {}
+        self._color_profile = str(remote_start.get("color_profile") or "")
         self._frame_ready = threading.Condition()
 
     def latest_camera_info(self) -> dict | None:
@@ -46,7 +47,7 @@ class CameraWorker:
             return
         self._process = self._ctx.Process(
             target=_run_camera_worker,
-            args=(self._commands, self._media, self._configs),
+            args=(self._commands, self._media, self._camera_info_queue, self._configs),
             name="q5_camera_worker", daemon=True,
         )
         self._process.start()
@@ -60,8 +61,22 @@ class CameraWorker:
             except Exception:
                 pass
 
+    def _record_camera_info(self, intrinsics) -> None:
+        if isinstance(intrinsics, dict):
+            with self._frame_ready:
+                self._latest_camera_info = dict(intrinsics)
+                self._frame_ready.notify_all()
+
     def drain(self, sender):
         """Forward only the newest frame per stream to the media bridge."""
+        if getattr(self, "_camera_info_queue", None) is not None:
+            while True:
+                try:
+                    item = self._camera_info_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(item, dict):
+                    self._record_camera_info(item.get("intrinsics"))
         newest = {}
         while True:
             try:
@@ -71,11 +86,7 @@ class CameraWorker:
             if not isinstance(frame, dict) or not frame.get("kind"):
                 continue
             if frame.get("kind") == "camera_info":
-                intrinsics = frame.get("intrinsics")
-                if isinstance(intrinsics, dict):
-                    with self._frame_ready:
-                        self._latest_camera_info = dict(intrinsics)
-                        self._frame_ready.notify_all()
+                self._record_camera_info(frame.get("intrinsics"))
                 continue
             newest[frame["kind"]] = frame
         for frame in newest.values():
@@ -166,7 +177,7 @@ class CameraProxy:
             }
             if self._kind in ("rgb", "depth"):
                 card = "camera_rgb" if self._kind == "rgb" else "camera_depth"
-                declarations = camera_specs.declare(
+                declarations = camera_specs.safe_declare(
                     card,
                     self._topic,
                     self._format,
@@ -179,7 +190,40 @@ class CameraProxy:
         return None
 
 
-def _run_camera_worker(commands, media, configs):
+class _WorkerClient:
+    """Thread-safe queue publisher for the isolated camera subprocess."""
+
+    def __init__(self, media, camera_info_queue):
+        self._media = media
+        self._camera_info_queue = camera_info_queue
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _put_dropping_oldest(target_queue, item) -> None:
+        try:
+            target_queue.put_nowait(item)
+        except Exception:
+            try:
+                target_queue.get_nowait()
+            except Exception:
+                pass
+            try:
+                target_queue.put_nowait(item)
+            except Exception:
+                pass
+
+    def publish_media(self, frame):
+        with self._lock:
+            if isinstance(frame, dict) and frame.get("kind") == "camera_info":
+                self._put_dropping_oldest(self._camera_info_queue, frame)
+            else:
+                self._put_dropping_oldest(self._media, frame)
+
+    def snapshot(self):
+        return {"joints": {}}
+
+
+def _run_camera_worker(commands, media, camera_info_queue, configs):
     # ``spawn`` starts a fresh interpreter, so it does not inherit the parent
     # process's atomic Docker-log writer.
     from common import logsafe
@@ -190,23 +234,9 @@ def _run_camera_worker(commands, media, configs):
     import rclpy.executors
     from legacy_device import CameraDepthPlugin, CameraPointCloudPlugin, CameraRgbPlugin
 
-    class Client:
-        def publish_media(self, frame):
-            try:
-                media.put_nowait(frame)
-            except Exception:
-                try:
-                    media.get_nowait()
-                    media.put_nowait(frame)
-                except Exception:
-                    pass
-
-        def snapshot(self):
-            return {"joints": {}}
-
     rclpy.init()
     executor = rclpy.executors.MultiThreadedExecutor(num_threads=3)
-    client = Client()
+    client = _WorkerClient(media, camera_info_queue)
     namespace = str(configs.get("namespace", "q5"))
     classes = {"rgb": CameraRgbPlugin, "depth": CameraDepthPlugin,
                "pointcloud": CameraPointCloudPlugin}
