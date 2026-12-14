@@ -501,7 +501,7 @@ def _require(condition: bool, message: str):
 
 def _clamp(value: float, low: float, high: float, label: str) -> float:
     value = float(value)
-    if value < low or value > high:
+    if not math.isfinite(value) or value < low or value > high:
         raise ValueError(f"{label}={value} 超出范围 [{low}, {high}]")
     return value
 
@@ -980,7 +980,10 @@ class A3Nodes:
             kwargs = {"callback_group": callback_group} if callback_group is not None else {}
             subscription_node = node
             if subscription_node is None:
-                subscription_node = self.media_robot if (callback_group is not None and self.media_robot is not None) else self.robot
+                # 关节反馈有独立的回调组，仍由机器人执行器调度。相机中继
+                # 切换订阅或媒体执行器异常时，不能连带中断控臂反馈。
+                use_media = callback_group is self._media_callback_group and self.media_robot is not None
+                subscription_node = self.media_robot if use_media else self.robot
             if self._jazzy_relay and key == "lidar_cloud":
                 msg_type = UInt8MultiArray
                 robot_topic = _core_topic(namespace, "lidar_cloud")
@@ -1784,8 +1787,8 @@ class A3Nodes:
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
-        Dev guide §7.3: joint commands must stream at 100 Hz (<=30 ms gap);
-        velocity/effort must be zero. A single dispatch call therefore repeats
+        AimDK v3.3 §7.1.5 recommends 100 Hz for arm commands (<=30 ms gap).
+        Velocity/effort are zero. A single dispatch call therefore repeats
         the same frame for the requested hold window on a background thread.
         """
         release = None
@@ -1874,7 +1877,8 @@ class A3Nodes:
         if (self.arm_command_pub.get_subscription_count() <= 1
                 or not any((item.node_name, item.node_namespace) != local_endpoint for item in subscribers)):
             return "arm_command_subscriber_missing"
-        return None
+        # 未接通时也清除旧基准和确认计时，恢复后要求松键再确认。
+        return self._teleop_estop_error()
 
     def teleop_joint_feedback(self):
         with self._joint_cache_lock:
@@ -1882,14 +1886,19 @@ class A3Nodes:
             received_at = self._arm_received_at
         if received_at is None or time.monotonic_ns() - received_at >= TELEOP_ARM_FEEDBACK_MAX_NS:
             raise ValueError("arm_feedback_stale")
-        names, positions = arm.get("name", ()), arm.get("position", ())
-        if len(names) != len(positions) or len(set(names)) != len(names):
+        if not isinstance(arm, dict):
             raise ValueError("invalid_arm_feedback")
-        by_name = dict(zip(names, positions))
-        if any(name not in by_name for joints in ARM_JOINTS.values() for name in joints):
-            raise ValueError("incomplete_arm_feedback")
-        feedback = {side: tuple(float(by_name[name]) for name in joints)
-                    for side, joints in ARM_JOINTS.items()}
+        names, positions = arm.get("name", ()), arm.get("position", ())
+        try:
+            if len(names) != len(positions) or len(set(names)) != len(names):
+                raise ValueError("invalid_arm_feedback")
+            by_name = dict(zip(names, positions))
+            feedback = {side: tuple(float(by_name[name]) for name in joints)
+                        for side, joints in ARM_JOINTS.items()}
+        except KeyError as exc:
+            raise ValueError("incomplete_arm_feedback") from exc
+        except (TypeError, OverflowError) as exc:
+            raise ValueError("invalid_arm_feedback") from exc
         if not all(math.isfinite(value) for values in feedback.values() for value in values):
             raise ValueError("non_finite_arm_feedback")
         return feedback
@@ -1904,6 +1913,12 @@ class A3Nodes:
             state = "active" if emergency[1] else "clear"
         return {"state": state, "age_ms": age_ns / 1_000_000 if age_ns is not None else None}
 
+    def _teleop_estop_error(self):
+        state = self.teleop_estop_status()["state"]
+        if state == "active":
+            return "emergency_stop_active"
+        return None if state == "clear" else "estop_feedback_stale"
+
     def publish_teleop_arms(self, positions, *, before_publish=None):
         if tuple(positions) != tuple(ARM_JOINTS["left"] + ARM_JOINTS["right"]):
             raise ValueError("incomplete_arm_command")
@@ -1911,11 +1926,9 @@ class A3Nodes:
 
         def check_before_publish():
             # 在 ROS 消息构造完成后复核，避免等待期间急停或截止时间发生变化。
-            emergency = self.teleop_estop_status()["state"]
-            if emergency == "stale":
-                raise ValueError("estop_feedback_stale")
-            if emergency == "active":
-                raise ValueError("emergency_stop_active")
+            emergency = self._teleop_estop_error()
+            if emergency:
+                raise ValueError(emergency)
             if before_publish is not None:
                 before_publish()
 
@@ -3336,7 +3349,10 @@ def _mc_name(value) -> str:
 
 def _mc_info(rpc, timeout=None) -> dict:
     """GetAction → {action, status, stage} with enum prefixes stripped."""
-    info = (rpc.get_action(timeout) if timeout else rpc.get_action()).get("info") or {}
+    reply = rpc.get_action(timeout) if timeout else rpc.get_action()
+    info = reply.get("info") if isinstance(reply, dict) else None
+    if not isinstance(info, dict):
+        info = {}
     stage = info.get("stage")
     return {"action": _mc_name(info.get("current_action")) or "UNKNOWN",
             "status": _strip_prefix(str(info.get("status") or ""), _MC_STATUS_PREFIX).upper() or "UNKNOWN",
@@ -4246,8 +4262,8 @@ class ArmControlPlugin:
 
     对应 /motion/control/arm_joint_command 话题（sensor_msgs/JointState）+
     MotionControlMotionService/{Enable,Disable,Check}ArmCompliance RPC。
-    开发文档 §7.3 硬性要求：
-      - 需以 100 Hz 持续下发，指令间隔 ≤ 30 ms，否则机械臂将回到阻尼状态；
+    AimDK v3.3 §7.1.5：
+      - 推荐以 100 Hz 持续下发，指令间隔不要超过 30 ms，避免抖动；
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
       - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。

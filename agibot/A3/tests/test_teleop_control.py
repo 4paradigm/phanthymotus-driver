@@ -209,6 +209,10 @@ class TeleopControlTest(unittest.TestCase):
         info = adapter.info()
         self.assertFalse(info["can_record"])
         self.assertIn("双臂目标", info["teleop_hint"])
+        self.assertNotIn("松开", info["teleop_hint"])
+        self.feedback_sent.clear()
+        feedback = self.feedback()
+        self.assertEqual((feedback["state"], feedback["reason"]), ("active", "holding_last_command"))
         with self.assertRaisesRegex(ValueError, "live_mapped_teleop_required"):
             adapter.record()
         self.motion.record_start.assert_not_called()
@@ -224,6 +228,34 @@ class TeleopControlTest(unittest.TestCase):
         self.connect()
         self.assertEqual(self.send(callback=old_callback)["reason"], "waiting_input")
         self.motion.observe.assert_called_once()
+
+    def test_input_queued_during_start_cannot_bind_previous_device(self):
+        self.connect()
+        self.send(device_id="old")
+        self.dispatch("stop")
+        old_stamp = self.now
+        self.now += 50_000_000
+        self.connect()
+        data = self.send(device_id="old", received_monotonic_ns=old_stamp)
+        self.assertEqual(data["reason"], "waiting_input")
+        self.assertIsNone(data["input"]["sequence"])
+        fresh = self.send(device_id="new", sequence=1, source_monotonic_ns=1)
+        self.assertEqual(fresh["reason"], "waiting_baseline_confirmation")
+        self.motion.invalidate_input.assert_not_called()
+        self.assertEqual(self.motion.observe.call_count, 2)
+
+    def test_source_time_only_resets_with_new_epoch(self):
+        self.connect()
+        self.send(source_monotonic_ns=10)
+        for stamp in (10, 9):
+            status = self.send(source_monotonic_ns=stamp)
+            self.assertEqual(status["reason"], "input_out_of_order")
+            self.assertEqual(status["input"]["sequence"], 1)
+        self.motion.observe.assert_called_once()
+        self.assertEqual(self.motion.invalidate_input.call_count, 2)
+        fresh = self.send(space_epoch=2, source_monotonic_ns=1, sequence=0)
+        self.assertEqual(fresh["reason"], "waiting_baseline_confirmation")
+        self.assertIsNone(fresh["input"]["source_hz"])
 
     def test_pico_reconnect_accepts_reset_space_and_sequence_but_rejects_old_frames(self):
         self.connect()
@@ -332,6 +364,85 @@ class TeleopControlTest(unittest.TestCase):
         self.assertTrue(stopped.wait(1))
         self.motion.stop.assert_called_once_with(reason="status_publish_failed")
         self.assertEqual(self.dispatch("info")["reason"], "status_publish_failed")
+
+    def test_pico_write_oserror_stops_motion_and_cleanup_error_does_not_lose_recording(self):
+        stopped = Event()
+        self.motion.stop.side_effect = lambda **_: stopped.set()
+        capture = Capture()
+        capture.append(0, (0., 0.))
+        capture.append(10_000_000, (0.001, 0.))
+        self.motion.take_recording.return_value = capture
+        self.pico_publisher.publish.side_effect = OSError("closed")
+        self.core.destroy_subscription.side_effect = RuntimeError("already destroyed")
+        with self.assertLogs("teleop_control", level="ERROR"):
+            self.connect()
+            self.send()
+            self.assertTrue(stopped.wait(1))
+            self.assertEqual(self.dispatch("info")["reason"], "status_publish_failed")
+            self.motion.stop.assert_called_once_with(reason="status_publish_failed")
+            self.assertTrue(self.dispatch("stop")["last_recording"]["complete"])
+        self.assertEqual(self.store.names(), [capture.filename])
+
+    def test_estop_blocks_teaching_and_recording_before_async_guard_update(self):
+        from teaching import A3TeachingAdapter
+
+        self.connect()
+        self.send()
+        self.motion.status.return_value = {"active": False, "reason": "grip_to_start"}
+        adapter = A3TeachingAdapter(self.plugin, self.store, lambda **_: None, Mock())
+        for state, reason in (("active", "emergency_stop_active"), ("stale", "estop_feedback_stale")):
+            self.plugin._estop_status = Mock(return_value={"state": state})
+            info = adapter.info()
+            self.assertEqual(info["reason"], reason)
+            self.assertFalse(info["can_record"])
+            self.assertFalse(adapter.check()["ready"])
+            self.assertIn("急停", info["teleop_hint"])
+            self.assertEqual(self.dispatch("record_start")["error"], reason)
+        self.motion.record_start.assert_not_called()
+
+    def test_old_teaching_finish_cannot_stop_new_canvas_recording(self):
+        from teaching import A3TeachingAdapter
+
+        self.connect()
+        self.send()
+        self.motion.status.return_value = {"active": False, "reason": "grip_to_start"}
+        adapter = A3TeachingAdapter(self.plugin, self.store, Mock(), Mock())
+        old, new = Capture(), Capture()
+        self.motion.record_start.side_effect = [old.status(), new.status()]
+        adapter.record()
+        old.append(0, (0., 0.))
+        old.append(10_000_000, (0.001, 0.))
+        self.motion.take_recording.side_effect = [old, None, new]
+        self.assertEqual(self.dispatch("record_stop")["filename"], old.filename)
+        self.assertEqual(self.dispatch("record_stop")["reason"], "no_recording")
+        self.dispatch("record_start")
+        self.motion.status.return_value["recording"] = new.status()
+        self.assertEqual(adapter.finish()["filename"], old.filename)
+        self.motion.stop.assert_not_called()
+        self.assertEqual(self.motion.take_recording.call_count, 2)
+        self.assertEqual(self.dispatch("info")["motion"]["recording"]["filename"], new.filename)
+
+    def test_teaching_observer_cannot_stop_replacement_session(self):
+        from teaching import A3TeachingAdapter
+
+        control = Mock()
+        control.teaching_status.return_value = ({}, 3, True, True,
+            {"action_id": "old", "generation": 1, "status": "running"})
+        adapter = A3TeachingAdapter(control, self.store, Mock(), Mock())
+        self.assertEqual(adapter.wait("old")["result"]["reason"], "action_replaced")
+        control.stop.assert_not_called()
+
+    def test_teaching_timeout_racing_replacement_is_cancelled(self):
+        from teaching import A3TeachingAdapter
+
+        control = Mock()
+        control.teaching_status.return_value = ({}, 1, False, False,
+            {"action_id": "old", "generation": 1, "status": "running"})
+        control.stop.side_effect = ValueError("teaching_session_changed")
+        adapter = A3TeachingAdapter(control, self.store, Mock(), Mock())
+        adapter.completion_timeout = 0
+        self.assertEqual(adapter.wait("old")["result"]["reason"], "action_replaced")
+        control.stop.assert_called_once_with(generation=1)
 
     def test_record_and_replay_use_persistent_files_and_exclude_live_motion(self):
         self.assertEqual(self.dispatch("record_start")["error"], "start_teleop_before_recording")
@@ -593,6 +704,7 @@ class TeleopControlTest(unittest.TestCase):
         self.motion.record_start.return_value = capture.status()
         self.motion.take_recording.side_effect = [capture, None]
         self.assertEqual(call("record", draft_id=draft)["recording"]["filename"], capture.filename)
+        self.motion.status.return_value["recording"] = capture.status()
         capture.append(1_000_000_000, (0., 0.))
         capture.append(1_010_000_000, (0.003, 0.))
         save = self.store.save

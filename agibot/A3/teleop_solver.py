@@ -11,6 +11,7 @@ from pathlib import Path
 
 from common import logsafe
 from common.motion.worker import receive, send
+from common.teleop_contract import MAX_INPUT_AGE_NS
 
 
 class ArmIKProcess:
@@ -36,7 +37,7 @@ class ArmIKProcess:
             if receive(parent) != {"ready": True}:
                 raise RuntimeError("ik_worker_start_failed")
             # 只限制进程通信阻塞。目标有效期由主进程按原始输入时间独立复核。
-            parent.settimeout(0.15)
+            parent.settimeout(MAX_INPUT_AGE_NS / 1e9)
         except (OSError, EOFError, ValueError, RuntimeError) as exc:
             self.close()
             raise RuntimeError("ik_worker_start_failed") from exc
@@ -52,6 +53,11 @@ class ArmIKProcess:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+    def restart(self):
+        """丢弃失效通道和未完成请求。新进程只接收之后的新请求。"""
+        self.close()
+        self.start()
 
     def solve(self, revision, sequence, targets, feedback):
         if self._socket is None:

@@ -81,7 +81,7 @@ class ArmFollowerTest(unittest.TestCase):
 
     def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
               finish=False, period_ns=10_000_000, solve=True, missing_button=None, delivery_ns=0,
-              source_ns=None):
+              source_ns=None, tick=True, held_button=None):
         self.now += period_ns
         self.sequence += 1
         frame = {
@@ -97,7 +97,7 @@ class ArmFollowerTest(unittest.TestCase):
             frame["source_monotonic_ns"] = source_ns
         for side, ok, end in (("left", "x", "y"), ("right", "a", "b")):
             frame[side]["controls"] = {"buttons": {
-                ok: {"available": True, "pressed": confirm},
+                ok: {"available": True, "pressed": confirm or ok == held_button},
                 end: {"available": True, "pressed": finish},
             }}
             if ok == missing_button:
@@ -105,7 +105,8 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.observe(frame)
         if solve:
             self.follower._solve_latest()
-        self.follower.tick()
+        if tick:
+            self.follower.tick()
 
     def engage(self, *, epoch=1):
         for _ in range(11):
@@ -157,6 +158,61 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower.tick()
         self.assertEqual(self.follower.status()["reason"], "input_timeout")
         self.assertEqual(len(self.robot.messages), 2)
+
+    def test_short_output_gap_can_regrip_from_measured_pose_without_replaying_old_work(self):
+        for gap in (30, 37, 39, 41, 48.886):
+            with self.subTest(gap_ms=gap):
+                self.setUp()
+                self.follower.record_start()
+                self.engage()
+                self.frame(1., 1., offset=.1)
+                self.now += round(gap * 1e6)
+                self.follower.tick()
+                self.assertFalse(self.robot.claimed)
+                # 停发前排队的松手以及一直按住的握把，都不能重新接通。
+                self.frame(0., 0., delivery_ns=11_000_000)
+                self.frame(1., 1., offset=.12)
+                self.assertFalse(self.robot.claimed)
+                self.assertEqual(len(self.robot.messages), 2)
+                self.frame(0., 0.)
+                self.assertEqual(self.follower.status()["reason"], "grip_to_start")
+                self.robot.feedback["left"] = (.02,) * 7
+                self.frame(1., 1., offset=-.1)
+                self.assertTrue(self.robot.claimed)
+                self.assertEqual(self.robot.messages[-1]["left_0"], .02)
+                capture = self.follower.take_recording()
+                self.assertEqual(capture.reason, "command_deadline_missed")
+                self.assertEqual(len(capture.frames), 2)
+                self.assertEqual(self.follower.status()["last_deadline_miss"]["command_gap_ms"], gap)
+
+    def test_grace_expires_300ms_from_last_write_even_with_new_input(self):
+        for extra in (0, 1):
+            with self.subTest(extra_ns=extra):
+                self.setUp()
+                self.engage()
+                self.frame(1., 1., period_ns=40_000_000)
+                self.assertFalse(self.robot.claimed)
+                for _ in range(2):
+                    self.follower.update_guard()
+                    self.frame(1., 1., period_ns=100_000_000)
+                self.follower.update_guard()
+                self.frame(0., 0., period_ns=50_000_000)
+                self.frame(1., 1., period_ns=10_000_000 + extra)
+                self.assertEqual(self.robot.claimed, extra == 0)
+                if extra:
+                    self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
+
+    def test_interlock_revokes_short_regrip_window(self):
+        self.engage()
+        self.frame(1., 1., period_ns=37_000_000)
+        self.robot.guard = "emergency_stop_active"
+        self.follower.update_guard()
+        self.robot.guard = None
+        self.follower.update_guard()
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 1)
 
     def test_output_loop_does_not_add_a_period_after_a_slow_publish(self):
         self.engage()
@@ -360,6 +416,23 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
         self.assertFalse(self.robot.messages)
 
+    def test_first_target_rechecks_age_immediately_before_publication(self):
+        publish = self.robot.publish_teleop_arms
+
+        def prepare(positions, *, before_publish):
+            self.now += 50_000_001
+            publish(positions, before_publish=before_publish)
+
+        with patch.object(self.robot, "publish_teleop_arms", prepare):
+            self.engage()
+        self.assertFalse(self.robot.messages)
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(self.follower.status()["reason"], "waiting_fresh_target")
+        self.frame(1., 1., offset=.1)
+        self.frame(1., 1., offset=.1)
+        self.assertTrue(self.robot.claimed)
+        self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
+
     def slow_frame(self, *, sample_ms=97, gap_ms=97, grip=1., offset=.1, delivery_ms=0):
         """模拟头显独立时钟和 ADU 定时发令，绝不补发手柄帧。"""
         self.source_ns += round(sample_ms * 1e6)
@@ -368,6 +441,7 @@ class ArmFollowerTest(unittest.TestCase):
         while period > 10_000_000:
             self.now += 10_000_000
             period -= 10_000_000
+            self.follower.update_guard()
             self.follower.tick()
         self.frame(grip, 1., offset=offset, source_ns=self.source_ns, period_ns=period,
                    delivery_ns=round(delivery_ms * 1e6))
@@ -394,6 +468,23 @@ class ArmFollowerTest(unittest.TestCase):
             self.assertGreater(self.robot.messages[-1]["left_0"], held["left_0"])
         self.slow_frame(grip=0.)
         self.assertFalse(self.robot.claimed)
+
+    def test_steady_source_intervals_up_to_300ms_can_deliver_fresh_targets(self):
+        for sample in (130, 166, 200, 300):
+            with self.subTest(sample_ms=sample):
+                self.setUp()
+                self.source_ns = 8_100_000_000_000
+                for i in range(11):
+                    step = sample * 1_000_000
+                    self.source_ns += step
+                    self.now += step
+                    self.follower.update_guard()
+                    grip = 1. if i == 10 else 0.
+                    self.frame(grip, grip, period_ns=0, source_ns=self.source_ns, confirm=i < 9)
+                self.assertTrue(self.robot.claimed)
+                self.slow_frame(sample_ms=sample, gap_ms=sample)
+                self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+                self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages[:-1]))
 
     def test_slow_link_still_holds_on_jumps_backlog_or_network_jitter(self):
         for changes in ({"gap_ms": 157}, {"sample_ms": 12}, {"sample_ms": 0},
@@ -423,6 +514,54 @@ class ArmFollowerTest(unittest.TestCase):
         self.slow_frame(gap_ms=10)
         self.assertTrue(self.robot.claimed)
         self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+
+    def test_backlogged_burst_cannot_replace_the_latency_baseline(self):
+        self.engage_slow()
+        self.slow_frame(gap_ms=157)
+        for _ in range(5):
+            self.slow_frame(sample_ms=10, gap_ms=10)
+            self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
+        self.slow_frame(sample_ms=70, gap_ms=10)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_late_confirmation_frame_is_skipped_without_claiming_or_requiring_release(self):
+        for _ in range(10):
+            self.follower.update_guard()
+            self.frame(0., 0., confirm=True, period_ns=100_000_000)
+        # 现场间隔 108.817 ms、卡片交付 57.565 ms。迟到帧已跨过确认线，不能用它完成确认。
+        self.follower.update_guard()
+        self.frame(0., 0., confirm=True, period_ns=166_382_000, delivery_ns=57_565_000)
+        self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
+        self.frame(0., 0., confirm=True, period_ns=39_435_000)
+        self.assertEqual(self.follower.status()["reason"], "release_confirmation_buttons")
+        self.assertFalse(self.robot.messages)
+
+    def test_queued_grip_before_first_output_needs_fresh_release_but_not_new_confirmation(self):
+        self.engage_slow()
+        for _ in range(9):
+            self.now += 10_000_000
+            self.follower.tick()
+        self.frame(0., 0., period_ns=7_000_000, source_ns=self.source_ns + 97_000_000)
+        sent = len(self.robot.messages)
+        # 松手后第一帧网络额外滞后 60 ms，后续帧也有积压，直到 37 ms 间隔后赶上。
+        for i, (gap, grip) in enumerate(((157, 0.), (97, 1.), (37, 1.)), start=2):
+            self.follower.update_guard()
+            self.frame(grip, grip, period_ns=gap * 1_000_000, source_ns=self.source_ns + i * 97_000_000)
+            self.assertEqual(len(self.robot.messages), sent)
+        self.frame(0., 0.)
+        self.assertEqual(self.follower.status()["reason"], "grip_to_start")
+        self.frame(1., 1.)
+        self.assertTrue(self.robot.claimed)
+
+    def test_idle_delays_cannot_extend_confirmation_beyond_the_input_timeout(self):
+        self.engage()
+        self.frame(0., 0.)
+        for _ in range(3):
+            self.follower.update_guard()
+            self.frame(0., 0., period_ns=100_000_000, delivery_ns=60_000_000)
+        self.frame(1., 1.)
+        self.assertEqual(self.follower.status()["reason"], "release_controls_after_input_loss")
+        self.assertFalse(self.robot.claimed)
 
     def test_dropped_sample_blocks_only_the_first_returning_pose(self):
         self.engage_slow()
@@ -492,7 +631,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(0., 0.)
         self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
 
-    def test_target_age_is_rechecked_immediately_before_dds_publish(self):
+    def _prepare_target_at_50ms(self):
         self.engage()
         self.frame(1., 1., offset=.1, solve=False)
         for _ in range(4):
@@ -500,6 +639,10 @@ class ArmFollowerTest(unittest.TestCase):
             self.follower.tick()
         self.follower._solve_latest()
         self.now += 10_000_000
+
+    def test_target_expiring_before_dds_holds_once_then_accepts_a_fresh_target(self):
+        self._prepare_target_at_50ms()
+        count = len(self.robot.messages)
         publish = self.robot.publish_teleop_arms
 
         def prepare(positions, *, before_publish):
@@ -508,9 +651,30 @@ class ArmFollowerTest(unittest.TestCase):
 
         with patch.object(self.robot, "publish_teleop_arms", prepare):
             self.follower.tick()
-        self.assertFalse(self.robot.claimed)
-        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertTrue(self.robot.claimed)
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.assertEqual(len(self.robot.messages), count + 1)
         self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+        # 此时距上次输入已有 60 ms，第一帧先恢复连续性。
+        self.frame(1., 1., offset=.1)
+        self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
+        self.frame(1., 1., offset=.1)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_substituting_a_hold_cannot_bypass_a_real_dds_deadline(self):
+        self._prepare_target_at_50ms()
+        count = len(self.robot.messages)
+        publish = self.robot.publish_teleop_arms
+
+        def prepare(positions, *, before_publish):
+            self.now += 10_000_000
+            publish(positions, before_publish=before_publish)
+
+        with patch.object(self.robot, "publish_teleop_arms", prepare):
+            self.follower.tick()
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), count)
+        self.assertEqual(self.follower.status()["reason"], "command_deadline_missed")
 
     def test_real_output_gap_cannot_use_the_longer_target_age_limit(self):
         self.engage()
@@ -573,6 +737,57 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(self.follower.status()["reason"], "ik_worker_failed")
         self.assertFalse(self.robot.claimed)
         self.assertEqual(len(self.robot.messages), 1)
+        solver.restart.assert_called_once_with()
+        self.frame(1., 1.)
+        solver.solve.assert_called_once()
+
+    def test_worker_restart_is_outside_lock_and_never_retries_after_release(self):
+        self.engage()
+        solver = self.follower._solver = Mock()
+
+        def failed_solve(*args):
+            self.frame(0., 0., solve=False)
+            raise RuntimeError("ik_worker_failed")
+
+        def failed_restart():
+            self.assertFalse(self.follower._lock.locked())
+            self.assertFalse(self.robot.claimed)
+            raise OSError("restart failed")
+
+        solver.solve.side_effect = failed_solve
+        solver.restart.side_effect = failed_restart
+        self.frame(1., 1., offset=.1)
+        solver.restart.assert_called_once_with()
+        solver.solve.assert_called_once()
+        self.assertEqual(len(self.robot.messages), 1)
+
+    def test_stopped_session_does_not_restart_failed_solver(self):
+        self.engage()
+        solver = self.follower._solver = Mock()
+
+        def stop_before_failure(*args):
+            self.follower.stop()
+            raise RuntimeError("ik_worker_failed")
+
+        solver.solve.side_effect = stop_before_failure
+        self.frame(1., 1., offset=.1)
+        solver.restart.assert_not_called()
+        self.assertFalse(self.robot.claimed)
+
+    def test_output_prefers_solution_completed_during_feedback_read(self):
+        self.engage()
+        self.frame(1., 1., offset=.1, tick=False)
+        self.frame(1., 1., offset=-.1, solve=False, tick=False)
+        read = self.robot.teleop_joint_feedback
+
+        def finish_newer_solution():
+            with patch.object(self.robot, "teleop_joint_feedback", read):
+                self.follower._solve_latest()
+            return read()
+
+        with patch.object(self.robot, "teleop_joint_feedback", finish_newer_solution):
+            self.follower.tick()
+        self.assertLess(self.robot.messages[-1]["left_0"], 0.)
 
     def test_idle_session_stops_without_starting_motion_or_leaking_threads(self):
         solver = self.follower._solver = Mock()
@@ -640,6 +855,19 @@ class ArmFollowerTest(unittest.TestCase):
         self.frame(0., 0.)
         self.assertEqual(self.follower.status()["reason"], "waiting_baseline_confirmation")
         self.assertFalse(self.robot.messages)
+
+    def test_confirmed_session_requires_both_confirmation_buttons_explicitly_released(self):
+        for _ in range(11):
+            self.follower.update_guard()
+            self.frame(0., 0., confirm=True, period_ns=100_000_000)
+        for button in ({"held_button": "x"}, {"held_button": "a"},
+                       {"missing_button": "x"}, {"missing_button": "a"}):
+            self.frame(0., 0., **button)
+            self.frame(1., 1.)
+            self.assertFalse(self.robot.claimed)
+        self.frame(0., 0.)
+        self.frame(1., 1.)
+        self.assertTrue(self.robot.claimed)
 
     def test_transient_interlock_cancels_confirmed_baseline_before_first_grip(self):
         for _ in range(11):
@@ -878,9 +1106,22 @@ class RobotArmSafetyTest(unittest.TestCase):
         self.nodes.robot.get_subscriptions_info_by_topic.return_value = [owner, motion]
         self.nodes.lock = threading.RLock()
         self.nodes._teleop_emergency_lock = threading.Lock()
+        self.nodes._teleop_emergency = (time.monotonic_ns(), False)
         self.nodes._JointState = lambda: SimpleNamespace(header=SimpleNamespace())
         self.nodes.clock = Mock()
         self.command = {name: 0. for names in ARM_JOINTS.values() for name in names}
+
+    def test_bad_robot_feedback_does_not_escape_the_control_loop(self):
+        for response in (None, {"info": [1]}):
+            self.nodes.rpc.get_action.return_value = response
+            self.assertEqual(self.nodes.teleop_guard(), "robot_not_in_motion")
+        self.nodes._joint_cache_lock = threading.Lock()
+        for value in (None, 10**500, []):
+            self.nodes._arm_received_at = time.monotonic_ns()
+            self.nodes._joint_cache = {"arm_state": {"name": list(self.command),
+                                                    "position": [value] * len(self.command)}}
+            with self.assertRaisesRegex(ValueError, "invalid_arm_feedback"):
+                self.nodes.teleop_joint_feedback()
 
     def test_own_observer_cannot_satisfy_robot_subscription(self):
         self.assertIsNone(self.nodes.teleop_guard())
@@ -986,6 +1227,7 @@ class A3KinematicsTest(unittest.TestCase):
         worker = ArmIKProcess(path, ARM_JOINTS, limits)
         self.addCleanup(worker.close)
         worker.start()
+        self.assertEqual(worker._socket.gettimeout(), .3)
         feedback, targets = {}, {}
         for side, chain in model.chains.items():
             roll = 0.3 if side == "left" else -0.3
@@ -1004,6 +1246,8 @@ class A3KinematicsTest(unittest.TestCase):
             worker.solve(2, 4, targets, feedback)
         with self.assertRaisesRegex(RuntimeError, "ik_worker_unavailable"):
             worker.solve(2, 5, targets, feedback)
+        worker.restart()
+        self.assertEqual(worker.solve(3, 1, targets, feedback), result)
 
     def test_urdf_solves_position_and_orientation_for_both_arms(self):
         import numpy as np

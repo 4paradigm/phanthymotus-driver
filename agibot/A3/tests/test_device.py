@@ -156,13 +156,11 @@ class FakeExecutor:
     def spin(self):
         pass
 
-    def spin_once(self, timeout_sec=None):
-        raise SystemExit  # ends a spin thread quietly; callers fall back to inline
-
 
 class FakeROS2:
     def __init__(self):
-        self.ctx_robot = object()
+        # The default executor is inactive. SpinningExecutor supplies a live context.
+        self.ctx_robot = types.SimpleNamespace(ok=lambda: False)
         self.ctx_core = object()
         self.executor_robot = FakeExecutor(context=self.ctx_robot)
         self.executor_core = FakeExecutor(context=self.ctx_core)
@@ -701,6 +699,10 @@ class ToolInventoryTests(unittest.TestCase):
             robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
             self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
             self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
+            # Camera subscription teardown must not interrupt joint feedback.
+            arm_topic = "/motion/control/arm_joint_state"
+            self.assertNotIn(arm_topic, media_topics)
+            self.assertIs(nodes.robot.callback_groups[arm_topic], nodes._joint_callback_group)
 
             destroyed_on = []
             destroy = nodes.media_robot.destroy_subscription
@@ -2476,6 +2478,63 @@ class RpcDispatchTests(unittest.TestCase):
         arm = find_plugin(self.plugins, "arm_control")
         with self.assertRaises(ValueError):
             arm.dispatch("send", {"left": [9.9] + [0.0] * 6})
+
+    def test_nonfinite_arm_commands_never_reach_publisher(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        positions = dict.fromkeys(device.ARM_JOINTS["left"] + device.ARM_JOINTS["right"], 0.)
+        for value in (math.nan, math.inf, -math.inf):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    arm.dispatch("send", {"left": [value] + [0.] * 6, "duration_ms": 0})
+                self.nodes._teleop_emergency = (time.monotonic_ns(), False)
+                positions["left_shoulder_pitch_joint"] = value
+                with self.assertRaises(ValueError):
+                    self.nodes.publish_teleop_arms(positions)
+        self.assertEqual(self.nodes.arm_command_pub.published, [])
+
+    def test_teleop_estop_blocks_confirmation_until_release_and_new_baseline(self):
+        from teleop_motion import ArmFollower
+
+        self._set_mc_state("MOTION")
+        local = types.SimpleNamespace(node_name="driver", node_namespace="/")
+        remote = types.SimpleNamespace(node_name="motion_control", node_namespace="/")
+        self.nodes.robot = Mock()
+        self.nodes.robot.get_name.return_value = local.node_name
+        self.nodes.robot.get_namespace.return_value = local.node_namespace
+        self.nodes.robot.get_publishers_info_by_topic.return_value = [local]
+        self.nodes.robot.get_subscriptions_info_by_topic.return_value = [local, remote]
+        self.nodes.arm_command_pub.matched_subscribers = 2
+        now = 1_000_000_000
+        follower = ArmFollower(None, device.ARM_JOINTS, self.nodes, clock=lambda: now)
+
+        def observe(pressed):
+            nonlocal now
+            now += 50_000_000
+            with patch.object(device.time, "monotonic_ns", return_value=now):
+                follower.update_guard()
+                frame = {"connection_epoch": 1, "space_epoch": 1, "sequence": now // 50_000_000,
+                         "received_monotonic_ns": now, "head_reference": {"tracked": True}}
+                for side, key in (("left", "x"), ("right", "a")):
+                    frame[side] = {"tracked": True, "grip": 0., "controls": {"buttons": {
+                        key: {"available": True, "pressed": pressed}}}}
+                follower.observe(frame)
+                return follower.status()["reason"]
+
+        for active in (True, False):
+            with self.subTest(active=active):
+                age = 0 if active else device.TELEOP_ESTOP_FEEDBACK_MAX_NS
+                for _ in range(22):
+                    self.nodes._teleop_emergency = (now - age, active)
+                    reason = observe(True)
+                self.assertEqual(reason, "emergency_stop_active" if active else "estop_feedback_stale")
+                self.nodes._teleop_emergency = (now, False)
+                self.assertEqual(observe(True), "release_controls_after_interlock")
+                self.assertEqual(observe(False), "waiting_baseline_confirmation")
+                for _ in range(21):
+                    self.nodes._teleop_emergency = (now, False)
+                    reason = observe(True)
+                self.assertEqual(reason, "release_confirmation_buttons")
+        self.assertEqual(self.nodes.arm_command_pub.published, [])
 
     def test_head_control_publishes_and_clamps(self):
         head = find_plugin(self.plugins, "head_control")
@@ -4371,11 +4430,11 @@ class RobotSubnetIpTests(unittest.TestCase):
     def test_occupied_driver_port_rejects_start_before_dds_or_registration(self):
         import socket
 
-        with socket.socket() as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-            listener.listen(1)
+        # macOS can allow a wildcard bind alongside a loopback listener.
+        # Reserve the same wildcard address as the driver without listening.
+        with socket.socket() as reserved:
+            reserved.bind(("", 0))
+            port = reserved.getsockname()[1]
             with patch("common.vendor_runtime.load_config", return_value={"mcp_port": port}), \
                     patch.object(main, "_select_profile") as setup, \
                     patch("common.vendor_runtime.run_driver") as run:

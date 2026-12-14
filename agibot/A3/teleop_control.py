@@ -29,6 +29,7 @@ PICO_READY_REASONS = {
     "release_confirmation_buttons": "release_buttons_then_regrip",
     "grip_to_start": "regrip_required",
 }
+ESTOP_REASONS = {"stale": "estop_feedback_stale", "active": "emergency_stop_active"}
 
 
 class _AdmittedReplay(str):
@@ -41,6 +42,7 @@ class _InputSession:
 
     def __init__(self, clock_id):
         self.clock_id = clock_id
+        self.opened_at = None
         self.source = None
         self.epoch = None
         self.sequence = -1
@@ -71,7 +73,8 @@ class _InputSession:
             # 新连接可以从较小的跟踪空间编号重新开始。
             if epoch < self.epoch:
                 raise ValueError("input_epoch_outdated")
-            if (epoch == self.epoch and sequence <= self.sequence) or received_at < self.received_at:
+            if (epoch == self.epoch and (sequence <= self.sequence or sampled_at <= self.sampled_at)
+                    or received_at < self.received_at):
                 raise ValueError("input_out_of_order")
         self.delivery_ms = round((now_ns - received_at) / 1e6, 3)
         self.gap_ms = self.sample_gap_ms = self.delay_change_ms = None
@@ -80,12 +83,9 @@ class _InputSession:
             gap = received_at - self.received_at
             sample_gap = sampled_at - self.sampled_at
             self.gap_ms = round(gap / 1e6, 3)
-            if sample_gap > 0:
-                self.sample_gap_ms = round(sample_gap / 1e6, 3)
-                self.delay_change_ms = round((gap - sample_gap) / 1e6, 3)
-                self.peak_delay_increase_ms = max(self.peak_delay_increase_ms, self.delay_change_ms)
-            else:
-                self._rate_window.clear()
+            self.sample_gap_ms = round(sample_gap / 1e6, 3)
+            self.delay_change_ms = round((gap - sample_gap) / 1e6, 3)
+            self.peak_delay_increase_ms = max(self.peak_delay_increase_ms, self.delay_change_ms)
             # 设备端也会合并待发姿态，跳号不能直接解释成网络丢包。
             self.skipped_sequences += sequence - self.sequence - 1
             if now_ns - self.received_at > INPUT_AGE_NS:
@@ -190,7 +190,12 @@ class TeleopControlPlugin:
 
     def stop(self, *, generation=None, recording_name=None):
         with self._lifecycle_lock:
-            if generation is not None and self._generation != generation:
+            changed = generation is not None and self._generation != generation
+            if recording_name is not None and not changed and self._motion is not None:
+                # 示教卡与画布共享同一会话，画布可能已另开一段录制。
+                current = self._motion.status().get("recording")
+                changed = current is None or current["filename"] != recording_name
+            if changed:
                 if recording_name is None:
                     raise ValueError("teaching_session_changed")
                 motion = None
@@ -213,19 +218,25 @@ class TeleopControlPlugin:
             self._thread = None
             subscription, self._subscription = self._subscription, None
             if subscription is not None:
-                self._core.destroy_subscription(subscription)
+                try:
+                    self._core.destroy_subscription(subscription)
+                except Exception:
+                    # 旧回调会按会话身份被丢弃，清理失败不能跳过录制保存。
+                    LOGGER.exception("遥操停止后未能清理输入订阅")
             try:
                 self._publish(self._status())
                 if session is not None and session.source is not None:
                     self._publish_pico(self._pico_feedback(session, {"state": "idle", "reason": "stopped",
                                                                   "motion": {"active": False}}))
-            except (RuntimeError, ValueError):
+            except Exception:
                 LOGGER.exception("遥操已停止，但无法发布停止状态")
         return motion
 
     def _save_recording(self, motion, *, recording_name=None):
         with self._record_lock:
             capture = motion.take_recording() if motion is not None else None
+            if capture is None and not self._pending_recordings and recording_name is None:
+                return None
             if capture is not None:
                 if len(capture.frames) < 2:
                     self._last_recording = {**capture.status(), "complete": False,
@@ -258,6 +269,10 @@ class TeleopControlPlugin:
                 raise ValueError("save_previous_recording_first")
             if self._session is None or self._motion is None or self._motion_fault:
                 raise ValueError("start_teleop_before_recording")
+            if self._estop_status is not None:
+                reason = ESTOP_REASONS.get(self._estop_status()["state"])
+                if reason:
+                    raise ValueError(reason)
             return {"recording": self._motion.record_start()}
 
     def dispatch(self, action, args):
@@ -324,7 +339,8 @@ class TeleopControlPlugin:
             action_id = f"a3_replay_{uuid4().hex}"
             self._completion_gate.open(action_id)
             with self._state_lock:
-                self._last_action = {"action_id": action_id, "status": "running", "filename": filename}
+                self._last_action = {"action_id": action_id, "status": "running", "filename": filename,
+                                     "generation": self._generation}
             try:
                 Thread(target=self._finish_replay, args=(action_id, motion, filename),
                        name="a3-replay-completion", daemon=True).start()
@@ -384,6 +400,8 @@ class TeleopControlPlugin:
             motion.start()
             with self._state_lock:
                 self._closed.clear()
+                if session is not None:
+                    session.opened_at = self._clock_ns()
                 self._session, self._motion = session, motion
                 self._subscription = subscription
                 self._motion_fault = self._input_error = None
@@ -412,6 +430,9 @@ class TeleopControlPlugin:
             if self._session is not session or self._motion is None or self._motion_fault:
                 return
             if error is None:
+                # 创建订阅后还要启动 IK 进程。期间排队的帧不能绑定本轮设备或累计确认时间。
+                if frame["received_monotonic_ns"] < session.opened_at:
+                    return
                 try:
                     session.admit(frame, self._clock_ns())
                 except ValueError as exc:
@@ -479,7 +500,9 @@ class TeleopControlPlugin:
         estop = status.get("estop_feedback", {}).get("state")
         if status["state"] == "error" or estop in ("stale", "active"):
             state = "fault"
-            reason = {"stale": "estop_feedback_stale", "active": "emergency_stop_active"}.get(estop, reason)
+            reason = ESTOP_REASONS.get(estop, reason)
+        elif status["motion"].get("robot_interlock"):
+            state, reason = "hold", status["motion"]["robot_interlock"]
         elif not available:
             state = "hold"
         elif active:
@@ -513,7 +536,7 @@ class TeleopControlPlugin:
                 self._publish(status)
                 if feedback is not None:
                     self._publish_pico(feedback)
-            except (RuntimeError, ValueError):
+            except Exception:
                 LOGGER.exception("遥操状态发布失败，停止控制")
                 with self._state_lock:
                     motion = self._motion

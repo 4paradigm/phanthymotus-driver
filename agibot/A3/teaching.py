@@ -4,7 +4,7 @@ import math
 import secrets
 import time
 
-from teleop_control import REPLAY_COMPLETION_TIMEOUT_S
+from teleop_control import ESTOP_REASONS, REPLAY_COMPLETION_TIMEOUT_S
 from unitree.g1.skill_workbench import TeachingPlugin
 
 
@@ -39,11 +39,14 @@ class A3TeachingAdapter:
         motion = status["motion"]
         capture = motion.get("recording", {})
         replay = motion.get("replay", {}).get("active", False)
-        blocked = motion.get("robot_interlock")
+        estop = ESTOP_REASONS.get(status.get("estop_feedback", {}).get("state"))
+        blocked = estop or motion.get("robot_interlock")
         waiting_target = status["reason"] in ("holding_last_command", "waiting_fresh_target")
         mapped = running and not blocked and not waiting_target and (status["reason"] in {
             "grip_to_start", "release_confirmation_buttons", "following"} or motion["active"])
-        if blocked:
+        if estop:
+            hint = "急停反馈已过期，请检查反馈。" if estop == "estop_feedback_stale" else "急停已触发，请松开双握把。"
+        elif blocked:
             hint = motion.get("interlock_hint") or f"双臂控制未就绪（{blocked}），请松开双握把。"
         elif not running:
             hint = "请在画布启动 A3 遥操。"
@@ -51,6 +54,10 @@ class A3TeachingAdapter:
             hint = "手柄数据未更新，请检查 PICO 连接和跟踪状态。"
         elif status["reason"] in ("release_controls_after_interlock", "release_controls_after_input_loss"):
             hint = "请先松开 X、A 和双握把，等待重新确认基准。"
+        elif status["reason"] == "command_deadline_missed":
+            hint = "发令间隔过长，已暂停。请松开双握把，按头显提示重新接通。"
+        elif waiting_target and motion["active"]:
+            hint = "正在保持当前姿态，等待新的双臂目标。"
         elif waiting_target:
             hint = "正在等待新的双臂目标，请松开双握把，检查输入和求解耗时。"
         elif not mapped:
@@ -58,8 +65,8 @@ class A3TeachingAdapter:
         else:
             hint = "按住双握把示范，松开握把暂停。"
         return {
-            "state": "teleop" if running else status["state"], "reason": status["reason"],
-            "busy": running or replay, "can_prepare": not (capture or replay),
+            "state": "teleop" if running else status["state"], "reason": estop or status["reason"],
+            "busy": running or replay, "can_prepare": not (capture or replay or estop),
             "session_id": str(generation) if running else None,
             "input_fresh": fresh, "mapped": mapped,
             "can_record": mapped and fresh and not capture,
@@ -150,15 +157,22 @@ class A3TeachingAdapter:
 
     def wait(self, action_id):
         deadline = time.monotonic() + self.completion_timeout
-        while time.monotonic() < deadline:
+        while True:
             _, generation, _, _, action = self.control.teaching_status()
-            if not action or action["action_id"] != action_id:
-                return {"action_id": action_id, "status": "cancelled", "result": {"reason": "action_replaced"}}
-            if action["status"] != "running":
+            if action and action["action_id"] == action_id and action["status"] != "running":
                 return action
+            if not action or action["action_id"] != action_id or action["generation"] != generation:
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    self.control.stop(generation=generation)
+                except ValueError as exc:
+                    if str(exc) != "teaching_session_changed":
+                        raise
+                    break
+                return {"action_id": action_id, "status": "error", "result": {"reason": "completion_timeout"}}
             time.sleep(0.05)
-        self.control.stop(generation=generation)
-        return {"action_id": action_id, "status": "error", "result": {"reason": "completion_timeout"}}
+        return {"action_id": action_id, "status": "cancelled", "result": {"reason": "action_replaced"}}
 
 
 def teaching_plugin(control, store, guard, feedback):
