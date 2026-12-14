@@ -430,7 +430,8 @@ class HeadServoPlugin:
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
             self._sink = ControlSink(
                 self._parsed_descriptor, self._apply,
-                on_watchdog=self._hold, on_abort=self._hold)
+                on_watchdog=self._hold, on_abort=self._hold,
+                require_observation=True)
             self._sink.rebase([0.0] * 6)
             self._input_topic = topic
             self._running = True

@@ -911,3 +911,25 @@ def test_command_ttl_expiry_triggers_feedback_anchored_hold_before_watchdog(monk
     plugin._tick()
     assert len(published) == 2
     plugin.stop()
+
+
+def test_head_servo_rejects_command_missing_obs_stamp_ms(monkeypatch):
+    pub, published = _install_fake_bodyctrl(monkeypatch)
+    now = [600.0]
+    monkeypatch.setattr(HS.time, "monotonic", lambda: now[0])
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub = pub
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin._on_head_status(_status_msg(roll=0.0, pitch=0.0, yaw=0.0))
+    plugin._on_power_status(_power_msg())
+
+    msg = _twist_msg(0.0, 0.2, seq=1)
+    msg.pop("obs_stamp_ms", None)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(msg)))
+    assert len(published) == 0
+    assert plugin._counts["accepted"] == 0
+    assert plugin._counts["rejected"] == 1
+    plugin.stop()
