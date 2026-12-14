@@ -27,6 +27,7 @@ class KuavoTeleopPlugin:
         self._lock = threading.RLock()
         self._generation = 0
         self._executor = None
+        self._player = None
         self._live_error = None
         if self.mode not in ("preview", "live"):
             self._live_error = "teleop_mode_must_be_preview_or_live"
@@ -45,31 +46,51 @@ class KuavoTeleopPlugin:
             except (ValueError, RuntimeError, ImportError) as exc:
                 self._live_error = f"{type(exc).__name__}: {exc}"
                 LOGGER.error("teleop live output disabled: %s", self._live_error)
+        if bundle is not None and getattr(bundle, "teleop_recorder", None) is None:
+            from .teach import Recorder
+            try:
+                bundle.teleop_recorder = Recorder(
+                    (plugin_cfg.get("live") or {}).get("recording_dir") or None)
+            except (OSError, ValueError) as exc:
+                LOGGER.error("teleop recorder unavailable: %s", exc)
 
     def get_tool(self):
+        """Card face mirrors the G1 teleop_control card: same actions and params."""
         description = (
-            "乐聚Kuavo 5-W双臂与头部遥操。连接PICO teleop_device；启动后松开双握把，长按X+A一秒"
-            "建立模型基准，松键后双握预览，松握暂停，长按Y+B清除基准。"
-            + ("当前 mode=live，实测标定后双握可输出双臂与头部。机器人须已处于 BaseArm 模式并使能；本卡不自动使能。" if self._executor is not None
-               else "当前 mode=preview，只计算模型，不驱动机器人；模型姿态不是实测反馈。"))
+            "库瓦索 5-W 双臂与头部遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
+            "启动项目后双臂自然下垂，双握接通即可跟随，松任一握把暂停；需要重建映射时松手握持 X+A 一秒。"
+            "支持轨迹录制与回放：play 只需文件名，调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
+            "本卡启动项目时自动恢复控制；松握只停止下发指令，不代表机器人已物理停止。")
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": description,
+                "configSchema": {"type": "object", "additionalProperties": False,
+                                 "properties": {"usage_guide": {
+                                     "type": "string", "title": "使用说明（固定，无需配置）",
+                                     "enum": ["无需配置"], "default": "无需配置",
+                                     "scope": "instance"}}},
                 "inputSchema": {"type": "object", "required": ["action"],
                                 "properties": {"action": {"type": "string",
-                                                          "enum": ["info", "start", "stop", "prepare"]},
-                                               "input_topic": {"type": "string"}},
-                                "x-resource": ["arm_l", "arm_r", "head"],
-                                "x-is-dangerous": self._executor is not None,
+                                                          "enum": ["info", "config", "start", "stop",
+                                                                   "record_start", "record_stop", "recordings",
+                                                                   "inspect", "start_difference", "play",
+                                                                   "action_status"]},
+                                               "input_topic": {"type": "string"},
+                                               "filename": {"type": "string"},
+                                               "action_id": {"type": "string"}},
+                                "x-completion": {"actions": ["play"], "timeout": 620},
+                                "x-resource": ["arm_l", "arm_r"],
+                                "x-is-dangerous": True,
                                 "x-hooks": {"on_interrupt_motion": {"action": "stop"},
                                             "on_interrupt_all": {"action": "stop"}},
                                 "x-action-params": {
-                                    "info": {"params": []},
-                                    "start": {"params": ["input_topic"]},
-                                    "stop": {"params": []},
-                                    "prepare": {"params": [],
-                                                "description": "mode=live 时显式恢复 BaseArm 控制；只发布实测姿态，不动手臂"},
-                                    "calibrate": {"params": [],
-                                                  "description": "松开双握把，读取当前机器人与PICO姿态作为基准，不点动电机"}}},
+                                    "info": {"params": []}, "config": {"params": []},
+                                    "start": {"params": ["input_topic"]}, "stop": {"params": []},
+                                    "record_start": {"params": []}, "record_stop": {"params": []},
+                                    "recordings": {"params": []},
+                                    "inspect": {"params": ["filename"]},
+                                    "start_difference": {"params": ["filename"]},
+                                    "play": {"params": ["filename"]},
+                                    "action_status": {"params": ["action_id"]}}},
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT}],
                 "topic_out": [{"port_id": "state", "topic": STATE_TOPIC, "format": FEEDBACK_FORMAT}]}
 
@@ -81,7 +102,11 @@ class KuavoTeleopPlugin:
             self._generation += 1
             self.session.stop()
             executor, bus = self._executor, self._bus
+        if self._player is not None:
+            self._player.stop()
         if executor is not None:
+            if executor.recorder.status()["recording"]:
+                executor.recorder.stop()
             executor.close()
             self.session.set_execution(executor.status())
         if bus is not None:
@@ -107,6 +132,67 @@ class KuavoTeleopPlugin:
                 if self._bus is bus:
                     self._bus = None
 
+
+    # -- teaching helpers (same files as the teaching card) --------------
+    def _recorder(self):
+        shared = getattr(self._bundle, "teleop_recorder", None) if self._bundle is not None else None
+        if shared is not None:
+            return shared
+        if self._executor is not None:
+            return self._executor.recorder
+        raise ValueError(self._live_error or "recording_requires_the_robot_bundle")
+
+    def _recording_dir(self):
+        return self._recorder().directory
+
+    def _inspect(self, name):
+        from .teach import read_recording
+        if not name:
+            raise ValueError("inspect_requires_filename")
+        if not str(name).endswith(".jsonl"):
+            name = str(name) + ".jsonl"
+        header, frames = read_recording(self._recording_dir() / name)
+        arms = [f["arms"] for f in frames]
+        return {"file": name, "frames": len(frames),
+                "seconds": round(frames[-1]["t_ns"] / 1e9, 3),
+                "created_unix": header.get("created_unix"),
+                "range_rad": [round(max(a[i] for a in arms) - min(a[i] for a in arms), 3)
+                              for i in range(14)]}
+
+    def _difference(self, name):
+        from .teach import read_recording
+        if not name:
+            raise ValueError("start_difference_requires_filename")
+        if not str(name).endswith(".jsonl"):
+            name = str(name) + ".jsonl"
+        _, frames = read_recording(self._recording_dir() / name)
+        measured = list(self._bundle.sensors.joint_positions()[0][4:18])
+        first = frames[0]["arms"]
+        delta = [round(m - f, 3) for m, f in zip(measured, first)]
+        return {"file": name, "start_difference_rad": delta,
+                "max_abs_rad": round(max(abs(v) for v in delta), 3)}
+
+    def _play(self, name, speed=None):
+        from .teach import Player, latest_recording
+        if self._bundle is None:
+            raise ValueError("playback_requires_the_robot_bundle")
+        if self.session.engaged:
+            raise ValueError("stop_teleop_grips_before_playback")
+        if self._executor is not None and self._executor.recorder.status()["recording"]:
+            raise ValueError("stop_recording_before_playback")
+        if not name:
+            name = latest_recording()
+            if not name:
+                raise ValueError("no_recordings: record_start then record_stop first")
+        if not str(name).endswith(".jsonl"):
+            name = str(name) + ".jsonl"
+        if self._executor is not None:
+            self._executor.prepare()
+        if self._player is None:
+            from .teach import Player as _Player
+            self._player = _Player(self._bundle, self._recording_dir())
+        return self._player.play(name, speed=speed or 1.)
+
     def _status(self):
         bus = self._bus
         result = {"transport": bus.status() if bus is not None else {"state": "stopped"}}
@@ -119,31 +205,46 @@ class KuavoTeleopPlugin:
     def dispatch(self, action, args):
         try:
             args = args or {}
-            if action == "info":
+            if action in ("info", "config"):
                 result = self.session.info()
                 result["mode"] = "live" if self._executor is not None else "preview"
-                result["actuation_enabled"] = bool(self._executor and self._executor.status()["streaming"])
+                result["actuation_enabled"] = bool(self._executor and
+                                                   self._executor.status()["streaming"])
                 result.update(self._status())
+                if action == "config":
+                    result["usage_guide"] = "无需配置"
                 return result
             if action == "stop":
                 self.stop()
                 return self.dispatch("info", {})
+            if action == "record_start":
+                return self._recorder().start({"source": "teleop_control"})
+            if action == "record_stop":
+                return self._recorder().stop()
+            if action == "recordings":
+                from .teach import list_recordings
+                return {"recordings": list_recordings()}
+            if action == "inspect":
+                return self._inspect(args.get("filename") or args.get("file"))
+            if action == "start_difference":
+                return self._difference(args.get("filename") or args.get("file"))
+            if action == "play":
+                return self._play(args.get("filename") or args.get("file"),
+                                  args.get("speed"))
+            if action == "action_status":
+                player = self._player
+                return player.status() if player is not None else {"state": "idle"}
             if action == "prepare":
-                if self._executor is None:
-                    raise ValueError(self._live_error or "prepare_requires_mode_live")
                 result = self._executor.prepare()
-                # prepare drops the executor baseline; drop the session anchor with
-                # it, so the next double grip captures both again instead of
-                # faulting on a missing baseline.
                 self.session.reset_mapping()
                 return result
             if action == "calibrate":
-                if 'joint' in args or 'delta_rad' in args:
-                    raise ValueError('calibrate_is_read_only_baseline_capture_remove_joint_and_delta_rad')
+                if "joint" in args or "delta_rad" in args:
+                    raise ValueError("calibrate_is_read_only_baseline_capture")
                 if self._live_error:
                     raise ValueError(self._live_error)
                 self.session.calibrate()
-                return self.dispatch('info', {})
+                return self.dispatch("info", {})
             if action != "start":
                 return None
             if self._live_error and self._executor is None:
@@ -182,6 +283,14 @@ class KuavoTeleopPlugin:
             with self._lock:
                 if generation != self._generation:
                     raise ValueError("teleop_start_cancelled")
+            if self._executor is not None:
+                # G1 semantics: starting the project also resumes control, so the
+                # card face needs no separate prepare action.
+                try:
+                    self._executor.prepare()
+                    self.session.reset_mapping()
+                except (ValueError, RuntimeError) as exc:
+                    LOGGER.warning("teleop prepare on start failed: %s", exc)
             return self.dispatch("info", {})
         except (ValueError, RuntimeError) as exc:
             return {"state": "error", "error": str(exc), "mode": self.mode,

@@ -595,6 +595,33 @@ class TeachingCardTest(unittest.TestCase):
         bundle = FakeBundle([0.] * 20)
         return KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle), bundle
 
+    def test_teleop_card_records_inspects_and_replays(self):
+        import tempfile
+        from kuavo_teleop import KuavoTeleopPlugin
+        from kuavo_teleop.teach import Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = FakeBundle([0.] * 20)
+            bundle.teleop_recorder = Recorder(folder)
+            plugin = KuavoTeleopPlugin({"live": {"recording_dir": folder}}, "test", None,
+                                       bundle=bundle)
+            self.assertTrue(plugin.dispatch("record_start", {})["recording"])
+            plugin._recorder().append([0.05] * 14, [0.0, 0.0])
+            plugin._recorder().append([0.10] * 14, [0.0, 0.0])
+            summary = plugin.dispatch("record_stop", {})
+            name = summary["file"]
+            info = plugin.dispatch("inspect", {"filename": name})
+            self.assertEqual(info["frames"], 2)
+            diff = plugin.dispatch("start_difference", {"filename": name})
+            self.assertIn("start_difference_rad", diff)
+            played = plugin.dispatch("play", {"filename": name, "speed": 2.})
+            self.assertEqual(played["state"], "playing")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not bundle.ros1.published:
+                time.sleep(.02)
+            self.assertTrue(bundle.ros1.published)
+            plugin.stop()
+            self.assertEqual(plugin.dispatch("action_status", {})["state"], "idle")
+
     def test_record_then_play_from_the_teaching_card(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
@@ -703,18 +730,23 @@ class PluginTest(unittest.TestCase):
 
     def test_live_without_bundle_reports_an_error_instead_of_raising(self):
         plugin = KuavoTeleopPlugin({"mode": "live"}, "test", None)
-        self.assertFalse(plugin.get_tool()["inputSchema"]["x-is-dangerous"])
+        self.assertTrue(plugin.get_tool()["inputSchema"]["x-is-dangerous"])
         result = plugin.dispatch("start", {"input_topic": "/teleop/command"})
         self.assertEqual(result["state"], "error")
         self.assertIn("live_output_requires_the_robot_bundle", result["error"])
         self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
         self.assertEqual(plugin.dispatch("calibrate", {"joint": 0})["state"], "error")
 
-    def test_calibrate_is_not_offered_on_the_card(self):
+    def test_the_card_face_matches_the_g1_teleop_control_card(self):
         plugin = KuavoTeleopPlugin({}, "test", None)
-        enum = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
-        self.assertNotIn("calibrate", enum)
-        self.assertIn("prepare", enum)
+        tool = plugin.get_tool()
+        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"],
+                         ["info", "config", "start", "stop", "record_start", "record_stop",
+                          "recordings", "inspect", "start_difference", "play", "action_status"])
+        self.assertIn("filename", tool["inputSchema"]["properties"])
+        self.assertIn("usage_guide", tool["configSchema"]["properties"])
+        self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["play"], "timeout": 620})
+        self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
 
     def test_unknown_mode_is_reported_not_raised(self):
         plugin = KuavoTeleopPlugin({"mode": "turbo"}, "test", None)
@@ -730,7 +762,7 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(tool["topic_in"][0]["format"], "data/teleop-cmd")
         self.assertIn("info", tool["inputSchema"]["properties"]["action"]["enum"])
         self.assertFalse(plugin.session.running)
-        self.assertNotIn("configSchema", tool)
+        self.assertIn("usage_guide", tool["configSchema"]["properties"])
         self.assertEqual(plugin.dispatch("info", {})["mode"], "preview")
         plugin.stop()
         plugin.stop()
