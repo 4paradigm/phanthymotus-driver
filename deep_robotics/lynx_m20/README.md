@@ -43,11 +43,20 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程负责 Core Domain 42，仅绑定 127.0.0.1；父进程不创建 Core DDS context。缺失/非法 profile 或路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
 - 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
-- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。传感器遥测采用有界最新值队列，运动事件和 AudioChunk 按入队顺序传输，队满时拒绝新消息并记录丢弃。
+
 - 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
+### M20 Pro 云台音频
+
+在完整 Pro 配置中选择 `audio.backend: hikvision`，启用所需 Card，并通过服务片段只读挂载设备凭据、设备证书和完整 Driver 配置。取得云台音频独占许可后配置 `audio.hikvision.exclusive: true`。音频 Card 的配置默认禁用。
+
+- 麦克风显式 start 后发布到 `/<namespace>/lynx_m20/microphone`。设备侧使用20 ms帧，Core侧合为40 ms、1280字节的16 kHz单声道S16_LE包，满足ASR最少1024字节的要求。stop停止该方向并清除尚未成包的数据，Bridge里此前的数据也会失效。`info`单列发布包数和丢弃的半包帧数。
+- 共享会话在最后一个方向停用后关闭，并校验原配置恢复。链路中断时做有限重连。
+- `info` 提供分方向帧数、队列丢弃、短时重连和设备清理状态。驱动统计可以确认交给传输层的帧数，现场听测确认物理播放。
 
 ## 验证状态
 

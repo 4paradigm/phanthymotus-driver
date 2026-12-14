@@ -4,6 +4,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import signal
+import time
 import threading
 import time
 from pathlib import Path
@@ -55,12 +56,21 @@ class CoreBridge:
         depth = int(depth)
         if depth < 1 or any(lane[1] == str(topic) for lane in self._lanes):
             raise ValueError("Invalid queue depth or duplicate Core topic")
+        audio = msg_type.__name__ == "AudioChunk" and msg_type.__module__.split(".", 1)[0] == "audio_msgs"
+        generation = SimpleNamespace(epoch=self._context.Value("q", 0),
+                                     dropped=self._context.Value("L", 0),
+                                     max_wait_ms=self._context.Value("L", 0)) if audio else None
+        if audio and latest_only is True:
+            raise ValueError("audio requires an ordered queue")
         if latest_only is None:
-            latest_only = not str(topic).endswith("/motion_events")
+            latest_only = not audio and not str(topic).endswith("/motion_events")
         pending = self._context.Queue(maxsize=1 if latest_only else depth)
         package = msg_type.__module__.split(".", 1)[0]
         drained = self._context.Event() if drainable else None
-        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, drained))
+        if generation is not None:
+            generation.drained = drained
+        control = generation if generation is not None else drained
+        self._lanes.append((pending, str(topic), f"{package}/msg/{msg_type.__name__}", depth, control))
         fence_pending = False
         dropped = 0
         lock = threading.Lock()
@@ -74,6 +84,11 @@ class CoreBridge:
             encoded = serialize_message(message)
             with lock:
                 try:
+                    if generation is not None:
+                        with generation.epoch.get_lock():
+                            if generation.epoch.value % 2 == 0:
+                                return
+                            encoded = (generation.epoch.value, time.monotonic(), encoded)
                     accepted = enqueue_sample(pending, encoded, latest_only=latest_only)
                 except ValueError:
                     if self._stop.is_set():
@@ -81,6 +96,9 @@ class CoreBridge:
                     raise
                 if not accepted:
                     dropped += 1
+                    if generation is not None:
+                        with generation.dropped.get_lock():
+                            generation.dropped.value += 1
                     if dropped == 1 or dropped % 100 == 0:
                         print(f"[dds-bridge] dropped samples topic={topic!r} count={dropped}", flush=True)
 
@@ -102,7 +120,20 @@ class CoreBridge:
                     raise TimeoutError("Core DDS queue drain timed out")
                 fence_pending = False
 
-        return SimpleNamespace(publish=publish, fence=fence) if drainable else SimpleNamespace(publish=publish)
+        if generation is None:
+            return SimpleNamespace(publish=publish, fence=fence) if drainable else SimpleNamespace(publish=publish)
+
+        def set_active(active):
+            with generation.epoch.get_lock():
+                if bool(generation.epoch.value % 2) != active:
+                    generation.epoch.value += 1
+
+        result = SimpleNamespace(publish=publish, set_active=set_active,
+                                 dropped=lambda: generation.dropped.value,
+                                 max_wait_ms=lambda: generation.max_wait_ms.value)
+        if drainable:
+            result.fence = fence
+        return result
 
     def start(self):
         if self._worker is not None or self._stop.is_set():
@@ -175,21 +206,33 @@ def _publish_core(profile, domain, lanes, stop, ready):
     node = Node("lynx_m20_driver_core")
     try:
         publishers = []
-        for pending, topic, type_name, depth, drained in lanes:
+        for pending, topic, type_name, depth, control in lanes:
+            generation = control if isinstance(control, SimpleNamespace) else None
+            drained = generation.drained if generation is not None else control
             msg_type = get_message(type_name)
             # Preserve the existing integer-depth (reliable) publisher QoS.
-            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), drained))
+            publishers.append((pending, msg_type, node.create_publisher(msg_type, topic, depth), drained, generation))
         ready.set()
         while not stop.is_set():
-            for pending, msg_type, publisher, drained in publishers:
+            for pending, msg_type, publisher, drained, generation in publishers:
                 try:
                     data = pending.get_nowait()
                 except Empty:
                     continue
                 if data is None and drained is not None:
                     drained.set()
-                else:
+                elif generation is None:
                     publisher.publish(deserialize_message(data, msg_type))
+                else:
+                    token, queued_at, encoded = data
+                    with generation.epoch.get_lock():
+                        age_ms = round((time.monotonic() - queued_at) * 1000)
+                        if generation.epoch.value == token and age_ms <= 200:
+                            generation.max_wait_ms.value = max(generation.max_wait_ms.value, age_ms)
+                            publisher.publish(deserialize_message(encoded, msg_type))
+                        else:
+                            with generation.dropped.get_lock():
+                                generation.dropped.value += 1
             stop.wait(0.005)
     finally:
         try:

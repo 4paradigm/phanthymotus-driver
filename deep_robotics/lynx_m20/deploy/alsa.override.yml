@@ -1,0 +1,7 @@
+# Only for approved devices that actually have a host ALSA sound card.
+services:
+  deep-robotics-lynx-m20:
+    devices:
+      - /dev/snd:/dev/snd
+    environment:
+      M20_ALSA_PASSTHROUGH: "true"
