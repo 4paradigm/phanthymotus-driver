@@ -35,5 +35,8 @@ cards:
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
   - { name: motion,                type: actuator }
+  - { name: heading_hold_enable,   type: actuator }
+  - { name: heading_hold_state,    type: sensor }
+  - { name: heading_hold_disable,  type: actuator }
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
