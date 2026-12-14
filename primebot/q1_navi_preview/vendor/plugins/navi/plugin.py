@@ -46,6 +46,11 @@ from . import policy as policy_mod
 
 log = logging.getLogger(__name__)
 
+
+def _log_field(value):
+    return str(value)[:200].encode("unicode_escape").decode("ascii")[:200]
+
+
 DEFAULT_TOPIC = "/actucore/navi/cmd"
 CONTROL_MODE = "twist"
 ACTION_DIM = 6
@@ -582,7 +587,7 @@ class NaviPlugin:
             interface = args.get("odom_interface")
         self._adopt_odom_interface(interface, bound_topic=binding.get("odom"))
         log.info("navi started: topic=%s %.1f Hz ttl=%d ms inputs=%s",
-                 self._topic, rate, self._ttl_ms, binding)
+                 _log_field(self._topic), rate, self._ttl_ms, _log_field(binding))
         return {"state": "running", "topic": self._topic, "rate_hz": rate,
                 "ttl_ms": self._ttl_ms, "inputs": binding,
                 "degraded": self._degradations()}
@@ -910,9 +915,12 @@ class NaviPlugin:
             self._last_decision = None
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
-            self._publisher = None
+            publisher, self._publisher = self._publisher, None
 
         try:
+            # Ticks publish under _lock, so any in-flight command has already
+            # been sent. No later tick can use the detached publisher.
+            self._publish_final_frame(publisher)
             if action_id:
                 self._complete_action(action_id, "failed", {
                     "status": "cancelled", "reason": "Navigation card stopped", "target": target,
@@ -938,6 +946,9 @@ class NaviPlugin:
             with self._lock:
                 self._stopping = False
         return {"state": "idle"}
+
+    def _publish_final_frame(self, publisher):
+        """Optionally publish a final frame before destroying the ROS node."""
 
     def _unwind(self):
         self._stop(cancel_start=False)
@@ -1165,7 +1176,7 @@ class NaviPlugin:
     def _error(self, message: str):
         with self._lock:
             self._last_error = message
-        log.warning("navi: %s", message)
+        log.warning("navi: %s", _log_field(message))
         return {"state": "error", "message": message}
 
     # ── wiring ───────────────────────────────────────────────────────────────

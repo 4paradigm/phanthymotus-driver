@@ -41,22 +41,22 @@ class NavigationPreview(NaviPlugin):
                 "topic_out": self._navigation_outputs()}
 
     def _stop_navigation(self):
-        result = super()._stop_navigation()
-        self._publish_stop_frame()
-        return result
+        with self._lock:
+            result = super()._stop_navigation()
+            self._publish_stop_frame(self._publisher)
+            return result
 
     def _halt(self, halted):
-        result = super()._halt(halted)
-        if halted:
-            self._publish_stop_frame()
-        return result
+        with self._lock:
+            result = super()._halt(halted)
+            if halted:
+                self._publish_stop_frame(self._publisher)
+            return result
 
-    def _stop(self, *, cancel_start=True):
-        self._publish_stop_frame()
-        return super()._stop(cancel_start=cancel_start)
+    def _publish_final_frame(self, publisher):
+        self._publish_stop_frame(publisher)
 
-    def _publish_stop_frame(self):
-        publisher = self._publisher
+    def _publish_stop_frame(self, publisher):
         if publisher is None:
             return
         try:

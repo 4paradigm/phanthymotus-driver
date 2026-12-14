@@ -249,6 +249,60 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(frame["source"], "mcp__primebot_q1_navi_preview__navi")
         self.assertEqual(frame["values"], [0.] * 6)
 
+    def test_tick_cannot_publish_after_final_stop_frame(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        publisher = self.preview._publisher
+        zero_sent = threading.Event()
+        tick_finished = threading.Event()
+        values = [0.1, 0, 0, 0, 0, 0]
+
+        def record_publish(message):
+            if json.loads(message.data)["values"] == [0.] * 6:
+                zero_sent.set()
+                if not tick_finished.wait(2):
+                    raise TimeoutError("concurrent tick did not finish")
+
+        def tick_during_stop():
+            try:
+                self.assertTrue(zero_sent.wait(2))
+                self.preview._tick()
+            finally:
+                tick_finished.set()
+
+        publisher.publish.side_effect = record_publish
+        with patch.object(self.preview, "next_command", return_value={"values": values}), \
+                patch.object(self.preview, "_publish_view"), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            self.preview._tick()
+            competing_tick = pool.submit(tick_during_stop)
+            self.assertEqual(self.call("stop")["state"], "idle")
+            competing_tick.result(timeout=2)
+
+        self.assertEqual([json.loads(call.args[0].data)["values"]
+                          for call in publisher.publish.call_args_list],
+                         [values, [0.] * 6])
+
+    def test_start_and_start_error_logs_escape_and_bound_input_topics(self):
+        topic = "/unknown\x1b[31m\n" + "x" * 1000
+        with self.assertLogs(plugin.log, level="INFO") as logs:
+            result = self.call("start", input_topics=[OBJECTS_TOPIC, DEPTH_TOPIC, topic])
+        self.assertEqual(result["state"], "running")
+        start_message, = [record.getMessage() for record in logs.records
+                          if record.getMessage().startswith("navi started:")]
+        self.assertLessEqual(len(start_message.split(" inputs=", 1)[1]), 200)
+        self.assertNotIn("\x1b", start_message)
+        self.assertNotIn("\n", start_message)
+
+        self.call("stop")
+        with self.assertLogs(plugin.log, level="WARNING") as logs:
+            result = self.call("start", input_topic=topic)
+        self.assertEqual(result["state"], "error")
+        self.assertIn(topic, result["message"])
+        warning, = [record.getMessage() for record in logs.records]
+        self.assertLessEqual(len(warning.removeprefix("navi: ")), 200)
+        self.assertNotIn("\x1b", warning)
+        self.assertNotIn("\n", warning)
+
     def test_navigation_completion_waits_until_marked_response_is_sent(self):
         self.assertEqual(self.start_preview()["state"], "running")
         response = self.preview._navigate_to({"target": "door"})
