@@ -28,8 +28,14 @@ m20 = load("lynx_m20_contract", DRIVER / "device.py")
 
 
 class FakeNative:
-    def __init__(self): self.velocity_calls = []
+    def __init__(self):
+        self.velocity_calls = []
+        self.responses = []
+        self.calls = []
     def request(self, message_type, command, items=None):
+        self.calls.append((message_type, command, items or {}))
+        if self.responses:
+            return self.responses.pop(0)
         return {"type": message_type, "command": command, "items": items or {}}
     def send_velocity(self, command, items):
         self.velocity_calls.append((command, dict(items)))
@@ -193,6 +199,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = object.__new__(m20.M20Nodes)
         nodes.lock = threading.Lock()
         nodes.values = {}
+        nodes.value_received_at = {}
         publisher = FakePublisher()
         callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
         callback(FakeImu())
@@ -290,14 +297,87 @@ class LynxM20ContractTests(unittest.TestCase):
         worker.join(1)
         self.assertEqual(1, len(client._udp.sent))
 
-    def test_device_commands_use_documented_native_protocol(self):
+    def test_device_lights_and_mode_keep_their_existing_native_commands(self):
         plugin = m20.M20DevicePlugin(FakeNodes())
         lights = plugin.dispatch("lights", {"front": True, "rear": False})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
         mode = plugin.dispatch("mode", {"mode": "assist"})
         self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
+
+    def test_sleep_write_requires_confirmation_and_fresh_lying_feedback(self):
+        nodes = FakeNodes()
+        plugin = m20.M20DevicePlugin(nodes)
+        self.assertEqual(
+            "confirmation_required",
+            plugin.dispatch("sleep", {})["state"],
+        )
+        nodes.motion_summary = lambda: {"state": 1, "fresh": True, "age_s": 0.1}
+        result = plugin.dispatch("sleep", {"confirm": True})
+        self.assertEqual("precondition_failed", result["state"])
+        self.assertEqual("fresh_lying_feedback_required", result["reason"])
+        self.assertEqual([], nodes.native.calls)
+
+    def test_sleep_requires_verified_usage_mode_even_when_robot_is_lying(self):
+        nodes = FakeNodes()
+        nodes.motion_summary = lambda: {"state": 4, "fresh": True, "age_s": 0.1}
+        plugin = m20.M20DevicePlugin(nodes)
+
+        result = plugin.dispatch("sleep", {"confirm": True})
+
+        self.assertEqual("precondition_unverified", result["state"])
+        self.assertEqual("usage_mode_status_source_unverified", result["reason"])
+        self.assertEqual([], nodes.native.calls)
+
+    def test_wake_requires_confirmation_and_waits_for_status_feedback(self):
+        nodes = FakeNodes()
+        plugin = m20.M20DevicePlugin(nodes)
+        denied = plugin.dispatch("wake", {"confirm": False})
+        self.assertEqual("confirmation_required", denied["state"])
+        self.assertEqual([], nodes.native.calls)
+
+        accepted = plugin.dispatch("wake", {"confirm": True})
+        self.assertEqual("command_acknowledged", accepted["state"])
+        self.assertFalse(accepted["physical_state_confirmed"])
+        self.assertEqual((1101, 6, {"Sleep": False}), nodes.native.calls[-1])
+        self.assertEqual("command_unresolved", plugin.dispatch("wake", {"confirm": True})["state"])
+
+        nodes.native.responses.append({"PatrolDevice": {"Items": {"Sleep": 0, "Auto": 1, "Time": 5}}})
+        status = plugin.dispatch("sleep_status", {})
+        self.assertEqual("confirmed", status["state"])
+        self.assertTrue(status["physical_state_confirmed"])
+        self.assertIsNone(status["pending_action"])
+
+    def test_auto_sleep_validation_and_unknown_write_result_do_not_retry(self):
+        nodes = FakeNodes()
+        plugin = m20.M20DevicePlugin(nodes)
+        with self.assertRaises(ValueError):
+            plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 4, "confirm": True})
+        self.assertEqual([], nodes.native.calls)
+
+        nodes.native.responses.append({"state": "disabled"})
+        disabled = plugin.dispatch("auto_sleep", {"enabled": False, "confirm": True})
+        self.assertEqual("rejected", disabled["state"])
+        self.assertEqual(1, len(nodes.native.calls))
+
+        def timeout(*_args):
+            raise TimeoutError("offline")
+        nodes.native.request = timeout
+        unknown = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10, "confirm": True})
+        self.assertEqual("command_unconfirmed", unknown["state"])
+        self.assertEqual("command_unresolved", plugin.dispatch("auto_sleep", {"enabled": False, "confirm": True})["state"])
+
+    def test_failed_sleep_status_never_confirms_pending_action(self):
+        nodes = FakeNodes()
+        plugin = m20.M20DevicePlugin(nodes)
+        plugin._pending_sleep_action = {"action": "wake", "expected": {"sleep": False}}
+        nodes.native.responses.append({"PatrolDevice": {"Items": {"ErrorCode": 7, "Sleep": 0}}})
+
+        result = plugin.dispatch("sleep_status", {})
+
+        self.assertEqual("status_unavailable", result["state"])
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertEqual("wake", result["pending_action"])
+        self.assertEqual("7", result["native_error_code"])
 
     def test_standard_and_pro_boundaries_are_explicit(self):
         config = (DRIVER / "config.yaml").read_text()

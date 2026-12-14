@@ -40,6 +40,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self.value_received_at = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -106,6 +107,7 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
+                self.value_received_at[key] = time.monotonic()
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -305,11 +307,15 @@ class M20Nodes:
     def motion_summary(self):
         with self.lock:
             info = self.values.get("motion_info", {})
+            received_at = self.value_received_at.get("motion_info")
         data = info.get("data", {}) if isinstance(info, dict) else {}
+        age_s = time.monotonic() - received_at if received_at is not None else None
         return {
             "state": data.get("motion_state", {}).get("state"),
             "gait": data.get("gait_state", {}).get("gait"),
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
+            "age_s": age_s,
+            "fresh": age_s is not None and age_s <= 3.0,
         }
 
     def snapshot(self):
@@ -499,21 +505,25 @@ class M20ChargePlugin:
 
 
 class M20DevicePlugin:
-    def __init__(self, nodes): self.nodes = nodes
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._sleep_lock = threading.Lock()
+        self._pending_sleep_action = None
     def get_tool(self):
         return tool("device", "actuator", "山猫 M20 灯光、使用模式和休眠管理", action_schema(
             {
                 "lights": (["front", "rear"], "独立设置前后照明灯"),
                 "mode": (["mode"], "切换常规、导航或辅助模式"),
-                "sleep": ([], "进入休眠；仅趴下且处于常规/辅助模式时允许"),
-                "wake": ([], "退出休眠"),
-                "auto_sleep": (["enabled"], "配置 5 到 30 分钟自动休眠"),
+                "sleep": (["confirm"], "请求休眠；需显式确认"),
+                "wake": (["confirm"], "请求唤醒；需显式确认"),
+                "auto_sleep": (["enabled", "confirm"], "配置自动休眠；需显式确认"),
                 "sleep_status": ([], "查询休眠状态"),
             },
             {
                 "front": {"type": "boolean"}, "rear": {"type": "boolean"},
                 "mode": {"type": "string", "enum": ["normal", "navigation", "assist"]},
                 "enabled": {"type": "boolean"}, "minutes": {"type": "integer", "minimum": 5, "maximum": 30},
+                "confirm": {"type": "boolean"},
             },
         ))
     def start(self): pass
@@ -521,12 +531,169 @@ class M20DevicePlugin:
     def dispatch(self, action, args):
         if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
-        if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
-        if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
-        if action == "sleep_status": return self.nodes.native.request(1101, 7)
-        items = {"Auto": bool(args["enabled"])}
-        if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
-        return self.nodes.native.request(1101, 6, items)
+        if action == "sleep_status":
+            return self._sleep_status()
+        if action in ("sleep", "wake", "auto_sleep"):
+            return self._sleep_command(action, args)
+        return None
+
+    def _sleep_status(self):
+        try:
+            response = self.nodes.native.request(1101, 7)
+        except Exception as exc:
+            with self._sleep_lock:
+                pending = self._pending_sleep_action
+            return {
+                "state": "status_unavailable",
+                "physical_state_confirmed": False,
+                "pending_action": pending,
+                "error": type(exc).__name__,
+                "next_step": "检查设备连接后重试 sleep_status",
+            }
+        if isinstance(response, dict) and response.get("state") == "disabled":
+            return {
+                "state": "status_unavailable",
+                "physical_state_confirmed": False,
+                "pending_action": self._pending_sleep_action["action"] if self._pending_sleep_action else None,
+                "reason": "basic_server_disabled",
+                "next_step": "启用并检查 basic_server 后重试 sleep_status",
+            }
+
+        body = response.get("PatrolDevice") if isinstance(response, dict) else None
+        items = body.get("Items") if isinstance(body, dict) else None
+        error_code = items.get("ErrorCode") if isinstance(items, dict) else None
+        if error_code not in (None, 0, "0"):
+            with self._sleep_lock:
+                pending = self._pending_sleep_action
+            return {
+                "state": "status_unavailable",
+                "physical_state_confirmed": False,
+                "pending_action": pending["action"] if pending else None,
+                "native_error_code": str(error_code)[:60],
+                "next_step": "设备拒绝状态查询；检查接口后重试 sleep_status",
+            }
+        sleep = items.get("Sleep") if isinstance(items, dict) else None
+        auto_sleep = items.get("Auto") if isinstance(items, dict) else None
+        minutes = items.get("Time") if isinstance(items, dict) else None
+        sleep_value = sleep if isinstance(sleep, bool) else sleep if sleep in (0, 1) else None
+        auto_value = auto_sleep if isinstance(auto_sleep, bool) else auto_sleep if auto_sleep in (0, 1) else None
+        with self._sleep_lock:
+            pending = self._pending_sleep_action
+            confirmed = self._matches_pending(pending, sleep_value, auto_value, minutes)
+            if confirmed:
+                self._pending_sleep_action = None
+            pending = self._pending_sleep_action
+        result = {
+            "state": "confirmed" if confirmed else "pending_feedback" if pending else "status",
+            "sleep": sleep_value,
+            "auto_sleep": auto_value,
+            "auto_sleep_minutes": minutes if isinstance(minutes, int) and not isinstance(minutes, bool) else None,
+            "physical_state_confirmed": sleep_value is not None,
+            "pending_action": pending,
+        }
+        if pending:
+            result["next_step"] = "状态与命令不一致或不可读；不要重发，请继续查询 sleep_status 并人工确认"
+        return result
+
+    @staticmethod
+    def _matches_pending(pending, sleep, auto_sleep, minutes):
+        if not pending:
+            return False
+        expected = pending["expected"]
+        return all(actual == value for actual, value in (
+            (sleep, expected.get("sleep")),
+            (auto_sleep, expected.get("auto_sleep")),
+            (minutes, expected.get("minutes")),
+        ) if value is not None)
+
+    def _sleep_command(self, action, args):
+        if args.get("confirm") is not True:
+            return {
+                "state": "confirmation_required",
+                "action": action,
+                "physical_state_confirmed": False,
+                "next_step": "确认现场安全与目标状态后，使用 confirm=true",
+            }
+        with self._sleep_lock:
+            if self._pending_sleep_action:
+                return {
+                    "state": "command_unresolved",
+                    "pending_action": self._pending_sleep_action["action"],
+                    "physical_state_confirmed": False,
+                    "next_step": "先调用 sleep_status 核实前一命令；不要重复发送",
+                }
+
+            if action == "sleep":
+                motion = self.nodes.motion_summary()
+                if not motion.get("fresh") or motion.get("state") != 4:
+                    return {
+                        "state": "precondition_failed",
+                        "reason": "fresh_lying_feedback_required",
+                        "motion_state": motion.get("state"),
+                        "motion_age_s": motion.get("age_s"),
+                        "physical_state_confirmed": False,
+                        "next_step": "确认机器人处于趴下状态且反馈新鲜后再评估",
+                    }
+                return {
+                    "state": "precondition_unverified",
+                    "reason": "usage_mode_status_source_unverified",
+                    "motion_state": motion.get("state"),
+                    "physical_state_confirmed": False,
+                    "next_step": "当前没有已验证的只读使用模式反馈；请先完成模式来源与现场安全核验",
+                }
+
+            if action == "wake":
+                expected = {"sleep": False}
+                items = {"Sleep": False}
+            else:
+                enabled = args.get("enabled")
+                if not isinstance(enabled, bool):
+                    raise ValueError("auto_sleep.enabled 必须是布尔值")
+                items = {"Auto": enabled}
+                expected = {"auto_sleep": enabled}
+                if enabled:
+                    minutes = args.get("minutes", 5)
+                    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 5 <= minutes <= 30:
+                        raise ValueError("自动休眠时间必须在 5 到 30 分钟之间")
+                    items.update({"Sleep": False, "Time": minutes})
+                    expected.update({"sleep": False, "minutes": minutes})
+            try:
+                response = self.nodes.native.request(1101, 6, items)
+            except Exception as exc:
+                self._pending_sleep_action = {"action": action, "expected": expected}
+                return {
+                    "state": "command_unconfirmed",
+                    "action": action,
+                    "physical_state_confirmed": False,
+                    "error": type(exc).__name__,
+                    "next_step": "通信结果未知，不要重发；调用 sleep_status 恢复状态",
+                }
+
+            if isinstance(response, dict) and response.get("state") == "disabled":
+                return {"state": "rejected", "reason": "basic_server_disabled", "physical_state_confirmed": False}
+            error_code = self._native_error_code(response)
+            if error_code not in (None, 0, "0"):
+                return {
+                    "state": "rejected",
+                    "action": action,
+                    "native_error_code": str(error_code)[:60],
+                    "physical_state_confirmed": False,
+                }
+            self._pending_sleep_action = {"action": action, "expected": expected}
+            return {
+                "state": "command_acknowledged",
+                "action": action,
+                "physical_state_confirmed": False,
+                "next_step": "调用 sleep_status 等待设备状态回读后再判断完成",
+            }
+
+    @staticmethod
+    def _native_error_code(response):
+        body = response.get("PatrolDevice") if isinstance(response, dict) else None
+        items = body.get("Items") if isinstance(body, dict) else None
+        if isinstance(items, dict) and "ErrorCode" in items:
+            return items["ErrorCode"]
+        return None
 
 
 class M20ProNavigationPlugin:
