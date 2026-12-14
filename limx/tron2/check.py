@@ -9,6 +9,7 @@ BASE = 'http://127.0.0.1:15791'
 from device import VERSION
 CARDS = {'joints'}
 from camera import CAMERA_SOURCES
+from depth_camera import DEPTH_SOURCES
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -106,7 +107,7 @@ def run_check(timeout=20, camera=False):
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES), 'sensor'), 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES) | set(DEPTH_SOURCES), 'sensor'), 'vision_pick_and_drop':'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
     if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
     camera_tools = {tool['name']: tool for tool in tools if tool['name'] in CAMERA_SOURCES}

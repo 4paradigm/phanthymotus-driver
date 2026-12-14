@@ -15,6 +15,8 @@ limx-tron2:
     - /opt/phanthy-motus/data/tron2:/config/tron2:ro
   environment:
     - TRON2_SERIAL=${TRON2_SERIAL:-}
+    - TRON2_BRIDGE_HOST=${TRON2_BRIDGE_HOST:-}
+    - TRON2_BRIDGE_PORT=${TRON2_BRIDGE_PORT:-19400}
     - TRON2_HOME_FILE=/config/tron2/home.json
     - TRON2_ROBOT_URL=${TRON2_ROBOT_URL:-ws://10.192.1.2:5000}
     - AGENT_CORE_URL=${TRON2_AGENT_CORE_URL:-https://phanthy-motus:15678}

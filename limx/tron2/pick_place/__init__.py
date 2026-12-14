@@ -1,0 +1,274 @@
+"""Single-owner, one-observation TRON2 pick and place on the adapter loop."""
+import asyncio
+import copy
+import time
+from uuid import uuid4
+
+from .geometry import align_depth, load_config, plan_transfer, validate_args
+from .inputs import ObservationInputs, TOPIC_IN
+from .motion import Motion
+
+NAME = 'vision_pick_and_drop'
+MOTIONS = ('observe', 'grab_to', 'grab_by')
+TTL = 30
+ACP_TIMEOUT = 1200
+POINT = ['start_point_x', 'start_point_y']
+TARGET = ['target_point_x', 'target_point_y']
+DELTA = ['delta_x', 'delta_y']
+OPTIONAL = ['rotation_deg', 'observation_id']
+PARAMS = {'observe': ['confirm_motion'], 'cancel': [],
+          'grab_to': POINT + TARGET + OPTIONAL + ['confirm_motion'],
+          'grab_by': POINT + DELTA + OPTIONAL + ['confirm_motion']}
+
+
+def reject(code, message):
+    return dict(state='error', ok=False, code=code, message=message, motion_sent=False)
+
+
+class PickPlacePlugin:
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.inputs = self.observation = self.last = None
+        self.active = self.task = None
+        self.closed = self.blocked = False
+
+    def tool(self):
+        descriptions = {
+            'observe': 'Confirm both hands are empty and the path is clear. Move to observation, open the unloaded left jaw and capture settled RGB-D/VOP.',
+            'grab_to': 'Use start and target coordinates from the same observation. Pick, lift, optionally rotate, place, release and return.',
+            'grab_by': 'As grab_to, but move by signed table millimetres along the image axes (+X right, +Y down).',
+            'cancel': 'Cancel this card only. Suppresses further commands, never releases the jaw. Not a physical emergency stop.'}
+        props = {
+            'action': {'type': 'string', 'enum': [*MOTIONS, 'cancel']},
+            'confirm_motion': {'type': 'boolean', 'const': True,
+                               'description': 'Explicit confirmation of motion, empty hands, clear surroundings and safe path.'},
+            'observation_id': {'type': 'string', 'description': 'If supplied, must match the latest unconsumed observation.'},
+            'rotation_deg': {'type': 'number', 'minimum': -180, 'maximum': 180, 'default': 0,
+                             'description': 'Extra rotation after lifting, positive clockwise viewed from above.'},
+            **{k: {'type': 'number', 'minimum': -1, 'maximum': 1} for k in POINT + TARGET},
+            **{k: {'type': 'number', 'description': 'Table displacement (mm)'} for k in DELTA},
+            **{k: {'type': 'string', 'maxLength': 128} for k in ('instance_id', '_trace_id')}}
+        schema = {
+            'type': 'object', 'required': ['action'], 'additionalProperties': False, 'properties': props,
+            'allOf': [{'if': {'properties': {'action': {'const': a}}},
+                       'then': {'required': [k for k in PARAMS[a] if k not in OPTIONAL]}} for a in MOTIONS],
+            'x-action-params': {a: dict(params=list(PARAMS[a]), description=d) for a, d in descriptions.items()},
+            'x-completion': {'actions': list(MOTIONS), 'timeout': ACP_TIMEOUT},
+            'x-hooks': {k: {'action': 'cancel'} for k in ('on_interrupt_motion', 'on_interrupt_all')},
+            'x-is-dangerous': True, 'x-resource': ['arm_l', 'arm_r', 'head', 'gripper_l', 'gripper_r']}
+        return dict(name=NAME, type='actuator', multiInstance=False, inputSchema=schema,
+                    topic_in=copy.deepcopy(TOPIC_IN), topic_out=[], description=(
+                        'TRON2 DACH left wrist. Call observe first. Use result.objects position X right/Y down '
+                        'in [-1,1] around image centre. Do not guess missing targets. One transfer per observation '
+                        'within 30 s. Each motion needs confirm_motion=true. Wait for ACP; do not retry automatically. '
+                        'Completion does not prove grasp success. Operator recovery required if blocked.'))
+
+    def _config(self):
+        depth = self.adapter.depth_cameras['camera_left_depth']
+        return load_config(self.adapter.reader, depth.camera_meta())
+
+    def _binding(self, cfg):
+        a = self.adapter
+        reader = a.reader
+        rgb, depth = a.cameras['camera_left'], a.depth_cameras['camera_left_depth']
+        if (not reader.connected or reader.ws is None or reader.ws.closed
+                or reader.configuration.get('mode') != 'upper_limb'
+                or not rgb.info()['available'] or not depth.info()['available']
+                or depth.camera_meta() is None):
+            raise ValueError('Live DACH and left wrist RGB-D required')
+        self.inputs.require_ready(cfg)
+        return (cfg, self.inputs.identity(), rgb.epoch, rgb.generation, depth.epoch, depth.generation)
+
+    def _valid(self, obs, binding):
+        return (obs['ws'] is self.adapter.reader.ws and obs['binding'] == binding
+                and time.monotonic() < obs['expires'])
+
+    def _safety(self):
+        motion = self.active and self.active.get('motion')
+        holding = motion is not None and motion.holding_object_possible
+        interrupted = motion is not None and self.active['cancel'].is_set()
+        recovery = self.blocked or (interrupted and (holding or motion.motion_blocked or motion.recovery_required))
+        return dict(holding_object_possible=holding, grasp_verified=False,
+                    motion_blocked=recovery, recovery_required=recovery)
+
+    def _info(self):
+        error = None
+        try:
+            cfg = self._config()
+        except ValueError as exc:
+            error = str(exc)  # load_config reports only public validation reasons.
+        except Exception:
+            error = 'Configuration unavailable'
+        if self.observation:
+            try:
+                if error or not self._valid(self.observation, self._binding(cfg)):
+                    self.observation = None
+            except Exception:
+                self.observation = None
+        state = 'error' if self.blocked else 'running' if self.active else 'ready' if self.inputs else 'idle'
+        return dict(state=state, motion_sent=False, topic_in=copy.deepcopy(TOPIC_IN), topic_out=[],
+                    inputs=self.inputs.info() if self.inputs else None, configured=error is None,
+                    config_error=error, **self._safety(),
+                    stage=self.active and self.active['state'], action_id=self.active and self.active['action_id'],
+                    observation_required=self.observation is None,
+                    observation=copy.deepcopy(self.observation['result']) if self.observation else None,
+                    last_result=copy.deepcopy(self.last))
+
+    def _cancel(self, stop=False):
+        self.observation = None
+        if self.active:
+            self.active['cancel'].set()
+        if stop and self.inputs:
+            self.inputs.stop()
+            self.inputs = None
+        state = 'error' if self.blocked else 'stopping' if self.active else 'idle'
+        return dict(state=state, motion_sent=False, observation_required=True, **self._safety())
+
+    async def close(self):
+        self.closed = True
+        self._cancel(stop=True)
+        if self.task:
+            await asyncio.shield(self.task)
+
+    async def dispatch(self, args):
+        if not isinstance(args, dict) or not isinstance(args.get('action', 'info'), str):
+            return reject('INVALID_ARGUMENTS', 'Expected an action')
+        action = args.get('action', 'info')
+        if action not in (*PARAMS, 'info', 'start', 'stop'):
+            return reject('INVALID_ACTION', 'Unknown action')
+        fields = {'input_topic', 'input_topics'} if action in ('start', 'info') else set(PARAMS.get(action, ()))
+        if args.keys() - fields - {'action', 'instance_id', '_trace_id'}:
+            return reject('INVALID_ARGUMENTS', 'Unexpected action arguments')
+        if action == 'info':
+            return self._info()
+        if action in ('cancel', 'stop'):
+            return self._cancel(stop=action == 'stop')
+        if self.closed or self.blocked:
+            return dict(reject('MOTION_BLOCKED', 'Closed or requires operator inspection'),
+                        motion_blocked=True, recovery_required=self.blocked)
+        if self.active:
+            return reject('ACTION_IN_PROGRESS', 'Wait for ACP completion')
+        if action == 'start':
+            self._cancel(stop=True)
+            try:
+                self.inputs = ObservationInputs(self.adapter.publisher)
+                self.inputs.start(args)
+            except Exception:
+                self._cancel(stop=True)
+                return reject('INPUTS_REQUIRED', 'Wire left wrist RGB, its depth and matching VOP objects')
+            return self._info()
+        if args.get('confirm_motion') is not True:
+            return reject('CONFIRMATION_REQUIRED', 'confirm_motion must be true for every motion')
+        if not self.inputs:
+            return reject('INPUTS_REQUIRED', 'Start the three inputs before motion')
+        if action != 'observe':
+            try:
+                validate_args(action, args)
+            except (TypeError, ValueError, OverflowError):
+                return reject('INVALID_ARGUMENTS', 'Invalid coordinates, displacement or rotation')
+        try:
+            cfg = self._config()
+            binding = self._binding(cfg)
+            cancel = asyncio.Event()
+            motion = Motion(self.adapter.reader, cfg, cancel)
+        except Exception:
+            self.observation = None
+            return reject('NOT_READY', 'Check calibration, robot readiness and fresh left wrist inputs via info')
+        obs = self.observation
+        if action != 'observe':
+            if not obs or not self._valid(obs, binding):
+                self.observation = None
+                return dict(reject('OBSERVATION_REQUIRED', 'Run observe again'), observation_required=True)
+            if args.get('observation_id', obs['id']) != obs['id']:
+                return reject('OBSERVATION_MISMATCH', 'Not the current observation')
+        reason = self.adapter.pick_busy_reason()
+        if reason:
+            return reject('NOT_READY', reason)
+        # No await between checking peers, consuming the observation and acquiring ownership.
+        self.observation = None
+        action_id = f'tron2_{action}_{uuid4().hex}'
+        job = dict(action_id=action_id, action=action, state='admitted', cancel=cancel,
+                   binding=binding, ws=self.adapter.reader.ws, motion=motion)
+        self.active = job
+        self.task = asyncio.create_task(self._run(job, motion, dict(args), obs if action != 'observe' else None))
+        return dict(state='running', action_id=action_id, completion_protocol='acp', motion_sent=False)
+
+    def _check(self, job, obs=None):
+        if job['cancel'].is_set():
+            raise asyncio.CancelledError
+        binding = self._binding(self._config())
+        if (job['ws'] is not self.adapter.reader.ws or job['binding'] != binding
+                or self.adapter.pick_busy_reason() or (obs and not self._valid(obs, binding))):
+            raise ValueError('Admission or observation changed')
+
+    async def _observe(self, job, motion):
+        job['state'] = 'observing'
+        pose = await motion.observe()
+        self._check(job)
+        job['state'] = 'capturing'
+        expires = time.monotonic() + TTL
+        after = time.time()
+        frame = await self.inputs.snapshot(after, job['cancel'])
+        self._check(job)
+        cfg = job['binding'][0]
+        size = frame['rgb_size']
+        aligned = await asyncio.to_thread(align_depth, frame['depth'], size, cfg)
+        self._check(job)
+        await motion.verify_observation(pose)
+        sync = frame['synchronization']
+        objects = frame['objects']
+        oid = uuid4().hex
+        public = dict(observation_id=oid, captured_at=sync['rgb_timestamp'], width=size[0], height=size[1],
+                      objects=objects, count=len(objects), synchronization=sync)
+        obs = dict(**pose, id=oid, ws=job['ws'], binding=job['binding'], expires=expires,
+                   rgb_size=size, aligned_depth=aligned, result=public)
+        self._check(job, obs)
+        return obs
+
+    async def _run(self, job, motion, args, obs):
+        cancel = job['cancel']
+        # Cooperative deadline only: never abandon an in-flight physical command.
+        deadline = asyncio.get_running_loop().call_later(ACP_TIMEOUT - 60, cancel.set)
+        result = dict(action=job['action'], completion_protocol='acp', grasp_checked=False, grasp_verified=False)
+        if obs:
+            result['observation_id'] = obs['id']
+        try:
+            self._check(job, obs)
+            # Motion can await fresh feedback before its first actual command.
+            motion.before_send = lambda: self._check(job, obs) if not motion.motion_sent else None
+            if obs:
+                job['state'] = 'planning'
+                steps = plan_transfer(job['action'], args, obs, job['binding'][0])
+                job['state'] = 'transferring'
+                await motion.transfer(obs, steps)  # verifies drift before sending
+                result.update(transfer_completed=True, return_completed=True)
+            else:
+                self.observation = await self._observe(job, motion)
+                result.update(copy.deepcopy(self.observation['result']))
+            if cancel.is_set() or motion.motion_blocked or motion.holding_object_possible or motion.recovery_required:
+                raise RuntimeError('Recovery required')
+            status = 'completed'
+        except (Exception, asyncio.CancelledError):
+            status = 'cancelled' if cancel.is_set() else 'error'
+            self.observation = None
+            result.update(message='Action interrupted or checks failed; do not retry automatically')
+        finally:
+            deadline.cancel()
+            motion.before_send = None
+        self.blocked = motion.motion_blocked or motion.holding_object_possible or motion.recovery_required
+        result.update(ok=status == 'completed', stage=job['state'], motion_sent=motion.motion_sent,
+                      observation_required=self.observation is None, holding_object_possible=motion.holding_object_possible,
+                      recovery_required=self.blocked, motion_blocked=self.blocked)
+        job['state'] = 'reporting'
+        try:
+            delivered = await self.adapter._report_completion(NAME, job['action_id'], status, result)
+        except (Exception, asyncio.CancelledError):
+            delivered = False
+        if delivered is not True:
+            self.blocked = True
+            self.observation = None
+        self.last = dict(action_id=job['action_id'], status=status, result=result, callback_delivered=delivered is True)
+        if self.blocked:
+            job['state'] = 'blocked_requires_operator_check'
+        else:
+            self.active = None

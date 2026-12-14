@@ -92,6 +92,7 @@ class CameraStream:
         self.first_frame = None
         self.lock = None
         self.epoch = 0
+        self.generation = 0
 
     def info(self):
         age = None if self.last_frame_at is None else max(0, time.monotonic()-self.last_frame_at)
@@ -116,9 +117,9 @@ class CameraStream:
             if action == 'stop':
                 await self._close()
                 return self.info()
-            if self.session is None:
-                raise ValueError('Camera HTTP session is not ready')
             if not self.active:
+                self._prepare()
+                self.generation += 1
                 self.active = True
                 self.error = None
                 self.first_frame = asyncio.Event()
@@ -138,13 +139,19 @@ class CameraStream:
             raise ValueError('Camera start was stopped or no recent frame is available')
         return self.info()
 
+    def _prepare(self):
+        if self.session is None:
+            raise ValueError('Camera HTTP session is not ready')
+
     def unavailable(self):
+        self.generation += 1
         self.last_frame_at = self.received_at = None
         self.width = self.height = self.frame_bytes = None
         if self.first_frame is not None:
             self.first_frame.clear()
 
     async def _close(self):
+        self.generation += 1
         self.active = False
         self.epoch += 1
         if self.first_frame is not None:
