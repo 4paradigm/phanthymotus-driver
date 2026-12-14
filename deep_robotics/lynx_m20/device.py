@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("uwb_follow", {}).get("enabled") is True:
+        from uwb_follow import build as build_uwb_follow
+        plugins.append(build_uwb_follow(nodes, namespace, config["uwb_follow"]))
     return plugins
