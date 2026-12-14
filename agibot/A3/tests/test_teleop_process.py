@@ -37,6 +37,9 @@ class ProcessCardTests(unittest.TestCase):
         self.assertEqual(boot["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
         self.assertIsNone(card.process)
         self.assertEqual(card.dispatch("start", {})["state"], "error")
+        for args in ({"mode": "live"}, {"mode": "preview"}, {"motion_player_stopped": True}):
+            self.assertEqual(card.dispatch("start", {"input_topic": "/teleop/command", **args})["state"], "error")
+        self.assertEqual(card.dispatch("prepare", {})["state"], "error")
         self.assertIsNone(card.process)
 
     def test_action_validation_does_not_interrupt_active_coordinator(self):
@@ -98,6 +101,57 @@ class ProcessCardTests(unittest.TestCase):
                 self.assertEqual(notify.call_args.args[1], "cancelled")
             finally:
                 card.process = None
+
+    def _stop_during_rpc(self, action, *, blocked=False):
+        card = self.card()
+        card.input_topic = "/teleop/command"
+        card.process, card.channel = Mock(), Mock()
+        card.process.poll.return_value = None
+        card._signal_group = Mock()
+        card._admit_replay = Mock(return_value={"state": "running"})
+        entered, interrupted = threading.Event(), threading.Event()
+        card.channel.shutdown.side_effect = lambda how: interrupted.set()
+
+        def rpc(name, args, timeout):
+            if name == "stop":
+                return {"state": "error", "error": "arm_stop_unconfirmed"}
+            entered.set()
+            if blocked:
+                interrupted.wait(3.)
+                raise EOFError("coordinator_interrupted")
+            if not card.cancel.wait(2.):
+                raise TimeoutError("stop_not_requested")
+            return {"state": "running"} if name == "play" else {"complete": True}
+
+        card._rpc = Mock(side_effect=rpc)
+        replies = []
+        args = {"filename": "example"} if action == "play" else {}
+        thread = threading.Thread(target=lambda: replies.append(card.dispatch(action, args)))
+        thread.start()
+        self.assertTrue(entered.wait(1.))
+        stopped = card.dispatch("stop", {})
+        thread.join(2.)
+        self.assertFalse(thread.is_alive())
+        card._admit_replay.assert_not_called()
+        self.assertEqual(replies[0]["state"], "error")
+        self.assertIsNone(card.process)
+        self.assertEqual(stopped["state"], "error", stopped)
+        self.assertEqual(card.dispatch("stop", {})["error"], stopped["error"])
+        if blocked:
+            self.assertTrue(interrupted.is_set())
+        return [call.args[0] for call in card._rpc.call_args_list], stopped["error"]
+
+    def test_prompt_rpc_returns_channel_to_stop_for_settled_ack(self):
+        for action in ("play", "record_stop"):
+            with self.subTest(action=action):
+                calls, error = self._stop_during_rpc(action)
+                self.assertEqual(calls, [action, "stop"])
+                self.assertEqual(error, "arm_stop_unconfirmed")
+
+    def test_forced_interruption_does_not_report_idle_without_a_stop_receipt(self):
+        calls, error = self._stop_during_rpc("info", blocked=True)
+        self.assertEqual(calls, ["info"])
+        self.assertEqual(error, "coordinator_stop_unconfirmed")
 
     def test_dedicated_runtime_keeps_installing_while_parent_is_busy(self):
         card = self.card()

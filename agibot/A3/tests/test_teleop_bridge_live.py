@@ -79,6 +79,26 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertIn("arm_command_expired", self.events[0]["reason"])
         self.assertEqual(self.events[1]["kind"], "arm_stop_ack")
 
+    def test_live_cut_destroys_writer_before_ack_and_reopens_only_on_new_claim(self):
+        def thread(target, **kwargs):
+            return SimpleNamespace(start=target if target.__name__ == "arm_reader" else lambda: None)
+        order = []
+        command = {"kind": "arm_command", "names": JOINT_NAMES, "positions": [0.] * 14,
+                   "velocities": [0.] * 14, "efforts": [0.] * 14, "deadline_ns": 300}
+        sequence = [command, {"kind": "arm_stop", "seq": 1}, command]
+        stream = io.StringIO("".join(json.dumps(cmd) + "\n" for cmd in sequence))
+        with self.mock_ros(), patch.dict("os.environ"), patch("common.logsafe.install"), \
+                patch.object(bridge, "subscribe_pnc_raw_monitor"), patch("sys.stdin", stream), \
+                patch.object(bridge.threading, "Thread", thread), \
+                patch.object(bridge.time, "monotonic", side_effect=range(100)), \
+                patch.object(bridge.time, "monotonic_ns", return_value=100):
+            self.protocol.sendall = lambda data: order.append(json.loads(data)["kind"])
+            self.node.create_publisher.return_value.publish = lambda msg: order.append("arm")
+            self.node.destroy_publisher.side_effect = lambda pub: order.append("cut")
+            bridge.serve("robot_live", self.protocol)
+        self.assertEqual(order[:4], ["arm", "cut", "arm_stop_ack", "fault"])
+        self.assertEqual(order.count("arm"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

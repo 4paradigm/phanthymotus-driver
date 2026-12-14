@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
 """HDU 端透明 TCP 转发。HTTPS 和 WSS 的 TLS 连接由 ADU 上的 PICO 服务终止。"""
 
-import asyncio
-from contextlib import suppress
 import errno
 import fcntl
 import ipaddress
 import os
 from pathlib import Path
-import signal
 import socket
 import stat
+import subprocess
 import sys
 
 
 PORT = 15743
 UPSTREAM = ("10.42.10.11", PORT)
 STATE_DIR = Path.home() / ".local/state/a3-pico-forward"
+
+
+# SSH 以 python3 - 运行本文件，HDU 上没有可再次打开的源码路径。
+# 后台解释器运行固定源码，监听套接字通过 pass_fds 传递，参数不拼入源码。
+DAEMON = r"""
+import asyncio
+from contextlib import suppress
+from pathlib import Path
+import signal
+import socket
+import sys
+
+UPSTREAM = (sys.argv[3], int(sys.argv[4]))
 
 
 async def copy_stream(source, destination):
@@ -82,6 +93,11 @@ async def serve(listener, control, path):
         await asyncio.wait_for(acknowledged.wait(), 1)
 
 
+with socket.socket(fileno=int(sys.argv[1])) as listener, socket.socket(fileno=int(sys.argv[2])) as control:
+    asyncio.run(serve(listener, control, Path(control.getsockname())))
+"""
+
+
 def control_request(path, command):
     """保留旧版 control.sock 的 status/stop 协议。只清理由本用户管理的失效套接字。"""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -100,7 +116,7 @@ def control_request(path, command):
         return True
 
 
-def start(path, lock, address):
+def start(path, address):
     ip = ipaddress.IPv4Address(address)
     if ip.is_unspecified or ip.is_multicast or (str(ip), PORT) == UPSTREAM:
         raise ValueError("请指定 HDU 面向头显的单个 IPv4 地址")
@@ -118,24 +134,24 @@ def start(path, lock, address):
             control.bind(str(path))
             control.listen()
             with (STATE_DIR / "relay.log").open("a") as log:
-                if os.fork():
-                    if not control_request(path, b"status"):
-                        raise OSError("HDU 转发启动未确认")
-                    print("已在 HDU 后台启动 PICO 转发。")
-                    return
-                lock.close()
-                os.setsid()
-                with open(os.devnull, "rb") as stdin:
-                    os.dup2(stdin.fileno(), 0)
-                os.dup2(log.fileno(), 1)
-                os.dup2(log.fileno(), 2)
-                try:
-                    asyncio.run(serve(listener, control, path))
-                except BaseException:
-                    import traceback
-                    traceback.print_exc()
-                    os._exit(1)
-                os._exit(0)
+                fds = (listener.fileno(), control.fileno())
+                child = subprocess.Popen(
+                    [sys.executable, "-c", DAEMON, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])],
+                    pass_fds=fds,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+    # 先关闭启动器持有的监听副本，避免后台启动失败时仍可连接到空队列。
+    try:
+        if not control_request(path, b"status"):
+            raise OSError("HDU 转发启动未确认")
+    except OSError:
+        child.kill()
+        child.wait()
+        raise
+    print("已在 HDU 后台启动 PICO 转发。")
 
 
 def run(action, address=None):
@@ -148,7 +164,7 @@ def run(action, address=None):
     with (STATE_DIR / "launch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if action == "start" and address:
-            start(path, lock, address)
+            start(path, address)
         elif action == "status":
             if not control_request(path, b"status"):
                 print("HDU 受管转发未运行。")

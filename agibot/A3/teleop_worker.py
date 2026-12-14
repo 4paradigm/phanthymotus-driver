@@ -77,6 +77,11 @@ class A3NumericalWorker:
         self.prepare()
 
     @property
+    def available(self):
+        with self._state_lock:
+            return self._process is not None and self._process.poll() is None and not self._closed
+
+    @property
     def pid(self):
         with self._state_lock:
             return self._process.pid if self._process else None

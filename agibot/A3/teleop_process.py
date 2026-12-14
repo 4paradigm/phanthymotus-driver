@@ -84,8 +84,7 @@ class TeleopProcessCard:
                 env["A3_RECORDING_DIR"] = str(self.store.directory)
                 if self.plugin_config.get("arm_output_lock"):
                     env["A3_OUTPUT_LOCK_PATH"] = str(self.plugin_config["arm_output_lock"])
-                if self.plugin_config.get("default_mode"):
-                    env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config["default_mode"])
+                env["A3_TELEOP_DEFAULT_MODE"] = str(self.plugin_config.get("default_mode", "preview"))
                 self.process = subprocess.Popen([*command, str(child.fileno())],
                     pass_fds=(child.fileno(),), start_new_session=True, env=env,
                     stdin=subprocess.DEVNULL, stdout=None, stderr=None)
@@ -200,18 +199,17 @@ class TeleopProcessCard:
                 if self.last_action and self.last_action["action_id"] == args.get("action_id"):
                     return dict(self.last_action)
                 return {"state": "error", "error": "unknown_action_id"}
-        if action not in ("start", "prepare", "record_start", "record_stop", "start_difference", "play"):
+        if action not in ("start", "record_start", "record_stop", "start_difference", "play"):
             return {**self._idle(), "state": "error", "error": "unsupported_preview_action"}
         with self.lock:
             if self.last_action and self.last_action["status"] == "running":
                 return {"state": "error", "error": "replay_active"}
             try:
                 if action == "start":
-                    mode = args.get("mode") or self.plugin_config.get("default_mode", "preview")
-                    if args.get("input_topic") != "/teleop/command" or mode not in ("preview", "live"):
+                    if "mode" in args or "motion_player_stopped" in args:
+                        return {"state": "error", "error": "teleop_mode_is_driver_configured"}
+                    if args.get("input_topic") != "/teleop/command":
                         return {"state": "error", "error": "preview_command_connection_required"}
-                    if mode == "live" and args.get("motion_player_stopped") is False:
-                        return {"state": "error", "error": "motion_player_stopped_confirmation_required"}
                     if self.process is None:
                         self.cancel.clear()
                         self.error = None
@@ -220,7 +218,9 @@ class TeleopProcessCard:
                     return {"state": "error", "error": "preview_not_running"}
                 result = self._rpc(action, args, 25.)
                 if self.cancel.is_set():
-                    raise ValueError("coordinator_start_cancelled")
+                    # A concurrent stop owns cleanup. Return the lock to it with
+                    # the RPC channel intact so it can obtain the stop receipt.
+                    return {"state": "error", "error": "coordinator_request_cancelled"}
                 if result.get("state") == "error":
                     if action != "start" or self.input_topic:
                         return result
@@ -256,6 +256,7 @@ class TeleopProcessCard:
                 return self._idle()
 
     def stop(self):
+        was_connected = self.input_topic is not None
         self.cancel.set()
         # Normal stop requests runtime cleanup first. If a lifecycle call is
         # blocked, interrupt its entire process group instead of waiting on it.
@@ -264,12 +265,17 @@ class TeleopProcessCard:
             self._interrupt()
             self.lock.acquire()
         try:
-            self.error = None
+            # A second stop without a coordinator provides no new evidence.
+            # Keep an earlier stop error visible until the next explicit start.
+            if was_connected:
+                self.error = "coordinator_stop_unconfirmed"
             if acquired and self.process and self.process.poll() is None:
                 try:
                     result = self._rpc("stop", {}, 5.)
                     self.last_recording = result.get("last_recording") or self.last_recording
-                    if result.get("state") == "error":
+                    if result.get("state") == "idle":
+                        self.error = None
+                    else:
                         self.error = result.get("error") or "coordinator_stop_failed"
                 except Exception as exc:
                     self.error = str(exc) or "coordinator_stop_unconfirmed"

@@ -32,6 +32,7 @@ class TeleopPreviewCard:
         self.background = background
         self.lock = threading.RLock()
         self.management = threading.Lock()
+        self.save_lock = threading.Lock()
         self.cancel = threading.Event()
         self.thread = self.pipeline = self.bridge = self.executor = None
         self.mode = self.default_mode
@@ -70,7 +71,7 @@ class TeleopPreviewCard:
                 "确认 motion_player 已停止。启动项目后双方双臂下垂，松开双握把并长按 X+A 一秒确认基准，"
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
                 "长按 Y+B 一秒结束本轮。record_start 和 record_stop 录制双臂。"
-                "play 填入文件名后会实际移动双臂，执行前确认起点和活动空间。停止项目结束遥操。"),
+                "play 填入文件名后会实际移动双臂，执行前确认起点和活动空间。求解进程异常时重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
@@ -115,22 +116,6 @@ class TeleopPreviewCard:
             if action == "stop":
                 self.stop()
                 return self.info()
-            if action == "prepare":
-                with self.lock:
-                    if not self.running or self.preparing or (self.replay and self.replay.active):
-                        raise ValueError("preview_not_ready_for_prepare")
-                    pipeline = self.pipeline
-                    self.preparing = True
-                    pipeline.session.pause("worker_preparing")
-                    self.executor.pause("worker_preparing")
-                try:
-                    pipeline.prepare_worker()
-                finally:
-                    with self.lock:
-                        self.preparing = False
-                        if self.mode == "live":
-                            self.live_started_ns = self.clock()
-                return self.info()
             raise ValueError("unsupported_preview_action")
         except Exception as exc:
             with self.lock:
@@ -138,6 +123,12 @@ class TeleopPreviewCard:
             return {"state": "error", "error": str(exc), "output_active": active}
 
     def _finish_recording(self, executor):
+        # A bridge failure may coincide with a record_stop RPC. Neither path
+        # should perform a second save or clear a still-pending disk write.
+        with self.save_lock:
+            return self._save_recording(executor)
+
+    def _save_recording(self, executor):
         with executor.lock:
             capture = executor.capture
             if capture is None:
@@ -217,21 +208,36 @@ class TeleopPreviewCard:
                 received_ns=now)
         return self.control_cache.observation()
 
+    def _resume_worker(self):
+        # A repeat start is idempotent unless the numerical child retired.
+        with self.lock:
+            if self.replay and self.replay.active:
+                raise ValueError("replay_active")
+            pipeline = self.pipeline
+            if pipeline.worker is None or pipeline.worker.available:
+                return self.info()
+            self.preparing = True
+            pipeline.session.pause("worker_preparing")
+            self.executor.pause("worker_preparing")
+        try:
+            pipeline.prepare_worker()
+        finally:
+            with self.lock:
+                self.preparing = False
+                if self.mode == "live":
+                    self.live_started_ns = self.clock()
+        return self.info()
+
     def start_preview(self, args):
-        mode = args.get("mode") or self.default_mode
-        if mode not in ("preview", "live"):
-            raise ValueError("unsupported_teleop_mode")
+        if "mode" in args or "motion_player_stopped" in args:
+            raise ValueError("teleop_mode_is_driver_configured")
+        mode = self.default_mode
         if args.get("input_topic") != "/teleop/command":
             raise ValueError("connect_teleop_device_command_required")
-        if mode == "live" and args.get("motion_player_stopped") is False:
-            raise ValueError("motion_player_stopped_confirmation_required")
         with self.management:
-            if self.cancel.is_set():
-                self.cancel.clear()
             if self.running:
-                if self.mode != mode:
-                    raise ValueError("stop_before_changing_teleop_mode")
-                return self.info()
+                return self._resume_worker()
+            self.cancel.clear()
             if self.pipeline is not None:
                 raise ValueError("previous_preview_cleanup_pending")
             pipeline = bridge = executor = None
@@ -293,6 +299,7 @@ class TeleopPreviewCard:
                             clock_id=self.clock_id,
                             clock=self.clock,
                             forward_deadline=isinstance(bridge, PreviewBridge),
+                            begin_output=getattr(bridge, "begin_arm_output", None),
                             lock_path=self.lock_path,
                             max_observation_age_ns=5_000_000_000)
                     executor = ReferenceExecutor(bus, clock=self.clock, gap_policy="halt", trace=self.trace)
@@ -557,6 +564,16 @@ class TeleopPreviewCard:
                         "simulation": self.executor.status()},
                     "visualization": {"available": False, "reason": "skeleton_not_implemented"}}
 
+    def _shutdown(self, executor, bridge, pipeline):
+        try:
+            self._close_resources(executor, bridge, pipeline)
+        finally:
+            if executor is not None:
+                if not executor.bus.offline and executor.bus.owner is not None:
+                    self.error = "arm_stop_unconfirmed"
+                if executor.capture is not None:
+                    self._finish_recording(executor)
+
     def _run(self):
         while not self.cancel.wait(.005):
             try:
@@ -579,12 +596,12 @@ class TeleopPreviewCard:
                 self.running = False
                 pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
             try:
-                self._close_resources(executor, bridge, pipeline)
+                self._shutdown(executor, bridge, pipeline)
             except Exception as exc:
                 self.error += "; cleanup: " + str(exc)
             else:
                 with self.lock:
-                    if self.pipeline is pipeline:
+                    if self.pipeline is pipeline and self.error != "arm_stop_unconfirmed":
                         self.pipeline = self.bridge = self.executor = self.thread = None
 
     def stop(self):
@@ -600,12 +617,7 @@ class TeleopPreviewCard:
                 thread.join(4.)
                 if thread.is_alive():
                     raise RuntimeError("preview_thread_stop_unconfirmed")
-            self._close_resources(executor, bridge, pipeline)
-            if executor is not None:
-                if executor.capture is not None:
-                    self._finish_recording(executor)
-                if not executor.bus.offline and executor.bus.owner is not None:
-                    self.error = "arm_stop_unconfirmed"
+            self._shutdown(executor, bridge, pipeline)
             with self.lock:
                 self.pipeline = self.bridge = self.executor = self.thread = None
                 self.control_cache = None

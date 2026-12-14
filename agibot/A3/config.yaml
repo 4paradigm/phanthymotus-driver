@@ -110,7 +110,7 @@ plugins:
   teleop_control:
     enabled: true
     # Canvas default is live 14-DOF teleop (actively verifies MDU motion_player port 56444 is closed,
-    # MOTION mode, estop clear, and no external arm commands); pass mode=preview for read-only IK.
+    # MOTION mode, estop clear, and no external arm commands). Set default_mode to preview for read-only IK.
     default_mode: "live"
   hand_control:
     enabled: true

@@ -11,16 +11,6 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
-# fork 在独立解释器中执行。测试替换两个端口和状态目录，不提供线上绕过主机检查的选项。
-LOCAL = """
-from pathlib import Path
-import sys
-import hdu_forward as relay
-relay.STATE_DIR = Path(sys.argv[1])
-relay.PORT = int(sys.argv[2])
-relay.UPSTREAM = ("127.0.0.1", int(sys.argv[3]))
-sys.exit(relay.run(sys.argv[4], "127.0.0.1"))
-"""
 
 
 def listener():
@@ -42,12 +32,47 @@ class RelayTests(unittest.TestCase):
         with listener() as candidate:
             self.address = candidate.getsockname()
 
-    def command(self, action, expected=0):
+    def command(self, action, expected=0, setup=""):
+        # 与 SSH 相同，从 stdin 运行。仅在测试副本中替换主机名、端口和状态目录。
+        source = (HERE / "hdu_forward.py").read_text()
+        entry = source.index('if __name__ == "__main__":')
+        local = (
+            'socket.gethostname = lambda: "hdu"\n'
+            f'STATE_DIR = Path({str(self.state)!r})\n'
+            f'PORT = {self.address[1]}\n'
+            f'UPSTREAM = {self.upstream.getsockname()!r}\n'
+            f'{setup}\n'
+        )
+        args = [action, HOST] if action == "start" else [action]
         result = subprocess.run(
-            [sys.executable, "-B", "-c", LOCAL, str(self.state), str(self.address[1]),
-             str(self.upstream.getsockname()[1]), action],
-            cwd=HERE, capture_output=True, text=True, timeout=8)
+            [sys.executable, "-B", "-", *args], input=source[:entry] + local + source[entry:],
+            cwd=self.state, capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result
+
+    def test_background_session_and_output_are_detached_from_launcher(self):
+        self.addCleanup(self.command, "stop")
+        probe = (
+            "import os, sys\n"
+            "assert os.getsid(0) == os.getpid()\n"
+            "assert sys.stdin.read() == ''\n"
+            "print('daemon stdout', flush=True)\n"
+            "print('daemon stderr', file=sys.stderr, flush=True)\n"
+        )
+        launch = self.command("start", setup=f"DAEMON = {probe!r} + DAEMON")
+        self.assertIn("已在 HDU 后台启动", launch.stdout)
+        self.assertNotIn("daemon", launch.stdout + launch.stderr)
+        log = (self.state / "relay.log").read_text()
+        self.assertIn("daemon stdout", log)
+        self.assertIn("daemon stderr", log)
+        self.command("status")
+
+    def test_failed_daemon_does_not_keep_port_busy(self):
+        self.addCleanup(self.command, "stop")
+        self.command("start", 1, setup='DAEMON = "raise SystemExit(1)"')
+        self.command("status", 3)
+        self.command("start")
+        self.command("status")
 
     def test_round_trip_and_idempotent_controls(self):
         self.command("status", 3)

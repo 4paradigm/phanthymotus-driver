@@ -198,9 +198,22 @@ class RosJointReferenceWriter:
     Construct only after actual control conditions and stop semantics are
     established. It does not own a loop, thread, mode or control lease.
     """
-    def __init__(self, node, message_type):
+    def __init__(self, node, message_type, *, before_publish=None):
         self.node, self.message_type = node, message_type
-        self.publisher = node.create_publisher(message_type, "/motion/control/arm_joint_command", 1)
+        self.before_publish = before_publish
+        self.publisher = None
+        self.begin()
+
+    def begin(self):
+        if self.publisher is None:
+            self.publisher = self.node.create_publisher(self.message_type, "/motion/control/arm_joint_command", 1)
+
+    def cut(self):
+        """Terminate this ROS command stream. This is not a hardware brake RPC."""
+        if self.publisher is not None:
+            if self.node.destroy_publisher(self.publisher) is False:
+                raise RuntimeError("arm_publisher_cut_failed")
+            self.publisher = None
 
     def __call__(self, names, positions, velocities, efforts):
         if (tuple(names) != JOINT_NAMES or tuple(velocities) != (0.,)*14
@@ -213,10 +226,14 @@ class RosJointReferenceWriter:
         message.header.stamp = self.node.get_clock().now().to_msg()
         message.name, message.position = list(JOINT_NAMES), list(q)
         message.velocity, message.effort = [0.]*14, [0.]*14
+        if self.publisher is None:
+            raise ValueError("arm_output_cut")
+        if self.before_publish is not None:
+            self.before_publish(message)
         self.publisher.publish(message)
 
     def close(self):
-        self.node.destroy_publisher(self.publisher)
+        self.cut()
 
 
 class RobotReferenceBus:
@@ -229,13 +246,15 @@ class RobotReferenceBus:
     offline = False
 
     def __init__(self, *, publish, observe, stop_strategy, clock_id, lock_path,
-                 clock=time.monotonic_ns, max_observation_age_ns=200_000_000, forward_deadline=False):
+                 clock=time.monotonic_ns, max_observation_age_ns=200_000_000, forward_deadline=False,
+                 begin_output=None):
         if not all(callable(f) for f in (publish, observe, stop_strategy)):
             raise ValueError("real_output_callbacks_required")
         if not clock_id or type(max_observation_age_ns) is not int or not 0 < max_observation_age_ns <= 5_000_000_000:
             raise ValueError("invalid_control_observation_policy")
         self.publish, self.observe, self.stop_strategy = publish, observe, stop_strategy
         self.forward_deadline = forward_deadline
+        self.begin_output = begin_output
         self.clock, self.clock_id = clock, clock_id
         self.max_age = max_observation_age_ns
         self.lease = ArmLease(lock_path)
@@ -262,6 +281,12 @@ class RobotReferenceBus:
                 raise ValueError("arm_output_recovery_required")
             self._check()
             self.lease.acquire()
+            try:
+                if self.begin_output:
+                    self.begin_output()
+            except Exception:
+                self.lease.release()
+                raise
             self.owner = secrets.token_hex(16)
             self.transmitted = False
             return self.owner

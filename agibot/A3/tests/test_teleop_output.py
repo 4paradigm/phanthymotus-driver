@@ -194,8 +194,16 @@ class RosWriterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             writer(JOINT_NAMES[:7], (0.,)*7, (0.,)*7, (0.,)*7)
         self.assertEqual(len(records), 1)
-        writer.close()
+        writer.cut()
         self.assertEqual(destroyed, [publisher])
+        with self.assertRaisesRegex(ValueError, "arm_output_cut"):
+            writer(JOINT_NAMES, (0.,)*14, (0.,)*14, (0.,)*14)
+        self.assertEqual(len(records), 1)
+        writer.begin()
+        writer(JOINT_NAMES, (0.,)*14, (0.,)*14, (0.,)*14)
+        self.assertEqual(len(records), 2)
+        writer.close()
+        self.assertEqual(destroyed, [publisher, publisher])
 
 
 if __name__ == "__main__":

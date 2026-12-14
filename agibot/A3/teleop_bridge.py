@@ -22,7 +22,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 from .teleop_worker import python_command
-from .teleop_kinematics import finite_vector
+from .teleop_executor import ReferenceExecutor
+from .teleop_kinematics import JOINT_NAMES, finite_vector
 from .teleop_output import RosJointReferenceWriter, decode_emergency, verify_motion_player_stopped
 
 
@@ -61,6 +62,62 @@ class JointSamples:
             return None
         self.dirty = False
         return {"kind": "feedback", "groups": copy.deepcopy(self.groups), "epoch": self.epoch}
+
+
+class ArmSettle:
+    """Observe distinct, same-epoch arm samples after the publisher has been cut."""
+
+    def __init__(self, samples):
+        self.samples = samples
+        self.changed = threading.Condition()
+        self.cut_ns = None
+        self.velocity = None
+        self.low = deque(maxlen=2)
+
+    def update(self, group, msg, received_ns):
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        with self.changed:
+            try:
+                fresh = self.samples.update(group, list(msg.name), list(msg.position), stamp, received_ns)
+            except ValueError:
+                self.low.clear()
+                raise
+            if self.cut_ns is None or not fresh:
+                return
+            if group == "arm" and received_ns > self.cut_ns:
+                velocities = getattr(msg, "velocity", ())
+                valid = (set(msg.name) == set(JOINT_NAMES) and len(velocities) == len(JOINT_NAMES)
+                         and all(type(v) in (int, float) and math.isfinite(v) for v in velocities))
+                self.velocity = max(map(abs, velocities)) if valid else None
+                if self.velocity is not None and self.velocity < .05:
+                    self.low.append(received_ns)
+                else:
+                    self.low.clear()
+            self.changed.notify_all()  # A waist timestamp reset also changes the feedback epoch.
+
+    def cut_and_wait(self, live_writer, stop):
+        epoch = self.samples.epoch
+        live_writer.cut()
+        with self.changed:
+            self.cut_ns = time.monotonic_ns()
+            deadline = time.monotonic() + .4
+            self.velocity = None
+            self.low.clear()
+            try:
+                while not stop.is_set() and self.samples.epoch == epoch:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # At least two consecutive low-speed observations. The last
+                    # must be acquired after the 30 ms command gap, not just read later.
+                    now = time.monotonic_ns()
+                    if (len(self.low) == 2 and self.low[1] > self.cut_ns + ReferenceExecutor.MAX_GAP_NS
+                            and now - ReferenceExecutor.FEEDBACK_AGE_NS <= self.low[0] < self.low[1] <= now):
+                        return True, self.velocity
+                    self.changed.wait(remaining)
+                return False, self.velocity
+            finally:
+                self.cut_ns = None
 
 
 def core_environment(profile):
@@ -213,6 +270,15 @@ class PreviewBridge:
                 events.insert(0, self.latest_mode)
                 self.latest_mode = None
             return events
+
+    def begin_arm_output(self):
+        # Ordered on the same pipe as CUT. Only a new lease can reopen a writer.
+        if not self.live:
+            raise ValueError("live_mode_required_for_arm_output")
+        with self.arm_write_lock:
+            self.check()
+            self.children[1].stdin.write('{"kind":"arm_begin"}\n')
+            self.children[1].stdin.flush()
 
     def stop_arm_output(self, timeout=.6):
         if not self.live:
@@ -388,26 +454,13 @@ def serve(role, protocol):
         threading.Thread(target=reader, daemon=True).start()
     else:
         samples = JointSamples()
-        arm_vel_lock = threading.Lock()
-        arm_vel_cond = threading.Condition(arm_vel_lock)
-        arm_vel_state = {"received_ns": 0, "max_abs_vel": None}
+        settle = ArmSettle(samples)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         def joint(msg, name):
-            now_ns = time.monotonic_ns()
-            stamp = msg.header.stamp.sec*1_000_000_000+msg.header.stamp.nanosec
             try:
-                samples.update(name, list(msg.name), list(msg.position), stamp, now_ns)
+                settle.update(name, msg, time.monotonic_ns())
             except ValueError as exc:
                 emit({"kind": "fault", "reason": str(exc)})
-            if name == "arm" and role == "robot_live":
-                raw_vel = list(getattr(msg, "velocity", ()))
-                max_vel = (max(abs(float(v)) for v in raw_vel)
-                           if len(raw_vel) == 14 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_vel)
-                           else None)
-                with arm_vel_cond:
-                    arm_vel_state["received_ns"] = now_ns
-                    arm_vel_state["max_abs_vel"] = max_vel
-                    arm_vel_cond.notify_all()
         for name in ("arm", "waist"):
             subscriptions.append(node.create_subscription(JointState, f"/motion/control/{name}_joint_state",
                 lambda msg, name=name: joint(msg, name), qos))
@@ -421,16 +474,13 @@ def serve(role, protocol):
             subscriptions.append(pnc_sub)
             from ros2_plugin_proto.msg import RosMsgWrapper
             own_frame_id = f"motus_teleop_live_{os.getpid()}"
-            live_writer = RosJointReferenceWriter(node, JointState)
-            raw_publish = live_writer.publisher.publish
             arm_deadline = None
-            def stamped_publish(msg):
+            def before_publish(msg):
                 msg.header.frame_id = own_frame_id
                 if stop.is_set():
                     raise ValueError("bridge_closed")
                 _check_arm_deadline(arm_deadline)
-                raw_publish(msg)
-            live_writer.publisher.publish = stamped_publish
+            live_writer = RosJointReferenceWriter(node, JointState, before_publish=before_publish)
             def on_estop(msg):
                 now = time.monotonic_ns()
                 try:
@@ -478,31 +528,17 @@ def serve(role, protocol):
                         return
                     try:
                         cmd = json.loads(line)
-                        if cmd.get("kind") == "arm_command":
+                        if cmd.get("kind") == "arm_begin":
+                            if not failed:
+                                live_writer.begin()
+                        elif cmd.get("kind") == "arm_command":
                             if failed:
                                 continue  # A failed writer can only acknowledge a stop.
                             arm_deadline = cmd.get("deadline_ns")
                             _check_arm_deadline(arm_deadline)
                             live_writer(cmd["names"], cmd["positions"], cmd["velocities"], cmd["efforts"])
                         elif cmd.get("kind") == "arm_stop":
-                            # Stop writing and wait for a fresh post-stop arm_joint_state sample
-                            # proving measured joint speeds settled below 0.05 rad/s.
-                            stop_ns = time.monotonic_ns()
-                            deadline = time.monotonic() + .4
-                            settled = False
-                            observed_vel = None
-                            with arm_vel_cond:
-                                while not stop.is_set():
-                                    if (arm_vel_state["received_ns"] >= stop_ns
-                                            and arm_vel_state["max_abs_vel"] is not None):
-                                        observed_vel = arm_vel_state["max_abs_vel"]
-                                        if observed_vel < .05:
-                                            settled = True
-                                            break
-                                    remaining = deadline - time.monotonic()
-                                    if remaining <= 0:
-                                        break
-                                    arm_vel_cond.wait(remaining)
+                            settled, observed_vel = settle.cut_and_wait(live_writer, stop)
                             emit({"kind": "arm_stop_ack", "seq": cmd.get("seq"),
                                   "confirmed": settled,
                                   "max_joint_velocity_rad_s": observed_vel,

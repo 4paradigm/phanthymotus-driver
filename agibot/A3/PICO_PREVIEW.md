@@ -10,7 +10,7 @@
   - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`，默认限速 `0.5 rad/s` + `120 ms` 平滑）。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
   - 生产 Dockerfile 仅打包正式运行模块，不包含离线工程脚本（`teleop_behavior.py`、`teleop_probe.py`、`teleop_evidence.py`）。
-- **`preview` 模式（显式传入 `mode=preview` 或在无机器人环境下默认）**：
+- **`preview` 模式（在驱动配置中设置 `default_mode: "preview"` 并重启驱动）**：
   - 只读接收 PICO 输入与关节反馈，离线计算 FK/IK；机器人域子进程不创建任何命令发布器，头显反馈为 `preview/hold`。
 
 在 [#699](https://github.com/4paradigm/phanthymotus-driver/pull/699) 的基础上增加 [G1 风格画布和双臂轨迹录放](README.md#pico-双臂遥操) 及 [PICO 转发](../../scripts/a3-pico-forward/README.md)。下列实测记录和镜像体积来自 #699，不代表本次集成后已通过现场验证。
@@ -102,10 +102,16 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 部署位置为 ADU，不在 MDU 上安装或运行开发服务。不在机器人宿主机安装数值包或修改 ROS 域、系统配置。
 
 1. 确认 MDU `motion_player` 已停止（`56444` 端口未监听）且运控处于 `MOTION/RUNNING`。
-2. 在画布连接 `teleop_device` 输出（`/teleop/command`）与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`；`config.yaml` 默认 `default_mode: "live"`，也可显式传入 `mode="preview"` 进行只读检查。
+2. 在画布连接 `teleop_device` 输出（`/teleop/command`）与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`；`config.yaml` 默认 `default_mode: "live"`，只读检查需在驱动配置中设置 `default_mode: "preview"`。画布 `start` 只接收连线传入的 `input_topic`，运行模式与 `motion_player` 状态不可由调用者覆盖。
 3. 启动后，`teleop_control` 在独立协调进程及隔离域 42/232 桥接进程中运行；启动及每 4 秒持续探测 MDU `:56444` 确认 `motion_player` 未监听，持续监测 `GetAction`（`MOTION`）、三路急停开关和 `/motion/control/arm_joint_command` 外部写入流。任一前提不满足或超时均自动暂停输出。
-4. 在握把松开状态长按 X+A 1 秒标定；松键后轻握双 Grip 接通实时 14 关节双臂跟随；松开任一握把立即停发并等待 `robot_live` 子进程基于停发后新鲜 `/motion/control/arm_joint_state` 确认 14 关节实测速度全部 `< 0.05 rad/s`（`arm_stop_ack`）后才释放本地租约（超时、仍在运动或桥接异常则 fail-closed 保留租约进故障态）；重握平滑续接；长按 Y+B 1 秒结束本轮。
-5. 数值进程故障后可显式调用 `prepare` 重建；若桥接故障或外部命令侵入，先查明原因再停止并重启卡片。
+4. 松开握把，长按 X+A 1 秒标定。松键后握住两侧 Grip 开始跟随。松开任一握把暂停，双松后重握继续。长按 Y+B 1 秒结束本轮。
+5. 若数值进程异常退出，重新调用画布已有的 `start`。这会重建已退出的求解进程，清除旧目标，等待重新握持。健康会话重复启动不会重建。桥接故障或外部命令侵入时，先查明原因再停止并重启卡片。
+
+### 双臂断流和停稳回执
+
+沿用 [#699 的 CUT 实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/699) 中的停止位置流方式。桥接进程收到 `arm_stop` 后先在写入线程销毁当前 ROS 发布者，再等待停发后源时间戳向前推进的双臂反馈。需要同一代的 14 个关节速度连续低于 0.05 rad/s，且末次观测跨过 30 ms 窗口。原有 400 ms 等待时间不变。未确认时报告 `arm_stop_unconfirmed`，下一轮只有在重新取得控制权后才能创建新发布者。
+
+[AimDK v3.3 §7.1.5](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 描述位置指令流和状态话题，未列出单独的主动停臂 RPC。上述回执只能说明命令流已切断且观测到低速。#699 的保持后断流数据无法证明运动中立即刹停，也不能证明固件已清空旧目标。本次只做离线验证，部署前仍需在受控现场独立核验运动中松握和回放中断的实际停稳情况。
 
 ## 记录和恢复
 

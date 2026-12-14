@@ -184,6 +184,23 @@ class CardTests(unittest.TestCase):
         self.assertEqual(schema["x-action-params"], {name: {"params": args} for name, args in actions.items()})
         self.assertEqual(schema["x-completion"]["actions"], ["play"])
         self.assertEqual(schema["x-resource"], ["arm_l", "arm_r"])
+        self.assertEqual(list(schema["properties"]), ["action", "input_topic", "filename", "action_id"])
+        self.assertEqual(self.card.dispatch("prepare", {})["state"], "error")
+
+    def test_advertised_start_rebuilds_only_a_retired_worker_without_rearming(self):
+        self.start()
+        worker = types.SimpleNamespace(available=False, prepare=lambda: "new-epoch")
+        pipeline = self.card.pipeline
+        with patch.object(pipeline, "worker", worker), patch.object(
+                pipeline, "prepare_worker", wraps=pipeline.prepare_worker) as prepare:
+            self.start()
+            self.assertFalse(pipeline.session.engaged)
+            self.assertEqual(pipeline.session.reason, "worker_ready_regrip_required")
+            self.assertIsNone(self.card.executor.lease)
+            worker.available = True
+            self.start()
+            prepare.assert_called_once()
+            self.assertEqual(len(self.bridges), 1)
 
     def test_actuator_start_and_repeated_start_return_ready_then_stop_idle(self):
         self.assertEqual(self.card.info()["topic_in"], [{"port_id": "command", "format": "data/teleop-cmd"}])
@@ -514,6 +531,7 @@ class LiveTeleopCardTests(unittest.TestCase):
             pipeline_factory=lambda **kw: OfflinePipeline(**kw, solver=self.kin.solve),
             bridge_factory=make_bridge,
             motion_player_probe=lambda: True,
+            default_mode="live",
             clock=lambda: self.input.now,
             background=False,
             recordings_dir=Path(self.tmp.name) / "recordings",
@@ -544,8 +562,7 @@ class LiveTeleopCardTests(unittest.TestCase):
                       "received_ns": self.input.now, "source_stamp_ns": self.input.now}}}
 
     def _start_live(self):
-        res = self.card.dispatch("start", {
-            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": True})
+        res = self.card.dispatch("start", {"input_topic": "/teleop/command"})
         self.assertEqual(res["state"], "ready")
         self.assertEqual(res["mode"], "live")
         self.assertFalse(res["preview_only"])
@@ -664,11 +681,29 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.card.step()
         self.assertEqual(len(self.published), 3)
 
-    def test_live_mode_requires_explicit_motion_player_stopped(self):
-        res = self.card.dispatch("start", {
-            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": False})
-        self.assertEqual(res["state"], "error")
-        self.assertIn("motion_player_stopped", res["error"])
+    def test_background_fault_saves_sent_frames_and_preserves_unconfirmed_stop(self):
+        args = self._capture_live_frames()
+        bus = self.card.executor.bus
+        self.addCleanup(bus.lease.release)
+        self.stop_ack = {"confirmed": False, "reason": "joints_not_confirmed_settled"}
+        self.card.bridge.events.append({"kind": "fault", "reason": "arm_command_write_failed"})
+        with patch.object(self.card.store, "save", wraps=self.card.store.save) as save:
+            self.card._run()  # Run the fault handler synchronously with the simulated bridge.
+            self.assertIsNotNone(bus.owner)
+            self.assertEqual(self.card.info()["error"], "arm_stop_unconfirmed")
+            self.assertEqual(self.card.dispatch("recordings", {})["recordings"], [args["filename"]])
+            inspected = self.card.dispatch("inspect", args)
+            self.assertEqual([f["target_q"] for f in inspected["preview"]], [list(f[1]) for f in self.published])
+            stopped = self.card.dispatch("stop", {})
+            self.assertEqual(stopped["state"], "error")
+            self.assertEqual(stopped["error"], "arm_stop_unconfirmed")
+            self.assertEqual(stopped["last_recording"]["filename"], args["filename"])
+            save.assert_called_once()
+
+    def test_live_mode_cannot_be_overridden_using_unadvertised_parameters(self):
+        for extra in ({"mode": "preview"}, {"motion_player_stopped": True}):
+            res = self.card.dispatch("start", {"input_topic": "/teleop/command", **extra})
+            self.assertEqual(res["error"], "teleop_mode_is_driver_configured")
         self.assertIsNone(self.card.pipeline)
 
     def test_waist_change_pauses_gracefully_without_crashing_card(self):
@@ -870,8 +905,7 @@ class LiveTeleopCardTests(unittest.TestCase):
         def still_open():
             raise ValueError("motion_player_port_56444_still_listening")
         self.card.motion_player_probe = still_open
-        res = self.card.dispatch("start", {
-            "input_topic": "/teleop/command", "mode": "live", "motion_player_stopped": True})
+        res = self.card.dispatch("start", {"input_topic": "/teleop/command"})
         self.assertEqual(res["state"], "error")
         self.assertIn("motion_player_port_56444_still_listening", res["error"])
         self.assertIsNone(self.card.pipeline)
