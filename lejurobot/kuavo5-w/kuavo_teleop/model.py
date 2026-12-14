@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import time
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -122,7 +123,7 @@ def solve_linear(a, b):
 
 
 class PreviewModel:
-    """FK and bounded damped-least-squares IK; output is preview-only."""
+    """FK and bounded damped-least-squares IK for preview and live targets."""
 
     def __init__(self, path=None, *, urdf=None):
         self.path = Path(path) if path else Path(__file__).resolve().parents[1] / "resource/kuavo5w_model.urdf"
@@ -135,6 +136,19 @@ class PreviewModel:
         self.parents = {j.find("child").attrib["link"]: j for j in self.joints.values()}
         self.names = {s: list(ARM_NAMES[s]) for s in SIDES}
         self.chains = {s: self._chain(END_LINKS[s]) for s in SIDES}
+        # URDF geometry is fixed: parse it once, outside the 30 Hz IK loop.
+        self.geometry = {}
+        for side, chain in self.chains.items():
+            self.geometry[side] = []
+            for joint in chain:
+                origin = joint.find('origin')
+                xyz = [float(v) for v in origin.attrib.get('xyz', '0 0 0').split()] if origin is not None else [0.]*3
+                rpy = [float(v) for v in origin.attrib.get('rpy', '0 0 0').split()] if origin is not None else [0.]*3
+                axis = joint.find('axis')
+                self.geometry[side].append((joint.attrib['name'], joint.attrib['type'], xyz,
+                                            rpy_matrix(*rpy),
+                                            [float(v) for v in axis.attrib['xyz'].split()] if axis is not None else None))
+        self.solve_budget_s = None  # live sessions set a per-arm wall-clock budget
         self.limits = {name: (float(j.find("limit").attrib["lower"]),
                               float(j.find("limit").attrib["upper"]))
                        for name, j in self.joints.items() if j.attrib["type"] == "revolute"}
@@ -166,15 +180,10 @@ class PreviewModel:
             raise ValueError("invalid_arm_configuration")
         values = {**self.background_q, **dict(zip(names, q))}
         r, p, axes, origins, points = identity(), [0., 0., 0.], {}, {}, []
-        for joint in self.chains[side]:
-            origin = joint.find("origin")
-            xyz = [float(v) for v in origin.attrib.get("xyz", "0 0 0").split()] if origin is not None else [0.]*3
-            rpy = [float(v) for v in origin.attrib.get("rpy", "0 0 0").split()] if origin is not None else [0.]*3
+        for name, kind, xyz, origin_r, axis in self.geometry[side]:
             p = [a+b for a, b in zip(p, rotate(r, xyz))]
-            r = multiply(r, rpy_matrix(*rpy))
-            name = joint.attrib["name"]
-            if joint.attrib['type'] in ('revolute', 'continuous'):
-                axis = [float(v) for v in joint.find("axis").attrib["xyz"].split()]
+            r = multiply(r, origin_r)
+            if kind in ('revolute', 'continuous'):
                 if name in names:
                     axes[name], origins[name] = rotate(r, axis), list(p)
                     points.append(list(p))
@@ -198,12 +207,14 @@ class PreviewModel:
         bounds = [self.limits[n] for n in self.names[side]]
         if len(q) != 7 or any(not low <= v <= high for v, (low, high) in zip(q, bounds)):
             raise ValueError("invalid_ik_seed")
+        deadline = time.monotonic() + self.solve_budget_s if self.solve_budget_s else None
         for iteration in range(81):
             p, r, points, j = self._fk(side, q)
             ep = [a-b for a, b in zip(target[:3], p)]
             er = rotation_error(target_r, r)
             position, orientation = norm(ep), norm(er)
-            if (position < .003 and orientation < .03) or iteration == 80:
+            if ((position < .003 and orientation < .03) or iteration == 80
+                    or (deadline is not None and time.monotonic() >= deadline)):
                 return {"converged": position < .003 and orientation < .03,
                         "joints": q, "points": points, "position_error_m": position,
                         "orientation_error_rad": orientation, "iterations": iteration}

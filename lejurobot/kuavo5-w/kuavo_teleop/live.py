@@ -1,7 +1,7 @@
-"""Opt-in ROS1 dual-arm/head streaming from a measured runtime-URDF baseline.
+"""ROS1 dual-arm/head streaming from a measured runtime-URDF baseline.
 
-No automatic resume/mode switch and no calibration jog. Pausing stops new
-commands; finishing a software lease is not proof of a physical stop.
+Canvas start prepares BaseArm. Pausing stops new commands; finishing a software
+lease is not proof of a physical stop.
 """
 from __future__ import annotations
 
@@ -71,6 +71,11 @@ class LiveExecutor:
         self._error = None
         self._measured = []
         self._measurement_ns = None
+        self._measurement_model = None
+        self._measurement_sha = None
+        self._measured_poses = {}
+        self._measurement_error = None
+        self._output_active = False
         self._faulted = False
         self._tracking = {'arm': 0., 'head': 0.}
         self.recorder = Recorder(cfg.get('recording_dir') or None)
@@ -99,6 +104,7 @@ class LiveExecutor:
             if not connection[0]:
                 raise RuntimeError('robot_disconnected')
             model = PreviewModel(urdf=snapshot['urdf'])
+            model.solve_budget_s = .004
             model.background_q = dict(zip(BODY_NAMES, q[:4]))
             arms = {s: q[4+i*7:11+i*7] for i, s in enumerate(SIDES)}
             for side in SIDES:
@@ -113,14 +119,29 @@ class LiveExecutor:
             self._error = None
             return {'model': model, 'arms': arms, 'head': q[18:20]}
 
+    def _measure(self):
+        """Read the actual pose independently of mapping and motion readiness."""
+        snapshot, q = self._snapshot()
+        model = self._measurement_model
+        if model is None or self._measurement_sha != snapshot['model_sha256']:
+            model = self._measurement_model = PreviewModel(urdf=snapshot['urdf'])
+            self._measurement_sha = snapshot['model_sha256']
+        model.background_q = dict(zip(BODY_NAMES, q[:4]))
+        forward = {s: model.forward(s, q[4+i*7:11+i*7]) for i, s in enumerate(SIDES)}
+        self._measured = [forward[s][1] for s in SIDES]
+        self._measured_poses = {s: forward[s][0] for s in SIDES}
+        self._measurement_ns = snapshot['capture_ns']
+        self._measurement_error = None
+        return snapshot, q
+
     def prepare(self, *, keep_baseline=False):
         """Resume and verify BaseArm control with a measured-pose hold.
 
-        This is the operator's explicit action. It publishes the measured pose,
-        so it cannot move an arm; it only performs the resume/mode preparation
-        that the teleop card refuses to do on its own.
+        Called on Canvas start. The measured-pose hold cannot move an arm; it
+        performs the controller's required resume/mode preparation.
         """
         with self._lock, self.bundle.tracker.lock:
+            self.stop_publishing('prepare')
             snapshot, q = self._snapshot()
             hold = q[4:18]
             self.bundle.sensors.validate_joint_target('arm', hold)
@@ -140,8 +161,7 @@ class LiveExecutor:
                 self._baseline = None
             self._faulted = False
             self._error = None
-            self._measured = []
-            self._measurement_ns = None
+            self._measure()
             return {'state': 'ready', 'prepared': True, 'preparation': preparation,
                     'model_sha256': snapshot['model_sha256'],
                     'note': 'held the measured pose; recalibrate before streaming'}
@@ -151,12 +171,14 @@ class LiveExecutor:
             return {'enabled': True, 'calibrated': self._baseline is not None,
                     'rate_hz': self.rate_hz, 'max_joint_speed_rad_s': self.max_speed,
                     'published': self._published, 'refused': self._refused,
-                    'leased': bool(self._leases), 'streaming': bool(self._leases) and not self._faulted,
+                    'leased': bool(self._leases), 'streaming': self._output_active,
                     'faulted': self._faulted, 'error': self._error,
                     'max_tracking_error_rad': self.max_tracking,
                     'max_feedback_age_s': self.feedback_grace,
                     'tracking_error_rad': dict(self._tracking),
                     'measured': self._measured, 'measured_monotonic_ns': self._measurement_ns,
+                    'measured_poses': self._measured_poses,
+                    'measurement_error': self._measurement_error,
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
     def command(self, preview):
@@ -185,10 +207,9 @@ class LiveExecutor:
         except RuntimeError as exc:
             if 'control-enable verification' not in str(exc):
                 raise
-            # The enable probe went stale (it expires while nobody reads it).
-            # Re-run the resume/preparation once, then retry: the operator must
-            # not have to notice or act on this.
-            self.prepare(keep_baseline=True)
+            # Refresh the read-only latch verification. Preparing here would
+            # deadlock/reject our own active leases, and can re-enable motors.
+            b.state.verify_enable()
             b.state.require_motion(MODES)
         if b.ros1.connection != self._baseline['connection']:
             raise RuntimeError('robot_connection_changed_recalibrate')
@@ -225,17 +246,17 @@ class LiveExecutor:
 
     def tick(self, preview, engaged, now_mono=None):
         with self._lock, self.bundle.tracker.lock:
-            if self._baseline is not None and not self._faulted:
-                # Keep the measured skeleton fresh even while disconnected, so the
-                # headset can always show the current pose.
-                try:
-                    snapshot_now, q_now = self._snapshot()
-                    model_now = self._baseline['model']
-                    self._measured = [model_now.forward(side, q_now[4 + i * 7:11 + i * 7])[1]
-                                      for i, side in enumerate(SIDES)]
-                    self._measurement_ns = snapshot_now['capture_ns']
-                except Exception:
-                    pass
+            try:
+                snapshot, q = self._measure()
+            except Exception as exc:
+                self._measurement_error = str(exc)
+                self._measured, self._measurement_ns = [], None
+                self._output_active = False
+                if engaged:
+                    self._error = 'measured_joint_feedback_unavailable:' + str(exc)
+                else:
+                    self.stop_publishing('disengaged')
+                return
             if not engaged or preview is None:
                 self.stop_publishing('disengaged')
                 return
@@ -246,24 +267,10 @@ class LiveExecutor:
                 # re-validate everything before the next publish.
                 self._fresh_target(preview)
                 self._require_control()
-                try:
-                    snapshot, q = self._snapshot()
-                except RuntimeError as exc:
-                    if 'measured_joint_feedback_stale' in str(exc):
-                        # A short gap in /joint feedback is not a reason to drop
-                        # the whole session; skip this period and retry.
-                        return
-                    raise
                 if snapshot['model_sha256'] != self._baseline['model_sha256']:
                     raise RuntimeError('robot_model_changed_recalibrate')
                 if max(abs(a-b) for a, b in zip(q[:4], self._baseline['body'])) > .025:
                     raise RuntimeError('lower_body_moved_recalibrate')
-                # Publish the measured skeleton from the joints just read, so the
-                # headset can show the current pose even while not streaming.
-                model_now = self._baseline['model']
-                self._measured = [model_now.forward(s, q[4+i*7:11+i*7])[1]
-                                  for i, s in enumerate(SIDES)]
-                self._measurement_ns = snapshot['capture_ns']
                 target = self.command(preview)
                 if not all(preview['arms'][s].get('converged') is True for s in SIDES):
                     raise RuntimeError('ik_not_converged')
@@ -300,8 +307,6 @@ class LiveExecutor:
                 # Recheck expiry after validation/acquisition, before any write.
                 self._fresh_target(preview)
                 try:
-                    if self._last_mono is None:
-                        self.bundle.zero_head()
                     self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
                         'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
                         'name': [f'joint{i}' for i in range(1, 15)],
@@ -318,6 +323,7 @@ class LiveExecutor:
                 self._measured = [model.forward(s, q[4+i*7:11+i*7])[1] for i, s in enumerate(SIDES)]
                 self._measurement_ns = snapshot['capture_ns']
                 self._published += 1
+                self._output_active = True
                 self._error = None
                 self._faulted = False
             except Exception as exc:
@@ -327,6 +333,7 @@ class LiveExecutor:
                 self._refused += 1
                 self._error = f'{type(exc).__name__}: {exc}'
                 self._faulted = True
+                self._output_active = False
                 # Keep the leases: releasing here would let another card grab the
                 # arms mid-session. Output resumes on the next good period.
                 return
@@ -339,6 +346,7 @@ class LiveExecutor:
             self._leases.clear()
             self._last = self._last_head = None
             self._last_mono = None
+            self._output_active = False
 
     def close(self):
         with self._lock:

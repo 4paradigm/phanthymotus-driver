@@ -370,6 +370,25 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(feedback['visualization']['measured'], [chain, chain])
         self.assertTrue(feedback['visualization']['feedback_fresh'])
 
+    def test_live_feedback_shows_current_pose_and_active_alignment_on_pico(self):
+        self.engage()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pico_feedback', ROOT/'pico/4ultra/ext_vr/feedback.py')
+        pico = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pico)
+        chain = [[0., 0., 1.], [0., .2, 1.], [0., .4, 1.]]
+        self.session.set_execution({
+            'measured': [chain, chain], 'measured_monotonic_ns': self.clock(),
+            'measured_poses': {s: self.session.preview['targets'][s] for s in SIDES},
+            'streaming': True, 'calibrated': True, 'faulted': False, 'error': None})
+        feedback = self.session.feedback()
+        validate_feedback(feedback, instance_id='offline_pico', clock_id='offline-demo', now_ns=self.clock())
+        pico.validate_display(feedback)
+        self.assertEqual(feedback['state'], 'active')
+        self.assertEqual(feedback['alignment']['state'], 'active')
+        self.assertTrue(feedback['visualization']['feedback_fresh'])
+        self.assertEqual(len(feedback['visualization']['measured']), 2)
+
     def test_feedback_marks_itself_stale_once_the_input_ages_out(self):
         self.engage()
         self.clock.now += 301_000_000
@@ -514,8 +533,10 @@ class RecordingTest(unittest.TestCase):
             player._thread.join(5)
             positions = [math.radians(e[2]["position"][0])
                          for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"]
-            self.assertEqual(len(positions), 2)
-            self.assertLessEqual(abs(positions[1] - positions[0]), 0.02)
+            self.assertGreater(len(positions), 100)
+            self.assertTrue(all(abs(b-a) <= .0050001 for a,b in zip(positions, positions[1:])))
+            self.assertAlmostEqual(positions[-1], .9, places=5)
+            self.assertIsNone(player.status()['error'])
 
     def test_playback_aborts_when_the_robot_does_not_follow(self):
         import json
@@ -532,7 +553,7 @@ class RecordingTest(unittest.TestCase):
                 # never moved, so the tracking guard must abort.
                 stream.write(json.dumps({"type": "frame", "t_ns": 5_000_000_000,
                                          "arms": [1.4] * 14, "head": [0.0, 0.0]}) + "\n")
-                stream.write(json.dumps({"type": "complete", "frames": 2}) + "\n")
+                stream.write(json.dumps({"type": "complete", "frames": 2, "duration_ns": 5_000_000_000}) + "\n")
             bundle = FakeBundle([0.] * 20)
             player = Player(bundle, folder)
             player.play(path.name, speed=2.)
@@ -556,7 +577,7 @@ class RecordingTest(unittest.TestCase):
             newest = latest_recording(folder)
             self.assertEqual(newest, names[1])
 
-    def test_player_clamps_the_first_frame_to_the_measured_pose(self):
+    def test_player_slews_to_start_with_measured_following(self):
         import tempfile
         from kuavo_teleop.teach import Player, Recorder
         with tempfile.TemporaryDirectory() as folder:
@@ -566,105 +587,176 @@ class RecordingTest(unittest.TestCase):
             rec.append([1.5] * 14, [0.0, 0.0])
             name = rec.stop()["file"]
             bundle = FakeBundle([0.] * 20)
+            original_publish = bundle.ros1.publish
+            def following_publish(topic, message_type, payload):
+                original_publish(topic, message_type, payload)
+                if topic == '/kuavo_arm_traj':
+                    bundle.sensors.q[4:18] = [math.radians(v) for v in payload['position']]
+                elif topic == '/robot_head_motion_data':
+                    bundle.sensors.q[18:20] = [math.radians(v) for v in payload['joint_data']]
+            bundle.ros1.publish = following_publish
             player = Player(bundle, folder)
             player.play(name, speed=2.)
-            player._thread.join(5)
+            player._thread.join(10)
             first = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][0]
             self.assertLessEqual(abs(math.radians(first[2]["position"][0])), .25 + 1e-6)
+            self.assertLessEqual(abs(math.radians(first[2]["position"][0])), .005 + 1e-6)
+            self.assertGreater(len([e for e in bundle.ros1.published if e[0] == '/kuavo_arm_traj']), 200)
             self.assertFalse(bundle.tracker.active)
             self.assertIsNone(player.status()["error"])
+
+    def test_playback_completion_waits_until_the_mcp_reply_is_sent(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.] * 14, [0., 0.])
+            rec.append([0.] * 14, [0., 0.])
+            name = rec.stop()['file']
+            bundle = FakeBundle([0.] * 20)
+            player = Player(bundle, folder, tool_name='kuavo5w_teaching', await_response=True)
+            result = player.play(name)
+            self.assertEqual(result['status'], 'running')
+            self.assertTrue(getattr(type(result['action_id']), 'response_mark', None))
+            from common.vendor_runtime import jsonable, marked_strings
+            self.assertEqual(marked_strings(result), [result['action_id']])
+            self.assertNotIn('response_mark', json.dumps(jsonable(result)))
+            time.sleep(.05)
+            self.assertTrue(bundle.tracker.active)
+            player.response_sent(result['action_id'])
+            player._thread.join(1)
+            self.assertFalse(bundle.tracker.active)
+            self.assertEqual(player.status()['status'], 'completed')
 
 
 class TeachingCardTest(unittest.TestCase):
     def make(self, folder):
         from kuavo_teleop.teaching import KuavoTeachingPlugin
+        from kuavo_teleop.teach import Recorder
         bundle = FakeBundle([0.] * 20)
-        return KuavoTeachingPlugin({"recording_dir": folder}, "test", None, bundle=bundle), bundle
+        bundle.teleop_recorder = Recorder(folder)
+        bundle.plugins = []
+        plugin = KuavoTeachingPlugin({}, "test", None, bundle=bundle)
+        return plugin, bundle
 
-    def record(self, plugin, frames=2):
+    def record(self, plugin):
         plugin.recorder.start({})
-        for i in range(frames):
-            plugin.recorder.append([0.01 * i] * 14, [0.0, 0.0])
+        plugin.recorder.append([0.] * 14, [0., 0.])
+        plugin.recorder.append([.01] * 14, [0., 0.])
         return plugin.recorder.stop()["file"]
 
-    def test_card_face_matches_the_g1_teaching_card(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            plugin, _ = self.make(folder)
-            tool = plugin.get_tool()
-            enum = tool["inputSchema"]["properties"]["action"]["enum"]
-            self.assertEqual(enum, ["start", "info", "preview", "run", "stop"])
-            self.assertEqual(set(tool["inputSchema"]["x-action-params"]), set(enum))
-            self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["run"], "timeout": 610})
-            self.assertIn("x-workbench", tool["inputSchema"])
-            self.assertIn("asset_id", tool["inputSchema"]["properties"])
+    def trial(self, plugin, name):
+        draft = plugin.dispatch("new", {"filename": name})
+        self.assertNotIn('error', draft)
+        args = {'draft_id': draft['id']}
+        preview = plugin.dispatch('trial', args)
+        self.assertFalse(preview['executed'])
+        result = plugin.dispatch('trial', dict(args, execute=True, preview_id=preview['preview_id'],
+                                               workspace_clear=True, take_control=True))
+        self.assertEqual(result['state'], 'running')
+        plugin.response_sent(result['action_id'])
+        plugin.workbench.observer.join(3)
+        self.assertEqual(plugin.workbench.draft['trial']['status'], 'completed')
+        return draft
 
-    def test_preview_is_read_only_and_run_needs_a_fresh_token(self):
+    def test_card_uses_the_same_workbench_and_public_actions_as_g1(self):
+        import tempfile
+        from kuavo_teleop.teaching import KuavoTeachingAdapter
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            from skill_workbench import TeachingPlugin
+            schema = plugin.get_tool()['inputSchema']
+            public = schema['x-action-params']
+            self.assertEqual(set(public), {'start', 'info', 'preview', 'run', 'stop', 'import', 'export'})
+            self.assertEqual(schema['x-workbench']['protocol'], 'motus.workbench/1')
+            self.assertEqual(schema['x-workbench']['entry'], 'ui')
+            self.assertIn({'const': 'ui', 'title': '录制技能'}, schema['properties']['action']['oneOf'])
+            ui = plugin.dispatch('ui', {})
+            self.assertEqual(ui['html'], TeachingPlugin(KuavoTeachingAdapter(bundle, plugin.recorder),
+                                                       folder, 'reference').dispatch('ui', {})['html'])
+            info = plugin.dispatch('info', {})
+            self.assertEqual([g['count'] for g in info['presentation']['joint_groups']], [7, 7, 2])
+            self.assertEqual(bundle.ros1.published, [])
+
+    def test_trial_save_preview_and_run_complete_on_the_same_action(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
             plugin, bundle = self.make(folder)
             name = self.record(plugin)
-            preview = plugin.dispatch("preview", {"asset_id": name})
-            self.assertEqual(preview["state"], "preview")
-            self.assertEqual(preview["frames"], 2)
-            self.assertTrue(preview["confirmation_required"])
+            draft = self.trial(plugin, name)
+            saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '抬手',
+                'conditions': '周围清空', 'effect_confirmed': True})
+            self.assertIn('skill', saved)
+            count = len(bundle.ros1.published)
+            preview = plugin.dispatch('preview', {'asset_id': saved['asset_id']})
+            self.assertEqual(len(bundle.ros1.published), count)
+            self.assertTrue(preview['confirmation_required'])
+            result = plugin.dispatch('run', {'asset_id': saved['asset_id'], 'execute': True,
+                'preview_id': preview['preview_id'], 'workspace_clear': True, 'take_control': True})
+            self.assertEqual(result['state'], 'running')
+            plugin.response_sent(result['action_id'])
+            plugin.workbench.observer.join(3)
+            self.assertEqual(plugin.dispatch('info', {})['last_run']['action_id'], result['action_id'])
+            self.assertEqual(plugin.dispatch('info', {})['last_run']['status'], 'completed')
+            self.assertFalse(bundle.tracker.active)
+            plugin.stop()
+
+    def test_trial_refuses_missing_confirmation_and_mistyped_token(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            draft = plugin.dispatch('new', {'filename': self.record(plugin)})
+            args = {'draft_id': draft['id']}
+            preview = plugin.dispatch('trial', args)
+            for extra in ({'preview_id': 'mistyped', 'workspace_clear': True, 'take_control': True},
+                          {'preview_id': preview['preview_id'], 'workspace_clear': False, 'take_control': True}):
+                result = plugin.dispatch('trial', dict(args, execute=True, **extra))
+                self.assertEqual(result['state'], 'error')
+                self.assertEqual(bundle.ros1.published, [])
+
+    def test_editing_a_recording_invalidates_the_preview(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            name = self.record(plugin)
+            draft = plugin.dispatch('new', {'filename': name})
+            args = {'draft_id': draft['id']}
+            preview = plugin.dispatch('trial', args)
+            path = Path(folder)/name
+            path.write_text(path.read_text().replace('0.01', '0.02'))
+            result = plugin.dispatch('trial', dict(args, execute=True, preview_id=preview['preview_id'],
+                                                   workspace_clear=True, take_control=True))
+            self.assertEqual(result['state'], 'error')
             self.assertEqual(bundle.ros1.published, [])
-            refused = plugin.dispatch("run", {"asset_id": "kuavo5w-missing.jsonl",
-                                              "execute": True, "workspace_clear": True,
-                                              "take_control": True, "preview_id": "x"})
-            self.assertEqual(refused["state"], "error")
-            started = plugin.dispatch("run", {"asset_id": name, "execute": True,
-                                              "workspace_clear": True, "take_control": True,
-                                              "preview_id": preview["preview_id"]})
-            self.assertEqual(started["state"], "playing")
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline and not bundle.ros1.published:
-                time.sleep(.02)
-            self.assertTrue(bundle.ros1.published)
-            plugin.stop()
 
-    def test_run_without_any_preview_is_refused(self):
+    def test_incomplete_or_external_recordings_are_rejected(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
-            plugin, _ = self.make(folder)
+            plugin, bundle = self.make(folder)
             name = self.record(plugin)
-            result = plugin.dispatch("run", {"asset_id": name, "execute": True,
-                                             "workspace_clear": True, "take_control": True,
-                                             "preview_id": "x"})
-            self.assertEqual(result["state"], "error")
-            self.assertIn("preview", result["error"])
+            path = Path(folder)/name
+            path.write_text('\n'.join(path.read_text().splitlines()[:-1]))
+            for filename in (name, '../outside.jsonl'):
+                result = plugin.dispatch('new', {'filename': filename})
+                self.assertEqual(result['state'], 'error')
+            self.assertEqual(bundle.ros1.published, [])
 
-    def test_run_accepts_the_recent_preview_for_the_same_asset(self):
+    def test_import_and_export_preserve_the_recording_and_require_a_trial(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
             plugin, _ = self.make(folder)
-            name = self.record(plugin)
-            plugin.dispatch("preview", {"asset_id": name})
-            result = plugin.dispatch("run", {"asset_id": name, "execute": True,
-                                             "workspace_clear": True, "take_control": True,
-                                             "preview_id": "mistyped"})
-            self.assertEqual(result["state"], "playing")
-            plugin.stop()
-
-    def test_run_requires_the_confirmation_flags(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            plugin, _ = self.make(folder)
-            name = self.record(plugin)
-            preview = plugin.dispatch("preview", {"asset_id": name})
-            for args in ({"execute": True, "workspace_clear": False, "take_control": True},
-                         {"execute": True, "workspace_clear": True, "take_control": False},
-                         {"execute": False, "workspace_clear": True, "take_control": True}):
-                result = plugin.dispatch("run", dict(args, asset_id=name,
-                                                     preview_id=preview["preview_id"]))
-                self.assertEqual(result["state"], "error")
-
-    def test_unknown_asset_is_rejected(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            plugin, _ = self.make(folder)
-            result = plugin.dispatch("preview", {"asset_id": "kuavo5w-missing.jsonl"})
-            self.assertEqual(result["state"], "error")
+            draft = self.trial(plugin, self.record(plugin))
+            saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '抬手',
+                'conditions': '路径畅通', 'effect_confirmed': True})
+            exported = plugin.dispatch('export', {'asset_id': saved['asset_id']})
+            self.assertTrue(Path(exported['path']).is_file())
+            # Import into another local asset directory, as on a second robot.
+            other, bundle = self.make(str(Path(folder)/'second'))
+            imported = other.dispatch('import', {'package': exported['path']})
+            self.assertTrue(imported['requires_local_trial'])
+            self.assertIsNone(imported['draft']['trial'])
+            self.assertEqual(bundle.ros1.published, [])
 
 
 class ModelTest(unittest.TestCase):
@@ -865,7 +957,7 @@ class PluginTest(unittest.TestCase):
                        flags=__future__.annotations.compiler_flag)
         exec(code, namespace)
         ros1 = types.SimpleNamespace(advertise=lambda *args: None)
-        bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
+        bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True, "mode": "preview"}}}, "test", ros1, None)
         self.assertEqual([t["name"] for t in bundle.get_all_tools()],
                          ["teleop_control", "kuavo5w_teaching"])
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "info"})["state"], "idle")
@@ -969,6 +1061,9 @@ class FakeROS1:
 
 
 class FakeState:
+    def verify_enable(self):
+        return None
+
     motion_blocked = False
     motion_send_uncertain = False
 
@@ -1040,7 +1135,7 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertEqual(len(arms[2]["position"]), 14)
         last = [e for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"][-1]
         self.assertAlmostEqual(last[2]["position"][0], math.degrees(.2), places=3)
-        self.assertEqual(bundle.head_zeroed, 1)
+        self.assertEqual(bundle.head_zeroed, 0)
 
     def test_period_slew_caps_each_joint(self):
         executor, bundle = self.make(max_joint_speed_rad_s=.3, rate_hz=30,

@@ -17,7 +17,7 @@ from common.teleop_contract import (
     COMMAND_FORMAT, FEEDBACK_FORMAT, FEEDBACK_SCHEMA, MAX_INPUT_AGE_NS,
     STATE_TOPIC, validate_input,
 )
-from .model import PreviewModel, SIDES, multiply, quaternion_matrix, rotate, transpose
+from .model import PreviewModel, SIDES, identity, multiply, norm, quaternion_matrix, rotate, rotation_error, transpose
 
 INPUT_GRACE_NS = 750_000_000  # slow frames pause output but keep the mapping
 IK_HOLD_FRAMES = 30          # 1 s of unreachable targets before dropping
@@ -285,7 +285,7 @@ class PreviewSession:
                     self.state = "ready"
                     return
                 return
-            if (self.anchor is None and self.baseline_provider is not None
+            if (not self.require_chord and self.anchor is None and self.baseline_provider is not None
                     and all(self.latest[s]["grip"] >= .5 for s in SIDES)):
                 # Live with no baseline yet: a double grip is the operator's
                 # explicit request to connect, so capture and anchor here. This
@@ -348,7 +348,23 @@ class PreviewSession:
                     results[side] = self.model.solve(side, relaxed, self._seed[side])
                 if all(r["converged"] for r in results.values()):
                     fell_back = True
-            if not all(r["converged"] for r in results.values()):
+            bounded_live = bool(getattr(self.model, 'solve_budget_s', None))
+            if bounded_live and not all(r['converged'] for r in results.values()):
+                # Continue towards the reachable part of the request across
+                # frames. Repeated full solves used to stall feedback long enough
+                # for PICO to expire it. The executor still slews and validates
+                # every joint; convergence below describes the feasible target.
+                for side in SIDES:
+                    result = results[side]
+                    if result['converged']:
+                        continue
+                    pose, points = self.model.forward(side, result['joints'])
+                    result['requested_position_error_m'] = result['position_error_m']
+                    result['requested_orientation_error_rad'] = result['orientation_error_rad']
+                    result.update(converged=True, points=points,
+                                  position_error_m=0., orientation_error_rad=0., target_limited=True)
+                    targets[side] = pose
+            if not bounded_live and not all(r["converged"] for r in results.values()):
                 # Reach past the workspace: shrink the operator's displacement and
                 # retry, so the arm keeps following as far as it can instead of
                 # stopping dead at the edge.
@@ -473,23 +489,46 @@ class PreviewSession:
             execution = self.execution_status
             streaming = bool(execution and execution['streaming'] and self.engaged and fresh)
             measured_fresh = bool(execution and execution.get('measured_monotonic_ns') is not None
-                                  and 0 <= self.clock()-execution['measured_monotonic_ns'] <= 1_500_000_000)
+                                  and len(execution.get('measured', [])) == 2
+                                  and 0 <= self.clock()-execution['measured_monotonic_ns'] <= 750_000_000)
+            reason = 'live_streaming' if streaming else info['reason']
+            state = 'active' if streaming else info['state']
+            if execution and execution.get('error') and not streaming:
+                reason = execution['error']
+                state = 'hold'
+            alignment = {'state': 'unavailable', 'ready': False}
+            poses = execution.get('measured_poses', {}) if execution else {}
+            if fresh and measured_fresh and all(s in poses for s in SIDES):
+                for side in SIDES:
+                    target = preview['targets'][side]
+                    measured = poses[side]
+                    alignment[side] = {
+                        'position_error_m': norm([a-b for a,b in zip(target[:3], measured[:3])]),
+                        'orientation_error_rad': norm(rotation_error(quaternion_matrix(target[3:]),
+                                                                    quaternion_matrix(measured[3:]))),
+                        'position_tolerance_m': .08, 'orientation_tolerance_rad': .5}
+                aligned = all(alignment[s]['position_error_m'] <= .08
+                              and alignment[s]['orientation_error_rad'] <= .5 for s in SIDES)
+                alignment['state'] = 'active' if streaming else 'ready' if aligned else 'unaligned'
+                alignment['ready'] = alignment['state'] == 'ready'
             return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
                     "control_instance_id": self.instance_id, "server_epoch": self.server_epoch,
                     "sequence": self.feedback_sequence, "emitted_monotonic_ns": self.clock(),
                     "clock_id": self.clock_id, "source_sequence": frame["sequence"],
                     "connection_epoch": frame["connection_epoch"], "space_epoch": frame["space_epoch"],
                     "operator_session_id": None, "mapping_epoch": self.mapping_epoch,
-                    "state": info["state"], "reason": ('live_streaming' if streaming else info["reason"]),
+                    "state": state, "reason": reason,
+                    "mode": "live" if execution else "shadow",
                     "capabilities": ["dual_arm", "head" if execution else "head_preview"],
                     "execution": {"mode": "live" if execution else "shadow",
                                   "armed": bool(execution and execution['calibrated'] and not execution['faulted']),
                                   "started": streaming, "actuation_enabled": streaming}, "receipts": [],
-                    "visualization": {"available": preview is not None, "stale": not fresh,
+                    "visualization": {"available": preview is not None or measured_fresh,
+                                      "stale": not fresh and not measured_fresh,
                                       "feedback_fresh": measured_fresh if execution else fresh,
                                       "measured": execution['measured'] if measured_fresh else [],
                                       "intent_age_ms": max(0, (self.clock()-frame["received_monotonic_ns"])/1e6),
                                       "shoulder_height": sum(preview["arms"][s]["points"][0][2] for s in SIDES)/2 if preview else 0.,
                                       "targets": [preview["targets"][s][:3] for s in SIDES] if preview else [],
                                       "ik": [preview["arms"][s]["points"] for s in SIDES] if preview else []},
-                    "alignment": {"state": "unavailable", "ready": False}}
+                    "alignment": alignment}

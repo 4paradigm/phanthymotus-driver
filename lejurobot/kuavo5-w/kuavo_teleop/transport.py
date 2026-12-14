@@ -116,7 +116,6 @@ class PreviewBus:
                             logging.getLogger(__name__).warning(
                                 "teleop tick raised: %s", exc)
                         self.session.set_execution(self.executor.status())
-                        self.session.set_execution(self.executor.status())
                     feedback = self.session.feedback(self.run_id)
                     if feedback is not None:
                         message = String()

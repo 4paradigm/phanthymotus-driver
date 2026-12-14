@@ -1217,8 +1217,8 @@ class KuavoBundle:
             # The card ships in this image, so a deployment whose config.yaml
             # predates it must not need a manual edit to see it. An explicit
             # plugins.teleop_control entry always wins, including enabled: false.
-            teleop_config = {'enabled': True, 'mode': 'preview'}
-            print('[bundle] plugins.teleop_control absent: enabling preview default', flush=True)
+            teleop_config = {'enabled': True, 'mode': 'live'}
+            print('[bundle] plugins.teleop_control absent: enabling live teleop', flush=True)
         self._teleop_loaded = bool(teleop_config.get('enabled', False))
         if self._teleop_loaded:
             from kuavo_teleop import KuavoTeleopPlugin
@@ -1803,7 +1803,7 @@ class KuavoBundle:
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
         for plugin in self.plugins:
-            if plugin.PREFIX == 'teleop_control':
+            if plugin.PREFIX in ('teleop_control', 'kuavo5w_teaching'):
                 plugin.stop()
         self.state.close()
         self.spatial_map.close()

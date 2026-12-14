@@ -16,9 +16,9 @@ class KuavoTeleopPlugin:
     def __init__(self, plugin_cfg, namespace, ros2, *, session=None, bus_factory=None,
                  bundle=None, executor_factory=None):
         plugin_cfg = plugin_cfg or {}
-        self.mode = plugin_cfg.get("mode", "preview")
+        self.mode = plugin_cfg.get("mode", "live" if bundle is not None else "preview")
         self.session = session or PreviewSession(
-            require_chord=bool((plugin_cfg.get("live") or {}).get("require_chord", True)))
+            require_chord=bool((plugin_cfg.get("live") or {}).get("require_chord", False)))
         self.ros2 = ros2
         self._bus_factory = bus_factory
         self._bundle = bundle
@@ -181,7 +181,7 @@ class KuavoTeleopPlugin:
         if self._executor is not None and self._executor.recorder.status()["recording"]:
             raise ValueError("stop_recording_before_playback")
         if not name:
-            name = latest_recording()
+            name = latest_recording(self._recording_dir())
             if not name:
                 raise ValueError("no_recordings: record_start then record_stop first")
         if not str(name).endswith(".jsonl"):
@@ -190,8 +190,12 @@ class KuavoTeleopPlugin:
             self._executor.prepare()
         if self._player is None:
             from .teach import Player as _Player
-            self._player = _Player(self._bundle, self._recording_dir())
+            self._player = _Player(self._bundle, self._recording_dir(), await_response=True)
         return self._player.play(name, speed=speed or 1.)
+
+    def response_sent(self, action_id):
+        if self._player is not None:
+            self._player.response_sent(action_id)
 
     def _status(self):
         bus = self._bus
@@ -218,12 +222,15 @@ class KuavoTeleopPlugin:
                 self.stop()
                 return self.dispatch("info", {})
             if action == "record_start":
-                return self._recorder().start({"source": "teleop_control"})
+                meta = {"source": "teleop_control"}
+                if self._bundle is not None:
+                    meta['binding'] = {'model_sha256': self._bundle.sensors.teleop_snapshot()['model_sha256']}
+                return self._recorder().start(meta)
             if action == "record_stop":
                 return self._recorder().stop()
             if action == "recordings":
                 from .teach import list_recordings
-                return {"recordings": list_recordings()}
+                return {"recordings": list_recordings(self._recording_dir())}
             if action == "inspect":
                 return self._inspect(args.get("filename") or args.get("file"))
             if action == "start_difference":
@@ -276,6 +283,10 @@ class KuavoTeleopPlugin:
             # Do not hold the lifecycle lock while waiting for ROS startup: stop
             # can cancel this generation and the session fences late callbacks.
             try:
+                if self._executor is not None:
+                    # Prepare before accepting input; never reset a mapping after
+                    # the headset has already gripped and begun streaming.
+                    self._executor.prepare()
                 bus.start()
             except Exception:
                 self._cancel_start(bus)
@@ -283,14 +294,6 @@ class KuavoTeleopPlugin:
             with self._lock:
                 if generation != self._generation:
                     raise ValueError("teleop_start_cancelled")
-            if self._executor is not None:
-                # G1 semantics: starting the project also resumes control, so the
-                # card face needs no separate prepare action.
-                try:
-                    self._executor.prepare()
-                    self.session.reset_mapping()
-                except (ValueError, RuntimeError) as exc:
-                    LOGGER.warning("teleop prepare on start failed: %s", exc)
             return self.dispatch("info", {})
         except (ValueError, RuntimeError) as exc:
             return {"state": "error", "error": str(exc), "mode": self.mode,

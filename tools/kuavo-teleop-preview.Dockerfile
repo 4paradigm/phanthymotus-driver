@@ -3,6 +3,7 @@ ARG ROS_BASE_IMAGE=ros:humble-ros-base
 FROM ${ROS_BASE_IMAGE}
 WORKDIR /src
 COPY common/ /src/common/
+COPY unitree/g1/skill_workbench/ /src/unitree/g1/skill_workbench/
 COPY lejurobot/kuavo5-w/kuavo_teleop/ /src/lejurobot/kuavo5-w/kuavo_teleop/
 COPY lejurobot/kuavo5-w/resource/kuavo5w_model.urdf /src/lejurobot/kuavo5-w/resource/kuavo5w_model.urdf
 COPY lejurobot/kuavo5-w/dds-local.xml /src/lejurobot/kuavo5-w/dds-local.xml

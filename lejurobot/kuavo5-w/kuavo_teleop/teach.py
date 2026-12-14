@@ -28,6 +28,10 @@ MAX_BYTES = 64 * 1024 * 1024
 HEAD_LIMITS_DEG = (30., 25.)
 
 
+class AcceptedActionId(str):
+    response_mark = 'kuavo_playback_accepted'
+
+
 def default_directory():
     base = os.environ.get('KUAVO_DATA_DIR') or '/config'
     return Path(base) / 'kuavo5w' / 'teleop_recordings'
@@ -171,7 +175,10 @@ def latest_recording(directory=None):
 
 
 def read_recording(path):
+    if Path(path).stat().st_size > MAX_BYTES:
+        raise ValueError('recording_too_large')
     frames, header = [], None
+    summary = None
     with Path(path).open() as stream:
         first = True
         for line in stream:
@@ -183,8 +190,15 @@ def read_recording(path):
                     raise ValueError('recording_schema_mismatch')
                 header, first = value, False
                 continue
-            if value.get('type') != 'frame':
+            if summary is not None:
+                raise ValueError('recording_data_after_complete')
+            if value.get('type') == 'complete':
+                summary = value
                 continue
+            if value.get('type') != 'frame' or len(frames) >= MAX_FRAMES:
+                raise ValueError('invalid_recording_frame')
+            if type(value.get('t_ns')) is not int or value['t_ns'] < 0:
+                raise ValueError('invalid_recording_time')
             frames.append({'t_ns': int(value['t_ns']),
                            'arms': _numbers(value['arms'], 14, 'arms'),
                            'head': _numbers(value['head'], 2, 'head')})
@@ -192,6 +206,9 @@ def read_recording(path):
         raise ValueError('recording_empty')
     if len(frames) < 2:
         raise ValueError('recording_too_short')
+    if (not summary or summary.get('error') or summary.get('frames') != len(frames)
+            or summary.get('duration_ns') != frames[-1]['t_ns']):
+        raise ValueError('recording_incomplete')
     for previous, current in zip(frames, frames[1:]):
         if current['t_ns'] < previous['t_ns']:
             raise ValueError('recording_time_regressed')
@@ -201,8 +218,11 @@ def read_recording(path):
 class Player:
     """Replays a recording on the robot topics under the teleop leases."""
 
-    def __init__(self, bundle, directory=None):
+    def __init__(self, bundle, directory=None, *, tool_name='teleop_control', await_response=False):
         self.bundle = bundle
+        self.tool_name = tool_name
+        self.await_response = await_response
+        self._response_sent = threading.Event()
         self.directory = Path(directory or default_directory())
         self._lock = threading.RLock()
         self._thread = None
@@ -213,11 +233,17 @@ class Player:
         self._published = 0
         self._file = None
         self._tracking = 0.
+        self._action_id = None
+        self._outcome = 'idle'
 
     def status(self):
         with self._lock:
             return {'state': self._state, 'file': self._file, 'published': self._published,
                     'error': self._error, 'playing': self._state == 'playing',
+                    'action_id': str(self._action_id) if self._action_id else None,
+                    'status': self._outcome,
+                    'result': {'error': self._error, 'physical_stop_confirmed': False,
+                               'published': self._published},
                     'tracking_error_rad': round(self._tracking, 3)}
 
     def play(self, name, *, speed=1., start='measured'):
@@ -232,31 +258,49 @@ class Player:
             if not math.isfinite(speed) or not .1 <= speed <= 2.:
                 raise ValueError('playback_speed_must_be_between_0.1_and_2')
             self.bundle.state.require_motion(MODES)
+            with self.bundle.tracker.lock:
+                self._acquire(frames[0])
+            self._response_sent.clear()
             self._stop.clear()
             self._published, self._error, self._file = 0, None, name
             self._state = 'playing'
+            self._outcome = 'running'
             self._thread = threading.Thread(target=self._run, args=(frames, speed, start),
                                             name='kuavo-teleop-playback', daemon=True)
             self._thread.start()
             return {'state': 'playing', 'file': name, 'frames': len(frames), 'speed': speed,
+                    'action_id': AcceptedActionId(self._action_id) if self.await_response
+                                 else self._action_id, 'status': 'running',
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
 
     def stop(self):
         self._stop.set()
+        self._response_sent.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(3)
+            if thread.is_alive():
+                raise RuntimeError('playback_stop_timeout_authority_unresolved')
         return self.status()
+
+    def response_sent(self, action_id):
+        if str(action_id) == str(self._action_id):
+            self._response_sent.set()
 
     # -- internals -------------------------------------------------------
     def _acquire(self, first):
-        measured = self.bundle.sensors.joint_positions()[0][4:18]
-        for values, now, limit in ((first['arms'], measured, .25),):
-            for i, want in enumerate(values):
-                values[i] = max(now[i] - limit, min(now[i] + limit, want))
-        for channel in CHANNELS:
-            aid, _ = self.bundle.tracker.begin(channel, 'teleop_control', notify=False)
-            self._leases[channel] = aid
+        self.bundle.sensors.validate_joint_target('arm', first['arms'])
+        try:
+            for channel in CHANNELS:
+                aid, _ = self.bundle.tracker.begin(channel, self.tool_name, notify=channel == 'arms')
+                self._leases[channel] = aid
+            self._action_id = self._leases['arms']
+        except Exception:
+            for channel, aid in list(self._leases.items()):
+                self.bundle.tracker.finish(channel, aid, self.tool_name, 'cancelled',
+                                           {'reason': 'playback_acquire_failed'})
+            self._leases.clear()
+            raise
 
     def _publish(self, frame):
         self.bundle.sensors.validate_joint_target('arm', frame['arms'])
@@ -269,13 +313,41 @@ class Player:
         self.bundle.ros1.publish(HEAD_TOPIC, 'kuavo_msgs/robotHeadMotionData',
                                  {'joint_data': [math.degrees(v) for v in head]})
 
+    def _send_checked(self, arms, head):
+        with self.bundle.tracker.lock:
+            if self._stop.is_set() or not all(self.bundle.tracker.current(c, aid)
+                                              for c, aid in self._leases.items()):
+                raise RuntimeError('playback_lease_cancelled')
+            self.bundle.state.require_motion(MODES)
+            q = self.bundle.sensors.joint_positions()[0]
+            self._tracking = max(abs(a-b) for a,b in zip(q[4:20], arms+head))
+            if self._tracking > MAX_TRACKING_RAD:
+                raise RuntimeError(f'playback_tracking_error:err={self._tracking:.2f}rad')
+            self._publish({'arms': arms, 'head': head})
+            self._published += 1
+
+    def _approach(self, first):
+        q = self.bundle.sensors.joint_positions()[0]
+        arms, head = list(q[4:18]), list(q[18:20])
+        if any(abs(v) > math.radians(d) for v,d in zip(head, HEAD_LIMITS_DEG)):
+            raise RuntimeError('measured_head_outside_card_limits')
+        target_head = [max(-math.radians(d), min(math.radians(d), v))
+                       for v,d in zip(first['head'], HEAD_LIMITS_DEG)]
+        while max(abs(a-b) for a,b in zip(arms+head, first['arms']+target_head)) > 1e-6:
+            if self._stop.wait(1/60):
+                break
+            arms = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a)) for a,b in zip(arms, first['arms'])]
+            head = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a)) for a,b in zip(head, target_head)]
+            self._send_checked(arms, head)
+        return {'arms': arms, 'head': head}
+
     def _run(self, frames, speed, start):
         try:
-            self.bundle.zero_head()
-            self._acquire(frames[0])
-            previous, previous_t = frames[0], 0.
+            previous, previous_t = self._approach(frames[0]), 0.
             origin = time.monotonic()
-            for frame in frames:
+            # The approach already reaches frame zero. Replaying it again is
+            # harmless but loses one period and can make short clips jitter.
+            for frame in frames[1:]:
                 if self._stop.is_set():
                     break
                 for channel, aid in self._leases.items():
@@ -289,35 +361,36 @@ class Player:
                     time.sleep(min(remaining, .05))
                 if self._stop.is_set():
                     break
-                # A recording can contain a step (an edit, a dropped frame). Slew
-                # it instead of replaying a jump the motors will complain about.
-                dt = max(frame['t_ns'] - previous_t, 0) / 1e9
-                limit = max(MAX_STEP_RAD, .3 * dt) * speed
-                commanded = [
-                    max(prev - limit, min(prev + limit, want))
-                    for prev, want in zip(previous['arms'], frame['arms'])
-                ]
-                measured = list(self.bundle.sensors.joint_positions()[0][4:18])
-                # Compare against what we are about to command: if the robot is
-                # already far from it, the replay is out of sync with reality.
-                self._tracking = max(abs(a - b) for a, b in zip(measured, commanded))
-                if self._tracking > MAX_TRACKING_RAD:
-                    raise RuntimeError(f'playback_tracking_error:err={self._tracking:.2f}rad')
-                self._publish({'arms': commanded, 'head': frame['head']})
-                previous, previous_t = {'arms': commanded, 'head': frame['head']}, frame['t_ns']
-                self._published += 1
-            with self._lock:
-                self._state = 'idle'
+                # Even a malformed recording gap cannot turn into one large
+                # joint command. Interpolate at a bounded motor command rate.
+                target_head = [max(-math.radians(d), min(math.radians(d), v))
+                               for v,d in zip(frame['head'], HEAD_LIMITS_DEG)]
+                while max(abs(a-b) for a,b in zip(previous['arms']+previous['head'],
+                                                  frame['arms']+target_head)) > 1e-6:
+                    if self._stop.wait(1/60):
+                        break
+                    arms = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a))
+                            for a,b in zip(previous['arms'], frame['arms'])]
+                    head = [a+max(-MAX_STEP_RAD, min(MAX_STEP_RAD, b-a))
+                            for a,b in zip(previous['head'], target_head)]
+                    self._send_checked(arms, head)
+                    previous = {'arms': arms, 'head': head}
+                previous_t = frame['t_ns']
+            outcome = 'cancelled' if self._stop.is_set() else 'completed'
         except Exception as exc:
             with self._lock:
                 self._error = f'{type(exc).__name__}: {exc}'
-                self._state = 'error'
+                outcome = 'error'
         finally:
-            with self._lock:
-                for channel, aid in list(self._leases.items()):
+            if self.await_response and not self._response_sent.wait(5):
+                outcome = 'error'
+                self._error = 'playback_response_not_confirmed'
+            with self._lock, self.bundle.tracker.lock:
+                for channel, aid in reversed(list(self._leases.items())):
                     if self.bundle.tracker.current(channel, aid):
-                        self.bundle.tracker.finish(channel, aid, 'teleop_control', 'completed',
-                                                   {'reason': 'playback_finished'})
+                        self.bundle.tracker.finish(channel, aid, self.tool_name, outcome,
+                                                   {'reason': self._error or 'playback_finished',
+                                                    'physical_stop_confirmed': False})
                 self._leases.clear()
-                if self._state == 'playing':
-                    self._state = 'idle'
+                self._outcome = outcome
+                self._state = 'error' if outcome == 'error' else 'idle'
