@@ -196,51 +196,115 @@ def _back_project_depth(depth, info, image_x, image_y):
 class DepthCamera:
     """Depth + intrinsics + TF for one camera; owned by one ROS node."""
 
+    @classmethod
+    def start(cls, depth_max_age_s, *, cancel_event):
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.node import Node
+
+        node = Node("q5_arm_pose_camera")
+        executor = None
+        try:
+            camera = cls(node, depth_max_age_s, cancel_event=cancel_event)
+            executor = SingleThreadedExecutor(context=node.context)
+            executor.add_node(node)
+            camera._executor = executor
+            camera._thread = threading.Thread(target=camera._spin, name="q5_arm_pose_camera", daemon=True)
+            camera._thread.start()
+            return camera
+        except Exception:
+            if executor is not None:
+                executor.shutdown()
+            node.destroy_node()
+            raise
+
+    def _spin(self):
+        try:
+            while not self._stopped.is_set() and self.node.context.ok():
+                self._executor.spin_once(timeout_sec=0.02)
+        except Exception as exc:
+            if not self._stopped.is_set() and self.node.context.ok():
+                self.node.get_logger().error(f"arm_pose camera executor stopped: {exc!r}")
+        finally:
+            self._stopped.set()
+            self.wake()
+            # Only the spin thread can know that the last callback has returned.
+            try:
+                self._executor.remove_node(self.node)
+                self._executor.shutdown()
+            finally:
+                self.node.destroy_node()
+
+    def running(self):
+        return not self._stopped.is_set()
+
+    def close(self):
+        self._stopped.set()
+        self._thread.join(timeout=STOP_JOIN_TIMEOUT_S)
+        if self._thread.is_alive():
+            print(f"[{CARD}] Camera shutdown timed out; cleanup pending on spin thread", flush=True)
+
     def __init__(self, node, depth_max_age_s=DEPTH_MAX_AGE_S, *, cancel_event=None):
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
         from sensor_msgs.msg import CameraInfo, Image
         from tf2_ros import Buffer, TransformListener
 
         self.node = node
+        self._stopped = threading.Event()
         self._depth_max_age_s = depth_max_age_s
         self._cancel = cancel_event if cancel_event is not None else threading.Event()
         self._camera_data = threading.Condition()
         self._depth = None
         self._camera_info = None
         self._image_type = Image
-        self._depth_qos = qos_profile_sensor_data
+        self._depth_frames = 0
+        self._info_received_at = None
+        # Keep both subscriptions in the same group across depth reconnects.
+        self._camera_group = MutuallyExclusiveCallbackGroup()
+        self._depth_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST,
+            depth=1, durability=DurabilityPolicy.VOLATILE)
         self._depth_subscribed_at = time.monotonic()
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, node)
-        self._depth_subscription = node.create_subscription(Image, DEPTH_TOPIC, self._on_depth,
-                                                            qos_profile_sensor_data)
-        node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info, qos_profile_sensor_data)
+        self._depth_subscription = self._subscribe_depth()
+        node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info,
+                                 qos_profile_sensor_data, callback_group=self._camera_group)
+
+    def _subscribe_depth(self):
+        return self.node.create_subscription(self._image_type, DEPTH_TOPIC, self._on_depth,
+                                             self._depth_qos, callback_group=self._camera_group)
 
     def _on_depth(self, depth):
         with self._camera_data:
             self._depth = depth, time.monotonic()
+            self._depth_frames += 1
             self._camera_data.notify_all()
 
     def _on_camera_info(self, info):
         with self._camera_data:
             self._camera_info = info
+            self._info_received_at = time.monotonic()
             self._camera_data.notify_all()
 
     def wake(self):
         with self._camera_data:
             self._camera_data.notify_all()
 
-    def _recover_depth_subscription(self, depth_max_age_s):
+    def _depth_retry_at(self):
+        last_frame = self._depth[1] if self._depth is not None else self._depth_subscribed_at
+        return max(last_frame, self._depth_subscribed_at) + max(DEPTH_RECONNECT_AFTER_S, self._depth_max_age_s)
+
+    def _recover_depth_subscription(self):
         # Called with the camera condition held so concurrent requests share one retry.
         now = time.monotonic()
         last_frame = self._depth[1] if self._depth is not None else self._depth_subscribed_at
-        if now - max(last_frame, self._depth_subscribed_at) < max(DEPTH_RECONNECT_AFTER_S, depth_max_age_s):
+        if now < self._depth_retry_at():
             return
         # Keep the last receive timestamp for diagnostics if the replacement also stalls.
         self._depth_subscribed_at = now
         try:
-            replacement = self.node.create_subscription(self._image_type, DEPTH_TOPIC, self._on_depth,
-                                                        self._depth_qos)
+            replacement = self._subscribe_depth()
         except Exception as exc:
             self.node.get_logger().warning(f"Could not recreate aligned depth subscription: {exc}")
             return
@@ -268,20 +332,31 @@ class DepthCamera:
 
         while True:
             with self._camera_data:
+                wake_at = deadline
                 if not self._cancel.is_set() and tf_error is None and not camera_ready():
-                    self._recover_depth_subscription(depth_max_age_s)
-                ready = self._camera_data.wait_for(lambda: self._cancel.is_set() or camera_ready(),
-                                                   timeout=max(0.0, deadline - time.monotonic()))
+                    self._recover_depth_subscription()
+                    # A stalled stream can cross the retry threshold during this request.
+                    wake_at = min(deadline, self._depth_retry_at())
+                ready = self._camera_data.wait_for(
+                    lambda: self._cancel.is_set() or self._stopped.is_set() or camera_ready(),
+                    timeout=max(0.0, wake_at - time.monotonic()))
                 if self._cancel.is_set():
                     raise CameraError("CANCELLED", "Move cancelled while waiting for camera data")
+                if self._stopped.is_set():
+                    raise CameraError("DEPTH_UNAVAILABLE", "Camera executor stopped")
+                if not ready and wake_at <= time.monotonic() < deadline:
+                    continue
                 sample, info = self._depth, self._camera_info
+                frames, info_at = self._depth_frames, self._info_received_at
             if not ready:
                 if tf_error is not None:
                     raise tf_error
                 depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
+                info_age = "never" if info_at is None else f"{time.monotonic() - info_at:.3f} s"
                 self.node.get_logger().warning(
                     f"Could not get camera data: depth age={depth_age}, "
-                    f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
+                    f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s, "
+                    f"depth_frames={frames}, camera_info_age={info_age}"
                 )
                 raise CameraError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
             depth = sample[0]
@@ -393,6 +468,7 @@ class Plugin:
         self._hardware_enable = config.get("hardware_enable") is True
         self._transport = None
         self._camera = None
+        self._close_camera_on_idle = False
         self._state_lock = threading.Lock()
         self._active = None
         self._cancel = threading.Event()
@@ -479,16 +555,39 @@ class Plugin:
                     self._transport = _RosTransport(self._executor, self._on_feedback)
                 except ImportError:
                     pass
-                node = getattr(self._transport, "node", None)
-                if node is not None:
-                    try:
-                        # Start collecting TF before the first image-guided request.
-                        self._camera = DepthCamera(node, self._depth_max_age, cancel_event=self._cancel)
-                    except Exception as exc:
-                        node.get_logger().warning(f"Could not initialize arm_pose camera: {exc}")
+            node = getattr(self._transport, "node", None)
+            if node is not None and not self._active:
+                try:
+                    self._ensure_camera()
+                except Exception as exc:
+                    node.get_logger().warning(f"Could not initialize arm_pose camera: {exc}")
             return {"state": "ready" if self._transport is not None else "unavailable"}
 
+    def _ensure_camera(self):
+        # Caller holds _state_lock. Warm up TF before the first image request.
+        if self._camera is not None and not self._camera.running():
+            self._close_camera()
+        if self._camera is None:
+            self._camera = DepthCamera.start(self._depth_max_age, cancel_event=self._cancel)
+        return self._camera
+
     def stop(self):
+        result = self._cancel_motion()
+        with self._state_lock:
+            if self._active:
+                # The move may still be inside a TF lookup after the bounded join.
+                self._close_camera_on_idle = True
+            else:
+                self._close_camera()
+        return result
+
+    def _close_camera(self):
+        self._close_camera_on_idle = False
+        if self._camera is not None:
+            self._camera.close()
+            self._camera = None
+
+    def _cancel_motion(self):
         with self._state_lock:
             self._cancel.set()
             worker = self._worker
@@ -500,10 +599,16 @@ class Plugin:
         # controller may still travel to the last setpoint.
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=STOP_JOIN_TIMEOUT_S)
-        return {"state": "idle"}
+        with self._state_lock:
+            if self._active:
+                return {"state": self._info()["state"], "action_id": self._active}
+            return {"state": "idle"}
 
     def _info(self):
-        return {"state": "moving" if self._active else "idle",
+        state = "idle"
+        if self._active:
+            state = "stopping" if self._cancel.is_set() else "moving"
+        return {"state": state,
                 "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
                 "action_id": self._active}
 
@@ -533,7 +638,8 @@ class Plugin:
         if action == "start":
             return self.start()
         if action == "stop":
-            return self.stop()
+            # Canvas cancellation keeps depth and TF warm until bundle shutdown.
+            return self._cancel_motion()
         if action == "info":
             with self._state_lock:
                 return self._info()
@@ -698,12 +804,15 @@ class Plugin:
         return None
 
     def _image_location(self, coordinates):
+        with self._state_lock:
+            if self._cancel.is_set():
+                raise MotionError("CANCELLED", "Move cancelled before camera localization")
+            try:
+                camera = self._ensure_camera()
+            except Exception as exc:
+                raise MotionError("DEPTH_UNAVAILABLE", f"Could not start camera: {exc}") from exc
         try:
-            if self._camera is None:
-                self._camera = DepthCamera(self._transport.node, self._depth_max_age, cancel_event=self._cancel)
-            return self._camera.locate(*coordinates)
-        except ImportError as exc:
-            raise MotionError("DEPTH_UNAVAILABLE", "Q5 camera ROS interfaces unavailable") from exc
+            return camera.locate(*coordinates)
         except CameraError as exc:
             raise MotionError(exc.code, str(exc)) from exc
 
@@ -784,15 +893,26 @@ class Plugin:
                 # completed move holds the planned target instead of the lagging
                 # measurement, matching the other Q5 body cards.
                 try:
-                    self._hold(names, exact)
-                except Exception:
-                    pass
+                    held = self._hold(names, exact)
+                    hold_error = "No hold command was published"
+                except Exception as exc:
+                    held = False
+                    hold_error = str(exc)
+                if not held:
+                    print(f"[{CARD}] action_id={action_id} HOLD_FAILED: {hold_error}", flush=True)
+                    if status == "completed":
+                        status = "error"
+                        result.update(_error("HOLD_FAILED", hold_error))
+                    else:
+                        result["hold_error"] = hold_error
             with self._state_lock:
                 if acquired:
                     self._router.release(CARD)
                 self._active = None
                 if self._worker is threading.current_thread():
                     self._worker = None
+                if self._close_camera_on_idle:
+                    self._close_camera()
         notify(action_id, status, {**result, **vision}, CARD)
 
     def _follow(self, channel, target, baseline, settle_deadline, tolerance, speed, *, approach=None):

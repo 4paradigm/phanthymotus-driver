@@ -2,10 +2,12 @@
 
 import json
 import math
+import struct
+import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import arm_pose
 
@@ -95,6 +97,366 @@ class FakeMotion:
         )
 
 
+def make_camera():
+    """Build a DepthCamera without ROS: only the cached depth/TF state is used."""
+    camera = arm_pose.DepthCamera.__new__(arm_pose.DepthCamera)
+    camera.node = Mock()
+    camera._depth_max_age_s = arm_pose.DEPTH_MAX_AGE_S
+    camera._cancel = threading.Event()
+    camera._stopped = threading.Event()
+    camera._camera_data = threading.Condition()
+    camera._image_type = object()
+    camera._depth_qos = object()
+    camera._camera_group = object()
+    camera._depth_frames = 0
+    camera._info_received_at = None
+    camera._depth_subscription = object()
+    camera._depth_subscribed_at = time.monotonic()
+    camera._depth = None
+    camera._camera_info = None
+    camera._tf = Mock()
+    return camera
+
+
+class CameraPointTests(unittest.TestCase):
+    def test_cancellation_wakes_a_wait_for_depth(self):
+        camera = make_camera()
+        waiting = threading.Event()
+        failures = []
+        original_wait_for = camera._camera_data.wait_for
+
+        def wait_for_depth(check, timeout):
+            waiting.set()
+            return original_wait_for(check, timeout)
+
+        def locate():
+            try:
+                camera.locate(0, 0)
+            except arm_pose.CameraError as exc:
+                failures.append(exc.code)
+
+        modules = {"rclpy.time": SimpleNamespace(Time=SimpleNamespace()),
+                   "tf2_ros": SimpleNamespace(ExtrapolationException=LookupError)}
+        with (patch.dict("sys.modules", modules),
+              patch.object(camera._camera_data, "wait_for", side_effect=wait_for_depth)):
+            worker = threading.Thread(target=locate, daemon=True)
+            worker.start()
+            self.assertTrue(waiting.wait(1))
+            camera._cancel.set()
+            camera.wake()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, ["CANCELLED"])
+
+    def test_locate_returns_a_base_link_point_through_tf(self):
+        camera = make_camera()
+        stamp = SimpleNamespace(nanoseconds=123)
+        header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
+        depth = SimpleNamespace(header=header, width=2, height=2, encoding="16UC1",
+                                step=6, is_bigendian=True, data=struct.pack(">6H", 0, 1000, 0, 1000, 2000, 0))
+        info = SimpleNamespace(header=header, width=2, height=2, k=(2, 0, 0, 0, 2, 0, 0, 0, 1), d=[])
+        camera._on_depth(depth)
+        camera._on_camera_info(info)
+        transform = SimpleNamespace(rotation=SimpleNamespace(x=0, y=0, z=0, w=1),
+                                    translation=SimpleNamespace(x=2, y=3, z=4))
+        camera._tf.lookup_transform.return_value = SimpleNamespace(transform=transform)
+
+        class ExtrapolatedTF(LookupError):
+            pass
+
+        class MissingTF(LookupError):
+            pass
+
+        modules = {
+            "rclpy.duration": SimpleNamespace(Duration=lambda *, seconds: seconds),
+            "rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda msg: msg)),
+            "tf2_ros": SimpleNamespace(TransformException=LookupError,
+                                       ExtrapolationException=ExtrapolatedTF, LookupException=MissingTF),
+        }
+        with patch.dict("sys.modules", modules):
+            result = camera.locate(0, 0)
+            self.assertEqual(result, {"state": "located", "frame_id": "base_link",
+                                      "point": {"x": 5.0, "y": 7.0, "z": 10.0}, "depth_m": 2.0,
+                                      "camera_origin": {"x": 4.0, "y": 6.0, "z": 8.0},
+                                      "pixel": {"u": 1, "v": 1}, "depth_stamp_ns": 123,
+                                      "transform_source": "vendor_confirmed_coincident_mount"})
+            self.assertEqual(camera._tf.lookup_transform.call_args_list, [
+                call("camera_link", "color_optical_frame", stamp),
+                call("base_link", "head_rs_link", stamp),
+            ])
+
+            with self.assertRaises(arm_pose.CameraError) as failure:
+                camera.locate(-1, -1)
+            self.assertEqual(failure.exception.code, "DEPTH_INVALID")
+
+            camera._tf.lookup_transform.side_effect = LookupError
+            with self.assertRaises(arm_pose.CameraError) as failure:
+                camera.locate(1, 1)
+            self.assertEqual(failure.exception.code, "CAMERA_TF_UNAVAILABLE")
+
+            half_turn_component = math.sqrt(0.5)
+            base_from_head = SimpleNamespace(
+                rotation=SimpleNamespace(x=0, y=0, z=half_turn_component, w=half_turn_component),
+                translation=transform.translation,
+            )
+            camera_from_optical = SimpleNamespace(
+                rotation=transform.rotation, translation=SimpleNamespace(x=0, y=1, z=0),
+            )
+            camera._tf.lookup_transform.reset_mock()
+            camera._tf.lookup_transform.side_effect = [
+                MissingTF("camera_link not available"),
+                SimpleNamespace(transform=camera_from_optical),
+                ExtrapolatedTF("TF has not arrived"),
+                SimpleNamespace(transform=base_from_head),
+            ]
+            location = camera.locate(0, 0)
+            self.assertEqual(location["state"], "located")
+            self.assertEqual(location["transform_source"], "vendor_confirmed_coincident_mount")
+            for axis, expected in zip("xyz", (0.0, 4.0, 6.0)):
+                self.assertAlmostEqual(location["point"][axis], expected)
+            for axis, expected in zip("xyz", (1.0, 3.0, 4.0)):
+                self.assertAlmostEqual(location["camera_origin"][axis], expected)
+            self.assertEqual(camera._tf.lookup_transform.call_args_list, [
+                call("camera_link", "color_optical_frame", stamp),
+                call("camera_link", "color_optical_frame", stamp, timeout=0.5),
+                call("base_link", "head_rs_link", stamp),
+                call("base_link", "head_rs_link", stamp, timeout=0.5),
+            ])
+
+            camera._tf.lookup_transform.side_effect = [
+                SimpleNamespace(transform=camera_from_optical),
+                LookupError("missing head transform"),
+            ]
+            with self.assertRaises(arm_pose.CameraError) as failure:
+                camera.locate(0, 0)
+            self.assertEqual(failure.exception.code, "CAMERA_TF_UNAVAILABLE")
+            camera.node.get_logger.return_value.warning.assert_called_with(
+                "TF base_link <- head_rs_link at depth stamp 123 ns: LookupError: missing head transform"
+            )
+
+            new_stamp = SimpleNamespace(nanoseconds=124)
+            new_header = SimpleNamespace(frame_id=header.frame_id, stamp=new_stamp)
+            new_depth = SimpleNamespace(**(vars(depth) | {"header": new_header}))
+            camera._tf.lookup_transform.reset_mock()
+            camera._tf.lookup_transform.side_effect = [
+                SimpleNamespace(transform=camera_from_optical),
+                ExtrapolatedTF("Depth frame predates the TF buffer"),
+                ExtrapolatedTF("Depth frame predates the TF buffer"),
+                SimpleNamespace(transform=camera_from_optical),
+                SimpleNamespace(transform=base_from_head),
+            ]
+
+            def deliver_newer_depth(check, timeout):
+                if check():
+                    return True
+                camera._on_depth(depth)
+                self.assertFalse(check(), "A duplicate depth timestamp must not be retried")
+                camera._on_depth(new_depth)
+                return check()
+
+            with patch.object(camera._camera_data, "wait_for", side_effect=deliver_newer_depth):
+                self.assertEqual(camera.locate(0, 0)["depth_stamp_ns"], 124)
+            self.assertEqual(camera._tf.lookup_transform.call_args_list[-2:], [
+                call("camera_link", "color_optical_frame", new_stamp),
+                call("base_link", "head_rs_link", new_stamp),
+            ])
+
+            camera._depth = depth, time.monotonic() - 2
+            with patch.object(camera._camera_data, "wait_for", side_effect=lambda check, timeout: check()) as wait:
+                with self.assertRaises(arm_pose.CameraError) as failure:
+                    camera.locate(0, 0)
+                self.assertEqual(failure.exception.code, "DEPTH_UNAVAILABLE")
+                self.assertGreater(wait.call_args.kwargs["timeout"], 0)
+                self.assertLessEqual(wait.call_args.kwargs["timeout"], arm_pose.CAMERA_SAMPLE_WAIT_S)
+            self.assertIn("camera_info_received=True", camera.node.get_logger.return_value.warning.call_args.args[0])
+
+            def deliver_fresh_depth(check, timeout):
+                self.assertFalse(check())
+                camera._on_depth(depth)
+                return check()
+
+            camera._tf.lookup_transform.side_effect = None
+            def deliver_after_observed_gap(check, timeout):
+                self.assertGreater(timeout, 2.668)
+                return deliver_fresh_depth(check, timeout)
+
+            with patch.object(camera._camera_data, "wait_for", side_effect=deliver_after_observed_gap):
+                self.assertEqual(camera.locate(0, 0)["state"], "located")
+
+            # A long-running stall recreates only the depth subscription. Failed
+            # retries share the same cooldown, keeping the original cache stale.
+            camera._depth_subscribed_at = time.monotonic() - 120
+            camera._depth = depth, camera._depth_subscribed_at
+            previous_subscription = camera._depth_subscription
+            with patch.object(camera._camera_data, "wait_for", side_effect=lambda check, timeout: check()):
+                for _ in range(2):
+                    with self.assertRaises(arm_pose.CameraError) as failure:
+                        camera.locate(0, 0)
+                    self.assertEqual(failure.exception.code, "DEPTH_UNAVAILABLE")
+            camera.node.destroy_subscription.assert_called_once_with(previous_subscription)
+            camera.node.create_subscription.assert_called_once_with(
+                camera._image_type, arm_pose.DEPTH_TOPIC, camera._on_depth, camera._depth_qos,
+                callback_group=camera._camera_group)
+            with patch.object(camera._camera_data, "wait_for", side_effect=deliver_fresh_depth):
+                self.assertEqual(camera.locate(0, 0)["state"], "located")
+
+
+class DepthSubscriptionTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0
+        self.node = Mock()
+        self.group = object()
+        self.qos = SimpleNamespace(
+            QoSProfile=SimpleNamespace, HistoryPolicy=Mock(), ReliabilityPolicy=Mock(),
+            DurabilityPolicy=Mock(), qos_profile_sensor_data=object())
+        modules = {
+            "rclpy.callback_groups": SimpleNamespace(MutuallyExclusiveCallbackGroup=lambda: self.group),
+            "rclpy.qos": self.qos,
+            "rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda stamp: stamp)),
+            "sensor_msgs.msg": SimpleNamespace(CameraInfo=object, Image=object),
+            "tf2_ros": SimpleNamespace(Buffer=Mock(), TransformListener=Mock(), ExtrapolationException=LookupError),
+        }
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        for context in (patch.dict("sys.modules", modules), patch.object(arm_pose, "time", clock)):
+            context.start()
+            self.addCleanup(context.stop)
+        self.camera = arm_pose.DepthCamera(self.node)
+        self.depth = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(nanoseconds=1)))
+        self.camera._on_depth(self.depth)
+        self.camera._on_camera_info(object())
+        self.waits = []
+
+    def advance(self, check, timeout):
+        self.waits.append(timeout)
+        self.now += timeout
+        return check()
+
+    def test_dedicated_executor_receives_callbacks_and_closes(self):
+        node, executor = Mock(), Mock()
+        received = threading.Event()
+        def spin_once(timeout_sec):
+            if not received.is_set():
+                node.create_subscription.call_args_list[0].args[2](self.depth)
+                received.set()
+            else:
+                time.sleep(timeout_sec)
+
+        executor.spin_once.side_effect = spin_once
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=Mock(return_value=executor))}
+        with patch.dict("sys.modules", modules):
+            camera = arm_pose.DepthCamera.start(0.5, cancel_event=threading.Event())
+            try:
+                self.assertTrue(received.wait(1))
+                self.assertIs(camera._depth[0], self.depth)
+                self.assertIsNot(camera._thread, threading.current_thread())
+                modules["rclpy.node"].Node.assert_called_once_with("q5_arm_pose_camera")
+                executor.add_node.assert_called_once_with(node)
+            finally:
+                camera.close()
+        self.assertFalse(camera._thread.is_alive())
+        executor.remove_node.assert_called_once_with(node)
+        executor.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+
+    def test_close_timeout_leaves_cleanup_to_spin_thread(self):
+        node, executor = Mock(), Mock()
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked_spin(timeout_sec):
+            entered.set()
+            release.wait(3)
+
+        executor.spin_once.side_effect = blocked_spin
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=Mock(return_value=executor))}
+        with patch.dict("sys.modules", modules), patch.object(arm_pose, "STOP_JOIN_TIMEOUT_S", 0.01):
+            camera = arm_pose.DepthCamera.start(0.5, cancel_event=threading.Event())
+            try:
+                self.assertTrue(entered.wait(1))
+                camera.close()
+                node.destroy_node.assert_not_called()
+                executor.shutdown.assert_not_called()
+            finally:
+                release.set()
+                camera._thread.join(1)
+        self.assertFalse(camera._thread.is_alive())
+        executor.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+
+    def test_camera_start_failure_releases_node_and_executor(self):
+        node, executor = Mock(), Mock()
+        executor.add_node.side_effect = RuntimeError("cannot attach")
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=Mock(return_value=executor))}
+        with patch.dict("sys.modules", modules), self.assertRaisesRegex(RuntimeError, "cannot attach"):
+            arm_pose.DepthCamera.start(0.5, cancel_event=threading.Event())
+        executor.shutdown.assert_called_once()
+        node.destroy_node.assert_called_once()
+
+    def test_stopped_executor_rejects_cached_frame(self):
+        self.camera._stopped.set()
+        with self.assertRaises(arm_pose.CameraError) as failure:
+            self.camera.locate(0, 0)
+        self.assertEqual(failure.exception.code, "DEPTH_UNAVAILABLE")
+
+    def test_next_location_restarts_failed_executor(self):
+        node, executor = Mock(), Mock()
+        executor.spin_once.side_effect = RuntimeError("spin failed")
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=Mock(return_value=executor))}
+        with patch.dict("sys.modules", modules):
+            failed = arm_pose.DepthCamera.start(0.5, cancel_event=threading.Event())
+            self.assertTrue(failed._stopped.wait(1))
+        card = arm_pose.make_plugin({}, "", object(), FakeClient(Mock()))
+        card._camera = failed
+        with patch.object(arm_pose.DepthCamera, "start") as restart:
+            result = card._image_location((0, 0))
+        node.destroy_node.assert_called_once()
+        restart.assert_called_once_with(card._depth_max_age, cancel_event=card._cancel)
+        self.assertIs(result, restart.return_value.locate.return_value)
+        restart.return_value.locate.assert_called_once_with(0, 0)
+
+    def test_retry_during_wait_uses_same_latest_frame_subscription(self):
+        initial, info = self.node.create_subscription.call_args_list
+        qos = initial.args[3]
+        self.assertEqual(qos.depth, 1)
+        self.assertIs(qos.reliability, self.qos.ReliabilityPolicy.BEST_EFFORT)
+        self.assertIs(qos.history, self.qos.HistoryPolicy.KEEP_LAST)
+        self.assertIs(qos.durability, self.qos.DurabilityPolicy.VOLATILE)
+        self.assertIs(initial.kwargs["callback_group"], self.group)
+        self.assertIs(info.kwargs["callback_group"], self.group)
+        self.now += 3
+
+        def deliver_after_retry(check, timeout):
+            if self.node.create_subscription.call_count == 3:
+                self.waits.append(timeout)
+                self.camera._on_depth(self.depth)
+                return check()
+            return self.advance(check, timeout)
+
+        with (patch.object(self.camera._camera_data, "wait_for", side_effect=deliver_after_retry),
+              patch.object(self.camera, "_locate_frame", return_value="located")):
+            self.assertEqual(self.camera.locate(0, 0), "located")
+        self.assertEqual(self.waits, [2, 2])
+        self.assertEqual(self.node.create_subscription.call_args, initial)
+        self.node.destroy_subscription.assert_called_once()
+
+    def test_failed_retry_preserves_subscription_and_deadline(self):
+        self.now += 3
+        self.node.create_subscription.side_effect = RuntimeError("unavailable")
+        with patch.object(self.camera._camera_data, "wait_for", side_effect=self.advance):
+            with self.assertRaises(arm_pose.CameraError) as failure:
+                self.camera.locate(0, 0)
+        self.assertEqual(failure.exception.code, "DEPTH_UNAVAILABLE")
+        self.assertEqual(self.waits, [2, 2])
+        self.assertEqual(self.node.create_subscription.call_count, 3)
+        self.node.destroy_subscription.assert_not_called()
+        warning = self.node.get_logger.return_value.warning.call_args.args[0]
+        self.assertIn("depth_frames=1", warning)
+        self.assertIn("camera_info_age=7.000 s", warning)
+
+
 class ArmPoseTests(unittest.TestCase):
     def setUp(self):
         self.mpc = FakeMotion()
@@ -124,7 +486,8 @@ class ArmPoseTests(unittest.TestCase):
             frame += 1
             card._on_feedback(self.mpc.feedback(frame))
             if cancel and self.mpc.waypoints:
-                self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
+                self.assertEqual(card.dispatch("stop", {}), {"state": "stopping", "action_id": started["action_id"]})
+                self.assertEqual(card.dispatch("info", {})["state"], "stopping")
                 self.assertEqual(card.dispatch("move", args)["error_code"], "BUSY")
             return card._cancel.is_set()
 
@@ -187,8 +550,14 @@ class ArmPoseTests(unittest.TestCase):
               patch.object(arm_pose, "DepthCamera") as camera):
             self.assertEqual(card.start(), {"state": "ready"})
             self.assertEqual(card.start(), {"state": "ready"})
-        camera.assert_called_once_with(transport.node, arm_pose.DEPTH_MAX_AGE_S, cancel_event=card._cancel)
-        self.assertIs(card._camera, camera.return_value)
+        camera.start.assert_called_once_with(arm_pose.DEPTH_MAX_AGE_S, cancel_event=card._cancel)
+        self.assertIs(card._camera, camera.start.return_value)
+        card.dispatch("stop", {})
+        card._camera.close.assert_not_called()
+        card.stop()
+        card.stop()
+        camera.start.return_value.close.assert_called_once()
+        self.assertIsNone(card._camera)
 
     def test_rejects_invalid_arguments(self):
         card = self.start_card(hardware_enable=True)
@@ -414,10 +783,12 @@ class ArmPoseTests(unittest.TestCase):
             card.stop()
             return location
 
-        card._camera.locate.side_effect = cancel_locate
+        camera = card._camera
+        camera.locate.side_effect = cancel_locate
         status, result = self.run_move(card, image_xy=(0.2, -0.1))
         self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
-        card._camera.wake.assert_called_once()
+        camera.wake.assert_called_once()
+        camera.close.assert_called_once()
         card._router.publish.assert_not_called()
 
     def test_pose_reports_both_wrist_mounting_faces_without_motion(self):
@@ -639,6 +1010,19 @@ class ArmPoseTests(unittest.TestCase):
                 self.assertEqual((status, result["error_code"]), ("error", "COMMAND_IN_PROGRESS"))
                 self.assertFalse(self.mpc.requests or self.mpc.waypoints)
                 self.assertFalse(router.acquire("arm_gesture"))
+
+    def test_failed_hold_does_not_report_success(self):
+        card = self.start_card(hardware_enable=True)
+        with patch.object(card, "_hold", return_value=False):
+            status, result = self.run_move(card)
+        self.assertEqual((status, result["state"], result["error_code"]), ("error", "error", "HOLD_FAILED"))
+
+    def test_hold_exception_preserves_cancellation(self):
+        card = self.start_card(hardware_enable=True)
+        with patch.object(card, "_hold", side_effect=RuntimeError("publish failed")):
+            status, result = self.run_move(card, cancel=True)
+        self.assertEqual((status, result["error_code"]), ("cancelled", "CANCELLED"))
+        self.assertEqual(result["hold_error"], "publish failed")
 
     def test_cancel_stops_sending_and_releases_body_command_lease(self):
         card = self.start_card(hardware_enable=True)
