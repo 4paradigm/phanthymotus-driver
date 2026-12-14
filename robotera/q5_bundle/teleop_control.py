@@ -735,10 +735,12 @@ class Plugin:
     def start(self):
         # Bundle 生命周期钩子（start_all 调用）：无副作用，仅返回状态，
         # 不建立操作员会话。真正的会话开始走 begin_session（MCP action=start）。
+        # 生命周期启动必须报告 ready：平台开启智能控制后据此判断卡片是否已启动；
+        # 操作员会话是否建立由 started 单独表达，不能把未开会话当成卡片未启动。
         if not self._available:
             return {"state": "unavailable", "reason": "numpy_unavailable"}
-        return {"ok": True, "state": "ready" if self._started else "idle",
-                "mode": self._mode, "started": self._started}
+        return {"ok": True, "state": "ready", "mode": self._mode,
+                "started": self._started, "session_started": self._started}
 
     def begin_session(self, args=None):
         if not self._available:

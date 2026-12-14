@@ -572,7 +572,10 @@ def t_calibrate_before_begin():
 # Bundle 生命周期 start() 无副作用；MCP action=start 才建立会话
 def t_lifecycle_hook():
     plugin = Plugin({"mode": "shadow"}, "", None, MockClient(False))
-    plugin.start()  # start_all 调用，无副作用
+    lifecycle = plugin.start()  # start_all 调用，无副作用
+    # 生命周期已启动必须报 ready，否则平台开启智能控制后仍认为卡片没启动。
+    assert lifecycle.get("state") == "ready"
+    assert lifecycle.get("session_started") is False
     assert plugin._started is False
     r = plugin.dispatch("start", {})  # 操作者 begin
     assert r.get("ok") and plugin._started is True
