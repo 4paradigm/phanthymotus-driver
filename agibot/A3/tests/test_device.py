@@ -395,6 +395,70 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(card.start()["state"], "idle")
         self.assertIsNone(card.process)
 
+    def test_teaching_workbench_shares_teleop_controller_without_starting_motion(self):
+        from agibot.A3 import teaching
+
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True}
+        with patch.object(teaching, "teaching_plugin", wraps=teaching.teaching_plugin) as factory:
+            plugins, _ = build_bundle_plugins(config)
+        control = plugins["teleop_control"]
+        factory.assert_called_once_with(control)
+        bundle = DriverBundle(plugins)
+        schemas = {tool["name"]: tool["inputSchema"] for tool in bundle.get_all_tools()}
+        self.assertEqual(set(schemas), {"teleop_control", "a3_teaching"})
+        self.assertEqual(schemas["a3_teaching"]["x-resource"], schemas["teleop_control"]["x-resource"])
+        self.assertNotIn("x-workbench", schemas["teleop_control"])
+        workbench = schemas["a3_teaching"]["x-workbench"]
+        self.assertEqual(workbench["entry"], "ui")
+        page = bundle.dispatch("a3_teaching", {"action": "ui"})
+        self.assertEqual(page["protocol"], workbench["protocol"])
+        self.assertIn("<html", page["html"])
+        self.assertIsNone(control.process)
+
+    def test_disabling_teleop_also_hides_teaching(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": False}
+        plugins, _ = build_bundle_plugins(config)
+        self.assertNotIn("teleop_control", plugins)
+        self.assertNotIn("a3_teaching", plugins)
+
+    def test_auto_motion_player_is_enabled_by_default_and_can_be_disabled(self):
+        from agibot.A3 import teleop_process
+
+        shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
+        self.assertIs(shipped["plugins"]["teleop_control"]["auto_motion_player"], True)
+        for settings, expected in (({}, True), ({"auto_motion_player": False}, False)):
+            config = json.loads(json.dumps(BASE_CONFIG))
+            config["plugins"]["teleop_control"] = {"enabled": True, **settings}
+            with self.subTest(settings=settings), patch.object(
+                teleop_process, "TeleopProcessCard", wraps=teleop_process.TeleopProcessCard
+            ) as constructor:
+                plugins, _ = build_bundle_plugins(config)
+                constructor.assert_called_once()
+                self.assertIs(constructor.call_args.kwargs["auto_motion_player"], expected)
+                self.assertIsNone(plugins["teleop_control"].process)
+
+    def test_invalid_auto_motion_player_is_rejected_before_ros_setup(self):
+        for value in ("false", 0, 1, None):
+            config = json.loads(json.dumps(BASE_CONFIG))
+            config["plugins"]["teleop_control"] = {"enabled": True, "auto_motion_player": value}
+            with self.subTest(value=value), patch.object(device, "A3Nodes") as nodes:
+                with self.assertRaisesRegex(ValueError, "auto_motion_player"):
+                    build_bundle_plugins(config)
+                nodes.assert_not_called()
+
+    def test_image_packages_shared_teaching_workbench(self):
+        manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())
+        self.assertIn("../../unitree/g1/skill_workbench", manifest["build_context_extras"])
+        # build.sh places each extra under its basename in the temporary Docker context.
+        dockerfile = (DEVICE_DIR / "Dockerfile").read_text()
+        self.assertIn("COPY skill_workbench/ /work/unitree/g1/skill_workbench/", dockerfile)
+        copied = {source for line in dockerfile.splitlines()
+                  if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")
+                  for source in line.split()[1:-1]}
+        self.assertTrue({"teaching.py", "teleop_motion_player.py"} <= copied)
+
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]

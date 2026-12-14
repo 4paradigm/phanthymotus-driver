@@ -635,6 +635,96 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertEqual(self.card.dispatch("play", args)["error"], "replay_start_pose_mismatch")
         self.assertEqual(len(self.published), 2)
 
+    def test_teaching_finish_only_stops_its_own_mapping_and_recording(self):
+        args = self._capture_live_frames()
+        mapping = self.card.info()["session"]["mapping_epoch"]
+        finish = {**args, "expected_mapping": mapping}
+        for mismatch, reason in (({"expected_mapping": mapping + 1}, "teaching_session_changed"),
+                                 ({"filename": "a3-" + "0" * 32 + ".json"}, "teaching_recording_changed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.card.dispatch("finish", {**finish, **mismatch})["error"], reason)
+                info = self.card.info()
+                self.assertTrue(info["output_active"])
+                self.assertTrue(info["recording"]["active"])
+                self.assertEqual(info["recording"]["filename"], args["filename"])
+
+        saved = self.card.dispatch("finish", finish)
+        self.assertTrue(saved["complete"], saved)
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertTrue(self.card.info()["last_stop"]["confirmed"])
+        self._live_tick(grips=(1., 1.))
+        info = self.card.info()
+        self.assertFalse(info["output_active"])
+        self.assertFalse(info["session"]["mapped"])
+        self.assertEqual(info["last_recording"], saved)
+        self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
+        self.assertEqual(self.card.dispatch("inspect", args)["frames"], 2)
+        self.assertEqual(len(self.published), 2)
+
+    def test_teaching_finish_can_retry_save_with_arms_released(self):
+        args = self._capture_live_frames()
+        finish = {**args, "expected_mapping": self.card.info()["session"]["mapping_epoch"]}
+        with patch.object(self.card.store, "save", side_effect=OSError("disk_full")):
+            self.assertEqual(self.card.dispatch("finish", finish)["error"], "disk_full")
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertFalse(self.card.info()["recording"]["active"])
+        self.assertEqual(self.card.store.names(), [])
+        self._live_tick(grips=(1., 1.))
+        saved = self.card.dispatch("finish", finish)
+        self.assertTrue(saved["complete"], saved)
+        self.assertEqual(self.card.store.names(), [args["filename"]])
+        self.assertIsNone(self.card.info()["recording"])
+        self.assertEqual([q for _, q in self.card.store.load(args["filename"])],
+                         [frame[1] for frame in self.published])
+        self.assertEqual(len(self.published), 2)
+
+    def test_valid_replacement_after_preview_blocks_comparison_and_replay(self):
+        from agibot.A3.teleop_trajectory import Capture
+
+        args = self._capture_live_frames()
+        self.card.dispatch("finish", args)
+        checksum = self.card.dispatch("inspect", args)["sha256"]
+        replacement = Capture()
+        replacement.filename = args["filename"]
+        replacement.frames = self.card.store.load(replacement.filename)
+        stamp, target = replacement.frames[-1]
+        replacement.frames[-1] = (stamp + 1_000_000, target)
+        self.card.store.save(replacement)
+        self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
+        for action in ("start_difference", "play"):
+            result = self.card.dispatch(action, {**args, "expected_checksum": checksum})
+            self.assertEqual(result["error"], "recording_changed_record_again")
+        self.assertIsNone(self.card.info()["replay"])
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertEqual(len(self.published), 2)
+
+    def test_parked_replay_needs_explicit_resume_and_new_mapping(self):
+        args = self._capture_live_frames()
+        mapping = self.card.info()["session"]["mapping_epoch"]
+        self.card.dispatch("record_stop", {})
+        self._live_tick(grips=(0., 0.))
+        result = self.card.dispatch("play", {**args, "park_after_replay": True})
+        self.assertEqual(result["state"], "running")
+        for _ in range(3):
+            self._live_tick(grips=(1., 1.))
+        self.assertEqual(self.card.info()["replay"]["reason"], "replay_completed")
+        self.assertFalse(self.card.info()["session"]["running"])
+        self._start_live()  # A repeated start without the handoff flag must not rearm.
+        self._calibrate_and_grip()
+        self.assertFalse(self.card.info()["session"]["mapped"])
+        self.assertIsNone(self.card.executor.bus.owner)
+        self.assertEqual(len(self.published), 4)
+
+        resumed = self.card.dispatch("start", {"input_topic": "/teleop/command", "resume_after_handoff": True})
+        self.assertTrue(resumed["session"]["running"])
+        self._live_tick(grips=(1., 1.))
+        self.assertFalse(self.card.info()["session"]["mapped"])
+        self.assertIsNone(self.card.executor.lease)
+        self._calibrate_and_grip()
+        session = self.card.info()["session"]
+        self.assertTrue(session["mapped"])
+        self.assertGreater(session["mapping_epoch"], mapping)
+
     def test_replay_ignores_pico_and_requires_a_new_baseline(self):
         args = self._capture_live_frames()
         self.card.dispatch("record_stop", {})

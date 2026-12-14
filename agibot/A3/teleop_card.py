@@ -10,7 +10,7 @@ import time
 from .teleop_trace import TimingTrace
 from .teleop_trajectory import Capture, DEFAULT_RECORDING_DIR, trajectory_store
 
-from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
+from common.teleop_contract import FEEDBACK_SCHEMA, MAX_INPUT_AGE_NS, MAX_WIRE_BYTES
 
 
 class TeleopPreviewCard:
@@ -57,6 +57,8 @@ class TeleopPreviewCard:
         self.last_recording = None
         self.replay = None
         self.replay_epoch = None
+        self.park_after_replay = False
+        self.output_released = False
 
     def get_tool(self):
         actions = {
@@ -68,10 +70,10 @@ class TeleopPreviewCard:
             "name": "teleop_control", "type": "actuator", "multiInstance": False,
             "description": (
                 "A3 Ultra 双臂遥操。添加 teleop_device 并连接本卡，在设备卡齿轮页查看 App 下载和配对入口。"
-                "确认 motion_player 已停止。启动项目后双方双臂下垂，松开双握把并长按 X+A 一秒确认基准，"
+                "启动项目后双方双臂下垂，松开双握把并长按 X+A 一秒确认基准，"
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
-                "长按 Y+B 一秒结束本轮。record_start 和 record_stop 录制双臂。"
-                "play 填入文件名后会实际移动双臂，执行前确认起点和活动空间。求解进程异常时重新执行 start。停止项目结束遥操。"),
+                "长按 Y+B 一秒结束本轮。用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
+                "play 会实际移动双臂，请先确认起点和活动空间。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
@@ -108,14 +110,16 @@ class TeleopPreviewCard:
                 return self.info()
             if action == "action_status":
                 with self.lock:
-                    return self.replay.status() if self.replay else {"active": False, "reason": "no_replay"}
-            if action in ("record_start", "record_stop", "recordings", "inspect", "start_difference", "play"):
+                    if not self.replay:
+                        return {"active": False, "reason": "no_replay"}
+                    return {**self.replay.status(), "released": self.replay.bus.owner is None}
+            if action in ("record_start", "record_stop", "finish", "recordings", "inspect", "start_difference", "play"):
                 return self._trajectory(action, args)
             if action == "start":
                 return self.start_preview(args)
             if action == "stop":
                 self.stop()
-                return self.info()
+                return {**self.info(), "released": self.output_released}
             raise ValueError("unsupported_preview_action")
         except Exception as exc:
             with self.lock:
@@ -151,7 +155,13 @@ class TeleopPreviewCard:
             return self.store.inspect(filename)
         if action == "play" and args.get("execute") is False:
             raise ValueError("use_inspect_before_replay")
-        frames = self.store.load(filename) if action in ("start_difference", "play") else None
+        frames = None
+        if action in ("start_difference", "play"):
+            frames, checksum, _ = self.store.read(filename)
+            if "expected_checksum" in args and args["expected_checksum"] != checksum:
+                raise ValueError("recording_changed_record_again")
+        if action == "play" and args.get("resume_after_handoff"):
+            self._refresh_authority()
         with self.management:
             with self.lock:
                 if not self.running or self.preparing:
@@ -168,8 +178,24 @@ class TeleopPreviewCard:
                 if self.mode != "live":
                     raise ValueError("live_mode_required")
                 executor = self.executor
+                if "expected_mapping" in args and self.pipeline.session.mapping_epoch != args["expected_mapping"]:
+                    raise ValueError("teaching_session_changed")
+                if action == "finish":
+                    # End just this demonstration. Keep the feedback bridge alive for inspection.
+                    if executor.capture is None or executor.capture.filename != filename:
+                        raise ValueError("teaching_recording_changed")
+                    self.pipeline.session.stop()
+                    executor.pause("teaching_finished")
+                    if executor.bus.owner is not None:
+                        raise ValueError("arm_stop_unconfirmed")
+                    self.pipeline.session.start()
                 if action == "record_start":
                     with executor.lock:
+                        if "expected_mapping" in args:
+                            if executor.capture is not None:
+                                raise ValueError("recording_already_active")
+                            if not self.pipeline.session.mapped or not self._input_fresh():
+                                raise ValueError("live_mapped_teleop_required")
                         if executor.capture is None:
                             executor.capture = Capture()
                         elif executor.capture.reason is not None:
@@ -185,6 +211,7 @@ class TeleopPreviewCard:
                     replay = Replay(filename, frames, executor.bus, self.clock)
                     # 回放不继承手柄输入和未完成的 IK。结束后重新确认基准。
                     self.pipeline.session.stop()
+                    self.park_after_replay = bool(args.get("park_after_replay"))
                     self.replay_epoch = feedback.epoch
                     self.replay = replay
                     return {"state": "running", "replay": replay.status()}
@@ -207,6 +234,14 @@ class TeleopPreviewCard:
                 evidence_id="periodic_mdu_56444_probe+live_arm_monitor",
                 received_ns=now)
         return self.control_cache.observation()
+
+    def _refresh_authority(self):
+        # A restored service can be stopped again for the next explicit start/play.
+        # Keep the independent writer monitor and quiet window intact.
+        from .teleop_output import verify_motion_player_stopped
+        (self.motion_player_probe or verify_motion_player_stopped)()
+        with self.lock:
+            self.motion_player_probe_sample = (True, self.clock())
 
     def _resume_worker(self):
         # A repeat start is idempotent unless the numerical child retired.
@@ -236,6 +271,10 @@ class TeleopPreviewCard:
             raise ValueError("connect_teleop_device_command_required")
         with self.management:
             if self.running:
+                if mode == "live" and args.get("resume_after_handoff"):
+                    self._refresh_authority()
+                    with self.lock:
+                        self.pipeline.session.start()
                 return self._resume_worker()
             self.cancel.clear()
             if self.pipeline is not None:
@@ -313,6 +352,7 @@ class TeleopPreviewCard:
                     self.control_cache = control_cache
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
+                    self.output_released = False
                     self.replay = None
                     self.last_result = None
                     self.first_rejection = None
@@ -429,6 +469,8 @@ class TeleopPreviewCard:
                     if stamp is None:
                         stamp = self.clock()
                     stopped = bool(event.get("motion_player_stopped"))
+                    if self.motion_player_probe_sample and stamp < self.motion_player_probe_sample[1]:
+                        continue
                     self.motion_player_probe_sample = (stopped, stamp)
                     if not stopped:
                         self.pipeline.session.pause("motion_player_active_detected")
@@ -452,7 +494,7 @@ class TeleopPreviewCard:
                     self.replay.stop("feedback_epoch_changed")
                 else:
                     self.replay.tick(feedback.joints, feedback.received_ns)
-                if not self.replay.active:
+                if not self.replay.active and not self.park_after_replay:
                     self.pipeline.session.start()
                 return
             # A solver success is not an installation receipt. Observe a
@@ -569,7 +611,8 @@ class TeleopPreviewCard:
             self._close_resources(executor, bridge, pipeline)
         finally:
             if executor is not None:
-                if not executor.bus.offline and executor.bus.owner is not None:
+                self.output_released = executor.bus.offline or executor.bus.owner is None
+                if not self.output_released:
                     self.error = "arm_stop_unconfirmed"
                 if executor.capture is not None:
                     self._finish_recording(executor)
@@ -626,14 +669,25 @@ class TeleopPreviewCard:
                 self.input_topic = None
                 self.mode = self.default_mode
 
+    def _input_fresh(self):
+        frame = self.pipeline.session.latest if self.pipeline else None
+        return bool(frame and 0 <= self.clock() - frame["received_monotonic_ns"] <= MAX_INPUT_AGE_NS
+                    and all(frame[name]["tracked"] for name in ("head_reference", "left", "right")))
+
     def info(self):
         with self.lock:
             live = self.mode == "live"
+            feedback = self.pipeline.feedback if self.pipeline and live else None
+            fresh = bool(feedback and 0 <= self.clock() - feedback.received_ns <= self.pipeline.FEEDBACK_AGE_NS)
+            obs = self._live_observation() if self.control_cache and self.running else None
+            ready = bool(obs and obs.motion is True and obs.estop is False
+                         and obs.motion_player_stopped is True and obs.external_writer_absent is True)
             output_active = bool(live and self.running and self.executor is not None
                                  and self.executor.lease is not None and self.executor.has_emitted)
             replay = self.replay.status() if self.replay else None
             bus = self.executor.bus if live and self.executor else None
             if replay and bus:
+                replay["released"] = bus.owner is None
                 output_active = bus.transmitted
             capture = self.executor.capture if self.executor else None
             tool = self.get_tool()
@@ -641,6 +695,7 @@ class TeleopPreviewCard:
                     "error": self.error, "mode": self.mode, "output_active": output_active,
                     "physical_confirmed": False, "authority_released": None,
                     "preview_only": not live, "last_result": self.last_result,
+                    "input_fresh": self._input_fresh(), "feedback_fresh": fresh, "control_ready": ready,
                     "recording": capture.status() if capture else None,
                     "output_fault": bus.fault if bus else None, "last_stop": bus.last_stop if bus else None,
                     "last_recording": self.last_recording, "replay": replay,

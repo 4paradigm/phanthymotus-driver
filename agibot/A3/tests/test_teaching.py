@@ -1,0 +1,306 @@
+"""A3 teaching through the shared workbench, with only the controller replaced."""
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from agibot.A3.teaching import teaching_plugin
+from agibot.A3.teleop_process import _AdmittedReplay
+from agibot.A3.teleop_trajectory import Capture, trajectory_store
+from common.vendor_runtime import DriverBundle
+
+
+class FakeControl:
+    def __init__(self, directory):
+        self.store = trajectory_store(directory)
+        self.status = dict(state="ready", mode="live", session_id="epoch",
+                           session={"mapped": True, "mapping_epoch": 7, "offline_engaged": False},
+                           input_fresh=True, feedback_fresh=True, control_ready=True,
+                           recording=None, last_recording=None, last_action=None,
+                           output_active=False, output_fault=None, replay=None)
+        self.calls = []
+        self.plays = []
+        self.delta = .01
+
+    def info(self):
+        return dict(self.status)
+
+    def teaching(self, action, session_id, **args):
+        self.calls.append((action, session_id, args))
+        if session_id != self.status["session_id"] or (
+                "expected_mapping" in args and args["expected_mapping"] != self.status["session"]["mapping_epoch"]):
+            return {"state": "error", "error": "teaching_session_changed"}
+        if action == "record_start":
+            self.capture = Capture()
+            self.capture.append(0, (0.,)*14)
+            self.capture.append(10_000_000, (.005,) + (0.,)*13)
+            self.status["recording"] = self.capture.status()
+            return {"recording": self.capture.status()}
+        if action == "finish":
+            if args["filename"] != self.capture.filename:
+                return {"state": "error", "error": "teaching_recording_changed"}
+            self.capture.finish("recording_stopped")
+            self.status["recording"] = self.capture.status()
+            self.status["session"]["mapped"] = False
+            try:
+                saved = self.store.save(self.capture)
+            except OSError as exc:
+                return {"state": "error", "error": str(exc)}
+            self.status.update(recording=None, last_recording=saved)
+            return saved
+        if action == "start_difference":
+            start = self.store.load(args["filename"])[0][1]
+            delta = [self.delta, -self.delta] + [0.]*12
+            return {"ready": abs(self.delta) <= .05, "joint_delta_rad": delta,
+                    "target_q": start, "current_q": [q+d for q, d in zip(start, delta)]}
+        if action == "play":
+            self.plays.append(args)
+            action_id = _AdmittedReplay(f"replay-{len(self.plays)}")
+            self.status["last_action"] = {"action_id": action_id, "status": "running"}
+            return {"state": "running", **self.status["last_action"]}
+        raise AssertionError(action)
+
+    def dispatch(self, action, args):
+        current = self.status["last_action"]
+        if action == "action_status":
+            if current and current["action_id"] == args["action_id"]:
+                return dict(current)
+            return {"state": "error", "error": "unknown_action_id"}
+        if action == "stop":
+            self.calls.append((action, None, args))
+            if self.status["recording"]:
+                self.capture.finish("stopped")
+                saved = self.store.save(self.capture) if len(self.capture.frames) >= 2 else None
+                self.status.update(state="idle", recording=None, last_recording=saved, session_id=None, session=None)
+            if current and current["status"] == "running":
+                current.update(status="cancelled", result={"reason": "stopped"})
+            return {"state": "idle", "authority_released": True}
+        raise AssertionError(action)
+
+
+class TeachingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.control = FakeControl(Path(tmp.name) / "recordings")
+        self.load_service()
+
+    def load_service(self):
+        self.service = teaching_plugin(self.control)
+        self.service.start()
+        self.addCleanup(self.service.stop)
+        self.bundle = DriverBundle([self.service])
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("a3_teaching", {"action": action, **args})
+
+    def begin_recording(self):
+        self.draft_id = self.call("new")["id"]
+        self.call("record", draft_id=self.draft_id)
+        return self.control.capture.filename
+
+    def record(self):
+        filename = self.begin_recording()
+        result = self.call("finish", draft_id=self.draft_id)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["filename"], filename)
+        return filename
+
+    def preview(self):
+        result = self.call("trial", draft_id=self.draft_id, execute=False)
+        self.assertFalse(result["executed"])
+        return dict(draft_id=self.draft_id, preview_id=result["preview_id"],
+                    execute=True, workspace_clear=True, take_control=True)
+
+    def complete(self):
+        self.control.status["last_action"].update(status="completed", result={"reason": "replay_completed"})
+        self.service.observer.join(2)
+        self.assertFalse(self.call("info")["busy"])
+
+    def test_page_checks_and_registration_are_passive(self):
+        tool, = self.bundle.get_all_tools()
+        self.assertEqual(tool["name"], "a3_teaching")
+        self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
+        self.assertIn("finish-btn", self.call("ui")["html"])
+        self.assertFalse(self.call("start")["executed"])
+        self.assertTrue(self.call("check")["ready"])
+        info = self.call("info")
+        presentation = info["presentation"]
+        self.assertEqual(presentation["session_start"], "controller")
+        self.assertEqual([g["count"] for g in presentation["joint_groups"]], [7, 7])
+        self.assertFalse(presentation["grippers"])
+        self.assertTrue(info["can_record"])
+        self.control.status["input_fresh"] = False
+        self.assertFalse(self.call("info")["can_record"])
+        with self.assertRaisesRegex(ValueError, "live_mapped"):
+            self.begin_recording()
+        self.assertFalse(self.control.calls)
+
+    def test_record_inspect_trial_save_reload_and_run(self):
+        filename = self.record()
+        info = self.call("info")
+        self.assertFalse(info["busy"])
+        self.assertIn(filename, [r["filename"] for r in info["recordings"] if r["complete"]])
+        review = self.call("inspect", draft_id=self.draft_id)
+        recording = review["recording"]
+        self.assertEqual(recording["filename"], filename)
+        self.assertEqual(recording["duration_seconds"], .01)
+        joints = recording["preview"][-1]["joints"]
+        self.assertEqual(len(joints), 14)
+        self.assertAlmostEqual(joints[0], math.degrees(.005))
+        self.assertAlmostEqual(review["start"]["joint_delta_deg"][0], math.degrees(.01))
+        args = self.preview()
+        self.assertFalse(self.control.plays)
+        save = dict(draft_id=self.draft_id, name="双臂演示", conditions="活动空间畅通")
+        with self.assertRaisesRegex(ValueError, "successful_trial_required"):
+            self.call("save", **save, effect_confirmed=True)
+        result = self.call("trial", **args)
+        self.assertIsInstance(result["action_id"], _AdmittedReplay)
+        expected = {"filename": filename, "expected_mapping": 7, "expected_checksum": recording["sha256"]}
+        self.assertEqual(self.control.plays, [expected])
+        self.assertTrue(self.call("info")["busy"])
+        self.complete()
+        trial = self.call("info")["draft"]["trial"]
+        self.assertEqual((trial["action_id"], trial["status"]), (result["action_id"], "completed"))
+        with self.assertRaisesRegex(ValueError, "preview"):
+            self.call("trial", **args)
+        self.assertEqual(len(self.control.plays), 1)
+        with self.assertRaisesRegex(ValueError, "user_effect_confirmation_required"):
+            self.call("save", **save)
+        saved = self.call("save", **save, effect_confirmed=True)
+        self.assertEqual(saved["skill"]["requiredTools"], ["a3_teaching"])
+        self.assertIn(saved["asset_id"], saved["skill"]["instruction"])
+        self.load_service()
+        preview = self.call("preview", asset_id=saved["asset_id"])
+        self.assertFalse(preview["executed"])
+        self.assertEqual(len(self.control.plays), 1)
+        run = self.call("run", asset_id=saved["asset_id"], preview_id=preview["preview_id"],
+                        execute=True, workspace_clear=True, take_control=True)
+        self.complete()
+        self.assertEqual(self.call("info")["last_run"]["action_id"], run["action_id"])
+        self.assertEqual(self.control.plays, [expected, expected])
+
+    def test_imported_package_requires_a_local_trial(self):
+        filename = self.record()
+        self.call("trial", **self.preview())
+        self.complete()
+        saved = self.call("save", draft_id=self.draft_id, name="双臂演示",
+                          conditions="活动空间畅通", effect_confirmed=True)
+        package = self.call("export", asset_id=saved["asset_id"])
+        original = self.control.store.load(filename)
+        self.control = FakeControl(self.control.store.directory.parent / "other" / "recordings")
+        self.load_service()
+        imported = self.call("import", package=package["path"])
+        draft = imported["draft"]
+        self.assertTrue(imported["requires_local_trial"])
+        self.assertIsNone(draft["trial"])
+        self.assertEqual(self.control.store.load(draft["recording"]["filename"]), original)
+        with self.assertRaisesRegex(ValueError, "successful_trial_required"):
+            self.call("save", draft_id=draft["id"], effect_confirmed=True)
+        self.assertFalse(self.control.plays)
+
+    def test_auto_finished_capture_stays_available_to_page_until_saved(self):
+        filename = self.begin_recording()
+        self.control.capture.finish("released")
+        self.control.status["recording"] = self.control.capture.status()
+        info = self.call("info")
+        self.assertFalse(info["recording"]["recording"])
+        self.assertTrue(info["recording"]["complete"])
+        self.assertEqual(info["recording"]["filename"], filename)
+        self.assertTrue(self.call("finish", draft_id=self.draft_id)["complete"])
+        self.assertFalse(self.call("info")["busy"])
+
+    def test_finish_retry_preserves_original_session_and_filename(self):
+        filename = self.begin_recording()
+        self.assertEqual(self.control.calls[-1], ("record_start", "epoch", {"expected_mapping": 7}))
+        with patch.object(self.control.store, "save", side_effect=OSError("disk_full")):
+            with self.assertRaisesRegex(ValueError, "disk_full"):
+                self.call("finish", draft_id=self.draft_id)
+        self.assertIsNone(self.call("info")["draft"].get("recording"))
+        saved = self.call("finish", draft_id=self.draft_id)
+        self.assertTrue(saved["complete"])
+        self.assertEqual(saved["filename"], filename)
+        self.assertEqual(self.control.calls[-1], ("finish", "epoch", {"filename": filename, "expected_mapping": 7}))
+
+    def test_finish_cannot_stop_a_different_recording(self):
+        self.begin_recording()
+        self.control.capture = Capture()
+        self.control.status["recording"] = self.control.capture.status()
+        with self.assertRaisesRegex(ValueError, "recording_changed"):
+            self.call("finish", draft_id=self.draft_id)
+        self.assertIsNone(self.control.capture.reason)
+        self.assertFalse(self.control.store.names())
+
+    def test_finish_recovers_already_saved_clip_without_touching_new_session(self):
+        filename = self.begin_recording()
+        self.call("stop")
+        other = {"complete": True, "filename": Capture().filename}
+        with patch.dict(self.control.status, last_recording=other):
+            self.assertFalse(self.call("info")["recording"]["complete"])
+        info = self.call("info")
+        self.assertFalse(info["busy"])
+        self.assertTrue(info["recording"]["complete"])
+        self.assertEqual(info["recording"]["filename"], filename)
+        self.control.status.update(state="ready", session_id="replacement")
+        self.control.calls.clear()
+        self.assertEqual(self.call("finish", draft_id=self.draft_id)["filename"], filename)
+        self.assertEqual(self.call("info")["draft"]["recording"]["filename"], filename)
+        self.assertFalse(self.control.calls)
+
+    def test_start_mismatch_and_missing_confirmation_never_play(self):
+        self.record()
+        self.control.delta = .051
+        start = self.call("inspect", draft_id=self.draft_id)["start"]
+        self.assertFalse(start["ready"])
+        self.assertFalse(start["can_trial"])
+        with self.assertRaisesRegex(ValueError, "start_pose_mismatch"):
+            self.preview()
+        self.control.delta = .01
+        args = self.preview()
+        for flag in ("take_control", "workspace_clear"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "confirmation"):
+                self.call("trial", **{**args, flag: False})
+        self.assertFalse(self.control.plays)
+
+    def test_session_change_or_replaced_file_invalidates_preview(self):
+        filename = self.record()
+        args = self.preview()
+        self.control.status["session_id"] = "replacement"
+        with self.assertRaisesRegex(ValueError, "preview|session_changed"):
+            self.call("trial", **args)
+        args = self.preview()
+        replacement = Capture()
+        replacement.filename = filename
+        replacement.append(0, (0.,)*14)
+        replacement.append(10_000_000, (0.,)*14)
+        self.control.store.save(replacement)
+        with self.assertRaisesRegex(ValueError, "recording_changed"):
+            self.call("trial", **args)
+        self.assertFalse(self.control.plays)
+
+    def test_replaced_trial_observer_does_not_stop_its_successor(self):
+        self.record()
+        old = self.call("trial", **self.preview())
+        self.control.status["last_action"] = {"action_id": "new", "status": "running"}
+        self.service.observer.join(2)
+        trial = self.call("info")["draft"]["trial"]
+        self.assertEqual((trial["action_id"], trial["status"]), (old["action_id"], "cancelled"))
+        self.assertEqual(self.control.status["last_action"]["status"], "running")
+
+    def test_stop_invalidates_preview_and_cancels_only_active_trial(self):
+        self.record()
+        args = self.preview()
+        self.call("stop")
+        with self.assertRaisesRegex(ValueError, "preview"):
+            self.call("trial", **args)
+        self.assertFalse(self.control.plays)
+        result = self.call("trial", **self.preview())
+        self.call("stop")
+        self.service.observer.join(2)
+        trial = self.call("info")["draft"]["trial"]
+        self.assertEqual((trial["action_id"], trial["status"]), (result["action_id"], "cancelled"))
+        with self.assertRaisesRegex(ValueError, "successful_trial_required"):
+            self.call("save", draft_id=self.draft_id, effect_confirmed=True)

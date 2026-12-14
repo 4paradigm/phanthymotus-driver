@@ -28,6 +28,15 @@ def _encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _recording_bytes(binding, frames):
+    value = {**binding, "frames": frames}
+    value["sha256"] = hashlib.sha256(_encode(value)).hexdigest()
+    raw = _encode(value)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("trajectory_file_too_large")
+    return raw
+
+
 @lru_cache(maxsize=1)
 def model_limits():
     from .teleop_kinematics import JOINT_NAMES, MODEL, MODEL_SHA256, POSITION_LIMITS
@@ -123,6 +132,40 @@ class TrajectoryStore:
         return sorted(path.name for path in self.directory.glob("a3-*.json")
                       if RECORDING_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file())
 
+    def compatibility(self):
+        from unitree.g1.skill_workbench.package import SCHEMA as PACKAGE_SCHEMA
+
+        binding = self._header()
+        return {"manufacturer": "agibot", "model": "A3", "variant": "A3_ULTRA_T3D0",
+                "labels": ["智元 A3 Ultra T3D0", "双臂", "14 关节"],
+                "scope": "dual_arm", "end_effectors": "palm",
+                "joint_names": binding["joint_names"], "model_sha256": binding["model_sha256"],
+                "driver": "agibot/A3", "tool": "a3_teaching", "package_api": PACKAGE_SCHEMA,
+                "recording_schema": SCHEMA, "driver_version": os.environ.get("IMAGE_TAG", "unknown"),
+                "requires_local_trial": True}
+
+    def export_recording(self, recording):
+        frames, checksum, binding = self.read(recording["filename"])
+        if checksum != recording["sha256"]:
+            raise ValueError("recording_changed_record_again")
+        return _recording_bytes(binding, frames)
+
+    def import_recording(self, manifest, data):
+        current, required = self.compatibility(), manifest["compatibility"]
+        fields = current.keys() - {"driver_version", "labels"}
+        if not fields <= required.keys():
+            raise ValueError("invalid_package_compatibility")
+        for key in fields:
+            if type(required[key]) is not type(current[key]) or required[key] != current[key]:
+                raise ValueError("incompatible_robot_" + key)
+        if manifest["recording"]["schema"] != SCHEMA:
+            raise ValueError("incompatible_recording_schema")
+        # 包内没有本机文件名。沿用录制的校验和原子保存流程，为每次导入分配新文件。
+        capture = Capture()
+        capture.frames, _, _ = self._decode(data)
+        self.save(capture)
+        return capture.filename
+
     def inspect(self, filename):
         frames, checksum, binding = self.read(filename)
         duration = frames[-1][0] / 1e9
@@ -139,11 +182,7 @@ class TrajectoryStore:
 
     def save(self, capture):
         frames = self._validate_frames(capture.frames)
-        value = {**self._header(), "frames": frames}
-        value["sha256"] = hashlib.sha256(_encode(value)).hexdigest()
-        raw = _encode(value)
-        if len(raw) > MAX_BYTES:
-            raise ValueError("trajectory_file_too_large")
+        raw = _recording_bytes(self._header(), frames)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as handle:
             temporary = Path(handle.name)
@@ -171,6 +210,9 @@ class TrajectoryStore:
                 raw = handle.read(MAX_BYTES + 1)
         finally:
             os.close(fd)
+        return self._decode(raw)
+
+    def _decode(self, raw):
         if len(raw) > MAX_BYTES:
             raise ValueError("trajectory_file_too_large")
         value = json.loads(raw)

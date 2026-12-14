@@ -5,7 +5,7 @@
 `teleop_control` 支持两种运行模式，共用同一套隔离协调进程（`teleop_process.py`）、ROS 域隔离桥接（`teleop_bridge.py`）、T3D0 独立数值子进程（`teleop_worker.py`）和参考执行器（`teleop_executor.py`）：
 
 - **`live` 模式（`config.yaml` 默认启用，用于真机 14 关节双臂遥操）**：
-  - 启动前强制主动探测 MDU `10.42.10.12:56444`，确认 `motion_player` 未监听（端口开放或不可达则 fail-closed 拒绝启动）。
+  - 默认自动交接 `motion_player`。进入实机模式前仍探测 MDU `10.42.10.12:56444`，端口开放或不可达时不启动跟随。
   - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
   - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`，默认限速 `0.5 rad/s` + `120 ms` 平滑）。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
@@ -17,7 +17,7 @@
 
 实机跟踪沿用 300 ms 输入时效、200 ms 反馈时效和 150 ms 求解预算，取各自到期时间中的最早值。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。录制不会延长上述时间。
 
-实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。无需停止 `humanoid_policy`，驱动不会启停它或 `motion_player`。
+实机模式需监听常规臂命令和 PNC 原始臂命令。若镜像缺少 `joint_msgs`，启动脚本会在容器内从只读挂载的 `/opt/agibot/share/ros2_package/aima_protocol_ros2_package/share/joint_msgs/msg` 生成 Humble 接口并缓存。若订阅失败，实机启动返回 `pnc_raw_monitor_unavailable`，只读预览与其他卡片仍可使用。驱动不检查或启停 `humanoid_policy`。
 
 ## 真机实测验证记录（A3_ULTRA_T3D0, ADU aarch64）
 
@@ -101,11 +101,21 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 
 部署位置为 ADU，不在 MDU 上安装或运行开发服务。不在机器人宿主机安装数值包或修改 ROS 域、系统配置。
 
-1. 确认 MDU `motion_player` 已停止（`56444` 端口未监听）且运控处于 `MOTION/RUNNING`。
+1. 确认机器人无人占用，运控处于 `MOTION/RUNNING`。默认启用自动交接，手动模式下需先确认 MDU `motion_player` 已停止。
 2. 在画布连接 `teleop_device` 输出（`/teleop/command`）与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`；`config.yaml` 默认 `default_mode: "live"`，只读检查需在驱动配置中设置 `default_mode: "preview"`。画布 `start` 只接收连线传入的 `input_topic`，运行模式与 `motion_player` 状态不可由调用者覆盖。
 3. 启动后，`teleop_control` 在独立协调进程及隔离域 42/232 桥接进程中运行；启动及每 4 秒持续探测 MDU `:56444` 确认 `motion_player` 未监听，持续监测 `GetAction`（`MOTION`）、三路急停开关和 `/motion/control/arm_joint_command` 外部写入流。任一前提不满足或超时均自动暂停输出。
 4. 松开握把，长按 X+A 1 秒标定。松键后握住两侧 Grip 开始跟随。松开任一握把暂停，双松后重握继续。长按 Y+B 1 秒结束本轮。
 5. 若数值进程异常退出，重新调用画布已有的 `start`。这会重建已退出的求解进程，清除旧目标，等待重新握持。健康会话重复启动不会重建。桥接故障或外部命令侵入时，先查明原因再停止并重启卡片。
+6. 示教请另加 `a3_teaching` 卡片，打开与 G1 共用的工作台。两张卡共用一个遥操会话。参见[两张卡片的使用流程](README.md)。
+
+### motion_player 自动交接
+
+`plugins.teleop_control.auto_motion_player` 默认为 `true`。按 [AimDK v3.3 关节控制说明](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control) 调用 MDU 本机管理接口。驱动使用现有 host PID 和网络环境，以 ADU 宿主的 `agi` 账号通过 SSH 访问已信任的 `agi@10.42.10.12`，核对主机名后仅对 `127.0.0.1:50080` 提交 `motion_player` 的 `stop_app` 或 `start_app`。需要既有的免交互 SSH 认证和已知主机记录。驱动不会创建密钥或修改主机配置。
+
+- 实机项目启动时，若 MDU 的 56444 端口正在监听，先关服务并复核。仅恢复本次关闭的服务。驱动加载、只读模式、工作台检查和预览不切换服务。
+- 松握、结束一轮、停止录制时仍保留遥操会话。停止项目、停止控制卡或回放结束后，确认双臂控制权已释放再恢复服务。若启动未成功，撤回本次交接。停稳未确认时保留错误，不冒险启动另一指令源。
+- 回放后保留反馈用于预览和起点检查。自动交还服务后，下一次明确执行回放时重新接管，继续跟随则需执行 `start` 并重新标定。
+- `info.motion_player` 提供最近一次交接的状态、`owned` 和错误。恢复失败可再次执行 `stop` 重试。异常断电或强制结束进程后请在现场核实服务状态。配置为 `false` 时按原有手动流程操作。
 
 ### 双臂断流和停稳回执
 

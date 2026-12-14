@@ -6777,13 +6777,18 @@ def build_plugins(config, namespace, ros2):
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
     entirely when it is not importable.
     """
-    rpc = A3Rpc(config)
-    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins_cfg = config.get("plugins", {})
 
     def enabled(name):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
+    teleop_config = plugins_cfg.get("teleop_control", {})
+    auto_motion_player = teleop_config.get("auto_motion_player", True)
+    if enabled("teleop_control") and type(auto_motion_player) is not bool:
+        raise ValueError("plugins.teleop_control.auto_motion_player must be a boolean")
+
+    rpc = A3Rpc(config)
+    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins = {}
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
@@ -6830,9 +6835,15 @@ def build_plugins(config, namespace, ros2):
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("teleop_control"):
+        from agibot.A3.teaching import teaching_plugin
         from agibot.A3.teleop_process import TeleopProcessCard
-        plugins["teleop_control"] = TeleopProcessCard(
-            plugins_cfg["teleop_control"], namespace, ros2.executor_core)
+
+        if config.get("arm_output_lock"):
+            teleop_config = {**teleop_config, "arm_output_lock": config["arm_output_lock"]}
+        control = TeleopProcessCard(
+            teleop_config, namespace, ros2.executor_core, auto_motion_player=auto_motion_player)
+        plugins["teleop_control"] = control
+        plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):
