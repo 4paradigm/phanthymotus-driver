@@ -4608,6 +4608,50 @@ class MirrorStreamTests(unittest.TestCase):
         payload = struct.pack("<512h", *([7] * 512))
         self.assertEqual(device.A3Nodes._normalize_audio_payload(msg, payload), payload)
 
+    def test_speaker_fills_the_nested_audio_playback_message(self):
+        """AudioPlayback.data is an AudioData message, and info describes the PCM."""
+        class AudioData:
+            def __init__(self):
+                self.data = []
+
+        class AudioInfo:
+            channels = sample_rate = 0
+            sample_format = coding_format = ""
+
+        class AudioPlayback:
+            def __init__(self):
+                self.stamps = None
+                self.info = AudioInfo()
+                self._data = AudioData()
+                self.pkg_name = self.token_id = ""
+
+            @property
+            def data(self):
+                return self._data
+
+            @data.setter
+            def data(self, value):  # what the generated message refuses
+                if not isinstance(value, AudioData):
+                    raise TypeError("The 'data' field must be a sub message of type 'AudioData'")
+                self._data = value
+
+        published, subscribed = [], {}
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        nodes._AudioChunk, nodes._AudioPlayback = object, AudioPlayback
+        nodes.speaker_subscription = None
+        nodes.speaker_pub = types.SimpleNamespace(publish=published.append)
+        nodes.core = types.SimpleNamespace(
+            create_subscription=lambda t, topic, cb, depth: subscribed.setdefault("cb", cb))
+        nodes.speaker_start("/perception/tts")
+        pcm = struct.pack("<3h", 1, -2, 3)
+        subscribed["cb"](types.SimpleNamespace(data=list(pcm),
+                                               header=types.SimpleNamespace(stamp="t0")))
+        out = published[0]
+        self.assertEqual(bytes(out.data.data), pcm)
+        self.assertEqual((out.info.channels, out.info.sample_rate, out.info.sample_format,
+                          out.info.coding_format), (1, 16000, "S16LE", "pcm"))
+        self.assertEqual(out.stamps, "t0")
+
     def test_imu_info_lists_both_topic_out_streams(self):
         # 6th PR review: Agent Core treats info() as authoritative for topic
         # inference — the imu card must advertise both mirrored streams.
