@@ -514,6 +514,30 @@ class ArmFollowerTest(unittest.TestCase):
         self.slow_frame(gap_ms=37)
         self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
 
+    def test_recovery_after_backlog_is_not_mistaken_for_a_skipped_sample(self):
+        self.engage_slow()
+        self.slow_frame(gap_ms=157)
+        self.assertEqual(self.robot.messages[-1]["left_0"], 0.)
+        # 头显仍以 97 ms 采样，下一帧已追上。不能因上一帧积压被丢弃就把它判为跳号。
+        self.slow_frame(gap_ms=50.406)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
+    def test_pre_hold_samples_can_be_solved_but_never_advance_after_output_jitter(self):
+        self.engage_slow()
+        start = self.now
+        for index in range(1, 5):
+            self.now = start + index * 100_000_000
+            self.follower.update_guard()
+            self.follower.tick()
+            # 输入在保持前 2 ms 到达 ADU，保持后 10 ms 送达卡片。
+            self.source_ns += 100_000_000
+            self.frame(1., 1., offset=-.1, delivery_ns=12_000_000, source_ns=self.source_ns)
+            self.assertTrue(self.robot.claimed)
+            self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.assertTrue(all(row["left_0"] == 0. for row in self.robot.messages))
+        self.frame(1., 1., offset=.1, source_ns=self.source_ns + 22_000_000)
+        self.assertGreater(self.robot.messages[-1]["left_0"], 0.)
+
     def test_buffered_slow_frames_do_not_advance_when_they_arrive_in_a_burst(self):
         self.engage_slow()
         self.slow_frame(gap_ms=240)

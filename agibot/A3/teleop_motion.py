@@ -108,6 +108,7 @@ class ArmFollower:
         self._epoch = None
         self._frame = None
         self._recent_samples = deque(maxlen=4)
+        self._recent_delays = deque(maxlen=4)
         self._waiting_next_frame = False
         self._confirmed = False
         self._confirm_from = None
@@ -215,6 +216,7 @@ class ArmFollower:
         if not keep_confirmation:
             self._confirmed = False
             self._recent_samples.clear()
+            self._recent_delays.clear()
         self._confirm_from = None
         self._gripping = False
         self._grip_at = None
@@ -247,20 +249,20 @@ class ArmFollower:
         """辨认稳定慢采样和相对积压。头显时钟不参与 ADU 的绝对时限判定。"""
         samples = self._recent_samples
         source = frame.get("source_monotonic_ns")
-        if source is None:
+        if source is None or (samples and source <= samples[-1][1]):
             samples.clear()
+            self._recent_delays.clear()
+        if source is None:
             return False, 0
         sequence, received = frame["sequence"], frame["received_monotonic_ns"]
-        if samples and source <= samples[-1][1]:
-            samples.clear()
-        # 快速补发的两帧间隔可能很小，用窗口内相对最快一帧的耗时增量辨认积压。
+        # 迟到的帧也有真实采样时间。保留它的序号和采样间隔，但不能更新传输基准或推进位置。
+        samples.append((sequence, source))
         delay = received - source
-        best = min((arrival - sampled for _, sampled, arrival in samples), default=delay)
+        best = min(self._recent_delays, default=delay)
         excess = max(0, delay - best)
         if excess > TARGET_AGE_NS:
-            # 不让一串积压帧挤掉原来的时延基准。
             return False, excess
-        samples.append((sequence, source, received))
+        self._recent_delays.append(delay)
         if len(samples) < 3 or sequence != samples[-2][0] + 1:
             return False, excess
         # 与前两个间隔之一相符即可，一次抖动后不必重新等待整个窗口。
@@ -325,8 +327,7 @@ class ArmFollower:
                 self._inhibit("input_delayed")
                 return
             gap = previous_stamp is not None and stamp - previous_stamp > TARGET_AGE_NS
-            before_hold = self._hold_sent_at is not None and stamp <= self._hold_sent_at
-            self._waiting_next_frame = self._gripping and (before_hold or delayed or (gap and not steady))
+            self._waiting_next_frame = self._gripping and (delayed or (gap and not steady))
             if self._require_release or self._input_needs_release:
                 if not released or not self._buttons_match(frame, "x", "a", pressed=False):
                     self._reason = ("release_controls_after_interlock" if self._require_release
@@ -725,7 +726,9 @@ class ArmFollower:
             # 读反馈时可能已有更新的解完成。复核同一轮次后只使用最新解。
             solution = self._solution
             now = self._clock()
+            # 保持前收到、保持后才送达的帧仍可证明求解器正常，但绝不补发其位移。
             expired = (self._waiting_next_frame or now - solution.received_at > TARGET_AGE_NS
+                       or (self._hold_sent_at is not None and solution.received_at <= self._hold_sent_at)
                        or (not first and now - self._last_write >= COMMAND_GAP_NS))
             holding = expired or solution.sequence == self._applied_sequence
             if first and expired:
@@ -786,11 +789,10 @@ class ArmFollower:
                 self._inhibit(str(error) or "arm_command_failed")
                 return
             if not first and sent_at - self._last_write >= COMMAND_GAP_NS:
-                # 卡顿只丢弃旧位移和在途解。保留接通、握把、参考系和录制，等新输入再推进。
+                # 保留接通和录制。按原始收包时间拦截保持前的所有位移，包括还在求解的目标。
                 self._note_command_gap(sent_at)
-                self._revision += 1
                 self._hold_sent_at = sent_at
-                self._waiting_next_frame = expired = True
+                expired = True
             self._previous = positions
             self._last_write, self._applied_sequence = sent_at, solution.sequence
             self._reason = "holding_last_command" if expired else "following"
