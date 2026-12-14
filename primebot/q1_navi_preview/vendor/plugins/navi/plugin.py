@@ -335,7 +335,8 @@ class NaviPlugin:
                     "stop_navigation": {"params": [],
                                         "description": "停止导航，放弃当前目标"},
                     "pause": {"params": [], "description": "暂停，保留目标"},
-                    "resume": {"params": [], "description": "继续"},
+                    "resume": {"params": [],
+                               "description": "恢复导航前会发出安全提示；请先确认周围无人且路径安全。"},
                     "config": {
                         "params": list(_TUNING_FIELDS),
                         "description": "配置默认停止距离。"
@@ -846,15 +847,28 @@ class NaviPlugin:
         return {"state": "running", "message": "已停止导航，卡片仍在运行"}
 
     def _halt(self, halted: bool):
+        warning = None
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            was_paused = self._paused
             # A paused policy does not tick, so it cannot clear its own gain
             # schedule before resume. Keep the track, but restart gain gently.
             self._state.adaptive_fwd_scale = 1.0
+            if not halted and was_paused:
+                target = self._state.target or "当前目标"
+                warning = (f"安全提示：导航将继续前往{target}，可能立即恢复移动；"
+                           "请确认周围无人且路径安全。")
+                # Log synchronously while holding the lifecycle lock and before
+                # clearing _paused, so no timer command can precede the alert.
+                log.warning("navi resume warning: %s", warning)
             self._paused = bool(halted)
-        return {"state": "paused" if halted else "running",
-                "target": self._state.target}
+            target = self._state.target
+        result = {"state": "paused" if halted else "running", "target": target}
+        if warning:
+            result["warning"] = warning
+            result["message"] = warning
+        return result
 
     def _stop(self, *, cancel_start=True):
         with self._lock:

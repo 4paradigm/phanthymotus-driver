@@ -162,6 +162,38 @@ class NavigationPreviewTest(unittest.TestCase):
         with patch.object(plugin.policy_mod, "step", return_value=decision):
             self.assertIsNone(self.preview.next_command())
 
+    def test_pause_resume_warns_before_first_nonzero_command(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        self.preview._state.target = "door"
+        publisher = self.preview._publisher
+
+        paused = self.call("pause")
+        self.assertEqual(paused["state"], "paused")
+        stop_frame = json.loads(publisher.publish.call_args.args[0].data)
+        self.assertEqual(stop_frame["values"], [0.] * 6)
+
+        events = []
+        publisher.publish.side_effect = lambda message: events.append(
+            ("publish", json.loads(message.data)))
+
+        def announce(*args):
+            self.assertTrue(self.preview._paused)
+            events.append(("warning", args))
+
+        planned = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
+                   "values": [0.2, 0., 0., 0., 0., 0.]}
+        with patch.object(plugin.log, "warning", side_effect=announce), \
+                patch.object(self.preview, "next_command", return_value=planned), \
+                patch.object(self.preview, "_publish_view"):
+            resumed = self.call("resume")
+            self.assertEqual(resumed["state"], "running")
+            self.assertIn("可能立即恢复移动", resumed["warning"])
+            self.assertFalse(self.preview._paused)
+            self.preview._tick()
+
+        self.assertEqual([event[0] for event in events], ["warning", "publish"])
+        self.assertNotEqual(events[-1][1]["values"], [0.] * 6)
+
     def test_stop_navigation_publishes_an_immediate_zero_velocity_frame(self):
         self.assertEqual(self.start_preview()["state"], "running")
         publisher = self.preview._publisher
