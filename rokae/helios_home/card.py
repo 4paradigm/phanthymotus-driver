@@ -326,19 +326,6 @@ class HomeCard:
             raise ValueError("dock_type must be 0, 1 or 2")
         return {"state": "set", "result": self.client.set_dock_type(dock_type)}
 
-    def _require_motor_enabled(self):
-        if self.charger is None:
-            raise RuntimeError(
-                "charger telemetry is not configured; cannot verify motor_enable")
-        charger = self.charger.snapshot()
-        if not charger.get("available"):
-            raise RuntimeError(
-                "chassis charger telemetry unavailable; cannot verify motor_enable")
-        motor = str(charger.get("motor_enable", "")).strip().lower()
-        if motor not in ("1", "true"):
-            raise RuntimeError(
-                "chassis motor_enable=0; switch the chassis to auto mode before go_home")
-
     def _require_no_active_job(self, action):
         with self._lock:
             self._clear_stale_job_locked()
@@ -383,7 +370,10 @@ class HomeCard:
                 or not 30 <= timeout <= _MAX_GO_HOME_TIMEOUT):
             raise ValueError("timeout must be between 30 and 1800 seconds")
         dock_type = _dock_type(args.get("dock_type"))
-        self._require_motor_enabled()
+        # No motor_enable gate here: the chassis reports motor_enable=0 even in
+        # auto mode (idle-guard auto-disable), so it is not an auto-mode flag.
+        # VMR's async_NavigateTo / async_charge_task own motor enablement and
+        # report a real error if the base cannot move.
         map_name, snapshot = self._map_and_snapshot()
         self._require_localization(snapshot)
         dock = (self.store.get(map_name, requested_name) if requested_name is not None
@@ -536,7 +526,6 @@ class HomeCard:
                 or not math.isfinite(angle) or not -180.0 <= angle <= 180.0):
             raise ValueError("angle_deg must be finite and between -180 and 180")
         self._require_available()
-        self._require_motor_enabled()
         _, snapshot = self._map_and_snapshot()
         self._require_localization(snapshot)
         # undock is a cancellable motion action: use the same job slot as

@@ -247,22 +247,24 @@ def test_relay_and_undock_require_confirmation(home):
     assert fake.undocked == (0.3, 180)
 
 
-def test_go_home_rejects_unavailable_charger_telemetry(home):
+def test_go_home_not_blocked_by_stale_charger_telemetry(home):
+    """Charger telemetry is not a navigation gate; VMR drives the base."""
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})
     plugin.charger.state.update({"available": False, "state": "stale"})
-    with pytest.raises(RuntimeError, match="telemetry unavailable"):
-        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
-    assert fake.charged is None
+    result = plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert result["state"] == "running"
+    assert fake.charged is not None
 
 
-def test_go_home_rejects_motor_disabled(home):
+def test_go_home_not_blocked_by_motor_enable_zero(home):
+    """motor_enable=0 also occurs in auto mode (idle-guard); must not block."""
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})
     plugin.charger.state["motor_enable"] = "0"
-    with pytest.raises(RuntimeError, match="motor_enable=0"):
-        plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
-    assert fake.charged is None
+    result = plugin.dispatch("go_home", {"name": "main", "confirm_move": True})
+    assert result["state"] == "running"  # VMR owns motor enablement
+    assert fake.charged is not None
 
 
 def test_register_dock_requires_fresh_pose(home):
@@ -332,13 +334,14 @@ def test_go_home_rejects_low_confidence(home):
     assert fake.charged is None
 
 
-def test_undock_rejects_motor_disabled(home):
+def test_undock_not_blocked_by_motor_enable_zero(home):
+    """Undock must not gate on motor_enable (0 is normal in auto idle)."""
     plugin, fake, _, _ = home
     plugin.dispatch("register_dock", {"name": "main"})
     plugin.charger.state["motor_enable"] = "0"
-    with pytest.raises(RuntimeError, match="motor_enable=0"):
-        plugin.dispatch("undock", {"confirm_move": True})
-    assert fake.undocked is None
+    result = plugin.dispatch("undock", {"confirm_move": True})
+    assert result["state"] == "running"
+    assert fake.undocked is not None
 
 
 def test_undock_reports_completion_via_action_id(home):
