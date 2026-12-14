@@ -55,6 +55,22 @@ def test_clear_sweep(detector):
     assert detector.collision(start, {"joint_la0": 1.0}) is None
 
 
+def test_base_footprint_root_preserves_base_link_transform():
+    detector = ArmCollision(f'''
+      <robot name="test">
+        <link name="base_footprint"/><link name="base_link"/>
+        <joint name="base_mount" type="fixed">
+          <parent link="base_footprint"/><child link="base_link"/>
+          <origin xyz="0.2 0.3 0.4"/>
+        </joint>
+        {_arm("la", 0)}{_arm("ra", 1)}
+      </robot>''')
+    start = {"joint_la0": 0.0, "joint_ra0": math.pi}
+    objects = detector._objects(start, range(len(detector.shapes)))
+    assert objects[0][0] == pytest.approx([0.7, 0.3, 0.4])
+    assert detector.collision(start, {}) == ("tip_la", "tip_ra")
+
+
 def test_convex_geometry_contains_input_vertices():
     import fcl
     import numpy as np

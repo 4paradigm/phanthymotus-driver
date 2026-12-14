@@ -100,13 +100,23 @@ class ArmCollision:
             kind = element.attrib["type"]
             axis_node = element.find("axis")
             axis = _vector(axis_node.get("xyz", "1 0 0") if axis_node is not None else "1 0 0")
+            if kind in ("revolute", "continuous", "prismatic"):
+                norm = float(np.linalg.norm(axis))
+                if not math.isfinite(norm) or norm == 0:
+                    raise ValueError(f"invalid collision joint axis: {element.attrib['name']}")
+                axis /= norm
             mimic = element.find("mimic")
             self.joints[element.find("child").attrib["link"]] = Joint(
                 element.find("parent").attrib["link"], element.attrib["name"], kind,
-                _origin(element), axis / np.linalg.norm(axis),
+                _origin(element), axis,
                 None if mimic is None else (mimic.attrib["joint"], float(mimic.get("multiplier", 1)),
                                             float(mimic.get("offset", 0))),
             )
+        links = {link.attrib["name"] for link in root.findall("link")}
+        roots = links - self.joints.keys()
+        if len(roots) != 1:
+            raise ValueError(f"collision model must have one root link, found {sorted(roots)}")
+        self.root_link = next(iter(roots))
         self.by_name = {joint.name: joint for joint in self.joints.values()}
         self.shapes = []
         for link in root.findall("link"):
@@ -177,12 +187,12 @@ class ArmCollision:
                 raise ValueError("cyclic collision model")
             chain.append(link)
             link = self.joints[link].parent
-        if link != "base_link":
+        if link != self.root_link:
             raise ValueError(f"unexpected collision model root: {link}")
         return tuple(reversed(chain))
 
     def _objects(self, positions, indices):
-        transforms = {"base_link": np.eye(4)}
+        transforms = {self.root_link: np.eye(4)}
 
         def position(joint):
             if joint.mimic is None:
