@@ -40,16 +40,19 @@ class A3TeachingAdapter:
         capture = motion.get("recording", {})
         replay = motion.get("replay", {}).get("active", False)
         blocked = motion.get("robot_interlock")
-        mapped = running and not blocked and (status["reason"] in {
+        waiting_target = status["reason"] in ("holding_last_command", "waiting_fresh_target")
+        mapped = running and not blocked and not waiting_target and (status["reason"] in {
             "grip_to_start", "release_confirmation_buttons", "following"} or motion["active"])
         if blocked:
             hint = motion.get("interlock_hint") or f"双臂控制未就绪（{blocked}），请松开双握把。"
         elif not running:
             hint = "请在画布启动 A3 遥操。"
-        elif not fresh:
+        elif not fresh or status["reason"] == "input_delayed":
             hint = "手柄数据未更新，请检查 PICO 连接和跟踪状态。"
-        elif status["reason"] == "release_controls_after_interlock":
+        elif status["reason"] in ("release_controls_after_interlock", "release_controls_after_input_loss"):
             hint = "请先松开 X、A 和双握把，等待重新确认基准。"
+        elif waiting_target:
+            hint = "正在等待新的双臂目标，请松开双握把，检查输入和求解耗时。"
         elif not mapped:
             hint = "松开双握把并长按 X+A 建立基准。"
         else:

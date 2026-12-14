@@ -199,6 +199,20 @@ class TeleopControlTest(unittest.TestCase):
         self.motion.observe.assert_called_once()
         self.assertEqual(self.motion.invalidate_input.call_count, 3)
 
+    def test_teaching_blocks_new_recording_when_holding_a_late_target(self):
+        from teaching import A3TeachingAdapter
+
+        self.connect()
+        self.send()
+        self.motion.status.return_value = {"active": True, "reason": "holding_last_command"}
+        adapter = A3TeachingAdapter(self.plugin, self.store, Mock(), Mock())
+        info = adapter.info()
+        self.assertFalse(info["can_record"])
+        self.assertIn("双臂目标", info["teleop_hint"])
+        with self.assertRaisesRegex(ValueError, "live_mapped_teleop_required"):
+            adapter.record()
+        self.motion.record_start.assert_not_called()
+
     def test_expired_input_and_previous_session_callback_are_discarded(self):
         self.connect()
         old_callback = self.core.create_subscription.call_args.args[2]
@@ -224,6 +238,72 @@ class TeleopControlTest(unittest.TestCase):
         self.assertEqual(self.send(connection_epoch=2, space_epoch=0, sequence=2)["reason"],
                          "input_epoch_outdated")
         self.assertEqual(self.motion.observe.call_count, 3)
+
+    def test_input_timing_preserves_delivery_and_gap_across_recovery(self):
+        self.connect()
+        self.send()
+        self.now += 159_999_999
+        self.assertEqual(self.dispatch("info")["reason"], "input_timeout")
+        status = self.send(received_monotonic_ns=self.now + 1 - 40_000_000, source_monotonic_ns=10_000_001)
+        self.assertEqual(status["reason"], "waiting_baseline_confirmation")
+        timing = status["input"]
+        self.assertEqual(timing["age_ms"], 40.)
+        self.assertEqual(timing["delivery_ms"], 40.)
+        self.assertEqual(timing["gap_ms"], 120.)
+        self.assertEqual(timing["last_timeout"], {"previous_sequence": 1, "sequence": 2,
+                                                  "gap_ms": 120., "delivery_ms": 40.,
+                                                  "sample_gap_ms": 10., "delay_change_ms": 110.})
+        self.assertEqual(self.send(source_monotonic_ns=20_000_001)["input"]["last_timeout"], timing["last_timeout"])
+        self.dispatch("stop")
+        self.assertIsNone(self.connect()["input"]["last_timeout"])
+
+    def test_network_metrics_use_intervals_not_unsynchronized_clock_origins(self):
+        self.connect()
+        source = 8_100_000_000_000
+        self.send(source_monotonic_ns=source)
+        self.now += 89_999_999
+        data = self.send(sequence=4, source_monotonic_ns=source + 30_000_000)["input"]
+        self.assertEqual(data["skipped_sequences"], 2)
+        self.assertEqual(data["sample_gap_ms"], 30.)
+        self.assertEqual(data["gap_ms"], 90.)
+        self.assertEqual(data["delay_change_ms"], 60.)
+        self.assertEqual(data["delivery_ms"], 0.)
+        self.now += 999_999
+        data = self.send(sequence=5, source_monotonic_ns=source + 40_000_000)["input"]
+        self.assertEqual(data["delay_change_ms"], -9.)
+        self.assertEqual(data["peak_delay_increase_ms"], 60.)
+        self.assertEqual(self.send(sequence=3)["reason"], "input_out_of_order")
+        data = self.send(connection_epoch=2, sequence=0, source_monotonic_ns=1)["input"]
+        self.assertIsNone(data["delay_change_ms"])
+        self.assertEqual(data["skipped_sequences"], 0)
+        self.assertEqual(data["peak_delay_increase_ms"], 0.)
+
+    def test_long_capture_interval_does_not_imply_network_jitter(self):
+        self.connect()
+        self.send(source_monotonic_ns=1)
+        self.now += 169_999_999
+        data = self.send(source_monotonic_ns=170_000_001)["input"]
+        self.assertEqual(data["last_timeout"]["sample_gap_ms"], 170.)
+        self.assertEqual(data["last_timeout"]["delay_change_ms"], 0.)
+
+    def test_exact_timeout_is_rejected_and_cannot_be_reported_as_ready(self):
+        self.connect()
+        self.send()
+        self.now += INPUT_AGE_NS
+        result = self.send(received_monotonic_ns=self.now + 1 - INPUT_AGE_NS)
+        self.assertEqual(result["reason"], "input_stale")
+        self.motion.invalidate_input.assert_called_once()
+        self.feedback_sent.clear()
+        self.assertEqual(self.feedback()["state"], "hold")
+        self.assertFalse(self.plugin.teaching_status()[3])
+
+    def test_untracked_input_does_not_enable_teaching_or_pico_ready(self):
+        self.connect()
+        status = self.send(head_reference={"tracked": False, "position": None, "orientation_xyzw": None})
+        self.motion.observe.assert_called_once()
+        self.assertFalse(status["input"]["tracked"])
+        self.assertFalse(self.plugin.teaching_status()[3])
+        self.assertEqual(self.feedback()["state"], "hold")
 
     def test_losing_status_publisher_stops_motion(self):
         stopped = Event()

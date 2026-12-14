@@ -44,15 +44,25 @@ class _InputSession:
         self.epoch = None
         self.sequence = -1
         self.received_at = None
+        self.sampled_at = None
         self.tracked = False
+        self.delivery_ms = None
+        self.gap_ms = None
+        self.sample_gap_ms = None
+        self.delay_change_ms = None
+        self.peak_delay_increase_ms = 0.
+        self.skipped_sequences = 0
+        self.last_timeout = None
 
-    def admit(self, packet, now_ns):
-        frame = validate_input(packet, clock_id=self.clock_id, now_ns=now_ns,
-                               max_age_ns=INPUT_AGE_NS)
+    def admit(self, frame, now_ns):
         source = frame["instance_id"], frame["device_id"]
         epoch = frame["connection_epoch"], frame["space_epoch"]
         sequence = frame["sequence"]
         received_at = frame["received_monotonic_ns"]
+        sampled_at = frame["source_monotonic_ns"]
+        # 校验和等待状态锁的耗时也计入年龄，使用 PICO Driver 的原始接收时刻。
+        if not 0 <= now_ns - received_at < INPUT_AGE_NS:
+            raise ValueError("input_stale")
         if self.source is not None and source != self.source:
             raise ValueError("input_source_changed")
         if self.epoch is not None:
@@ -61,9 +71,40 @@ class _InputSession:
                 raise ValueError("input_epoch_outdated")
             if (epoch == self.epoch and sequence <= self.sequence) or received_at < self.received_at:
                 raise ValueError("input_out_of_order")
+        self.delivery_ms = round((now_ns - received_at) / 1e6, 3)
+        self.gap_ms = self.sample_gap_ms = self.delay_change_ms = None
+        if self.received_at is not None and epoch == self.epoch:
+            # 两端的单调时钟起点不同。只比较各自的帧间隔，不能由此推算单向时延。
+            gap = received_at - self.received_at
+            sample_gap = sampled_at - self.sampled_at
+            self.gap_ms = round(gap / 1e6, 3)
+            if sample_gap > 0:
+                self.sample_gap_ms = round(sample_gap / 1e6, 3)
+                self.delay_change_ms = round((gap - sample_gap) / 1e6, 3)
+                self.peak_delay_increase_ms = max(self.peak_delay_increase_ms, self.delay_change_ms)
+            # 设备端也会合并待发姿态，跳号不能直接解释成网络丢包。
+            self.skipped_sequences += sequence - self.sequence - 1
+            if now_ns - self.received_at >= INPUT_AGE_NS:
+                self.last_timeout = {"previous_sequence": self.sequence, "sequence": sequence,
+                                     "gap_ms": self.gap_ms, "delivery_ms": self.delivery_ms,
+                                     "sample_gap_ms": self.sample_gap_ms, "delay_change_ms": self.delay_change_ms}
+        else:
+            self.peak_delay_increase_ms = 0.
+            self.skipped_sequences = 0
+            self.last_timeout = None
+        self.sampled_at = sampled_at
         self.source, self.epoch, self.sequence, self.received_at = source, epoch, sequence, received_at
         self.tracked = all(frame[key]["tracked"] for key in ("head_reference", "left", "right"))
-        return frame
+
+    def timing(self, now_ns):
+        return {
+            "sequence": self.sequence if self.received_at is not None else None,
+            "age_ms": round((now_ns - self.received_at) / 1e6, 3) if self.received_at is not None else None,
+            "delivery_ms": self.delivery_ms, "gap_ms": self.gap_ms, "tracked": self.tracked,
+            "sample_gap_ms": self.sample_gap_ms, "delay_change_ms": self.delay_change_ms,
+            "peak_delay_increase_ms": self.peak_delay_increase_ms, "skipped_sequences": self.skipped_sequences,
+            "last_timeout": self.last_timeout.copy() if self.last_timeout is not None else None,
+        }
 
 
 class TeleopControlPlugin:
@@ -341,19 +382,27 @@ class TeleopControlPlugin:
             raise
 
     def _receive(self, session, data):
+        # 解析和完整性校验不占用状态锁。提交时重新确认会话，以免旧订阅回调覆盖新会话。
+        try:
+            if len(data.encode("utf-8")) > MAX_WIRE_BYTES:
+                raise ValueError("message_too_large")
+            frame = validate_input(json.loads(data), clock_id=session.clock_id, now_ns=self._clock_ns(),
+                                   max_age_ns=INPUT_AGE_NS - 1)
+            error = None
+        except (ValueError, OverflowError, RecursionError) as exc:
+            error = str(exc) if type(exc) is ValueError else "invalid_input"
         with self._state_lock:
             if self._session is not session or self._motion is None or self._motion_fault:
                 return
-            try:
-                if len(data.encode("utf-8")) > MAX_WIRE_BYTES:
-                    raise ValueError("message_too_large")
-                packet = json.loads(data)
-                frame = session.admit(packet, self._clock_ns())
-            except (ValueError, OverflowError, RecursionError) as exc:
-                self._input_error = str(exc) if type(exc) is ValueError else "invalid_input"
+            if error is None:
+                try:
+                    session.admit(frame, self._clock_ns())
+                except ValueError as exc:
+                    error = str(exc)
+            self._input_error = error
+            if error is not None:
                 self._motion.invalidate_input()
                 return
-            self._input_error = None
             self._motion.observe(frame)
 
     def _status(self):
@@ -371,16 +420,18 @@ class TeleopControlPlugin:
             state = "running" if motion["replay"]["active"] else "idle"
             return {"state": state, "reason": motion["reason"], "motion": motion, **feedback}
         received_at = self._session.received_at
+        now = self._clock_ns()
         if self._input_error is not None:
             reason = self._input_error
         elif received_at is None:
             reason = "waiting_input"
-        elif self._clock_ns() - received_at >= INPUT_AGE_NS:
+        elif not 0 <= now - received_at < INPUT_AGE_NS:
             reason = "input_timeout"
         else:
             # 输入有效时先展示互锁，防止头显在通道尚不可用时提示 X+A 或握把接通。
             reason = motion.get("robot_interlock") or motion["reason"]
-        return {"state": "running", "reason": reason, "motion": motion, **feedback}
+        return {"state": "running", "reason": reason, "motion": motion, "input": self._session.timing(now),
+                **feedback}
 
     def preview_replay(self, filename, frames):
         with self._lifecycle_lock:
@@ -388,13 +439,13 @@ class TeleopControlPlugin:
         return self._motion_factory().prepare_replay(filename, frames)
 
     def teaching_status(self):
-        with self._lifecycle_lock:
-            status = self._status()
-            with self._state_lock:
-                received_at = self._session.received_at if self._session is not None else None
-                input_fresh = (received_at is not None and self._input_error is None
-                               and self._clock_ns() - received_at < INPUT_AGE_NS)
-                return status, self._generation, self._session is not None, input_fresh, self._last_action
+        # 同一次快照读取接通状态和跟踪状态，避免断流前后的两帧被拼成可录制状态。
+        with self._lifecycle_lock, self._state_lock:
+            status = self._status_locked()
+            session = self._session
+            input_fresh = (session is not None and session.tracked and self._input_error is None
+                           and 0 <= self._clock_ns() - session.received_at < INPUT_AGE_NS)
+            return status, self._generation, session is not None, input_fresh, self._last_action
 
     def _publish(self, state):
         message = self._msg_type()
@@ -412,6 +463,8 @@ class TeleopControlPlugin:
         if status["state"] == "error" or estop in ("stale", "active"):
             state = "fault"
             reason = {"stale": "estop_feedback_stale", "active": "emergency_stop_active"}.get(estop, reason)
+        elif not available:
+            state = "hold"
         elif active:
             state = "active"
         elif reason in PICO_READY_REASONS:

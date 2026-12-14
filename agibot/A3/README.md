@@ -83,7 +83,9 @@ and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
 `teleop_control` 是 A3 Ultra Driver 的遥操卡。在同一台 Motus 上位机上
 运行 PICO 和 A3 Driver，在测试画布连接
 `teleop_device → teleop_control`。启动后可在控制卡的「查看数据流」查看
-`/agibot_a3/teleop_control/state`。`waiting_input` 表示还没收到有效帧，
+`/agibot_a3/teleop_control/state`。实时遥操由画布的智能控制启动。查看状态无需选择
+Action 或点击「执行」。`info` 是驱动查询接口，画布可能不显示该选项。
+`record_start` 只用于录制。`waiting_input` 表示还没收到有效帧，
 `input_clock_mismatch` 表示输入与 Driver 的主机时钟不匹配。
 PICO 头显通过 `/teleop/state` 接收当前会话的提示，依次显示 X+A 确认、松开组合键和双握把接通。
 画布和 `info` 的 `estop_feedback` 显示急停反馈状态与接收年龄。反馈缺失或达到 500 毫秒时，
@@ -128,6 +130,31 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 失效或重连后需要重新用 X+A 确认。左 Y 与右 B 可结束本轮并取消确认。
 画布状态里的 `motion.active` 显示是否正在发帧，`motion.reason` 与
 `motion.robot_interlock` 可用于定位等待、失效和命令通道冲突。
+
+### 分辨输入、求解和发令超时
+
+- `input_timeout` 表示上次有效输入距今已达 150 毫秒。`input.age_ms` 是上一帧的年龄，
+  `gap_ms` 是连续两帧在 PICO 驱动的接收时间差，`delivery_ms` 是从 PICO 驱动接收到
+  控制卡接纳的耗时。恢复后可在 `input.last_timeout` 查看上一次间断前后的序号和耗时。
+  若显示 `release_controls_after_input_loss`，先松开 X、A 和双握把。等到
+  `waiting_baseline_confirmation` 再重新确认，旧的跟随或录制不会自动恢复。
+- 头显与 ADU 的时钟起点不同。`input.sample_gap_ms` 记录相邻两帧在头显上的采样间隔，
+  `delay_change_ms` 记录 ADU 收包间隔减去采样间隔的差值。正值表示这两帧间的传输
+  或接收处理耗时增加，无法据此测得绝对单向延迟。`peak_delay_increase_ms` 和
+  `skipped_sequences` 分别记录本次连接及跟踪空间内的最大增量和累计跳号数。
+  PICO 驱动会合并待发帧，跳号也可能发生在设备端。
+- 跟随中，ADU 收包间隔超过 50 毫秒但输入尚未超时时，先处理恢复首帧中的松手、
+  结束、跟踪丢失等事件，等连续新帧再使用位姿。卡片收到的积压帧已超过 50 毫秒时，
+  不允许该帧确认基准或新接通双臂。出现 `input_delayed` 时检查 `input.delivery_ms`。
+- 逆运动学在独立进程求解，发令线程不等待它。新目标的有效期从 PICO 驱动接收该帧起算，
+  超过 50 毫秒便不再向该目标移动。`waiting_fresh_target` 表示尚未开始发令。
+  跟随时若下一目标迟到，只有在握把、反馈和互锁均正常时才会保持上次下发的姿态，
+  此时可见 `holding_last_command`。有效解对应的输入达到 150 毫秒时停止发令。
+  `motion.target` 记录上次求解耗时、求解完成时的目标年龄和超时丢弃次数。
+- 按 AimDK v3.3 第 7.1.5 节，实时发令目标频率为 100 Hz。相邻双臂指令间隔达到
+  30 毫秒仍会停止发令并报告 `command_deadline_missed`。查看
+  `motion.last_deadline_miss` 中的 `command_gap_ms`、`output_start_lag_ms` 和
+  `last_dds_publish_ms`，分别核对指令间隔、线程启动延迟和实际发布耗时。
 
 离线检查覆盖双臂求解、运动限幅、输入断流和停止下发。现场还需实测
 左右方向、机械间隙、持续发帧间隔和松手后的本体反应。

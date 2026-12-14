@@ -12,7 +12,9 @@ from teleop_trajectory import Capture, exceeds_excursion
 
 COMMAND_PERIOD_S = 0.01
 COMMAND_PERIOD_NS = 10_000_000
+# AimDK 7.1.5 约束相邻指令间隔。手柄目标可以跨多个发令周期求解。
 COMMAND_GAP_NS = 30_000_000
+TARGET_AGE_NS = 50_000_000
 INPUT_AGE_NS = 150_000_000
 GUARD_AGE_NS = 250_000_000
 MAX_JOINT_RATE = 0.45  # rad/s，首次实机验证使用的速度上限。
@@ -81,8 +83,9 @@ class _Replay:
 class ArmFollower:
     """仅接受已通过共享校验的帧。所有输出、停止和输入事件经过同一把锁。"""
 
-    def __init__(self, model, arm_names, robot, *, clock=time.monotonic_ns):
+    def __init__(self, model, arm_names, robot, *, solver=None, clock=time.monotonic_ns):
         self._model = model
+        self._solver = solver
         self._names = arm_names
         self._joint_names = tuple(name for names in arm_names.values() for name in names)
         self._robot = robot
@@ -90,11 +93,13 @@ class ArmFollower:
         self._lock = Lock()
         self._stop = Event()
         self._solve_wake = Event()
+        self._output_wake = Event()
         self._threads = ()
         self._claimed = False
         self._revision = 0
         self._epoch = None
         self._frame = None
+        self._waiting_next_frame = False
         self._confirmed = False
         self._confirm_from = None
         self._released = False
@@ -104,6 +109,9 @@ class ArmFollower:
         self._previous = None
         self._last_write = None
         self._applied_sequence = None
+        self._grip_at = None
+        self._late_targets = 0
+        self._last_target_age_ms = None
         self._last_solve_ms = None
         self._last_solve_feedback_ms = None
         self._last_output_feedback_ms = None
@@ -118,6 +126,7 @@ class ArmFollower:
         self._guard_reason = "waiting_robot_state"
         self._guard_details = {}
         self._require_release = False
+        self._input_needs_release = False
         self._reason = "waiting_baseline_confirmation"
         self._capture = None
         self._replay = None
@@ -131,10 +140,12 @@ class ArmFollower:
             self._threads += (Thread(target=self._solve_loop, name="a3-teleop-ik", daemon=True),)
         started = []
         try:
+            if self._replay is None and self._solver is not None:
+                self._solver.start()
             for thread in self._threads:
                 thread.start()
                 started.append(thread)
-        except RuntimeError:
+        except (RuntimeError, OSError, ValueError):
             self._threads = tuple(started)
             self.stop()
             raise
@@ -145,13 +156,18 @@ class ArmFollower:
             self._solve_wake.set()
             if self._replay is None or self._replay.active:
                 self._inhibit(reason)
+            self._output_wake.set()
         for thread in self._threads:
             thread.join()
+        if self._solver is not None:
+            self._solver.close()
 
     def wait_replay(self, timeout):
         return self._stop.wait(timeout)
 
     def _inhibit(self, reason, *, keep_confirmation=False):
+        if reason in ("input_timeout", "invalid_input", "tracking_lost", "input_delayed"):
+            self._input_needs_release = True
         missed_deadline = reason == "command_deadline_missed" and self._last_write is not None
         if missed_deadline:
             now = self._clock()
@@ -167,6 +183,7 @@ class ArmFollower:
                 "output_tick_ms": (round((now - tick_started_at) / 1e6, 3)
                                    if tick_started_at is not None else None),
                 "last_solve_ms": self._last_solve_ms,
+                "last_target_age_ms": self._last_target_age_ms,
                 "last_solve_feedback_ms": self._last_solve_feedback_ms,
                 "last_output_feedback_ms": self._last_output_feedback_ms,
                 "output_feedback_pending_ms": round((now - pending) / 1e6, 3) if pending is not None else None,
@@ -187,6 +204,10 @@ class ArmFollower:
             self._confirmed = False
         self._confirm_from = None
         self._gripping = False
+        self._grip_at = None
+        self._waiting_next_frame = False
+        if not self._stop.is_set():
+            self._output_wake.clear()
         self._released = False
         self._reference = None
         self._solution = None
@@ -207,12 +228,17 @@ class ArmFollower:
 
     def observe(self, frame):
         with self._lock:
+            if self._stop.is_set():
+                return
             epoch = frame["connection_epoch"], frame["space_epoch"]
             stamp = frame["received_monotonic_ns"]
+            now = self._clock()
+            previous_stamp = self._frame["received_monotonic_ns"] if self._frame is not None else None
             if epoch != self._epoch:
                 self._inhibit("waiting_baseline_confirmation")
                 self._epoch = epoch
-            elif self._frame is not None and stamp - self._frame["received_monotonic_ns"] >= INPUT_AGE_NS:
+            elif previous_stamp is not None and now - previous_stamp >= INPUT_AGE_NS:
+                # 即使状态线程没观察到断流，恢复帧也不能延续之前的确认或握把状态。
                 self._inhibit("input_timeout")
             self._frame = frame
             controllers = [frame[side] for side in self._names]
@@ -223,16 +249,30 @@ class ArmFollower:
             if self._buttons_match(frame, "y", "b"):
                 self._inhibit("operator_finished")
                 return
+            if not 0 <= now - stamp < INPUT_AGE_NS:
+                self._inhibit("input_timeout")
+                return
             # 通道被占用时，不能提前积累基准确认时间，也不能保留上次接通资格。
             interlock = self._guard_error(self._clock())
             if interlock:
                 self._block_live(interlock)
                 return
-            if self._require_release:
+            # 积压的握把或确认按键不能建立新基准。跟随中遇到收包间断时，先处理
+            # 松手、结束等事件，恢复的第一帧不驱动位移，等后续连续输入再求解。
+            delayed = now - stamp > TARGET_AGE_NS
+            grip_released = any(hand["grip"] <= GRIP_RELEASE for hand in controllers)
+            if delayed and (not self._gripping or grip_released):
+                self._inhibit("input_delayed")
+                return
+            self._waiting_next_frame = self._gripping and (
+                delayed or (previous_stamp is not None and stamp - previous_stamp > TARGET_AGE_NS))
+            if self._require_release or self._input_needs_release:
                 if not released or not self._buttons_match(frame, "x", "a", pressed=False):
-                    self._reason = "release_controls_after_interlock"
+                    self._reason = ("release_controls_after_interlock" if self._require_release
+                                    else "release_controls_after_input_loss")
                     return
                 self._require_release = False
+                self._input_needs_release = False
                 self._reason = "waiting_baseline_confirmation"
                 return
             if self._buttons_match(frame, "x", "a"):
@@ -250,7 +290,7 @@ class ArmFollower:
             self._confirm_from = None
             if not self._confirmed:
                 return
-            if self._gripping and any(hand["grip"] <= GRIP_RELEASE for hand in controllers):
+            if self._gripping and grip_released:
                 self._inhibit("grip_released", keep_confirmation=True)
             if released:
                 self._released = True
@@ -258,10 +298,13 @@ class ArmFollower:
             if self._released and all(hand["grip"] >= GRIP_PRESS for hand in controllers):
                 self._released = False
                 self._gripping = True
+                self._grip_at = stamp
+                self._output_wake.set()
                 self._last_solve_ms = self._last_publish_ms = self._last_dds_publish_ms = self._deadline_status = None
                 self._last_solve_feedback_ms = self._last_output_feedback_ms = None
+                self._last_target_age_ms = None
                 self._reason = "waiting_robot_state"
-            if self._gripping:
+            if self._gripping and not self._waiting_next_frame:
                 self._solve_wake.set()
 
     @staticmethod
@@ -284,6 +327,10 @@ class ArmFollower:
                       "robot_interlock": self._guard_reason, **self._guard_details}
             if self._deadline_status is not None:
                 status["last_deadline_miss"] = self._deadline_status.copy()
+            if self._replay is None:
+                status["target"] = {"max_age_ms": TARGET_AGE_NS // 1_000_000,
+                                    "last_age_ms": self._last_target_age_ms, "late_count": self._late_targets,
+                                    "last_solve_ms": self._last_solve_ms}
             if self._capture is not None:
                 status["recording"] = self._capture.status()
             if self._replay is not None:
@@ -370,15 +417,19 @@ class ArmFollower:
             wrists, feedback, self._model.alignment(frame["head_reference"]["orientation_xyzw"]),
         )
 
-    def _targets(self, frame, reference, feedback):
-        desired = {}
-        for side, chain in self._model.chains.items():
+    def _targets(self, revision, frame, reference, feedback):
+        targets = {}
+        for side in self._names:
             delta = Pose.from_controller(frame[side]).relative_to(reference.controllers[side])
-            target = self._model.target(reference.wrists[side], delta, reference.alignment)
-            angles = chain.inverse(target, feedback[side])
+            targets[side] = self._model.target(reference.wrists[side], delta, reference.alignment)
+        if self._solver is None:
+            desired = {side: chain.inverse(targets[side], feedback[side])
+                       for side, chain in self._model.chains.items()}
+        else:
+            desired = self._solver.solve(revision, frame["sequence"], targets, feedback)
+        for side, angles in desired.items():
             if exceeds_excursion(reference.joints[side], angles):
                 raise ValueError("joint_excursion_exceeded")
-            desired[side] = angles
         return desired
 
     def _publish(self, positions, *, check):
@@ -505,7 +556,7 @@ class ArmFollower:
     def _solve_latest(self):
         """独立求解最新输入，不在发帧线程内等待逆运动学。"""
         with self._lock:
-            if self._stop.is_set() or not self._gripping:
+            if self._stop.is_set() or not self._gripping or self._waiting_next_frame:
                 return
             frame = self._frame
             if self._solution is not None and frame["sequence"] == self._solution.sequence:
@@ -515,6 +566,9 @@ class ArmFollower:
             if reason:
                 self._inhibit(reason)
                 return
+            if started - frame["received_monotonic_ns"] > TARGET_AGE_NS:
+                self._late_targets += 1
+                return
             revision, reference = self._revision, self._reference
 
         try:
@@ -522,7 +576,7 @@ class ArmFollower:
             feedback_read_at = self._clock()
             if reference is None:
                 reference = self._make_reference(frame, feedback)
-            desired = self._targets(frame, reference, feedback)
+            desired = self._targets(revision, frame, reference, feedback)
             if not all(math.isfinite(value) for side in self._names for value in desired[side]):
                 raise ValueError("non_finite_arm_command")
         except (OSError, RuntimeError, ValueError, ArithmeticError) as error:
@@ -537,8 +591,16 @@ class ArmFollower:
             now = self._clock()
             self._last_solve_ms = round((now - started) / 1e6, 3)
             self._last_solve_feedback_ms = round((feedback_read_at - started) / 1e6, 3)
-            if now - frame["received_monotonic_ns"] >= INPUT_AGE_NS:
+            age = now - frame["received_monotonic_ns"]
+            self._last_target_age_ms = round(age / 1e6, 3)
+            previous_at = self._grip_at if self._solution is None else self._solution.received_at
+            if age >= INPUT_AGE_NS or now - previous_at >= INPUT_AGE_NS:
                 self._inhibit("solved_input_expired")
+                return
+            if age > TARGET_AGE_NS:
+                self._late_targets += 1
+                if self._solution is None:
+                    self._reason = "waiting_fresh_target"
                 return
             self._reference = reference
             self._solution = _SolvedTarget(frame["sequence"], frame["received_monotonic_ns"], desired)
@@ -558,6 +620,8 @@ class ArmFollower:
                 return
             solution = self._solution
             if solution is None:
+                if now - self._grip_at >= INPUT_AGE_NS:
+                    self._inhibit("solved_input_expired")
                 return
             if now - solution.received_at >= INPUT_AGE_NS:
                 self._inhibit("solved_input_expired")
@@ -584,14 +648,21 @@ class ArmFollower:
             if revision != self._revision or self._stop.is_set():
                 return
             self._last_output_feedback_ms = round((feedback_read_at - feedback_started_at) / 1e6, 3)
+            expired = self._waiting_next_frame or self._clock() - solution.received_at > TARGET_AGE_NS
+            holding = expired or solution.sequence == self._applied_sequence
+            if first and expired:
+                self._reason = "waiting_fresh_target"
+                return
             if first:
                 # 首帧从当前实测关节角开始。
                 positions = feedback
-            elif solution.sequence == self._applied_sequence and self._frame["sequence"] != solution.sequence:
-                # 新输入尚在求解时保持最后一次成功下发的姿态。
+            elif holding:
+                # 一个目标只前进一步。输入间歇或等待新解时，不再向旧目标累积位移。
                 positions = previous
             else:
-                step = MAX_JOINT_RATE * COMMAND_PERIOD_S
+                # 微调发令相位时，短周期按实际经过的时间限速，长周期也不补发位移。
+                elapsed_ns = max(0, self._clock() - self._last_write)
+                step = MAX_JOINT_RATE * min(COMMAND_PERIOD_NS, elapsed_ns) / 1e9
                 positions = {
                     side: tuple(prior + max(-step, min(step, (goal - prior) * 0.25))
                                 for prior, goal in zip(previous[side], solution.joints[side]))
@@ -601,9 +672,15 @@ class ArmFollower:
             if not all(map(math.isfinite, angles)):
                 self._inhibit("non_finite_arm_command")
                 return
+
             def check(now):
-                return self._admission_error(now) or (
-                    "solved_input_expired" if now - solution.received_at >= INPUT_AGE_NS else None)
+                reason = self._admission_error(now)
+                if reason:
+                    return reason
+                age = now - solution.received_at
+                if age >= INPUT_AGE_NS or (not holding and age > TARGET_AGE_NS):
+                    return "solved_input_expired"
+                return None
 
             reason = check(self._clock())
             if reason:
@@ -617,7 +694,7 @@ class ArmFollower:
                 return
             self._previous = positions
             self._last_write, self._applied_sequence = sent_at, solution.sequence
-            self._reason = "following"
+            self._reason = "holding_last_command" if expired else "following"
             if self._capture is not None:
                 self._capture.append(sent_at, angles)
 
@@ -635,10 +712,20 @@ class ArmFollower:
     def _output_loop(self):
         deadline = self._clock()
         while not self._stop.is_set():
+            if self._replay is None and not self._output_wake.is_set():
+                # 空闲会话无需 100 Hz 轮询。停止和双握接通均会唤醒该线程。
+                self._output_wake.wait()
+                if self._stop.is_set():
+                    break
+                deadline = self._clock()
             started_at = self._clock()
             self._output_schedule = (deadline, started_at)
             self.tick()
-            # 按本轮发令时间安排下一轮。已经耗尽周期时立即复查超时，避免叠加整周期等待。
-            deadline = max(started_at, self._last_write or started_at) + COMMAND_PERIOD_NS
+            # 实时跟随时只校正小于 2 ms 的调度偏差，避免逐帧累积。大延迟从本次发令
+            # 重新计时，不追赶漏掉的帧。回放仍按录制时间轴和最小发令周期执行。
+            issued = max(started_at, self._last_write or started_at)
+            if self._replay is not None or issued - deadline >= COMMAND_PERIOD_NS // 5:
+                deadline = issued
+            deadline += COMMAND_PERIOD_NS
             self._output_schedule = (deadline, None)
             self._stop.wait(max(0, deadline - self._clock()) / 1e9)

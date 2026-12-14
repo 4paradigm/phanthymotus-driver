@@ -1,0 +1,114 @@
+"""A3 双臂逆运动学子进程。仅传递数值，不接触 ROS 或双臂控制权。"""
+
+from __future__ import annotations
+
+import math
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+from common import logsafe
+from common.motion.worker import receive, send
+
+
+class ArmIKProcess:
+    """一个实时会话复用一个进程。只有求解线程可以等待请求，发令线程不访问套接字。"""
+
+    def __init__(self, path, names, limits):
+        self._config = {"path": str(path), "names": names, "limits": limits}
+        self._process = self._socket = None
+
+    def start(self):
+        parent, child = socket.socketpair()
+        self._socket = parent
+        try:
+            with child:
+                # 小矩阵并行计算的调度开销较高，仅对子进程限制数值库线程数。
+                env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+                self._process = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), str(child.fileno())],
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, env=env,
+                )
+            parent.settimeout(5.)
+            send(parent, self._config)
+            if receive(parent) != {"ready": True}:
+                raise RuntimeError("ik_worker_start_failed")
+            # 只限制进程通信阻塞。目标有效期由主进程按原始输入时间独立复核。
+            parent.settimeout(0.15)
+        except (OSError, EOFError, ValueError, RuntimeError) as exc:
+            self.close()
+            raise RuntimeError("ik_worker_start_failed") from exc
+
+    def close(self):
+        sock, self._socket = self._socket, None
+        if sock is not None:
+            sock.close()
+        process, self._process = self._process, None
+        if process is not None:
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def solve(self, revision, sequence, targets, feedback):
+        if self._socket is None:
+            raise RuntimeError("ik_worker_unavailable")
+        key = [revision, sequence]
+        poses = {side: [position.tolist(), rotation.tolist()]
+                 for side, (position, rotation) in targets.items()}
+        try:
+            send(self._socket, {"key": key, "targets": poses, "feedback": feedback})
+            result = receive(self._socket)
+            if result.get("key") != key:
+                raise ValueError("ik_response_mismatch")
+            if isinstance(result.get("error"), str):
+                raise RuntimeError(result["error"])
+            joints = result["joints"]
+            if not isinstance(joints, dict) or joints.keys() != targets.keys():
+                raise ValueError("invalid_arm_solution")
+            for side, names in self._config["names"].items():
+                values = joints[side]
+                if not isinstance(values, list) or len(values) != len(names):
+                    raise ValueError("invalid_arm_solution")
+                for name, angle in zip(names, values):
+                    lo, hi = self._config["limits"][name]
+                    if type(angle) not in (float, int) or not math.isfinite(angle) or not lo <= angle <= hi:
+                        raise ValueError("invalid_arm_solution")
+            return joints
+        except (OSError, EOFError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            # 通信失效后不复用该通道，避免下一次接通收到上一次的解。
+            self._socket.close()
+            self._socket = None
+            raise RuntimeError("ik_worker_failed") from exc
+
+
+def _run(fd):
+    logsafe.install(check_fd=False)
+    import numpy as np
+
+    from teleop_kinematics import DualArmKinematics
+
+    with socket.socket(fileno=fd) as sock:
+        config = receive(sock)
+        model = DualArmKinematics(config["path"], config["names"], config["limits"])
+        send(sock, {"ready": True})
+        while True:
+            try:
+                request = receive(sock)
+            except EOFError:
+                return
+            try:
+                joints = {}
+                for side, chain in model.chains.items():
+                    target = tuple(np.asarray(value) for value in request["targets"][side])
+                    joints[side] = chain.inverse(target, request["feedback"][side])
+                send(sock, {"key": request["key"], "joints": joints})
+            except (ValueError, ArithmeticError) as exc:
+                send(sock, {"key": request["key"], "error": str(exc) or "arm_target_unavailable"})
+
+
+if __name__ == "__main__":
+    _run(int(sys.argv[1]))

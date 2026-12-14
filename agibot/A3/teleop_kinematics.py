@@ -19,9 +19,13 @@ POSITION_RESIDUAL_M = 0.004
 ROTATION_RESIDUAL_RAD = 0.025
 
 
-def _rotation(axis, angle):
+def _skew(axis):
     x, y, z = axis
-    cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+    return np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
+
+
+def _rotation(axis, angle):
+    cross = _skew(axis)
     return np.eye(3) + math.sin(angle) * cross + (1 - math.cos(angle)) * (cross @ cross)
 
 
@@ -57,6 +61,8 @@ class _Joint:
     offset: np.ndarray
     rotation: np.ndarray
     axis: np.ndarray
+    skew: np.ndarray
+    skew_squared: np.ndarray
 
 
 class ArmChain:
@@ -79,12 +85,17 @@ class ArmChain:
             axis_length = np.linalg.norm(axis)
             if not math.isfinite(axis_length) or axis_length < 1e-6:
                 raise ValueError(f"URDF 关节轴无效：{name}")
-            chain.append(_Joint(_triple(origin, "xyz"), rotation, axis / axis_length))
+            # 关节轴固定，在加载模型时预计算罗德里格斯公式的常量项。
+            axis = axis / axis_length
+            skew = _skew(axis)
+            chain.append(_Joint(_triple(origin, "xyz"), rotation, axis, skew, skew @ skew))
             model_limit = joint.find("limit")
             low, high = limits[name]
             lower.append(max(low, float(model_limit.get("lower"))))
             upper.append(min(high, float(model_limit.get("upper"))))
         self._chain = tuple(chain)
+        self._identity = np.eye(3)
+        self._damping = 0.01**2 * np.eye(6)
         self.lower = np.array(lower)
         self.upper = np.array(upper)
         if np.any(self.lower >= self.upper):
@@ -92,14 +103,15 @@ class ArmChain:
 
     def _forward(self, angles):
         position = np.zeros(3)
-        rotation = np.eye(3)
+        rotation = self._identity
         origins, axes = [], []
         for joint, angle in zip(self._chain, angles):
             position = position + rotation @ joint.offset
             rotation = rotation @ joint.rotation
             origins.append(position)
             axes.append(rotation @ joint.axis)
-            rotation = rotation @ _rotation(joint.axis, angle)
+            rotation = rotation @ (self._identity + math.sin(angle) * joint.skew
+                                   + (1 - math.cos(angle)) * joint.skew_squared)
         return position, rotation, np.asarray(origins), np.asarray(axes)
 
     def forward(self, angles):
@@ -122,7 +134,7 @@ class ArmChain:
             jacobian = np.vstack((np.cross(axes, position - origins).T, axes.T))
             error = np.concatenate((translation, orientation))
             try:
-                update = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 0.01**2 * np.eye(6), error)
+                update = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + self._damping, error)
             except np.linalg.LinAlgError as exc:
                 raise ValueError("arm_ik_singular") from exc
             angles = np.clip(angles + np.clip(update, -0.08, 0.08), self.lower, self.upper)
