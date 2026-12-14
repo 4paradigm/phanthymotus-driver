@@ -104,6 +104,20 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(frame["dof"], 6)
         self.assertEqual(frame["values"], [0.] * 6)
 
+    def test_stop_navigation_publishes_an_immediate_zero_velocity_frame(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        publisher = self.preview._publisher
+
+        result = self.call("stop_navigation")
+
+        self.assertEqual(result["state"], "running")
+        publisher.publish.assert_called_once()
+        frame = json.loads(publisher.publish.call_args.args[0].data)
+        self.assertEqual(frame["schema"], "motus.control/1")
+        self.assertEqual(frame["mode"], "twist")
+        self.assertEqual(frame["dof"], 6)
+        self.assertEqual(frame["values"], [0.] * 6)
+
     def test_shutdown_and_q1_topic_conventions(self):
         self.bundle.start_all()
         self.assertEqual(self.call("stop")["state"], "idle")
