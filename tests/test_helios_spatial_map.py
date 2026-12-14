@@ -81,8 +81,10 @@ def test_g1_card_contracts(g1_spatial):
     for key in ("speed", "mode"):
         # Helios documents the supported VMR policy in these field descriptions.
         expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
+    factor = control["inputSchema"]["properties"].pop("speed_factor")
+    assert (factor["type"], factor["minimum"], factor["maximum"], factor["default"]) == ("number", 0, 1, 0.2)
     for action in ("navigate_to_tag", "navigate_to_pose"):
-        # Helios also exposes the optional timeout to per-action canvas and LLM tools.
+        control["inputSchema"]["x-action-params"][action]["params"].remove("speed_factor")
         params = expected["inputSchema"]["x-action-params"][action]["params"]
         if "stall_timeout" not in params:
             params.append("stall_timeout")
@@ -201,6 +203,7 @@ def point_cloud_pub(cb, x=1):
     (tmp_path / "nav.py").write_text(
         "import asyncio\nfrom types import SimpleNamespace as NS\n"
         "class NavigateParams: pass\nclass Pose: pass\n"
+        "def ctrl_speed_factor(factor): return True\n"
         "def async_NavigateTo(params):\n loop=asyncio.get_running_loop(); f=loop.create_future()\n"
         " x=params.target_position.x\n"
         " if x==1: loop.call_soon(f.set_result, NS(err_code=0,err_message=''))\n"
@@ -660,6 +663,44 @@ def test_missing_cancel_result_settles_without_starting_another_goal(vmr_sensor,
     second = call("navigate_to_pose", x=1, y=0, yaw=0)
     _, completion = acp_posts.get(timeout=4)
     assert (completion["action_id"], completion["status"]) == (second["action_id"], "completed")
+
+
+def test_navigation_speed_factor(vmr_sensor, acp_posts, mcp_http):
+    control, _ = mcp_http
+    log = vmr_sensor._sdk / "speed.log"
+    with (vmr_sensor._sdk / "nav.py").open("a") as sdk:
+        sdk.write(f"""
+navigate = async_NavigateTo
+def ctrl_speed_factor(factor):
+    with open({str(log)!r}, "a") as f:
+        print(factor, file=f)
+    return factor != 0.4
+
+def async_NavigateTo(params):
+    with open({str(log)!r}, "a") as f:
+        print("navigate", file=f)
+    return navigate(params)
+""")
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    control("tag_place", name="station")
+    for invalid in (-0.1, 1.1, True, "0.2", None):
+        assert "speed_factor" in control("navigate_to_tag", tag_name="station", speed_factor=invalid)["error"]
+    assert not log.exists()
+    assert "speed_factor" in control("navigate_to_pose", x=1, y=0, yaw=0, speed_factor=0.4)["error"]
+    assert log.read_text().splitlines() == ["0.4"]
+    assert acp_posts.empty()
+
+    first = control("navigate_to_tag", tag_name="station", speed_factor=0.3)
+    assert first["speed_factor"] == 0.3
+    assert control("pause_nav") == {"status": "paused"}
+    assert control("resume_nav") == {"status": "resumed"}
+    control("stop_nav")
+    assert acp_posts.get(timeout=4)[1]["action_id"] == first["action_id"]
+    second = control("navigate_to_pose", x=1, y=0, yaw=0)
+    assert second["speed_factor"] == 0.2
+    assert acp_posts.get(timeout=4)[1]["status"] == "completed"
+    assert log.read_text().splitlines() == ["0.4", "0.3", "navigate", "0.3", "navigate", "0.2", "navigate"]
 
 
 def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):

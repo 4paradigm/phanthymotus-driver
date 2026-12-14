@@ -27,8 +27,8 @@ def definition():
         "delete_map": (["map_name"], "Delete a map and its associated data"),
         "load_map": (["map_name"], "Load a map (robot must be at map origin)"),
         "relocalize": (["map_name", "x", "y", "yaw"], "Relocalize on the active map from a pose picked in the map view"),
-        "navigate_to_tag": (["tag_name", "speed", "mode", "stall_timeout"], "Navigate to a tagged place. System automatically waits for arrival via ACP barrier."),
-        "navigate_to_pose": (["x", "y", "yaw", "speed", "mode", "stall_timeout"], "Navigate to coordinates. System automatically waits for arrival via ACP barrier."),
+        "navigate_to_tag": (["tag_name", "speed", "mode", "stall_timeout", "speed_factor"], "Navigate to a tagged place. System automatically waits for arrival via ACP barrier."),
+        "navigate_to_pose": (["x", "y", "yaw", "speed", "mode", "stall_timeout", "speed_factor"], "Navigate to coordinates. System automatically waits for arrival via ACP barrier."),
         "pause_nav": ([], "Pause navigation"),
         "resume_nav": ([], "Resume navigation"),
         "stop_nav": (["confirm_inactive"], "Stop and cancel navigation"),
@@ -41,7 +41,10 @@ def definition():
         "x": {"type": "number", "description": "Target X coordinate (meters)"},
         "y": {"type": "number", "description": "Target Y coordinate (meters)"},
         "yaw": {"type": "number", "description": "Target yaw (radians)"},
-        "speed": {"type": "number", "description": "Omit for chassis-managed navigation speed; absolute speed is unsupported"},
+        "speed": {"type": "number", "description": "Absolute speed is unsupported. Omit this field."},
+        "speed_factor": {"type": "number", "minimum": 0, "maximum": 1,
+                         "default": Navigation.DEFAULT_SPEED_FACTOR,
+                         "description": "VMR navigation speed multiplier (0 to 1). Reapplied on resume."},
         "mode": {"type": "integer", "description": "Omit or use 0 for automatic detour; stop-on-obstacle is unsupported"},
         "confirm_inactive": {"type": "boolean", "description": "Confirm only after the vendor console shows the previous task ended and the chassis safely stopped"},
         "stall_timeout": {"type": "number", "description": "Seconds without movement before declaring timeout (default 90)"},
@@ -176,7 +179,10 @@ class ControlledSpatial:
                                 (name, label, args.get("description", ""), pose["x"], pose["y"], pose["yaw"]))
             return {"status": "tagged", "name": label, "pose": pose, "map": name}
         if "speed" in args or args.get("mode", 0) != 0:
-            raise ValueError("VMR free navigation supports automatic detour (mode=0) and chassis-managed speed only")
+            raise ValueError("VMR requires automatic detour (mode=0). Omit speed and use speed_factor for scaling.")
+        factor = args.get("speed_factor", Navigation.DEFAULT_SPEED_FACTOR)
+        if type(factor) not in (int, float) or not 0 <= factor <= 1:
+            raise ValueError("speed_factor must be a number between 0 and 1")
         tag = args.get("tag_name")
         if action == "navigate_to_tag":
             if not tag:
@@ -193,8 +199,9 @@ class ControlledSpatial:
         timeout = float(args.get("stall_timeout", 90))
         if not all(map(math.isfinite, (*coords.values(), timeout))) or timeout <= 0:
             raise ValueError("Coordinates must be finite and stall_timeout must be positive")
-        result = sensor.command("navigate", map_name=name, target=tag or "pose", stall_timeout=timeout, **coords)
-        return {"status": "navigating", "action_id": result["action_id"],
+        result = sensor.command("navigate", map_name=name, target=tag or "pose",
+                                speed_factor=factor, stall_timeout=timeout, **coords)
+        return {"status": "navigating", "action_id": result["action_id"], "speed_factor": factor,
                 **({"target": tag, "pose": coords} if tag else {"target_pose": coords})}
 
     def change_map(self, action, args, sensor):

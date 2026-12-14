@@ -64,6 +64,7 @@ def pose_of(location):
 
 
 class Navigation:
+    DEFAULT_SPEED_FACTOR = 0.2
     TIMEOUT_S = 600
     TIMEOUT_ERROR = f"timeout_{TIMEOUT_S}s"
     CANCEL_TIMEOUT = 8
@@ -81,6 +82,8 @@ class Navigation:
         target = self.nav.Pose()
         target.x, target.y, target.theta = goal["x"], goal["y"], goal["yaw"]
         params.target_position = target
+        if not self.nav.ctrl_speed_factor(goal["speed_factor"]):
+            raise ValueError("VMR rejected speed_factor. Navigation was not started.")
         self.handle = self.nav.async_NavigateTo(params)
         self.handle.future.add_done_callback(self.finished)
         self.goal, self.reason, self.paused = goal, None, False
