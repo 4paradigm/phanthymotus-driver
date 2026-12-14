@@ -364,6 +364,13 @@ class PantherCollision:
         self.moveable_pairs: List[Tuple[str, str]] = []
         self.ground_links: List[Tuple[str, str]] = []
         self._select_pairs()
+        if collision_urdf_text is not None:
+            required = {link for pair in self.moveable_pairs for link in pair}
+            required.update(link for link, _ in self.ground_links)
+            missing = required - self.mesh_boxes.keys()
+            if missing:
+                raise ValueError("mesh collision model missing required box geometry: "
+                                 + ", ".join(sorted(missing)))
 
     def _load_mesh_boxes(self, collision_urdf_text: str) -> None:
         """Load box envelopes and verify their kinematic frames match source URDF."""
@@ -528,7 +535,7 @@ class PantherCollision:
 
         grippers = [n for n in names if n.startswith("link_lf") or n.startswith("link_rf")]
         if self.mesh_boxes:
-            grippers.extend(n for n in ("left_connector", "right_connector") if n in self.mesh_boxes)
+            grippers.extend(n for n in ("left_connector", "right_connector") if n in self.nodes)
             for n in arm_names + grippers:
                 self.moveable_pairs.append((n, "base_link"))
             for a in grippers:
@@ -544,7 +551,7 @@ class PantherCollision:
                     self.moveable_pairs.append((g, b))
 
         if self.mesh_boxes:
-            self.ground_links = [(n, "arm") for n in arm_names + grippers if n in self.mesh_boxes]
+            self.ground_links = [(n, "arm") for n in arm_names + grippers]
         else:
             self.ground_links = [(n, "wheel") for n in wheel_names] + [("base_link", "base")]
 

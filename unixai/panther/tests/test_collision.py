@@ -2,6 +2,7 @@
 
 import math
 import pathlib
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -59,6 +60,19 @@ def test_mesh_collision_model_loads_real_boxes_and_matches_urdf_joints():
     assert all(prim.kind == "box" for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
     with pytest.raises(ValueError, match="joint names do not match"):
         PantherCollision(_URDF_PATH.read_text(encoding="utf-8"), collision_urdf_text="<robot name='invalid'/>")
+
+
+@pytest.mark.parametrize("link_name", ["body_link", "link_lf13", "right_connector"])
+def test_mesh_collision_model_rejects_missing_required_boxes(link_name):
+    model = ET.parse(_COLLISION_URDF_PATH).getroot()
+    link = model.find(f"link[@name='{link_name}']")
+    boxes = link.findall("collision")
+    assert boxes
+    for box in boxes:
+        link.remove(box)
+    with pytest.raises(ValueError, match=f"missing required box geometry: {link_name}"):
+        PantherCollision(_URDF_PATH.read_text(encoding="utf-8"),
+                         collision_urdf_text=ET.tostring(model, encoding="unicode"))
 
 
 def test_rotated_capsule_uses_world_center_and_orientation():
