@@ -178,6 +178,12 @@ class Go2DeviceBundle:
         state, spatial = self._plugin("state"), self._plugin("spatial")
         if loco_state is None or loco is None:
             raise ValueError("loco_relative_move requires the loco_state publisher (enable loco)")
+        if state is None:
+            raise ValueError("loco_relative_move requires state.enabled for remote takeover detection")
+        allowed_modes = cfg.get("allowed_modes")
+        if not isinstance(allowed_modes, list) or not allowed_modes or any(
+                type(m) is not int or not 0 <= m <= 255 for m in allowed_modes):
+            raise ValueError("loco_relative_move.allowed_modes requires a non-empty list of verified uint8 modes")
         from loco_relative_move import LocoRelativeMovePlugin, PointBackend
         from relative_feedback import PoseFeedback, RelativeController, create_feedback_node
         from common.snapshot_archive import acp_notify
@@ -194,16 +200,10 @@ class Go2DeviceBundle:
                 executor.remove_node(feedback_node)
                 feedback_node.destroy_node()
 
-        # SportModeState.mode is uint8. Never coerce booleans, strings or floats into modes.
-        allowed_modes = cfg.get("allowed_modes", [])
-        if not isinstance(allowed_modes, list) or any(
-                type(m) is not int or not 0 <= m <= 255 for m in allowed_modes):
-            raise ValueError("loco_relative_move.allowed_modes must be a list of uint8 values")
-
         def admission():
             sport = loco_state._node.get_sport_mode()
             age = time.monotonic() - sport["ts"] if sport else None
-            remote = state._node.last_remote if state is not None else None
+            remote = state._node.last_remote
             remote_blocked = not (isinstance(remote, dict) and remote.get("available") is True
                                   and remote.get("fresh") is True and remote.get("active") is False)
             admitted = (age is not None and 0 <= age < 1.0 and sport["mode"] in allowed_modes

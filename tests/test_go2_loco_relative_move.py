@@ -312,13 +312,18 @@ class TestMainWiring(unittest.TestCase):
             plugin = self.build(sport, idle, allowed_modes=[1])[0]
             self.assertIs(plugin.admission()["admitted"], expected, fields)
 
+    def test_state_required_before_feedback_registration(self):
+        with mock.patch.object(feedback_mod, 'create_feedback_node') as create:
+            with self.assertRaisesRegex(ValueError, 'state.enabled'):
+                self.build(with_state=False, allowed_modes=[1])
+            create.assert_not_called()
+
     def test_remote_must_be_present_fresh_and_explicitly_idle(self):
         idle = dict(available=True, fresh=True, active=False)
-        for with_state, remote in [(False, idle), (True, None), (True, dict(idle, available=False)),
-                                   (True, dict(idle, fresh=False)), (True, dict(idle, active=True)),
-                                   (True, {"available": True, "fresh": True})]:
-            with self.subTest(with_state=with_state, remote=remote):
-                plugin = self.build(self.sport(), remote, with_state=with_state, allowed_modes=[1])[0]
+        for remote in (None, dict(idle, available=False), dict(idle, fresh=False),
+                       dict(idle, active=True), {"available": True, "fresh": True}):
+            with self.subTest(remote=remote):
+                plugin = self.build(self.sport(), remote, allowed_modes=[1])[0]
                 plugin.loco.feedback.update_odom({"position": [0, 0], "velocity": [0, 0],
                                                   "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
                 result = plugin.dispatch("move", {"x": .5})
@@ -326,14 +331,11 @@ class TestMainWiring(unittest.TestCase):
                 plugin.loco.client.Move.assert_not_called()
 
     def test_modes_require_explicit_opt_in(self):
-        idle = dict(available=True, fresh=True, active=False)
-        for cfg in ({}, {"allowed_modes": []}):
-            for mode in (0, 1, 3):
-                plugin = self.build(self.sport(mode), idle, **cfg)[0]
-                self.assertFalse(plugin.admission()["admitted"])
-        for invalid in ("13", [True], [1.5], [-1], [256]):
-            with self.assertRaisesRegex(ValueError, "allowed_modes"):
-                self.build(self.sport(), idle, allowed_modes=invalid)
+        with self.assertRaisesRegex(ValueError, "allowed_modes"):
+            self.build()
+        for invalid in (None, [], "13", [True], [1.5], [-1], [256]):
+            with self.subTest(modes=invalid), self.assertRaisesRegex(ValueError, "allowed_modes"):
+                self.build(allowed_modes=invalid)
 
     def test_remote_loss_during_motion_stops_and_latches(self):
         remote = dict(available=True, fresh=True, active=False)
@@ -355,20 +357,20 @@ class TestMainWiring(unittest.TestCase):
         self.assertTrue(all(cmd == (0., 0., 0.) for cmd in sim.sent[1:]))
 
     def test_base_available_checks_loco_nav_motion_and_feedback(self):
-        plugin, loco, _ = self.build(self.sport())
+        plugin, loco, _ = self.build(self.sport(), allowed_modes=[1])
         self.assertIn("feedback_unavailable", plugin.can_start()["busy"][0])
         plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [0, 0, 0],
                                           "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
         self.assertEqual(plugin.can_start(), {"available": True, "busy": []})
         loco._continuous_move_stop = threading.Event()
         self.assertEqual(plugin.can_start()["busy"], ["loco_continuous_move"])
-        plugin = self.build(self.sport(), nav=True)[0]
+        plugin = self.build(self.sport(), nav=True, allowed_modes=[1])[0]
         plugin.loco.feedback.update_odom({"position": [0, 0, 0], "velocity": [.3, 0, 0],
                                           "imu": {"rpy": [0, 0, 0]}, "yaw_speed": 0})
         self.assertEqual(plugin.can_start()["busy"], ["spatial_navigation", "base_moving"])
 
     def test_close_is_idempotent(self):
-        plugin, _, nodes = self.build(self.sport())
+        plugin, _, nodes = self.build(self.sport(), allowed_modes=[1])
         self.assertEqual(len(nodes), 1)
         plugin.loco.close()
         plugin.loco.close()
@@ -385,10 +387,17 @@ class TestMainWiring(unittest.TestCase):
 
 
 class TestManifest(unittest.TestCase):
-    def test_card_declared_and_copied(self):
-        self.assertIn("- { name: loco_relative_move, type: actuator }", (GO2 / "driver.yaml").read_text())
-        self.assertIn("loco_relative_move:\n    enabled: true", (GO2 / "config.yaml").read_text())
-        self.assertIn("    allowed_modes: []", (GO2 / "config.yaml").read_text())
+    def test_unverified_card_disabled_and_unlisted(self):
+        self.assertNotIn("loco_relative_move", (GO2 / "driver.yaml").read_text())
+        block = (GO2 / "config.yaml").read_text().split("  loco_relative_move:\n", 1)[1]
+        settings = [line.strip() for line in block.splitlines() if not line.strip().startswith('#')]
+        self.assertEqual(settings[0], "enabled: false")
+        self.assertIn("allowed_modes: []", settings)
+        main, _, _ = load_main()
+        bundle = main.Go2DeviceBundle({"plugins": {"loco_relative_move": {"enabled": False}}}, "ns", None, None)
+        self.assertNotIn("loco_relative_move", [tool["name"] for tool in bundle.get_all_tools()])
+
+    def test_image_includes_modules_for_verified_deployments(self):
         docker = (GO2 / "Dockerfile").read_text()
         for name in ("loco_relative_move.py", "relative_feedback.py"):
             self.assertIn(f"COPY {name} /work/{name}", docker)
