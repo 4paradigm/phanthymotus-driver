@@ -63,12 +63,16 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.stream.info()["holder"], "high")
         self.assertEqual(self.stream.velocity, ZERO)
 
-    def test_expiry_uses_observation_and_rearm(self):
+    def test_command_expiry_uses_shared_sink_and_accepts_fresh_command(self):
         self.assertEqual(self.stream.submit(command(obs_stamp_ms=19_450))["verdict"], "applied")
-        self.now += .06
-        self.assertEqual(self.stream.info()["output"], list(ZERO))
-        self.assertIn("超时", self.stream.info()["fault"])
-        self.assertEqual(self.stream.submit(command(2, 20060))["verdict"], "rejected")
+        self.now += .21
+        self.stream.tick()
+        self.assertEqual(self.stream.velocity, ZERO)
+        self.assertTrue(self.stream.info()["holding"])
+        self.assertFalse(self.stream.info()["stood_down"])
+        fresh_stamp = round((self.now + 10) * 1000)
+        self.assertEqual(self.stream.submit(command(2, fresh_stamp))["verdict"], "applied")
+        self.assertEqual(self.stream.velocity, (.20, 0., -.20))
 
     def test_rejected_frames_do_not_extend_a_lease(self):
         self.stream.submit(command(ttl_ms=100))
@@ -76,6 +80,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertEqual(self.stream.submit(command(2, 20060, obs_stamp_ms=19000))["verdict"], "dropped")
         self.assertEqual(self.stream.submit(command(2, 20150))["verdict"], "rejected")
         self.now += .05
+        self.stream.tick()
         self.assertEqual(self.stream.info()["output"], list(ZERO))
 
     def test_zero_can_brake_before_next_rate_slot(self):
@@ -149,14 +154,18 @@ class CardTest(unittest.TestCase):
         receive = node.create_subscription.call_args.args[2]
         receive(SimpleNamespace(data=json.dumps(command(ttl_ms=WATCHDOG_MS))))
         self.assertNotEqual(stream.velocity, ZERO)
-        now += WATCHDOG_MS / 1000 - period
-        tick()
-        self.assertNotEqual(stream.velocity, ZERO)
-        now += period + .001
+        now += WATCHDOG_MS / 1000
         tick()
         self.assertEqual(stream.velocity, ZERO)
-        self.assertIsNone(stream.deadline)
-        self.assertIn("超时", stream.fault)
+        status = stream.info()
+        self.assertTrue(status["holding"])
+        self.assertFalse(status["stood_down"])
+        self.assertEqual(status["watchdog_strikes"], 0)
+        now += .1
+        fresh_stamp = round((now + 10) * 1000)
+        receive(SimpleNamespace(data=json.dumps(command(2, fresh_stamp))))
+        self.assertNotEqual(stream.velocity, ZERO)
+        self.assertFalse(stream.info()["holding"])
 
     def test_subscription_lifecycle_and_no_messages_from_previous_start(self):
         ros, node, next_node = Mock(), Mock(), Mock()
@@ -176,9 +185,9 @@ class CardTest(unittest.TestCase):
             node.destroy_node.assert_called_once()
             self.assertEqual(card.dispatch("start", {"input_topic": "/next"})["state"], "running")
             card._receive(stream, json.dumps(command(2)))
-            with patch.object(stream, "expire") as expire:
+            with patch.object(stream, "tick") as tick:
                 card._watchdog(stream)
-                expire.assert_not_called()
+                tick.assert_not_called()
             self.assertEqual(card.dispatch("info", {})["last_command"], {})
             card._receive(next_stream, json.dumps(command()))
             self.assertEqual(card.dispatch("info", {})["holder"], "navi")

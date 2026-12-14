@@ -40,21 +40,28 @@ class VelocityStream:
         self.clock = clock or time.monotonic
         wall_clock = wall_clock or time.time
         self.velocity = ZERO
-        self.deadline = None
         self.last_apply = -math.inf
-        self.fault = None
         self.last = {}
         self.sink = ControlSink(
             DESCRIPTOR, self.apply, clock=lambda: self.clock() * 1000,
             wall_clock=lambda: wall_clock() * 1000, require_observation=True,
             future_tolerance_ms=50, min_stamp_ms=math.floor(wall_clock() * 1000),
             require_live_lease=True, hold_on_command_expiry=True,
+            on_watchdog=self.watchdog, on_abort=self.watchdog,
         )
         self.rebase()
 
     def rebase(self):
         vx, vy, wz = self.velocity
         self.sink.rebase((vx, vy, 0., 0., 0., wz))
+
+    def watchdog(self):
+        """Stand down the simulated output and reset the slew baseline."""
+        self.velocity = ZERO
+        self.rebase()
+
+    def tick(self):
+        return self.sink.tick()
 
     def apply(self, values, _gripper):
         vx, vy, _, _, _, wz = values
@@ -64,17 +71,7 @@ class VelocityStream:
         # The timed-motion SDK path only accepts zero or at least 0.2 per axis.
         self.velocity = tuple(v if abs(v) >= MIN_SPEED else 0. for v in (vx, vy, wz))
 
-    def expire(self):
-        if self.deadline is not None and self.clock() >= self.deadline:
-            self.fault = "速度命令或观测超时，请重新启动卡片"
-            self.velocity = ZERO
-            self.deadline = None
-
     def submit(self, message):
-        self.expire()
-        if self.fault:
-            self.last = {"verdict": "rejected", "reason": self.fault}
-            return self.last
         # Precheck the envelope before ControlSink's arbitration can change
         # holders. An unsafe command cannot evict a healthy source.
         values = message.get("values")
@@ -99,16 +96,14 @@ class VelocityStream:
             # sub-deadband clamp just drove an axis to zero.
             self.rebase()
             self.last_apply = now
-            ttl_left = float(message["ttl_ms"]) / 1000
-            self.deadline = min(outcome.expires_at_ms / 1000, now + WATCHDOG_MS / 1000, now + ttl_left)
         return self.last
 
     def info(self):
-        self.expire()
         stats = self.sink.stats()
-        return {"state": "stopped" if self.fault else "running", "dry_run": True,
-                "fault": self.fault, "output": list(self.velocity),
-                "last_command": self.last, "holder": stats["holder"], "counters": stats["counters"]}
+        return {"state": "running", "dry_run": True, "output": list(self.velocity),
+                "last_command": self.last, "holder": stats["holder"],
+                "holding": stats["holding"], "stood_down": stats["stood_down"],
+                "watchdog_strikes": stats["watchdog_strikes"], "counters": stats["counters"]}
 
 
 class LocoServoCard:
@@ -186,7 +181,7 @@ class LocoServoCard:
             return
         try:
             if self.stream is stream:
-                stream.expire()
+                stream.tick()
         finally:
             self.lock.release()
 
