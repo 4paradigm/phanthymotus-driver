@@ -697,6 +697,13 @@ class A3Nodes:
         self._mic_key = None
         self._mic_generation = 0
         self._voice_configured = False
+        # Monotonic time of the last capture frame per channel layout. The HDU
+        # names no device on /audiohal/audio/capture, so the layout is the only
+        # proof that the selected microphone is really there (USB receiver
+        # plugged in) — mic_source reads back 1 with nothing connected.
+        self._source_seen = {"mic": 0.0, "ext_mic": 0.0}
+        self._source_seen_cond = threading.Condition()
+        self._source_detect_s = float(config.get("mic_detect_timeout_s", 1.5))
         self._audio_buffers = {"mic": bytearray(), "ext_mic": bytearray()}
         self._audio_lock = threading.Lock()
         self._audio_received = {"mic": 0, "ext_mic": 0}
@@ -1265,10 +1272,32 @@ class A3Nodes:
         if not mics and refs:
             mics = getattr(getattr(msg, "info", None), "channels", 0) - refs
         key = "ext_mic" if (mics, refs) == (1, 1) else "mic"
+        self._note_source_frame(key)
         publisher = self._audio_publishers[key]
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
         self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    def _note_source_frame(self, key):
+        with self._source_seen_cond:
+            self._source_seen[key] = time.monotonic()
+            self._source_seen_cond.notify_all()
+
+    def wait_for_source(self, key, since, timeout):
+        """True once a capture frame with ``key``'s layout arrives after ``since``."""
+        deadline = time.monotonic() + timeout
+        with self._source_seen_cond:
+            while self._source_seen[key] <= since:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._source_seen_cond.wait(left)
+            return True
+
+    def source_detected(self, key, window=2.0):
+        with self._source_seen_cond:
+            seen = self._source_seen[key]
+        return bool(seen) and time.monotonic() - seen <= window
 
     @staticmethod
     def _capture_stamp_ns(msg):
@@ -4990,7 +5019,7 @@ class MicPlugin:
             return tool(self.key, "sensor", "A3 音频输入不可用（容器缺少 audio_msgs.msg.AudioCapture）",
                         {"type": "object", "properties": {}},
                         topic_out=[{"topic": topic, "format": "audio/pcm-16k"}])
-        source = "外置麦克风" if self.key == "ext_mic" else "内置麦克风"
+        source = "外置麦克风（自动检测 USB 接收器）" if self.key == "ext_mic" else "内置麦克风"
         return tool(self.key, "sensor", f"A3 {source}（启动时自动切换拾音源，内外置麦不能同时启用，16 kHz PCM）",
                     {"type": "object", "properties": {}},
                     topic_out=stream["topic_out"])
@@ -5035,13 +5064,29 @@ class MicPlugin:
                 return {"state": "error", "message": "不能同时启用内外置麦"}
             if n._mic_key is None:
                 source = MIC_SOURCES[self.key]
+                previous = None
+                since = time.monotonic() - 0.5  # already selected: any recent frame counts
                 try:
-                    if int(n.rpc.get_mic_source()["mic_source"]) != source:
+                    current = int(n.rpc.get_mic_source()["mic_source"])
+                    if current != source:
+                        previous, since = current, time.monotonic()
                         n.rpc.set_mic_source(source)
                         if int(n.rpc.get_mic_source()["mic_source"]) != source:
                             raise RuntimeError("HDU 未切换到请求的拾音源")
                 except Exception as exc:
                     return {"state": "error", "message": f"切换拾音源失败：{exc}"}
+                # Like G1's ext_mic: a card only runs on a microphone that is
+                # actually there. The HAL accepts mic_source=1 with no USB
+                # receiver attached, so wait for that layout on the stream.
+                if not n.wait_for_source(self.key, since, n._source_detect_s):
+                    if previous is not None:
+                        try:
+                            n.rpc.set_mic_source(previous)
+                        except Exception as exc:
+                            print(f"[warn] mic: failed to restore mic_source={previous}: {exc}", flush=True)
+                    what = "外置麦克风（USB 接收器未插或未上电）" if self.key == "ext_mic" else "内置麦克风采集流"
+                    return {"state": "error", "message": f"未检测到{what}",
+                            "detected": False, **n.audio_topics[self.key]}
                 with n._audio_lock:
                     n._mic_generation += 1
                     n._mic_key = self.key
@@ -5066,7 +5111,8 @@ class MicPlugin:
         with self.nodes._mic_control:
             running = self.nodes._mic_key == self.key and (
                 not instance or instance in self.nodes._mic_users)
-        return {"state": "running" if running else "idle", **stream}
+        return {"state": "running" if running else "idle",
+                "detected": self.nodes.source_detected(self.key), **stream}
 
 
 class SpeakerPlugin:

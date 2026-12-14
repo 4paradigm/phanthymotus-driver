@@ -1199,9 +1199,15 @@ class MicLifecycleTests(unittest.TestCase):
         def hal(url, service):
             if service.endswith("/SetMicSourceRequest"):
                 self.source = self.transport.calls[-1][1]["mic_source"]
+            self.hal_frame()
             return {"header": {"code": "0"}, "mic_source": self.source}
 
         self.transport.handler = hal
+
+    def hal_frame(self, source=None):
+        # The live HDU keeps streaming the selected input; stand in for one frame.
+        source = self.source if source is None else source
+        self.nodes._note_source_frame(("mic", "ext_mic")[int(source)])
 
     def test_boot_and_discovery_do_not_select_a_source(self):
         self.assertNotIn("interaction", {d["name"] for d in tool_definitions(self.plugins)})
@@ -1250,11 +1256,42 @@ class MicLifecycleTests(unittest.TestCase):
         self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
 
     def test_wrapped_source_and_missing_source(self):
-        self.transport.handler = lambda *_: {"data": {"mic_source": "1"}}
+        self.transport.handler = lambda *_: (self.hal_frame(1), {"data": {"mic_source": "1"}})[1]
         self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
         self.ext.dispatch("stop", {})
         self.transport.handler = lambda *_: {"header": {"code": "0"}}
         self.assertEqual(self.ext.dispatch("start", {})["state"], "error")
+
+    def test_ext_mic_without_usb_receiver_fails_and_restores_source(self):
+        # The HDU reads back mic_source=1 with no receiver attached, but the
+        # stream keeps the array layout. ext_mic must not claim to run then.
+        self.nodes._source_detect_s = 0.05
+        self.hal_frame = lambda source=None: self.nodes._note_source_frame("mic")
+        result = self.ext.dispatch("start", {"instance_id": "a"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("未检测到外置麦克风", result["message"])
+        self.assertFalse(result["detected"])
+        sets = [body["mic_source"] for _, body in
+                self.transport.calls_to("HalAudioService", "SetMicSourceRequest")]
+        self.assertEqual(sets, [1, 0])  # switched, then put back for whoever had it
+        self.assertEqual(self.source, 0)
+        self.assertEqual(self.ext.dispatch("info", {})["state"], "idle")
+        self.assertIsNone(self.nodes._mic_key)
+        self.assertEqual(self.mic.dispatch("start", {})["state"], "running")
+
+    def test_info_reports_whether_the_microphone_is_streaming(self):
+        self.assertFalse(self.ext.dispatch("info", {})["detected"])
+        self.assertEqual(self.ext.dispatch("start", {})["state"], "running")
+        self.assertTrue(self.ext.dispatch("info", {})["detected"])
+
+    def test_capture_frames_mark_their_layout_as_detected(self):
+        n = self.nodes
+        info = types.SimpleNamespace(channels=2, sample_rate=16000, sample_format="S16LE", coding_format="PCM")
+        msg = types.SimpleNamespace(mic_channels=1, ref_channels=1, info=info, data=bytes(64))
+        with patch.object(n, "_queue_audio_payload"):
+            n._publish_audio(msg)
+        self.assertTrue(n.source_detected("ext_mic"))
+        self.assertFalse(n.source_detected("mic"))
 
     def test_concurrent_starts_have_one_owner(self):
         barrier = threading.Barrier(2)

@@ -27,6 +27,9 @@ ros:
 
 # Disable built-in voice once at driver startup, independently of mic selection.
 disable_builtin_voice: true
+# mic/ext_mic start: how long to wait for a capture frame from the selected
+# microphone before failing (an unplugged USB receiver never produces one).
+mic_detect_timeout_s: 1.5
 
 plugins:
   # --- sensors ---

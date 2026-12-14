@@ -3,6 +3,11 @@
 The HDU publishes one selected input on `/audiohal/audio/capture`.
 Start `mic` for the built-in array (`/agibot_a3/mic/audio`) or `ext_mic` for the
 USB receiver (`/agibot_a3/ext_mic/audio`). Start selects the source automatically.
+`ext_mic` detects the receiver the way G1's `ext_mic` detects its USB device:
+after switching it waits up to `mic_detect_timeout_s` (1.5 s) for a capture
+frame with the receiver's layout, because the HDU reads back `mic_source=1` even
+with nothing plugged in. Without one the start fails with `未检测到外置麦克风`
+and the previous source is restored; `info` reports `detected`.
 Stop the active card before starting the other one. A conflicting start returns
 `不能同时启用内外置麦`. Remove the old `interaction` card from saved canvases.
 Stopping a card stops its output and leaves the HDU selection unchanged for recording.
