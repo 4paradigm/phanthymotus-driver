@@ -346,14 +346,16 @@ class ArmBulkActionTests(RunningArmMixin, unittest.TestCase):
         self.assertEqual(1, state["tracking_joint_count"])
         # Joints that were never commanded report a null target.
         self.assertIsNone(state["joints"]["right_elbow"]["target_deg"])
-        self.assertIn("sensor cards", state["angle_source"])
+        self.assertEqual("rt/lowstate", state["angle_source"])
+        self.assertIsNone(elbow["measured_deg"])
 
         with plugin._lock:
             plugin._seg_current[ADAM_PRO_JOINTS.index("elbow_Left")] = \
                 math.radians(-45)
         state = plugin.dispatch("get_state", {})
-        self.assertTrue(state["settled"])
-        self.assertEqual(0.0, state["joints"]["left_elbow"]["error_deg"])
+        self.assertFalse(state["settled"])
+        self.assertEqual(-45.0, state["joints"]["left_elbow"]["commanded_deg"])
+        self.assertIsNone(state["joints"]["left_elbow"]["error_deg"])
 
     def test_duration_s_can_slow_but_never_speed_up_a_move(self):
         ease = ArmControlPlugin._ease
