@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import ssl
 import sys
 import threading
 import time
@@ -25,9 +26,10 @@ OBJECTS_TOPIC = RGB_TOPIC + "/objects"
 DEPTH_TOPIC = RGB_TOPIC + "/visual_depth"
 
 
-def depth_message():
+def depth_message(stamp=100):
     millimetres = (2000).to_bytes(2, "little") * (depth.WIDTH * depth.HEIGHT)
-    return SimpleNamespace(data=zlib.compress(millimetres))
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=stamp, nanosec=0))
+    return SimpleNamespace(data=zlib.compress(millimetres), header=header)
 
 
 class NavigationPreviewTest(unittest.TestCase):
@@ -81,6 +83,23 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(self.call("info")["state"], "idle")
         self.node_factory.assert_not_called()
 
+    def test_capture_timestamp_normalization_preserves_milliseconds_and_ros_header(self):
+        self.assertEqual(plugin._capture_stamp_ms({"stamp_ms": 123}), 123)
+        self.assertEqual(plugin._capture_stamp_ms({"timestamp": 123.5}), 123500)
+        self.assertEqual(plugin._capture_stamp_ms({"sec": 123, "nanosec": 500000000}),
+                         123500)
+        self.assertEqual(plugin._capture_stamp_ms({}), 0)
+
+    def test_acp_callback_verifies_tls_by_default(self):
+        response = Mock()
+        response.read.return_value = b"{}"
+        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example"},
+                        clear=True), patch("urllib.request.urlopen", return_value=response) as urlopen:
+            self.preview._post_acp("action", "completed", {})
+        context = urlopen.call_args.kwargs["context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
     def test_planned_twist_uses_standard_control_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]
         plan = self.preview._command_message(values, 123.125, 123000)
@@ -103,6 +122,44 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(frame["mode"], "twist")
         self.assertEqual(frame["dof"], 6)
         self.assertEqual(frame["values"], [0.] * 6)
+
+    def test_navigation_completion_waits_until_marked_response_is_sent(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        response = self.preview._navigate_to({"target": "door"})
+        action_id = response["action_id"]
+        self.assertIsInstance(action_id, plugin.NavigationAction)
+        terminal = SimpleNamespace(status=plugin.policy_mod.ARRIVED,
+                                   reason="已到达", distance_m=0.1)
+        self.preview._last_decision = terminal
+
+        with patch.object(self.preview, "_post_acp_async") as post:
+            self.preview._maybe_complete()
+            post.assert_not_called()
+            self.assertIn(str(action_id), self.preview._acp_pending)
+
+            self.bundle.action_response_sent(action_id)
+
+        post.assert_called_once_with(str(action_id), "completed", {
+            "status": plugin.policy_mod.ARRIVED, "reason": "已到达",
+            "target": "door", "distance_m": 0.1,
+        })
+
+    def test_velocity_frame_is_not_emitted_without_capture_timestamps(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        self.preview._on_string("objects", SimpleNamespace(data='{"objects": []}'))
+        self.preview._on_depth_map(depth_message())
+        decision = SimpleNamespace(publishes=True, values=[0.1, 0, 0, 0, 0, 0])
+        with patch.object(plugin.policy_mod, "step", return_value=decision):
+            self.assertIsNone(self.preview.next_command())
+
+    def test_delayed_capture_does_not_emit_a_fresh_velocity_frame(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        self.preview._on_string("objects", SimpleNamespace(
+            data='{"objects": [], "timestamp": 1}'))
+        self.preview._on_depth_map(depth_message(stamp=1))
+        decision = SimpleNamespace(publishes=True, values=[0.1, 0, 0, 0, 0, 0])
+        with patch.object(plugin.policy_mod, "step", return_value=decision):
+            self.assertIsNone(self.preview.next_command())
 
     def test_stop_navigation_publishes_an_immediate_zero_velocity_frame(self):
         self.assertEqual(self.start_preview()["state"], "running")
@@ -255,8 +312,9 @@ class NavigationPreviewTest(unittest.TestCase):
         self.preview._state.missing_frames = self.preview._config.lost_frames
         clock = SimpleNamespace(time=Mock(return_value=100.0), monotonic=time.monotonic)
         with patch.object(plugin, "time", clock):
-            self.preview._on_string("objects", SimpleNamespace(data='{"objects": []}'))
-            self.preview._on_depth_map(depth_message())
+            self.preview._on_string("objects", SimpleNamespace(
+                data='{"objects": [], "timestamp": 100}'))
+            self.preview._on_depth_map(depth_message(stamp=100))
             self.preview._tick()
             publisher = self.preview._publisher
             publisher.publish.assert_called_once()

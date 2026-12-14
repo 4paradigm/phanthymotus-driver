@@ -22,7 +22,7 @@ class NavigationPreview(NaviPlugin):
     def get_tools(self):
         definition, = super().get_tools()
         definition["name"] = CARD_NAME
-        definition["description"] = "Q1 单目视觉导航：结合目标检测、深度图和里程计生成底盘速度。"
+        definition["description"] = "Q1 单目视觉导航预览：结合目标检测、深度图和里程计生成速度规划流，不直接控制底盘。"
         definition["topic_out"] = self._navigation_outputs()
         return [definition]
 

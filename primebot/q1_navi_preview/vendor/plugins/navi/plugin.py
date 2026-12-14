@@ -72,6 +72,41 @@ _DEPTH_TYPE_WAIT_S = 5.0
 # them joint1..joint6.
 TWIST_AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 
+
+def _capture_stamp_ms(value):
+    """Normalize an explicit producer capture timestamp to Unix milliseconds."""
+    already_ms = False
+    if isinstance(value, dict):
+        if "stamp_ms" in value:
+            value, already_ms = value["stamp_ms"], True
+        elif "timestamp_ms" in value:
+            value, already_ms = value["timestamp_ms"], True
+        elif "sec" in value:
+            sec, nsec = value.get("sec"), value.get("nanosec", value.get("nsec", 0))
+            if (isinstance(sec, bool) or not isinstance(sec, (int, float))
+                    or isinstance(nsec, bool) or not isinstance(nsec, (int, float))
+                    or not math.isfinite(sec) or not math.isfinite(nsec)):
+                return 0
+            stamp_ms = int(sec * 1000 + nsec / 1_000_000)
+            return stamp_ms if stamp_ms > 0 else 0
+        elif "timestamp" in value:
+            value = value["timestamp"]
+        else:
+            return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    # `timestamp` in perception payloads is Unix seconds; explicit *_ms fields
+    # and epoch-sized values are already milliseconds.
+    return int(value if already_ms or value >= 100_000_000_000 else value * 1000)
+
+
+class NavigationAction(str):
+    """String action ID that asks the runtime to notify us after its reply."""
+
+    response_mark = "q1_navi_accepted"
+
 # These policy fields are shared by the operator's config dialog and the
 # config action. Defaults come from startup configuration, before a particular
 # downstream chassis adopts/clamps the effective policy limits.
@@ -181,6 +216,7 @@ class NaviPlugin:
         self._image_jpeg = None
         self._image_ms = 0
         self._objects_ms = 0
+        self._objects_capture_ms = 0
         # The last N detection payloads, for `list_visible_objects` to intersect.
         # A deque rather than a list: this is written every frame on the hot
         # path and has to be bounded — a card left running for an hour should
@@ -190,12 +226,16 @@ class NaviPlugin:
         self._depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
+        self._depth_capture_ms = 0
         self._odom = None
         self._odom_ms = 0
+        self._odom_capture_ms = 0
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
         self._acp_action_id = ""
+        self._acp_response_sent = set()
+        self._acp_pending = {}
         self._limit_notes: list = []
         self._response_notes: list = []
         self._odom_notes: list = []
@@ -753,7 +793,7 @@ class NaviPlugin:
                # Without it in the reply the action completes instantly as far
                # as the barrier is concerned, and the completion POST below
                # later refers to an id nobody is waiting on.
-               "action_id": self._acp_action_id,
+               "action_id": NavigationAction(self._acp_action_id),
                **arrival,
                "degraded": self._degradations()}
 
@@ -802,8 +842,7 @@ class NaviPlugin:
             self._state = policy_mod.State()
             if action_id:
                 result = {"status": "cancelled", "reason": "用户停止导航", "target": target}
-                threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
-                                 daemon=True, name="navi_acp").start()
+                self._complete_action(action_id, "failed", result)
         return {"state": "running", "message": "已停止导航，卡片仍在运行"}
 
     def _halt(self, halted: bool):
@@ -1387,10 +1426,12 @@ class NaviPlugin:
             if role == "objects":
                 self._objects = self._normalise_boxes(payload)
                 self._objects_ms = now
+                self._objects_capture_ms = _capture_stamp_ms(payload)
                 self._recent.append(payload)
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
+                self._depth_capture_ms = _capture_stamp_ms(payload)
             elif role == "odom":
                 # All three axes the policy uses, not just `vx`. The stuck
                 # detector only ever wanted forward speed, but the tracker
@@ -1415,12 +1456,15 @@ class NaviPlugin:
                             and not isinstance(stamp, bool)
                             and math.isfinite(stamp)):
                         self._odom_ms = int(stamp)
+                        self._odom_capture_ms = int(stamp)
                     else:
                         self._odom_ms = 0
+                        self._odom_capture_ms = 0
                 else:
                     # Backwards compatibility for old producers whose timing
                     # contract predates stamp_source.
                     self._odom_ms = now
+                    self._odom_capture_ms = _capture_stamp_ms(payload)
 
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
@@ -1428,11 +1472,16 @@ class NaviPlugin:
             self._image_jpeg = bytes(message.data)
             self._image_ms = int(time.time() * 1000)
 
-    def _set_depth_map(self, depth):
+    def _set_depth_map(self, depth, header=None):
         with self._obs_lock:
             self._depth_map = depth
             self._depth_bands = depth_mod.nearest_by_band(depth)
             self._depth_ms = int(time.time() * 1000)
+            stamp = getattr(header, "stamp", None)
+            self._depth_capture_ms = _capture_stamp_ms({
+                "sec": getattr(stamp, "sec", 0),
+                "nanosec": getattr(stamp, "nanosec", 0),
+            }) if stamp is not None else 0
 
     def _on_depth_map(self, message):
         data = bytes(getattr(message, "data", b"") or b"")
@@ -1444,7 +1493,7 @@ class NaviPlugin:
             with self._lock:
                 self._last_error = f"深度图解码失败：{error}"
             return
-        self._set_depth_map(depth)
+        self._set_depth_map(depth, getattr(message, "header", None))
 
     def _open_publisher(self):
         from rclpy.node import Node
@@ -1488,7 +1537,14 @@ class NaviPlugin:
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= self._odom_max_age_ms else None)
-        return objects, depth, odom
+            capture_stamps = []
+            if objects is not None:
+                capture_stamps.append(self._objects_capture_ms)
+            if fresh_depth:
+                capture_stamps.append(self._depth_capture_ms)
+            if odom is not None:
+                capture_stamps.append(self._odom_capture_ms)
+        return objects, depth, odom, capture_stamps
 
     def next_command(self):
         """One tick of the policy, as a message or None.
@@ -1500,12 +1556,21 @@ class NaviPlugin:
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
 
-        objects, depth, odom = self.observation()
+        objects, depth, odom, capture_stamps = self.observation()
         decision = policy_mod.step(detections=objects, depth=depth, odom=odom,
                                    config=self._config, state=self._state,
                                    dt=dt)
         self._last_decision = decision
         if not decision.publishes:
+            return None
+        # Never turn a DDS receive time into a fabricated capture time. The
+        # consumer's freshness gate can only protect the base when every input
+        # used for this decision carries its producer timestamp.
+        now_ms = int(now * 1000)
+        if (not capture_stamps
+                or any(stamp <= 0 or stamp > now_ms
+                       or now_ms - stamp > self._config.max_obs_age_ms
+                       for stamp in capture_stamps)):
             return None
 
         # Lift the command out of the robot's deadband, or drop it to zero. The
@@ -1519,8 +1584,7 @@ class NaviPlugin:
         values = policy_mod.apply_deadband(decision.values,
                                            self._deadband_for(decision.values))
 
-        obs_ms = self._objects_ms or int(now * 1000)
-        return self._command_message(values, now, obs_ms)
+        return self._command_message(values, now, min(capture_stamps))
 
     def _command_message(self, values, now, obs_ms):
         """Build one guarded normal-navigation command."""
@@ -1795,6 +1859,30 @@ class NaviPlugin:
         result = {"status": decision.status, "reason": decision.reason,
                   "target": self._state.target,
                   "distance_m": decision.distance_m}
+        self._complete_action(action_id, status, result)
+
+    def response_sent(self, action_id):
+        """Release a terminal result only after Core received its action ID."""
+        if not isinstance(action_id, NavigationAction):
+            return
+        with self._lock:
+            key = str(action_id)
+            self._acp_response_sent.add(key)
+            pending = self._acp_pending.pop(key, None)
+            if pending is not None:
+                self._acp_response_sent.discard(key)
+        if pending is not None:
+            self._post_acp_async(key, *pending)
+
+    def _complete_action(self, action_id, status, result):
+        with self._lock:
+            if action_id not in self._acp_response_sent:
+                self._acp_pending[action_id] = (status, result)
+                return
+            self._acp_response_sent.discard(action_id)
+        self._post_acp_async(action_id, status, result)
+
+    def _post_acp_async(self, action_id, status, result):
         threading.Thread(target=self._post_acp, args=(action_id, status, result),
                          daemon=True, name="navi_acp").start()
 
@@ -1812,9 +1900,13 @@ class NaviPlugin:
         import urllib.request as _urllib
 
         url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
+        ca_bundle = _os.environ.get("AGENT_CORE_CA_BUNDLE")
+        context = (_ssl.create_default_context(cafile=ca_bundle) if ca_bundle
+                   else _ssl.create_default_context())
+        if _os.environ.get("AGENT_CORE_INSECURE_TLS") == "1":
+            # Explicit commissioning-only opt-in for a local self-signed Core.
+            context.check_hostname = False
+            context.verify_mode = _ssl.CERT_NONE
         payload = _json.dumps({"action_id": action_id, "status": status,
                                "result": result, "tool": "navi",
                                "ts": time.time()}).encode()

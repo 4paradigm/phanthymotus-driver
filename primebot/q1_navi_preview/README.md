@@ -1,18 +1,16 @@
 # Q1 navi
 
-`navi` 是 **PrimeBot Q1 Navigation** 下的视觉导航 processor，沿用山猫 S10-Pro 画布中 ActuCore `navi` 的操作方式。它使用 `vop` 的目标检测和 `visual_depth` 的深度图计算接近、转向和避障决策，并将计划速度和调试画面发布到本机 DDS。导航目标由画布操作指定。
+`navi` 是 PrimeBot Q1 的视觉导航预览 processor。它使用 `vop` 的目标检测、`visual_depth` 的深度图和里程计生成导航决策，将标准 `motus.control/1` 速度预览及调试画面发布到本机 DDS。此 Driver 只提供预览，不包含底盘控制消费者，也不会直接驱动 Q1。
 
-## 接线和测试
+## 接线和预览
 
-1. 将同一张 `camera_rgb` 的输出接到 `vop`、`visual_depth` 和 Q1 的 `navi`。RGB 直连用于调试图叠加。
-2. 将 `vop` 的 `data/json` 检测输出、`visual_depth` 的 `image/depth-zlib` 和 `loco_state` 的 `state/odom` 接到预览卡。
-3. 启动画布，调用 `list_visible_objects`，将可见物体的 `key` 填入 `navigate_to` 的 `target`。
-4. 将 `navi` 的 `control/velocity` 输出接到 `loco_servo` 的同格式输入；导航启动后先运行 `loco_servo` 的 dry-run 模式查看 `info`，确认输入新鲜且速度受限。
-5. 实机验证前，确保 Q1 已通过 `loco` 卡进入 WALK 并站稳；在 Q1 和 `loco_servo` 两个容器的部署环境中都显式设置 `Q1_ENABLE_LIVE_SERVO=1`，然后在 `loco_servo.start` 传入 `dry_run=false`、`confirm_hardware=true`。先在空旷区域低速验证，并保持急停可用。停止导航或 servo 卡会发零速度；上游停止发帧后 Q1 的 500 ms 租约会归零。
-6. 查看 `/primebot_q1/navi_preview/view` 叠加图和 `loco_servo.info` 的输入/输出状态。到达或中止时调用 `stop_navigation`；测试结束停止两张卡。
+1. 将同一张 `camera_rgb` 输出接到 `vop`、`visual_depth` 和 `navi`；RGB 直连用于调试图叠加。
+2. 将 `vop` 的 `data/json` 检测输出、`visual_depth` 的 `image/depth-zlib` 和 `loco_state` 的 `state/odom` 接到 `navi`。
+3. 启动画布，调用 `list_visible_objects` 查看目标 key，随后调用 `navigate_to` 观察导航决策；查看 `/primebot_q1/navi_preview/view` 和 `/primebot_q1/navi_preview/plan`。
+4. 检测 JSON 必须提供 producer capture `timestamp`（Unix 秒）或 `stamp_ms`；深度图必须带有效 ROS `header.stamp`。导航卡用参与决策输入中的最早时间填写 `obs_stamp_ms`，缺少时间戳时不发布速度帧。请确认各生产者与消费者的系统时钟同步。
+5. `control/velocity` 输出是供下游使用的规划流，不代表实机驱动能力。启动时需由画布提供兼容的下游控制描述符；若使用独立 `loco_servo` 消费者，它需单独部署，不属于本 Driver 或 Q1 bundle。硬件控制、互斥与安全验证需按该消费者自己的说明执行；本卡自身不调用底盘控制接口。
 
-导航流使用 `control/velocity`，载荷为标准 `motus.control/1` 六维 twist。未连接下游底盘接口时仍可看决策，但不会驱动硬件。模型默认标定和镜头视场兜底适用于初始验证，距离精度需静态实测。实机速度入口默认关闭，需两个部署容器分别启用环境门及画布确认。
-
+距离精度需通过静态测量验证。`AGENT_CORE_URL` 的 HTTPS 连接默认校验证书；自签名 Core 可通过 `AGENT_CORE_CA_BUNDLE` 指定信任 CA。仅在本地调试且明确接受中间人风险时，才将 `AGENT_CORE_INSECURE_TLS=1` 作为显式临时选择。
 ## 策略来源和镜像
 
 `vendor/plugins/navi` 和 `vendor/plugins/control_stream` 来自 `4paradigm/phanthymotus` 提交 `fff8bdbb9a3d3cf832d2cf37f35d50f21385c806` 下的 `actucore/plugins`，附带上游 Apache-2.0 许可证。来源、目录映射和更新步骤记录在 [`vendor/UPSTREAM.md`](vendor/UPSTREAM.md)。`preview.py` 固定预览话题和消息格式，并通过共享 MCP 运行时提供卡片接口。构建时直接使用这份源码快照。
