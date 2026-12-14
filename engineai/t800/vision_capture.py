@@ -34,6 +34,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import select
@@ -50,6 +51,11 @@ from sensor_msgs.msg import CompressedImage
 
 
 _FIRST_FRAME_TIMEOUT_S = 5.0
+_FRAME_WRITE_TIMEOUT_S = 3.0
+_FFMPEG_FINALIZE_TIMEOUT_S = 10.0
+_FFPROBE_TIMEOUT_S = 5.0
+_ACP_CALLBACK_TIMEOUT_S = 5.0  # device._t800_acp_notify
+_SCHEDULING_MARGIN_S = 2.0
 _MAX_FRAME_AGE_S = 3.0
 _SIDES = ("left", "right")
 CARD = "vision_capture"
@@ -98,6 +104,17 @@ class VisionCapturePlugin:
     # ── tool definition ──────────────────────────────────────────────────────
 
     def get_tool(self) -> dict:
+        # Core holds the camera from admission through the completion callback.
+        # All frame writes share one overrun allowance, not one per frame.
+        completion_timeout = math.ceil(
+            _FIRST_FRAME_TIMEOUT_S
+            + self._max_duration_s
+            + _FRAME_WRITE_TIMEOUT_S
+            + _FFMPEG_FINALIZE_TIMEOUT_S
+            + _FFPROBE_TIMEOUT_S
+            + _ACP_CALLBACK_TIMEOUT_S
+            + _SCHEDULING_MARGIN_S
+        )
         camera_property = {
             "type": "string", "enum": list(_SIDES), "default": "left",
             "description": "Odin2 双目中的哪一路：left 左目，right 右目；省略时默认使用左目。",
@@ -133,7 +150,7 @@ class VisionCapturePlugin:
                 # record_video is asynchronous: Core holds the camera channel
                 # until the driver posts the terminal ACP outcome.
                 "x-completion": {"actions": ["record_video"],
-                                 "timeout": self._max_duration_s + 15},
+                                 "timeout": completion_timeout},
                 # Moves nothing, so it shares no physical channel with any
                 # motion card; the dedicated label keeps a photo from queueing
                 # behind a gesture (an undeclared actuator waits on every
@@ -266,19 +283,21 @@ class VisionCapturePlugin:
         return all(shutil.which(name) is not None for name in ("ffmpeg", "ffprobe"))
 
     @staticmethod
-    def _write_frame(process, data: bytes, cancel: threading.Event) -> None:
+    def _write_frame(process, data: bytes, cancel: threading.Event,
+                     recording_deadline: float) -> None:
         # Never block indefinitely on a wedged encoder, and never hold a
         # buffered stdin lock that would keep stop() from cancelling.
         pending = memoryview(data)
-        deadline = time.monotonic() + 3
+        deadline = min(recording_deadline, time.monotonic() + _FRAME_WRITE_TIMEOUT_S)
         while pending:
             if cancel.is_set():
                 raise RuntimeError("Video recording was cancelled")
             if process.poll() is not None:
                 raise RuntimeError("ffmpeg exited while recording")
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise RuntimeError("ffmpeg input timed out")
-            if select.select([], [process.stdin], [], 0.1)[1]:
+            if select.select([], [process.stdin], [], min(0.1, remaining))[1]:
                 try:
                     pending = pending[os.write(process.stdin.fileno(), pending):]
                 except BlockingIOError:
@@ -295,7 +314,8 @@ class VisionCapturePlugin:
             with self._condition:
                 sequence = self._streams[topic]["sequence"]
             finish = active["finish"]
-            frame = self._frame(topic, sequence, cancel=cancel, finish=finish)
+            frame = self._frame(topic, sequence, timeout_s=_FIRST_FRAME_TIMEOUT_S,
+                                cancel=cancel, finish=finish)
             # Pace input at the output rate. EOF now ends the clip at the last
             # submitted frame, without ffmpeg padding it to the original preset.
             with tempfile.TemporaryFile() as errors:
@@ -313,6 +333,7 @@ class VisionCapturePlugin:
                 with self._recording_lock:
                     active["process"] = process
                 start = time.monotonic()
+                write_deadline = start + active["duration_s"] + _FRAME_WRITE_TIMEOUT_S
                 target = self._fps * active["duration_s"]
                 frames = 0
                 first_sequence = frame[2]
@@ -324,7 +345,7 @@ class VisionCapturePlugin:
                             frame = self._streams[topic]["latest"]
                     if frame is None or time.monotonic() - frame[1] >= _MAX_FRAME_AGE_S:
                         raise RuntimeError("Camera stream stalled during video recording")
-                    self._write_frame(process, frame[0], cancel)
+                    self._write_frame(process, frame[0], cancel, write_deadline)
                     frames += 1
                     finish.wait(max(0.0, start + frames / self._fps - time.monotonic()))
                 if cancel.is_set():
@@ -332,7 +353,7 @@ class VisionCapturePlugin:
                 if not frames or (frames > 1 and frame[2] == first_sequence):
                     raise RuntimeError("Not enough fresh frames to record video")
                 process.stdin.close()
-                encode_deadline = time.monotonic() + 10
+                encode_deadline = time.monotonic() + _FFMPEG_FINALIZE_TIMEOUT_S
                 while process.poll() is None:
                     if cancel.wait(0.1):
                         raise RuntimeError("Video recording was cancelled")
@@ -374,7 +395,7 @@ class VisionCapturePlugin:
         metadata = json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "format=duration:stream=duration,nb_frames", "-of", "json", str(path),
-        ], stderr=subprocess.PIPE, timeout=5))
+        ], stderr=subprocess.PIPE, timeout=_FFPROBE_TIMEOUT_S))
         if not metadata.get("streams"):
             raise RuntimeError("Completed file has no video stream")
         stream = metadata["streams"][0]

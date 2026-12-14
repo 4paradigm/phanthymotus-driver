@@ -138,7 +138,6 @@ class ContractTest(Harness):
         self.assertEqual(set(schema["x-action-params"]), set(schema["properties"]["action"]["enum"]))
         # Only the video is asynchronous; the photo returns its file directly.
         self.assertEqual(schema["x-completion"]["actions"], ["record_video"])
-        self.assertEqual(schema["x-completion"]["timeout"], self.plugin._max_duration_s + 15)
         self.assertEqual(schema["x-resource"], "camera")
         json.dumps(tool)
 
@@ -237,12 +236,34 @@ class VideoContractTest(Harness):
                 self.assertEqual(self.plugin.dispatch("record_video", {"duration_s": value})["code"],
                                  "INVALID_DURATION", value)
 
+    def test_max_duration_timeout_covers_full_recording_pipeline(self):
+        schema = self.plugin.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["duration_s"]["maximum"], 30)
+        # First frame + recording + write overrun + mux + probe + ACP + slack.
+        self.assertEqual(schema["x-completion"]["timeout"], 5 + 30 + 3 + 10 + 5 + 5 + 2)
+
+    def test_completion_budget_rounds_up_longer_finalization(self):
+        with mock.patch.object(capture, "_FFMPEG_FINALIZE_TIMEOUT_S", 10.5):
+            schema = self.plugin.get_tool()["inputSchema"]
+        self.assertEqual(schema["x-completion"]["timeout"], 61)
+
+    def test_slow_writes_cannot_extend_the_recording_deadline(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        with mock.patch.object(capture.time, "monotonic", side_effect=[32.95, 32.95, 33.0]), \
+                mock.patch.object(capture.select, "select", return_value=([], [], [])) as ready:
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg input timed out"):
+                self.plugin._write_frame(process, JPEG_LEFT, threading.Event(), recording_deadline=33.0)
+        self.assertEqual(ready.call_count, 1)
+        self.assertAlmostEqual(ready.call_args.args[3], 0.05)
+
     def test_cap_below_default_clamps_schema_default(self):
         plugin = capture.VisionCapturePlugin(
             {"plugins": {"vision_capture": {"output_dir": self.directory.name, "max_duration_s": 3}}},
             "ubuntu", fake_ros2(), acp_notify=lambda *a: None)
         schema = plugin.get_tool()["inputSchema"]["properties"]["duration_s"]
         self.assertEqual((schema["maximum"], schema["default"]), (3, 3))
+        self.assertEqual(plugin.get_tool()["inputSchema"]["x-completion"]["timeout"], 33)
 
     def test_missing_encoder_is_immediate_error_without_action_id(self):
         with mock.patch.object(capture.shutil, "which", return_value=None):
