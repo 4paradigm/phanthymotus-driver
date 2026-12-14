@@ -11,6 +11,23 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
+| `dataset_recorder` | Actuator | Read-only synchronized LeRobot episode recorder (joints, gripper, RGB) |
+
+## Dataset Recorder (`dataset_recorder`)
+
+`dataset_recorder` captures synchronized FR3 joint states, gripper widths, and
+active `ext_camera` RGB streams in read-only mode without interrupting `teach`
+teleoperation.
+
+| Action | Result |
+| --- | --- |
+| `create_dataset` | Initialize a dataset directory (`dataset_name`, `task`, `fps`, optional `arms`/`robot_ips`/`cameras`) and enter `ready` |
+| `start_episode` | Begin synchronized sampling of the next episode |
+| `save_episode` | Stop sampling, write episode data (`parquet` when `pyarrow` is installed, else `jsonl`) and camera video (`mp4` or JPEG frames), and return to `ready` for reset |
+| `discard_episode` | Stop sampling and drop the current episode buffer without advancing the episode index |
+| `finalize_dataset` | Write LeRobot `meta/info.json`, `meta/tasks.jsonl`, and `meta/episodes_stats.jsonl`, then return to `idle` |
+| `status` | Report recorder state, saved episode count, actual FPS, dropped ticks, and max timestamp skew |
+| `list_datasets` | List finalized datasets under the configured output directory |
 
 ## PNP Teach
 
