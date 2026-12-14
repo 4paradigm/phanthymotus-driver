@@ -9,6 +9,7 @@ import time
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
+from loco_state import motion_sample, motion_status
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -40,6 +41,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self._motion_received_mono = None
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -77,7 +79,8 @@ class M20Nodes:
             streams.append(("odometry", Odometry, "/ODOM", "data/odometry", 10))
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
-            core_topic = f"/{namespace}/lynx_m20/{key}"
+            public_key = "loco_state" if key == "motion_info" else key
+            core_topic = f"/{namespace}/lynx_m20/{public_key}"
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
@@ -96,6 +99,28 @@ class M20Nodes:
                 value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
             else:
                 value = jsonable(msg)
+            # Keep the existing MotionInfo subscription and raw internal feedback.
+            if key == "motion_info":
+                received_mono = time.monotonic()
+                value = dict(value)
+                value["received_at_ms"] = int(time.time() * 1000)
+                sample = motion_sample(value, value["received_at_ms"])
+                with self.lock:
+                    self.values[key] = value
+                    self._motion_received_mono = received_mono
+                output = string_type()
+                output.data = json.dumps(sample, ensure_ascii=False, allow_nan=False)
+                publisher.publish(output)
+                motion_state, gait = sample["motion_state"], sample["gait_state"]
+                if motion_state is not None and motion_state != self._last_motion_state:
+                    previous = self._last_motion_state
+                    self._last_motion_state = motion_state
+                    self.publish_motion_event("motion_state_changed", previous=previous, current=motion_state, confirmed=True)
+                if gait is not None and gait != self._last_gait:
+                    previous = self._last_gait
+                    self._last_gait = gait
+                    self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
+                return
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
@@ -106,18 +131,6 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
-            if key == "motion_info":
-                data = value.get("data", {}) if isinstance(value, dict) else {}
-                motion_state = data.get("motion_state", {}).get("state")
-                gait = data.get("gait_state", {}).get("gait")
-                if motion_state is not None and motion_state != self._last_motion_state:
-                    previous = self._last_motion_state
-                    self._last_motion_state = motion_state
-                    self.publish_motion_event("motion_state_changed", previous=previous, current=motion_state, confirmed=True)
-                if gait is not None and gait != self._last_gait:
-                    previous = self._last_gait
-                    self._last_gait = gait
-                    self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
 
     def publish_motion_event(self, event: str, **data) -> dict:
@@ -312,6 +325,10 @@ class M20Nodes:
             "vel_x": data.get("vel_x"), "vel_y": data.get("vel_y"), "vel_yaw": data.get("vel_yaw"),
         }
 
+    def loco_state_status(self):
+        with self.lock:
+            return motion_status(self.values.get("motion_info"), self._motion_received_mono, time.monotonic())
+
     def snapshot(self):
         with self.lock: values = dict(self.values)
         values["basic_server"] = self.native.snapshot()
@@ -331,12 +348,10 @@ class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tools(self):
         result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        result.extend(tool("loco_state" if key == "motion_info" else key, "sensor", "Read-only locomotion state, gait, velocity and height with freshness" if key == "motion_info" else f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
-            tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
-            tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
             tool("errors", "sensor", "查询设备异常列表（Type=1002 Cmd=3）"),
             tool("capabilities", "sensor", "查询按 M20/M20 Pro 区分的能力"), tool("ros_graph", "sensor", "查看 M20 实时 ROS 2 图"),
         ])
@@ -345,6 +360,12 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "loco_state":
+            stream = self.nodes.streams["motion_info"]
+            state = "idle" if action == "stop" else "ready" if action == "info" else "running"
+            return {"state": state, "shared_sampling": True, "robot_topic": stream["robot_topic"],
+                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    **self.nodes.loco_state_status()}
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
@@ -363,7 +384,7 @@ class M20StatePlugin:
         if name == "state": return self.nodes.snapshot()
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
-        native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
+        native_queries = {"errors": (1002, 3), "native_device_status": (1002, 5)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
         if name == "ros_graph": return {"topics": self.nodes.robot.get_topic_names_and_types(), "nodes": self.nodes.robot.get_node_names_and_namespaces()}
         if name == "capabilities": return {

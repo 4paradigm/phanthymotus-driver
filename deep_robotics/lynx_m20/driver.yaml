@@ -17,7 +17,7 @@ build_context_extras:
 # config.yaml currently sets model_variant: "standard".
 cards:
   - { name: state,                 type: sensor }
-  - { name: motion_info,           type: sensor }
+  - { name: loco_state,            type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
   - { name: lidar_rear,            type: sensor }
@@ -27,9 +27,7 @@ cards:
   - { name: joints,                type: sensor }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }
-  - { name: native_motion_status,  type: sensor }
   - { name: native_device_status,  type: sensor }
-  - { name: native_basic_status,   type: sensor }
   - { name: errors,                type: sensor }
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
