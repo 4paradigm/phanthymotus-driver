@@ -171,6 +171,23 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual("start", core.method_calls[-1][0])
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        # Exercise every actually registered Card for each model,
+                        # not just representative fake state-stream names.
+                        bundle = DriverBundle(plugins)
+                        with patch.object(nodes, "stop_velocity") as safe_stop:
+                            for card in bundle.get_all_tools():
+                                name = card["name"]
+                                with self.subTest(card=name):
+                                    self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
+                                    start = "running" if name == "motion_events" else "ready"
+                                    self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
+                                    self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
+                            safe_stop.assert_called_once_with(reason="command")
+                        native.request.assert_not_called()
+                        native.close.assert_not_called()
+                        core.destroy_node.assert_not_called()
+                        robot.destroy_node.assert_not_called()
+                        nodes.charge_pub.publish.assert_not_called()
                     finally:
                         nodes.close(stop_motion=False)
                 native.send_velocity.assert_not_called()

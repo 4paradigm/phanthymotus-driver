@@ -454,7 +454,10 @@ class M20MotionPlugin:
             raise
 
     def _dispatch(self, action, args):
-        if action == "start": return {"state": "ready"}
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop":
+            self.nodes.stop_velocity(reason="command")
+            return {"state": "idle"}
         transport = args.get("transport", "native")
         self.nodes.publish_motion_event("motion_requested", action=action, transport=transport, arguments={key: value for key, value in args.items() if not key.startswith("_")})
         if action in ("stand", "lie", "soft_estop"):
@@ -487,11 +490,8 @@ class M20MotionPlugin:
             if transport != "native": raise ValueError("axis 仅对应 basic_server Cmd=21")
             if any(abs(values[key]) > 1 for key in ("X", "Y", "Yaw")): raise ValueError("axis 的 x/y/yaw 必须在 [-1, 1]")
             return self.nodes.set_native_velocity(21, values, duration)
-        if action in ("velocity", "stopmotion", "stop"):
-            # Keep the old hidden alias for API compatibility.  Only
-            # stopmotion is advertised in the card because "stop" is a
-            # lifecycle word reserved by Agent Core.
-            if action in ("stopmotion", "stop"):
+        if action in ("velocity", "stopmotion"):
+            if action == "stopmotion":
                 self.nodes.stop_velocity(reason="command")
                 return {"state": "stopped"}
             if transport == "native":
@@ -510,20 +510,29 @@ class M20MotionEventsPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        return {"state": "running", "topic": self.nodes.motion_event_topic, "format": "data/json"}
+        if action == "stop":
+            # The bundle owns the shared audit publisher, not an individual Canvas.
+            return {"state": "idle"}
+        return {"state": "ready" if action == "info" else "running",
+                "topic": self.nodes.motion_event_topic, "format": "data/json"}
 
 
 class M20ChargePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
         return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", action_schema(
-            {"start": ([], "进桩充电"), "stop": ([], "退出充电"), "reset": ([], "异常时强制复位")},
+            {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")},
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
         ))
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        value = {"stop": 0, "start": 1, "reset": 2}[action]
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
+        values = {"stop_charging": 0, "start_charging": 1, "reset": 2}
+        if action not in values:
+            raise ValueError(f"Unsupported charging action: {action}")
+        value = values[action]
         if args.get("transport", "native") == "native": return self.nodes.native.request(2, 24, {"Charge": value})
         from drdds.msg import StdMsgInt32
         msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
@@ -551,11 +560,15 @@ class M20DevicePlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
         if action == "lights": return self.nodes.native.request(1101, 2, {"Front": int(args["front"]), "Back": int(args["rear"])})
         if action == "mode": return self.nodes.native.request(1101, 5, {"Mode": {"normal": 0, "navigation": 1, "assist": 2}[args["mode"]]})
         if action == "sleep": return self.nodes.native.request(1101, 6, {"Sleep": True})
         if action == "wake": return self.nodes.native.request(1101, 6, {"Sleep": False})
         if action == "sleep_status": return self.nodes.native.request(1101, 7)
+        if action != "auto_sleep":
+            raise ValueError(f"Unsupported device action: {action}")
         items = {"Auto": bool(args["enabled"])}
         if items["Auto"]: items.update({"Sleep": False, "Time": int(args.get("minutes", 5))})
         return self.nodes.native.request(1101, 6, items)
@@ -571,9 +584,13 @@ class M20ProNavigationPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        if action in ("start", "info"): return {"state": "ready"}
+        if action == "stop": return {"state": "idle"}
         if action == "cancel": return self.nodes.native.request(1004, 1)
         if action == "status": return self.nodes.native.request(1007, 1)
         if action == "localize": return self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
+        if action != "goal":
+            raise ValueError(f"Unsupported navigation action: {action}")
         items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
         return self.nodes.native.request(1003, 1, items)
 
