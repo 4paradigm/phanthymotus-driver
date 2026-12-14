@@ -437,17 +437,22 @@ class ArmFollower:
                 "target_q": list(target), "current_q": list(measured),
                 "joint_delta_rad": [q - start for q, start in zip(measured, target)]}
 
+    def check_replay_pose(self, frames):
+        """只读检查实测姿态和轨迹范围，不占用指令通道或设置回放任务。"""
+        measured = self._ordered_feedback()
+        if not self._matches_replay_start(measured, frames[0][1]):
+            raise ValueError("replay_start_pose_mismatch")
+        if any(exceeds_excursion(measured, positions) for _, positions in frames):
+            raise ValueError("replay_joint_excursion")
+        return measured
+
     def prepare_replay(self, filename, frames):
         self.update_guard()
         with self._lock:
             reason = self._guard_error(self._clock())
             if reason:
                 raise ValueError(reason)
-            measured = self._ordered_feedback()
-            if not self._matches_replay_start(measured, frames[0][1]):
-                raise ValueError("replay_start_pose_mismatch")
-            if any(exceeds_excursion(measured, positions) for _, positions in frames):
-                raise ValueError("replay_joint_excursion")
+            measured = self.check_replay_pose(frames)
             self._replay = _Replay(filename, frames, measured)
             self._reason = "moving_to_start"
             return measured

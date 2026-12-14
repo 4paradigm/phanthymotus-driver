@@ -6951,6 +6951,7 @@ def build_plugins(config, namespace, ros2):
     if enabled("teleop_control"):
         from teleop_control import TeleopControlPlugin
         from teleop_motion import ArmFollower, COMMAND_GAP_NS, COMMAND_PERIOD_S, MAX_JOINT_RATE
+        from teleop_policy import HumanoidPolicy
         from teleop_solver import ArmIKProcess
         from teleop_trajectory import DEFAULT_RECORDING_DIR, TrajectoryStore
 
@@ -6970,9 +6971,12 @@ def build_plugins(config, namespace, ros2):
             return ArmFollower(DualArmKinematics(model_path, ARM_JOINTS, limits), ARM_JOINTS, nodes,
                                solver=ArmIKProcess(model_path, ARM_JOINTS, limits))
 
+        policy = None
+        if plugins_cfg["teleop_control"].get("manage_humanoid_policy") is True:
+            policy = HumanoidPolicy(command_lock=nodes._arm_command_lock)
         plugins["teleop_control"] = TeleopControlPlugin(
             nodes.core, nodes._String, namespace, motion_factory=motion_factory,
-            trajectory_store=trajectory_store, estop_status=nodes.teleop_estop_status,
+            trajectory_store=trajectory_store, estop_status=nodes.teleop_estop_status, policy=policy,
         )
         from teaching import teaching_plugin
         plugins["a3_teaching"] = teaching_plugin(

@@ -64,6 +64,8 @@ plugins:
     enabled: true
   teleop_control:
     enabled: true
+    # 仅在画布遥操或执行回放时暂停 ADU 上正在运行的 humanoid_policy，结束后恢复。
+    manage_humanoid_policy: true
     # 保存双臂关节轨迹。驱动重启后仍可列出已保存的文件。
     recording_dir: "/opt/phanthy-motus/data/agibot-a3/recordings"
   vision_capture:

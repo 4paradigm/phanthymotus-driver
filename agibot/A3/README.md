@@ -111,19 +111,42 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 · [AimDK v3.2 运动控制](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control)
 · [AimDK v3.3 运动控制](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)
 
-在共享机器人上，先确认测试时段和唯一运行的 A3 驱动。容器在启动宿主机相机中继前
-检查配置的 MCP 端口（默认 `15719`），主程序在初始化 DDS 前再检查一次。已有服务监听时，
-当前实例拒绝启动。端口检查不能阻止其他版本随后启动，也不能代替双臂通道互锁。
+### 共享机器人的服务交接
 
-可在 `a3_teaching` 点击「检查设备」查看通道状态，无需握住手柄或启动回放。
+在共享机器人上，先确认测试时段、无人使用原厂动作且只运行一个 A3 驱动。启动画布遥操
+或执行回放会暂时停用 ADU 上的整个 `humanoid_policy` 应用，期间依赖它的功能不可用。
+随镜像的 `config.yaml` 已开启 `plugins.teleop_control.manage_humanoid_policy`。
+现场需要人工管理时可将该选项设为 `false`。控制卡齿轮页无需设置。
+
+| 操作 | 对 `humanoid_policy` 的影响 |
+| --- | --- |
+| 启动驱动、打开卡片、查看状态或预览轨迹 | 不切换服务 |
+| 画布从连线启动遥操，或执行 `play` | 仅暂停原先就在运行的服务，确认进程退出。若从待确认的遥操直接转回放，沿用本次交接 |
+| 松握、Y+B、短时断流、`record_stop` | 保留当前会话，不反复启停服务 |
+| 停止项目、`stop`、示教完成录制，或回放完成、取消、失败 | 结束双臂发令后恢复本轮暂停的服务。原先已停止的服务保持原状 |
+| 启动失败或启动过程中收到停止请求 | 取消该次启动并归还服务。校验失败的文件不会触发交接 |
+
+交接使用 ADU 本机应用管理接口，确认应答和进程状态。驱动使用部署清单的宿主 PID
+命名空间和 host 网络。只控制 `humanoid_policy`，不自动停止 `motion_player` 或其他发布者。
+[智元运动控制文档](https://open.agibot.com/docs/aimdk/a3-ultra/v3_3/dev_guide/07-01-motion_control)
+给出了 `motion_player` 的应用管理示例。这里针对 `humanoid_policy` 的交接基于现场通道冲突。
+
+**给其他人使用前请停止画布项目**，核对 `info.humanoid_policy.restore_pending` 和
+`error`。会话中 `restore_pending=true` 表示本轮负有恢复责任。停止后若仍为真或报告
+恢复失败，保持遥操停止，检查 ADU 应用管理服务并重试 `stop`，无需重新执行轨迹。
+回放结果中的 `restore_error` 也会报告归还失败。停用自动交接时该状态对象为 `null`。
+正常退出时驱动会等待归还。进程被强杀、主机掉电或画布未送达停止请求时，不能保证恢复。
+此时先确认遥操已经停止，在 ADU 上核实原服务状态，由现场人员恢复。
+
+启动驱动时会在初始化 DDS 前检查 MCP 端口（默认 `15719`），避免多个实例共用相机中继。
 若 `motion.robot_interlock` 为 `arm_command_channel_not_exclusive`，先松开双握把，
 查看 `motion.interlock_hint` 和 `motion.arm_command_publishers`。列表包含驱动自身，
 同名节点可能来自多个实例。未知发布者或未发现本机发布者也会阻止接通。
-即使同时出现 `input_timeout`，仍须单独检查双臂通道和 PICO 输入。
-若出现 `/aimrt_humanoid_policy_node`，请在现场核对服务归属和影响范围。
-两张卡片均不会自动停用 `humanoid_policy` 或 `motion_player`。
-通道恢复后，先松开 X、A 和两个握把，等 `release_controls_after_interlock`
-变为 `waiting_baseline_confirmation`，再重新确认。卡片不会自动恢复之前的跟踪或回放。
+即使同时出现 `input_timeout`，仍须单独检查双臂通道和 PICO 输入。通道恢复后，
+先松开 X、A 和两个握把，等 `release_controls_after_interlock` 变为
+`waiting_baseline_confirmation`，再重新确认。卡片不会自动恢复之前的跟踪或回放。
+
+### 实时操作
 
 启动画布后，操作者和机器人双臂自然下垂。松开两只 Grip，长按左 X 与右 A 一秒确认。松开按键后再同时
 握紧 Grip。首次下发采用当时实测的 14 个关节角度，后续用 A3 URDF 求解左右腕目标。
@@ -211,7 +234,7 @@ AimDK 要求在稳定的 `MOTION` 状态下独占双臂命令话题。测试前�
 | 现象 | 核对项 |
 | --- | --- |
 | 启动报端口占用或持续 `waiting_input` | 核对是否重复启动 A3 驱动、PICO 设备卡是否有新帧、两张卡的话题和主机时钟标识是否一致。启动前排队的帧不能用于确认。 |
-| `arm_command_channel_not_exclusive` | 查看 `motion.arm_command_publishers`，检查重复驱动或其他运控服务。卡片不会自动关闭其他服务或抢占通道。 |
+| `arm_command_channel_not_exclusive` | 查看 `motion.arm_command_publishers`，检查重复驱动或其他运控服务。卡片仅按上面的交接流程管理 `humanoid_policy`，其他发布者需现场核实。 |
 | `emergency_stop_active` 或 `estop_feedback_stale` | 核对本体急停状态和反馈流。恢复后松开 X、A 和双握把再确认。异常期间的按键时间不计入确认。 |
 | `command_deadline_missed` | 若 `last_dds_publish_ms` 很短，结合 `output_start_lag_ms`、`output_waiting_lock_ms` 和 `output_feedback_pending_ms` 区分调度、锁等待和反馈读取。 |
 | `ik_worker_failed` | 本轮目标作废，后台尝试重建求解进程，不重试旧目标。若仍报 `ik_worker_unavailable`，检查进程日志并停止当前会话。 |

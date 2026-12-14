@@ -380,6 +380,17 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(card.dispatch("info", {})["state"], "idle")
         self.assertEqual(card.get_tool()["topic_out"][0]["topic"], "/teleop/state")
         self.assertEqual(card.dispatch("config", {})["diagnostic_topic"], "/test_ns/teleop_control/state")
+        self.assertIsNone(card.dispatch("info", {})["humanoid_policy"])
+
+    def test_teleop_policy_management_only_on_project_start(self):
+        config = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text(encoding="utf-8"))
+        settings = config["plugins"]["teleop_control"]
+        self.assertIs(settings["manage_humanoid_policy"], True)
+        plugins, _ = build_bundle_plugins({"plugins": {"teleop_control": settings}})
+        card = find_plugin(plugins, "teleop_control")
+        card.start()
+        self.assertEqual(card.dispatch("info", {})["humanoid_policy"], {"restore_pending": False, "error": None})
+        card.stop()
 
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())

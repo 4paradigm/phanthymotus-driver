@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import uuid4
@@ -128,7 +129,7 @@ class TeleopControlPlugin:
     PREFIX = "teleop_control"
 
     def __init__(self, core, msg_type, namespace, *, motion_factory, trajectory_store,
-                 clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify, estop_status=None):
+                 clock_ns=time.monotonic_ns, clock_id=None, notify=acp_notify, estop_status=None, policy=None):
         self._core = core
         self._msg_type = msg_type
         self._clock_ns = clock_ns
@@ -136,6 +137,8 @@ class TeleopControlPlugin:
         self._motion_factory = motion_factory
         self._trajectory_store = trajectory_store
         self._estop_status = estop_status
+        self._policy = policy
+        self._opening = None
         self._topic = f"/{namespace}/{self.PREFIX}/state"
         self._control_instance_id = f"{namespace}_{self.PREFIX}"
         self._feedback_epoch = uuid4().hex
@@ -203,7 +206,44 @@ class TeleopControlPlugin:
     def start(self):
         """Driver 启动时仅注册卡片，等待画布启动控制会话。"""
 
-    def stop(self, *, generation=None, recording_name=None):
+    def _restore_policy(self):
+        if self._policy is not None:
+            try:
+                self._policy.release()
+            except RuntimeError as error:
+                LOGGER.exception("humanoid_policy 恢复未确认，停止项目后可重试 stop")
+                return str(error)
+        return None
+
+    @contextmanager
+    def _handoff(self, generation):
+        # 停用服务时不持有生命周期锁，stop 仍可取消正在准备的回放。
+        with self._lifecycle_lock:
+            if generation != self._generation:
+                raise ValueError("motion_changed_during_load")
+            if self._opening:
+                raise ValueError("teleop_start_in_progress")
+            reuse = self._session is not None
+            if not reuse:
+                self._shutdown_locked()
+            self._opening = finished = Event()
+        try:
+            if not reuse and self._policy is not None:
+                self._policy.acquire()
+            yield
+        finally:
+            with self._lifecycle_lock:
+                self._opening = None
+                # 启动失败、准备期间被 stop 取消时归还。待确认会话仍在则保留原交接。
+                try:
+                    if self._motion is None:
+                        self._restore_policy()
+                finally:
+                    finished.set()
+
+    def stop(self, *, generation=None, recording_name=None, wait_opening=True):
+        restore_error = None
+        pending = None
         with self._lifecycle_lock:
             changed = generation is not None and self._generation != generation
             if recording_name is not None and not changed and self._motion is not None:
@@ -217,8 +257,17 @@ class TeleopControlPlugin:
             else:
                 self._generation += 1
                 motion = self._shutdown_locked()
+                pending = self._opening
+                if pending is None:
+                    restore_error = self._restore_policy()
+        # 驱动退出时要等启动线程归还服务。画布 stop 只需立即使在途的启动失效。
+        if wait_opening and pending is not None:
+            pending.wait()
         # 已停止下发，释放生命周期锁后才获取录制锁并写盘。
-        return self._save_recording(motion, recording_name=recording_name)
+        saved = self._save_recording(motion, recording_name=recording_name)
+        if restore_error:
+            raise RuntimeError(restore_error)
+        return saved
 
     def _shutdown_locked(self, *, for_replay=False):
         with self._state_lock:
@@ -307,7 +356,7 @@ class TeleopControlPlugin:
                     status["state"] = "ready"
                 return status
             elif action == "stop":
-                recording = self.stop()
+                recording = self.stop(wait_opening=False)
                 return {**self._info(), "last_recording": recording}
             elif action == "record_start":
                 recording = self._record_start()["recording"]
@@ -367,6 +416,7 @@ class TeleopControlPlugin:
                     "binding": binding, "topic_in": card["topic_in"], "topic_out": card["topic_out"],
                     "diagnostic_topic": self._topic, "input_status": input_status,
                     "input_fresh": input_status["state"] == "fresh",
+                    "humanoid_policy": self._policy.status() if self._policy is not None else None,
                     "recording": motion.get("recording"), "last_recording": self._last_recording,
                     "replay_active": motion.get("replay", {}).get("active", False),
                     "last_action": self._action_locked()}
@@ -396,7 +446,25 @@ class TeleopControlPlugin:
             if actual_checksum != checksum:
                 raise ValueError("recording_changed_since_preview")
         motion = self._motion_factory()
-        motion.prepare_replay(filename, frames)
+        with self._handoff(generation):
+            self._prepare_replay(motion, filename, frames, generation)
+            return self._begin_replay(motion, filename, generation)
+
+    def _prepare_replay(self, motion, filename, frames, generation):
+        # 服务进程退出与 DDS 移除其发布者并不同步，等待期间不发指令。
+        deadline = time.monotonic() + 3
+        while True:
+            if generation != self._generation:
+                raise ValueError("motion_changed_during_load")
+            try:
+                return motion.prepare_replay(filename, frames)
+            except ValueError as error:
+                if (str(error) != "arm_command_channel_not_exclusive" or self._policy is None
+                        or not self._policy.status()["restore_pending"] or time.monotonic() >= deadline):
+                    raise
+                time.sleep(0.1)
+
+    def _begin_replay(self, motion, filename, generation):
         with self._lifecycle_lock:
             if generation != self._generation:
                 raise ValueError("motion_changed_during_load")
@@ -430,9 +498,16 @@ class TeleopControlPlugin:
         reason = snapshot["reason"]
         status = {"replay_completed": "completed", "stopped": "cancelled"}.get(reason, "error")
         result = {"filename": filename, "frames": snapshot["replay"]["frame"], "reason": reason}
-        with self._state_lock:
-            if self._last_action is not None and self._last_action["action_id"] == action_id:
-                self._last_action = {"action_id": action_id, "status": status, "result": result}
+        with self._lifecycle_lock:
+            if (self._motion is motion and self._last_action and self._last_action["action_id"] == action_id
+                    and self._last_action.get("generation") == self._generation):
+                restore_error = self._restore_policy()
+                if restore_error:
+                    status = "error"
+                    result["restore_error"] = restore_error
+            with self._state_lock:
+                if self._last_action is not None and self._last_action["action_id"] == action_id:
+                    self._last_action = {"action_id": action_id, "status": status, "result": result}
         if not self._completion_gate.wait(action_id, 2.0):
             LOGGER.warning("轨迹复现响应未确认，继续上报终态：%s", action_id)
         self._notify(action_id, status, result, self.PREFIX, retries=2)
@@ -445,15 +520,18 @@ class TeleopControlPlugin:
                 return
             with self._state_lock:
                 self._check_replay_idle_locked()
-            self._shutdown_locked()
-            clock_id = self._clock_id or BOOT_ID_PATH.read_text().strip()
-            if not clock_id:
-                raise RuntimeError("无法读取上位机时钟标识")
+            generation = self._generation
+        clock_id = self._clock_id or BOOT_ID_PATH.read_text().strip()
+        if not clock_id:
+            raise RuntimeError("无法读取上位机时钟标识")
+        motion = self._motion_factory()
+        with self._handoff(generation), self._lifecycle_lock:
+            if generation != self._generation:
+                raise ValueError("motion_changed_during_load")
             session = _InputSession(clock_id)
             self._ensure_publisher()
             if self._feedback_publisher is None:
                 self._feedback_publisher = self._core.create_publisher(self._msg_type, STATE_TOPIC, 1)
-            motion = self._motion_factory()
             subscription = self._core.create_subscription(
                 self._msg_type, input_topic, lambda msg: self._receive(session, msg.data), 16,
             )
@@ -542,7 +620,11 @@ class TeleopControlPlugin:
     def preview_replay(self, filename, frames):
         with self._lifecycle_lock, self._state_lock:
             self._check_replay_idle_locked()
-        return self._motion_factory().prepare_replay(filename, frames)
+        motion = self._motion_factory()
+        if self._policy is not None:
+            # 录制结束后服务已经交还。试运行预览只看姿态，执行时再交接并完整检查。
+            return motion.check_replay_pose(frames)
+        return motion.prepare_replay(filename, frames)
 
     def teaching_status(self):
         # 同一次快照读取接通状态和跟踪状态，避免断流前后的两帧被拼成可录制状态。
@@ -611,9 +693,12 @@ class TeleopControlPlugin:
             except Exception:
                 LOGGER.exception("遥操状态发布失败，停止控制")
                 with self._state_lock:
-                    motion = self._motion
+                    motion, session = self._motion, self._session
                     if motion is not None:
                         self._motion_fault = "status_publish_failed"
                 if motion is not None:
                     motion.stop(reason="status_publish_failed")
+                    # 回放由完成线程交还。实时会话的关闭路径会先 join 本线程。
+                    if session is not None:
+                        self._restore_policy()
                 return
