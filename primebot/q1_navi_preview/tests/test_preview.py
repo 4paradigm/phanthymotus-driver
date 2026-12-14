@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import sys
 import threading
 import time
@@ -13,7 +14,6 @@ import yaml
 from common.vendor_runtime import DriverBundle
 from primebot.q1_navi_preview.preview import (
     PLAN_TOPIC,
-    PREVIEW_SCHEMA,
     VIEW_TOPIC,
     NavigationPreview,
 )
@@ -69,7 +69,7 @@ class NavigationPreviewTest(unittest.TestCase):
                          [{"name": "navi", "type": "processor"}])
         self.assertEqual(self.bundle.dispatch("navi", {}), self.call("info"))
         self.assertEqual([(p["topic"], p["format"]) for p in definition["topic_out"]],
-                         [(PLAN_TOPIC, "data/json"), (VIEW_TOPIC, "image/jpeg")])
+                         [(PLAN_TOPIC, "control/velocity"), (VIEW_TOPIC, "image/jpeg")])
         self.assertNotIn("x-completion", definition["inputSchema"])
         info = self.call("info")
         self.assertTrue(info["preview_only"])
@@ -81,13 +81,42 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(self.call("info")["state"], "idle")
         self.node_factory.assert_not_called()
 
-    def test_planned_twist_uses_preview_schema(self):
+    def test_planned_twist_uses_standard_control_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]
         plan = self.preview._command_message(values, 123.125, 123000)
-        self.assertEqual(plan, {
-            "schema": PREVIEW_SCHEMA, "seq": 1, "stamp_ms": 123125,
-            "target": "", "planned_twist": values,
-        })
+        self.assertEqual(plan["schema"], "motus.control/1")
+        self.assertEqual(plan["mode"], "twist")
+        self.assertEqual(plan["dof"], 6)
+        self.assertEqual(plan["seq"], 1)
+        self.assertEqual(plan["stamp_ms"], 123125)
+        self.assertEqual(plan["obs_stamp_ms"], 123000)
+        self.assertEqual(plan["values"], values)
+        self.assertNotIn("planned_twist", plan)
+
+    def test_stop_publishes_a_zero_standard_velocity_frame(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        publisher = self.preview._publisher
+        self.assertEqual(self.call("stop")["state"], "idle")
+        publisher.publish.assert_called_once()
+        frame = json.loads(publisher.publish.call_args.args[0].data)
+        self.assertEqual(frame["schema"], "motus.control/1")
+        self.assertEqual(frame["mode"], "twist")
+        self.assertEqual(frame["dof"], 6)
+        self.assertEqual(frame["values"], [0.] * 6)
+
+    def test_stop_navigation_publishes_an_immediate_zero_velocity_frame(self):
+        self.assertEqual(self.start_preview()["state"], "running")
+        publisher = self.preview._publisher
+
+        result = self.call("stop_navigation")
+
+        self.assertEqual(result["state"], "running")
+        publisher.publish.assert_called_once()
+        frame = json.loads(publisher.publish.call_args.args[0].data)
+        self.assertEqual(frame["schema"], "motus.control/1")
+        self.assertEqual(frame["mode"], "twist")
+        self.assertEqual(frame["dof"], 6)
+        self.assertEqual(frame["values"], [0.] * 6)
 
     def test_shutdown_and_q1_topic_conventions(self):
         self.bundle.start_all()

@@ -8,7 +8,7 @@ from common import logsafe
 from common.vendor_runtime import DriverBundle, make_handler, start_registration
 
 DRIVER_ID = "primebot-q1-navi-preview"
-DRIVER_NAME = "PrimeBot Q1 Navigation Preview"
+DRIVER_NAME = "PrimeBot Q1 Navigation"
 PORT = 15787
 
 
