@@ -1,0 +1,22 @@
+{
+  "schema": "a3.capture.note/1",
+  "status": "not_collected",
+  "sample_id": null,
+  "master": null,
+  "robot_id": null,
+  "firmware": null,
+  "hand_type": null,
+  "commit": null,
+  "image_digest": null,
+  "capture_clock_domain": null,
+  "calibration_id": null,
+  "group_units": {
+    "arm": null,
+    "neck": null,
+    "waist": null,
+    "leg": null,
+    "hand": null
+  },
+  "unknown_fields": [],
+  "hardware_mapping_verified": false
+}
