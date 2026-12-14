@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("weight_sensor", {}).get("enabled") is True:
+        from weight_sensor import build as build_weight_sensor
+        plugins.append(build_weight_sensor(nodes, namespace, config["weight_sensor"]))
     return plugins
