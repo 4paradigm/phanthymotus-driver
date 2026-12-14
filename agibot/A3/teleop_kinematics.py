@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from common.control.rotation import angle_between
+from teleop_trajectory import MAX_JOINT_EXCURSION, TargetLimit, beyond_limit
 
 
 TORSO_LINK = "torso_Link"
@@ -118,16 +119,38 @@ class ArmChain:
         position, rotation, _, _ = self._forward(angles)
         return position, rotation
 
-    def inverse(self, target, seed):
-        angles = np.array(seed, dtype=float)
-        if not np.all(np.isfinite(angles)) or np.any(angles < self.lower) or np.any(angles > self.upper):
+    def checked_angles(self, values):
+        angles = np.asarray(values, dtype=float)
+        if (angles.shape != self.lower.shape or not np.all(np.isfinite(angles))
+                or np.any(angles < self.lower) or np.any(angles > self.upper)):
             raise ValueError("joint_feedback_out_of_limits")
+        return angles
+
+    def inverse(self, target, seed, origin=None):
+        angles = self.checked_angles(seed)
+        if origin is not None:
+            origin = self.checked_angles(origin)
+        lower, upper = self.lower, self.upper
+        limit = None
         for iteration in range(13):
             position, rotation, origins, axes = self._forward(angles)
             translation = target[0] - position
             orientation = _rotation_error(target[1], rotation)
             if (np.linalg.norm(translation) <= POSITION_RESIDUAL_M
                     and np.linalg.norm(orientation) <= ROTATION_RESIDUAL_RAD):
+                # 只有硬限位内已收敛的解能证明请求越界。投影后的解仍须在原迭代预算内
+                # 同时满足位置和姿态残差，不能直接把裁剪后的角度交给控制器。
+                if origin is not None and limit is None:
+                    offsets = np.abs(angles - origin)
+                    index = int(np.argmax(offsets))
+                    excursion = float(offsets[index])
+                    if beyond_limit(excursion, MAX_JOINT_EXCURSION):
+                        limit = TargetLimit("joint_excursion_exceeded", joint_index=index,
+                                            excursion_rad=excursion, max_excursion_rad=MAX_JOINT_EXCURSION)
+                        lower = np.maximum(self.lower, origin - MAX_JOINT_EXCURSION)
+                        upper = np.minimum(self.upper, origin + MAX_JOINT_EXCURSION)
+                        angles = np.clip(angles, lower, upper)
+                        continue
                 return tuple(float(angle) for angle in angles)
             if iteration == 12:
                 break
@@ -137,7 +160,9 @@ class ArmChain:
                 update = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + self._damping, error)
             except np.linalg.LinAlgError as exc:
                 raise ValueError("arm_ik_singular") from exc
-            angles = np.clip(angles + np.clip(update, -0.08, 0.08), self.lower, self.upper)
+            angles = np.clip(angles + np.clip(update, -0.08, 0.08), lower, upper)
+        if limit is not None:
+            raise limit
         raise ValueError("arm_ik_unreachable")
 
 
@@ -158,8 +183,12 @@ class DualArmKinematics:
     @staticmethod
     def target(robot_origin, controller_delta, alignment):
         translation = alignment @ np.asarray(controller_delta.position) * POSITION_SCALE
+        distance = float(np.linalg.norm(translation))
+        if not math.isfinite(distance) or not all(map(math.isfinite, controller_delta.orientation)):
+            raise ValueError("arm_target_unavailable")
         angle = angle_between(controller_delta.orientation, (0., 0., 0., 1.))
-        if np.linalg.norm(translation) > MAX_TRANSLATION_M or angle > MAX_ROTATION_RAD:
-            raise ValueError("teleop_workspace_exceeded")
+        if beyond_limit(distance, MAX_TRANSLATION_M) or beyond_limit(angle, MAX_ROTATION_RAD):
+            raise TargetLimit("teleop_workspace_exceeded", translation_m=distance, rotation_rad=angle,
+                              max_translation_m=MAX_TRANSLATION_M, max_rotation_rad=MAX_ROTATION_RAD)
         rotation = alignment @ _quaternion_rotation(controller_delta.orientation) @ alignment.T
         return robot_origin[0] + translation, rotation @ robot_origin[1]

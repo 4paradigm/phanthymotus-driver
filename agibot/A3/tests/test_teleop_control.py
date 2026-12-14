@@ -264,6 +264,36 @@ class TeleopControlTest(unittest.TestCase):
             adapter.record()
         self.motion.record_start.assert_not_called()
 
+    def test_target_limit_explains_the_affected_side_and_keeps_feedback_active(self):
+        from teaching import A3TeachingAdapter
+
+        self.connect()
+        self.send()
+        adapter = A3TeachingAdapter(self.plugin, self.store, Mock(), Mock())
+        for limit, expected in (
+            (dict(side="right", joint="elbow", excursion_rad=.43, max_excursion_rad=.4), "右臂 elbow 目标偏移 0.430"),
+            (dict(side="left", translation_m=.01, max_translation_m=.12, rotation_rad=.37, max_rotation_rad=.35),
+             "左侧手柄转角 0.370"),
+            (dict(side="right", translation_m=.13, max_translation_m=.12, rotation_rad=.01, max_rotation_rad=.35),
+             "右侧腕部目标平移 13.0 cm"),
+        ):
+            self.motion.status.return_value = {"active": True, "reason": "holding_last_command", "limit": limit}
+            info = adapter.info()
+            self.assertFalse(info["can_record"])
+            self.assertTrue(info["mapped"])
+            self.assertIn(expected, info["teleop_hint"])
+            self.assertIn("保持双握", info["teleop_hint"])
+            self.motion.status.return_value["recording"] = {"active": True}
+            self.assertIn(expected, adapter.info()["recording"]["hint"])
+            self.feedback_sent.clear()
+            feedback = self.feedback()
+            self.assertEqual(feedback["state"], "active")
+            self.assertIn(expected, feedback["text"])
+        self.now += INPUT_AGE_NS + 1
+        self.assertNotIn("保持双握", adapter.info()["teleop_hint"])
+        self.feedback_sent.clear()
+        self.assertNotIn("保持双握", self.feedback()["text"])
+
     def test_expired_input_and_previous_session_callback_are_discarded(self):
         self.connect()
         old_callback = self.core.create_subscription.call_args.args[2]

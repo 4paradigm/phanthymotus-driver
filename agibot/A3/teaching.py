@@ -4,7 +4,7 @@ import math
 import secrets
 import time
 
-from teleop_control import ESTOP_REASONS, REPLAY_COMPLETION_TIMEOUT_S
+from teleop_control import ESTOP_REASONS, REPLAY_COMPLETION_TIMEOUT_S, target_limit_hint
 from unitree.g1.skill_workbench import TeachingPlugin
 
 
@@ -41,8 +41,9 @@ class A3TeachingAdapter:
         replay = motion.get("replay", {}).get("active", False)
         estop = ESTOP_REASONS.get(status.get("estop_feedback", {}).get("state"))
         blocked = estop or motion.get("robot_interlock")
+        limited = bool(motion.get("limit"))
         waiting_target = status["reason"] in ("holding_last_command", "waiting_fresh_target")
-        mapped = running and not blocked and not waiting_target and (status["reason"] in {
+        mapped = running and not blocked and (limited or not waiting_target) and (status["reason"] in {
             "grip_to_start", "release_confirmation_buttons", "following"} or motion["active"])
         if estop:
             hint = "急停反馈已过期，请检查反馈。" if estop == "estop_feedback_stale" else "急停已触发，请松开双握把。"
@@ -56,6 +57,8 @@ class A3TeachingAdapter:
             hint = "请先松开 X、A 和双握把，等待重新确认基准。"
         elif status["reason"] == "command_deadline_missed":
             hint = "发令中断，已停止。请松开双握把，重新确认基准。"
+        elif limited:
+            hint = target_limit_hint(motion["limit"])
         elif waiting_target and motion["active"]:
             hint = "正在保持当前姿态，等待新的双臂目标。"
         elif waiting_target:
@@ -69,8 +72,9 @@ class A3TeachingAdapter:
             "busy": running or replay, "can_prepare": not (capture or replay or estop),
             "session_id": str(generation) if running else None,
             "input_fresh": fresh, "mapped": mapped,
-            "can_record": mapped and fresh and not capture,
+            "can_record": mapped and fresh and not limited and not capture,
             "recording": {**capture, "recording": bool(capture.get("active")),
+                          "hint": hint if limited else None,
                           "complete": bool(capture and not capture["active"])},
             "teleop_hint": hint,
             "last_action": last_action, "recordings": self.store.names(),

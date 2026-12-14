@@ -28,8 +28,21 @@ def _encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+class TargetLimit(ValueError):
+    """可恢复的目标范围限制，区别于反馈、求解和通信故障。"""
+
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.details = details
+
+
+def beyond_limit(value, maximum):
+    # 矩阵旋转、角度相减和逐步求解在端点可能产生浮点舍入误差。
+    return value > maximum + 1e-12
+
+
 def exceeds_excursion(origin, positions):
-    return any(abs(q - start) > MAX_JOINT_EXCURSION for start, q in zip(origin, positions))
+    return any(beyond_limit(abs(q - start), MAX_JOINT_EXCURSION) for start, q in zip(origin, positions))
 
 
 class Capture:

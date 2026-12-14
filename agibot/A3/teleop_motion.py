@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from threading import Event, Lock, Thread, current_thread
 
 from common.teleop_contract import MAX_INPUT_AGE_NS
-from teleop_trajectory import Capture, exceeds_excursion
+from teleop_solver import solve_arms
+from teleop_trajectory import MAX_JOINT_EXCURSION, Capture, TargetLimit, exceeds_excursion
 
 COMMAND_PERIOD_S = 0.01
 COMMAND_PERIOD_NS = 10_000_000
@@ -75,7 +76,8 @@ class _Reference:
 class _SolvedTarget:
     sequence: int
     received_at: int
-    joints: dict
+    joints: dict | None
+    limit: dict | None = None
 
 
 @dataclass
@@ -118,6 +120,7 @@ class ArmFollower:
         self._gripping = False
         self._reference = None
         self._solution = None
+        self._last_limit = None
         self._previous = None
         self._last_write = None
         self._grip_at = None
@@ -396,6 +399,9 @@ class ArmFollower:
             if self._deadline_status is not None:
                 status["last_deadline_miss"] = self._deadline_status.copy()
             if self._replay is None:
+                limit = self._solution.limit if self._solution is not None else None
+                status["limit"] = limit.copy() if limit else None
+                status["last_limit"] = self._last_limit.copy() if self._last_limit else None
                 status["target"] = {"max_age_ms": TARGET_AGE_NS // 1_000_000,
                                     "max_wait_ms": INPUT_AGE_NS // 1_000_000,
                                     "last_age_ms": self._last_target_age_ms, "late_count": self._late_targets,
@@ -517,15 +523,25 @@ class ArmFollower:
         targets = {}
         for side in self._names:
             delta = Pose.from_controller(frame[side]).relative_to(reference.controllers[side])
-            targets[side] = self._model.target(reference.wrists[side], delta, reference.alignment)
+            try:
+                targets[side] = self._model.target(reference.wrists[side], delta, reference.alignment)
+            except TargetLimit as exc:
+                # 本帧不送入逆解，但两臂实测仍须通过与逆解相同的硬限位检查。
+                for arm, chain in self._model.chains.items():
+                    chain.checked_angles(feedback[arm])
+                raise TargetLimit(str(exc), side=side, **exc.details) from exc
         if self._solver is None:
-            desired = {side: chain.inverse(targets[side], feedback[side])
-                       for side, chain in self._model.chains.items()}
+            desired = solve_arms(self._model.chains, targets, feedback, reference.joints)
         else:
-            desired = self._solver.solve(revision, frame["sequence"], targets, feedback)
+            desired = self._solver.solve(revision, frame["sequence"], targets, feedback, origin=reference.joints)
+        if not all(math.isfinite(value) for side in self._names for value in desired[side]):
+            raise ValueError("non_finite_arm_command")
         for side, angles in desired.items():
             if exceeds_excursion(reference.joints[side], angles):
-                raise ValueError("joint_excursion_exceeded")
+                offsets = [abs(q - start) for start, q in zip(reference.joints[side], angles)]
+                index, offset = max(enumerate(offsets), key=lambda item: item[1])
+                raise TargetLimit("joint_excursion_exceeded", side=side, joint_index=index,
+                                  excursion_rad=offset, max_excursion_rad=MAX_JOINT_EXCURSION)
         return desired
 
     def _publish(self, positions, *, check):
@@ -671,9 +687,15 @@ class ArmFollower:
             feedback_read_at = self._clock()
             if reference is None:
                 reference = self._make_reference(frame, feedback)
-            desired = self._targets(revision, frame, reference, feedback)
-            if not all(math.isfinite(value) for side in self._names for value in desired[side]):
-                raise ValueError("non_finite_arm_command")
+            limit = None
+            try:
+                desired = self._targets(revision, frame, reference, feedback)
+            except TargetLimit as error:
+                # 本帧只允许保持。丢弃旧位移目标，照常复核本帧的轮次和原始收包时间。
+                desired = None
+                limit = dict(error.details, reason=str(error), sequence=frame["sequence"])
+                if "joint_index" in limit:
+                    limit["joint"] = self._names[limit["side"]][limit["joint_index"]]
         except (OSError, RuntimeError, ValueError, ArithmeticError) as error:
             with self._lock:
                 if revision == self._revision:
@@ -700,7 +722,9 @@ class ArmFollower:
                 self._inhibit("solved_input_expired")
                 return
             self._reference = reference
-            self._solution = _SolvedTarget(frame["sequence"], frame["received_monotonic_ns"], desired)
+            self._solution = _SolvedTarget(frame["sequence"], frame["received_monotonic_ns"], desired, limit)
+            if limit is not None:
+                self._last_limit = limit
 
     def tick(self):
         if self._replay is not None:
@@ -745,7 +769,7 @@ class ArmFollower:
                 return
             # 读反馈时可能已有更新的解完成。复核同一轮次后只使用最新解。
             solution = self._solution
-            holding = (self._waiting_next_frame
+            holding = (solution.limit is not None or self._waiting_next_frame
                        or (self._resume_after_ns is not None and solution.received_at <= self._resume_after_ns)
                        or (not first and now - self._last_write >= COMMAND_GAP_NS))
             if first and holding:

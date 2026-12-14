@@ -178,7 +178,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
     $('input-state').textContent=status.input_fresh?'● VR 输入正常':status.state==='teleop'?'○ 等待有效 VR 输入':'○ 进入遥操后确认输入';
     $('input-state').classList.toggle('success',!!status.input_fresh);$('mapping-state').textContent=status.mapped?'✓ 映射已建立':'○ 等待建立映射';
     const hints={waiting_for_input:'等待 VR 实时输入，请打开头显遥操应用。',release_both_grips_to_map:'请松开双手握键，建立起始映射。',mapped_waiting_for_both_grips:'映射已建立。开始录制后按住双手握键操作。'};
-    $('teleop-hint').textContent=rec.error?readable(rec.error):rec.recording?'按住双手握键操作，完成后结束录制。':status.teleop_hint || hints[status.reason] || (status.state==='idle' && status.reason && !['operator_stop','card_stopped'].includes(status.reason)?readable(status.reason):'先进入遥操，确认本次接管。');
+    $('teleop-hint').textContent=rec.error?readable(rec.error):rec.recording?(rec.hint || '按住双手握键操作，完成后结束录制。'):status.teleop_hint || hints[status.reason] || (status.state==='idle' && status.reason && !['operator_stop','card_stopped'].includes(status.reason)?readable(status.reason):'先进入遥操，确认本次接管。');
     $('begin-btn').hidden=external || moving;$('begin-btn').disabled=locked;
     $('record-btn').hidden=(!external && status.state!=='teleop') || !!rec.recording;$('record-btn').disabled=locked || !status.can_record;
     $('finish-btn').hidden=!draft.teleop_id || (!rec.recording && !rec.complete && !rec.error);$('finish-btn').disabled=locked;

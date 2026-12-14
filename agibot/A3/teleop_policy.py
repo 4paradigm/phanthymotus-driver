@@ -92,13 +92,16 @@ class HumanoidPolicy:
         if error is not None:
             self._fail(f"humanoid_policy_{action}_failed", error)
 
-    def acquire(self):
+    def acquire(self, *, cancelled=None):
         with self._lock:
             if self._acquired:
                 return
             if self._status["restore_pending"]:
                 raise RuntimeError("humanoid_policy_restore_pending")
             running = self._running()
+            # 等待关节指令释放锁或扫描进程期间，画布可能已取消本次启动。
+            if cancelled is not None and cancelled():
+                raise RuntimeError("motion_changed_during_load")
             self._status = {"restore_pending": running, "error": None}
             if running:
                 self._change(start=False)

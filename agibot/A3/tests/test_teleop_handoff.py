@@ -30,7 +30,7 @@ class FakePolicy:
     def status(self):
         return {"restore_pending": self.pending, "error": self.error}
 
-    def acquire(self):
+    def acquire(self, *, cancelled=None):
         if self.running:
             self.events.append("pause")
             self.running, self.pending = False, True
@@ -101,6 +101,11 @@ class TeleopHandoffTest(unittest.TestCase):
     def test_live_stops_motion_before_restore_and_record_stop_keeps_session(self):
         for _ in range(2):
             self.assertEqual(self.connect()["state"], "ready")
+        for reason in ("joint_excursion_exceeded", "teleop_workspace_exceeded"):
+            self.live.status.return_value = {"active": True, "reason": "holding_last_command",
+                                             "limit": {"reason": reason}}
+            self.assertTrue(self.dispatch("info")["humanoid_policy"]["restore_pending"])
+            self.assertFalse(self.policy.running)
         self.dispatch("record_stop")
         self.assertEqual(self.events, ["pause", "live.start"])
         for _ in range(2):
@@ -132,7 +137,7 @@ class TeleopHandoffTest(unittest.TestCase):
     def test_failed_acquire_after_pause_rolls_back_without_starting(self):
         acquire = self.policy.acquire
 
-        def failed_acquire():
+        def failed_acquire(*, cancelled):
             acquire()
             raise RuntimeError("stop_reply_lost")
 
@@ -254,11 +259,39 @@ class TeleopHandoffTest(unittest.TestCase):
         self.assertFalse(self.policy.running)
         self.assertEqual(self.events.count("restore"), 1)
 
+    def test_stop_before_pause_request_never_switches_the_service(self):
+        from teleop_policy import HumanoidPolicy
+
+        checking, proceed = Event(), Event()
+
+        def probe():
+            checking.set()
+            if not proceed.wait(3):
+                raise RuntimeError("test_probe_timeout")
+            return True
+
+        request = Mock()
+        self.plugin._policy = HumanoidPolicy(probe=probe, request=request, sleep=Mock())
+        result = {}
+        opening = Thread(target=lambda: result.update(self.connect()), daemon=True)
+        opening.start()
+        try:
+            self.assertTrue(checking.wait(1))
+            self.assertEqual(self.dispatch("stop")["state"], "idle")
+        finally:
+            proceed.set()
+            opening.join(2)
+        self.assertFalse(opening.is_alive())
+        self.assertEqual(result["code"], "motion_changed_during_load")
+        self.assertFalse(self.dispatch("info")["humanoid_policy"]["restore_pending"])
+        request.assert_not_called()
+        self.live.start.assert_not_called()
+
     def test_stop_during_acquire_cancels_late_replay_and_restores(self):
         pausing, proceed = Event(), Event()
         acquire = self.policy.acquire
 
-        def slow_acquire():
+        def slow_acquire(*, cancelled):
             pausing.set()
             if not proceed.wait(3):
                 raise RuntimeError("test_acquire_timeout")
@@ -284,7 +317,7 @@ class TeleopHandoffTest(unittest.TestCase):
         pausing, proceed, cancelled = Event(), Event(), Event()
         acquire = self.policy.acquire
 
-        def slow_acquire():
+        def slow_acquire(*, cancelled):
             pausing.set()
             if not proceed.wait(3):
                 raise RuntimeError("test_acquire_timeout")

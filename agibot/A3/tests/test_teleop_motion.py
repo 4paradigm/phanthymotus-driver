@@ -16,6 +16,7 @@ sys.path.insert(0, str(DRIVER_DIR))
 sys.path.insert(0, str(DRIVER_DIR.parents[1]))
 
 from teleop_motion import ArmFollower, MAX_JOINT_RATE  # noqa: E402
+from teleop_trajectory import TargetLimit  # noqa: E402
 
 
 NAMES = {side: tuple(f"{side}_{index}" for index in range(7)) for side in ("left", "right")}
@@ -61,7 +62,10 @@ class Chain:
     def forward(self, joints):
         return joints
 
-    def inverse(self, target, seed):
+    def checked_angles(self, joints):
+        return joints
+
+    def inverse(self, target, seed, origin=None):
         if self.on_inverse is not None:
             self.on_inverse()
         return target
@@ -80,7 +84,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.follower = ArmFollower(model, NAMES, self.robot, clock=lambda: self.now)
         self.follower.update_guard()
 
-    def frame(self, left, right, *, offset=0., epoch=1, tracked=True, confirm=False,
+    def frame(self, left, right, *, offset=0., right_offset=0., epoch=1, tracked=True, confirm=False,
               finish=False, period_ns=10_000_000, solve=True, missing_button=None, delivery_ns=0,
               source_ns=None, tick=True, held_button=None):
         self.now += period_ns
@@ -92,7 +96,7 @@ class ArmFollowerTest(unittest.TestCase):
             "head_reference": {"tracked": True, "orientation_xyzw": IDENTITY},
             "left": {"tracked": tracked, "grip": left, "position": [offset, 0., 0.],
                      "orientation_xyzw": IDENTITY},
-            "right": {"tracked": True, "grip": right, "position": [0., 0., 0.],
+            "right": {"tracked": True, "grip": right, "position": [right_offset, 0., 0.],
                       "orientation_xyzw": IDENTITY},
         }
         for side, ok, end in (("left", "x", "y"), ("right", "a", "b")):
@@ -145,6 +149,109 @@ class ArmFollowerTest(unittest.TestCase):
         self.assertEqual(len(self.robot.messages), 2)
         self.frame(1., 1., epoch=2, tracked=False)
         self.assertEqual(len(self.robot.messages), 2)
+
+    def test_one_arm_limit_freezes_both_arms_and_keeps_recording_until_recovery(self):
+        for reason, side in (("teleop_workspace_exceeded", "right"), ("joint_excursion_exceeded", "left")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.follower.record_start()
+                self.engage()
+                self.frame(1., 1., offset=.1, right_offset=-.1)
+                held = self.robot.messages[-1]
+                self.assertGreater(held["left_0"], 0.)
+                self.assertLess(held["right_0"], 0.)
+                # 当前反馈、上一条指令和仍在追踪的目标三者均不同。
+                origin = self.robot.feedback
+                self.robot.feedback = {arm: (.02,) * 7 for arm in NAMES}
+                target = self.follower._model.target
+
+                def workspace(start, delta, alignment):
+                    if delta.position[0] < -.24:
+                        raise TargetLimit("teleop_workspace_exceeded", translation_m=.13, rotation_rad=0.,
+                                          max_translation_m=.12, max_rotation_rad=.35)
+                    return target(start, delta, alignment)
+
+                def solve(revision, sequence, targets, feedback, origin=None):
+                    if targets["left"][0] > .4:
+                        raise TargetLimit("joint_excursion_exceeded", side="left", joint_index=0,
+                                          excursion_rad=.41, max_excursion_rad=.4)
+                    return targets
+
+                self.follower._model.target = workspace
+                solver = self.follower._solver = Mock()
+                solver.solve.side_effect = solve
+                for _ in range(35):
+                    self.follower.update_guard()
+                    self.frame(1., 1., offset=.41 if side == "left" else .1,
+                               right_offset=-.26 if side == "right" else -.1)
+                self.assertEqual(self.robot.messages[2:], [held] * 35)
+                status = self.follower.status()
+                self.assertTrue(self.robot.claimed)
+                self.assertEqual(status["reason"], "holding_last_command")
+                self.assertTrue(status["recording"]["active"])
+                limit = status["limit"]
+                self.assertEqual((limit["reason"], limit["side"], limit["sequence"]), (reason, side, self.sequence))
+                if side == "left":
+                    self.assertEqual(limit["joint"], "left_0")
+                    self.assertAlmostEqual(limit["excursion_rad"], .41)
+                else:
+                    self.assertIsNone(limit.get("joint"))
+                    self.assertAlmostEqual(limit["translation_m"], .13)
+                    solver.solve.assert_not_called()
+                solver.restart.assert_not_called()
+                self.frame(1., 1., offset=-.1, right_offset=.1)
+                self.assertEqual(solver.solve.call_args.kwargs["origin"], origin)
+                status = self.follower.status()
+                self.assertEqual(status["reason"], "following")
+                self.assertIsNone(status["limit"])
+                self.assertEqual(status["last_limit"], limit)
+                self.assertLess(self.robot.messages[-1]["left_0"], held["left_0"])
+                self.assertGreater(self.robot.messages[-1]["right_0"], held["right_0"])
+                frames = self.follower.take_recording().frames
+                self.assertEqual([q for _, q in frames], [tuple(m.values()) for m in self.robot.messages])
+
+    def test_post_ik_limit_does_not_mask_faults_or_input_timeout(self):
+        for reason in ("arm_feedback_deviation", "arm_command_channel_not_exclusive",
+                       "arm_ik_unreachable", "input_timeout"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.engage()
+                # 模拟逆解返回了超出接通原点的关节角，检查发令前的独立防线。
+                self.frame(1., 1., offset=.41)
+                self.assertEqual(self.follower.status()["limit"]["joint"], "left_0")
+                count = len(self.robot.messages)
+                if reason == "arm_feedback_deviation":
+                    self.robot.feedback = {**self.robot.feedback, "right": (.2,) * 7}
+                elif reason == "arm_command_channel_not_exclusive":
+                    self.robot.guard = reason
+                elif reason == "arm_ik_unreachable":
+                    self.chains["left"].inverse = Mock(side_effect=ValueError(reason))
+                    self.frame(1., 1., offset=.1, tick=False)
+                else:
+                    self.now += 300_000_001
+                self.follower.update_guard()
+                self.follower.tick()
+                self.assertEqual(self.follower.status()["reason"], reason)
+                self.assertFalse(self.robot.claimed)
+                self.assertEqual(len(self.robot.messages), count)
+
+    def test_limit_hold_expires_from_frame_receipt_even_with_new_unsolved_input(self):
+        self.engage()
+        # 此帧耗时 10 ms 才判定越界，保持的 300 ms 有效期仍从收包开始。
+        def delayed():
+            self.now += 10_000_000
+
+        self.chains["left"].on_inverse = delayed
+        self.frame(1., 1., offset=.41)
+        for _ in range(28):
+            self.follower.update_guard()
+            self.frame(1., 1., offset=.1, solve=False)
+        self.assertEqual(self.follower.status()["reason"], "holding_last_command")
+        self.assertEqual(self.robot.messages, [self.robot.messages[0]] * 30)
+        self.frame(1., 1., offset=.1, solve=False)
+        self.assertEqual(self.follower.status()["reason"], "solved_input_expired")
+        self.assertFalse(self.robot.claimed)
+        self.assertEqual(len(self.robot.messages), 30)
 
     def test_short_output_gap_keeps_grip_and_recording_and_waits_for_post_gap_input(self):
         for gap in (30, 37, 39, 41, 48.886, 97, 166, 240):
@@ -824,7 +931,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.engage()
         solver = self.follower._solver = Mock()
 
-        def release(revision, sequence, targets, feedback):
+        def release(revision, sequence, targets, feedback, origin=None):
             self.frame(0., 0., solve=False)
             return targets
 
@@ -851,7 +958,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.engage()
         solver = self.follower._solver = Mock()
 
-        def failed_solve(*args):
+        def failed_solve(*args, origin=None):
             self.frame(0., 0., solve=False)
             raise RuntimeError("ik_worker_failed")
 
@@ -871,7 +978,7 @@ class ArmFollowerTest(unittest.TestCase):
         self.engage()
         solver = self.follower._solver = Mock()
 
-        def stop_before_failure(*args):
+        def stop_before_failure(*args, origin=None):
             self.follower.stop()
             raise RuntimeError("ik_worker_failed")
 

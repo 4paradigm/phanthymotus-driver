@@ -17,6 +17,7 @@ from common.teleop_contract import (
     COMMAND_FORMAT, COMMAND_TOPIC, FEEDBACK_FORMAT, FEEDBACK_SCHEMA, MAX_WIRE_BYTES, STATE_TOPIC, validate_input,
 )
 from teleop_motion import INPUT_AGE_NS
+from teleop_trajectory import beyond_limit
 
 
 LOGGER = logging.getLogger(__name__)
@@ -31,6 +32,23 @@ PICO_READY_REASONS = {
     "grip_to_start": "regrip_required",
 }
 ESTOP_REASONS = {"stale": "estop_feedback_stale", "active": "emergency_stop_active"}
+
+
+def target_limit_hint(limit):
+    side = "左" if limit["side"] == "left" else "右"
+    if "joint" in limit:
+        detail = (f'{side}臂 {limit["joint"]} 目标偏移 {limit["excursion_rad"]:.3f} rad'
+                  f'（上限 {limit["max_excursion_rad"]:.2f} rad）')
+    else:
+        values = []
+        if beyond_limit(limit["translation_m"], limit["max_translation_m"]):
+            values.append(f'腕部目标平移 {100 * limit["translation_m"]:.1f} cm'
+                          f'（上限 {100 * limit["max_translation_m"]:.0f} cm）')
+        if beyond_limit(limit["rotation_rad"], limit["max_rotation_rad"]):
+            values.append(f'手柄转角 {limit["rotation_rad"]:.3f} rad'
+                          f'（上限 {limit["max_rotation_rad"]:.2f} rad）')
+        detail = f"{side}侧" + "、".join(values)
+    return f"{detail}。保持双握，将{side}手柄移回接通时的位姿附近即可继续。"
 
 
 class _AdmittedReplay(str):
@@ -229,7 +247,7 @@ class TeleopControlPlugin:
             self._opening = finished = Event()
         try:
             if not reuse and self._policy is not None:
-                self._policy.acquire()
+                self._policy.acquire(cancelled=lambda: generation != self._generation)
             yield
         finally:
             with self._lifecycle_lock:
@@ -664,6 +682,8 @@ class TeleopControlPlugin:
         input_status = self._input_status_locked()
         text = (f"遥操：{state} | 输入：{input_status['state']} | 输入帧：{session.sequence} | "
                 f"输出：{active} | 原因：{reason or '无'}")
+        if state == "active" and status["motion"].get("limit"):
+            text += " | " + target_limit_hint(status["motion"]["limit"])
         self._feedback_sequence += 1
         return {"schema": FEEDBACK_SCHEMA, "instance_id": session.source[0],
                 "text": escape(text), "input_status": input_status,

@@ -12,6 +12,23 @@ from pathlib import Path
 from common import logsafe
 from common.motion.worker import receive, send
 from common.teleop_contract import MAX_INPUT_AGE_NS
+from teleop_trajectory import MAX_JOINT_EXCURSION, TargetLimit, beyond_limit
+
+
+def solve_arms(chains, targets, feedback, origin):
+    joints = {}
+    limit = None
+    for side, chain in chains.items():
+        try:
+            joints[side] = chain.inverse(targets[side], feedback[side],
+                                         origin=origin[side] if origin is not None else None)
+        except TargetLimit as exc:
+            # 仍检查另一侧。坏反馈、不可达等故障优先于可恢复的限位。
+            if limit is None:
+                limit = TargetLimit(str(exc), side=side, **exc.details)
+    if limit is not None:
+        raise limit
+    return joints
 
 
 class ArmIKProcess:
@@ -59,17 +76,37 @@ class ArmIKProcess:
         self.close()
         self.start()
 
-    def solve(self, revision, sequence, targets, feedback):
+    def _decode_limit(self, result, origin):
+        details = result["details"]
+        if (origin is None or result.keys() != {"key", "error", "details"} or not isinstance(details, dict)
+                or details.keys() != {"side", "joint_index", "excursion_rad", "max_excursion_rad"}):
+            raise ValueError("invalid_arm_limit")
+        side, index, offset = details["side"], details["joint_index"], details["excursion_rad"]
+        names = self._config["names"][side]
+        if (type(index) is not int or not 0 <= index < len(names)
+                or type(offset) not in (float, int) or not math.isfinite(offset)
+                or not beyond_limit(offset, MAX_JOINT_EXCURSION)
+                or details["max_excursion_rad"] != MAX_JOINT_EXCURSION):
+            raise ValueError("invalid_arm_limit")
+        low, high = self._config["limits"][names[index]]
+        start = origin[side][index]
+        if beyond_limit(offset, max(high - start, start - low)):
+            raise ValueError("invalid_arm_limit")
+        return TargetLimit("joint_excursion_exceeded", **details)
+
+    def solve(self, revision, sequence, targets, feedback, origin=None):
         if self._socket is None:
             raise RuntimeError("ik_worker_unavailable")
         key = [revision, sequence]
         poses = {side: [position.tolist(), rotation.tolist()]
                  for side, (position, rotation) in targets.items()}
         try:
-            send(self._socket, {"key": key, "targets": poses, "feedback": feedback})
+            send(self._socket, {"key": key, "targets": poses, "feedback": feedback, "origin": origin})
             result = receive(self._socket)
             if result.get("key") != key:
                 raise ValueError("ik_response_mismatch")
+            if result.get("error") == "joint_excursion_exceeded":
+                raise self._decode_limit(result, origin)
             if isinstance(result.get("error"), str):
                 raise RuntimeError(result["error"])
             joints = result["joints"]
@@ -84,7 +121,9 @@ class ArmIKProcess:
                     if type(angle) not in (float, int) or not math.isfinite(angle) or not lo <= angle <= hi:
                         raise ValueError("invalid_arm_solution")
             return joints
-        except (OSError, EOFError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        except TargetLimit:
+            raise
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
             # 通信失效后不复用该通道，避免下一次接通收到上一次的解。
             self._socket.close()
             self._socket = None
@@ -107,11 +146,12 @@ def _run(fd):
             except EOFError:
                 return
             try:
-                joints = {}
-                for side, chain in model.chains.items():
-                    target = tuple(np.asarray(value) for value in request["targets"][side])
-                    joints[side] = chain.inverse(target, request["feedback"][side])
+                targets = {side: tuple(np.asarray(value) for value in pose)
+                           for side, pose in request["targets"].items()}
+                joints = solve_arms(model.chains, targets, request["feedback"], request.get("origin"))
                 send(sock, {"key": request["key"], "joints": joints})
+            except TargetLimit as exc:
+                send(sock, {"key": request["key"], "error": str(exc), "details": exc.details})
             except (ValueError, ArithmeticError) as exc:
                 send(sock, {"key": request["key"], "error": str(exc) or "arm_target_unavailable"})
 
