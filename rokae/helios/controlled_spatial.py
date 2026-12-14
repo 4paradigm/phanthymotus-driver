@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from common.vendor_runtime import action_schema, tool
+from .spatial_map_worker import Navigation
 
 
 def definition():
@@ -48,7 +49,7 @@ def definition():
     schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
     schema["x-action-params"]["relocalize"]["required"] = ["map_name", "x", "y", "yaw"]
     schema["x-resource"] = "base"
-    schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": 180}
+    schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": Navigation.TIMEOUT_S}
     return tool("controlled_spatial", "actuator",
                 "Controlled mapping & navigation — user manually drives the robot during mapping. "
                 "Supports: start/stop mapping, tag places, list/delete maps, load map, navigate between tags.", schema)

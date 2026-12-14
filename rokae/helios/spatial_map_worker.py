@@ -64,6 +64,8 @@ def pose_of(location):
 
 
 class Navigation:
+    TIMEOUT_S = 600
+    TIMEOUT_ERROR = f"timeout_{TIMEOUT_S}s"
     CANCEL_TIMEOUT = 8
 
     def __init__(self, nav, manager, location, stream):
@@ -105,7 +107,7 @@ class Navigation:
             cancelled, error = False, str(exc)
         if cancelled and self.reason == "pause":
             self.paused, self.reason = True, None
-        elif self.reason in ("stall_timeout", "timeout_180s"):
+        elif self.reason in ("stall_timeout", self.TIMEOUT_ERROR):
             self.complete("error", error=self.reason)
         elif cancelled:
             self.complete("cancelled", reason=self.reason or error)
@@ -167,9 +169,9 @@ class Navigation:
         return {"status": "resumed"}
 
     def check_progress(self):
-        expired = self.goal and time.monotonic() - self.started >= 180
+        expired = self.goal and time.monotonic() - self.started >= self.TIMEOUT_S
         if expired and self.paused:
-            self.complete("error", error="timeout_180s")
+            self.complete("error", error=self.TIMEOUT_ERROR)
         if not self.handle or self.handle.future.done():
             return
         if self.cancel_deadline is not None:
@@ -180,7 +182,7 @@ class Navigation:
         if pose and (not self.last_pose or math.hypot(pose["x"]-self.last_pose["x"], pose["y"]-self.last_pose["y"]) > .05):
             self.last_pose, self.last_move = pose, time.monotonic()
         if expired or time.monotonic() - self.last_move >= self.goal["stall_timeout"]:
-            self.request_cancel("timeout_180s" if expired else "stall_timeout")
+            self.request_cancel(self.TIMEOUT_ERROR if expired else "stall_timeout")
 
 
 class VmrMaps:

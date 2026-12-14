@@ -77,6 +77,7 @@ def test_g1_card_contracts(g1_spatial):
     expected_view["inputSchema"]["properties"]["map_name"]["description"] = "Map name for select_map or record_cloud"
     assert view == expected_view
     expected = g1_spatial._tool_def(None)
+    expected["inputSchema"]["x-completion"]["timeout"] = 600
     for key in ("speed", "mode"):
         # Helios documents the supported VMR policy in these field descriptions.
         expected["inputSchema"]["properties"][key]["description"] = control["inputSchema"]["properties"][key]["description"]
@@ -601,6 +602,35 @@ def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monk
     assert control("navigate_to_pose", **origin)["target_pose"] == origin
     assert control("stop_nav") == {"status": "stopped"}
     assert acp_posts.get(timeout=4)[1]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["moving", "paused"])
+def test_navigation_total_timeout(monkeypatch, paused):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(worker.time, "monotonic", clock)
+    nav = worker.Navigation(None, None, Mock(), None)
+    nav.started = nav.last_move = 0
+    nav.goal = {"id": "long-route", "target": "check1", "stall_timeout": 90}
+    nav.complete = Mock()
+    nav.paused = paused
+    handle = Mock()
+    handle.future.done.return_value = False
+    nav.handle = None if paused else handle
+    nav.last_pose = None
+
+    for elapsed in (181, 599, 600):
+        clock.return_value = elapsed
+        nav.location.fresh.return_value = {"x": elapsed * .05, "y": 0, "theta": 0}
+        nav.check_progress()
+        if elapsed < 600:
+            handle.cancel.assert_not_called()
+            nav.complete.assert_not_called()
+
+    if not paused:
+        handle.cancel.assert_called_once_with()
+        handle.future.result.return_value = SimpleNamespace(err_code=12, err_message="cancelled")
+        nav.finished(handle.future)
+    nav.complete.assert_called_once_with("error", error="timeout_600s")
 
 
 @pytest.mark.parametrize("stall_timeout", [.1, 90], ids=["stall", "operator-stop"])
