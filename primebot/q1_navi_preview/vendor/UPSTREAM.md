@@ -6,6 +6,10 @@
 - Vendored paths: `navi/` and `control_stream/`
 - License: Apache-2.0; see [`LICENSE`](LICENSE).
 
+The local `navi/plugin.py` declares the canvas lifecycle parameters in its
+tool schema and lets `preview.py` override `COMMAND_SOURCE` so Q1 does not
+share a control-stream identity with ActuCore.
+
 ## Updating the snapshot
 
 1. Select and record an exact upstream commit; do not update from a moving branch or tag.

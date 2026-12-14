@@ -9,19 +9,16 @@ returns. All of the behaviour is in `policy.py`, all of the geometry in
 Built on the same skeleton as `plugins/vla/plugin.py`, including the several
 rules in it that were learned the hard way and apply verbatim here:
 
-* the downstream action space arrives as `control_interface` on `start`; with
-  no downstream card there is nothing to negotiate against and the card refuses
-  rather than publishing into a void;
+* the downstream action space, when connected, arrives as `control_interface`
+  on `start`; with no downstream card the processor can still publish previews;
 * `negotiate.check` failing means **refuse to start**, not start and fail once
   per command — at 10 Hz the second outcome is a stopped robot with no reason
   given anywhere an operator looks;
 * `input_topic` and `input_topics` are both read and unioned, because
   agent-core sends both and reading only the plural binds the card to nothing;
 * inputs are assigned to roles by **what is on the topic**, never by its name;
-* `start`/`stop` are absent from `x-action-params`: agent-core turns each entry
-  into an LLM-callable function, and this card's `start` needs both an input
-  topic and a downstream descriptor that only agent-core can supply. A model
-  that stopped it could not start it again.
+* `start` declares the wiring and descriptors injected by Agent Core; `stop`
+  has no arguments.
 
 ── one way this card is not like the vla card ───────────────────────────────
 
@@ -153,6 +150,7 @@ def _sensor_qos():
 
 class NaviPlugin:
     PREFIX = "navi"          # no underscore — dispatch routes on partition("_")
+    COMMAND_SOURCE = "mcp__actucore__navi"
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
@@ -298,9 +296,30 @@ class NaviPlugin:
                     # Not operator-editable: it is a reading of another card,
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
+                    "input_topic": {"type": "string"},
+                    "input_topics": {"type": "array", "items": {"type": "string"}},
+                    "camera_info": {"anyOf": [
+                        {"type": "object", "additionalProperties": {"type": "object"}},
+                        {"type": "array", "items": {"type": "object"}},
+                    ]},
+                    "input_bindings": {"anyOf": [
+                        {"type": "object"},
+                        {"type": "array", "items": {"type": "object"}},
+                    ]},
+                    "odom_interfaces": {
+                        "type": "object", "additionalProperties": {"type": "object"},
+                    },
+                    "odom_interface": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
+                    "start": {
+                        "params": ["input_topic", "input_topics", "control_interface",
+                                   "camera_info", "input_bindings", "odom_interfaces",
+                                   "odom_interface"],
+                        "description": "Start navigation preview with canvas-provided wiring and descriptors.",
+                    },
+                    "stop": {"params": [], "description": "Stop navigation preview and release subscriptions."},
                     "list_visible_objects": {
                         "params": [],
                         "description": "列出**当前视野里**稳定看到的物体（最近若干帧"
@@ -1608,7 +1627,7 @@ class NaviPlugin:
             values=values,
             mode=CONTROL_MODE,
             dof=ACTION_DIM,
-            source=f"mcp__actucore__{self.PREFIX}",
+            source=self.COMMAND_SOURCE,
             stamp_ms=int(now * 1000),
             # When the picture this was computed from was taken, not now. A
             # command generated this instant from a 1100 ms old frame is the

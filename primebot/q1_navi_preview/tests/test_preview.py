@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import os
 import ssl
 import sys
 import threading
@@ -24,6 +25,12 @@ from primebot.q1_navi_preview.vendor.plugins.navi import depth, plugin, view
 RGB_TOPIC = "/primebot_q1/camera_rgb"
 OBJECTS_TOPIC = RGB_TOPIC + "/objects"
 DEPTH_TOPIC = RGB_TOPIC + "/visual_depth"
+
+
+def core_tls_env(**overrides):
+    # Windows OpenSSL needs SystemRoot even when the request itself is mocked.
+    env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+    return {**env, "AGENT_CORE_URL": "https://core.example", **overrides}
 
 
 def depth_message(stamp=100):
@@ -78,6 +85,25 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertTrue(info["preview_only"])
         self.assertEqual(info["topic_out"], definition["topic_out"])
 
+    def test_lifecycle_schema_declares_canvas_start_parameters(self):
+        definition, = self.bundle.get_all_tools()
+        schema = definition["inputSchema"]
+        properties = schema["properties"]
+        actions = schema["x-action-params"]
+        self.assertTrue({"start", "stop"} <= set(properties["action"]["enum"]))
+        self.assertEqual(actions["start"]["params"], [
+            "input_topic", "input_topics", "control_interface", "camera_info",
+            "input_bindings", "odom_interfaces", "odom_interface",
+        ])
+        self.assertTrue(set(actions["start"]["params"]) <= properties.keys())
+        self.assertEqual(actions["stop"]["params"], [])
+        self.assertEqual(schema["required"], ["action"])
+        self.assertEqual(properties["input_topics"]["items"]["type"], "string")
+        for name in ("camera_info", "input_bindings"):
+            with self.subTest(name=name):
+                self.assertEqual({spec["type"] for spec in properties[name]["anyOf"]},
+                                 {"object", "array"})
+
     def test_refuses_chassis_interface_before_creating_ros_resources(self):
         response = self.call("start", control_interface={"mode": "twist"})
         self.assertEqual(response["state"], "error")
@@ -94,7 +120,7 @@ class NavigationPreviewTest(unittest.TestCase):
     def test_acp_callback_verifies_tls_by_default(self):
         response = Mock()
         response.read.return_value = b"{}"
-        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example"},
+        with patch.dict("os.environ", core_tls_env(),
                         clear=True), patch("urllib.request.urlopen", return_value=response) as urlopen:
             self.preview._post_acp("action", "completed", {})
         context = urlopen.call_args.kwargs["context"]
@@ -111,7 +137,7 @@ class NavigationPreviewTest(unittest.TestCase):
             seen.update(timeout=timeout, context=context)
             raise StopRegistration
 
-        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example"},
+        with patch.dict("os.environ", core_tls_env(),
                         clear=True), \
                 patch("common.vendor_runtime.threading.Thread") as thread_factory, \
                 patch("urllib.request.urlopen", side_effect=capture_context):
@@ -134,8 +160,8 @@ class NavigationPreviewTest(unittest.TestCase):
             seen["context"] = context
             raise StopRegistration
 
-        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example",
-                                        "AGENT_CORE_INSECURE_TLS": "1"}, clear=True), \
+        with patch.dict("os.environ", core_tls_env(AGENT_CORE_INSECURE_TLS="1"),
+                        clear=True), \
                 patch("common.vendor_runtime.threading.Thread") as thread_factory, \
                 patch("urllib.request.urlopen", side_effect=capture_context):
             start_registration(15787, {"name": "navi"}, "primebot-q1-navi-preview")
@@ -152,6 +178,7 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(plan["schema"], "motus.control/1")
         self.assertEqual(plan["mode"], "twist")
         self.assertEqual(plan["dof"], 6)
+        self.assertEqual(plan["source"], "mcp__primebot_q1_navi_preview__navi")
         self.assertEqual(plan["seq"], 1)
         self.assertEqual(plan["stamp_ms"], 123125)
         self.assertEqual(plan["obs_stamp_ms"], 123000)
@@ -167,6 +194,7 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(frame["schema"], "motus.control/1")
         self.assertEqual(frame["mode"], "twist")
         self.assertEqual(frame["dof"], 6)
+        self.assertEqual(frame["source"], "mcp__primebot_q1_navi_preview__navi")
         self.assertEqual(frame["values"], [0.] * 6)
 
     def test_navigation_completion_waits_until_marked_response_is_sent(self):

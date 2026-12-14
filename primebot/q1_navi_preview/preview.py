@@ -8,6 +8,8 @@ VIEW_TOPIC = "/primebot_q1/navi_preview/view"
 
 
 class NavigationPreview(NaviPlugin):
+    COMMAND_SOURCE = "mcp__primebot_q1_navi_preview__navi"
+
     def __init__(self, executor):
         super().__init__({"topic": PLAN_TOPIC, "view_topic": VIEW_TOPIC}, executor)
 
