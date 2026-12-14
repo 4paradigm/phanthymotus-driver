@@ -12,7 +12,7 @@ import zlib
 
 import yaml
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, start_registration
 from primebot.q1_navi_preview.preview import (
     PLAN_TOPIC,
     VIEW_TOPIC,
@@ -100,6 +100,51 @@ class NavigationPreviewTest(unittest.TestCase):
         context = urlopen.call_args.kwargs["context"]
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_registration_uses_verified_tls_by_default(self):
+        class StopRegistration(BaseException):
+            pass
+
+        seen = {}
+
+        def capture_context(_request, *, timeout, context):
+            seen.update(timeout=timeout, context=context)
+            raise StopRegistration
+
+        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example"},
+                        clear=True), \
+                patch("common.vendor_runtime.threading.Thread") as thread_factory, \
+                patch("urllib.request.urlopen", side_effect=capture_context):
+            start_registration(15787, {"name": "navi"}, "primebot-q1-navi-preview")
+            registration_loop = thread_factory.call_args.kwargs["target"]
+            with self.assertRaises(StopRegistration):
+                registration_loop()
+
+        self.assertEqual(seen["timeout"], 3)
+        self.assertTrue(seen["context"].check_hostname)
+        self.assertEqual(seen["context"].verify_mode, ssl.CERT_REQUIRED)
+
+    def test_registration_tls_insecure_mode_requires_explicit_opt_in(self):
+        class StopRegistration(BaseException):
+            pass
+
+        seen = {}
+
+        def capture_context(_request, *, timeout, context):
+            seen["context"] = context
+            raise StopRegistration
+
+        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://core.example",
+                                        "AGENT_CORE_INSECURE_TLS": "1"}, clear=True), \
+                patch("common.vendor_runtime.threading.Thread") as thread_factory, \
+                patch("urllib.request.urlopen", side_effect=capture_context):
+            start_registration(15787, {"name": "navi"}, "primebot-q1-navi-preview")
+            registration_loop = thread_factory.call_args.kwargs["target"]
+            with self.assertRaises(StopRegistration):
+                registration_loop()
+
+        self.assertFalse(seen["context"].check_hostname)
+        self.assertEqual(seen["context"].verify_mode, ssl.CERT_NONE)
 
     def test_planned_twist_uses_standard_control_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]

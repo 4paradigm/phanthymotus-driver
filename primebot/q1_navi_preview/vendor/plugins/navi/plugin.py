@@ -1910,17 +1910,11 @@ class NaviPlugin:
         """
         import json as _json
         import os as _os
-        import ssl as _ssl
         import urllib.request as _urllib
+        from common.vendor_runtime import agent_core_ssl_context
 
         url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        ca_bundle = _os.environ.get("AGENT_CORE_CA_BUNDLE")
-        context = (_ssl.create_default_context(cafile=ca_bundle) if ca_bundle
-                   else _ssl.create_default_context())
-        if _os.environ.get("AGENT_CORE_INSECURE_TLS") == "1":
-            # Explicit commissioning-only opt-in for a local self-signed Core.
-            context.check_hostname = False
-            context.verify_mode = _ssl.CERT_NONE
+        context = agent_core_ssl_context()
         payload = _json.dumps({"action_id": action_id, "status": status,
                                "result": result, "tool": "navi",
                                "ts": time.time()}).encode()

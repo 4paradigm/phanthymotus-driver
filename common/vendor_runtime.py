@@ -343,13 +343,26 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
+def agent_core_ssl_context():
+    """Build the shared verified-by-default TLS context for Agent Core calls."""
+    import ssl
+
+    ca_bundle = os.environ.get("AGENT_CORE_CA_BUNDLE")
+    context = (ssl.create_default_context(cafile=ca_bundle) if ca_bundle
+               else ssl.create_default_context())
+    if os.environ.get("AGENT_CORE_INSECURE_TLS") == "1":
+        # Explicit opt-in for local commissioning with a self-signed Core cert.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def start_registration(
     port: int,
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
 ) -> None:
-    import ssl
     import time
     import urllib.request
 
@@ -361,9 +374,7 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = agent_core_ssl_context()
 
     def loop():
         announced = False
