@@ -26,6 +26,7 @@ sys.path.insert(0, ROOT)
 from common.control import ControlSink  # noqa: E402
 from common.teleop_contract import COMMAND_SCHEMA, TRACKING_FRAME  # noqa: E402
 from q5_teleop_bridge import (  # noqa: E402
+    LatestCommandBuffer,
     MAX_HANDLED_REQUESTS,
     TeleopForwarder,
     _allowed_from_dict,
@@ -1182,6 +1183,23 @@ def t_bridge_auto_calibrate_debounced():
     assert not fwd.calibrated
 
 
+# 输入帧只保留最新一帧；operation 保序不丢，避免 70Hz 输入在 MCP 超时下堆积。
+def t_bridge_coalesces_latest_frames():
+    commands = LatestCommandBuffer()
+    commands.put({"kind": "input", "n": 1})
+    commands.put({"kind": "input", "n": 2})
+    commands.put({"kind": "operation", "n": "begin"})
+    commands.put({"kind": "operation", "n": "calibrate"})
+    commands.put({"kind": "input", "n": 4})
+    assert commands.coalesced == 2
+
+    assert commands.get()["n"] == "begin"
+    assert commands.get()["n"] == "calibrate"
+    assert commands.get()["n"] == 4
+    commands.stop()
+    assert commands.get() is None
+
+
 # 卡片被外部 stop/start 后 submit 返回 NOT_STARTED：bridge 必须回退会话标志，
 # 下一帧重新 start + calibrate，而不是永远卡在 NOT_STARTED。
 def t_bridge_recovers_from_not_started():
@@ -1375,6 +1393,7 @@ CASES = [
     ("stop 取消进行中校准", t_live_calibrate_stop_cancels),
     ("异步校准不被误判 rejected", t_bridge_async_calibrate_not_rejected),
     ("自动校准进行中不重复触发", t_bridge_auto_calibrate_debounced),
+    ("bridge 最新帧合并与 operation 保序", t_bridge_coalesces_latest_frames),
     ("NOT_STARTED 后自动重建会话", t_bridge_recovers_from_not_started),
     ("NOT_CALIBRATED 后自动重校准", t_bridge_recovers_from_not_calibrated),
     ("校准 NOT_STARTED 回退会话", t_bridge_calibrate_not_started_resets_session),

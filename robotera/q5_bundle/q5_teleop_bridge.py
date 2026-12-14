@@ -20,6 +20,7 @@ operation 动作映射到 start/calibrate/stop，input 帧映射到 calibrate/su
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import threading
@@ -194,6 +195,56 @@ class McpClient:
         if not isinstance(text, str):
             raise ValueError("MCP content is not text")
         return json.loads(text)
+
+
+class LatestCommandBuffer:
+    """Coalesce input frames while preserving lifecycle operations.
+
+    The DDS callback must not block on MCP: at 70+ Hz with a 1 s MCP timeout the
+    callback queue grows without bound and every delivered frame is stale by the
+    time it is forwarded. Input frames only need the newest observation, so a
+    single slot is enough; operations (begin/calibrate/finish) are rare and must
+    stay in order, so they get a separate FIFO.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._operations = deque()
+        self._latest = None
+        self._stopped = False
+        self._coalesced = 0
+
+    @property
+    def coalesced(self):
+        with self._condition:
+            return self._coalesced
+
+    def put(self, value):
+        with self._condition:
+            if value.get("kind") == "operation":
+                self._operations.append(value)
+            else:
+                if self._latest is not None:
+                    self._coalesced += 1
+                self._latest = value
+            self._condition.notify()
+
+    def get(self):
+        with self._condition:
+            while (not self._stopped and not self._operations
+                   and self._latest is None):
+                self._condition.wait(0.5)
+            if self._stopped:
+                return None
+            if self._operations:
+                return self._operations.popleft()
+            value, self._latest = self._latest, None
+            return value
+
+    def stop(self):
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
 
 
 class InfoPoller(threading.Thread):
@@ -560,34 +611,58 @@ def main() -> None:
             "inputs": forwarder.inputs,
             "operations": forwarder.operations,
             "rejected": forwarder.rejected,
+            "coalesced": commands.coalesced,
             "last_result": last_result,
         }, ensure_ascii=False)
         state_publisher.publish(message)
 
     last_warn_at = 0.0
+    warn_lock = threading.Lock()
+    commands = LatestCommandBuffer()
+
+    def warn(reason):
+        nonlocal last_warn_at
+        now = time.monotonic()
+        with warn_lock:
+            if now - last_warn_at < WARN_THROTTLE_SECONDS:
+                return
+            # 只记录 ASCII 清洗的稳定码，远程输入无法注入日志。
+            node.get_logger().warning(f"teleop forward rejected: {reason}")
+            last_warn_at = now
 
     def on_command(message):
-        nonlocal last_warn_at
         raw = message.data
         if len(raw.encode("utf-8")) > MAX_WIRE_BYTES:
             forwarder.rejected += 1
             return
         try:
             value = json.loads(raw, object_pairs_hook=_reject_duplicate_key)
-            forwarder.sync_from_info(poller.latest())
-            result = forwarder.handle_message(value)
-        except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
+        except ValueError as exc:
             forwarder.rejected += 1
-            reason = _sanitize_reason(exc)
-            now = time.monotonic()
-            if now - last_warn_at >= WARN_THROTTLE_SECONDS:
-                # 只记录 ASCII 清洗的稳定码，远程输入无法注入日志
-                node.get_logger().warning(f"teleop forward rejected: {reason}")
-                last_warn_at = now
-            result = {"error": reason}
-        publish_bridge_state(result)
+            warn(_sanitize_reason(exc))
+            return
+        # 回调只做解析和入队，绝不在 DDS 回调里同步等 MCP。
+        commands.put(value)
+
+    def run_commands():
+        while True:
+            value = commands.get()
+            if value is None:
+                return
+            try:
+                forwarder.sync_from_info(poller.latest())
+                result = forwarder.handle_message(value)
+            except (ValueError, RuntimeError, OSError, urllib.error.URLError) as exc:
+                forwarder.rejected += 1
+                reason = _sanitize_reason(exc)
+                warn(reason)
+                result = {"error": reason}
+            publish_bridge_state(result)
 
     node.create_subscription(String, command_topic, on_command, qos)
+    command_worker = threading.Thread(
+        target=run_commands, name="q5-teleop-commands", daemon=True)
+    command_worker.start()
 
     def feedback_tick():
         card_info = poller.latest()
@@ -609,6 +684,8 @@ def main() -> None:
     try:
         rclpy.spin(node)
     finally:
+        commands.stop()
+        command_worker.join(timeout=2.0)
         poller.stop()
         node.destroy_node()
         rclpy.shutdown()
