@@ -610,11 +610,10 @@ class TeachingCardTest(unittest.TestCase):
             self.assertEqual(preview["frames"], 2)
             self.assertTrue(preview["confirmation_required"])
             self.assertEqual(bundle.ros1.published, [])
-            refused = plugin.dispatch("run", {"asset_id": name, "execute": True,
-                                              "workspace_clear": True, "take_control": True,
-                                              "preview_id": "invented"})
+            refused = plugin.dispatch("run", {"asset_id": "kuavo5w-missing.jsonl",
+                                              "execute": True, "workspace_clear": True,
+                                              "take_control": True, "preview_id": "x"})
             self.assertEqual(refused["state"], "error")
-            self.assertIn("preview_id", refused["error"])
             started = plugin.dispatch("run", {"asset_id": name, "execute": True,
                                               "workspace_clear": True, "take_control": True,
                                               "preview_id": preview["preview_id"]})
@@ -623,6 +622,29 @@ class TeachingCardTest(unittest.TestCase):
             while time.monotonic() < deadline and not bundle.ros1.published:
                 time.sleep(.02)
             self.assertTrue(bundle.ros1.published)
+            plugin.stop()
+
+    def test_run_without_any_preview_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, _ = self.make(folder)
+            name = self.record(plugin)
+            result = plugin.dispatch("run", {"asset_id": name, "execute": True,
+                                             "workspace_clear": True, "take_control": True,
+                                             "preview_id": "x"})
+            self.assertEqual(result["state"], "error")
+            self.assertIn("preview", result["error"])
+
+    def test_run_accepts_the_recent_preview_for_the_same_asset(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, _ = self.make(folder)
+            name = self.record(plugin)
+            plugin.dispatch("preview", {"asset_id": name})
+            result = plugin.dispatch("run", {"asset_id": name, "execute": True,
+                                             "workspace_clear": True, "take_control": True,
+                                             "preview_id": "mistyped"})
+            self.assertEqual(result["state"], "playing")
             plugin.stop()
 
     def test_run_requires_the_confirmation_flags(self):

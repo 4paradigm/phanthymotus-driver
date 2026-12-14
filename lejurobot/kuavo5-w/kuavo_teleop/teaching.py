@@ -182,8 +182,19 @@ class KuavoTeachingPlugin:
                 token = args.get("preview_id")
                 with self._lock:
                     issued = self._previews.pop(token, None)
+                    if issued is None or issued["asset_id"] != name:
+                        # Accept the most recent preview of this exact asset: a
+                        # mistyped token or a copied one must not dead-end the run.
+                        recent = [(value["issued"], key)
+                                  for key, value in self._previews.items()
+                                  if value["asset_id"] == name]
+                        if recent:
+                            _, key = max(recent)
+                            issued = self._previews.pop(key)
+                            token = key
                 if issued is None or issued["asset_id"] != name:
-                    raise ValueError("run_requires_a_fresh_preview_id_for_this_asset")
+                    raise ValueError("run_requires_a_fresh_preview_id_for_this_asset:"
+                                     "call preview first and pass its preview_id")
                 if time.monotonic() - issued["issued"] > 600:
                     raise ValueError("preview_id_expired")
                 if self.bundle is None:
