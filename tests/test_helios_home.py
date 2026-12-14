@@ -812,16 +812,16 @@ def test_reverse_align_hard_distance_bound(monkeypatch):
         def has_nav_dev(self):
             return True
 
-        def async_set_third_speed_ctrl(self):
+        async def async_set_third_speed_ctrl(self):
             return True
 
-        def async_close_third_speed_ctrl(self):
+        async def async_close_third_speed_ctrl(self):
             return True
 
         def Twist(self):
             return Twist()
 
-        def async_send_third_expected_speed(self, twist):
+        async def async_send_third_expected_speed(self, twist):
             self.commands.append(twist.linear.x)
             return True
 
@@ -1009,16 +1009,16 @@ def test_reverse_align_respects_near_expired_budget():
         def has_nav_dev(self):
             return True
 
-        def async_set_third_speed_ctrl(self):
+        async def async_set_third_speed_ctrl(self):
             return True
 
-        def async_close_third_speed_ctrl(self):
+        async def async_close_third_speed_ctrl(self):
             return True
 
         def Twist(self):
             return Twist()
 
-        def async_send_third_expected_speed(self, twist):
+        async def async_send_third_expected_speed(self, twist):
             self.commands.append(twist.linear.x)
             return True
 
@@ -1063,17 +1063,17 @@ def test_vslot_dock_slows_down_and_stops_on_arrival():
         def has_nav_dev(self):
             return True
 
-        def async_set_third_speed_ctrl(self):
+        async def async_set_third_speed_ctrl(self):
             return True
 
-        def async_close_third_speed_ctrl(self):
+        async def async_close_third_speed_ctrl(self):
             self.closed = True
             return True
 
         def Twist(self):
             return Twist()
 
-        def async_send_third_expected_speed(self, twist):
+        async def async_send_third_expected_speed(self, twist):
             if twist.linear.x == 0.0:
                 self.zeros += 1
             else:
@@ -1123,16 +1123,16 @@ def test_vslot_dock_never_exceeds_cap():
         def has_nav_dev(self):
             return True
 
-        def async_set_third_speed_ctrl(self):
+        async def async_set_third_speed_ctrl(self):
             return True
 
-        def async_close_third_speed_ctrl(self):
+        async def async_close_third_speed_ctrl(self):
             return True
 
         def Twist(self):
             return Twist()
 
-        def async_send_third_expected_speed(self, twist):
+        async def async_send_third_expected_speed(self, twist):
             self.commands.append(twist.linear.x)
             return True
 
@@ -1164,16 +1164,16 @@ def test_reverse_align_fails_when_zero_speed_unconfirmed():
         def has_nav_dev(self):
             return True
 
-        def async_set_third_speed_ctrl(self):
+        async def async_set_third_speed_ctrl(self):
             return True
 
-        def async_close_third_speed_ctrl(self):
+        async def async_close_third_speed_ctrl(self):
             return True  # release OK, but zero-speed will fail
 
         def Twist(self):
             return Twist()
 
-        def async_send_third_expected_speed(self, twist):
+        async def async_send_third_expected_speed(self, twist):
             if twist.linear.x == 0.0:
                 self.zero_calls += 1
             return {"err_code": 9, "err_message": "speed rejected"} if twist.linear.x == 0.0 else True

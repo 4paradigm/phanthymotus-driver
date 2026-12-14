@@ -428,7 +428,7 @@ class Worker:
         nav = self.nav
         if not getattr(nav, "has_nav_dev", lambda: True)():
             return {"state": "skipped", "reason": "nav device unavailable"}
-        bound = nav.async_set_third_speed_ctrl()
+        bound = await nav.async_set_third_speed_ctrl()
         result = _task_error(bound, "VMR speed-control bind")
         if result:
             return {"state": "skipped", "reason": result}
@@ -465,7 +465,7 @@ class Worker:
                 twist = nav.Twist()
                 twist.linear.x = -abs(reverse_speed)
                 twist.angular.z = omega
-                sent = nav.async_send_third_expected_speed(twist)
+                sent = await nav.async_send_third_expected_speed(twist)
                 if _task_error(sent, "VMR speed command"):
                     reason = "speed_command_rejected"
                     break
@@ -484,7 +484,7 @@ class Worker:
                 zero.linear.y = 0.0
                 zero.angular.z = 0.0
                 for _ in range(3):
-                    if not _task_error(nav.async_send_third_expected_speed(zero),
+                    if not _task_error(await nav.async_send_third_expected_speed(zero),
                                        "VMR zero-speed"):
                         stop_confirmed = True
                         break
@@ -492,7 +492,7 @@ class Worker:
             except Exception:
                 stop_confirmed = False
             try:
-                closed = nav.async_close_third_speed_ctrl()
+                closed = await nav.async_close_third_speed_ctrl()
                 release_confirmed = not _task_error(closed, "VMR release speed ctrl")
             except Exception:
                 release_confirmed = False
@@ -544,7 +544,8 @@ class Worker:
         nav = self.nav
         if nav is None or not getattr(nav, "has_nav_dev", lambda: True)():
             return {"state": "skipped", "reason": "nav device unavailable"}
-        bound = _task_error(nav.async_set_third_speed_ctrl(), "VMR speed-control bind")
+        bound = _task_error(await nav.async_set_third_speed_ctrl(),
+                            "VMR speed-control bind")
         if bound:
             return {"state": "skipped", "reason": bound}
 
@@ -585,7 +586,7 @@ class Worker:
                 twist.linear.x = -step
                 twist.linear.y = 0.0
                 twist.angular.z = 0.0  # straight reverse; V-block does the centring
-                if _task_error(nav.async_send_third_expected_speed(twist),
+                if _task_error(await nav.async_send_third_expected_speed(twist),
                                "VMR speed command"):
                     reason = "speed_command_rejected"
                     break
@@ -595,7 +596,7 @@ class Worker:
             try:
                 zero = nav.Twist()
                 for _ in range(3):
-                    if not _task_error(nav.async_send_third_expected_speed(zero),
+                    if not _task_error(await nav.async_send_third_expected_speed(zero),
                                        "VMR zero-speed"):
                         stop_confirmed = True
                         break
@@ -603,7 +604,7 @@ class Worker:
             except Exception:
                 stop_confirmed = False
             try:
-                closed = nav.async_close_third_speed_ctrl()
+                closed = await nav.async_close_third_speed_ctrl()
                 release_confirmed = not _task_error(closed, "VMR release speed ctrl")
             except Exception:
                 release_confirmed = False
