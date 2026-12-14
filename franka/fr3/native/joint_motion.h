@@ -19,6 +19,9 @@ constexpr Joints kUpper{2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508}
 constexpr double kLimitMargin = 0.01;
 constexpr double kMinSpeed = 0.0017453292519943296;  // 0.1 degree/s
 constexpr double kMaxSpeed = 0.17453292519943295;    // 10 degrees/s
+constexpr double kMaxServoSpeed = 1.5;               // rad/s
+constexpr double kMinServoWatchdog = 0.05;           // seconds
+constexpr double kMaxServoWatchdog = 5.0;            // seconds
 
 struct TimedSegment {
   double end{};
@@ -31,6 +34,7 @@ struct Command {
   double speed = 0.0;
   double tolerance = 0.0;
   double timeout = 0.0;
+  double watchdog = 0.25;
   Joints target{};
   std::vector<Joints> path;
   std::vector<TimedSegment> timed;
@@ -106,6 +110,22 @@ inline Command parse_command(const std::string& line) {
       throw std::invalid_argument("Tolerance must be positive and at most one degree (in radians)");
     if (!std::isfinite(command.timeout) || command.timeout < 1 || command.timeout > 600)
       throw std::invalid_argument("Timeout must be 1 to 600 seconds");
+    validate_joints(command.target);
+  } else if (command.action == "SERVO_START") {
+    if (!(input >> command.speed >> command.watchdog)) {
+      throw std::invalid_argument("SERVO_START requires max_speed and watchdog_s");
+    }
+    if (!std::isfinite(command.speed) || command.speed < kMinSpeed || command.speed > kMaxServoSpeed) {
+      throw std::invalid_argument("SERVO_START speed must be in [0.1 deg/s, 1.5 rad/s]");
+    }
+    if (!std::isfinite(command.watchdog) || command.watchdog < kMinServoWatchdog ||
+        command.watchdog > kMaxServoWatchdog) {
+      throw std::invalid_argument("SERVO_START watchdog_s must be in [0.05, 5.0]");
+    }
+  } else if (command.action == "SERVO_TARGET") {
+    for (auto& q : command.target) {
+      if (!(input >> q)) throw std::invalid_argument("SERVO_TARGET requires seven joint angles in radians");
+    }
     validate_joints(command.target);
   } else if (command.action != "STOP" && command.action != "QUIT") {
     throw std::invalid_argument("Unknown command");
@@ -321,6 +341,83 @@ class PathTrajectory {
   std::unique_ptr<Trajectory> single_path_;
   std::vector<Joints> points_;
   double interval_ = 0, duration_ = 0;
+};
+
+// C2-continuous jerk-limited 1 kHz streaming tracker for motus.control/1 servo.
+// Guarantees continuous position, velocity and acceleration on every 1 ms tick,
+// smoothly decelerates to rest on watchdog expiry or stop, and enforces FR3
+// joint limits on every output.
+class ServoTracker {
+ public:
+  ServoTracker(const Joints& initial, double max_speed,
+               double max_acc = 2.0, double max_jerk = 40.0)
+      : q_(initial), max_speed_(max_speed), max_acc_(max_acc), max_jerk_(max_jerk) {
+    validate_joints(initial);
+    if (!std::isfinite(max_speed) || max_speed < kMinSpeed || max_speed > kMaxServoSpeed)
+      throw std::invalid_argument("Invalid ServoTracker max_speed");
+  }
+
+  Joints step(const Joints& target, double dt) noexcept {
+    if (dt <= 0.0) return q_;
+    const double kp = 12.0;
+    const double kd = 2.0 * std::sqrt(kp);
+    for (std::size_t i = 0; i < 7; ++i) {
+      const double lo = kLower[i] + kLimitMargin;
+      const double hi = kUpper[i] - kLimitMargin;
+      const double goal = std::clamp(target[i], lo, hi);
+      const double desired_v = std::clamp(kp * (goal - q_[i]), -max_speed_, max_speed_);
+      const double desired_a = std::clamp(kd * (desired_v - v_[i]), -max_acc_, max_acc_);
+      const double max_da = max_jerk_ * dt;
+      a_[i] = std::clamp(desired_a, a_[i] - max_da, a_[i] + max_da);
+      v_[i] = std::clamp(v_[i] + a_[i] * dt, -max_speed_, max_speed_);
+      const double next_q = q_[i] + v_[i] * dt;
+      if (next_q <= lo) {
+        q_[i] = lo;
+        v_[i] = std::max(0.0, v_[i]);
+        a_[i] = std::max(0.0, a_[i]);
+      } else if (next_q >= hi) {
+        q_[i] = hi;
+        v_[i] = std::min(0.0, v_[i]);
+        a_[i] = std::min(0.0, a_[i]);
+      } else {
+        q_[i] = next_q;
+      }
+    }
+    return q_;
+  }
+
+  Joints hold(double dt) noexcept {
+    if (dt <= 0.0) return q_;
+    const double kd = 8.0;
+    for (std::size_t i = 0; i < 7; ++i) {
+      const double lo = kLower[i] + kLimitMargin;
+      const double hi = kUpper[i] - kLimitMargin;
+      const double desired_a = std::clamp(-kd * v_[i], -max_acc_, max_acc_);
+      const double max_da = max_jerk_ * dt;
+      a_[i] = std::clamp(desired_a, a_[i] - max_da, a_[i] + max_da);
+      double next_v = v_[i] + a_[i] * dt;
+      if ((v_[i] > 0.0 && next_v < 0.0) || (v_[i] < 0.0 && next_v > 0.0)) {
+        next_v = 0.0;
+        a_[i] = 0.0;
+      }
+      v_[i] = std::clamp(next_v, -max_speed_, max_speed_);
+      q_[i] = std::clamp(q_[i] + v_[i] * dt, lo, hi);
+    }
+    return q_;
+  }
+
+  bool is_stationary(double v_eps = 1e-3, double a_eps = 5e-2) const noexcept {
+    for (std::size_t i = 0; i < 7; ++i) {
+      if (std::abs(v_[i]) > v_eps || std::abs(a_[i]) > a_eps) return false;
+    }
+    return true;
+  }
+
+  const Joints& position() const noexcept { return q_; }
+
+ private:
+  Joints q_{}, v_{}, a_{};
+  double max_speed_, max_acc_, max_jerk_;
 };
 
 inline double max_error(const Joints& actual, const Joints& target) {

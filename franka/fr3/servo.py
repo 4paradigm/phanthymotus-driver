@@ -124,6 +124,7 @@ class FrankaServoPlugin:
         self._input_topic = ""
         self._robot_ip = ""
         self._session = None
+        self._servo_command_id: str | None = None
         self._owner = f"servo-{id(self)}"
         self._running = False
         self._paused = False
@@ -213,32 +214,36 @@ class FrankaServoPlugin:
                 return canonical_ip(cfg_ips[arm])
         raise ValueError("robot_ip or configured arm is required to start FR3 servo")
 
+    def _ensure_native_servo_locked(self):
+        session = self._session
+        if session is None:
+            raise RuntimeError("FR3 servo session is not active")
+        if self._servo_command_id is None:
+            self._servo_command_id = session.start_servo(
+                self._owner,
+                max_speed_rad_s=MAX_JOINT_VELOCITY_RAD_S,
+                watchdog_s=max(0.05, WATCHDOG_MS / 1000.0),
+            )
+        return session, self._servo_command_id
+
     def _apply(self, values, gripper=None):
         if self._apply_fn is not None:
             self._apply_fn(list(values), gripper)
             return
-        # TODO(fr3-servo): replace with native 1 kHz streaming SERVO command
-        # in franka/fr3/native/read_state.cpp so targets update smoothly without
-        # per-step trajectory restarts.
-        session = self._session
-        if session is None:
-            raise RuntimeError("FR3 servo session is not active")
-        session.move(
-            self._owner,
-            list(values),
-            speed_rad_s=MAX_JOINT_VELOCITY_RAD_S,
-            tolerance_rad=math.radians(0.5),
-            timeout_s=5.0,
-        )
+        with self._lock:
+            session, command_id = self._ensure_native_servo_locked()
+        session.send_servo_target(self._owner, command_id, list(values))
 
     def _slow_stop(self):
         if self._stop_fn is not None:
             self._stop_fn()
             return
-        session = self._session
-        if session is not None:
+        with self._lock:
+            session = self._session
+            command_id, self._servo_command_id = self._servo_command_id, None
+        if session is not None and command_id is not None:
             try:
-                session.stop_motion()
+                session.stop_motion(owner=self._owner, command_id=command_id)
             except Exception as exc:
                 log.warning("[fr3-servo] stop_motion failed: %s", exc)
 
@@ -406,11 +411,18 @@ class FrankaServoPlugin:
             spin_thread, self._spin_thread = self._spin_thread, None
             wd_thread, self._watchdog_thread = self._watchdog_thread, None
             session, self._session = self._session, None
+            servo_cmd, self._servo_command_id = self._servo_command_id, None
             robot_ip = self._robot_ip
             self._sink = None
             self._input_topic = ""
         if was_running:
-            self._slow_stop()
+            if self._stop_fn is not None:
+                self._stop_fn()
+            elif session is not None and servo_cmd is not None:
+                try:
+                    session.stop_motion(owner=self._owner, command_id=servo_cmd)
+                except Exception as exc:
+                    log.warning("[fr3-servo] stop_motion failed: %s", exc)
         for thread in (spin_thread, wd_thread):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=1.5)

@@ -123,6 +123,86 @@ class FrankaServoTests(unittest.TestCase):
         dockerfile = (driver_dir / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("servo.py", dockerfile)
 
+    def test_native_session_streaming_servo_lifecycle(self):
+        class FakeNativeSession:
+            def __init__(self):
+                self.started = []
+                self.targets = []
+                self.stopped = []
+                self._seq = 0
+
+            def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+                self._seq += 1
+                cmd_id = f"servo-cmd-{self._seq}"
+                self.started.append((owner, cmd_id, max_speed_rad_s, watchdog_s))
+                return cmd_id
+
+            def send_servo_target(self, owner, command_id, target_rad):
+                self.targets.append((owner, command_id, list(target_rad)))
+
+            def stop_motion(self, owner=None, command_id=None):
+                self.stopped.append((owner, command_id))
+                return {"status": "stopping"}
+
+        class FakeManager:
+            def __init__(self, sess):
+                self.sess = sess
+                self.acquired = []
+                self.released = []
+
+            def acquire(self, ip, owner):
+                self.acquired.append((ip, owner))
+                return self.sess
+
+            def release(self, ip, owner):
+                self.released.append((ip, owner))
+
+        fake_sess = FakeNativeSession()
+        fake_mgr = FakeManager(fake_sess)
+        clock = FakeClock()
+        plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=None,
+            manager=fake_mgr,
+            clock=clock,
+            wall_clock=clock,
+        )
+        # Allow unit test without ROS context by bypassing _subscribe directly.
+        plugin._subscribe = lambda _topic: None
+        plugin._ros2 = object()
+        self.addCleanup(plugin.stop)
+
+        started = plugin.dispatch(
+            "start",
+            {"_tool_name": "servo", "input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3"},
+        )
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(len(fake_mgr.acquired), 1)
+
+        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        self.assertEqual(plugin.ingest(make_command(clock, q1, seq=1)).verdict, Verdict.APPLIED)
+        clock.advance(33)
+        self.assertEqual(plugin.ingest(make_command(clock, q2, seq=2)).verdict, Verdict.APPLIED)
+        # Single SERVO_START reused across multiple streamed targets.
+        self.assertEqual(len(fake_sess.started), 1)
+        self.assertEqual(len(fake_sess.targets), 2)
+        self.assertEqual(fake_sess.targets[0][1], "servo-cmd-1")
+        self.assertEqual(fake_sess.targets[1][1], "servo-cmd-1")
+
+        # Pause stops active native servo; resume starts a fresh native servo session on next command.
+        plugin.dispatch("pause", {"_tool_name": "servo"})
+        self.assertEqual(len(fake_sess.stopped), 1)
+        plugin.dispatch("resume", {"_tool_name": "servo"})
+        clock.advance(33)
+        self.assertEqual(plugin.ingest(make_command(clock, q2, seq=3)).verdict, Verdict.APPLIED)
+        self.assertEqual(len(fake_sess.started), 2)
+        self.assertEqual(fake_sess.targets[2][1], "servo-cmd-2")
+
+        plugin.dispatch("stop", {"_tool_name": "servo"})
+        self.assertEqual(len(fake_mgr.released), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

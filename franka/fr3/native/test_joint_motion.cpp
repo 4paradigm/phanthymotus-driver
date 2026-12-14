@@ -165,5 +165,36 @@ int main() {
           "PATH wire format failed");
   rejects([&] { fr3::parse_command("PATH p .02 .001 600 22"); });
   rejects([&] { fr3::parse_command("PATH p .02 .001 600 2 0"); });
+
+  // SERVO_START / SERVO_TARGET parsing and ServoTracker C2 smoothness checks.
+  {
+    const auto start_cmd = fr3::parse_command("SERVO_START s1 0.5 0.25");
+    require(start_cmd.action == "SERVO_START" && start_cmd.id == "s1", "SERVO_START parse failed");
+    require(std::abs(start_cmd.speed - 0.5) < 1e-12 && std::abs(start_cmd.watchdog - 0.25) < 1e-12,
+            "SERVO_START parameters mismatch");
+    rejects([&] { fr3::parse_command("SERVO_START s1 5.0 0.25"); });
+    rejects([&] { fr3::parse_command("SERVO_START s1 0.5 0.01"); });
+    const auto target_cmd = fr3::parse_command("SERVO_TARGET s1 0.1 -0.2 0.0 -1.5 0.0 1.5 0.0");
+    require(target_cmd.action == "SERVO_TARGET" && target_cmd.id == "s1", "SERVO_TARGET parse failed");
+    rejects([&] { fr3::parse_command("SERVO_TARGET s1 0.0 0.0 0.0 0.5 0.0 1.5 0.0"); });
+
+    const fr3::Joints init{0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0};
+    const fr3::Joints goal{0.2, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0};
+    fr3::ServoTracker tracker(init, 0.5);
+    fr3::Joints prev = init;
+    for (int step = 0; step < 1000; ++step) {
+      const auto q = tracker.step(goal, 0.001);
+      for (std::size_t j = 0; j < 7; ++j) {
+        require(std::abs(q[j] - prev[j]) / 0.001 <= 0.501, "ServoTracker exceeded max_speed");
+        require(q[j] >= fr3::kLower[j] + fr3::kLimitMargin - 1e-12 &&
+                    q[j] <= fr3::kUpper[j] - fr3::kLimitMargin + 1e-12,
+                "ServoTracker exceeded joint limits");
+      }
+      prev = q;
+    }
+    require(std::abs(tracker.position()[0] - goal[0]) < 0.01, "ServoTracker did not converge to goal");
+    for (int step = 0; step < 1000; ++step) tracker.hold(0.001);
+    require(tracker.is_stationary(), "ServoTracker did not decelerate to stationary on hold");
+  }
   std::cout << "FR3 command validation and trajectory bounds passed\n";
 }

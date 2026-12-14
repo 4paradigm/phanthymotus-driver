@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <iomanip>
@@ -140,6 +141,41 @@ struct Sample {
   Clock::time_point captured{};
   std::array<double, 16> O_T_EE{};
   std::array<double, 16> F_T_EE{};
+  std::array<double, 6> O_F_ext{};
+  fr3::Joints tau_ext{};
+};
+
+// Lock-free seqlock slot for 1 kHz servo target updates from input_loop.
+class ServoSlot {
+ public:
+  void store(const fr3::Joints& target, Clock::time_point updated) noexcept {
+    const auto s = seq_.load(std::memory_order_relaxed);
+    seq_.store(s + 1, std::memory_order_release);
+    target_ = target;
+    updated_ = updated;
+    seq_.store(s + 2, std::memory_order_release);
+  }
+
+  bool load(fr3::Joints& target, Clock::time_point& updated) const noexcept {
+    for (int tries = 0; tries < 4; ++tries) {
+      const auto s1 = seq_.load(std::memory_order_acquire);
+      if (s1 & 1U) continue;
+      const auto t = target_;
+      const auto u = updated_;
+      const auto s2 = seq_.load(std::memory_order_acquire);
+      if (s1 == s2) {
+        target = t;
+        updated = u;
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  std::atomic<std::uint64_t> seq_{0};
+  fr3::Joints target_{};
+  Clock::time_point updated_{};
 };
 
 // Single SDK producer, single stdout consumer. A full queue drops telemetry;
@@ -199,7 +235,8 @@ class Session {
   void sample(const franka::RobotState& state) {
     const auto now = Clock::now();
     if (now < next_sample_) return;
-    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode), now, state.O_T_EE, state.F_T_EE});
+    samples_.push({state.q, state.q_d, state.dq, state.tau_J, static_cast<int>(state.robot_mode),
+                   now, state.O_T_EE, state.F_T_EE, state.O_F_ext_hat_K, state.tau_ext_hat_filtered});
     next_sample_ = now + std::chrono::microseconds(33333);
   }
 
@@ -234,13 +271,17 @@ class Session {
           write_array(std::cout, "O_T_EE", current.O_T_EE);
           std::cout << ',';
           write_array(std::cout, "F_T_EE", current.F_T_EE);
+          std::cout << ',';
+          write_array(std::cout, "O_F_ext_hat_K", current.O_F_ext);
+          std::cout << ',';
+          write_array(std::cout, "tau_ext_hat_filtered", current.tau_ext);
           const auto ns = [](Clock::time_point t) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
           };
           std::cout << ",\"captured_ns\":" << ns(current.captured)
                     << ",\"published_ns\":" << ns(Clock::now())
                     << ",\"robot_mode\":" << current.mode
-                    << ",\"capabilities\":[\"joint_position\"],";
+                    << ",\"capabilities\":[\"joint_position\",\"joint_servo\"],";
           write_realtime(std::cout, rt_);
           std::cout << "}\n";
         }
@@ -280,6 +321,16 @@ class Session {
         event("stop", incoming.id, "idle");
       } else {
         cancelled_ = true;
+      }
+      return;
+    }
+    if (incoming.action == "SERVO_TARGET") {
+      if (!busy_ || command_.action != "SERVO_START" || incoming.id != command_.id) {
+        event("servo", incoming.id, "rejected", "No active servo session matches this ID");
+        return;
+      }
+      if (!cancelled_ && !quitting_) {
+        servo_slot_.store(incoming.target, Clock::now());
       }
       return;
     }
@@ -368,6 +419,7 @@ class Session {
   }
 
   void execute(const fr3::Command& command) {
+    const bool is_servo = command.action == "SERVO_START";
     std::string failure;
     std::optional<double> error;
     try {
@@ -375,45 +427,84 @@ class Session {
         auto initial = robot_.readOnce();
         sample(initial);
         if (!stationary(initial)) throw std::runtime_error("Robot must be idle and stationary before motion");
-        // A start based on desired positions avoids the discontinuity caused by
-        // commanding a measured position that differs from the SDK's q_d.
-        std::optional<fr3::PathTrajectory> path;
-        std::optional<fr3::TimedTrajectory> timed;
-        if (command.timed.empty()) {
-          path.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
-                       franka::computeLowerLimitsJointVelocity);
+        if (is_servo) {
+          fr3::ServoTracker tracker(initial.q_d, command.speed);
+          servo_slot_.store(initial.q_d, Clock::now());
+          const auto watchdog = std::chrono::duration_cast<Clock::duration>(
+              std::chrono::duration<double>(command.watchdog));
+          fr3::Joints latest = initial.q_d;
+          Clock::time_point latest_time = Clock::now();
+          bool first = true;
+          event("motion", command.id, "running", "", &initial.q_d);
+          robot_.control([&](const franka::RobotState& state, franka::Duration period) {
+            sample(state);
+            if (abort_control_)
+              throw std::runtime_error("Control aborted because its command/stop channel failed");
+            if (first) {
+              first = false;
+              if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
+                throw std::runtime_error("Robot changed mode before control startup");
+              if (fr3::max_error(state.q_d, initial.q_d) > 0.001)
+                throw std::runtime_error("Robot position changed before control startup");
+              if (cancelled_ || quitting_ || interrupted)
+                return franka::MotionFinished(franka::JointPositions(state.q_d));
+            }
+            in_control_ = true;
+            const double dt = std::clamp(period.toSec(), 0.0, 0.01);
+            if (cancelled_ || quitting_ || interrupted) {
+              const auto held = tracker.hold(dt);
+              if (tracker.is_stationary())
+                return franka::MotionFinished(franka::JointPositions(held));
+              return franka::JointPositions(held);
+            }
+            servo_slot_.load(latest, latest_time);
+            const auto now = Clock::now();
+            const auto next = (now - latest_time > watchdog)
+                                  ? tracker.hold(dt)
+                                  : tracker.step(latest, dt);
+            return franka::JointPositions(next);
+          }, franka::ControllerMode::kJointImpedance, true);
         } else {
-          timed.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
-                        franka::computeLowerLimitsJointVelocity);
-        }
-        const double duration = timed ? timed->duration() : path->duration();
-        double elapsed = 0.0;
-        bool first = true;
-        event("motion", command.id, "running", "", &command.target);
-        robot_.control([&](const franka::RobotState& state, franka::Duration period) {
-          sample(state);
-          if (abort_control_)
-            throw std::runtime_error("Control aborted because its command/stop channel failed");
-          if (first) {
-            first = false;
-            // The robot may have changed between readOnce and control startup.
-            if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
-              throw std::runtime_error("Robot changed mode before control startup");
-            if (fr3::max_error(state.q_d, initial.q_d) > 0.001)
-              throw std::runtime_error("Robot position changed before control startup");
-            if (cancelled_ || quitting_ || interrupted)
-              return franka::MotionFinished(franka::JointPositions(state.q_d));
+          // A start based on desired positions avoids the discontinuity caused by
+          // commanding a measured position that differs from the SDK's q_d.
+          std::optional<fr3::PathTrajectory> path;
+          std::optional<fr3::TimedTrajectory> timed;
+          if (command.timed.empty()) {
+            path.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
+                         franka::computeLowerLimitsJointVelocity);
+          } else {
+            timed.emplace(initial.q_d, command, franka::computeUpperLimitsJointVelocity,
+                          franka::computeLowerLimitsJointVelocity);
           }
-          in_control_ = true;
-          elapsed += period.toSec();
-          if (elapsed > command.timeout) throw std::runtime_error("Motion execution timed out");
-          franka::JointPositions positions(timed ? timed->at(elapsed) : path->at(elapsed));
-          // Continue the smooth trajectory while the non-RT StopMove request
-          // performs the manufacturer's controlled stop. Do not jump to q_d.
-          if (elapsed >= duration + 0.25)
-            return franka::MotionFinished(positions);
-          return positions;
-        }, franka::ControllerMode::kJointImpedance, true);
+          const double duration = timed ? timed->duration() : path->duration();
+          double elapsed = 0.0;
+          bool first = true;
+          event("motion", command.id, "running", "", &command.target);
+          robot_.control([&](const franka::RobotState& state, franka::Duration period) {
+            sample(state);
+            if (abort_control_)
+              throw std::runtime_error("Control aborted because its command/stop channel failed");
+            if (first) {
+              first = false;
+              // The robot may have changed between readOnce and control startup.
+              if (!stationary(state) && state.robot_mode != franka::RobotMode::kMove)
+                throw std::runtime_error("Robot changed mode before control startup");
+              if (fr3::max_error(state.q_d, initial.q_d) > 0.001)
+                throw std::runtime_error("Robot position changed before control startup");
+              if (cancelled_ || quitting_ || interrupted)
+                return franka::MotionFinished(franka::JointPositions(state.q_d));
+            }
+            in_control_ = true;
+            elapsed += period.toSec();
+            if (elapsed > command.timeout) throw std::runtime_error("Motion execution timed out");
+            franka::JointPositions positions(timed ? timed->at(elapsed) : path->at(elapsed));
+            // Continue the smooth trajectory while the non-RT StopMove request
+            // performs the manufacturer's controlled stop. Do not jump to q_d.
+            if (elapsed >= duration + 0.25)
+              return franka::MotionFinished(positions);
+            return positions;
+          }, franka::ControllerMode::kJointImpedance, true);
+        }
       }
     } catch (const franka::ControlException& exception) {
       if (!cancelled_) failure = exception.what();
@@ -436,9 +527,9 @@ class Session {
       do {
         const auto state = robot_.readOnce();
         sample(state);
-        error = fr3::max_error(state.q, command.target);
+        if (!is_servo) error = fr3::max_error(state.q, command.target);
         settled = stationary(state);
-        if (settled && (cancelled_ || *error <= command.tolerance)) break;
+        if (settled && (is_servo || cancelled_ || *error <= command.tolerance)) break;
         if (static_cast<bool>(state.current_errors)) {
           std::ostringstream details;
           details << state.current_errors;
@@ -448,7 +539,7 @@ class Session {
         }
       } while (Clock::now() < deadline);
       if (!settled && failure.empty()) failure = "Robot did not confirm an idle, stationary state";
-      if (!cancelled_ && failure.empty() && (!error || *error > command.tolerance))
+      if (!is_servo && !cancelled_ && failure.empty() && (!error || *error > command.tolerance))
         failure = "Actual joint angles did not reach target tolerance";
     } catch (const std::exception& exception) { failure = exception.what(); }
     std::lock_guard<std::mutex> lock(command_mutex_);
@@ -472,6 +563,7 @@ class Session {
   franka::Robot& robot_;
   RealtimeStatus rt_;
   Samples samples_;
+  ServoSlot servo_slot_;
   Clock::time_point next_sample_{};
   std::atomic<bool> quitting_{false}, pending_{false}, cancelled_{false}, in_control_{false};
   std::atomic<bool> abort_control_{false};
