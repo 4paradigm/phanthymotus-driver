@@ -154,6 +154,26 @@ class PickPlaceTests(unittest.TestCase):
         self.plugin.stop()
         self.assertEqual(self.preview()["code"], "PLUGIN_STOPPED")
 
+    def test_mcp_stop_cancels_blocking_simulation_and_start_reopens(self):
+        backend = Blocking()
+        self.plugin.backend = backend
+        accepted = self.simulate()
+        worker = self.plugin.worker
+        self.assertTrue(backend.arrived.wait(1))
+        old_startup_id = self.plugin.startup_id
+        self.assertEqual(self.plugin.dispatch("stop", {}), {"state": "idle"})
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        status = self.plugin.dispatch("status", {})
+        self.assertEqual(status["task_id"], accepted["task_id"])
+        self.assertEqual(status["state"], "simulation_cancelled")
+        self.assertNotIn("transferring", backend.calls)
+        self.assertEqual(self.preview()["code"], "PLUGIN_STOPPED")
+        self.assertEqual(self.plugin.dispatch("start", {}), {"state": "ready"})
+        self.assertNotEqual(self.plugin.startup_id, old_startup_id)
+        self.assertEqual(self.plugin.dispatch("status", {})["state"], "idle")
+        self.assertTrue(self.preview()["ok"])
+
     def test_invalid_new_preview_invalidates_previous_plan(self):
         old = self.preview()
         self.data["observation"]["rectified"] = False

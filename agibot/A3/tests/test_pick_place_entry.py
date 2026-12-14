@@ -73,7 +73,7 @@ class OfflineEntryTests(unittest.TestCase):
     def test_stop_closes_without_hardware_unlock(self):
         self.call("prepare", sample_id="case1")
         self.call("step")
-        self.card.stop()
+        self.assertEqual(self.card.dispatch("stop", {}), {"state": "idle"})
         self.assertEqual(self.call("status")["state"], "simulation_cancelled")
         self.assertEqual(self.call("step")["code"], "PLUGIN_STOPPED")
         self.assertEqual(self.card.dispatch("execute", {})["code"], "HARDWARE_EXECUTION_UNAVAILABLE")

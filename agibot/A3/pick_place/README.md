@@ -66,3 +66,9 @@ config.yaml 新增 `plugins.vision_pick_and_drop.enabled: false`。只在后续�
 ## 推荐离线入口与现场准备
 
 统一入口见 [OFFLINE_ENTRY.md](OFFLINE_ENTRY.md)；现场待确认项见 [MASTER_CHECKLIST.md](MASTER_CHECKLIST.md)，原始数据交付见 [CAPTURE_TEMPLATE.md](CAPTURE_TEMPLATE.md)。旧simulate为兼容演示，新检查链统一走offline操作。
+
+## 容器依赖与卡片启停
+
+容器里的 Python 用 NumPy 计算离线 IK、碰撞和轨迹。A3 的 requirements.txt 声明了 NumPy 1.x 范围，避免强制升级到 NumPy 2。现有 pip 安装层会复用同一解释器能看到且满足范围的版本。宿主 Jazzy relay 里的 NumPy 不满足容器内的依赖。基础镜像缺少兼容版本时，构建会安装 NumPy，镜像体积随安装内容增加。
+
+MCP start 返回 ready，stop 取消当前离线会话并返回 idle。需检查取消结果时使用对应的 status。再次 start 会建立新的会话批次，旧计划需要重新准备。

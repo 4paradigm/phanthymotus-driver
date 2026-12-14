@@ -76,12 +76,21 @@ class PickPlacePlugin:
                     schema)
 
     def start(self):
-        pass
+        with self.lock:
+            if not self.closed:
+                return
+            self.closed = False
+            self.startup_id = uuid4().hex
+            self.plan = self.task = self.worker = self.offline_session = None
+            self.requests.clear()
+            self.cancel_event = threading.Event()
 
     def stop(self):
         with self.lock:
             self.closed = True
             self.cancel_event.set()
+            if self.task and self.task["state"] == "simulating":
+                self.task["control_state"] = "stopping"
             if self.offline_session:
                 self.offline_session.operate({"operation": "cancel"})
 
@@ -100,6 +109,12 @@ class PickPlacePlugin:
                     "reason": "No A3 motion adapter, validated IK/collision or physical stop strategy",
                     "hardware_execution_enabled": False}
         with self.lock:
+            if action == "start":
+                self.start()
+                return {"state": "ready"}
+            if action == "stop":
+                self.stop()
+                return {"state": "idle"}
             if action == "offline":
                 operation = args.get("operation")
                 if operation in ("prepare", "step"):
@@ -107,22 +122,23 @@ class PickPlacePlugin:
                         return {"ok": False, "code": "PLUGIN_STOPPED"}
                     if self.task and (self.task["state"] == "simulating" or self.task["control_state"] == "simulated_holding"):
                         return {"ok": False, "code": "BUSY"}
-                if self.offline_session is None:
-                    from .offline_session import OfflineSession
-                    self.offline_session = OfflineSession(self.config.get("sample_root"))
                 try:
+                    if self.offline_session is None:
+                        from .offline_session import OfflineSession
+                        self.offline_session = OfflineSession(self.config.get("sample_root"))
                     return self.offline_session.operate(args)
+                except ImportError as error:
+                    return {"ok": False, "code": "CHECK_BACKEND_UNAVAILABLE", "error": str(error)}
                 except (OSError, RuntimeError) as error:
                     return {"ok": False, "code": "OFFLINE_INPUT_UNAVAILABLE", "error": str(error)}
-            if action in ("inspect", "info", "start"):
-
+            if action in ("inspect", "info"):
                 return {"ok": True, "state": "stopped" if self.closed else "ready", "startup_id": self.startup_id,
                         "hardware_execution_enabled": False, "camera_subscription": False,
                         "mode": "offline_replay_only", "recommended_entry": "offline", "plan_ready": self.plan is not None,
                         "closed": self.closed}
             if action == "status":
                 return self._status()
-            if action in ("cancel", "stop"):
+            if action == "cancel":
                 self.cancel_event.set()
                 if self.task and self.task["state"] == "simulating":
                     self.task["control_state"] = "stopping"
@@ -185,7 +201,9 @@ class PickPlacePlugin:
                              "hardware_commands_sent": 0}
                 accepted = self._status()
                 self.requests[rid] = (fingerprint, self.task)
-                self.worker = threading.Thread(target=self._run, args=(deepcopy(self.plan),), daemon=True)
+                self.worker = threading.Thread(
+                    target=self._run, args=(deepcopy(self.plan), self.task, self.cancel_event), daemon=True,
+                )
                 self.worker.start()
                 return accepted
             if action == "reset_simulation":
@@ -210,27 +228,27 @@ class PickPlacePlugin:
                 return {"ok": True, **deepcopy(self.plan)}
             raise ValueError("unknown action")
 
-    def _run(self, plan):
+    def _run(self, plan, task, cancel_event):
         try:
             for phase in PHASES:
                 with self.lock:
-                    if self.cancel_event.is_set():
+                    if cancel_event.is_set():
                         break
-                    self.task["phase"] = phase
-                if not self.backend.step(phase, deepcopy(plan), self.cancel_event):
-                    if not self.cancel_event.is_set():
+                    task["phase"] = phase
+                if not self.backend.step(phase, deepcopy(plan), cancel_event):
+                    if not cancel_event.is_set():
                         raise RuntimeError("simulation backend declined stage")
                     break
                 with self.lock:
                     if phase == "closing":
-                        self.task["holding"] = True
+                        task["holding"] = True
                     if phase == "releasing":
-                        self.task["holding"] = False
-                    self.task["evidence"].append({"phase": phase, "source": "simulation_surrogate"})
+                        task["holding"] = False
+                    task["evidence"].append({"phase": phase, "source": "simulation_surrogate"})
             with self.lock:
-                self.task["state"] = "simulation_cancelled" if self.cancel_event.is_set() else "simulation_completed"
-                self.task["control_state"] = "simulated_holding" if self.task["holding"] else "released"
+                task["state"] = "simulation_cancelled" if cancel_event.is_set() else "simulation_completed"
+                task["control_state"] = "simulated_holding" if task["holding"] else "released"
         except Exception as error:
             with self.lock:
-                self.task.update(state="simulation_failed", error=str(error),
-                                 control_state="simulated_holding" if self.task["holding"] else "released")
+                task.update(state="simulation_failed", error=str(error),
+                                 control_state="simulated_holding" if task["holding"] else "released")
