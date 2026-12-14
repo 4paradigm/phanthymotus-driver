@@ -25,6 +25,10 @@ FROM ${ROS_BASE_IMAGE}
 ENV ROS_DOMAIN_ID=211
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV PYTHONUNBUFFERED=1
+# Keep rclpy and CycloneDDS from emitting ANSI color/native trace noise into
+# the driver logs; the bridge and teleop workers share this stdout.
+ENV RCUTILS_COLORIZED_OUTPUT=0
+ENV CYCLONEDDS_URI=file:///work/resource/cyclonedds-muzzle.xml
 
 # Runtime-only dependencies. Interface build dependencies stay in the stage
 # above and are absent from the final image.
@@ -107,6 +111,7 @@ COPY teaching.py /work/teaching.py
 COPY skill_workbench/ /work/skill_workbench/
 COPY config.yaml /work/config.yaml
 COPY resource/q5_model.urdf /work/resource/q5_model.urdf
+COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY resource/fastdds_udp_only.xml /work/resource/fastdds_udp_only.xml
 COPY resource/startup_beep.pcm /work/resource/startup_beep.pcm
 COPY deploy/ /deploy/

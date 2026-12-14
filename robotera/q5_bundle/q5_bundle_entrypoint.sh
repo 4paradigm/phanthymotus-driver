@@ -16,15 +16,18 @@ if [[ -f /opt/teleop_client/install/setup.bash ]]; then
 fi
 
 driver_uri="${Q5_CYCLONEDDS_URI:-${CYCLONEDDS_URI:-}}"
+muzzle_uri="file:///work/resource/cyclonedds-muzzle.xml"
 
 (
   export ROS_DOMAIN_ID="${Q5_ROS_DOMAIN_ID:-211}"
   export RMW_IMPLEMENTATION="rmw_cyclonedds_cpp"
   export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-0}"
+  # Always append the tracing muzzle to the vendor config; comma-separated
+  # file URIs are merged by CycloneDDS.
   if [[ -n "${driver_uri}" ]]; then
-    export CYCLONEDDS_URI="${driver_uri}"
+    export CYCLONEDDS_URI="${driver_uri},${muzzle_uri}"
   else
-    unset CYCLONEDDS_URI
+    export CYCLONEDDS_URI="${muzzle_uri}"
   fi
   exec python3 /work/main.py
 ) &

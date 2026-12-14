@@ -87,7 +87,12 @@ class Q5BasicSensorTests(unittest.TestCase):
         dockerfile = (package_dir / "Dockerfile").read_text(encoding="utf-8")
         service = (package_dir / "deploy" / "service.yml").read_text(encoding="utf-8")
 
+        entrypoint = (package_dir / "q5_bundle_entrypoint.sh").read_text(encoding="utf-8")
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
+        self.assertIn("RCUTILS_COLORIZED_OUTPUT=0", dockerfile)
+        self.assertIn("COPY resource/cyclonedds-muzzle.xml", dockerfile)
+        self.assertIn("file:///work/resource/cyclonedds-muzzle.xml", dockerfile)
+        self.assertIn("file:///work/resource/cyclonedds-muzzle.xml", entrypoint)
         self.assertIn("network_mode: host", service)
         self.assertIn("/home/nvidia/teleop_client/install:/opt/teleop_client/install:ro", service)
         self.assertIn("/home/nvidia/cyclonedds-orin.xml:/etc/cyclonedds/q5.xml:ro", service)

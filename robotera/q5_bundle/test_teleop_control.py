@@ -1008,34 +1008,22 @@ def t_play_declares_completion():
     assert "pending" in info["live_blocked_reason"]
 
 
-# 同一毫秒内生成两个校准 action_id 也必须唯一，避免新 pending 与旧 completion 错配
-def t_calibration_action_id_unique_same_ms():
-    original = teleop_control.time.time
-    teleop_control.time.time = lambda: 1_700_000_000.0
-    try:
-        ids = [Plugin._new_calib_action_id() for _ in range(2)]
-    finally:
-        teleop_control.time.time = original
-    assert len(set(ids)) == 2, ids
-
-
-# live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧
+# live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧。
+# calibrate 是 bridge 内部动作、不声明 x-completion，因此不返回 action_id，
+# 终态由 info.calibration_state 轮询。
 def t_live_calibrate_async():
     preparer = _FakePreparer()
     plugin = _live_async_plugin(preparer)
     r = plugin.calibrate(make_frame(1, 1_000_000_000))
     assert r.get("ok") and r.get("state") == "preparing", r
-    action_id = r.get("action_id")
-    assert action_id, "异步校准必须返回 action_id"
+    assert "action_id" not in r
     assert not plugin.info()["calibrated"]
     assert _join_calib_worker(plugin), "calibration worker deadlocked"
     assert _wait_calib_state(plugin, "ready")
     info = plugin.info()
     assert info["calibrated"] is True and info["calibration_state"] == "ready"
     assert preparer.calls == 1
-    # 终态经 ACP 回 completed，且回告使用同一 action_id
-    assert plugin._completions == [(action_id, "completed",
-                                    {"calibration_state": "ready", "error": None})]
+    assert not plugin._completions
     CLOCK[0] = 1_033_000_000
     r2 = plugin.submit_frame(make_frame(2, 1_033_000_000))
     assert r2.get("ok"), r2
@@ -1052,8 +1040,7 @@ def t_live_calibrate_failed():
     info = plugin.info()
     assert info["calibrated"] is False
     assert info["calibration_error"]
-    assert len(plugin._completions) == 1
-    assert plugin._completions[0][1] == "error"
+    assert not plugin._completions
 
 
 # 厂商准备阶段返回 PREPARE_CANCELLED：不得标 ready，也不得回 completed
@@ -1068,7 +1055,7 @@ def t_live_prepare_cancelled_not_ready():
     assert info["calibration_state"] == "failed"
     assert "calibration_cancelled" in (info["calibration_error"] or "")
     assert info["calibrated"] is False
-    assert plugin._completions and plugin._completions[0][1] == "cancelled"
+    assert not plugin._completions
 
 
 # preparing 中重复校准被去重，不另起 worker
@@ -1107,7 +1094,7 @@ def t_live_calib_cancelled_inside_lock():
     assert info["calibration_state"] == "failed"
     assert info["calibration_error"] == "calibration_cancelled"
     assert not info["calibrated"]
-    assert plugin._completions and plugin._completions[0][1] == "cancelled"
+    assert not plugin._completions
 
 
 # stop 取消进行中的校准：worker 未退出前只能报 stopping，不能谎报 idle
@@ -1414,7 +1401,6 @@ CASES = [
     ("info 暴露 descriptor", t_info_exposes_descriptor),
     ("tool 声明 teleop 端口", t_tool_exposes_teleop_ports),
     ("play 声明 x-completion", t_play_declares_completion),
-    ("校准 action_id 同毫秒唯一", t_calibration_action_id_unique_same_ms),
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),
     ("live 校准后台异步就绪", t_live_calibrate_async),

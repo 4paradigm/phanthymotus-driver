@@ -811,25 +811,12 @@ class Plugin:
             self._calib_error = error
             self._calibrated = (state == "ready")
 
-    def _notify_calib_completion(self, state, error, action_id):
-        """长校准动作终态经 ACP 回 Agent Core（无 action_id 的同步 shadow 不回）。"""
-        if not action_id:
-            return
-        if state == "ready":
-            status = "completed"
-        elif error and "calibration_cancelled" in error:
-            status = "cancelled"
-        else:
-            status = "error"
-        self._notify_completion(action_id, status,
-                    {"calibration_state": state, "error": error}, CARD)
-
     def _calib_is_current(self, generation, cancel_event):
         return (generation == self._calib_generation
                 and not cancel_event.is_set()
                 and self._started)
 
-    def _run_calibration(self, frame, generation, cancel_event, action_id):
+    def _run_calibration(self, frame, generation, cancel_event):
         """后台 worker：先跑厂商长动作准备，再基于新鲜反馈落基准。
 
         每次校准持有自己的 generation + cancel_event：stop/新 start 只取消
@@ -837,7 +824,8 @@ class Plugin:
         准备阶段不持有 _lock，避免十几秒的厂商序列卡住 info/tick/提交；
         基准标定与 sink rebase 在锁内完成。注意 _lock 不可重入，锁内
         不得再调用 _finish_calib（否则同一线程二次 acquire 自死锁）。
-        终态在 finally 收口：落状态后经 ACP 回 completion。
+        calibrate 不是公开动作，也不走 ACP completion；bridge 通过 info
+        轮询 calibration_state 获取终态。
         """
         state, error = "failed", "calibration_failed"
         try:
@@ -871,43 +859,33 @@ class Plugin:
             state, error = "failed", f"{type(exc).__name__}: {exc}"
         finally:
             self._finish_calib(state, error, generation)
-            self._notify_calib_completion(state, error, action_id)
-
-    @staticmethod
-    def _new_calib_action_id():
-        # 不能只用毫秒 wall clock：失败/取消后同一毫秒内重试会拿到相同 ID，
-        # Agent Core 会把新 pending 与旧 worker 的 completion 错配。uuid4
-        # 不依赖时钟，进程/重试/并发下都唯一。
-        return f"teleop_control_calibrate_{uuid.uuid4().hex}"
 
     def _begin_live_calibration(self, frame):
         with self._lock:
             if self._calib_state == "preparing":
                 return {"ok": True, "state": "preparing",
-                        "reason": "calibration_in_progress",
-                        "action_id": self._calib_action_id}
+                        "reason": "calibration_in_progress"}
             if self._calib_state == "stopping":
                 return _failure(
                     "CALIBRATION_STILL_STOPPING",
                     "上一次校准仍在停止厂商准备序列，请稍后再 calibrate")
             if self._calib_state == "ready":
                 return {"ok": True, "state": "calibrated"}
-            action_id = self._new_calib_action_id()
             self._calib_generation += 1
             generation = self._calib_generation
             cancel_event = threading.Event()
             self._calib_stop = cancel_event
-            self._calib_action_id = action_id
+            self._calib_action_id = None
             self._calib_state = "preparing"
             self._calib_error = None
             self._calibrated = False
             self._calib_thread = threading.Thread(
                 target=self._run_calibration,
-                args=(frame, generation, cancel_event, action_id),
+                args=(frame, generation, cancel_event),
                 daemon=True, name="q5-teleop-calib")
             self._calib_thread.start()
         return {"ok": True, "state": "preparing",
-                "reason": "calibration_queued", "action_id": action_id}
+                "reason": "calibration_queued"}
 
     def calibrate(self, frame):
         frame = self._check_frame(frame)
