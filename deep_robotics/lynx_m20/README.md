@@ -79,3 +79,18 @@ flat `data/json` samples at 1 Hz by default, `info` provides raw detail, and
 capacities in the stream use GiB, and thermal zones report °C. Missing values
 are null. `pwm_raw` is the read-only 0–255 value from the single verified
 `pwmfan` device. Fan RPM and remote AOS/NOS metrics are unavailable.
+
+## network_status
+
+`network_status` is enabled by default. Set `network_status.enabled: false`
+to omit it. It uses the same sampling lifecycle as `host_health`.
+`query` and `info` preserve all observed links, counters and IPv4 default
+routes. The flat Canvas stream shows the lowest-metric default route or an
+active fallback interface, decimal Mbps and traffic totals. The first sample
+and any invalid counter or link transition produce null rates. Set
+`probe_default_gateway: true` to allow the optional on-demand ICMP probe.
+Cellular registration, signal metrics and internet reachability are unknown.
+
+Network query reports each interface primary IPv4 address and kernel IPv6 addresses.
+The flat stream includes the selected interface addresses; unavailable lookups
+remain null. These are Driver-namespace addresses, not internet reachability.

@@ -35,3 +35,8 @@ topics:
 host_health:
   enabled: true
   frequency_hz: 1
+
+network_status:
+  enabled: true
+  frequency_hz: 1
+  probe_default_gateway: false

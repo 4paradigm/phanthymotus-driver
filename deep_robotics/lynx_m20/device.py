@@ -612,6 +612,10 @@ def build_plugins(config, namespace, ros2):
         if host_cfg["enabled"] is True:
             from host_health import build as build_host_health
             plugins.append(build_host_health(nodes, namespace, host_cfg))
+        network_cfg = {"enabled": True, **config.get("network_status", {})}
+        if network_cfg["enabled"] is True:
+            from network_status import build as build_network_status
+            plugins.append(build_network_status(nodes, namespace, network_cfg))
         if nodes.core_bridge is not None:
             nodes.core_bridge.start()
     except BaseException:

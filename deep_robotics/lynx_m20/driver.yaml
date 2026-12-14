@@ -39,3 +39,4 @@ cards:
   - { name: device,                type: actuator }
   - { name: battery,               type: sensor }
   - { name: host_health,           type: sensor }
+  - { name: network_status,        type: sensor }
