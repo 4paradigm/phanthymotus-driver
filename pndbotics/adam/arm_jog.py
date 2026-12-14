@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import math
 from pathlib import Path
 import secrets
 import threading
 import time
 
-from arm_jog_controller import JogActuator
+from arm_jog_controller import JogActuator, MotionPolicy
 from arm_jog_feedback import (
     DOF, FeedbackReadError, FeedbackSource, JointFeedback, LowStateFeedback,
     complete_positions, finite_number as _finite, uint32_advanced,
@@ -65,6 +65,35 @@ def configured_jog_mode(config):
         if enabled:
             raise ValueError(f"{CARD}: {mode} requires disabling motion plugins: {', '.join(enabled)}")
     return mode
+
+
+def _real_config_diagnostics(config):
+    """Report configuration completeness without loading or starting the adapter."""
+    sdk = config.get("official_sdk")
+    sdk = sdk if isinstance(sdk, dict) else {}
+    policy = sdk.get("motion_policy")
+    policy = policy if isinstance(policy, dict) else {}
+    required = [field.name for field in fields(MotionPolicy) if field.name != "command_speed_rad_s"]
+    missing_policy = [name for name in required if policy.get(name) is None or policy.get(name) == ""]
+    limits = policy.get("limits_rad")
+    incomplete_limits = []
+    if isinstance(limits, (list, tuple)) and len(limits) == DOF:
+        incomplete_limits = [
+            index for index, bounds in enumerate(limits)
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+            or any(bound is None or bound == "" for bound in bounds)
+        ]
+    elif "limits_rad" not in missing_policy:
+        missing_policy.append("limits_rad")
+
+    missing_sdk = [f"official_sdk.{name}" for name in ("official_config", "approval_file", "lease_s")
+                   if sdk.get(name) is None or sdk.get(name) == ""]
+    return {
+        "real_motion_enabled": config.get("enable_real_motion", False),
+        "motion_policy": "incomplete" if missing_policy or incomplete_limits else "complete",
+        "missing_parameters": missing_sdk + [f"motion_policy.{name}" for name in missing_policy],
+        "incomplete_joint_limits": incomplete_limits,
+    }
 
 
 def _approach(current, target, distance):
@@ -141,6 +170,7 @@ class ArmJogPlugin:
         self._real = None
         self._real_blocker = None
         if self._mode == REAL_CONTROL:
+            self._configured_readiness = _real_config_diagnostics(config)
             right = {name for name in arm_indices(joint_order) if name.endswith("_Right")}
             arm_controls = {key: value for key, value in arm_controls.items() if value[1] in right}
             if len(arm_controls) != len(right) or {value[1] for value in arm_controls.values()} != right:
@@ -450,12 +480,18 @@ class ArmJogPlugin:
         return status
 
     def _real_status(self, status):
+        readiness = {
+            **self._configured_readiness,
+            "sdk_adapter_initialized": self._real is not None,
+            "site_authorized": None,
+        }
         status.update(motion_available=self._real is not None, motion_blocker=self._real_blocker,
-                      control_state="BLOCKED", step_range_deg=None)
+                      control_state="BLOCKED", step_range_deg=None, motion_readiness=readiness)
         for joint in status["joints"].values():
             del joint["dry_run_limits_deg"]
         if self._real is None:
             return
+        readiness.update(motion_policy="validated", missing_parameters=[], incomplete_joint_limits=[])
         motion = self._real.motion
         status.update(
             control_state=motion.state, busy=motion.owner is not None,
@@ -472,6 +508,7 @@ class ArmJogPlugin:
         if isinstance(self._real.backend, OfficialArmJogBackend):
             backend = self._real.backend
             authorized = backend.authorized
+            readiness.update(site_authorized=authorized, sdk_publisher_initialized=backend.publisher_initialized)
             status.update(
                 motion_available=authorized,
                 motion_blocker=None if authorized else "site_authorization_pending",

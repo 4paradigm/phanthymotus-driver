@@ -111,6 +111,10 @@ class OfficialArmJogBackend:
     def authorized(self):
         return self._decision() == "authorized" and (self._owner is not None or not self._consumed)
 
+    @property
+    def publisher_initialized(self):
+        return self._publisher is not None
+
     def acquire(self, owner):
         sample = self._sample
         if (self._owner is not None or self._consumed or self._decision() != "authorized"

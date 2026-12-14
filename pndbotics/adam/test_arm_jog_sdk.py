@@ -97,17 +97,45 @@ class OfficialSDKJogTests(unittest.TestCase):
     def test_publisher_is_lazy_and_grant_requires_this_process_health_and_expiry(self):
         self.tick()
         self.assertFalse(self.info()["motion_available"])
+        self.assertEqual(self.info()["motion_readiness"], {
+            "real_motion_enabled": True, "sdk_adapter_initialized": True, "sdk_publisher_initialized": False,
+            "motion_policy": "validated", "missing_parameters": [], "incomplete_joint_limits": [],
+            "site_authorized": False,
+        })
         for changes in ({"instance": "other-process"}, {"checks": {}}, {"expires_unix": 0}):
             with self.subTest(changes=changes):
                 self.approve(**changes)
                 self.assertEqual(self.card.dispatch("prepare", {})["code"], "site_authorization_pending")
+        self.approve()
+        self.assertTrue(self.info()["motion_readiness"]["site_authorized"])
+        self.assertFalse(self.info()["motion_readiness"]["sdk_publisher_initialized"])
         self.assertIsNone(self.info()["joints"]["right_elbow"]["target_deg"])
         self.writer_factory.assert_not_called()
 
     def test_driver_cannot_open_publisher_when_flag_is_false(self):
         card = ArmJogPlugin({"mode": REAL_CONTROL, "enable_real_motion": False, "official_sdk": self.sdk_config},
                             *adam_joint_definitions(), lowstate_subscriber=self.reader)
+        self.assertEqual(card.dispatch("info", {})["motion_readiness"], {
+            "real_motion_enabled": False, "sdk_adapter_initialized": False, "motion_policy": "complete",
+            "missing_parameters": [], "incomplete_joint_limits": [], "site_authorized": None,
+        })
         self.assertEqual(card.dispatch("prepare", {})["code"], "motion_disabled")
+        self.writer_factory.assert_not_called()
+
+    def test_disabled_card_reports_unfilled_policy_without_initializing_sdk(self):
+        policy = dict(self.sdk_config["motion_policy"], max_step_rad=None)
+        policy["limits_rad"] = list(policy["limits_rad"])
+        policy["limits_rad"][27] = [None, None]
+        config = {"mode": REAL_CONTROL, "official_sdk": dict(self.sdk_config, lease_s=None, motion_policy=policy)}
+        with patch("arm_jog.OfficialArmJogBackend") as backend:
+            card = ArmJogPlugin(config, *adam_joint_definitions(), lowstate_subscriber=self.reader)
+            status = card.dispatch("info", {})
+            backend.assert_not_called()
+        readiness = status["motion_readiness"]
+        self.assertEqual(readiness["motion_policy"], "incomplete")
+        self.assertEqual(readiness["missing_parameters"], ["official_sdk.lease_s", "motion_policy.max_step_rad"])
+        self.assertEqual(readiness["incomplete_joint_limits"], [27])
+        self.assertFalse(status["motion_available"])
         self.writer_factory.assert_not_called()
 
     def test_unreviewed_sdk_file_fails_closed(self):
@@ -121,6 +149,7 @@ class OfficialSDKJogTests(unittest.TestCase):
         owner = self.prepare()
         self.writer_factory.assert_called_once_with()
         self.publisher.Init.assert_called_once_with()
+        self.assertTrue(self.info()["motion_readiness"]["sdk_publisher_initialized"])
         self.assertEqual(self.frames, [])
         self.assertTrue(self.info()["initial_hold_pending"])
         preempted = self.card.dispatch("jog", {"session_id": owner, "seq": 1,

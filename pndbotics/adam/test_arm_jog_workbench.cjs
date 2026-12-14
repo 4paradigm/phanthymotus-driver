@@ -64,6 +64,8 @@ test('real feedback displays dynamics and removes expired values without enablin
   const {get, calls, respond, poll} = fixture();
   await respond(feedback);
   assert.match(get('mode').textContent, /REAL READ-ONLY/);
+  assert.equal(get('motion-readiness').hidden, true);
+  assert.equal(get('jog-controls').hidden, true);
   assert.equal(get('actual').textContent, '25.00°');
   assert.equal(get('velocity').textContent, '0.500 rad/s');
   assert.equal(get('acceleration').textContent, '-0.200 rad/s²');
@@ -116,27 +118,49 @@ test('blocked real mode displays right arm feedback with no control requests', a
   get('side').value = 'left';
   await respond({...feedback, joints: {right_elbow: feedback.joints.left_elbow},
     mode: 'real_control', motion_available: false,
-    motion_blocker: 'vendor_adapter_unavailable', control_state: 'BLOCKED'});
+    motion_blocker: 'motion_disabled', control_state: 'BLOCKED',
+    motion_readiness: {
+      real_motion_enabled: false, sdk_adapter_initialized: false, motion_policy: 'incomplete',
+      site_authorized: null, missing_parameters: ['motion_policy.max_step_rad'],
+      incomplete_joint_limits: [24, 27],
+    }});
   assert.match(get('mode').textContent, /REAL CONTROL/);
-  assert.match(get('motion-blocker').textContent, /厂商执行器/);
+  assert.equal(get('motion-readiness').hidden, false);
+  assert.match(get('motion-blocker').textContent, /开关已关闭/);
+  assert.equal(get('real-motion-setting').textContent, '已关闭');
+  assert.equal(get('sdk-adapter').textContent, '未初始化');
+  assert.equal(get('policy-status').textContent, '未填写完整');
+  assert.equal(get('site-authorization').textContent, '尚不可核验');
+  assert.equal(get('live-feedback').textContent, 'LowState 新鲜');
+  assert.equal(get('authority').textContent, '未验证');
+  assert.match(get('missing-parameters').textContent, /max_step_rad.*#24、#27/);
   assert.equal(get('side-label').hidden, true);
   assert.equal(get('joint').value, 'right_elbow');
   assert.equal(get('actual').textContent, '25.00°');
   assert.equal(get('target').textContent, '—');
-  assert.equal(get('prepare').disabled, true);
+  for (const id of ['step-control', 'jog-controls', 'session-controls']) assert.equal(get(id).hidden, false);
+  for (const id of ['step', 'prepare', 'minus', 'plus', 'stop']) assert.equal(get(id).disabled, true);
   get('prepare').listeners.click();
   get('plus').listeners.click();
+  await get('stop').listeners.click();
   assert.deepEqual(calls.map(call => call.args.action), ['info']);
 });
 
 test('enabled real view uses the host session and displays measured arrival separately', async () => {
-  const {get, calls, respond} = fixture();
+  const {get, calls, respond, poll} = fixture();
   const idle = {...feedback, joints: {right_elbow: feedback.joints.left_elbow},
     mode: 'real_control', motion_available: true, state: 'running',
-    control_state: 'IDLE', step_range_deg: [0, 2], renew_after_ms: 200};
+    control_state: 'IDLE', step_range_deg: [0, 2], renew_after_ms: 200,
+    motion_readiness: {real_motion_enabled: true, sdk_adapter_initialized: true,
+      sdk_publisher_initialized: false, motion_policy: 'validated', site_authorized: true}};
   await respond(idle);
   assert.equal(get('step').value, '');
   assert.equal(get('prepare').disabled, false);
+  assert.equal(get('step').disabled, false);
+  assert.equal(get('stop').disabled, true);
+  assert.equal(get('site-authorization').textContent, '现场许可有效');
+  assert.match(get('sdk-adapter').textContent, /发布器尚未打开/);
+  assert.equal(get('missing-parameters').hidden, true);
   const prepare = get('prepare').listeners.click();
   const ready = {...idle, control_state: 'READY', busy: true, control_authority: 'session_active'};
   await respond({...ready, session_id: 'session'});
@@ -149,6 +173,14 @@ test('enabled real view uses the host session and displays measured arrival sepa
     joints: {right_elbow: {...feedback.joints.left_elbow, target_deg: 25.5}}});
   assert.equal(get('target').textContent, '25.50°');
   assert.match(get('arrival').textContent, /等待实测/);
+
+  const pending = poll();
+  await respond({...ready, motion_available: false, motion_blocker: 'site_authorization_pending',
+    motion_readiness: {...ready.motion_readiness, site_authorized: false}});
+  await pending;
+  assert.equal(get('site-authorization').textContent, '当前实例未获有效许可');
+  assert.equal(get('plus').disabled, true);
+  assert.equal(get('stop').disabled, false);
   const stop = get('stop').listeners.click();
   assert.equal(calls.at(-1).args.action, 'stop');
   await respond({...ready, control_state: 'STOPPING', control_authority: 'release_pending'});

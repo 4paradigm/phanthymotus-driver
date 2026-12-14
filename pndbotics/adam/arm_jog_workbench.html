@@ -17,7 +17,7 @@
   label { display: grid; gap: .3rem; }
   button, input, select { font: inherit; color: inherit; background: white; padding: .5rem .7rem; border: 1px solid #afbfce; border-radius: .35rem; }
   button { cursor: pointer; }
-  button:disabled { opacity: .5; cursor: default; }
+  button:disabled, input:disabled { opacity: .5; cursor: default; }
   button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #1958a6; outline-offset: 2px; }
   #prepare { background: #1557a3; border-color: #1557a3; color: white; }
   #stop { color: #a12323; border-color: #cf8e8e; }
@@ -34,18 +34,30 @@
     <div class="row">
       <label id="side-label">手臂<select id="side"><option value="left">左臂</option><option value="right">右臂</option></select></label>
       <label>关节<select id="joint"></select></label>
-      <label data-motion hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1" required></label>
+      <label id="step-control" data-motion hidden>步长（°）<input id="step" type="number" min="0.1" max="5" step="any" value="1" required disabled></label>
     </div>
-    <div class="row controls" data-motion hidden>
+    <div id="jog-controls" class="row controls" data-motion hidden>
       <button id="minus" type="button" disabled>− 负向点动</button>
       <button id="plus" type="button" disabled>+ 正向点动</button>
     </div>
     <p class="hint" data-dry-run hidden>每次操作仅点动所选关节。目标以最新模拟反馈为基准。</p>
   </section>
-  <section class="row" aria-label="控制会话" data-motion hidden>
+  <section id="session-controls" class="row" aria-label="控制会话" data-motion hidden>
     <button id="prepare" type="button" disabled>获取模拟控制权</button>
     <button id="stop" type="button" disabled>停止并退出</button>
     <button id="clear_fault" type="button" data-dry-run hidden disabled>清除模拟故障</button>
+  </section>
+  <section id="motion-readiness" aria-label="运动就绪状态" hidden>
+    <dl>
+      <dt>服务端真实运动开关</dt><dd id="real-motion-setting">—</dd>
+      <dt>SDK 适配器</dt><dd id="sdk-adapter">—</dd>
+      <dt>motion_policy 完整性</dt><dd id="policy-status">—</dd>
+      <dt>现场实例授权</dt><dd id="site-authorization">—</dd>
+      <dt>实时反馈</dt><dd id="live-feedback">—</dd>
+      <dt>控制权</dt><dd id="authority">—</dd>
+      <dt>当前阻塞</dt><dd id="motion-blocker" role="status">—</dd>
+      <dt id="missing-parameters-label" hidden>缺失或未填写的参数</dt><dd id="missing-parameters" hidden>—</dd>
+    </dl>
   </section>
   <section aria-label="关节反馈">
     <dl>
@@ -61,13 +73,11 @@
       <dt data-real-feedback hidden>实测加速度</dt><dd id="acceleration" data-real-feedback hidden>—</dd>
       <dt data-real-feedback hidden>估计力矩</dt><dd id="torque" data-real-feedback hidden>—</dd>
       <dt data-real-feedback hidden>反馈年龄</dt><dd id="feedback-age" data-real-feedback hidden>—</dd>
-      <dt id="authority-label" hidden>控制权</dt><dd id="authority" hidden>—</dd>
       <dt id="arrival-label" hidden>到位判定</dt><dd id="arrival" hidden>—</dd>
       <dt id="approval-label" hidden>现场授权编号</dt><dd id="approval" hidden>—</dd>
       <dt id="handoff-label" hidden>退出阶段</dt><dd id="handoff" hidden>—</dd>
     </dl>
     <p id="read-only-note" class="hint" hidden>设备故障状态未知，控制权未验证。</p>
-    <p id="motion-blocker" class="hint" role="status" hidden></p>
   </section>
   <section aria-label="离线运动后端诊断">
     <details>
@@ -121,8 +131,8 @@
     card_stopped: '画布已停止', measured_target_reached: '模拟反馈确认到位',
   };
   const realReasons = {
-    ...readOnlyReasons, motion_disabled: '服务端未授权真实运动',
-    vendor_adapter_unavailable: '等待经确认的厂商执行器适配',
+    ...readOnlyReasons, motion_disabled: '服务端真实运动开关已关闭',
+    vendor_adapter_unavailable: '厂商执行器未初始化，请检查 official_sdk 配置',
     site_authorization_pending: '等待现场负责人授权',
     initial_hold_pending: '等待初始姿态保持帧',
     interlocks_unverified: '控制联锁证据不可用', motion_not_authorized: '底层未授予运动权限',
@@ -154,6 +164,47 @@
     if (choices.some(([key]) => key === side.value + '_' + axis)) joint.value = side.value + '_' + axis;
   }
 
+  function renderReadiness(visible, motion) {
+    $('motion-readiness').hidden = !visible;
+    if (!visible) return;
+    const readiness = status.motion_readiness || {};
+    $('real-motion-setting').textContent = ({
+      true: '已开启', false: '已关闭',
+    })[readiness.real_motion_enabled ?? (status.motion_blocker === 'motion_disabled' ? false : null)] || '未知';
+    $('sdk-adapter').textContent = ({
+      true: readiness.sdk_publisher_initialized === false ? '已初始化 · 发布器尚未打开' : '已初始化',
+      false: '未初始化',
+    })[readiness.sdk_adapter_initialized] || '未知';
+    $('policy-status').textContent = ({
+      validated: '完整 · 初始化校验通过',
+      complete: '字段齐全 · 待初始化校验',
+      incomplete: '未填写完整',
+    })[readiness.motion_policy] || '未知';
+    $('site-authorization').textContent = !connected ? '未连接，状态未知' : ({
+      true: '现场许可有效', false: '当前实例未获有效许可',
+    })[readiness.site_authorized] || '尚不可核验';
+    $('live-feedback').textContent = !connected ? '未连接'
+      : status.feedback_fresh ? 'LowState 新鲜' : errorText(status.feedback_error) || '反馈不可用';
+    $('authority').textContent = !connected ? '未连接，状态未知' : ({
+      release_pending: status.approval_instance ? '等待现场确认释放' : '等待设备确认释放',
+      released: status.approval_instance ? '现场已确认释放' : '已确认释放',
+      session_active: '会话已接管',
+    })[status.control_authority] || '未验证';
+
+    const blocker = status.motion_blocker || status.fault_code || status.release_error
+      || (!connected ? '工作台未连接' : null)
+      || (!status.feedback_fresh ? status.feedback_error || '反馈不可用' : null)
+      || (status.state !== 'running' ? '控制卡片未运行' : null)
+      || (status.initial_hold_pending ? 'initial_hold_pending' : null)
+      || (status.busy && !token ? '已有控制会话或正在释放' : null);
+    $('motion-blocker').textContent = errorText(blocker) || (motion ? '—' : '等待运动许可');
+    const missing = [...(readiness.missing_parameters || [])];
+    const indices = readiness.incomplete_joint_limits || [];
+    if (indices.length) missing.push('motion_policy.limits_rad ' + indices.map(index => '#' + index).join('、'));
+    $('missing-parameters').textContent = missing.join('，');
+    $('missing-parameters-label').hidden = $('missing-parameters').hidden = !missing.length;
+  }
+
   function render() {
     const dryRun = status?.mode === 'dry_run';
     const readOnly = status?.mode === 'real_read_only';
@@ -165,7 +216,7 @@
     if (realControl) side.value = 'right';
     renderJoints();
     for (const element of dryControls) element.hidden = !dryRun;
-    for (const element of motionControls) element.hidden = !motion;
+    for (const element of motionControls) element.hidden = !(dryRun || realControl);
     for (const element of targets) element.hidden = !(dryRun || realControl);
     for (const element of realTelemetry) element.hidden = !native;
     $('title').textContent = realControl ? 'Adam Pro 右臂点动' : 'Adam Pro 双臂点动调试';
@@ -173,9 +224,8 @@
       : readOnly ? '真机只读 / REAL READ-ONLY'
         : realControl ? '真机右臂 / REAL CONTROL' : '正在确认反馈模式';
     $('read-only-note').hidden = !readOnly;
-    $('motion-blocker').hidden = !realControl || motion;
-    $('motion-blocker').textContent = '运动已锁定 · ' + (errorText(status?.motion_blocker) || '等待授权');
-    for (const id of ['authority-label', 'authority', 'arrival-label', 'arrival']) $(id).hidden = !realControl;
+    renderReadiness(realControl, motion);
+    for (const id of ['arrival-label', 'arrival']) $(id).hidden = !realControl;
     for (const id of ['approval-label', 'approval', 'handoff-label', 'handoff']) {
       $(id).hidden = !realControl || !status.approval_instance;
     }
@@ -184,15 +234,10 @@
       ramping: '右臂位置增益正在降低', damping: '阻尼发送中，等待现场停流许可',
       stream_closed: '发布器已关闭，等待现场确认交接', operator_confirmed: '现场负责人已确认交接',
     })[status?.handoff_state] || '—';
-    $('authority').textContent = ({
-      release_pending: status?.approval_instance ? '等待现场确认释放' : '等待设备确认释放',
-      released: status?.approval_instance ? '现场已确认释放' : '已确认释放',
-      session_active: status?.approval_instance ? '现场许可有效' : '会话已接管',
-    })[status?.control_authority] || '未验证';
     $('arrival').textContent = status?.measured_arrival ? '实测到位'
       : status?.command_generated ? '目标指令已生成，等待实测到位' : '—';
     prepare.textContent = realControl ? '接管右臂控制' : '获取模拟控制权';
-    if (motion && status.step_range_deg) [step.min, step.max] = status.step_range_deg;
+    if (dryRun || realControl) [step.min, step.max] = status.step_range_deg || ['', ''];
     const entry = status?.joints[joint.value];
     $('state').textContent = status?.initial_hold_pending ? 'READY · 等待初始保持帧' : status?.control_state || 'IDLE';
     $('actual-label').textContent = dryRun ? '实测角度（模拟）' : '实测角度';
@@ -220,8 +265,9 @@
     prepare.disabled = !motion || !connected || Boolean(writeId || stopping || status?.busy)
       || status?.control_state !== 'IDLE' || !status.feedback_fresh || status.state !== 'running';
     clearFault.disabled = !dryRun || !connected || Boolean(writeId || stopping) || status?.control_state !== 'FAULT';
-    stop.disabled = !motion || stopping || !token;
-    side.disabled = joint.disabled = step.disabled = status?.control_state === 'MOVING';
+    stop.disabled = !(dryRun || realControl) || stopping || !token;
+    side.disabled = joint.disabled = status?.control_state === 'MOVING';
+    step.disabled = !motion || !connected || joint.disabled;
     minus.disabled = plus.disabled = !motion || !connected || Boolean(writeId || stopping) || !token
       || status?.initial_hold_pending
       || !['READY', 'HOLDING'].includes(status?.control_state) || !status.feedback_fresh || !entry;
