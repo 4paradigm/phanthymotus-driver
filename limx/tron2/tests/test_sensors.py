@@ -885,6 +885,8 @@ class PackagingTests(unittest.TestCase):
                          and isinstance(c.func, ast.Attribute) and c.func.attr == 'send_json'):
                 kv = {k.value: v for k, v in zip(call.args[0].keys, call.args[0].values)}
                 if not isinstance(kv['title'], ast.Constant):
+                    self.assertIsInstance(kv['title'], ast.Name)
+                    self.assertEqual(kv['title'].id, 'title')
                     dynamic_sites[fn.name] = {
                         n.value for n in ast.walk(fn)
                         if isinstance(n, ast.Constant) and isinstance(n.value, str)

@@ -248,10 +248,10 @@ def select_camera_pair(
         if cap_ns <= 0:
             return False
         if cap_ns >= WALL_EPOCH_MIN_NS:
-            # Wall-clock epoch capture timestamp: strictly enforce freshness (never pass >60s old frames).
+            # Wall-clock epoch capture timestamp: strictly enforce freshness (50ms future tolerance, never >60s old).
             return (
-                -1_000_000_000 <= (recv_ns - cap_ns) <= max_age_ns
-                and -1_000_000_000 <= (now_ns - cap_ns) <= max_age_ns
+                -50_000_000 <= (recv_ns - cap_ns) <= max_age_ns
+                and -50_000_000 <= (now_ns - cap_ns) <= max_age_ns
             )
         # Non-wall-clock monotonic/hardware sensor clock domain: receive freshness is already bounded.
         return True

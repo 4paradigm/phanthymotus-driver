@@ -283,6 +283,13 @@ class BridgeClientTests(unittest.TestCase):
             select_camera_pair([d_old_cap], [r_old_cap], last_sent_depth_seq=11, last_sent_rgb_seq=22, now_ns=now_ns)
         )
 
+        # 6. B5 polish: 500ms future wall-clock capture timestamp MUST be rejected (>50ms future tolerance).
+        d_future_cap = (13, now_ns + 500_000_000, now_ns - 2_000_000, 640, 480, b'd_fut')
+        r_future_cap = (24, now_ns + 500_000_000, now_ns - 2_000_000, 640, 480, b'r_fut')
+        self.assertIsNone(
+            select_camera_pair([d_future_cap], [r_future_cap], last_sent_depth_seq=12, last_sent_rgb_seq=23, now_ns=now_ns)
+        )
+
     def test_concurrent_status_and_release_no_deadlock(self):
         """I5 regression: concurrent status() + acquire/release/disconnect never deadlocks on lock order."""
         srv = _FakeBridgeServer()
