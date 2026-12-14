@@ -72,7 +72,8 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(self.bundle.dispatch("navi", {}), self.call("info"))
         self.assertEqual([(p["topic"], p["format"]) for p in definition["topic_out"]],
                          [(PLAN_TOPIC, "control/velocity"), (VIEW_TOPIC, "image/jpeg")])
-        self.assertNotIn("x-completion", definition["inputSchema"])
+        self.assertEqual(definition["inputSchema"]["x-completion"],
+                         {"actions": ["navigate_to"], "timeout": 300})
         info = self.call("info")
         self.assertTrue(info["preview_only"])
         self.assertEqual(info["topic_out"], definition["topic_out"])
