@@ -18,7 +18,7 @@ PROTOCOL = "motus.teaching/1"
 
 
 class KuavoTeachingPlugin:
-    PREFIX = "teaching"
+    PREFIX = "kuavo5w_teaching"
 
     def __init__(self, plugin_cfg, namespace, ros2, *, bundle=None, factory=None):
         plugin_cfg = plugin_cfg or {}

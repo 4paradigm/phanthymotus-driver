@@ -1256,7 +1256,7 @@ class KuavoBundle:
             # _enabled is built from config alone, so add it back here.
             self._enabled.add('teleop_control')
         if getattr(self, '_teaching_loaded', False):
-            self._enabled.add('teaching')
+            self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
 

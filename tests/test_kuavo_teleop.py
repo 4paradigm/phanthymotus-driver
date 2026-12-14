@@ -867,7 +867,8 @@ class PluginTest(unittest.TestCase):
         exec(code, namespace)
         ros1 = types.SimpleNamespace(advertise=lambda *args: None)
         bundle = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
-        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["teleop_control", "teaching"])
+        self.assertEqual([t["name"] for t in bundle.get_all_tools()],
+                         ["teleop_control", "kuavo5w_teaching"])
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "info"})["state"], "idle")
         teleop = next(t for t in bundle.plugins if t.PREFIX == "teleop_control")
         self.assertFalse(teleop.session.running)
