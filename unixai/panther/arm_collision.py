@@ -18,6 +18,7 @@ CLEARANCE = 0.01
 # Resolve ambiguous contact geometrically; this is not a time limit.
 RESOLUTION = 0.00005
 MESH_ROOT = Path("/opt/vendor-ros-share")
+MESH_PACKAGES = {"mh3_description", "pmm_urdf"}
 
 
 def _vector(text):
@@ -41,8 +42,11 @@ def _stl(uri):
         relative = Path(unquote(parsed.path)).relative_to("/opt/ros/humble/share")
     else:
         raise ValueError(f"unsupported Panther collision mesh: {uri}")
+    if len(relative.parts) < 3 or relative.parts[0] not in MESH_PACKAGES or relative.parts[1] != "meshes":
+        raise ValueError(f"unsupported Panther collision mesh path: {uri}")
+    package_meshes = MESH_ROOT / relative.parts[0] / "meshes"
     path = (MESH_ROOT / relative).resolve()
-    path.relative_to(MESH_ROOT)
+    path.relative_to(package_meshes)
     data = path.read_bytes()
     if len(data) >= 84 and len(data) == 84 + 50 * struct.unpack_from("<I", data, 80)[0]:
         dtype = np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])

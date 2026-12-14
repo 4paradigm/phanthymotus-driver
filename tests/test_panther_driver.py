@@ -1130,7 +1130,7 @@ class PantherDriverTest(unittest.TestCase):
         self.assertIn("#200:", lines[2])
         self.assertTrue(all(len(line) < 300 for line in lines))
 
-    def test_container_dependency_contract_is_apt_only_and_explained(self):
+    def test_container_dependency_contract_documents_locked_fcl_exception(self):
         dockerfile = (DRIVER / "Dockerfile").read_text()
         readme = (DRIVER / "README.md").read_text()
         self.assertFalse((DRIVER / "requirements.txt").exists())
@@ -1138,8 +1138,14 @@ class PantherDriverTest(unittest.TestCase):
         self.assertRegex(dockerfile, r"(?m)^\s+systemd\s*\\$")
         self.assertIn("nav_msgs/msg/Odometry", readme)
         self.assertIn("systemctl`/`systemd-run` clients", readme)
-        self.assertIn("dependencies are installed only through apt", readme)
-        self.assertIn("second pip requirements layer", readme)
+        requirements = (DRIVER / "requirements-arm-collision.txt").read_text()
+        builder, runtime = dockerfile.split("FROM ${ROS_BASE_IMAGE}\n", 1)
+        self.assertIn("--no-deps --require-hashes", builder)
+        self.assertIn("-r requirements-arm-collision.txt", builder)
+        self.assertIn("COPY --from=interface-builder /panther-fcl /opt/panther-fcl", runtime)
+        self.assertNotIn("pip install", runtime)
+        self.assertRegex(requirements, r"(?m)^python-fcl==\d+(?:\.\d+)+")
+        self.assertIn("SHA-256", readme)
 
     def test_canvas_registration_identity_matches_known_good_release(self):
         config = (DRIVER / "config.yaml").read_text()
@@ -1251,4 +1257,3 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

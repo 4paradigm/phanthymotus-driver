@@ -6,12 +6,15 @@ ARG ROS_APT_MIRROR
 RUN . /etc/os-release && \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros2-archive-keyring.gpg] ${ROS_APT_MIRROR} ${UBUNTU_CODENAME} main" > /etc/apt/sources.list.d/ros2.list && \
     apt-get update && apt-get install -y --no-install-recommends \
-      python3-colcon-common-extensions cmake build-essential ros-humble-sensor-msgs && \
+      python3-colcon-common-extensions cmake build-essential ros-humble-sensor-msgs python3-pip && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /panther_ws
 COPY vendor/unix_msgs/ /panther_ws/src/unix_msgs/
 COPY vendor/audio_msgs/ /panther_ws/src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && colcon build --packages-select unix_msgs audio_msgs --merge-install
+COPY requirements-arm-collision.txt /panther_ws/
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
+      --target /panther-fcl -r requirements-arm-collision.txt
 
 FROM ${ROS_BASE_IMAGE}
 ARG ROS_APT_MIRROR
@@ -43,7 +46,10 @@ RUN . /etc/os-release && \
 # On x86_64 -> arm64 QEMU builds, libc-bin's post-install trigger has crashed
 # after the combined install; do not mask apt/dpkg failures.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3-numpy python3-opencv python3-scipy python3-venv && \
+      python3-numpy python3-opencv && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update && apt-get install -y --no-install-recommends python3-scipy && \
     rm -rf /var/lib/apt/lists/*
 
 # FFmpeg is only here for vision_capture.record_video (silent H.264 MP4);
@@ -70,16 +76,15 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py plugins.py contracts.py core_bridge.py camera.py stereo_camera.py audio.py controlled_spatial.py spatial_map.py spatial_inputs.py base_servo.py joint_display.py panther_media.py config.yaml driver.yaml /work/
 COPY arm_collision.py /work/
-RUN python3 -m venv --system-site-packages /opt/panther-fcl && \
-    /opt/panther-fcl/bin/pip install --no-cache-dir --only-binary=:all: --no-deps python-fcl==0.7.0.11 && \
-    /opt/panther-fcl/bin/python -c 'import fcl'
+COPY --from=interface-builder /panther-fcl /opt/panther-fcl
+RUN PYTHONPATH=/opt/panther-fcl python3 -c 'import fcl, scipy; fcl.Sphere(0.01)'
 COPY resource/panther.urdf /work/resource/panther.urdf
 COPY resource/cyclonedds-muzzle.xml /work/resource/cyclonedds-muzzle.xml
 COPY entrypoint.sh /work/entrypoint.sh
 COPY deploy/ /deploy/
 RUN chmod 0755 /work/entrypoint.sh
 
-ENV PYTHONPATH=/work:/opt/panther-fcl/lib/python3.10/site-packages
+ENV PYTHONPATH=/work:/opt/panther-fcl
 ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15792

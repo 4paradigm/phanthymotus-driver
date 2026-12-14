@@ -5,7 +5,8 @@ unixai-panther:
   pid: host
   privileged: true
   volumes:
-    - /opt/ros/humble/share/mh3_description:/opt/vendor-ros-share/mh3_description:ro
+    # Preserve vendor package names for both file:// and package:// mesh URIs.
+    - /opt/ros/humble/share:/opt/vendor-ros-share:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     # Panther's host ROS graph is intentionally confined to loopback. With

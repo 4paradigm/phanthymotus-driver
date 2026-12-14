@@ -1,9 +1,13 @@
 """Continuous sweep cases with known geometry and controller progress."""
 
 import math
+import struct
+from pathlib import Path
 
 import pytest
+import yaml
 
+from unixai.panther import arm_collision
 from unixai.panther.arm_collision import ArmCollision, _convex
 
 
@@ -61,3 +65,28 @@ def test_convex_geometry_contains_input_vertices():
     second = fcl.CollisionObject(fcl.Sphere(0.1), fcl.Transform(np.array([1.105, 0., 0.])))
     distance = fcl.distance(first, second, fcl.DistanceRequest(), fcl.DistanceResult())
     assert distance == pytest.approx(0.005, abs=1e-5)
+
+
+@pytest.mark.parametrize("uri,relative", [
+    ("package://pmm_urdf/meshes/arm.STL", "pmm_urdf/meshes/arm.STL"),
+    ("package://mh3_description/meshes/mh3_left_arm/arm.STL", "mh3_description/meshes/mh3_left_arm/arm.STL"),
+    ("file:///opt/ros/humble/share/mh3_description/meshes/mh3_left_arm/arm.STL",
+     "mh3_description/meshes/mh3_left_arm/arm.STL"),
+])
+def test_load_collision_mesh_from_service_mount(tmp_path, monkeypatch, uri, relative):
+    service = Path(__file__).resolve().parents[1] / "deploy/service.yml"
+    volumes = yaml.safe_load(service.read_text())["unixai-panther"]["volumes"]
+    destination = str(arm_collision.MESH_ROOT)
+    assert f"/opt/ros/humble/share:{destination}:ro" in volumes
+    monkeypatch.setattr(arm_collision, "MESH_ROOT", tmp_path)
+    mesh = tmp_path / relative
+    mesh.parent.mkdir(parents=True)
+    vertices = [(0., 0., 0.), (0.01, 0., 0.), (0., 0.01, 0.), (0., 0., 0.01)]
+    facets = [(0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 3, 2)]
+    mesh.write_bytes(bytes(80) + struct.pack("<I", len(facets)) + b"".join(
+        struct.pack("<12fH", 0., 0., 0., *(v for i in facet for v in vertices[i]), 0)
+        for facet in facets
+    ))
+    arm = _arm("la", 0).replace('<sphere radius="0.04"/>', f'<mesh filename="{uri}"/>')
+    detector = ArmCollision(f'<robot name="test"><link name="base_link"/>{arm}{_arm("ra", 1)}</robot>')
+    assert detector.collision({"joint_la0": 0., "joint_ra0": 0.}, {}) is None
