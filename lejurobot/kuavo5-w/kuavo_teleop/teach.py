@@ -22,6 +22,8 @@ HEAD_TOPIC = '/robot_head_motion_data'
 CHANNELS = ('arms', 'head', 'lower_body', 'base')
 MODES = (3,)
 MAX_FRAMES = 20000
+MAX_STEP_RAD = .005      # per frame at speed 1, i.e. 0.3 rad/s at 60 Hz
+MAX_TRACKING_RAD = 1.0   # measured vs commanded before playback aborts
 MAX_BYTES = 64 * 1024 * 1024
 HEAD_LIMITS_DEG = (30., 25.)
 
@@ -210,11 +212,13 @@ class Player:
         self._error = None
         self._published = 0
         self._file = None
+        self._tracking = 0.
 
     def status(self):
         with self._lock:
             return {'state': self._state, 'file': self._file, 'published': self._published,
-                    'error': self._error, 'playing': self._state == 'playing'}
+                    'error': self._error, 'playing': self._state == 'playing',
+                    'tracking_error_rad': round(self._tracking, 3)}
 
     def play(self, name, *, speed=1., start='measured'):
         with self._lock:
@@ -269,6 +273,7 @@ class Player:
         try:
             self.bundle.zero_head()
             self._acquire(frames[0])
+            previous, previous_t = frames[0], 0.
             origin = time.monotonic()
             for frame in frames:
                 if self._stop.is_set():
@@ -284,7 +289,22 @@ class Player:
                     time.sleep(min(remaining, .05))
                 if self._stop.is_set():
                     break
-                self._publish(frame)
+                # A recording can contain a step (an edit, a dropped frame). Slew
+                # it instead of replaying a jump the motors will complain about.
+                dt = max(frame['t_ns'] - previous_t, 0) / 1e9
+                limit = max(MAX_STEP_RAD, .3 * dt) * speed
+                commanded = [
+                    max(prev - limit, min(prev + limit, want))
+                    for prev, want in zip(previous['arms'], frame['arms'])
+                ]
+                measured = list(self.bundle.sensors.joint_positions()[0][4:18])
+                # Compare against what we are about to command: if the robot is
+                # already far from it, the replay is out of sync with reality.
+                self._tracking = max(abs(a - b) for a, b in zip(measured, commanded))
+                if self._tracking > MAX_TRACKING_RAD:
+                    raise RuntimeError(f'playback_tracking_error:err={self._tracking:.2f}rad')
+                self._publish({'arms': commanded, 'head': frame['head']})
+                previous, previous_t = {'arms': commanded, 'head': frame['head']}, frame['t_ns']
                 self._published += 1
             with self._lock:
                 self._state = 'idle'

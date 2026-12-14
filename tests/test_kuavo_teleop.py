@@ -10,6 +10,7 @@ import copy
 import importlib.util
 import json
 import math
+import pathlib
 from pathlib import Path
 import random
 import subprocess
@@ -475,6 +476,47 @@ class RecordingTest(unittest.TestCase):
             summary = rec.stop()
             self.assertFalse(summary["file"])
             self.assertTrue(summary["error"])
+
+    def test_playback_slews_a_recorded_step(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.0] * 14, [0.0, 0.0])
+            rec.append([0.9] * 14, [0.0, 0.0])
+            name = rec.stop()["file"]
+            bundle = FakeBundle([0.] * 20)
+            player = Player(bundle, folder)
+            player.play(name, speed=2.)
+            player._thread.join(5)
+            positions = [math.radians(e[2]["position"][0])
+                         for e in bundle.ros1.published if e[0] == "/kuavo_arm_traj"]
+            self.assertEqual(len(positions), 2)
+            self.assertLessEqual(abs(positions[1] - positions[0]), 0.02)
+
+    def test_playback_aborts_when_the_robot_does_not_follow(self):
+        import json
+        import tempfile
+        from kuavo_teleop.teach import SCHEMA, Player
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "kuavo5w-manual.jsonl"
+            head = {"type": "header", "schema": SCHEMA, "units": {"arms": "rad", "head": "rad"}}
+            with path.open("w") as stream:
+                stream.write(json.dumps(head) + "\n")
+                stream.write(json.dumps({"type": "frame", "t_ns": 0,
+                                         "arms": [0.0] * 14, "head": [0.0, 0.0]}) + "\n")
+                # 5 s later a 1.4 rad step: the slew allows 1.5 rad, but the robot
+                # never moved, so the tracking guard must abort.
+                stream.write(json.dumps({"type": "frame", "t_ns": 5_000_000_000,
+                                         "arms": [1.4] * 14, "head": [0.0, 0.0]}) + "\n")
+                stream.write(json.dumps({"type": "complete", "frames": 2}) + "\n")
+            bundle = FakeBundle([0.] * 20)
+            player = Player(bundle, folder)
+            player.play(path.name, speed=2.)
+            player._thread.join(10)
+            self.assertIn("playback_tracking_error", player.status()["error"] or "")
+            self.assertFalse(bundle.tracker.active)
 
     def test_latest_recording_prefers_the_newest_complete_file(self):
         import tempfile
