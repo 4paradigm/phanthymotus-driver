@@ -250,6 +250,11 @@ def test_schema_declares_pose2d_stream_and_single_motion_gate():
         {"thumb_roll_travel": True},
         {"speed_ratio": True},
         {"thumb_root_fist": True},
+        {"thumb_adaptive": "false"},
+        {"thumb_adaptive": 0},
+        {"thumb_from_landmarks": "false"},
+        {"thumb_from_landmarks": 1},
+        {"thumb_adaptive": None},
     ],
 )
 def test_invalid_configuration_is_refused(change):

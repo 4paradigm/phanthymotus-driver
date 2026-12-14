@@ -174,6 +174,9 @@ def clamp_step(current: list, target: list, max_step: int) -> list:
     return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
 
 
+def _bool_config(value, name):
+    if not isinstance(value, bool): raise ValueError(f"servo.{name} must be a boolean")
+    return value
 def _number(value, lo, hi, name, cast=float):
     if isinstance(value, bool):
         raise ValueError(f"hand_imitate.{name} must be a number, not a boolean")
@@ -209,8 +212,8 @@ class HandImitatePlugin:
         self.torque = self._setting(config.get("torque", 100), "torque")
         self.max_hz = _number(config.get("max_hz", 10), 1e-6, 20.0, "max_hz")
         self.max_step = _number(config.get("max_step", 8), 1, 255, "max_step", int)
-        self.thumb_adaptive = bool(config.get("thumb_adaptive", True))
-        self.thumb_from_landmarks = bool(config.get("thumb_from_landmarks", True))
+        self.thumb_adaptive = _bool_config(config.get("thumb_adaptive", True), "thumb_adaptive")
+        self.thumb_from_landmarks = _bool_config(config.get("thumb_from_landmarks", True), "thumb_from_landmarks")
         self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain")
         self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias")
         self.thumb_root_fist = config.get("thumb_root_fist", None)
