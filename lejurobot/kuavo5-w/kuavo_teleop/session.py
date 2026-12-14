@@ -356,14 +356,24 @@ class PreviewSession:
                 detail = (f"ik_unreachable:{side}:p={worst['position_error_m']:.3f}m,"
                           f"o={worst['orientation_error_rad']:.2f}rad,fallback={fell_back}")
                 self._ik_failures += 1
+                # Last resort: command the measured pose, so the arm simply holds
+                # where it is. No error, no regrip; following resumes as soon as
+                # the operator steers back into the workspace.
+                for side in SIDES:
+                    held_pose = self.model.forward(side, self._seed[side])[0]
+                    targets[side] = held_pose
+                    results[side] = self.model.solve(side, held_pose, self._seed[side])
                 if self.preview is not None:
-                    # Keep the last reachable target and stay connected. The arm
-                    # waits at the edge; the operator is never forced to regrip
-                    # and the headset shows no error.
-                    self.state, self.reason = "ready", "preview_only_no_motion"
                     self.preview["ik_unreachable"] = detail
-                    return
-                self._hold(detail)
+                else:
+                    self.preview = {"arms": results, "targets": targets,
+                                    "head": self.model.head(identity(), self._head_seed),
+                                    "mapping_epoch": self.mapping_epoch,
+                                    "source_sequence": self.last_sequence,
+                                    "received_monotonic_ns": frame["received_monotonic_ns"],
+                                    "orientation_fallback": fell_back,
+                                    "ik_unreachable": detail}
+                self.state, self.reason = "ready", "preview_only_no_motion"
                 return
             self._ik_failures = 0
             relative_head = multiply(quaternion_matrix(frame["head_reference"]["orientation_xyzw"]),
