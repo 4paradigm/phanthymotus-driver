@@ -2,8 +2,8 @@
 import unittest
 from unittest.mock import patch
 
-from primebot.q1_navi_preview.vendor.plugins.control_stream import negotiate
-from primebot.q1_navi_preview.vendor.plugins.navi import policy
+from primebot.q1_navi.vendor.plugins.control_stream import negotiate
+from primebot.q1_navi.vendor.plugins.navi import policy
 
 
 class NavigationSafetyPolicyTest(unittest.TestCase):

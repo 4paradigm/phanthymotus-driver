@@ -7,7 +7,7 @@
 - License: Apache-2.0; see [`LICENSE`](LICENSE).
 
 The local `navi/plugin.py` declares the canvas lifecycle parameters in its
-tool schema and lets `preview.py` override `COMMAND_SOURCE` so Q1 does not
+tool schema and lets `navi.py` override `COMMAND_SOURCE` so Q1 does not
 share a control-stream identity with ActuCore.
 
 ## Updating the snapshot
@@ -18,8 +18,8 @@ share a control-stream identity with ActuCore.
 3. Copy the reviewed upstream changes into those two directories and preserve the
    upstream license and notices.
 4. Keep Q1-specific topic adaptation and the `motus.control/1` output wrapper in
-   `primebot/q1_navi_preview/preview.py`; do not fold those changes into upstream
+   `primebot/q1_navi/navi.py`; do not fold those changes into upstream
    files without documenting the local patch.
 5. Update the pinned revision above and the source reference in
-   `primebot/q1_navi_preview/README.md`, then review the resulting diff and run the
-   navigation preview tests before publishing.
+   `primebot/q1_navi/README.md`, then review the resulting diff and run the
+   navigation tests before publishing.

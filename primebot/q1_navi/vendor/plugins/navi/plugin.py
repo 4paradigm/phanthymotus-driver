@@ -10,7 +10,7 @@ Built on the same skeleton as `plugins/vla/plugin.py`, including the several
 rules in it that were learned the hard way and apply verbatim here:
 
 * the downstream action space, when connected, arrives as `control_interface`
-  on `start`; with no downstream card the processor can still publish previews;
+  on `start`; with no downstream card the processor can still publish navigation output;
 * `negotiate.check` failing means **refuse to start**, not start and fail once
   per command — at 10 Hz the second outcome is a stopped robot with no reason
   given anywhere an operator looks;
@@ -325,9 +325,9 @@ class NaviPlugin:
                         "params": ["input_topic", "input_topics", "control_interface",
                                    "camera_info", "input_bindings", "odom_interfaces",
                                    "odom_interface"],
-                        "description": "Start navigation preview with canvas-provided wiring and descriptors.",
+                        "description": "Start navi with canvas-provided wiring and descriptors.",
                     },
-                    "stop": {"params": [], "description": "Stop navigation preview and release subscriptions."},
+                    "stop": {"params": [], "description": "Stop navi and release subscriptions."},
                     "list_visible_objects": {
                         "params": [],
                         "description": "列出**当前视野里**稳定看到的物体（最近若干帧"

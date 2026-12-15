@@ -1,6 +1,6 @@
-primebot-q1-navi-preview:
+primebot-q1-navi:
   image: __IMAGE__
-  container_name: embodied-primebot-q1-navi-preview
+  container_name: embodied-primebot-q1-navi
   network_mode: host
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

@@ -7,8 +7,8 @@ PLAN_TOPIC = "/primebot_q1/navi/plan"
 VIEW_TOPIC = "/primebot_q1/navi/view"
 
 
-class NavigationPreview(NaviPlugin):
-    COMMAND_SOURCE = "mcp__primebot_q1_navi_preview__navi"
+class Q1Navi(NaviPlugin):
+    COMMAND_SOURCE = "mcp__primebot_q1_navi__navi"
 
     def __init__(self, executor):
         super().__init__({"topic": PLAN_TOPIC, "view_topic": VIEW_TOPIC}, executor)
@@ -43,7 +43,7 @@ class NavigationPreview(NaviPlugin):
         return super()._role_of(topic)
 
     def _info(self):
-        return {**super()._info(), "preview_only": self._descriptor.get("dry_run") is not False,
+        return {**super()._info(), "downstream_dry_run": self._descriptor.get("dry_run") is not False,
                 "topic_out": self._navigation_outputs()}
 
     def _stop_navigation(self):

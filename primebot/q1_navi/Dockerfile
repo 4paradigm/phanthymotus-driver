@@ -56,9 +56,9 @@ RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && \
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py preview.py primebot/q1_navi_preview/
-COPY vendor/ primebot/q1_navi_preview/vendor/
+COPY main.py navi.py primebot/q1_navi/
+COPY vendor/ primebot/q1_navi/vendor/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15787
 ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -m primebot.q1_navi_preview.main"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -m primebot.q1_navi.main"]

@@ -14,13 +14,13 @@ import zlib
 import yaml
 
 from common.vendor_runtime import DriverBundle, start_registration
-from primebot.q1_navi_preview.main import register_preview
-from primebot.q1_navi_preview.preview import (
+from primebot.q1_navi.main import register_navi
+from primebot.q1_navi.navi import (
     PLAN_TOPIC,
     VIEW_TOPIC,
-    NavigationPreview,
+    Q1Navi,
 )
-from primebot.q1_navi_preview.vendor.plugins.navi import depth, plugin, view
+from primebot.q1_navi.vendor.plugins.navi import depth, plugin, view
 
 
 RGB_TOPIC = "/primebot_q1/camera_rgb"
@@ -40,10 +40,10 @@ def depth_message(stamp=100):
     return SimpleNamespace(data=zlib.compress(millimetres), header=header)
 
 
-class NavigationPreviewTest(unittest.TestCase):
+class Q1NaviTest(unittest.TestCase):
     def setUp(self):
         self.executor = Mock()
-        self.preview = NavigationPreview(self.executor)
+        self.navi = Q1Navi(self.executor)
         self.nodes = []
         self.node_factory = Mock(side_effect=self.make_node)
         ros_modules = patch.dict(sys.modules, {
@@ -55,7 +55,7 @@ class NavigationPreviewTest(unittest.TestCase):
         for patcher in (ros_modules, sensor_qos):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.bundle = DriverBundle([self.preview])
+        self.bundle = DriverBundle([self.navi])
         self.addCleanup(self.bundle.stop_all)
 
     def call(self, action, **args):
@@ -68,7 +68,7 @@ class NavigationPreviewTest(unittest.TestCase):
         self.nodes.append(node)
         return node
 
-    def start_preview(self):
+    def start_navi(self):
         return self.call("start", input_topics=[RGB_TOPIC, OBJECTS_TOPIC, DEPTH_TOPIC])
 
     def test_advertises_navigation_velocity_and_debug_streams(self):
@@ -86,10 +86,10 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertEqual(definition["inputSchema"]["x-completion"],
                          {"actions": ["navigate_to"], "timeout": 300})
         info = self.call("info")
-        self.assertTrue(info["preview_only"])
+        self.assertTrue(info["downstream_dry_run"])
         self.assertEqual(info["topic_out"], definition["topic_out"])
 
-    def test_info_requires_explicit_live_descriptor_to_leave_preview_mode(self):
+    def test_info_requires_explicit_live_descriptor_to_leave_dry_run_mode(self):
         cases = (
             ({}, True),
             ({"control_interface": "motus.control/1"}, True),
@@ -97,10 +97,10 @@ class NavigationPreviewTest(unittest.TestCase):
             ({"dry_run": 0}, True),
             ({"dry_run": False}, False),
         )
-        for descriptor, preview_only in cases:
+        for descriptor, downstream_dry_run in cases:
             with self.subTest(descriptor=descriptor):
-                self.preview._descriptor = descriptor
-                self.assertIs(self.call("info")["preview_only"], preview_only)
+                self.navi._descriptor = descriptor
+                self.assertIs(self.call("info")["downstream_dry_run"], downstream_dry_run)
 
     def test_lifecycle_schema_declares_canvas_start_parameters(self):
         definition, = self.bundle.get_all_tools()
@@ -139,7 +139,7 @@ class NavigationPreviewTest(unittest.TestCase):
         response.read.return_value = b"{}"
         with patch.dict("os.environ", core_tls_env(),
                         clear=True), patch("urllib.request.urlopen", return_value=response) as urlopen:
-            self.preview._post_acp("action", "completed", {})
+            self.navi._post_acp("action", "completed", {})
         context = urlopen.call_args.kwargs["context"]
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
@@ -151,11 +151,11 @@ class NavigationPreviewTest(unittest.TestCase):
                 patch("urllib.request.urlopen", side_effect=error) as urlopen, \
                 self.assertLogs(plugin.log, level="WARNING") as logs:
             for i in range(101):
-                self.preview._post_acp(str(i), "completed", {})
+                self.navi._post_acp(str(i), "completed", {})
             urlopen.side_effect = None
-            self.preview._post_acp("recovered", "completed", {})
+            self.navi._post_acp("recovered", "completed", {})
             urlopen.side_effect = error
-            self.preview._post_acp("failed-again", "completed", {})
+            self.navi._post_acp("failed-again", "completed", {})
 
         self.assertEqual([record.getMessage() for record in logs.records], [
             "navi ACP callback failure 1 (OSError)",
@@ -164,19 +164,19 @@ class NavigationPreviewTest(unittest.TestCase):
         ])
 
     def test_tick_failure_logging_is_sampled_and_info_keeps_latest_error(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        with patch.object(self.preview, "next_command") as next_command, \
-                patch.object(self.preview, "_publish_view"), \
+        self.assertEqual(self.start_navi()["state"], "running")
+        with patch.object(self.navi, "next_command") as next_command, \
+                patch.object(self.navi, "_publish_view"), \
                 self.assertLogs(plugin.log, level="WARNING") as logs:
             for i in range(101):
                 next_command.side_effect = ValueError(f"bad command {i}")
-                self.preview._tick()
+                self.navi._tick()
             self.assertEqual(self.call("info")["error"], "ValueError: bad command 100")
             next_command.side_effect = None
             next_command.return_value = None
-            self.preview._tick()
+            self.navi._tick()
             next_command.side_effect = ValueError("bad command after recovery")
-            self.preview._tick()
+            self.navi._tick()
 
         self.assertEqual([record.getMessage() for record in logs.records], [
             "navi tick failure 1 (ValueError)",
@@ -207,14 +207,14 @@ class NavigationPreviewTest(unittest.TestCase):
         return seen["context"]
 
     def test_registration_uses_verified_tls_by_default(self):
-        context = self.registration_context(register_preview)
+        context = self.registration_context(register_navi)
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
     def test_default_deploy_mounts_only_the_public_core_cert(self):
         service_file = Path(__file__).resolve().parents[1] / "deploy" / "service.yml"
         service = yaml.safe_load(service_file.read_text(encoding="utf-8"))[
-            "primebot-q1-navi-preview"
+            "primebot-q1-navi"
         ]
         env = service["environment"]
         self.assertEqual(env["AGENT_CORE_URL"], "${AGENT_CORE_URL:-https://phanthy-motus:15678}")
@@ -229,7 +229,7 @@ class NavigationPreviewTest(unittest.TestCase):
         }, service["volumes"])
 
     def test_registration_tls_insecure_mode_requires_explicit_opt_in(self):
-        context = self.registration_context(register_preview, AGENT_CORE_INSECURE_TLS="1")
+        context = self.registration_context(register_navi, AGENT_CORE_INSECURE_TLS="1")
         self.assertFalse(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_NONE)
 
@@ -242,11 +242,11 @@ class NavigationPreviewTest(unittest.TestCase):
 
     def test_planned_twist_uses_standard_control_schema(self):
         values = [0.1, 0, 0, 0, 0, -0.2]
-        plan = self.preview._command_message(values, 123.125, 123000)
+        plan = self.navi._command_message(values, 123.125, 123000)
         self.assertEqual(plan["schema"], "motus.control/1")
         self.assertEqual(plan["mode"], "twist")
         self.assertEqual(plan["dof"], 6)
-        self.assertEqual(plan["source"], "mcp__primebot_q1_navi_preview__navi")
+        self.assertEqual(plan["source"], "mcp__primebot_q1_navi__navi")
         self.assertEqual(plan["seq"], 1)
         self.assertEqual(plan["stamp_ms"], 123125)
         self.assertEqual(plan["obs_stamp_ms"], 123000)
@@ -254,20 +254,20 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertNotIn("planned_twist", plan)
 
     def test_stop_publishes_a_zero_standard_velocity_frame(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        publisher = self.preview._publisher
+        self.assertEqual(self.start_navi()["state"], "running")
+        publisher = self.navi._publisher
         self.assertEqual(self.call("stop")["state"], "idle")
         publisher.publish.assert_called_once()
         frame = json.loads(publisher.publish.call_args.args[0].data)
         self.assertEqual(frame["schema"], "motus.control/1")
         self.assertEqual(frame["mode"], "twist")
         self.assertEqual(frame["dof"], 6)
-        self.assertEqual(frame["source"], "mcp__primebot_q1_navi_preview__navi")
+        self.assertEqual(frame["source"], "mcp__primebot_q1_navi__navi")
         self.assertEqual(frame["values"], [0.] * 6)
 
     def test_tick_cannot_publish_after_final_stop_frame(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        publisher = self.preview._publisher
+        self.assertEqual(self.start_navi()["state"], "running")
+        publisher = self.navi._publisher
         zero_sent = threading.Event()
         tick_finished = threading.Event()
         values = [0.1, 0, 0, 0, 0, 0]
@@ -281,15 +281,15 @@ class NavigationPreviewTest(unittest.TestCase):
         def tick_during_stop():
             try:
                 self.assertTrue(zero_sent.wait(2))
-                self.preview._tick()
+                self.navi._tick()
             finally:
                 tick_finished.set()
 
         publisher.publish.side_effect = record_publish
-        with patch.object(self.preview, "next_command", return_value={"values": values}), \
-                patch.object(self.preview, "_publish_view"), \
+        with patch.object(self.navi, "next_command", return_value={"values": values}), \
+                patch.object(self.navi, "_publish_view"), \
                 ThreadPoolExecutor(max_workers=1) as pool:
-            self.preview._tick()
+            self.navi._tick()
             competing_tick = pool.submit(tick_during_stop)
             self.assertEqual(self.call("stop")["state"], "idle")
             competing_tick.result(timeout=2)
@@ -320,18 +320,18 @@ class NavigationPreviewTest(unittest.TestCase):
         self.assertNotIn("\n", warning)
 
     def test_navigation_completion_waits_until_marked_response_is_sent(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        response = self.preview._navigate_to({"target": "door"})
+        self.assertEqual(self.start_navi()["state"], "running")
+        response = self.navi._navigate_to({"target": "door"})
         action_id = response["action_id"]
         self.assertIsInstance(action_id, plugin.NavigationAction)
         terminal = SimpleNamespace(status=plugin.policy_mod.ARRIVED,
                                    reason="已到达", distance_m=0.1)
-        self.preview._last_decision = terminal
+        self.navi._last_decision = terminal
 
-        with patch.object(self.preview, "_post_acp_async") as post:
-            self.preview._maybe_complete()
+        with patch.object(self.navi, "_post_acp_async") as post:
+            self.navi._maybe_complete()
             post.assert_not_called()
-            self.assertIn(str(action_id), self.preview._acp_pending)
+            self.assertIn(str(action_id), self.navi._acp_pending)
 
             self.bundle.action_response_sent(action_id)
 
@@ -343,47 +343,47 @@ class NavigationPreviewTest(unittest.TestCase):
     def test_card_stop_cancels_navigation_once_with_or_without_ack(self):
         for acknowledged in (True, False):
             with self.subTest(acknowledged=acknowledged):
-                self.assertEqual(self.start_preview()["state"], "running")
+                self.assertEqual(self.start_navi()["state"], "running")
                 action_id = self.call("navigate_to", target="door")["action_id"]
-                with patch.object(self.preview, "_post_acp_async") as post:
+                with patch.object(self.navi, "_post_acp_async") as post:
                     if acknowledged:
                         self.bundle.action_response_sent(action_id)
                     self.assertEqual(self.call("stop")["state"], "idle")
-                    self.assertFalse(self.preview._acp_action_id)
-                    self.assertFalse(self.preview._state.target)
+                    self.assertFalse(self.navi._acp_action_id)
+                    self.assertFalse(self.navi._state.target)
                     if not acknowledged:
                         post.assert_not_called()
                         self.bundle.action_response_sent(action_id)
                     self.assertEqual(self.call("stop")["state"], "idle")
-                    self.preview._maybe_complete()
+                    self.navi._maybe_complete()
 
                 post.assert_called_once_with(str(action_id), "failed", {
                     "status": "cancelled", "reason": "Navigation card stopped", "target": "door",
                 })
-                self.assertNotIn(str(action_id), self.preview._acp_pending)
-                self.assertNotIn(str(action_id), self.preview._acp_response_sent)
+                self.assertNotIn(str(action_id), self.navi._acp_pending)
+                self.assertNotIn(str(action_id), self.navi._acp_response_sent)
 
     def test_velocity_frame_is_not_emitted_without_capture_timestamps(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        self.preview._on_string("objects", SimpleNamespace(data='{"objects": []}'))
-        self.preview._on_depth_map(depth_message())
+        self.assertEqual(self.start_navi()["state"], "running")
+        self.navi._on_string("objects", SimpleNamespace(data='{"objects": []}'))
+        self.navi._on_depth_map(depth_message())
         decision = SimpleNamespace(publishes=True, values=[0.1, 0, 0, 0, 0, 0])
         with patch.object(plugin.policy_mod, "step", return_value=decision):
-            self.assertIsNone(self.preview.next_command())
+            self.assertIsNone(self.navi.next_command())
 
     def test_delayed_capture_does_not_emit_a_fresh_velocity_frame(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        self.preview._on_string("objects", SimpleNamespace(
+        self.assertEqual(self.start_navi()["state"], "running")
+        self.navi._on_string("objects", SimpleNamespace(
             data='{"objects": [], "timestamp": 1}'))
-        self.preview._on_depth_map(depth_message(stamp=1))
+        self.navi._on_depth_map(depth_message(stamp=1))
         decision = SimpleNamespace(publishes=True, values=[0.1, 0, 0, 0, 0, 0])
         with patch.object(plugin.policy_mod, "step", return_value=decision):
-            self.assertIsNone(self.preview.next_command())
+            self.assertIsNone(self.navi.next_command())
 
     def test_pause_resume_warns_before_first_nonzero_command(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        self.preview._state.target = "door"
-        publisher = self.preview._publisher
+        self.assertEqual(self.start_navi()["state"], "running")
+        self.navi._state.target = "door"
+        publisher = self.navi._publisher
 
         paused = self.call("pause")
         self.assertEqual(paused["state"], "paused")
@@ -395,26 +395,26 @@ class NavigationPreviewTest(unittest.TestCase):
             ("publish", json.loads(message.data)))
 
         def announce(*args):
-            self.assertTrue(self.preview._paused)
+            self.assertTrue(self.navi._paused)
             events.append(("warning", args))
 
         planned = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
                    "values": [0.2, 0., 0., 0., 0., 0.]}
         with patch.object(plugin.log, "warning", side_effect=announce), \
-                patch.object(self.preview, "next_command", return_value=planned), \
-                patch.object(self.preview, "_publish_view"):
+                patch.object(self.navi, "next_command", return_value=planned), \
+                patch.object(self.navi, "_publish_view"):
             resumed = self.call("resume")
             self.assertEqual(resumed["state"], "running")
             self.assertIn("可能立即恢复移动", resumed["warning"])
-            self.assertFalse(self.preview._paused)
-            self.preview._tick()
+            self.assertFalse(self.navi._paused)
+            self.navi._tick()
 
         self.assertEqual([event[0] for event in events], ["warning", "publish"])
         self.assertNotEqual(events[-1][1]["values"], [0.] * 6)
 
     def test_stop_navigation_publishes_an_immediate_zero_velocity_frame(self):
-        self.assertEqual(self.start_preview()["state"], "running")
-        publisher = self.preview._publisher
+        self.assertEqual(self.start_navi()["state"], "running")
+        publisher = self.navi._publisher
 
         result = self.call("stop_navigation")
 
@@ -430,16 +430,16 @@ class NavigationPreviewTest(unittest.TestCase):
         self.bundle.start_all()
         self.assertEqual(self.call("stop")["state"], "idle")
         rgb = "/primebot_q1/camera_rgb"
-        self.assertEqual(self.preview._role_of(rgb), "image")
-        self.assertEqual(self.preview._role_of(rgb + "/objects"), "objects")
-        self.assertEqual(self.preview._role_of(rgb + "/visual_depth"), "depth_map")
+        self.assertEqual(self.navi._role_of(rgb), "image")
+        self.assertEqual(self.navi._role_of(rgb + "/objects"), "objects")
+        self.assertEqual(self.navi._role_of(rgb + "/visual_depth"), "depth_map")
 
     def test_stop_joins_view_worker_and_releases_ros_resources_before_restart(self):
-        self.assertEqual(self.start_preview()["state"], "running")
+        self.assertEqual(self.start_navi()["state"], "running")
         node = self.nodes[0]
-        worker = self.preview._view_thread
-        view_publisher = self.preview._view_publisher
-        stop_event = self.preview._view_stop
+        worker = self.navi._view_thread
+        view_publisher = self.navi._view_publisher
+        stop_event = self.navi._view_stop
         entered_render = threading.Event()
         release_render = threading.Event()
         self.assertTrue(worker.is_alive())
@@ -452,7 +452,7 @@ class NavigationPreviewTest(unittest.TestCase):
 
         resources_at_destroy = []
         node.destroy_node.side_effect = lambda: resources_at_destroy.append(
-            (worker.is_alive(), self.preview._view_publisher)
+            (worker.is_alive(), self.navi._view_publisher)
         )
         with (
             patch.object(view, "render", side_effect=render),
@@ -460,13 +460,13 @@ class NavigationPreviewTest(unittest.TestCase):
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
             try:
-                self.preview._tick()
+                self.navi._tick()
                 self.assertTrue(entered_render.wait(2))
                 stopped = pool.submit(self.call, "stop")
                 self.assertTrue(stop_event.wait(2))
                 self.assertFalse(stopped.done())
                 node.destroy_node.assert_not_called()
-                self.assertEqual(self.start_preview()["state"], "error")
+                self.assertEqual(self.start_navi()["state"], "error")
                 self.node_factory.assert_called_once()
             finally:
                 release_render.set()
@@ -474,35 +474,35 @@ class NavigationPreviewTest(unittest.TestCase):
             self.assertEqual(self.call("info")["state"], "idle")
 
         self.assertFalse(worker.is_alive())
-        self.assertIsNone(self.preview._view_thread)
-        self.assertIsNone(self.preview._view_queue)
-        self.assertIsNone(self.preview._view_publisher)
+        self.assertIsNone(self.navi._view_thread)
+        self.assertIsNone(self.navi._view_queue)
+        self.assertIsNone(self.navi._view_publisher)
         view_publisher.publish.assert_not_called()
         node.destroy_timer.assert_called_once_with(node.create_timer.return_value)
         self.executor.remove_node.assert_called_once_with(node)
         node.destroy_node.assert_called_once()
         self.assertEqual(resources_at_destroy, [(False, None)])
 
-        self.assertEqual(self.start_preview()["state"], "running")
-        restarted = self.preview._view_thread
+        self.assertEqual(self.start_navi()["state"], "running")
+        restarted = self.navi._view_thread
         self.assertIsNot(restarted, worker)
         self.assertTrue(restarted.is_alive())
-        new_publisher = self.preview._view_publisher
+        new_publisher = self.navi._view_publisher
         self.assertIsNot(new_publisher, view_publisher)
         frame_published = threading.Event()
         new_publisher.publish.side_effect = lambda _message: frame_published.set()
         with patch.object(view, "render"), patch.object(view, "encode", return_value=b"jpeg"):
-            self.preview._tick()
+            self.navi._tick()
             self.assertTrue(frame_published.wait(2))
         self.bundle.stop_all()
         self.assertFalse(restarted.is_alive())
-        self.assertIsNone(self.preview._view_publisher)
+        self.assertIsNone(self.navi._view_publisher)
         self.nodes[1].destroy_node.assert_called_once()
 
     def test_stop_cancels_start_and_leaves_cleanup_to_the_start_call(self):
         entered_bind = threading.Event()
         release_bind = threading.Event()
-        original_bind = self.preview._bind_inputs
+        original_bind = self.navi._bind_inputs
 
         def bind(*args):
             entered_bind.set()
@@ -510,69 +510,69 @@ class NavigationPreviewTest(unittest.TestCase):
                 raise TimeoutError("test did not release input binding")
             return original_bind(*args)
 
-        with patch.object(self.preview, "_bind_inputs", side_effect=bind):
+        with patch.object(self.navi, "_bind_inputs", side_effect=bind):
             with ThreadPoolExecutor(max_workers=1) as pool:
-                started = pool.submit(self.start_preview)
+                started = pool.submit(self.start_navi)
                 try:
                     self.assertTrue(entered_bind.wait(2))
-                    worker = self.preview._view_thread
+                    worker = self.navi._view_thread
                     self.assertEqual(self.call("stop"), {"state": "idle"})
                     self.nodes[0].destroy_node.assert_not_called()
-                    self.assertEqual(self.start_preview()["state"], "error")
+                    self.assertEqual(self.start_navi()["state"], "error")
                 finally:
                     release_bind.set()
                 self.assertEqual(started.result(timeout=2)["state"], "idle")
         self.assertFalse(worker.is_alive())
-        self.assertIsNone(self.preview._view_publisher)
+        self.assertIsNone(self.navi._view_publisher)
         self.nodes[0].destroy_node.assert_called_once()
-        self.assertEqual(self.start_preview()["state"], "running")
+        self.assertEqual(self.start_navi()["state"], "running")
 
     def test_failed_start_also_cleans_view_worker(self):
         workers = []
 
         def fail_binding(*_args):
-            workers.append(self.preview._view_thread)
+            workers.append(self.navi._view_thread)
             raise RuntimeError("mock subscription failure")
 
-        with patch.object(self.preview, "_bind_inputs", side_effect=fail_binding):
-            response = self.start_preview()
+        with patch.object(self.navi, "_bind_inputs", side_effect=fail_binding):
+            response = self.start_navi()
         self.assertEqual(response["state"], "error")
         self.assertIn("mock subscription failure", response["message"])
         self.assertFalse(workers[0].is_alive())
-        self.assertIsNone(self.preview._view_publisher)
+        self.assertIsNone(self.navi._view_publisher)
         self.nodes[0].destroy_node.assert_called_once()
         self.assertEqual(self.call("info")["state"], "idle")
 
     def test_malformed_depth_keeps_last_valid_sample_and_timestamp(self):
-        self.preview._on_depth_map(depth_message())
-        last_depth = self.preview._depth_map
-        last_ms = self.preview._depth_ms
+        self.navi._on_depth_map(depth_message())
+        last_depth = self.navi._depth_map
+        last_ms = self.navi._depth_ms
         self.assertEqual(float(last_depth[0, 0]), 2.0)
 
         for payload in (b"not zlib", zlib.compress(b"short depth map")):
             with self.subTest(payload=payload):
-                self.preview._on_depth_map(SimpleNamespace(data=payload))
-                self.assertIs(self.preview._depth_map, last_depth)
-                self.assertEqual(self.preview._depth_ms, last_ms)
+                self.navi._on_depth_map(SimpleNamespace(data=payload))
+                self.assertIs(self.navi._depth_map, last_depth)
+                self.assertEqual(self.navi._depth_ms, last_ms)
                 self.assertIn("深度图解码失败", self.call("info")["error"])
 
     def test_stale_observations_do_not_publish_planned_twist(self):
-        self.preview._view_hz = 0
-        self.assertEqual(self.start_preview()["state"], "running")
-        self.preview._state.target = "door"
-        self.preview._state.missing_frames = self.preview._config.lost_frames
+        self.navi._view_hz = 0
+        self.assertEqual(self.start_navi()["state"], "running")
+        self.navi._state.target = "door"
+        self.navi._state.missing_frames = self.navi._config.lost_frames
         clock = SimpleNamespace(time=Mock(return_value=100.0), monotonic=time.monotonic)
         with patch.object(plugin, "time", clock):
-            self.preview._on_string("objects", SimpleNamespace(
+            self.navi._on_string("objects", SimpleNamespace(
                 data='{"objects": [], "timestamp": 100}'))
-            self.preview._on_depth_map(depth_message(stamp=100))
-            self.preview._tick()
-            publisher = self.preview._publisher
+            self.navi._on_depth_map(depth_message(stamp=100))
+            self.navi._tick()
+            publisher = self.navi._publisher
             publisher.publish.assert_called_once()
             publisher.reset_mock()
 
-            clock.time.return_value += self.preview._config.max_obs_age_ms / 1000 + 0.1
-            self.preview._tick()
+            clock.time.return_value += self.navi._config.max_obs_age_ms / 1000 + 0.1
+            self.navi._tick()
             publisher.publish.assert_not_called()
             self.assertEqual(self.call("info")["last"]["status"], "blind")
 
