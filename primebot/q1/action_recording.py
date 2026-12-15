@@ -15,6 +15,7 @@ from recording_robot import DEFAULT_KEY, RecordingRobot
 PLAYBACK_TIMEOUT = 330  # Q1 allows 300 s of teaching. Expiry is never success.
 PLAYBACK_POLL = 0.3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
+SESSION_START_ACTIONS = ("start_recording", "play_recording")
 
 
 class PlaybackAction(str):
@@ -60,9 +61,9 @@ class ActionRecordingCard:
             "config": (["resource_key"], "保存选中的回放动作"),
             "info": ([], "查看本卡发起的录制或回放请求"),
             "list_recordings": ([], "从机身刷新已录动作及回放选项"),
-            "start_recording": (["recording_name"], "开始上肢示教录制，可指定保存时使用的动作名称"),
+            "start_recording": (["recording_name", "confirm"], "开始上肢示教录制，可指定保存时使用的动作名称"),
             "finish_and_save_recording": ([], "结束本卡发起的录制并请求厂家保存"),
-            "play_recording": (["resource_key"], "回放选定的动作，机身报告结束后自动解除本次会话"),
+            "play_recording": (["resource_key", "confirm"], "回放选定的动作，机身报告结束后自动解除本次会话"),
             "stop_playback": ([], "请求停止本卡发起的回放"),
             "rename_recording": (["target_recording", "recording_name"], "给指定的机身示教动作改名"),
             "delete_recording": (["target_recording", "confirm_delete"], "永久删除指定的一条机身示教动作"),
@@ -82,6 +83,8 @@ class ActionRecordingCard:
             "resource_key": key_schema,
             "recording_name": {"type": "string", "title": "动作名称", "maxLength": 32,
                                "description": "1 至 32 个汉字、字母、数字或短横线。开始录制时可留空。"},
+            "confirm": {"type": "boolean", "title": "确认本次录制或回放",
+                        "description": "请确认机器人站立稳定、上肢活动范围无障碍且可随时急停，再勾选确认。"},
             "target_recording": target_schema,
             "confirm_delete": {"type": "boolean", "title": "确认永久删除",
                                "description": "确认从机身动作库永久删除所选动作，无法撤销。"},
@@ -89,10 +92,13 @@ class ActionRecordingCard:
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {"actions": ["play_recording"], "timeout": PLAYBACK_TIMEOUT + 15}
         schema["x-resource"] = BODY
-        schema["x-action-params"]["start_recording"]["required"] = []
+        for action in SESSION_START_ACTIONS:
+            schema["x-action-params"][action]["required"] = ["confirm"]
         for action in ("delete_recording", "rename_recording"):
             schema["x-action-params"][action]["required"] = actions[action][0]
         schema["allOf"] = [
+            {"if": {"properties": {"action": {"enum": list(SESSION_START_ACTIONS)}}, "required": ["action"]},
+             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}}},
             {"if": {"properties": {"action": {"const": "delete_recording"}}},
              "then": {"required": ["target_recording", "confirm_delete"],
                       "properties": {"confirm_delete": {"const": True}, "target_recording": {"minLength": 1}}}},
@@ -258,7 +264,7 @@ class ActionRecordingCard:
                 self._session = None
             return {"state": "idle", "message": "本卡会话记录已清除。"}
 
-        starting = action in ("start_recording", "play_recording")
+        starting = action in SESSION_START_ACTIONS
         kind = "recording" if action in ("start_recording", "finish_and_save_recording") else "playback"
         if starting:
             if session:
@@ -335,6 +341,9 @@ class ActionRecordingCard:
         return {**result, "state": state, "execution_confirmed": False}
 
     def dispatch(self, action, args):
+        if action in SESSION_START_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
+            return {**self._reject("开始录制或回放前，请确认现场安全并显式传入布尔值 confirm=true。"),
+                    "code": "CONFIRM_REQUIRED", "action": action, "execution_confirmed": False}
         owner = args.get("instance_id", "")
         if not isinstance(owner, str):
             return self._reject("卡片实例标识无效。")

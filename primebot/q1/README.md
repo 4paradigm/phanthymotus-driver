@@ -132,6 +132,11 @@ The driver allows 2.5 seconds for a standalone library query, including DDS
 discovery. If a reply times out, it retries the read once within that budget.
 Recording, playback and library changes are never automatically resent.
 
+Each **start_recording** and **play_recording** call requires explicit boolean
+`confirm=true`. Check the robot's stance, arm clearance and emergency stop access
+before confirming. Saving a playback selection does not store confirmation.
+**finish_and_save_recording** and **stop_playback** remain available without it.
+
 With the robot standing steadily, choose **start_recording**. Optionally set
 `recording_name` to a unique name such as `挥手问好` (1–32 letters, Chinese characters,
 digits or hyphens). Once teaching is active, guide its upper body by hand and choose
@@ -170,7 +175,7 @@ The initial reply acknowledges the request. The driver polls the Q1's `GetTaskIn
 service for teaching playback (task type 4). It checks the resource key and the
 robot's start and finish timestamps, then releases the session automatically and
 reports the outcome to Core through ACP. A normal end has `finish_reason=4`.
-After that, you can play another recording immediately. **info** shows the last
+After that, you can confirm and start another playback. **info** shows the last
 outcome in `last_playback`.
 
 Q1 returns a saved end result only once. Avoid querying the same playback task

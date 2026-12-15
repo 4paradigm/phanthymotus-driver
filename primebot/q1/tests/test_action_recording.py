@@ -58,6 +58,46 @@ class RecordingCardTests(unittest.TestCase):
     def call(self, action, instance="test", **args):
         return self.bundle.dispatch("action_recording", {"action": action, "instance_id": instance, **args})
 
+    def test_only_session_starts_require_motion_confirmation(self):
+        tool = self.card.get_tool()
+        schema = tool["inputSchema"]
+        confirm = schema["properties"]["confirm"]
+        self.assertEqual(confirm["type"], "boolean")
+        self.assertNotIn("default", confirm)
+        self.assertNotIn("confirm", tool["configSchema"]["properties"])
+        self.assertNotIn("confirm", schema["required"])
+        starts = {"start_recording", "play_recording"}
+        for action, spec in schema["x-action-params"].items():
+            self.assertEqual("confirm" in spec["params"], action in starts)
+            if action in starts:
+                self.assertEqual(spec["required"], ["confirm"])
+        condition = next(rule for rule in schema["allOf"] if "confirm" in rule["then"]["required"])
+        self.assertEqual(set(condition["if"]["properties"]["action"]["enum"]), starts)
+        self.assertIs(condition["then"]["properties"]["confirm"]["const"], True)
+
+    def test_unconfirmed_starts_never_contact_the_worker(self):
+        self.card.robot = Mock(wraps=self.vendor)
+        self.call("config", resource_key="demo-1", confirm=True)
+        for action in ("start_recording", "play_recording"):
+            for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
+                         {"confirm": 1}, {"confirm": []}, {"confirm": {}}, {"confirm_delete": True}):
+                with self.subTest(action=action, args=args):
+                    result = self.call(action, **args)
+                    self.assertEqual(result["state"], "rejected")
+                    self.assertEqual(result["code"], "CONFIRM_REQUIRED")
+                    self.assertIs(result["accepted"], False)
+                    self.assertNotIn("action_id", result)
+        self.assertIsNone(self.call("info")["session"])
+        self.assertEqual(self.card.robot.mock_calls, [])
+
+    def test_confirmation_is_per_call_and_does_not_gate_save_or_stop(self):
+        self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
+        self.assertTrue(self.call("finish_and_save_recording")["accepted"])
+        self.assertEqual(self.call("play_recording", resource_key="demo-1")["code"], "CONFIRM_REQUIRED")
+        self.assertTrue(self.call("play_recording", resource_key="demo-1", confirm=True)["accepted"])
+        self.assertTrue(self.call("stop_playback")["accepted"])
+        self.assertEqual(self.vendor.writes, ["record", "save", ("play", "demo-1"), ("stop", "demo-1")])
+
     def test_gear_detection_returns_current_options_without_selecting_first(self):
         self.assertEqual(self.call("start")["state"], "ready")
         field = self.card.get_tool()["configSchema"]["properties"]["resource_key"]
@@ -67,7 +107,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual([item["const"] for item in options], ["demo-1"])
         self.assertEqual(options[0]["title"], "demo-1")
         self.assertEqual(self.card.get_tool()["configSchema"]["properties"]["resource_key"]["oneOf"], options)
-        self.assertFalse(self.call("play_recording")["accepted"])
+        self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
         self.vendor.records.clear()
         self.assertEqual(self.call("list_recordings")["count"], 0)
         self.assertEqual(self.call("stop")["state"], "idle")
@@ -81,7 +121,7 @@ class RecordingCardTests(unittest.TestCase):
         props = self.card.get_tool()["inputSchema"]["properties"]
         self.assertEqual(props["resource_key"]["enum"], ["", "demo-1"])
         self.assertNotIn("enum", props["target_recording"])
-        self.assertFalse(self.call("play_recording")["accepted"])
+        self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
         self.assertEqual(self.vendor.writes, [])
 
     def test_playback_choices_only_show_user_names_and_keep_edit_identity(self):
@@ -111,7 +151,7 @@ class RecordingCardTests(unittest.TestCase):
         return status, result
 
     def test_matching_native_end_releases_session_and_same_key_replay_ignores_old_result(self):
-        first = self.call("play_recording", resource_key="demo-1")
+        first = self.call("play_recording", confirm=True, resource_key="demo-1")
         self.assertNotIn("_playback_after_ms", first)
         self.assertFalse(first["execution_confirmed"])
         self.card._notify.assert_not_called()
@@ -123,7 +163,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(status, "completed")
         self.assertTrue(result["execution_confirmed"])
         self.assertIsNone(self.call("info")["session"])
-        second = self.call("play_recording", resource_key="demo-1")
+        second = self.call("play_recording", confirm=True, resource_key="demo-1")
         self.assertNotEqual(first["action_id"], second["action_id"])
         self.bundle.action_response_sent(first["action_id"])
         status, _ = self._observe(second, END, dict(END, start_time_ms=4200, finish_time_ms=6200))
@@ -131,18 +171,18 @@ class RecordingCardTests(unittest.TestCase):
         self.assertEqual(self.card._notify.call_count, 2)
         self.assertEqual(self.call("info")["last_playback"]["finish_time_ms"], 6200)
         self.vendor.records.append(dict(self.vendor.records[0], resource_key="other", name="other_1_2.csv"))
-        self.assertTrue(self.call("play_recording", resource_key="other")["accepted"])
+        self.assertTrue(self.call("play_recording", confirm=True, resource_key="other")["accepted"])
         self.assertEqual(self.vendor.writes, [("play", "demo-1")] * 2 + [("play", "other")])
 
     def test_failure_is_not_success_and_timeout_never_automatically_unlocks(self):
-        receipt = self.call("play_recording", resource_key="demo-1")
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
         status, result = self._observe(receipt, dict(END, finish_reason=3))
         self.assertEqual(status, "error")
         self.assertFalse(result["execution_confirmed"])
-        receipt = self.call("play_recording", resource_key="demo-1")
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
         status, result = self._observe(receipt, timeout=0)
         self.assertEqual((status, result["state"]), ("error", "unknown"))
-        self.assertFalse(self.call("play_recording", resource_key="demo-1")["accepted"])
+        self.assertFalse(self.call("play_recording", confirm=True, resource_key="demo-1")["accepted"])
         self.assertTrue(self.call("info")["result_unknown"])
         self.assertEqual(self.call("confirm_session_ended")["state"], "idle")
 
@@ -150,7 +190,7 @@ class RecordingCardTests(unittest.TestCase):
         self.vendor.rename_saved = Mock(return_value={"accepted": True, "catalog_confirmed": True})
         schema = self.card.get_tool()["inputSchema"]
         self.assertIn("recording_name", schema["x-action-params"]["start_recording"]["params"])
-        result = self.call("start_recording", recording_name=" 挥手问好 ")
+        result = self.call("start_recording", confirm=True, recording_name=" 挥手问好 ")
         self.assertNotIn("_baseline", result)
         self.assertEqual(self.call("info")["recording_name"], "挥手问好")
         self.assertFalse(self.call("finish_and_save_recording", instance="other")["accepted"])
@@ -162,9 +202,9 @@ class RecordingCardTests(unittest.TestCase):
 
     def test_invalid_names_and_failed_rename_do_not_cause_extra_writes(self):
         for name in ("   ", "UNNAMED", "../x", "a\\b", "a\n名", "名" * 33, True):
-            self.assertFalse(self.call("start_recording", recording_name=name)["accepted"])
+            self.assertFalse(self.call("start_recording", confirm=True, recording_name=name)["accepted"])
         self.vendor.rename_saved = Mock(side_effect=TimeoutError("timeout"))
-        self.call("start_recording", recording_name="问好")
+        self.call("start_recording", confirm=True, recording_name="问好")
         result = self.call("finish_and_save_recording")
         self.assertTrue(result["accepted"])
         self.assertIsNone(result["naming"]["accepted"])
@@ -194,7 +234,7 @@ class RecordingCardTests(unittest.TestCase):
         self.vendor.rename_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
         self.vendor.delete_recording = Mock()
         self.call("list_recordings")
-        receipt = self.call("play_recording", resource_key="demo-1")
+        receipt = self.call("play_recording", confirm=True, resource_key="demo-1")
         args = {"target_recording": "友好问候", "recording_name": "新名字"}
         self.assertFalse(self.call("rename_recording", **args)["accepted"])
         self.assertFalse(self.call("delete_recording", target_recording="友好问候", confirm_delete=True)["accepted"])
@@ -209,9 +249,9 @@ class RecordingCardTests(unittest.TestCase):
 
     def test_selection_and_stop_belong_to_originating_instance(self):
         self.assertTrue(self.call("config", resource_key="demo-1")["adapter_ok"])
-        self.assertFalse(self.call("play_recording", instance="other")["accepted"])
-        self.assertTrue(self.call("play_recording")["accepted"])
-        self.assertFalse(self.call("start_recording")["accepted"])
+        self.assertFalse(self.call("play_recording", confirm=True, instance="other")["accepted"])
+        self.assertTrue(self.call("play_recording", confirm=True)["accepted"])
+        self.assertFalse(self.call("start_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("stop_playback", instance="other")["accepted"])
         self.call("config", resource_key="")
         self.call("stop")
@@ -221,14 +261,14 @@ class RecordingCardTests(unittest.TestCase):
 
     def test_tool_level_settings_apply_to_canvas_instance(self):
         self.assertTrue(self.call("config", instance="", resource_key="demo-1")["adapter_ok"])
-        self.assertTrue(self.call("play_recording", instance="canvas-card")["accepted"])
+        self.assertTrue(self.call("play_recording", confirm=True, instance="canvas-card")["accepted"])
         self.assertFalse(self.call("stop_playback", instance="other-card")["accepted"])
 
     def test_deleted_selection_yields_vendor_rejection_and_allows_recording(self):
         self.call("config", resource_key="demo-1")
         self.vendor.records.clear()
-        self.assertFalse(self.call("play_recording")["accepted"])
-        self.assertTrue(self.call("start_recording")["accepted"])
+        self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
+        self.assertTrue(self.call("start_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("finish_and_save_recording", instance="other")["accepted"])
         self.assertTrue(self.call("finish_and_save_recording")["accepted"])
         self.assertEqual(self.vendor.writes, ["record", "save"])
@@ -239,9 +279,9 @@ class RecordingCardTests(unittest.TestCase):
             raise TimeoutError("lost response")
 
         self.vendor.start_recording = lost_reply
-        self.assertIsNone(self.call("start_recording")["accepted"])
+        self.assertIsNone(self.call("start_recording", confirm=True)["accepted"])
         self.assertTrue(self.call("info")["result_unknown"])
-        self.assertFalse(self.call("start_recording")["accepted"])
+        self.assertFalse(self.call("start_recording", confirm=True)["accepted"])
         self.assertFalse(self.call("finish_and_save_recording")["accepted"])
         self.assertFalse(self.call("confirm_session_ended", instance="other")["accepted"])
         self.call("confirm_session_ended")
@@ -257,11 +297,11 @@ class RecordingCardTests(unittest.TestCase):
             return {"accepted": True}
 
         self.vendor.start_recording = start
-        caller = Thread(target=lambda: self.call("start_recording"))
+        caller = Thread(target=lambda: self.call("start_recording", confirm=True))
         caller.start()
         try:
             self.assertTrue(entered.wait(2))
-            self.assertFalse(self.call("play_recording", resource_key="demo-1")["accepted"])
+            self.assertFalse(self.call("play_recording", confirm=True, resource_key="demo-1")["accepted"])
             self.assertEqual(self.call("start")["state"], "ready")
         finally:
             release.set()
