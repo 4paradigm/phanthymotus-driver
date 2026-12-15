@@ -4,7 +4,36 @@
 
 ADU 的 PICO 驱动应通过 `PICO_PUBLIC_HOST` 或 `pico.public_host` 公布头显可访问的 HDU 地址，已配对的证书须包含该地址。转发验证只覆盖配对入口，实时位姿走 WebRTC 的 `teleop-pose` 数据通道。若能配对但收不到位姿，请另查头显与 ADU 的 ICE 连通性。
 
-## 启停
+## HDU 开机自启
+
+HDU 上的 systemd 服务仅转发一个 IPv4 地址的 TCP 15743。由 `agi` 账号运行，开机不需要 Mac 登录。HDU 网卡地址未就绪或中继异常退出时，systemd 每 5 秒重试。ADU 可以稍后启动，每次有客户端连接时中继才连接 ADU。该服务不启动遥操、改写 PICO 配置或管理 `motion_player`。
+
+将 `hdu_forward.py` 和 `a3-pico-forward@.service` 复制到 HDU 上的同一个目录，以 `agi` 登录 HDU 后在该目录执行。先用 `ip -4 addr` 核对头显可达的 HDU 地址，替换下面的占位值。
+
+```bash
+ip='<HDU_IP>'
+unit="a3-pico-forward@${ip}.service"
+sudo install -D -m 0644 hdu_forward.py /usr/local/lib/a3-pico-forward/hdu_forward.py
+sudo install -m 0644 a3-pico-forward@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable "$unit"
+sudo systemctl is-enabled "$unit"
+```
+
+已有手动转发时可保留当前连接，待下次开机由 systemd 接管。要立即切换，先确认头显已断开，再执行下列命令。无手动转发时可跳过第一行。若 15743 已被其他程序占用，请先检查端口归属。
+
+```bash
+python3 hdu_forward.py stop
+sudo systemctl start "$unit"
+systemctl is-active "$unit"
+python3 hdu_forward.py status
+```
+
+从 Mac 用下文的 CA 校验 `https://<HDU_IP>:15743/onboarding` 应返回 HTTP 200。若中继正常但 ADU 没监听 15743，可在 `teleop_device` 齿轮页保留原配置、留空 PIN 后保存，或等正常启动画布时由驱动开启监听。配对页可访问只验证了 HTTPS 转发。
+
+查看日志用 `journalctl -u "$unit" -n 30`。当前会话内停止、重启分别用 `sudo systemctl stop "$unit"`、`sudo systemctl start "$unit"`。取消开机自启并停止用 `sudo systemctl disable --now "$unit"`。更换 HDU 地址时先停用旧实例，再核对 PICO 公布地址和证书。
+
+## 从 Mac 手动启停
 
 先在本机核验 HDU 的 SSH 主机密钥并配置 `known_hosts`。远端主机名的首段应为 `hdu`。在脚本所在目录，将下面的占位内容替换为现场配置。
 

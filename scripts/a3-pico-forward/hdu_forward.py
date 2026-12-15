@@ -116,7 +116,7 @@ def control_request(path, command):
         return True
 
 
-def start(path, address):
+def start(path, address, *, foreground=False):
     ip = ipaddress.IPv4Address(address)
     if ip.is_unspecified or ip.is_multicast or (str(ip), PORT) == UPSTREAM:
         raise ValueError("请指定 HDU 面向头显的单个 IPv4 地址")
@@ -127,16 +127,24 @@ def start(path, address):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((str(ip), PORT))
         listener.listen()
-        with socket.create_connection(UPSTREAM, timeout=4):
-            pass
+        if not foreground:
+            with socket.create_connection(UPSTREAM, timeout=4):
+                pass
         path.unlink(missing_ok=True)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
             control.bind(str(path))
             control.listen()
+            fds = (listener.fileno(), control.fileno())
+            command = [sys.executable, "-c", DAEMON, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])]
+            if foreground:
+                # 原 PID 直接运行中继，保留 systemd 的标准流。启动锁随 exec 释放。
+                # 开机时 ADU 可能尚未就绪，由 relay 在每次有客户端连接时再拨号。
+                for fd in fds:
+                    os.set_inheritable(fd, True)
+                os.execv(sys.executable, command)
             with (STATE_DIR / "relay.log").open("a") as log:
-                fds = (listener.fileno(), control.fileno())
                 child = subprocess.Popen(
-                    [sys.executable, "-c", DAEMON, str(fds[0]), str(fds[1]), UPSTREAM[0], str(UPSTREAM[1])],
+                    command,
                     pass_fds=fds,
                     start_new_session=True,
                     stdin=subprocess.DEVNULL,
@@ -163,8 +171,8 @@ def run(action, address=None):
     path = STATE_DIR / "control.sock"
     with (STATE_DIR / "launch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "start" and address:
-            start(path, address)
+        if action in ("start", "serve") and address:
+            start(path, address, foreground=action == "serve")
         elif action == "status":
             if not control_request(path, b"status"):
                 print("HDU 受管转发未运行。")
@@ -176,7 +184,7 @@ def run(action, address=None):
             else:
                 print("未发现受管转发，其他监听保持原状。")
         else:
-            raise ValueError("请指定 start <HDU_IP>、status 或 stop")
+            raise ValueError("请指定 start <HDU_IP>、serve <HDU_IP>、status 或 stop")
     return 0
 
 

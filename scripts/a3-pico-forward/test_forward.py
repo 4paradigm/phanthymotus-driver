@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -32,8 +33,8 @@ class RelayTests(unittest.TestCase):
         with listener() as candidate:
             self.address = candidate.getsockname()
 
-    def command(self, action, expected=0, setup=""):
-        # 与 SSH 相同，从 stdin 运行。仅在测试副本中替换主机名、端口和状态目录。
+    def local_source(self, setup=""):
+        # 仅在测试副本中替换主机名、端口和状态目录。
         source = (HERE / "hdu_forward.py").read_text()
         entry = source.index('if __name__ == "__main__":')
         local = (
@@ -43,12 +44,56 @@ class RelayTests(unittest.TestCase):
             f'UPSTREAM = {self.upstream.getsockname()!r}\n'
             f'{setup}\n'
         )
-        args = [action, HOST] if action == "start" else [action]
+        return source[:entry] + local + source[entry:]
+
+    def command(self, action, expected=0, setup=""):
+        # 与 SSH 相同，从 stdin 运行。
+        args = [action, HOST] if action in ("start", "serve") else [action]
         result = subprocess.run(
-            [sys.executable, "-B", "-", *args], input=source[:entry] + local + source[entry:],
+            [sys.executable, "-B", "-", *args], input=self.local_source(setup),
             cwd=self.state, capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
+
+    def serve(self, setup=""):
+        script = self.state / "hdu_forward.py"
+        script.write_text(self.local_source(setup))
+        process = subprocess.Popen([sys.executable, "-B", str(script), "serve", HOST], cwd=self.state)
+        self.addCleanup(process.wait, timeout=4)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 4
+        while not (self.state / "control.sock").exists():
+            self.assertIsNone(process.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.command("status")
+        self.assertIsNone(process.poll())
+        return process
+
+    def test_serve_before_upstream_is_ready_and_manual_stop_exits_cleanly(self):
+        with socket.socket() as upstream:
+            upstream.settimeout(3)
+            upstream.bind((HOST, 0))
+            process = self.serve(f"UPSTREAM = {upstream.getsockname()!r}")
+            self.command("start")  # 已有受管服务，不接管。
+            upstream.listen()
+            with socket.create_connection(self.address, timeout=3) as client, upstream.accept()[0] as peer:
+                peer.settimeout(3)
+                client.sendall(b"x")
+                self.assertEqual(peer.recv(1), b"x")
+                self.command("stop")
+                self.assertEqual(process.wait(timeout=4), 0)
+                self.assertEqual(peer.recv(1), b"")
+        self.command("status", 3)
+        self.assertFalse((self.state / "control.sock").exists())
+
+    def test_serve_sigterm_releases_listeners(self):
+        process = self.serve()
+        process.terminate()
+        self.assertEqual(process.wait(timeout=4), 0)
+        self.assertFalse((self.state / "control.sock").exists())
+        with socket.socket() as replacement:
+            replacement.bind(self.address)
 
     def test_background_session_and_output_are_detached_from_launcher(self):
         self.addCleanup(self.command, "stop")
@@ -103,6 +148,7 @@ class RelayTests(unittest.TestCase):
         with listener() as other:
             self.address = other.getsockname()
             self.command("start", 1)
+            self.command("serve", 1)
             self.command("stop")
             with socket.create_connection(self.address, timeout=3) as client, other.accept()[0] as peer:
                 peer.settimeout(3)
