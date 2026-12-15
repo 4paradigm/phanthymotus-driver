@@ -53,6 +53,14 @@ class VmrClient:
         self._ready = False
         self._error = None
         self._watchdog = None
+        # Standalone rear-dock perception process. It subscribes to the rear
+        # depth-camera point cloud in its OWN interpreter so the high-rate C++
+        # callback cannot starve the worker's RPC thread. Writes features to a
+        # fixed atomic JSON file that the worker reads on demand.
+        self._vision_process = None
+        self.vision_state_path = os.environ.get(
+            "HELIOS_DOCK_VISION_PATH", "/tmp/helios-dock-vision.json")
+        self.dock_vision_enabled = bool(config.get("dock_vision_enabled", True))
 
     @property
     def installed(self):
@@ -107,6 +115,41 @@ class VmrClient:
                 return
             time.sleep(0.2)
 
+    def _start_vision_process(self, env):
+        """Spawn the standalone dock-vision process (best-effort)."""
+        if not self.dock_vision_enabled:
+            return
+        with self._lock:
+            if self._vision_process is not None and self._vision_process.poll() is None:
+                return
+        ven = dict(env)
+        ven["VMR_HOST"] = self.host
+        ven["VMR_PORT"] = str(self.port)
+        try:
+            self._vision_process = subprocess.Popen(
+                [str(self.python), "-P", "-m", "rokae.helios_home.dock_vision",
+                 self.vision_state_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=None,
+                env=ven,
+            )
+        except Exception:
+            # Vision is optional; docking degrades to straight reverse.
+            self._vision_process = None
+
+    def _stop_vision_process(self):
+        with self._lock:
+            proc = self._vision_process
+            self._vision_process = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
     def start(self):
         with self._lock:
             if (self._process is not None and self._process.poll() is None
@@ -121,6 +164,7 @@ class VmrClient:
             self._pending_events.clear()
             parent, child = socket.socketpair()
             env = dict(os.environ)
+            env["HELIOS_DOCK_VISION_PATH"] = self.vision_state_path
             env["PYTHONPATH"] = os.pathsep.join(
                 part for part in ("/driver", str(self.lib), env.get("PYTHONPATH")) if part)
             env["LD_LIBRARY_PATH"] = os.pathsep.join(
@@ -144,6 +188,7 @@ class VmrClient:
                                                   args=(self._process,),
                                                   name="helios-home-vmr-watchdog", daemon=True)
                 self._watchdog.start()
+                self._start_vision_process(env)
             except BaseException:
                 parent.close()
                 raise
@@ -286,6 +331,7 @@ class VmrClient:
         return result
 
     def close(self):
+        self._stop_vision_process()
         with self._lock:
             process = self._process
             sock = self._socket

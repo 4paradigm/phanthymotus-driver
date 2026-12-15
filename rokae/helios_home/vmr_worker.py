@@ -90,6 +90,8 @@ def _jsonable(value, depth=0):
 
 class Worker:
     def __init__(self, host, port, output):
+        self.vision_state_path = os.environ.get(
+            "HELIOS_DOCK_VISION_PATH", "/tmp/helios-dock-vision.json")
         import localization
         import map_manager
         import py_client_common as rpc
@@ -518,9 +520,36 @@ class Worker:
         except Exception:
             return False
 
+    def _dock_vision_features(self, max_age_s=0.4):
+        """Read latest rear-dock features from the standalone vision process.
+
+        Returns {'y_median', 'main_angle'} (metres / degrees) or None when the
+        data is missing/stale.  The file is written atomically by dock_vision,
+        so a read is always a complete snapshot.
+        """
+        path = getattr(self, "vision_state_path", "/tmp/helios-dock-vision.json")
+        try:
+            with open(path, "r") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(d, dict) or d.get("stale") or d.get("error"):
+            return None
+        ts = d.get("ts")
+        if not _finite(ts) or (time.monotonic() - float(ts)) > max_age_s:
+            return None
+        ym = d.get("y_median")
+        ang = d.get("main_angle")
+        if not _finite(ym) or not _finite(ang):
+            return None
+        return {"y_median": float(ym), "main_angle": float(ang)}
+
     async def _vslot_dock(self, job, timeout, max_distance=0.6,
                           fast_speed=0.15, slow_speed=0.05,
-                          slow_when_remaining=0.2, tick=0.05):
+                          slow_when_remaining=0.2, tick=0.05,
+                          align=False, k_lat=0.8, k_ang=0.01,
+                          y_ref=-0.071, angle_ref=90.2,
+                          max_yaw_rate=0.25, align_from_m=0.35):
         """Low-speed reverse into the V-block dock, decided frame-by-frame.
 
         Safety design (no hard reverse into the post):
@@ -585,7 +614,24 @@ class Worker:
                 twist = nav.Twist()
                 twist.linear.x = -step
                 twist.linear.y = 0.0
-                twist.angular.z = 0.0  # straight reverse; V-block does the centring
+                twist.angular.z = 0.0
+
+                # Optional closed-loop alignment from the standalone rear-camera
+                # vision process.  Only engages in the final ``align_from_m``
+                # so approach stays straight and safe.  Both gains are small
+                # and yaw is hard-limited for first-run direction verification.
+                if align and remaining <= align_from_m:
+                    feats = self._dock_vision_features()
+                    if feats is not None:
+                        e_lat = feats["y_median"] - y_ref
+                        e_ang = feats["main_angle"] - angle_ref
+                        # Signs from on-robot geometry + base-frame convention
+                        # (+y = left, +yaw = CCW/left).  Reversing inverts the
+                        # lateral response, so a left-offset post (e_lat>0)
+                        # needs a right nose bias (negative yaw).
+                        yaw = -k_lat * e_lat + k_ang * e_ang
+                        twist.angular.z = max(-max_yaw_rate,
+                                              min(max_yaw_rate, yaw))
                 if _task_error(await nav.async_send_third_expected_speed(twist),
                                "VMR speed command"):
                     reason = "speed_command_rejected"
@@ -644,7 +690,14 @@ class Worker:
                         max_distance=opts.get("max_distance", 0.6),
                         fast_speed=opts.get("fast_speed", 0.15),
                         slow_speed=opts.get("slow_speed", 0.05),
-                        slow_when_remaining=opts.get("slow_when_remaining", 0.2))
+                        slow_when_remaining=opts.get("slow_when_remaining", 0.2),
+                        align=bool(opts.get("align", False)),
+                        k_lat=opts.get("k_lat", 0.8),
+                        k_ang=opts.get("k_ang", 0.01),
+                        y_ref=opts.get("y_ref", -0.071),
+                        angle_ref=opts.get("angle_ref", 90.2),
+                        max_yaw_rate=opts.get("max_yaw_rate", 0.25),
+                        align_from_m=opts.get("align_from_m", 0.35))
                 else:
                     # Legacy point-cloud corridor alignment (kept for opt-in).
                     has_cloud = (self.point_cloud is not None

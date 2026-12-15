@@ -30,6 +30,16 @@ vslot_max_distance_m: 0.6     # 倒车安全上限（米），到位信号会提
 vslot_fast_speed_mps: 0.15    # 离桩较远时的倒车速度（米/秒）
 vslot_slow_speed_mps: 0.05    # 最后一段减速速度（米/秒）
 vslot_slow_when_remaining_m: 0.2  # 剩余距离小于此值时切慢速
+# 后深度相机闭环对准（独立进程 dock_vision 订阅 LOC -2，算 y中位数+主轴角）
+# 默认 false：真机先验证纠偏方向，确认后再打开。
+dock_vision_enabled: true     # 是否启动感知进程（写 /tmp/helios-dock-vision.json）
+vslot_align: false            # 是否在倒车最后一段启用闭环纠偏（验证后再改 true）
+vslot_align_from_m: 0.35      # 剩余距离小于此值才开始纠偏（米）
+vslot_y_ref: -0.071           # 对准基准：车尾近处点云 y 中位数（米，实测）
+vslot_angle_ref: 90.2         # 对准基准：点云主轴角（度，实测）
+vslot_k_lat: 0.8              # 横向纠偏增益（保守，真机验证后可调）
+vslot_k_ang: 0.01             # 角度纠偏增益（度→rad/s，保守）
+vslot_max_yaw_rate_rps: 0.25  # 纠偏角速度上限（rad/s，安全限幅）
 undock_distance_m: 0.4
 undock_angle_deg: 180
 ros_namespace: rokae_helios
