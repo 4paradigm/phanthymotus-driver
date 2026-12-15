@@ -99,6 +99,16 @@ class DepthCardTests(unittest.TestCase):
         pair['color']['K'].clear()
         self.assertEqual(plugin._metadata['color']['K'], K)
 
+    def test_depth_identity_survives_unmatched_color_resolution(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        sdk = DepthCalibrationTests()
+        plugin = self.make()
+        plugin._metadata = calibration_metadata(sdk.device(), sdk.rs(), sdk.profile(2), (320, 240))
+        port, = plugin.info()['camera_info']
+        self.assertEqual(port['vendor']['serial'], 'serial')
+        self.assertEqual(port['K'], K)
+        self.assertNotIn('realsense_rgbd', port['vendor'])
+
     def test_camera_consent_and_depth_override_are_both_required(self):
         for camera_enabled, depth_enabled in ((False, '1'), (True, '0')):
             with self.subTest(camera=camera_enabled, depth=depth_enabled), \
@@ -212,9 +222,13 @@ class DepthCalibrationTests(unittest.TestCase):
             get_intrinsics=lambda: intr, get_extrinsics_to=lambda _: extr)
         return result
 
-    def device(self, color=True):
-        profile = self.profile()
-        sensor = SimpleNamespace(get_stream_profiles=lambda: [profile])
+    def device(self, *videos):
+        # SDK base profiles expose dimensions only after conversion to video.
+        def base(video):
+            return SimpleNamespace(stream_type=video.stream_type, format=video.format,
+                                   fps=video.fps, as_video_stream_profile=lambda: video)
+        profiles = [base(video) for video in (videos or [self.profile()])]
+        sensor = SimpleNamespace(get_stream_profiles=lambda: profiles)
         return SimpleNamespace(first_color_sensor=lambda: sensor,
                                supports=lambda field: True, get_info=lambda field: 'serial')
 
@@ -225,6 +239,18 @@ class DepthCalibrationTests(unittest.TestCase):
         self.assertEqual(metadata['color']['width'], 640)
         self.assertEqual(metadata['depth']['K'], K)
         self.assertEqual(metadata['depth_to_color']['translation'], [.015, 0., 0.])
+
+    def test_calibration_matches_live_size_without_resizing_depth(self):
+        from agilex.piper.camera_depth import calibration_metadata
+        settings = depth_settings({'camera': {'live': {'width': 1280, 'height': 720}}})
+        hd = self.profile()
+        hd.width, hd.height = lambda: 1280, lambda: 720
+        hd.get_intrinsics().fx = 950.
+        data = calibration_metadata(self.device(self.profile(), hd), self.rs(), self.profile(2),
+                                    settings['color_size'])
+        self.assertEqual((data['color']['width'], data['color']['height']), (1280, 720))
+        self.assertEqual(data['color']['K'][0], 950.)
+        self.assertEqual((data['depth']['width'], data['depth']['height']), (640, 480))
 
     def test_missing_color_sensor_keeps_depth_only(self):
         from agilex.piper.camera_depth import calibration_metadata

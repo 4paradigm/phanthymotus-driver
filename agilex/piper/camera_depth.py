@@ -22,9 +22,10 @@ def depth_settings(config):
     if not isinstance(serial, str) or serial and not re.fullmatch(r'[A-Za-z0-9]{1,32}', serial):
         raise ValueError('camera.depth.serial 必须是 RealSense 序列号，或留空自动选择唯一一台')
     # Depth needs the depth.compose.yml device access on top of camera consent.
+    live = camera_settings(config)
     return dict(enabled=os.environ.get('PIPER_DEPTH_ENABLED', '0') == '1', serial=serial,
                 width=WIDTH, height=HEIGHT, fps=FPS,
-                warmup_seconds=camera_settings(config)['warmup_seconds'])
+                color_size=(live['width'], live['height']), warmup_seconds=live['warmup_seconds'])
 
 
 def encode_depth(frame, scale):
@@ -53,8 +54,8 @@ def intrinsics(profile):
                 vendor={'realsense_distortion_model': model})
 
 
-def color_profile(device, rs):
-    """Pick the matching 640x480 color profile without opening the color sensor."""
+def color_profile(device, rs, color_size):
+    """Match the configured V4L2 dimensions without opening the color sensor."""
     try:
         sensor = device.first_color_sensor()
     except Exception:
@@ -62,8 +63,8 @@ def color_profile(device, rs):
     profiles = [profile.as_video_stream_profile() for profile in sensor.get_stream_profiles()
                 if profile.stream_type() == rs.stream.color
                 and profile.format() in (rs.format.yuyv, rs.format.rgb8, rs.format.bgr8)
-                and 0 < profile.fps() <= 30
-                and (profile.width(), profile.height()) == (WIDTH, HEIGHT)]
+                and 0 < profile.fps() <= 30]
+    profiles = [p for p in profiles if (p.width(), p.height()) == color_size]
     return max(profiles, key=lambda profile: profile.fps()) if profiles else None
 
 
@@ -84,20 +85,21 @@ def depth_to_color(profile, color):
     return dict(rotation=rotation, translation=translation)
 
 
-def calibration_metadata(device, rs, profile):
+def calibration_metadata(device, rs, profile, color_size=(WIDTH, HEIGHT)):
     """Keep native depth available when optional factory RGB metadata is absent."""
     serial = (device.get_info(rs.camera_info.serial_number)
               if device.supports(rs.camera_info.serial_number) else None)
     result = {"serial": serial,
               "depth": {**intrinsics(profile), "width": WIDTH, "height": HEIGHT}}
     try:
-        color = color_profile(device, rs)
+        color = color_profile(device, rs, color_size)
         if color is None:
             return result
-        result["color"] = {**intrinsics(color), "width": WIDTH, "height": HEIGHT}
-        result["depth_to_color"] = depth_to_color(profile, color)
+        color_info = {**intrinsics(color), "width": color.width(), "height": color.height()}
+        transform = depth_to_color(profile, color)
     except (ValueError, RuntimeError):
         return result
+    result.update(color=color_info, depth_to_color=transform)
     return result
 
 
@@ -136,7 +138,7 @@ def depth_worker(settings, mailbox, stop):
             sensor.open(profile)
             cleanup.callback(sensor.close)
             scale = sensor.get_depth_scale()
-            metadata = calibration_metadata(device, rs, profile)
+            metadata = calibration_metadata(device, rs, profile, settings['color_size'])
             metadata["depth_scale_m"] = scale
             mailbox.set_metadata(metadata)
             sensor.start(frames)
@@ -189,6 +191,9 @@ class PiperCameraDepth(PiperCameraLive):
             depth = metadata.get('depth') if isinstance(metadata.get('depth'), dict) else metadata
             intrinsics_only = {key: value for key, value in depth.items()
                                if key not in ('width', 'height')}
+            if metadata.get('serial'):
+                intrinsics_only['vendor'] = {**intrinsics_only.get('vendor', {}),
+                                             'serial': metadata['serial']}
             if metadata.get('color') and metadata.get('depth_to_color'):
                 intrinsics_only['vendor'] = {**intrinsics_only.get('vendor', {}),
                                              'realsense_rgbd': deepcopy(metadata)}
