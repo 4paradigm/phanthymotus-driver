@@ -104,6 +104,54 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(self.plan()["code"], "NOT_STILL")
         self.assertFalse(self.writer.frames)
 
+    def check_rejected_takeover(self, during_build, expected):
+        plan = self.plan()
+        def build(n):
+            during_build()
+            return _fake_lowcmd(n)
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", build):
+            result = self.commit(plan)
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["code"], expected)
+        self.assertFalse(self.writer.frames)
+        state = self.status()
+        self.assertEqual((state["state"], state["owner"], state["writes"]), ("idle", None, 0))
+        self.assertIsNone(state["joints"]["left_elbow"]["target_deg"])
+        self.assertEqual(self.commit(plan)["code"], "UNKNOWN_STEP")
+
+    def test_speed_changes_during_first_frame_construction(self):
+        def speed_spike():
+            self.reader.dq[9] = math.radians(-6.197)
+            self.arm._feed(self.reader.Read(.01))
+        self.check_rejected_takeover(speed_spike, "NOT_STILL")
+        self.reader.dq[9] = 0.
+        self.wait_quiet()
+        time.sleep(.08)
+        self.assertFalse(self.writer.frames)
+        self.assertTrue(self.commit(self.plan())["write_confirmed"])
+
+    def test_pose_drift_while_building_first_frame(self):
+        def drift():
+            self.reader.q[0] = math.radians(.25)
+            self.arm._feed(self.reader.Read(.01))
+        self.check_rejected_takeover(drift, "REVIEW_CHANGED")
+
+    def test_power_changes_while_building_first_frame(self):
+        self.check_rejected_takeover(lambda: self.power.update(fresh=False), "POWER_UNCONFIRMED")
+
+    def test_stop_before_first_write_does_not_publish_release(self):
+        self.check_rejected_takeover(lambda: self.arm.dispatch("stop", {}), "ARM_INTERRUPTED")
+
+    def test_active_motion_does_not_repeat_acquisition_check(self):
+        self.assertTrue(self.commit(self.plan())["write_confirmed"])
+        self.reader.dq[20] = math.radians(6.)
+        until(lambda: not self.arm._speed_ok)
+        count = self.status()["writes"]
+        until(lambda: self.status()["writes"] > count)
+        self.assertEqual(self.status()["state"], "active")
+        self.reader.dq[20] = 0.
+        until(lambda: self.status()["settled"])
+
     def finish(self):
         self.arm._stop_and_wait(shutdown=True)
 
@@ -317,7 +365,194 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual("RELEASE_UNCONFIRMED", response["code"])
         self.assertFalse(response["success"])
 
-    def test_local_mcp_and_cli(self):
+    def offset_fixture(self, actual=-9.510, goal=-10., speed=0., extra=None):
+        # Synthetic telemetry, not a replay of a real motion.
+        self.writer.follow = False
+        self.reader.q[20] = math.radians(-9.117)
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == -9.117)
+        target = dict(left_elbow=goal, **(extra or {}))
+        self.assertTrue(self.commit(self.plan(**target))["write_confirmed"])
+        until(lambda: self.arm._final_at is not None)
+        self.reader.dq[20] = math.radians(speed)
+        self.reader.q[20] = math.radians(actual)
+        until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == actual)
+
+    def phase(self):
+        return self.status()["motion_phase"]
+
+    def hold_plan(self, **kw):
+        return self.arm.dispatch("prepare_step", {"hold_segment": 1, **kw})
+
+    def accept_hold(self, plan):
+        time.sleep(.024)
+        return self.arm.dispatch("commit_step", {"step_id": plan["step_id"], "confirm_hold": 1})
+
+    def test_realistic_offset_hold_and_next_segment_without_release(self):
+        self.offset_fixture()
+        self.assertEqual(self.phase(), "OBSERVING")
+        self.assertEqual(self.hold_plan()["code"], "HOLD_UNAVAILABLE")
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        s = self.status()
+        self.assertEqual(s["owner"], "terminal")
+        self.assertFalse(s["settled"])
+        self.assertEqual(s["joints"]["left_elbow"]["tolerance_deg"], .4415)
+        self.assertEqual(self.plan()["code"], "STABLE_OFFSET")
+        preview = self.hold_plan()
+        self.assertAlmostEqual(preview["joints_deg"]["left_elbow"], -9.51)
+        self.assertEqual(len(preview["joints_deg"]), 1)
+        self.assertFalse(preview["initial_takeover"])
+        self.assertEqual(self.status()["segment_id"], 1)
+        self.assertEqual(self.status()["joints"]["left_elbow"]["target_deg"], -10.)
+        before = len(self.writer.frames)
+        result = self.accept_hold(preview)
+        self.assertTrue(result["write_confirmed"])
+        self.assertEqual(result["span_s"], 2.)
+        self.assertFalse(self.plan()["success"])
+        until(lambda: self.status()["settled"], 4.5)
+        s = self.status()
+        self.assertEqual(s["owner"], "terminal")
+        self.assertEqual(s["motion_phase"], "AT_TARGET")
+        self.assertEqual(s["hold_record"]["previous_target_deg"], -10.)
+        self.assertFalse(s["hold_record"]["previous_settled"])
+        self.assertEqual(s["joints"]["left_elbow"]["target_deg"], -9.51)
+        frames = self.writer.frames[before:]
+        self.assertGreater(len(frames), 90)
+        out = [math.degrees(f.motor_cmd[20].q) for f in frames]
+        self.assertAlmostEqual(out[0], -10.)
+        self.assertAlmostEqual(out[-1], -9.51)
+        self.assertTrue(all(-1e-10 <= b - a <= .2 for a, b in zip(out, out[1:])))
+        self.assertTrue(all(m.q == 0. for f in frames for i, m in enumerate(f.motor_cmd) if i != 20))
+        self.writer.follow = True
+        next_point = self.plan(left_elbow=-9.3)
+        self.assertFalse(next_point["initial_takeover"])
+        self.assertEqual(self.commit(next_point)["segment_id"], 3)
+        until(lambda: self.status()["settled"])
+
+    def test_no_response_is_not_a_stable_retarget(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture(actual=-9.117, goal=-9.2)
+        until(lambda: self.phase() == "NO_PROGRESS")
+        self.assertEqual(self.plan()["code"], "NO_PROGRESS")
+        self.assertFalse(self.hold_plan()["success"])
+        self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_overshoot_wrong_direction_and_large_errors_block_hold(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture(actual=-9.40)
+        for value in (-9.40, -10.46, -8.96):
+            self.reader.q[20] = math.radians(value)
+            until(lambda: self.status()["joints"]["left_elbow"]["measured_deg"] == value)
+            until(lambda: self.phase() == "OFFSET_BLOCKED")
+            self.assertFalse(self.hold_plan()["success"])
+            self.assertFalse(self.plan()["success"])
+
+    def test_two_misses_are_not_retargeted(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture(extra={"right_elbow": -.5})
+        until(lambda: self.phase() == "OFFSET_BLOCKED")
+        self.assertFalse(self.hold_plan()["success"])
+
+    def test_speed_and_position_change_restart_observation(self):
+        self.arm._PLATEAU_S = .16
+        self.offset_fixture(speed=.4)
+        time.sleep(.24)
+        self.assertEqual(self.phase(), "OBSERVING")
+        self.reader.dq[20] = 0.
+        for i in range(8):
+            self.reader.q[20] = math.radians(-9.510 - .025 * (i % 2))
+            time.sleep(.04)
+            self.assertEqual(self.phase(), "OBSERVING")
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        self.reader.frozen = True
+        until(lambda: self.phase() == "OBSERVING")
+        self.assertFalse(self.hold_plan()["success"])
+        self.reader.frozen = False
+        until(lambda: self.phase() == "STABLE_OFFSET")
+
+    def test_hold_token_scope_and_confirmations(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture()
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        for arg in ({"joints": {"left_elbow": -11}}, {"duration_s": .1}, {"hold_segment": True},
+                    {"hold_segment": 0}, {"hold_segment": None}):
+            self.assertFalse(self.hold_plan(**arg)["success"])
+        p = self.hold_plan()
+        self.assertEqual(self.commit(p)["code"], "HOLD_UNCONFIRMED")
+        self.assertEqual(self.accept_hold(p)["code"], "UNKNOWN_STEP")
+        p = self.hold_plan()
+        self.arm._REVIEW_SECONDS = 0.
+        self.assertEqual(self.accept_hold(p)["code"], "REVIEW_CHANGED")
+        self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_interrupted_plateau_cannot_reuse_token(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture()
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        p = self.hold_plan()
+        self.reader.dq[20] = math.radians(1.)
+        until(lambda: self.phase() == "OBSERVING")
+        self.reader.dq[20] = 0.
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        self.assertEqual(self.accept_hold(p)["code"], "REVIEW_CHANGED")
+        self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_hold_keeps_full_body_checks_and_single_use_token(self):
+        self.arm._PLATEAU_S = .12
+        self.offset_fixture()
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        p = self.hold_plan()
+        self.reader.dq[9] = math.radians(-6.197)
+        until(lambda: not self.arm._speed_ok)
+        self.assertEqual(self.accept_hold(p)["code"], "NOT_STILL")
+        self.assertEqual(self.hold_plan()["code"], "NOT_STILL")
+        self.reader.dq[9] = 0.
+        self.wait_quiet()
+        self.assertEqual(self.accept_hold(p)["code"], "UNKNOWN_STEP")
+        self.assertEqual(self.status()["segment_id"], 1)
+
+    def test_failed_hold_is_not_repeated(self):
+        self.arm._PLATEAU_S = .14
+        self.arm._HOLD_SPAN = .2
+        self.offset_fixture()
+        until(lambda: self.phase() == "STABLE_OFFSET")
+        self.assertTrue(self.accept_hold(self.hold_plan())["success"])
+        self.reader.q[20] = math.radians(-9.35)
+        until(lambda: self.phase() == "HOLD_MISSED")
+        self.assertFalse(self.hold_plan(hold_segment=2)["success"])
+        self.assertEqual(self.plan()["code"], "HOLD_MISSED")
+        self.assertFalse(self.status()["settled"])
+        self.assertEqual(self.arm.dispatch("stop", {"expected_segment": 2})["state"], "idle")
+
+    def test_session_requires_explicit_hold_and_never_replays(self):
+        class Console(io.StringIO):
+            def isatty(self):
+                return True
+
+        self.arm._PLATEAU_S = .14
+        self.arm._HOLD_SPAN = .22
+        self.offset_fixture()
+        until(lambda: self.phase() == "STABLE_OFFSET")
+
+        def local(action, **args):
+            r = self.arm.dispatch(action, args)
+            if not r.get("success", True):
+                raise ValueError(r["code"])
+            return r
+
+        with patch.object(cli, "rpc", local), contextlib.redirect_stdout(Console()) as out:
+            with patch.object(sys, "stdin", Console("hold\n\nquit\n")):
+                cli.session(2.)
+            self.assertIn("已取消", out.getvalue())
+            self.assertEqual(self.status()["segment_id"], 1)
+            with patch.object(sys, "stdin", Console("hold\nHOLD\nstate\nquit\n")):
+                cli.session(2.)
+            self.assertIn("上一段 1 未到位", out.getvalue())
+            self.assertEqual(self.status()["segment_id"], 2)
+            self.assertTrue(self.status()["settled"])
+            self.assertEqual(self.status()["owner"], "terminal")
+
+    @contextlib.contextmanager
+    def local_cli(self):
         # Exercise the actual stdlib server handler without main.py side effects.
         module = ast.parse(Path(__file__).with_name("main.py").read_text())
         module.body = [x for x in module.body if isinstance(x, ast.FunctionDef) and x.name == "make_handler"]
@@ -335,17 +570,42 @@ class TerminalTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
         thread.start()
         try:
-            with patch.object(cli.http.client, "HTTPConnection", local), contextlib.redirect_stdout(io.StringIO()):
-                with patch.object(cli, "confirm", return_value=False):
-                    cli.send({"left_elbow": -.2}, .1)
-                self.assertFalse(self.writer.frames)
-                with patch.object(cli, "confirm", return_value=True):
-                    cli.send({"left_elbow": -.2}, .1)
-                self.assertTrue(cli.state()["settled"])
+            with patch.object(cli.http.client, "HTTPConnection", local), contextlib.redirect_stdout(io.StringIO()) as out:
+                yield out
         finally:
             server.shutdown()
             server.server_close()
             thread.join(1)
+
+    def test_local_mcp_and_cli(self):
+        with self.local_cli():
+            with patch.object(cli, "confirm", return_value=False):
+                cli.send({"left_elbow": -.2}, .1)
+            self.assertFalse(self.writer.frames)
+            with patch.object(cli, "confirm", return_value=True):
+                cli.send({"left_elbow": -.2}, .1)
+            self.assertTrue(cli.state()["settled"])
+
+    def test_offset_through_mcp_cli(self):
+        self.arm._PLATEAU_S = .15
+        self.arm._HOLD_SPAN = .22
+        self.offset_fixture()
+        with self.local_cli() as out:
+            with self.assertRaises(cli.IncompleteStep):
+                cli.wait_for_arrival({"segment_id": 1, "span_s": .1})
+            self.assertIn("STABLE_OFFSET", out.getvalue())
+            self.assertIn("0.44150", out.getvalue())
+            self.assertFalse(cli.state()["settled"])
+            with patch.object(cli, "confirm", return_value=True) as confirm:
+                cli.hold()
+                confirm.assert_called_once_with("HOLD")
+                self.assertTrue(cli.state()["settled"])
+                self.writer.follow = True
+                cli.send({"left_elbow": -9.3}, .1)
+                confirm.assert_called_with("SEND")
+                self.assertEqual(cli.state()["segment_id"], 3)
+                self.assertTrue(cli.release())
+                self.assertEqual(cli.state()["state"], "idle")
 
 
 class InputTests(unittest.TestCase):

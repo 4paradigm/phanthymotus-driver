@@ -1667,10 +1667,17 @@ class ArmControlPlugin:
         self._feedback_error = "waiting for rt/lowstate"
         self._settled_since = self._final_at = None
         self._tolerances = {}
+        self._quiet_since = None
+        self._quiet_bounds = {}
+        self._current_dq = None
+        self._step_origin = {}
+        self._hold_record = None
         self._writing = False
         self._segment_id = 0
         self._accepted_id = self._last_write_at = None
         self._prepared = None
+        # Only an idle -> terminal transition with no DDS write attempted.
+        self._pending_takeover = None
         self._terminal = False
         self._elapsed = 0.0
         # Smooth-segment state. Each _set_targets call opens a segment that
@@ -1729,6 +1736,15 @@ class ArmControlPlugin:
     _QUIET_SPEED = math.radians(5.0)
     _ARRIVAL_S = 0.10
     _ARRIVAL_SPEED = math.radians(2.0)
+    # Observe a plateau after the final command. Never infer contact-free
+    # motion or successful tracking from low velocity alone.
+    _PLATEAU_S = .75
+    _PLATEAU_GAP = .05
+    _PLATEAU_SPEED = math.radians(.25)
+    _PLATEAU_SPAN = math.radians(.02)
+    _MIN_RESPONSE = math.radians(.05)
+    _HOLD_TOL = math.radians(.05)
+    _HOLD_SPAN = 2.
     _POSITION_TOL = math.radians(0.5)
     _TERMINAL_INCREMENT = math.radians(0.2)
     _REVIEW_DRIFT = math.radians(0.2)
@@ -1775,8 +1791,10 @@ class ArmControlPlugin:
                 self._invalidate_feedback("rt/lowstate timed out")
             if self._tick is not None and not 0 < (tick - self._tick) % 2**32 < 2**31:
                 return  # a duplicate or an older sample must not refresh the clock
+            if self._sample_time is None or now - self._sample_time > self._PLATEAU_GAP:
+                self._quiet_since = None
             self._tick, self._sample_time = tick, now
-            self._current_q, self._motor_flags = q, flags
+            self._current_q, self._current_dq, self._motor_flags = q, dq, flags
             self._feedback_error = None
             self._state_ready.set()
             if self._prepared is not None:
@@ -1786,9 +1804,10 @@ class ArmControlPlugin:
                 # feed new telemetry back into the full-body hold reference.
                 self._hold_q = q.copy()
                 self._seg_current = q.copy()
-            if self._prepared and (flags or max(abs(a - b) for a, b in zip(
-                    q, self._prepared["pose"])) > self._REVIEW_DRIFT):
-                self._prepared["invalid"] = True
+            review = self._prepared or self._pending_takeover
+            if review and (flags or max(abs(a - b) for a, b in zip(
+                    q, review["pose"])) > self._REVIEW_DRIFT):
+                review["invalid"] = True
             # Admission uses the latest complete sample. Arrival is independent.
             self._speed_ok = not flags and max(map(abs, dq)) <= self._QUIET_SPEED
             if flags and self._active:
@@ -1804,6 +1823,75 @@ class ArmControlPlugin:
                 self._settled_since = None
             elif self._settled_since is None:
                 self._settled_since = now
+            self._observe_plateau(now, q, dq)
+            if review and review.get("hold_segment") is not None:
+                # A review is tied to a continuous observation, even if the
+                # arm moves away and returns to the same angle before commit.
+                if (self._quiet_since != review["quiet_since"]
+                        or self._phase(now) != "STABLE_OFFSET"
+                        or any(abs(q[i] - review["pose"][i]) > self._PLATEAU_SPAN
+                               for i in self._target_q)):
+                    review["invalid"] = True
+
+    def _observe_plateau(self, now, q, dq):
+        if (not self._active or not self._terminal or not self._target_q
+                or self._final_at is None or now <= self._final_at
+                or self._last_error or self._release_started_at is not None
+                or any(abs(dq[i]) > self._PLATEAU_SPEED for i in self._target_q)):
+            self._quiet_since = None
+            return
+        if self._quiet_since is not None:
+            for i, bounds in self._quiet_bounds.items():
+                bounds[0] = min(bounds[0], q[i])
+                bounds[1] = max(bounds[1], q[i])
+                if bounds[1] - bounds[0] > self._PLATEAU_SPAN:
+                    self._quiet_since = None
+                    break
+        if self._quiet_since is None:
+            self._quiet_since = now
+            self._quiet_bounds = {i: [q[i], q[i]] for i in self._target_q}
+
+    def _plateau(self, now):
+        return (self._quiet_since is not None and self._fresh(now)
+                and now - self._sample_time <= self._PLATEAU_GAP
+                and self._sample_time - self._quiet_since >= self._PLATEAU_S)
+
+    def _misses(self):
+        return [i for i, v in self._target_q.items()
+                if abs(self._current_q[i] - v) > self._tolerances[i]]
+
+    def _phase(self, now):
+        if self._last_error:
+            return "FAULT"
+        if self._release_started_at is not None:
+            return "RELEASING"
+        if not self._active:
+            return "IDLE"
+        if not self._fresh(now):
+            return "STALE"
+        if self._final_at is None:
+            return "INTERPOLATING"
+        if self._settled(now):
+            return "AT_TARGET"
+        if not self._plateau(now):
+            return "OBSERVING"
+        missed = self._misses()
+        if not missed:
+            return "OBSERVING"
+        if self._hold_record is not None:
+            return "HOLD_MISSED"
+        if len(missed) != 1 or missed[0] not in self._step_origin:
+            return "OFFSET_BLOCKED"
+        i = missed[0]
+        start, actual, goal = self._step_origin[i], self._current_q[i], self._target_q[i]
+        if abs(actual - start) < self._MIN_RESPONSE:
+            return "NO_PROGRESS"
+        # Only a partial response in the requested direction, without
+        # overshoot, inside the existing absolute position tolerance.
+        if (not (start < actual < goal or goal < actual < start)
+                or abs(goal - actual) > self._POSITION_TOL):
+            return "OFFSET_BLOCKED"
+        return "STABLE_OFFSET"
 
     def _poll_feedback(self):
         while not self._stop_event.is_set():
@@ -1821,6 +1909,7 @@ class ArmControlPlugin:
     def _settled(self, now):
         return bool(self._active and self._fresh(now) and not self._last_error
                     and self._release_started_at is None and self._settled_since is not None
+                    and (self._hold_record is None or self._plateau(now))
                     and self._sample_time - self._settled_since >= self._ARRIVAL_S)
 
     def _matched(self):
@@ -1856,6 +1945,19 @@ class ArmControlPlugin:
         """
         u = max(0.0, min(1.0, progress))
         return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+    def _cancel_takeover_locked(self, error):
+        # No publisher call yet. Do not start a hold or a release sequence.
+        self._pending_takeover["rejection"] = error
+        self._pending_takeover = None
+        self._active = self._streaming = self._terminal = False
+        self._target_q.clear()
+        self._seg_start.clear()
+        self._tolerances.clear()
+        self._seg_span = self._elapsed = 0.0
+        self._hold_q = self._current_q.copy()
+        self._seg_current = self._current_q.copy()
+        self._changed.notify_all()
 
     def _write_command(self, dt: float):
         with self._changed:
@@ -1906,10 +2008,28 @@ class ArmControlPlugin:
                 upper = name.startswith(("waist", "neck", "shoulder", "elbow", "wrist"))
                 motor.kp = kp * (1.0 - ratio if upper else 1.0)
             with self._changed:
-                if self._last_error or release != self._release_started_at or self._stop_event.is_set():
+                if (self._last_error or release != self._release_started_at
+                        or self._stop_event.is_set() or not self._active):
                     self._writing = False
                     self._changed.notify_all()
                     return
+                # New feedback may arrive during frame construction. Recheck
+                # only on initial terminal acquisition, never mid-motion.
+                review = self._pending_takeover
+                if review is not None:
+                    error = self._ready_error() or self._measurement_error()
+                    if not error and not self._power_ok():
+                        error = self._error("POWER_UNCONFIRMED", "PAC changed before first write")
+                    if not error and (review["invalid"] or
+                                      time.monotonic() - review["created"] > self._REVIEW_SECONDS):
+                        error = self._error("REVIEW_CHANGED", "Expired or pose drifted before first write")
+                    if error:
+                        self._writing = False
+                        self._cancel_takeover_locked(error)
+                        return
+                    # Once a write is attempted, keep the existing SDK
+                    # failure path. Do not report an unconfirmed write as idle.
+                    self._pending_takeover = None
             if self._publisher.Write(command) is not True:
                 raise RuntimeError("SDK Write did not return True")
         except Exception as exc:
@@ -2109,6 +2229,8 @@ class ArmControlPlugin:
                         expected_segment != self._segment_id or not self._terminal):
                     return self._error("ARM_CHANGED", "Terminal segment changed")
                 self._prepared = None
+                if self._pending_takeover is not None and not self._last_error:
+                    self._cancel_takeover_locked(self._error("ARM_INTERRUPTED", "Stopped before takeover"))
                 if not self._active and not shutdown and not self._last_error:
                     return {"success": True, "state": "idle"}
                 if self._active and not self._last_error:
@@ -2149,7 +2271,7 @@ class ArmControlPlugin:
                 return self._error("DDS_UNAVAILABLE", "No matched rt/lowcmd reader")
             return None
 
-    def _step_error(self, now):
+    def _step_error(self, now, hold_segment=None):
         error = self._ready_error()
         if error:
             return error
@@ -2157,8 +2279,20 @@ class ArmControlPlugin:
             return self._error("POWER_UNCONFIRMED", "PAC emergency-stop state unknown, stale or active")
         if self._active and not self._terminal:
             return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
-        if self._active and not self._settled(now):
-            return self._error("ARM_MOVING", "Previous step has not settled on measured feedback")
+        if hold_segment is not None:
+            if (type(hold_segment) is not int or hold_segment != self._segment_id
+                    or self._phase(now) != "STABLE_OFFSET"):
+                return self._error("HOLD_UNAVAILABLE", "No eligible measured offset for this segment")
+        elif self._active and not self._settled(now):
+            phase = self._phase(now)
+            if phase == "INTERPOLATING":
+                return self._error("ARM_MOVING", "Previous interpolation is still in progress")
+            if phase == "STABLE_OFFSET":
+                return self._error(phase, "实测稳定但未到位。排除接触和故障后可单独预览 hold")
+            return self._error(phase, "未达到实测到位条件，禁止追加目标。请查看 state")
+        return self._measurement_error()
+
+    def _measurement_error(self):
         if not self._speed_ok:
             return self._error("NOT_STILL", "Latest 31-axis feedback exceeds the speed limit")
         for controls in (ARM_JOINT_CONTROLS, HEAD_JOINT_CONTROLS, WAIST_JOINT_CONTROLS):
@@ -2168,6 +2302,14 @@ class ArmControlPlugin:
         return None
 
     def _prepare_step(self, args):
+        if "hold_segment" in args:
+            # Use the same localhost-only two-phase protocol. A hold cannot
+            # take a caller-supplied angle, custom speed or arbitrary duration.
+            if (set(args) - {"_tool_name"} != {"hold_segment"}
+                    or type(args["hold_segment"]) is not int):
+                return self._error("INVALID_ARGUMENT", "hold requires just an integer segment id")
+            with self._changed:
+                return self._review_step(None, self._HOLD_SPAN, args["hold_segment"])
         raw = args.get("joints")
         if not isinstance(raw, dict) or not raw:
             return self._error("INVALID_ARGUMENT", "Provide at least one arm angle in degrees")
@@ -2181,24 +2323,39 @@ class ArmControlPlugin:
         if error:
             return error
         with self._changed:
-            now = time.monotonic()
-            error = self._step_error(now)
-            if error:
-                return error
-            token = uuid.uuid4().hex
-            self._prepared = {
-                "token": token, "created": now, "tick": self._tick, "pose": self._current_q.copy(),
-                "targets": targets, "span": span, "invalid": False,
-            }
-            return {"success": True, "step_id": token, "expires_s": self._REVIEW_SECONDS,
-                    "joints_deg": raw.copy(), "initial_takeover": not self._active,
-                    "snapshot": self._joint_state()}
+            return self._review_step(targets, span, None, raw)
+
+    def _review_step(self, targets, span, hold_segment, raw=None):
+        now = time.monotonic()
+        error = self._step_error(now, hold_segment)
+        if error:
+            return error
+        if hold_segment is not None:
+            i, = self._misses()
+            name = ADAM_PRO_JOINTS[i]
+            key = next(k for k, val in ARM_JOINT_CONTROLS.items() if val[1] == name)
+            targets = {name: self._current_q[i]}
+            raw = {key: math.degrees(self._current_q[i])}
+        token = uuid.uuid4().hex
+        self._prepared = {
+            "token": token, "created": now, "tick": self._tick, "pose": self._current_q.copy(),
+            "targets": targets, "span": span, "invalid": False,
+            "hold_segment": hold_segment, "quiet_since": self._quiet_since,
+        }
+        return {"success": True, "step_id": token, "expires_s": self._REVIEW_SECONDS,
+                "joints_deg": raw.copy(), "initial_takeover": not self._active,
+                "hold_segment": hold_segment, "snapshot": self._joint_state()}
 
     def _commit_step(self, args):
         with self._changed:
             plan = self._prepared
             if plan is None or args.get("step_id") != plan["token"]:
                 return self._error("UNKNOWN_STEP", "Step missing, already used or replaced")
+            if plan["hold_segment"] is not None and (
+                    type(args.get("confirm_hold")) is not int
+                    or args["confirm_hold"] != plan["hold_segment"]):
+                self._prepared = None
+                return self._error("HOLD_UNCONFIRMED", "Separate hold confirmation required")
             # Wait for evidence that the stream is live, without holding up
             # the DDS reader or stop. A second confirmation cannot reuse it.
             self._changed.wait_for(
@@ -2221,7 +2378,7 @@ class ArmControlPlugin:
                 return self._error("RESOURCE_BUSY", "Previous DDS write pending")
             now = time.monotonic()
             if review is not None:
-                error = self._step_error(now)
+                error = self._step_error(now, review["hold_segment"])
                 if error:
                     return error
                 if (review["invalid"] or now - review["created"] > self._REVIEW_SECONDS
@@ -2237,12 +2394,17 @@ class ArmControlPlugin:
                 return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
             self._prepared = None
             self._terminal = review is not None
-            self._stage_locked(targets, preferred_span, velocity_limit)
+            self._pending_takeover = review if not self._active else None
+            hold = review is not None and review["hold_segment"] is not None
+            self._stage_locked(targets, preferred_span, velocity_limit, hold=hold)
             serial = self._segment_id
             self._changed.wait_for(
                 lambda: self._accepted_id == serial or self._segment_id != serial
+                or (review is not None and "rejection" in review)
                 or self._last_error or self._release_started_at is not None
                 or self._stop_event.is_set(), timeout=0.25)
+            if review is not None and "rejection" in review:
+                return review["rejection"]
             if (self._segment_id != serial or self._release_started_at is not None
                     or self._stop_event.is_set()):
                 return self._error("ARM_INTERRUPTED", "Segment superseded or stopped")
@@ -2254,7 +2416,7 @@ class ArmControlPlugin:
                         "segment_id": serial, "span_s": self._seg_span, "protocol": "rt/lowcmd"}
             return None
 
-    def _stage_locked(self, targets, preferred_span=None, velocity_limit=None):
+    def _stage_locked(self, targets, preferred_span=None, velocity_limit=None, *, hold=False):
         if not self._active:
             self._hold_q = self._current_q.copy()
             self._seg_current = self._hold_q.copy()
@@ -2262,8 +2424,20 @@ class ArmControlPlugin:
             self._last_write_at = None
         self._segment_id += 1
         self._final_at = self._settled_since = None
+        self._quiet_since = None
+        self._quiet_bounds.clear()
+        self._hold_record = None
         self._elapsed = 0.0
         changed = {self._joint_index(name): value for name, value in targets.items()}
+        self._step_origin = {i: self._current_q[i] for i in changed}
+        if hold:
+            i, = changed
+            self._hold_record = {
+                "segment_id": self._segment_id - 1, "joint": ADAM_PRO_JOINTS[i],
+                "previous_target_deg": round(math.degrees(self._target_q[i]), 5),
+                "measured_deg": round(math.degrees(self._current_q[i]), 5),
+                "previous_settled": False,
+            }
         self._target_q.update(changed)
         self._seg_start = {i: self._seg_current[i] for i in self._target_q}
         self._seg_started_at = time.monotonic()
@@ -2279,6 +2453,8 @@ class ArmControlPlugin:
             self._tolerances[i] = (min(self._POSITION_TOL, delta / 2)
                                    if self._terminal and delta >= math.radians(0.02)
                                    else self._POSITION_TOL)
+            if hold:
+                self._tolerances[i] = self._HOLD_TOL
         self._active = self._streaming = True
 
     def _preferred_span(self, args: dict) -> tuple[float | None, dict | None]:
@@ -2320,9 +2496,13 @@ class ArmControlPlugin:
                 joints[key] = {
                     "label": label,
                     "measured_deg": round(math.degrees(measured), 5) if fresh else None,
+                    "speed_deg_s": (round(math.degrees(self._current_dq[i]), 5)
+                                    if fresh and self._current_dq is not None else None),
                     "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
                                       if self._active and self._last_write_at is not None else None),
                     "target_deg": round(math.degrees(goal), 5) if goal is not None else None,
+                    "tolerance_deg": (round(math.degrees(self._tolerances[i]), 5)
+                                      if goal is not None else None),
                     "error_deg": (round(math.degrees(abs(goal - measured)), 5)
                                   if fresh and goal is not None else None),
                     "limits_deg": {"minimum": lo, "maximum": hi},
@@ -2333,6 +2513,8 @@ class ArmControlPlugin:
                           else "active" if self._active else "idle"),
                 "owner": "terminal" if self._terminal else "card" if self._active else None,
                 "tracking_joint_count": len(self._target_q), "settled": self._settled(now),
+                "motion_phase": self._phase(now),
+                "hold_record": dict(self._hold_record) if self._hold_record and self._active else None,
                 "segment_id": self._segment_id, "writes": self._writes,
                 "segment": {"span_s": round(self._seg_span, 4), "elapsed_s": round(self._elapsed, 4)},
                 "feedback_fresh": fresh, "lowstate_tick": self._tick if fresh else None,

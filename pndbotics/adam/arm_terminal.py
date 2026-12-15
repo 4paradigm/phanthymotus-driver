@@ -11,6 +11,21 @@ import time
 AXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
         "wrist_yaw", "wrist_pitch", "wrist_roll")
 NAMES = [side + "_" + axis for side in ("left", "right") for axis in AXES]
+MISSED = {
+    "STABLE_OFFSET": "反馈稳定但未到位。排除接触、卡阻和反馈异常后才能预览 hold。",
+    "NO_PROGRESS": "目标关节响应不足。请检查执行器、反馈及是否受阻，禁止追加动作。",
+    "OFFSET_BLOCKED": "偏差过大、方向异常或多个关节未到位。请停止测试。",
+    "HOLD_MISSED": "保持目标未跟上。不会再次重设目标，请停止测试。",
+}
+PHASES = {
+    "AT_TARGET": "实测已到位", "INTERPOLATING": "指令插值中", "OBSERVING": "等待连续反馈",
+    "IDLE": "空闲", "STALE": "反馈过期", "RELEASING": "正在交接", "FAULT": "故障",
+    **MISSED,
+}
+
+
+class IncompleteStep(RuntimeError):
+    """Segment not verified. Never queue or retry the next point."""
 
 
 def require(ok, why):
@@ -72,6 +87,13 @@ def show(s, plan=None):
           f"反馈年龄 {s['feedback_age_ms']} ms   到位={s['settled']}")
     print(f"DDS 匹配={s['dds_matched']}   PAC 电源检查={s['power_ok']}   "
           f"线程运行={s['worker_running']}   段号={s['segment_id']}")
+    phase = s.get("motion_phase")
+    if phase:
+        print(phase, PHASES.get(phase, "未知阶段"))
+    if s.get("hold_record"):
+        prev = s["hold_record"]
+        print(f"上一段 {prev['segment_id']} 未到位，旧目标 {prev['previous_target_deg']:.5f}°，"
+              f"复核时实测 {prev['measured_deg']:.5f}°。本段单独验证保持。")
     print("关节                       实测°   指令°  原目标°  新目标°    变化°" if plan
           else "关节                       实测°   指令°    目标°  绝对误差°")
     for name in NAMES:
@@ -85,6 +107,8 @@ def show(s, plan=None):
         else:
             line += " " + fmt(r["error_deg"])
         print(line)
+        if r.get("tolerance_deg") is not None and r.get("speed_deg_s") is not None:
+            print(f"  到位容差 ±{r['tolerance_deg']:.5f}°   实测速度 {r['speed_deg_s']:.4f}°/s")
     for key in ("motor_flags", "last_error", "feedback_error"):
         if s.get(key):
             print(key, s[key])
@@ -111,7 +135,10 @@ def wait_for_arrival(result):
             show(s)
             print("本段已满足实测到位判据。驱动继续保持，空载交接请显式使用 release。")
             return
-    raise RuntimeError("等待实测到位超时，勿叠加下一步或重复发送。驱动可能仍在工作。")
+        if s.get("motion_phase") in MISSED:
+            show(s)
+            raise IncompleteStep("本段未到位，控制权仍在终端。没有自动追加动作或释放。")
+    raise IncompleteStep("尚未确认到位或读数稳定，勿叠加或重发。请用 state 查看最新状态。")
 
 
 def send(plan, seconds=None):
@@ -132,6 +159,76 @@ def send(plan, seconds=None):
     wait_for_arrival(result)
 
 
+def hold():
+    s = state()
+    require(s.get("motion_phase") == "STABLE_OFFSET" and s["owner"] == "terminal"
+            and s["state"] == "active" and s["feedback_fresh"],
+            "仅在终端控制且出现 STABLE_OFFSET 时可预览 hold。")
+    segment = s["segment_id"]
+    review = rpc("prepare_step", hold_segment=segment)
+    plan, snap = review["joints_deg"], review["snapshot"]
+    require(review.get("hold_segment") == segment and not review["initial_takeover"]
+            and snap["segment_id"] == segment and snap["motion_phase"] == "STABLE_OFFSET"
+            and len(plan) == 1, "保持预览与本段状态不一致")
+    key, value = next(iter(plan.items()))
+    require(key in NAMES and abs(value - snap["joints"][key]["measured_deg"]) <= 1e-5,
+            "保持预览与实测值不一致")
+    show(snap, plan)
+    print(f"放弃第 {segment} 段未到位的目标。仅调整 {key} 指令至预览实测值 {value:.5f}°。")
+    print("这是新的 2 秒控制段。保持力可能改变，手臂可能再次移动或下垂。")
+    print("仅在确认空载、支撑可靠、无接触或卡阻、反馈可信、人员净空且急停可用时继续。")
+    if not confirm("HOLD"):
+        return
+    result = rpc("commit_step", step_id=review["step_id"], confirm_hold=segment)
+    require(result.get("write_confirmed") is True and result["segment_id"] == segment + 1,
+            "新保持段写入未确认，勿重复操作")
+    wait_for_arrival(result)
+
+
+def release():
+    s = state()
+    require(s["owner"] == "terminal" and s["state"] == "active", "当前无正常终端控制会话")
+    print("将停止当前插值，释放双臂、腰和颈的保持增益并停止发包。确认无负载、支撑可靠、人员已离开。")
+    if confirm("RELEASE"):
+        print(rpc("stop", expected_segment=s["segment_id"]))
+        print("驱动已停止发包。请现场核实控制权交接。")
+        return True
+    return False
+
+
+def session(seconds):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "session 须在交互终端中运行")
+    s = state()
+    require("motion_phase" in s, "当前驱动尚未部署 session 版本")
+    show(s)
+    print("直接输入关节名=绝对度数，多个用空格分开。每段需手动确认。")
+    print("state 查看，hold 预览调整保持目标，release 空载交接后退出，quit 只退出客户端。")
+    if not s["worker_running"] and s["state"] == "idle":
+        print("如需重启反馈线程，输入 start。")
+    while True:
+        line = input("arm > ").strip()
+        if not line:
+            continue
+        if line == "quit":
+            print("已退出客户端，未停止驱动。")
+            return
+        try:
+            if line == "state":
+                show(state())
+            elif line == "start":
+                require(state()["state"] == "idle", "仅限空闲状态启动线程")
+                print(rpc("start"))
+            elif line == "release":
+                if release():
+                    return
+            elif line == "hold":
+                hold()
+            else:
+                send(parse(line.split()), seconds)
+        except (IncompleteStep, ValueError) as exc:
+            print(exc, "未自动重试。请核实现场和当前状态。", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -139,6 +236,9 @@ def main():
     sub.add_parser("watch", help="约 5 Hz 查看双臂实测、指令、目标和误差")
     sub.add_parser("start", help="启动反馈和工作线程，单独调用不会发送运动指令")
     sub.add_parser("release", help="空载时释放共享的上身增益并结束写入，非急停")
+    sub.add_parser("hold", help="稳定偏差时预览一次实测位置保持，需要单独确认")
+    q = sub.add_parser("session", help="在同一个终端手动逐段输入，保留控制权")
+    q.add_argument("--seconds", type=float, default=2.0, help="普通指令的期望过渡时间")
     sub.add_parser("save", help="输出单侧或双侧实测 JSON").add_argument("side", choices=["left", "right", "both"])
     p = sub.add_parser("send", help="确认后仅提交一次多关节绝对角并等待实测反馈")
     p.add_argument("targets", nargs="*", help="关节名=绝对度数，用空格分隔，或 @文件.json")
@@ -163,12 +263,11 @@ def main():
         print(json.dumps({k: s["joints"][k]["measured_deg"] for k in NAMES
                           if args.side == "both" or k.startswith(args.side + "_")}, indent=2))
     elif args.cmd == "release":
-        s = state()
-        require(s["owner"] == "terminal" and s["state"] == "active", "当前无正常终端控制会话")
-        print("将停止当前插值，释放双臂、腰和颈的保持增益并停止发包。确认无负载、支撑可靠、人员已离开。")
-        if confirm("RELEASE"):
-            print(rpc("stop", expected_segment=s["segment_id"]))
-            print("驱动已停止发包。请现场核实控制权交接。")
+        release()
+    elif args.cmd == "session":
+        session(args.seconds)
+    elif args.cmd == "hold":
+        hold()
     else:
         items = args.targets or input("关节名=绝对度数，空格分开，或 @文件.json > ").split()
         send(parse(items), args.seconds)
