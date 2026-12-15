@@ -24,6 +24,24 @@ def pair(monkeypatch):
     return source, servo
 
 
+def test_canvas_stop_sending_cancels_preview_and_active_stream(pair):
+    source, servo = pair
+    assert "stop_sending" in source.get_tool()["inputSchema"]["x-action-params"]
+    source.dispatch("start", {"mode": "micro_z"})
+    source.dispatch("run_test", {})
+    assert source.dispatch("stop_sending", {})["state"] == "idle"
+    with pytest.raises(ValueError, match="Preview"):
+        source.dispatch("execute_micro_z", {})
+    source.dispatch("start", {"mode": "hold"})
+    source.dispatch("run_test", {})
+    source._tick()
+    assert servo._take() is not None
+    assert source.dispatch("stop_sending", {})["sent"] == 1
+    source._tick()
+    assert servo._take() is None
+    assert servo.info()["state"] == "waiting"
+
+
 def test_preview_never_publishes(pair):
     source, servo = pair
     assert source.get_tool()["topic_out"][0]["format"] == servo.get_tool()["topic_in"][0]["format"]

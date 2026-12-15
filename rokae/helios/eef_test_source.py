@@ -33,6 +33,7 @@ class EefTestSource:
         schema = action_schema({
             "start": ([], "Prepare the source without sending commands"),
             "stop": ([], "Stop publishing immediately"),
+            "stop_sending": ([], "停止发送：取消测试和预览，仅停止源卡发包，不确认机械臂停稳"),
             "info": ([], "Inspect the last packet and receiver status"),
             "run_test": ([], "micro_z 只预览；hold 会进入 ServoL"),
             "execute_micro_z": ([], "已确认现场净空和急停：执行一次 world +Z 3 mm 往返"),
@@ -171,7 +172,7 @@ class EefTestSource:
                 self.mode = mode
                 self.preview = None
                 self.result = {"state": "configured" if action == "config" else "ready", "sent": 0}
-            elif action == "stop":
+            elif action in ("stop", "stop_sending"):
                 self._finish("idle", "Stopped by operator")
             elif action in ("run_test", "execute_micro_z"):
                 if action == "execute_micro_z" and self.mode != "micro_z":

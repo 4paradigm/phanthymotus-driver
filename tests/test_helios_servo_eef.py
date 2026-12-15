@@ -90,6 +90,20 @@ def test_published_feedback_matches_advertised_fields(monkeypatch, side):
     card.publisher.publish.assert_called_once()
 
 
+def test_canvas_stop_disconnects_input_and_preserves_stop_result():
+    card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
+    assert "stop_and_disconnect" in card.get_tool()["inputSchema"]["x-action-params"]
+    node = card.node = Mock()
+    card.input_topic = "/policy/eef"
+    card._report(state="error", stop_confirmed=False, reason="halt failed")
+    result = card.dispatch("stop_and_disconnect", {})
+    assert result["stop_confirmed"] is False and result["reason"] == "halt failed"
+    assert card.info()["input_topic"] is None and card.cancelled.is_set()
+    assert card.dispatch("stop_and_disconnect", {})["state"] == "idle"
+    card.ros2.executor_core.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+
+
 def test_canvas_can_replay_arm_config_without_reconnecting():
     card = HeliosServoEef({"state_url": "ws://localhost:8888/ws"}, "helios", Mock(), threading.Lock())
     card.dispatch("config", {"side": "right"})

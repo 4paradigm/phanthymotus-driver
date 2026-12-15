@@ -2,6 +2,8 @@
 
 ## 联调分支：画布测试
 
+画布中 `eef_test_source.stop_sending`（停止发送）取消当前测试和预览，仅停止后续发包。接收端使用 `servo_eef.stop_and_disconnect`（停止并断开）。
+
 本分支在同一个 Helios 镜像中注册 `eef_test_source` 和 `servo_eef`。正式分支的旧镜像没有测试源。
 
 1. 先单独使用 `eef_test_source`，选 `preview` 并执行 `run_test`。在 `info` 中查看 `sample` 和 `sent=0`；预览不发布消息。
@@ -23,6 +25,8 @@
 `servo_eef` 订阅 Motus `control/eef`，连续跟踪选定手臂的 TCP 位姿。第一版使用 iNex SDK 1.0.3 的单臂 ServoL，支持左臂或右臂。标准部署和直接运行均默认关闭，只有显式设置 `HELIOS_SERVO_EEF_ENABLED=1` 才允许启动。真机验收完成并记录结果前，仅在受控验证环境中启用。
 
 ## 画布和数据
+
+画布动作 `stop_and_disconnect`（停止并断开）结束跟随并断开输入订阅。`pause` 保留订阅。断开后需重新 `start`；`idle` 仅表示卡片空闲，实际停稳应另核对 `stop_confirmed` 和现场状态。
 
 每条指令必须携带 `obs_stamp_ms`，即生成该指令所依据的观测采集时间（Unix 毫秒）。缺少该字段或观测已过期（有效期 500 ms）时，驱动拒绝指令。不要用指令生成时间 `stamp_ms` 代替采集时间。
 

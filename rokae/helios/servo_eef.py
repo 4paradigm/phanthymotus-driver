@@ -195,6 +195,7 @@ class HeliosServoEef:
         schema = action_schema({
             "start": ([], "Connect to the upstream TCP stream"),
             "stop": ([], "Stop following and disconnect the input"),
+            "stop_and_disconnect": ([], "停止并断开：停止末端跟随并断开输入订阅"),
             "info": ([], "Read selected arm, actual TCP and stream status"),
             "pause": ([], "Stop following and confirm the arm has stopped"),
             "resume": ([], "Accept new TCP commands after a pause"),
@@ -304,7 +305,7 @@ class HeliosServoEef:
         if action in ("info", self.PREFIX):
             return self.info()
         with self.lifecycle:
-            if action == "stop":
+            if action in ("stop", "stop_and_disconnect"):
                 return self._stop()
             if action == "pause":
                 return self._pause()
