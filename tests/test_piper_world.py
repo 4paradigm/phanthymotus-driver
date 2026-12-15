@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from agilex.piper.dual.world import WorldCard, geo
-from agilex.piper.dual.world.session import Session
+from agilex.piper.dual.world.session import Session, observe
 from agilex.piper.dual.world.streams import stationary
 from common.vendor_runtime import DriverBundle
 
@@ -106,12 +106,13 @@ def test_automatic_lens_and_arm_sampling():
     jpg = cv2.imencode(".jpg", board())[1].tobytes()
 
     def collect(t):
-        return session.capture("lens", "left", {}, {"left": (t, jpg)})
+        return session.capture_lenses(observe({"left": (t, jpg)}, ["left"]))["left"]
 
-    assert not collect(10)["accepted"]
-    assert not collect(10)["accepted"]
-    assert collect(10.4)["accepted"]
-    assert not collect(10.8)["accepted"]
+    collect(10)
+    collect(10)
+    assert not session.images["left"]
+    collect(10.4)
+    collect(10.8)
     assert len(session.images["left"]) == 1
     session = draft()
     session.clear_poses()
@@ -142,7 +143,17 @@ def test_public_contract_and_phone_qr(tmp_path):
     props = spec["inputSchema"]["properties"]
     assert spec["title"] == "Dual-arm world calibration"
     assert {"const": "calibration_board", "title": "Calibration board"} in props["action"]["oneOf"]
-    for field in ("action", "view", "side", "source", "target"):
+    assert not {"view", "side"} & props.keys()
+    assert [a["const"] for a in props["action"]["oneOf"] if a["const"] not in ("start", "stop", "info")] == [
+        "calibration_board",
+        "begin",
+        "collect_arm",
+        "solve",
+        "apply",
+        "read",
+        "convert",
+    ]
+    for field in ("action", "source", "target"):
         options = props[field]["oneOf"]
         assert [o["const"] for o in options] == props[field]["enum"]
         assert all(o["title"].isascii() and o["title"][0].isupper() for o in options)
@@ -218,24 +229,24 @@ def test_capture_continues_without_a_browser(tmp_path):
     card = WorldCard(config(tmp_path), "bench", None)
     card.resources = ExitStack()
     card.dispatch("begin", {"width_mm": WIDTH})
-    card.dispatch("collect_lens", {"view": "front"})
     jpg = cv2.imencode(".jpg", board())[1].tobytes()
     for t in [12, 12.4]:
         with patch("agilex.piper.dual.world.time.time", return_value=t):
             card.streams.images["front"] = (t, jpg)
             card.capture()
-    assert card.frame()[1]["进度"] == "1 / 12"
-    card.dispatch("pause", {})
-    assert not card.collecting
-    assert card.dispatch("read", {})["draft"]["images"]["front"] == 1
-    with pytest.raises(ValueError):
-        card.dispatch("collect_arm", {"side": "right"})
+    assert "全局1/12" in card.frame()[1]["进度"]
+    assert card.dispatch("read", {})["draft"]["images"] == {"front": 1, "left": 0, "right": 0}
+    with pytest.raises(ValueError, match="左、右"):
+        card.dispatch("collect_arm", {})
+    assert card.collecting == "lens"
     card.stop()
+    assert card.collecting is None
 
 
 def test_commit_reload_transform_and_expiry(tmp_path):
     cfg = config(tmp_path)
     card = WorldCard(cfg, "bench", None)
+    card.resources = ExitStack()
     with pytest.raises(ValueError):
         card.dispatch("begin", {"width_mm": -1})
     with pytest.raises(ValueError):
@@ -248,6 +259,7 @@ def test_commit_reload_transform_and_expiry(tmp_path):
     assert restored.dispatch("info", {})["calibrated"]
     converted = restored.dispatch("convert", {"source": "world", "target": "left", "pose_mm_deg": [0] * 6})
     np.testing.assert_allclose(geo.from_pose(converted["pose_mm_deg"]), np.linalg.inv(LEFT), atol=1e-6)
+    restored.resources = ExitStack()
     restored.dispatch("begin", {"width_mm": WIDTH})
     with pytest.raises(ValueError):
         restored.dispatch("apply", {})
@@ -268,3 +280,69 @@ def test_commit_reload_transform_and_expiry(tmp_path):
         restored.dispatch("convert", {"source": "left_camera", "target": "right", "pose_mm_deg": [0] * 6})
     cfg["sources"]["left"] = "/other"
     assert not WorldCard(cfg, "bench", None).dispatch("info", {})["calibrated"]
+
+
+def test_combined_capture_auto_fits_each_camera_and_shares_the_front(tmp_path):
+    card = WorldCard(config(tmp_path), "bench", None)
+    card.resources = ExitStack()
+    card.dispatch("begin", {"width_mm": WIDTH})
+    rng = np.random.default_rng(91)
+    observations = {}
+
+    def sample():
+        with patch("agilex.piper.dual.world.observe", return_value=observations):
+            card.capture()
+
+    t = 100
+    for i in range(14):
+        projection = project(
+            geo.from_pose(rng.uniform([-80, -60, 210, -25, -22, -15], [0, 0, 380, 20, 24, 15]))
+        )
+        for _ in range(2):
+            t += 0.4
+            observations = {v: (t, (640, 480), projection) for v in geo.VIEWS}
+            if i == 0:
+                observations["right"] = None
+            sample()
+        if i == 0:
+            assert card.session.summary()["images"] == {"front": 1, "left": 1, "right": 0}
+        if card.collecting is None:
+            break
+    assert set(card.session.cameras) == set(geo.VIEWS)
+    assert card.collecting is None
+    assert card.frame()[1]["进度"] == "三路内参完成"
+    card.dispatch("collect_arm", {})
+    pixels = project(np.linalg.inv(FRONT) @ BOARD)
+    for t in [10, 10.4]:
+        observations = {v: (t, (640, 480), pixels) for v in geo.VIEWS}
+        q = [(t - 0.1 * i, np.zeros(6)) for i in range(5, -1, -1)]
+        with patch.object(card.streams, "snapshot", return_value=({"left": q, "right": q}, {})):
+            sample()
+    assert card.session.summary()["poses"] == {"left": 1, "right": 1}
+    with pytest.raises(ValueError, match="姿态"):
+        card.dispatch("solve", {})
+    assert card.collecting == "arm"
+    assert "左1/13" in card.frame()[1]["进度"]
+    card.stop()
+
+
+def test_camera_fit_failure_keeps_other_cameras_and_arm_capture_is_independent():
+    session = Session(WIDTH)
+    pixels = project(np.linalg.inv(FRONT) @ BOARD)
+    session.images = {v: [pixels + np.float32(30 * i) for i in range(1, 12)] for v in geo.VIEWS}
+    session.previous = {v: (9.6, pixels) for v in geo.VIEWS}
+    cameras = draft().cameras
+    with patch.object(
+        geo, "intrinsics", side_effect=[cameras["front"], ValueError("需要更多角度"), cameras["right"]]
+    ):
+        session.capture_lenses({v: (10, (640, 480), pixels) for v in geo.VIEWS})
+    assert set(session.cameras) == {"front", "right"}
+    session.cameras["left"] = cameras["left"]
+    session.clear_poses()
+    history = [(i / 10, np.zeros(6)) for i in range(95, 101)]
+    for t in (9.6, 10):
+        session.capture_arms(
+            {"left": None, "right": (t, (640, 480), pixels), "front": (t, (640, 480), pixels)},
+            {"left": [], "right": history},
+        )
+    assert session.summary()["poses"] == {"left": 0, "right": 1}

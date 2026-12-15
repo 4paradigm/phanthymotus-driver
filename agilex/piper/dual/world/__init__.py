@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 from threading import RLock
 
-import cv2
 import numpy as np
 
 from agilex.piper.cards import choice
@@ -15,7 +14,7 @@ from common.vendor_runtime import action_schema, tool
 
 from . import geometry as geo
 from .model import model
-from .session import Session
+from .session import Session, observe
 from .streams import Streams
 
 FRAMES = [
@@ -58,21 +57,22 @@ class WorldCard:
 
     def get_tools(self):
         actions = {
-            "read": ([], "Read both arms' joint angles, link 6 poses and sample counts."),
             "calibration_board": ([], "Open the data stream and scan the QR code for the checkerboard."),
-            "begin": (["width_mm"], "Start a new draft with the measured width of ten squares in mm."),
-            "collect_lens": (["view"], "Move the board and hold it still at 12 or more angles per camera."),
-            "fit": (["view"], "Estimate intrinsics for the selected camera."),
-            "collect_arm": (["side"], "Keep the board fixed. Hold each arm still in at least 13 poses."),
-            "pause": ([], "Pause automatic sampling and keep the current draft."),
-            "clear_poses": ([], "Discard both arms' pose samples and keep camera intrinsics."),
+            "begin": (
+                ["width_mm"],
+                "Start a new draft. Move the board to collect at least 12 views per camera.",
+            ),
+            "collect_arm": (
+                [],
+                "Restart pose capture for both arms. Keep the board fixed and hold at least 13 poses per arm.",
+            ),
             "solve": ([], "Compute transforms and validate against the last three poses per arm."),
-            "apply": ([], "Save the calibration. Reopen the stream to refresh the model."),
+            "apply": ([], "Save the calibration. Reopen the data stream to refresh the model."),
+            "read": ([], "Read joint angles, link 6 poses, sample counts and the saved profile."),
             "convert": (
                 ["source", "target", "pose_mm_deg"],
                 "Transform XYZ and roll, pitch, yaw between frames.",
             ),
-            "profile": ([], "Read the active camera parameters, transforms and validation errors."),
             "start": ([], "Start subscriptions and monitoring."),
             "stop": ([], "Stop sampling and monitoring."),
             "info": ([], "Read the current status."),
@@ -86,10 +86,6 @@ class WorldCard:
                     "title": "Board width (mm)",
                     "description": "Measure all ten squares along the long edge, excluding the white border.",
                 },
-                "view": choice(
-                    "Camera", [("front", "Front"), ("left", "Left wrist"), ("right", "Right wrist")], "front"
-                ),
-                "side": choice("Arm", [("left", "Left arm"), ("right", "Right arm")], "left"),
                 "source": choice("Source frame", FRAMES, "world"),
                 "target": choice("Target frame", FRAMES, "left"),
                 "pose_mm_deg": {
@@ -103,23 +99,18 @@ class WorldCard:
             },
         )
         labels = {
-            "read": "Get status",
             "calibration_board": "Calibration board",
-            "begin": "New calibration",
-            "collect_lens": "Collect camera samples",
-            "fit": "Calibrate camera",
-            "collect_arm": "Collect arm poses",
-            "pause": "Pause sampling",
-            "clear_poses": "Clear arm poses",
+            "begin": "Calibrate cameras",
+            "collect_arm": "Calibrate arms",
             "solve": "Solve and validate",
             "apply": "Save and apply",
+            "read": "Get status",
             "convert": "Transform pose",
-            "profile": "View calibration",
             "start": "Start",
             "stop": "Stop",
             "info": "Info",
         }
-        schema["properties"]["action"].update(choice("Action", labels.items(), "read"))
+        schema["properties"]["action"].update(choice("Action", labels.items(), "calibration_board"))
         for action, (fields, _) in actions.items():
             if fields:
                 schema["x-action-params"][action]["required"] = fields
@@ -145,7 +136,12 @@ class WorldCard:
         with self.lock:
             if self.resources is None:
                 self.resources = self.streams.subscribe(
-                    self.ros, self.namespace, self.outputs, self.board_output["topic"], self.frame, self.capture
+                    self.ros,
+                    self.namespace,
+                    self.outputs,
+                    self.board_output["topic"],
+                    self.frame,
+                    self.capture,
                 )
 
     def stop(self):
@@ -158,14 +154,28 @@ class WorldCard:
 
     def capture(self):
         with self.lock:
-            if not self.collecting:
+            stage, session = self.collecting, self.session
+            if not stage:
                 return
-            stage, view = self.collecting
-            try:
-                result = self.session.capture(stage, view, *self.streams.snapshot(time.time()))
-                self.notice = result["message"]
-            except (ValueError, cv2.error) as exc:
-                self.notice = str(exc)
+            views = [v for v in geo.VIEWS if stage == "arm" or v not in session.cameras]
+            joints, frames = self.streams.snapshot(time.time())
+        # Chessboard detection runs outside the lock so live poses keep updating.
+        detections = observe(frames, views)
+        with self.lock:
+            if session is not self.session or stage != self.collecting:
+                return
+            if stage == "lens":
+                messages = session.capture_lenses(detections)
+                if len(session.cameras) == len(geo.VIEWS):
+                    self.collecting = None
+                    self.notice = "三路完成。手机平放后执行 Calibrate arms"
+                    return
+            else:
+                messages = session.capture_arms(detections, joints)
+                if all(len(rows) >= geo.MIN_TRAIN + geo.HOLDOUT for rows in session.samples.values()):
+                    self.notice = "可执行 Solve and validate"
+                    return
+            self.notice = " · ".join(LABELS[v] + " " + msg for v, msg in messages.items())
 
     def _status(self):
         now = time.time()
@@ -215,14 +225,22 @@ class WorldCard:
                 "进度": "—",
                 "提示": self.notice or "—",
             }
-            if collecting:
-                stage, view = collecting
-                lens = stage == "lens"
-                rows = session.images[view] if lens else session.samples[view]
-                values["采样"] = LABELS[view] + ("内参" if lens else "臂外参")
-                values["进度"] = f"{len(rows)} / {geo.MIN_INTRINSIC if lens else geo.MIN_TRAIN + geo.HOLDOUT}"
+            if collecting == "lens":
+                values["采样"] = "三路内参"
+                values["进度"] = " ".join(
+                    LABELS[v]
+                    + ("✓" if v in session.cameras else f"{len(session.images[v])}/{geo.MIN_INTRINSIC}")
+                    for v in geo.VIEWS
+                )
+            elif collecting == "arm":
+                values["采样"] = "双臂外参"
+                values["进度"] = " ".join(
+                    f"{LABELS[s]}{len(session.samples[s])}/{geo.MIN_TRAIN + geo.HOLDOUT}" for s in geo.ARMS
+                )
             elif session and session.candidate:
                 values["进度"] = f"草稿臂距 {session.candidate['base_spacing_mm']:.1f} mm"
+            elif session and len(session.cameras) == len(geo.VIEWS):
+                values["进度"] = "三路内参完成"
             elif self.profile:
                 values["进度"] = f"臂距 {self.profile['base_spacing_mm']:.1f} mm"
         joints = []
@@ -262,7 +280,7 @@ class WorldCard:
                     "topic_out": [self.board_output],
                     "message": "Open the data stream and scan the QR code. Measure the ten squares "
                     "along the long edge in mm, excluding the white border. "
-                    "Run Get status or New calibration and reopen the stream to see the arms.",
+                    "Run Get status or Calibrate cameras and reopen the stream to see the arms.",
                 }
             if action == "info":
                 status = self._status()[0]
@@ -277,8 +295,8 @@ class WorldCard:
                 self.start()
             elif action == "stop":
                 self.stop()
-            elif action == "profile":
-                return {"profile": self.profile}
+            elif action == "read":
+                return {**self._status()[0], "profile": self.profile}
             elif action == "convert":
                 _, frames = self._status()
                 source, target = args.get("source"), args.get("target")
@@ -288,40 +306,29 @@ class WorldCard:
                 out = np.linalg.inv(frames[target]) @ frames[source] @ p
                 return {"frame": target, "pose_mm_deg": geo.pose(out)}
             elif action == "begin":
+                if self.resources is None:
+                    raise ValueError("Start the card before sampling.")
                 self.session = Session(float(args.get("width_mm", 0)))
-                self.collecting, self.notice = None, "先采集三路内参"
-            elif action not in ("read", "config"):
-                self._calibrate(action, args)
+                self.collecting, self.notice = "lens", "移动手机，每个角度停稳"
+            elif action != "config":
+                self._calibrate(action)
             return self._status()[0]
 
-    def _calibrate(self, action, args):
+    def _calibrate(self, action):
         if not self.session:
-            raise ValueError("请先创建标定草稿")
-        if action in ("collect_lens", "collect_arm"):
+            raise ValueError("请先执行 Calibrate cameras")
+        if action == "collect_arm":
             if self.resources is None:
-                raise ValueError("请先启动订阅")
-            if action == "collect_lens":
-                view = args.get("view")
-                if view not in geo.VIEWS or view in self.session.cameras:
-                    raise ValueError("请选择尚未标定的相机")
-                self.collecting = ("lens", view)
-            else:
-                side = args.get("side")
-                if side not in geo.ARMS or len(self.session.cameras) != 3:
-                    raise ValueError("请先完成三路内参并选择手臂")
-                self.collecting = ("arm", side)
-            self.session.previous = None
-            self.notice = "等待完整棋盘"
-            return
-        self.collecting = None
-        if action == "fit":
-            self.session.fit(args.get("view"))
-            self.notice = "内参已计算"
-        elif action == "clear_poses":
+                raise ValueError("Start the card before sampling.")
+            missing = [LABELS[v] for v in geo.VIEWS if v not in self.session.cameras]
+            if missing:
+                raise ValueError("以下相机内参未完成：" + "、".join(missing))
             self.session.clear_poses()
-            self.notice = "请固定手机后重采双臂"
+            self.collecting = "arm"
+            self.notice = "手机保持固定，分别调整左右臂并停稳"
         elif action == "solve":
             self.session.solve()
+            self.collecting = None
             self.notice = "请检查每臂三组留出误差"
         elif action == "apply":
             if not self.session.candidate:
@@ -333,7 +340,5 @@ class WorldCard:
             tmp.replace(self.path)
             self.profile, self.session = saved, None
             self.notice = "重开模型以刷新"
-        elif action == "pause":
-            self.notice = "采样已暂停"
         else:
             raise ValueError("未知标定操作")
