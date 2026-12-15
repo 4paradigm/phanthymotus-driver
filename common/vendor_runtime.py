@@ -55,6 +55,10 @@ def configure_cyclonedds(config: dict) -> str:
     return interface
 
 
+class DriverStopping(RuntimeError):
+    """Raised for MCP requests that arrive after shutdown has begun."""
+
+
 class DualDomainROS2:
     """Separate vendor and Agent Core DDS domains with independent executors."""
 
@@ -337,6 +341,8 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:
                 error(-32602, str(exc))
+            except DriverStopping as exc:
+                error(-32000, str(exc))
             except Exception as exc:
                 import traceback
                 traceback.print_exc()
@@ -436,7 +442,7 @@ def run_driver(
 
     def active_bundle():
         if stopping.locked():
-            raise RuntimeError("Driver is stopping")
+            raise DriverStopping("Driver is stopping")
         return bundle
 
     server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))

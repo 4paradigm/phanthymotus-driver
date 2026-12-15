@@ -42,8 +42,9 @@ def configure_body_dds(path, config):
 
 def main():
     config = load_config(__file__)
-    if resolve_model_variant(config) == "pro" and config.get("name") == "云深处山猫 M20":
-        config["name"] += " Pro"
+    name = str(config.get("name", ""))
+    if resolve_model_variant(config) == "pro" and name and not name.endswith(" Pro"):
+        config["name"] = f"{name} Pro"
     ros = config.get("ros", {})
     if int(ros.get("robot_domain_id", 0)) != 0 or ros.get("core_domain_id") is not None:
         # A Core context here would carry the robot-facing profile.

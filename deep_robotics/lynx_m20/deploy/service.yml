@@ -5,8 +5,7 @@ deep-robotics-lynx-m20:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   env_file:
-    - path: /opt/phanthy-motus/lynx-m20.env
-      required: false
+    - /opt/phanthy-motus/.env
   environment:
     - ROS_DOMAIN_ID=42
     - ROS_NAMESPACE=lynx_m20

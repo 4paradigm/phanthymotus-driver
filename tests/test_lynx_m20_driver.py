@@ -493,7 +493,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         service = yaml.safe_load((DRIVER / "deploy/service.yml").read_text())["deep-robotics-lynx-m20"]
         self.assertIn("M20_MODEL_VARIANT", service["environment"])
-        self.assertEqual([{"path": "/opt/phanthy-motus/lynx-m20.env", "required": False}], service["env_file"])
+        self.assertEqual(["/opt/phanthy-motus/.env"], service["env_file"])
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual("standard", m20.resolve_model_variant(config))
             os.environ["M20_MODEL_VARIANT_DEFAULT"] = "pro"
@@ -574,7 +574,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         core = str(Path(temp.name) / "core.xml")
         Path(core).write_text("<dds/>")
-        config = {"basic_server": {"host": "10.21.33.103"}, "ros": {"core_domain_id": None}}
+        config = {"name": "Renamed M20", "basic_server": {"host": "10.21.33.103"}, "ros": {"core_domain_id": None}}
 
         def check_profiles(*_, config):
             self.assertIsNone(config["ros"]["core_domain_id"])
@@ -611,6 +611,9 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
                 sock.getsockname.return_value = ("10.21.33.212", 0)
                 entry.main()
                 run.assert_called_once()
+                # The Pro suffix follows the variant, not one exact configured name.
+                self.assertEqual("Renamed M20 Pro" if setting else "Renamed M20",
+                                 run.call_args.kwargs["config"]["name"])
                 sock.connect.assert_called_once_with(("10.21.33.103", 30001))
 
     def test_dds_failure_is_local_and_clears_after_success(self):

@@ -67,6 +67,28 @@ class DriverLifecycleTests(unittest.TestCase):
         events.plugin.stop.assert_called_once()
         events.ros.return_value.shutdown.assert_called_once()
 
+    def test_request_while_stopping_is_refused_without_traceback(self):
+        import contextlib
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        def stopping():
+            raise vendor_runtime.DriverStopping("Driver is stopping")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), vendor_runtime.make_handler(stopping, "server", "driver"))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", body,
+                                         {"Content-Type": "application/json"})
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            reply = json.loads(urllib.request.urlopen(request, timeout=5).read())
+        self.assertEqual({"code": -32000, "message": "Driver is stopping"}, reply["error"])
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_shutdown_joins_threads_after_both_contexts(self):
         events = Mock()
         ros = object.__new__(vendor_runtime.DualDomainROS2)
