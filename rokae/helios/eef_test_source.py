@@ -125,7 +125,10 @@ class EefTestSource:
             result.update(state="error", reason=f"{result['reason']}: {exc}")
         try:
             admission.written.result(timeout=5)
-            asyncio.run(callback(dict(result)))
+            # Keep the full packet in info; the canvas truncates long ACP results.
+            receipt = {key: result[key] for key in ("state", "reason", "stop_confirmed", "action_id",
+                                                    "action", "side", "sent", "peak_actual_mm") if key in result}
+            asyncio.run(callback(receipt))
         except Exception as exc:
             result["acp_error"] = str(exc) or type(exc).__name__
             print(f"[{self.PREFIX}] ACP {admission}: {result['acp_error']}", flush=True)
@@ -279,4 +282,5 @@ class EefTestSource:
             return {**self.result, "mode": self.mode, "topic_out": self.outputs,
                     "receiver": {key: status.get(key) for key in (
                         "enabled", "side", "state", "reason", "command_rejection",
-                        "watchdog_reason", "stop_confirmed", "actual_tcp")}}
+                        "watchdog_reason", "stop_confirmed", "actual_tcp", "actual_tcp_stamp_ms",
+                        "planner_states", "planner_stamp_ms")}}

@@ -165,6 +165,8 @@ def test_micro_preview_and_one_round_trip(pair, monkeypatch):
     assert servo._take() is None
     result = receipt(source)
     assert result["state"] == "completed" and result["action_id"] == action_id
+    assert "last_packet" not in result and len(__import__("json").dumps(result)) < 600
+    assert "last_packet" in source.dispatch("info", {})
     assert result["stop_confirmed"] is True
 
 

@@ -77,6 +77,23 @@ def read_pose(data, group):
     return tuple(v / 1000 for v in pose[:3]) + rotation.normalize(pose[3:])
 
 
+PLANNER_GROUPS = ("body", "head", "left_arm", "right_arm")
+
+
+def planner_snapshot(plan):
+    """Keep missing groups distinct from missing fields in read-only diagnostics."""
+    snapshot = {}
+    for group in PLANNER_GROUPS:
+        entry = plan.get(group)
+        if group not in plan:
+            snapshot[group] = "missing group"
+        elif not isinstance(entry, dict):
+            snapshot[group] = "invalid group"
+        else:
+            snapshot[group] = entry.get("planner_state", "missing planner_state")
+    return snapshot
+
+
 class ServoSession(InexSession):
     topics = (*InexSession.topics, CARTESIAN)
     lease_name = "Motus Helios Servo EEF"
@@ -114,14 +131,17 @@ class ServoSession(InexSession):
             raise RuntimeError("select the whole-body base Cartesian frame in iNex")
         if system.get("robot_mode") not in (self.part - 1, 2, 3):
             raise RuntimeError("selected arm is outside the active iNex robot mode")
-        for group in ("body", "head", "left_arm", "right_arm"):
-            state = plan.get(group, {})
+        for group, planner in planner_snapshot(plan).items():
+            phase = "streaming" if streaming else "preflight"
+            if type(planner) is not int:
+                raise RuntimeError(f"iNex {phase}: {group} invalid planner_state={planner!r}")
+            state = plan[group]
             if group == self.group and streaming:
                 if (state.get("plan_mode") != SERVO_L_MODE or state.get("last_fault") != 0
                         or state.get("planner_state") not in (0, 1, 3)):
                     raise RuntimeError("iNex ServoL planner is inactive, braking or faulted")
-            elif state.get("planner_state") not in (0, 3):
-                raise RuntimeError("another iNex motion is active")
+            elif planner not in (0, 3):
+                raise RuntimeError(f"iNex {phase}: {group} planner_state={planner}, expected 0 or 3")
         if not streaming and (system.get("profile") != 1 or plan.get("global_active") != 0
                               or plan[self.group].get("plan_mode") == SERVO_L_MODE):
             raise RuntimeError("select idle joint-position mode in iNex before starting ServoL")
@@ -366,6 +386,10 @@ class HeliosServoEef:
             raise RuntimeError("invalid ServoL TCP feedback")
         # Preserve the receive timestamp even when a frame is published twice.
         received = min(session.messages[t][0] for t in (JOINT, CARTESIAN))
+        if PLAN in session.messages:
+            plan_time, plan = session.messages[PLAN]
+            self._report(planner_states=planner_snapshot(plan),
+                         planner_stamp_ms=int((time.time() - (time.monotonic() - plan_time)) * 1000))
         stamp_ms = int((time.time() - (time.monotonic() - received)) * 1000)
         self.publisher.publish(String(data=json.dumps({
             "schema": state["schema"], "kind": state["kind"], "dof": joints["dof"],
