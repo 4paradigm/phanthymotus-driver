@@ -1,4 +1,4 @@
-"""Offline MDU handoff tests. No host applications or sockets are opened."""
+"""Offline MDU service tests. No host applications or sockets are opened."""
 
 import errno
 from pathlib import Path
@@ -12,128 +12,93 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from agibot.A3 import teleop_motion_player as mp
 
 
-class HandoffTest(unittest.TestCase):
+class MotionPlayerTest(unittest.TestCase):
     def setUp(self):
         self.probe = self.mock("_probe")
         self.request = self.mock("_request")
         self.mock("_TRANSITION_S", 0.)
-        self.handoff = mp.MotionPlayerHandoff(True)
+        self.player = mp.MotionPlayer()
 
     def mock(self, name, *args):
         p = patch.object(mp, name, *args)
         self.addCleanup(p.stop)
         return p.start()
 
-    def test_status_is_a_local_copy_and_initially_stopped_never_starts(self):
-        self.handoff.status()["owned"] = True
-        self.handoff.restore()
+    def test_status_is_passive_and_refresh_returns_an_independent_snapshot(self):
+        self.assertEqual(self.player.status(), {"state": "unknown", "error": None})
         self.probe.assert_not_called()
-        self.probe.return_value = "stopped"
-        self.handoff.acquire()
-        self.handoff.acquire()
-        self.assertFalse(self.handoff.owned)
-        self.handoff.restore()
-        self.handoff.restore()
-        self.probe.assert_called_once_with()
+        self.probe.side_effect = ["unknown", "active"]
+        self.assertEqual(self.player.refresh(), {"state": "unknown", "error": "motion_player_status_unverifiable"})
+        self.player.refresh()["state"] = "stopped"
+        self.assertEqual(self.player.status(), {"state": "active", "error": None})
+        self.assertEqual(self.probe.call_count, 2)
         self.request.assert_not_called()
 
-    def test_success_idempotent_and_reusable(self):
-        self.probe.side_effect = ["active", "stopped", "stopped", "active", "stopped"]
-        self.handoff.acquire()
-        self.handoff.acquire()
-        self.assertTrue(self.handoff.owned)
-        self.assertEqual(self.handoff.status()["state"], "stopped")
-        self.handoff.restore()
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
-        self.assertEqual(self.handoff.status()["state"], "active")
-        self.handoff.acquire()
-        self.handoff.restore()
+    def test_require_stopped_checks_live_state_and_never_changes_it(self):
+        self.probe.side_effect = ["stopped", "active", "unknown", "stopped"]
+        self.player.require_stopped()
+        with self.assertRaisesRegex(RuntimeError, "motion_player_port_56444_still_listening"):
+            self.player.require_stopped()
+        with self.assertRaisesRegex(RuntimeError, "motion_player_status_unverifiable"):
+            self.player.require_stopped()
+        self.player.require_stopped()
+        self.assertEqual(self.player.status(), {"state": "stopped", "error": None})
+        self.request.assert_not_called()
+
+    def test_only_booleans_allow_a_probe_or_change(self):
+        for value in (0, 1, None, "false", "true"):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                self.player.set_running(value)
+        self.probe.assert_not_called()
+        self.request.assert_not_called()
+
+    def test_manual_changes_are_idempotent_and_recheck_external_changes(self):
+        self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "active", "active", "stopped"]
+        for running in (False, False, True, True, False):
+            result = self.player.set_running(running)
+            self.assertEqual(result, {"state": "active" if running else "stopped", "error": None})
+            result.clear()
+            self.assertIsNone(self.player.status()["error"])
         self.assertEqual(self.request.call_args_list, [call("stop_app"), call("start_app")])
 
-    def test_disable_and_unknown_never_switch_the_manager(self):
-        self.probe.return_value = "active"
-        with self.assertRaisesRegex(RuntimeError, "still_listening"):
-            mp.MotionPlayerHandoff(False).acquire()
-        with self.assertRaises(ValueError):
-            mp.MotionPlayerHandoff("false")
+    def test_unknown_initial_state_never_sends_a_request(self):
         self.probe.return_value = "unknown"
-        with self.assertRaisesRegex(RuntimeError, "unverifiable"):
-            self.handoff.acquire()
-        self.handoff.restore()
+        for running in (True, False):
+            with self.assertRaisesRegex(RuntimeError, "motion_player_status_unverifiable"):
+                self.player.set_running(running)
         self.request.assert_not_called()
 
-    def test_external_restart_needs_no_second_start(self):
-        self.probe.side_effect = ["active", "stopped", "active"]
-        self.handoff.acquire()
-        self.handoff.restore()
-        self.request.assert_called_once_with("stop_app")
-        self.assertFalse(self.handoff.owned)
-
-    def test_stop_succeeded_but_reply_lost_restore_is_still_required(self):
-        self.probe.side_effect = ["active", "stopped", "stopped", "active"]
-        self.request.side_effect = [subprocess.TimeoutExpired("ssh", 5), None]
-        with self.assertRaisesRegex(RuntimeError, "stop_app_failed"):
-            self.handoff.acquire()
-        self.assertTrue(self.handoff.owned)
-        with self.assertRaisesRegex(RuntimeError, "restore_pending"):
-            self.handoff.acquire()
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
-        self.assertIsNone(self.handoff.status()["error"])
-        self.assertEqual(self.request.call_args_list, [call("stop_app"), call("start_app")])
-
-    def test_stop_never_took_effect_no_later_restore(self):
-        self.probe.side_effect = ["active", "active", "stopped"]
-        with self.assertRaisesRegex(RuntimeError, "stop_app_timeout"):
-            self.handoff.acquire()
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
+    def test_failed_stop_still_requires_ack_even_if_the_port_closed(self):
+        self.probe.side_effect = ["active", "stopped"]
+        self.request.side_effect = subprocess.TimeoutExpired("ssh", 15)
+        with self.assertRaisesRegex(RuntimeError, "motion_player_stop_app_failed"):
+            self.player.set_running(False)
+        self.assertEqual(self.player.status(), {"state": "stopped", "error": "motion_player_stop_app_failed"})
         self.request.assert_called_once_with("stop_app")
 
-    def test_unknown_after_request_keeps_pending_until_retry(self):
-        self.probe.side_effect = ["active", "unknown", "unknown", "stopped", "active"]
-        with self.assertRaisesRegex(RuntimeError, "unverifiable"):
-            self.handoff.acquire()
-        with self.assertRaisesRegex(RuntimeError, "unverifiable"):
-            self.handoff.restore()
-        self.assertTrue(self.handoff.owned)
-        self.request.assert_called_once_with("stop_app")
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
+    def test_lost_start_reply_requires_active_listener(self):
+        self.probe.side_effect = ["stopped", "stopped", "stopped", "active"]
+        self.request.side_effect = OSError("simulated ssh failure")
+        with self.assertRaisesRegex(RuntimeError, "motion_player_start_app_failed"):
+            self.player.set_running(True)
+        self.assertEqual(self.player.status()["state"], "stopped")
+        self.assertEqual(self.player.set_running(True), {"state": "active", "error": None})
+        self.assertEqual(self.request.call_args_list, [call("start_app"), call("start_app")])
 
-    def test_start_failed_then_retry_lost_reply_but_active(self):
-        self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "stopped", "active"]
-        self.request.side_effect = [None, None, OSError("simulated ssh failure")]
-        self.handoff.acquire()
-        with self.assertRaisesRegex(RuntimeError, "start_app_timeout"):
-            self.handoff.restore()
-        self.assertTrue(self.handoff.owned)
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
-        self.assertEqual(self.handoff.status()["state"], "active")
-        self.assertIsNone(self.handoff.status()["error"])
-        self.handoff.restore()
-        self.assertEqual(self.request.call_count, 3)
+    def test_successful_request_requires_matching_observed_state(self):
+        for running, final, error in ((False, "active", "motion_player_stop_app_timeout"),
+                                      (True, "stopped", "motion_player_start_app_timeout"),
+                                      (False, "unknown", "motion_player_status_unverifiable")):
+            self.probe.side_effect = ["stopped" if running else "active", final]
+            with self.subTest(running=running, final=final), self.assertRaisesRegex(RuntimeError, error):
+                self.player.set_running(running)
+            self.assertEqual(self.player.status(), {"state": final, "error": error})
 
-    def test_lost_start_reply_without_listener_stays_pending(self):
-        self.probe.side_effect = ["active", "stopped", "stopped", "stopped", "stopped", "active"]
-        self.request.side_effect = [None, RuntimeError("motion_player_request_rejected"), None]
-        self.handoff.acquire()
-        with self.assertRaisesRegex(RuntimeError, "start_app_failed"):
-            self.handoff.restore()
-        self.assertTrue(self.handoff.owned)
-        self.assertEqual(self.handoff.status()["state"], "stopped")
-        self.handoff.restore()
-        self.assertFalse(self.handoff.owned)
-        self.assertEqual(self.request.call_args_list, [call("stop_app"), call("start_app"), call("start_app")])
-
-    def test_delayed_transition_waits_for_port(self):
+    def test_delayed_transition_waits_for_port_without_resending(self):
         self.probe.side_effect = ["active", "unknown", "active", "stopped"]
         with patch.object(mp, "_TRANSITION_S", 1.), patch.object(mp.time, "sleep") as sleep:
-            self.handoff.acquire()
+            self.assertEqual(self.player.set_running(False), {"state": "stopped", "error": None})
         self.assertEqual(sleep.call_count, 2)
-        self.assertTrue(self.handoff.owned)
         self.request.assert_called_once_with("stop_app")
 
 

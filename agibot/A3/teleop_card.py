@@ -57,7 +57,6 @@ class TeleopPreviewCard:
         self.last_recording = None
         self.replay = None
         self.replay_epoch = None
-        self.park_after_replay = False
         self.output_released = False
 
     def get_tool(self):
@@ -79,7 +78,7 @@ class TeleopPreviewCard:
                 "松键后双握接通。松开任一握把暂停，双松再双握继续。"
                 "用 a3_teaching 工作台示教，或用 record_start 和 record_stop 录制双臂。"
                 "松握或重新长按 X+A 可暂停并续录同一段，单段 10 分钟，暂停不计时。长按 Y+B 一秒结束本轮。"
-                "play 先低速移至录制起点再回放，请确认两段路径畅通后勾选「确认执行」。回放结束或求解进程异常后重新执行 start。停止项目结束遥操。"),
+                "play 先低速移至录制起点再回放，请确认两段路径畅通后选择「确认执行」。回放后重新用 X+A 标定。求解进程异常后重新执行 start。停止项目结束遥操。"),
             "configSchema": {"type": "object", "additionalProperties": False, "properties": {
                 "usage_guide": {"type": "string", "title": "使用说明（固定，无需配置）",
                                 "enum": ["无需配置"], "default": "无需配置", "scope": "instance"}}},
@@ -87,6 +86,8 @@ class TeleopPreviewCard:
                 "action": {"type": "string", "enum": list(actions)}, "input_topic": {"type": "string"},
                 "filename": {"type": "string"},
                 "execute": {"type": "boolean", "title": "确认执行", "default": False,
+                            "enum": [False, True], "oneOf": [{"const": False, "title": "未确认"},
+                                                             {"const": True, "title": "确认执行"}],
                             "description": "仅在用户确认本次移动到起点及回放路径畅通后设为 true。"},
                 "action_id": {"type": "string"}},
                 "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
@@ -169,8 +170,6 @@ class TeleopPreviewCard:
             frames, checksum, _ = self.store.read(filename)
             if "expected_checksum" in args and args["expected_checksum"] != checksum:
                 raise ValueError("recording_changed_record_again")
-        if action == "play" and args.get("resume_after_handoff"):
-            self._refresh_authority()
         with self.management:
             # Validate long recordings without blocking the feedback/input loop.
             # Replay acquires the bus only on the first admitted tick.
@@ -218,7 +217,6 @@ class TeleopPreviewCard:
                         raise ValueError("arm_output_unavailable")
                     # 回放不继承手柄输入和未完成的 IK。结束后重新确认基准。
                     self.pipeline.session.stop()
-                    self.park_after_replay = bool(args.get("park_after_replay"))
                     self.replay_epoch = feedback.epoch
                     self.replay = replay
                     return {"state": "running", "replay": replay.status()}
@@ -268,14 +266,6 @@ class TeleopPreviewCard:
                     received_ns=now)
             return cache.observation()
 
-    def _refresh_authority(self):
-        # A restored service can be stopped again for the next explicit start/play.
-        # Keep the independent writer monitor and quiet window intact.
-        from .teleop_output import verify_motion_player_stopped
-        (self.motion_player_probe or verify_motion_player_stopped)()
-        with self.lock:
-            self.motion_player_probe_sample = (True, self.clock())
-
     def _resume_worker(self):
         # A repeat start is idempotent unless the numerical child retired.
         with self.lock:
@@ -304,10 +294,6 @@ class TeleopPreviewCard:
             raise ValueError("connect_teleop_device_command_required")
         with self.management:
             if self.running:
-                if mode == "live" and args.get("resume_after_handoff"):
-                    self._refresh_authority()
-                    with self.lock:
-                        self.pipeline.session.start()
                 return self._resume_worker()
             self.cancel.clear()
             if self.pipeline is not None:
@@ -538,7 +524,7 @@ class TeleopPreviewCard:
                     self.replay.stop("feedback_epoch_changed")
                 else:
                     self.replay.tick(feedback.joints, feedback.received_ns)
-                if not self.replay.active and not self.park_after_replay:
+                if not self.replay.active:
                     self.pipeline.session.start()
                 return
             # A solver success is not an installation receipt. Observe a

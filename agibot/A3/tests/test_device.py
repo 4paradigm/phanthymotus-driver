@@ -408,7 +408,22 @@ class ToolInventoryTests(unittest.TestCase):
         schemas = {tool["name"]: tool["inputSchema"] for tool in bundle.get_all_tools()}
         self.assertEqual(set(schemas), {"teleop_control", "a3_teaching"})
         self.assertEqual(schemas["a3_teaching"]["x-resource"], schemas["teleop_control"]["x-resource"])
-        self.assertNotIn("x-workbench", schemas["teleop_control"])
+        schema = schemas["teleop_control"]
+        control_page = schema["x-workbench"]
+        self.assertEqual(control_page["entry"], "motion_player")
+        self.assertEqual(control_page["protocol"], "motus.workbench/1")
+        self.assertTrue({"player_status", "player_start", "player_stop"} <= set(control_page["actions"]))
+        self.assertFalse({"player_start", "player_stop"} & set(schema["x-action-params"]))
+        actions = schema["properties"]["action"]["enum"]
+        visible = [a for a in actions if a == control_page["entry"] or a in schema["x-action-params"]]
+        self.assertEqual(visible, ["motion_player", *schema["x-action-params"]])
+        self.assertEqual(schema["properties"]["execute"]["enum"], [False, True])
+        with patch("agibot.A3.teleop_motion_player._request") as request:
+            panel = bundle.dispatch("teleop_control", {"action": "motion_player", "execute": True})
+            request.assert_not_called()
+        self.assertEqual(panel["protocol"], control_page["protocol"])
+        self.assertIn("关闭 motion_player", panel["html"])
+        self.assertIn("开启 motion_player", panel["html"])
         workbench = schemas["a3_teaching"]["x-workbench"]
         self.assertEqual(workbench["entry"], "ui")
         page = bundle.dispatch("a3_teaching", {"action": "ui"})
@@ -423,30 +438,34 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertNotIn("teleop_control", plugins)
         self.assertNotIn("a3_teaching", plugins)
 
-    def test_auto_motion_player_is_enabled_by_default_and_can_be_disabled(self):
-        from agibot.A3 import teleop_process
-
+    def test_legacy_auto_motion_player_setting_cannot_restore_automation(self):
         shipped = yaml.safe_load((DEVICE_DIR / "config.yaml").read_text())
-        self.assertIs(shipped["plugins"]["teleop_control"]["auto_motion_player"], True)
-        for settings, expected in (({}, True), ({"auto_motion_player": False}, False)):
-            config = json.loads(json.dumps(BASE_CONFIG))
-            config["plugins"]["teleop_control"] = {"enabled": True, **settings}
-            with self.subTest(settings=settings), patch.object(
-                teleop_process, "TeleopProcessCard", wraps=teleop_process.TeleopProcessCard
-            ) as constructor:
-                plugins, _ = build_bundle_plugins(config)
-                constructor.assert_called_once()
-                self.assertIs(constructor.call_args.kwargs["auto_motion_player"], expected)
-                self.assertIsNone(plugins["teleop_control"].process)
+        self.assertNotIn("auto_motion_player", shipped["plugins"]["teleop_control"])
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live", "auto_motion_player": True}
+        plugins, _ = build_bundle_plugins(config)
+        card = plugins["teleop_control"]
+        with patch("agibot.A3.teleop_motion_player._probe", return_value="active"), \
+                patch("agibot.A3.teleop_motion_player._request") as request:
+            response = card.dispatch("start", {"input_topic": "/teleop/command"})
+            self.assertEqual(response["error"], "motion_player_port_56444_still_listening")
+            card.stop()
+            request.assert_not_called()
+            self.assertIsNone(card.process)
 
-    def test_invalid_auto_motion_player_is_rejected_before_ros_setup(self):
-        for value in ("false", 0, 1, None):
-            config = json.loads(json.dumps(BASE_CONFIG))
-            config["plugins"]["teleop_control"] = {"enabled": True, "auto_motion_player": value}
-            with self.subTest(value=value), patch.object(device, "A3Nodes") as nodes:
-                with self.assertRaisesRegex(ValueError, "auto_motion_player"):
-                    build_bundle_plugins(config)
-                nodes.assert_not_called()
+    def test_service_switch_respects_running_motion_play_and_its_lock(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"]["teleop_control"] = {"enabled": True, "default_mode": "live"}
+        config["plugins"]["motion_play"] = {"enabled": True}
+        plugins, _ = build_bundle_plugins(config)
+        card, motion = plugins["teleop_control"], plugins["motion_play"]
+        with patch("agibot.A3.teleop_motion_player._request") as request:
+            with motion._play_lock:
+                self.assertEqual(card.dispatch("player_stop", {"execute": True})["error"], "motion_play_busy")
+            motion._play_action_id = "ongoing"
+            self.assertEqual(card.dispatch("player_stop", {"execute": True})["error"], "motion_play_busy")
+            request.assert_not_called()
+            self.assertFalse(motion._play_lock.locked())
 
     def test_image_packages_local_teaching_workbench(self):
         manifest = yaml.safe_load((DEVICE_DIR / "driver.yaml").read_text())

@@ -34,7 +34,7 @@ import threading
 import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import zlib
 import atexit
@@ -4446,6 +4446,18 @@ class MotionPlayPlugin:
         # every dispatch, so it never queries the robot itself.
         self._motions = []
 
+    @contextmanager
+    def reserve_player(self):
+        """Don't switch the service under an existing motion_play action."""
+        if not self._play_lock.acquire(blocking=False):
+            raise RuntimeError("motion_play_busy")
+        try:
+            if self._play_action_id is not None:
+                raise RuntimeError("motion_play_busy")
+            yield
+        finally:
+            self._play_lock.release()
+
     def get_tool(self):
         skill = {"type": "string", "description": "动作资源 ID（list 返回的 id）"}
         if self._motions:
@@ -6783,9 +6795,6 @@ def build_plugins(config, namespace, ros2):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
     teleop_config = plugins_cfg.get("teleop_control", {})
-    auto_motion_player = teleop_config.get("auto_motion_player", True)
-    if enabled("teleop_control") and type(auto_motion_player) is not bool:
-        raise ValueError("plugins.teleop_control.auto_motion_player must be a boolean")
 
     rpc = A3Rpc(config)
     nodes = A3Nodes(config, namespace, ros2, rpc)
@@ -6840,8 +6849,7 @@ def build_plugins(config, namespace, ros2):
 
         if config.get("arm_output_lock"):
             teleop_config = {**teleop_config, "arm_output_lock": config["arm_output_lock"]}
-        control = TeleopProcessCard(
-            teleop_config, namespace, ros2.executor_core, auto_motion_player=auto_motion_player)
+        control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core)
         plugins["teleop_control"] = control
         plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):
@@ -6852,6 +6860,8 @@ def build_plugins(config, namespace, ros2):
         plugins["waist_control"] = WaistControlPlugin(nodes)
     if enabled("motion_play"):
         plugins["motion_play"] = MotionPlayPlugin(nodes)
+        if "teleop_control" in plugins:
+            plugins["teleop_control"].player_guard = plugins["motion_play"].reserve_player
     if enabled("tts"):
         plugins["tts"] = TtsPlugin(nodes)
     if enabled("audio"):

@@ -50,7 +50,7 @@ class A3TeachingAdapter:
     def info(self):
         value = self.control.info()
         session = value.get("session") or {}
-        live = value["state"] == "ready" and value["mode"] == "live" and not value.get("parked")
+        live = value["state"] == "ready" and value["mode"] == "live"
         capture = value.get("recording") or {}
         last = value.get("last_recording") or {}
         saved = last if self.capture and last.get("filename") == self.capture[2] else {}
@@ -68,8 +68,6 @@ class A3TeachingAdapter:
             hint = "已达到单段录制上限，请点击「结束录制」保存。"
         elif capture and not recording:
             hint = "本段采样已结束，请点击结束录制保存。"
-        elif value.get("parked"):
-            hint = "回放已结束。继续遥操请重新执行 teleop_control 的 start。"
         elif not live:
             hint = "请连接 teleop_device 与 teleop_control，在画布启动实机遥操。"
         elif not ready:
@@ -95,7 +93,7 @@ class A3TeachingAdapter:
 
     def check(self):
         status = self.control.info()
-        live = status["state"] == "ready" and status["mode"] == "live" and not status.get("parked")
+        live = status["state"] == "ready" and status["mode"] == "live"
         try:
             model = bool(self.compatibility())
         except (ValueError, KeyError, OSError):

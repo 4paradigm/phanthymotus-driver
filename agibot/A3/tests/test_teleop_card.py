@@ -831,35 +831,9 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertIsNone(self.card.executor.bus.owner)
         self.assertEqual(len(self.published), 2)
 
-    def test_parked_replay_needs_explicit_resume_and_new_mapping(self):
-        args = self._capture_live_frames()
-        mapping = self.card.info()["session"]["mapping_epoch"]
-        self.card.dispatch("record_stop", {})
-        self._live_tick(grips=(0., 0.))
-        result = self.card.dispatch("play", {**args, "execute": True, "park_after_replay": True})
-        self.assertEqual(result["state"], "running")
-        for _ in range(3):
-            self._live_tick(grips=(1., 1.))
-        self.assertEqual(self.card.info()["replay"]["reason"], "replay_completed")
-        self.assertFalse(self.card.info()["session"]["running"])
-        self._start_live()  # A repeated start without the handoff flag must not rearm.
-        self._calibrate_and_grip()
-        self.assertFalse(self.card.info()["session"]["mapped"])
-        self.assertIsNone(self.card.executor.bus.owner)
-        self.assertEqual(len(self.published), 4)
-
-        resumed = self.card.dispatch("start", {"input_topic": "/teleop/command", "resume_after_handoff": True})
-        self.assertTrue(resumed["session"]["running"])
-        self._live_tick(grips=(1., 1.))
-        self.assertFalse(self.card.info()["session"]["mapped"])
-        self.assertIsNone(self.card.executor.lease)
-        self._calibrate_and_grip()
-        session = self.card.info()["session"]
-        self.assertTrue(session["mapped"])
-        self.assertGreater(session["mapping_epoch"], mapping)
-
     def test_replay_ignores_pico_and_requires_a_new_baseline(self):
         args = self._capture_live_frames()
+        mapping = self.card.info()["session"]["mapping_epoch"]
         self.card.dispatch("record_stop", {})
         self._live_tick(grips=(0., 0.))
         self.assertTrue(self.card.dispatch("start_difference", args)["ready"])
@@ -881,6 +855,10 @@ class LiveTeleopCardTests(unittest.TestCase):
         self.assertFalse(self.card.pipeline.session.mapped)
         self.assertIsNone(self.card.executor.lease)
         self.assertEqual(len(self.published), 4)
+        self._calibrate_and_grip()
+        session = self.card.info()["session"]
+        self.assertTrue(session["mapped"])
+        self.assertGreater(session["mapping_epoch"], mapping)
 
     def test_stop_saves_pending_recording_and_cancels_later_replay(self):
         args = self._capture_live_frames()

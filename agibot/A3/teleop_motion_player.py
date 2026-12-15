@@ -1,4 +1,4 @@
-"""仅在一次 A3 实机遥操会话中交接 MDU 的 motion_player。"""
+"""A3 Control 卡手动启停 MDU 的 motion_player。"""
 
 import errno
 import json
@@ -62,37 +62,45 @@ def _probe():
     return "stopped" if code == errno.ECONNREFUSED else "unknown"
 
 
-class MotionPlayerHandoff:
-    """The caller serializes acquisition and restoration. Status is local only."""
+class MotionPlayer:
+    """The caller serializes operations. Only set_running can send a request."""
 
-    def __init__(self, enabled: bool):
-        if type(enabled) is not bool:
-            raise ValueError("invalid_motion_player_handoff_setting")
-        self._status = {"enabled": enabled, "owned": False, "state": "unknown", "error": None}
-        self._acquired = False
-
-    @property
-    def owned(self):
-        return self._status["owned"]
+    def __init__(self):
+        self._status = {"state": "unknown", "error": None}
 
     def status(self):
         return self._status.copy()
+
+    def refresh(self):
+        state = _probe()
+        error = "motion_player_status_unverifiable" if state == "unknown" else None
+        self._status = {"state": state, "error": error}
+        return self.status()
 
     def _fail(self, reason):
         self._status = {**self._status, "error": reason}
         raise RuntimeError(reason)
 
     def _observe(self):
-        state = _probe()
-        self._status = {**self._status, "state": state, "error": None}
-        if state == "unknown":
-            self._fail("motion_player_status_unverifiable")
-        return state
+        status = self.refresh()
+        if status["error"]:
+            raise RuntimeError(status["error"])
+        return status["state"]
 
-    def _change(self, action):
-        expected = "stopped" if action == "stop_app" else "active"
+    def require_stopped(self):
+        if self._observe() != "stopped":
+            self._fail("motion_player_port_56444_still_listening")
+
+    def set_running(self, running: bool):
+        if type(running) is not bool:
+            raise RuntimeError("invalid_motion_player_running")
+        expected = "active" if running else "stopped"
+        if self._observe() == expected:
+            return self.status()
+
+        action = "start_app" if running else "stop_app"
         # A lost response does not prove that the manager ignored the request.
-        self._status = {**self._status, "owned": True, "state": "unknown", "error": None}
+        self._status = {"state": "unknown", "error": None}
         failed = False
         try:
             _request(action)
@@ -105,32 +113,13 @@ class MotionPlayerHandoff:
             if state == expected or remaining <= 0:
                 break
             time.sleep(min(.1, remaining))
-        self._status = {**self._status, "owned": state != "active", "state": state}
-        # As in restore(), a live listener already satisfies handback. Taking
-        # control still requires both the stop acknowledgement and a closed port.
-        if failed and not (action == "start_app" and state == "active"):
+        self._status = {"state": state, "error": None}
+        # A live listener confirms startup. Stopping still requires the
+        # manager's acknowledgement and a closed port.
+        if failed and not (running and state == "active"):
             self._fail(f"motion_player_{action}_failed")
         if state == "unknown":
             self._fail("motion_player_status_unverifiable")
         if state != expected:
             self._fail(f"motion_player_{action}_timeout")
-
-    def acquire(self):
-        if self._acquired:
-            return
-        if self.owned:
-            self._fail("motion_player_restore_pending")
-        if self._observe() == "active":
-            if not self._status["enabled"]:
-                self._fail("motion_player_port_56444_still_listening")
-            self._change("stop_app")
-        self._acquired = True
-
-    def restore(self):
-        self._acquired = False
-        if not self.owned:
-            return
-        if self._observe() == "stopped":
-            self._change("start_app")
-        else:
-            self._status = {**self._status, "owned": False}
+        return self.status()
