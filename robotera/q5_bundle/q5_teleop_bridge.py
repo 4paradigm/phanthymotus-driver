@@ -658,7 +658,10 @@ def main() -> None:
         target=run_commands, name="q5-teleop-commands", daemon=True)
     command_worker.start()
 
+    last_feedback_sequence = -1
+
     def feedback_tick():
+        nonlocal last_feedback_sequence
         card_info = poller.latest()
         if card_info is None:
             return
@@ -668,6 +671,13 @@ def main() -> None:
         # /teleop/state. Never publish bridge diagnostics there.
         if not isinstance(feedback, dict) or feedback.get("schema") != FEEDBACK_SCHEMA:
             return
+        sequence = feedback.get("sequence")
+        # InfoPoller may hand us the same cached info twice. PICO rejects a
+        # repeated sequence as out-of-order and clears the pose, which looks
+        # like flicker between frames.
+        if type(sequence) is not int or sequence <= last_feedback_sequence:
+            return
+        last_feedback_sequence = sequence
         message = String()
         message.data = json.dumps(feedback, ensure_ascii=False)
         state_publisher.publish(message)
