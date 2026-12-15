@@ -38,22 +38,55 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 供应商文档未提供舞蹈、自定义特技或关节位置控制接口，本 Driver 不虚构这些能力。
 
+## 标准部署与共享运行时
+
+- 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
+- 本体 ROS Domain 0 由内核到 basic_server 的路由选择机器人侧 IPv4 地址（已知 10.21.31.0/24 或 10.21.33.0/24），不允许回退到全网卡。独立 spawn 进程负责 Core Domain 42，仅绑定 127.0.0.1；父进程不创建 Core DDS context。缺失/非法 profile 或路由时启动失败，避免不隔离的 DDS。共享进程异常退出时 Driver 进入原有停止/容器重启流程。
+- 现场 M20 Pro 在公司 Compose 项目的持久部署环境中明确设置 `M20_MODEL_VARIANT=pro`，启动时环境变量优先于镜像配置；未设置时保持 standard 兼容。禁止用 Standard 镜像默认值替代现场 Pro 确认。不要直接修改运行容器的配置。Core 侧部署配置应核对实际生效值。
+- 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
+- 保留原有 Card、Topic 格式、原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
+- 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
+- 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
+
 ## 验证状态
 
-机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+协议编解码、能力契约、配置和 Python 语法可在开发机验证；本次公共运行时的精确镜像尚待正式真机回归，Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
-## Optional gas sensor
+## Battery
 
-The existing local gas relay on GOS sends exactly six verified concentration channels: CO, H2S, O2, EX, CO2 and NOX. `gas_sensor` exposes only those six numeric values, their fixed channel units, and the minimal runtime metadata `state`, `fresh`, `age_s` and `topic_out`. Raw alarm codes are deliberately not exposed because their semantics have not been verified. Temperature, humidity, pressure, pump status, device faults, calibration, history, trends and statistics are outside this card and must be implemented as separate cards only after their source interfaces are verified. This card does not open the serial port or write Modbus registers. The sensor is discoverable by default, can be omitted with `gas_sensor.enabled: false`, and accepts `start`, `query`/`info`, and `stop`. The deployment variable `M20_MODEL_VARIANT=pro` overrides the packaged Standard default so Pro odometry/navigation remain registered. Its default configuration refuses receiver registration: the vendor relay retains only the last registered receiver. Enable only after the operator confirms exclusive use; do not repeatedly register or take over an existing receiver. The driver must share the relay host network namespace. A sample becomes stale after three seconds; stale concentrations are null. Use only an operator-approved deployment configuration with `allow_exclusive_registration: true` or the driver container environment `M20_GAS_RELAY_EXCLUSIVE=true` for the single receiver. The environment overrides the YAML value; `false` or any invalid value denies registration. This setting is per deployment, not an MCP action parameter. Configure it through the authorized deployment configuration, recreate the driver, then click Start in Canvas. Start never registers during driver boot. Stop closes the local socket but does not guarantee relay-side unregister; the next authorized receiver must register again. Keep the public image default false.
+The read-only `battery` sensor uses `/BATTERY_DATA` (`drdds/msg/BatteryData`)
+in the robot domain and publishes JSON on `/{namespace}/state/battery` in the
+Core domain. Use `query` for the latest sample and `info` for source and stream
+status. Canvas `start` and `stop` control publication. Set
+`battery.enabled: false` to omit the card.
 
-## DDS deployment isolation
+The card reports SOC and confirmed units per slot (V, A, Ah). Empty slots
+report null SOC. The source timestamp is populated when the vendor sets it.
+Receipt time and freshness use the local wall and monotonic clocks,
+respectively. After three seconds without a frame, the card reports stale
+and clears measurements until a new frame arrives. The stream follows
+the BMS cadence (about 1 Hz). Aggregate SOC and temperature unit are unknown.
+The monitor and topic contract are based on PR #799.
 
-Reuses the shared two-process Lynx M20 DDS deployment pattern from #768/#797. The service fragment mounts the fleet loopback profile read-only, sets domain 42, uses host networking and bounded local logging. The body process selects a robot-interface-only profile; a spawned Core publisher uses the fleet profile. The gas publisher lane is declared before bridge startup, but UDP registration still requires explicit authorized Card Start. Configure `M20_MODEL_VARIANT=pro` and, after exclusive receiver approval, `M20_GAS_RELAY_EXCLUSIVE=true` in the deployment environment. Do not run a second full Driver on the same host. Offline checks do not replace actual discovery and Canvas acceptance.
+## gas_sensor
 
-## 后续独立 Card 边界
+The discoverable `gas_sensor` reads six verified concentrations from the GOS
+gas-modbus UDP relay: CO/H2S/CO2/NOX in PPM, O2 in %VOL and EX in %LEL.
+`gas_sensor.enabled: false` disables registration. No serial access, Modbus
+writes, alarm interpretation or unverified hardware metrics are provided.
 
-- `gas_alarm`：只有在厂商报警码、各通道阈值和报警复位语义完成核验后开发。
-- `gas_environment`：承载温度、湿度、压力等环境量；先确认这些数值是否由同一设备接口输出。
-- `gas_device_status`：承载泵状态、传感器故障、电池和校准状态；仅接入协议真实提供的字段。
-- `gas_history`：承载历史记录、实时曲线、最大值、最小值和平均值；先确认设备记录读取接口及时间戳语义。
-- `gas_sampling`：承载定时/主动采样或泵控制；必须先确认厂商控制协议及其对原厂服务的影响。
+The vendor relay retains only its last receiver. The default denies receiver
+registration. After on-site sole-receiver confirmation, the deployment operator
+may set `M20_GAS_RELAY_EXCLUSIVE=true`; false or invalid environment values
+override YAML and deny access. MCP arguments cannot authorize takeover.
+Driver startup only prepares the DDS publisher; explicit Card `start` registers
+the UDP receiver. `query/info` report the latest data and `stop` releases the
+local worker/socket without destroying the shared Bridge. Stop does not
+guarantee vendor-side unregister. Repeated start does not register twice.
+Samples older than three seconds or invalid/disconnected data expose null
+concentrations and `fresh=false`. Start after stop/disconnect establishes a new
+receiver and waits for a new sample.
+
+The gas publisher shares the bundle's DDS Bridge. The deployment manifest
+adds only the default-false relay authorization setting.

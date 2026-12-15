@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 
-from common.vendor_runtime import tool
+from common.vendor_runtime import action_schema, tool
 
 UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
 MAGIC = bytes.fromhex("22010f01")
@@ -53,18 +53,28 @@ class GasSensorPlugin:
         self.lock = threading.RLock()
         self.lifecycle_lock = threading.RLock()
         self.cancel = threading.Event()
-        self.worker = self.sock = self.publisher = None
+        self.worker = self.publisher = None
         self.sample = None
         self.received_mono = None
         self.error = None
+        self._fence = None
+        self._stop_pending = self._stop_needs_publish = False
 
     def get_tool(self):
-        return tool("gas_sensor", "sensor", "Six verified gas concentrations only: CO, H2S, O2, EX, CO2 and NOX. Units are fixed by channel. Alarm interpretation, environment, device status and history are outside this card.", topic_out=[{"topic": self.topic, "format": "data/json"}])
+        return tool("gas_sensor", "sensor", "Six verified gas concentrations only: CO, H2S, O2, EX, CO2 and NOX. Units are fixed by channel. Alarm interpretation, environment, device status and history are outside this card.", schema=action_schema({
+            "start": ([], "Start the authorized exclusive receiver"),
+            "stop": ([], "Stop receiving and release the local socket"),
+            "info": ([], "Read gas stream status"),
+            "query": ([], "Read fresh concentrations"),
+        }, {}), topic_out=[{"topic": self.topic, "format": "data/json"}])
 
     def prepare_publisher(self):
         from std_msgs.msg import String
         if self.publisher is None:
-            self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
+            bridged = getattr(self.nodes, "core_bridge", None) is not None
+            self.publisher = self.nodes.core.create_publisher(
+                String, self.topic, 10, **({"drainable": True} if bridged else {}))
+            self._fence = self.publisher.fence if bridged else None
 
     def start(self):
         pass  # Explicit card start only: the relay has a single receiver.
@@ -73,99 +83,138 @@ class GasSensorPlugin:
         with self.lock:
             running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             age = None if self.received_mono is None else time.monotonic()-self.received_mono
-            fresh = running and age is not None and age <= 3
+            fresh = running and not self.error and age is not None and age <= 3
             values = {k.lower(): None for k in UNITS}
             values.update({k.lower()+"_unit": v for k,v in UNITS.items()})
             if fresh:
                 values.update(self.sample)
-            state = "error" if self.error else ("running" if running else "idle")
+            state = "error" if self.error or self._stop_pending else ("running" if running else "idle")
             return {**values, "state": state, "fresh": fresh, "age_s": age,
                     "topic_out": self.get_tool()["topic_out"]}
 
-    def _publish(self):
+    def _publish(self, stopped=False):
         from std_msgs.msg import String
         message = String()
-        message.data = json.dumps(self._info(), allow_nan=False)
+        sample = self._info()
+        if stopped:
+            sample["state"] = "idle"
+        message.data = json.dumps(sample, allow_nan=False)
         self.publisher.publish(message)
+
+    def _clear_sample(self, error=None):
+        with self.lock:
+            self.sample = self.received_mono = None
+            self.error = error
 
     def _loop(self, sock):
         last_fresh = False
-        while not self.cancel.is_set():
-            try:
-                raw = sock.recv(8193)
-                sample = decode_frame(raw)
+        try:
+            while not self.cancel.is_set():
+                try:
+                    raw = sock.recv(8193)
+                except socket.timeout:
+                    if last_fresh and not self._info()["fresh"]:
+                        self._publish()
+                        last_fresh = False
+                    continue
+                except OSError:
+                    if not self.cancel.is_set():
+                        self._clear_sample("gas relay disconnected")
+                        self._publish()
+                    break
+
+                if self.cancel.is_set():
+                    break
+                try:
+                    sample = decode_frame(raw)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    self._clear_sample("invalid relay frame")
+                    if last_fresh:
+                        self._publish()
+                    last_fresh = False
+                    continue
+
                 with self.lock:
-                    if self.cancel.is_set(): break
                     self.sample, self.received_mono = sample, time.monotonic()
                     self.error = None
                 self._publish()
                 last_fresh = True
-            except socket.timeout:
-                if last_fresh and not self._info()["fresh"]:
-                    self._publish()
-                    last_fresh = False
-            except (ValueError, TypeError, KeyError, OverflowError):
-                with self.lock:
-                    self.error = "invalid relay frame"
-                if last_fresh and not self._info()["fresh"]:
-                    self._publish()
-                    last_fresh = False
-            except OSError:
-                if not self.cancel.is_set():
-                    with self.lock:
-                        self.error = "gas relay disconnected"
-                        self.sample = self.received_mono = None
-                    self._publish()
-                break
+        except Exception:
+            # A publisher failure must also release the exclusive receiver.
+            self._clear_sample("gas telemetry unavailable")
+        finally:
+            sock.close()
 
     def _open(self):
         with self.lock:
+            if self._stop_pending:
+                return {"state": "error", "error": "gas stream drain not confirmed; retry stop"}
+            if self.cfg.get("enabled", True) is not True:
+                return {"state": "error", "error": "disabled"}
             if self.worker is not None and self.worker.is_alive():
+                if self.cancel.is_set():
+                    return {"state": "error", "error": "gas worker still stopping"}
                 return self._info()
-            if self.sock is not None:
-                self.sock.close()
-                self.sock = None
-            # This changes the relay's destination. Never register without
-            # an operator confirming exclusive use in the deployment config.
             if not self.exclusive_authorized:
-                return {"state":"error", "error":"exclusive relay registration not authorized; ask the deployment operator to set M20_GAS_RELAY_EXCLUSIVE=true after confirming sole receiver use"}
+                return {
+                    "state": "error",
+                    "error": "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true",
+                }
             self.prepare_publisher()
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._clear_sample()
+            self.cancel.clear()
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            except OSError:
+                return {"state": "error", "error": "gas relay unavailable"}
             try:
                 sock.settimeout(0.25)
                 sock.connect(("127.0.0.1", 8686))
                 sock.send(b"read")
-            except OSError:
+                self.worker = threading.Thread(
+                    target=self._loop, args=(sock,), name="m20-gas_sensor-receiver", daemon=True)
+                self.worker.start()
+            except (OSError, RuntimeError):
+                self.worker = None
                 sock.close()
-                return {"state":"error", "error":"gas relay unavailable"}
-            self.cancel.clear()
-            self.sample = self.received_mono = self.error = None
-            self.sock = sock
-            self.worker = threading.Thread(target=self._loop, args=(sock,), daemon=True)
-            self.worker.start()
+                return {"state": "error", "error": "gas relay unavailable"}
             return self._info()
 
     def stop(self):
         with self.lifecycle_lock:
-            return self._close()
-
-    def _close(self):
-        with self.lock:
             self.cancel.set()
-            if self.sock:
-                self.sock.close()
             worker = self.worker
-        if worker:
-            worker.join(1)
-            if worker.is_alive():
-                return {"state":"error", "error":"gas worker has not stopped"}
-        with self.lock:
-            self.worker = self.sock = None
-            self.sample = self.received_mono = None
-            self.error = None
-            if self.publisher is not None:
-                self._publish()
-            return self._info()
+            if worker is not None:
+                self._stop_pending = True
+                # The receiver owns the socket. Its read timeout bounds cancellation.
+                worker.join(1)
+                if worker.is_alive():
+                    with self.lock:
+                        self.error = "gas worker has not stopped; retry stop"
+                    return {"state": "error", "error": self.error}
+            with self.lock:
+                self.worker = None
+                self._clear_sample()
+                if worker is not None:
+                    self._stop_pending = self._stop_needs_publish = True
+                if self._stop_needs_publish:
+                    try:
+                        self._publish(stopped=True)
+                    except Exception:
+                        self.error = "gas stopped state publication failed"
+                        return {**self._info(), "error": self.error}
+                    self._stop_needs_publish = False
+            if self._stop_pending and self._fence is not None:
+                try:
+                    self._fence()
+                except (OSError, RuntimeError, TimeoutError):
+                    with self.lock:
+                        self.error = "gas stream drain not confirmed; retry stop"
+                        return {**self._info(), "error": self.error}
+            with self.lock:
+                self._stop_pending = False
+                self.error = None
+                return self._info()
 
     def dispatch(self, action, args):
         # Serialize lifecycle calls without holding the sample lock across join.
