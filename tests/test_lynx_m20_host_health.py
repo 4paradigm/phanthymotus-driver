@@ -4,6 +4,7 @@ import types
 import os
 import sys,unittest,tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -41,6 +42,52 @@ class JsonPublisherTest(unittest.TestCase):
 
 
 class QueryCardContractTest(unittest.TestCase):
+    def test_worker_start_failure_can_stop_and_retry(self):
+        published = threading.Event()
+        card = QueryCard("host_health", "Host health", {"enabled": True},
+                         lambda: {"available": True}, namespace="test",
+                         publish=lambda _: published.set())
+        self.addCleanup(card.stop)
+        with patch("optional_query.threading.Thread.start", side_effect=RuntimeError("no thread")):
+            self.assertEqual("error", card.dispatch("start", {})["state"])
+        self.assertEqual("idle", card.dispatch("stop", {})["state"])
+        self.assertEqual("running", card.dispatch("start", {})["state"])
+        self.assertTrue(published.wait(2))
+
+    def test_stop_cancels_an_inflight_sample_before_it_can_publish(self):
+        entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+        published = []
+
+        def collect():
+            entered.set()
+            release.wait(2)
+            return {"available": True}
+
+        card = QueryCard("host_health", "Host health", {"enabled": True}, lambda: {},
+                         namespace="test", publish=published.append, stream_query=collect)
+        self.addCleanup(card.stop)
+        self.addCleanup(release.set)
+        card.dispatch("start", {})
+        self.assertTrue(entered.wait(2))
+        result = []
+
+        def stop():
+            result.append(card.dispatch("stop", {}))
+            stopped.set()
+
+        stopper = threading.Thread(target=stop)
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while card.dispatch("info", {})["running"] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(card.dispatch("info", {})["running"])
+        self.assertFalse(stopped.is_set())
+        release.set()
+        self.assertTrue(stopped.wait(2))
+        stopper.join(1)
+        self.assertEqual([{"state": "idle"}], result)
+        self.assertEqual([], published)
+
     def test_plugin_prefix_matches_tool_name(self):
         from host_health import build
         with patch("optional_query.json_publisher", return_value=lambda _: None):
@@ -130,10 +177,10 @@ class RegistrationTest(unittest.TestCase):
             self.config = load_config(str(DRIVER / "main.py"))
 
     def bundle(self, config):
-        nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events")
+        nodes = SimpleNamespace(is_pro=False, streams={}, rtsp_streams={}, motion_event_topic="/test/motion_events", core_bridge=None)
         with patch.object(self.device, "M20Nodes", return_value=nodes), \
                 patch("optional_query.json_publisher", return_value=lambda _: None):
-            return DriverBundle(self.device.build_plugins(config, "test", None))
+            return DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
 
     def test_deployed_model_variant_controls_pro_tools(self):
         def make_nodes(config, namespace, ros2):
@@ -141,7 +188,7 @@ class RegistrationTest(unittest.TestCase):
             streams = {"odometry": {"robot_topic": "/ODOM", "topic": "/test/odometry",
                                     "format": "data/odometry"}} if pro else {}
             return SimpleNamespace(is_pro=pro, streams=streams, rtsp_streams={},
-                                   motion_event_topic="/test/motion_events")
+                                   motion_event_topic="/test/motion_events", core_bridge=None)
 
         for env, yaml_variant, expected in (
             ("pro", "standard", "pro"),
@@ -156,14 +203,13 @@ class RegistrationTest(unittest.TestCase):
                         os.environ["M20_MODEL_VARIANT"] = env
                     with patch.object(self.device, "M20Nodes", side_effect=make_nodes) as factory, \
                             patch("optional_query.json_publisher", return_value=lambda _: None):
-                        bundle = DriverBundle(self.device.build_plugins(config, "test", None))
+                        bundle = DriverBundle(self.device.build_plugins({**config, "battery": {"enabled": False}}, "test", None))
                     self.assertEqual(expected, factory.call_args.args[0]["model_variant"])
                     tools = {t["name"] for t in bundle.get_all_tools()}
                     self.assertIn("host_health", tools)
                     self.assertEqual(expected == "pro", "odometry" in tools)
                     self.assertEqual(expected == "pro", "navigation" in tools)
-                    self.assertEqual("云深处山猫 M20 Pro" if expected == "pro" else "云深处山猫 M20",
-                                     config["name"])
+                    self.assertEqual(yaml_variant, config["model_variant"])
 
     def test_invalid_model_variant_fails_before_hardware_initialization(self):
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "typo"}):

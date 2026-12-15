@@ -27,14 +27,15 @@ class PTZState(QueryCard):
     def __init__(self, cfg, client=None, *, nodes=None, namespace="lynx_m20", publish=None):
         self.client = client or Client(cfg)
         super().__init__(self.PREFIX, "Read-only PTZ status; device-native values until units verified",
-                         cfg, self._read_status, namespace=namespace, nodes=nodes, publish=publish)
-        publish_sample = self._publish
-        self._publish = lambda sample: publish_sample(stream_sample(sample))
+                         cfg, self._read_status, namespace=namespace, nodes=nodes, publish=publish,
+                         stream_format=stream_sample)
 
     def info(self):
         # Canvas asks for info when placing a card. An idle status must not poll
         # the device; only the explicit query action performs an idle read.
         if not self._running():
+            if getattr(self,"_needs_drain",False):
+                return super().info()
             return {"state":"idle","available":False,"running":False,
                     "stream_state":"idle","latest":None,
                     "topic_out":self.get_tool()["topic_out"]}

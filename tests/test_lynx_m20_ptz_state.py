@@ -7,6 +7,24 @@ from ptz_state import build,parse_status,PTZState
 from hikvision_client import Client
 RAW=b"<PTZStatus><AbsoluteHigh><azimuth>30</azimuth><elevation>4</elevation><absoluteZoom>10</absoluteZoom></AbsoluteHigh></PTZStatus>"
 class StateTest(unittest.TestCase):
+    def test_info_preserves_querycard_unconfirmed_stop(self):
+        from optional_query import QueryCard
+        card=PTZState({"enabled":True,"channel_id":1},publish=Mock())
+        card._needs_drain=True
+        expected={"state":"error","stream_state":"stop_unconfirmed","available":False}
+        with patch.object(QueryCard,"info",return_value=expected):
+            self.assertEqual(expected,card.info())
+
+    def test_image_contains_status_and_single_querycard_provider(self):
+        import yaml
+        lines=(DRIVER/"Dockerfile").read_text(encoding="utf-8").splitlines()
+        copied={name for line in lines if line.startswith("COPY ") for name in line.split()[1:-1]}
+        self.assertTrue({"ptz_state.py","optional_query.py","hikvision_client.py"}<=copied)
+        cfg=yaml.safe_load((DRIVER/"config.yaml").read_text(encoding="utf-8"))["ptz_state"]
+        self.assertEqual(1,cfg["frequency_hz"])
+        self.assertFalse(cfg["enabled"])
+        self.assertNotIn("class QueryCard",(DRIVER/"ptz_state.py").read_text(encoding="utf-8"))
+
     def setUp(self):
         publisher=patch("optional_query.json_publisher",return_value=lambda sample:None)
         publisher.start()
@@ -92,7 +110,7 @@ class StateTest(unittest.TestCase):
         response.__exit__=Mock(return_value=False)
         opener=Mock();opener.open.return_value=response
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        with patch("hikvision_client.Path.read_text",return_value='{"username":"u","password":"p"}'), \
+        with patch("hikvision_client.credentials_from_config",return_value=("u","p")), \
              patch("hikvision_client.ssl.create_default_context",return_value=context) as create_context, \
              patch("hikvision_client.urllib.request.build_opener",return_value=opener) as build_opener:
             self.assertEqual(b"<PTZStatus/>",Client(cfg).request("/ISAPI/PTZCtrl/channels/1/status"))
@@ -108,6 +126,6 @@ class StateTest(unittest.TestCase):
             with self.subTest(value=value):
                 if value is None: cfg.pop("tls_ca_file",None)
                 else: cfg["tls_ca_file"]=value
-                with patch("hikvision_client.Path.read_text",return_value='{"username":"u","password":"p"}'), \
+                with patch("hikvision_client.credentials_from_config",return_value=("u","p")), \
                      self.assertRaises(ValueError):
                     Client(cfg).request("/ISAPI/PTZCtrl/channels/1/status")
