@@ -398,12 +398,7 @@ class ServoTracker {
       const double desired_a = std::clamp(-kd * v_[i], -max_acc_, max_acc_);
       const double max_da = max_jerk_ * dt;
       a_[i] = std::clamp(desired_a, a_[i] - max_da, a_[i] + max_da);
-      double next_v = v_[i] + a_[i] * dt;
-      if ((v_[i] > 0.0 && next_v < 0.0) || (v_[i] < 0.0 && next_v > 0.0)) {
-        next_v = 0.0;
-        a_[i] = 0.0;
-      }
-      v_[i] = std::clamp(next_v, -max_speed_, max_speed_);
+      v_[i] = std::clamp(v_[i] + a_[i] * dt, -max_speed_, max_speed_);
       q_[i] = std::clamp(q_[i] + v_[i] * dt, lo, hi);
     }
     return q_;

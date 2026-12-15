@@ -336,7 +336,10 @@ class Session {
         // until a stop in flight has returned and prevents stopping a next move.
         if (cancelled_ && in_control_) {
           std::lock_guard<std::mutex> lock(command_mutex_);
-          if (in_control_ && !stop_called_) {
+          // SERVO_START decelerates smoothly inside the 1 kHz control callback
+          // and exits via MotionFinished; calling robot_.stop() concurrently
+          // can race and trigger a velocity/acceleration discontinuity.
+          if (in_control_ && !stop_called_ && command_.action != "SERVO_START") {
             stop_called_ = true;
             try { robot_.stop(); }
             catch (const std::exception& error) {
