@@ -47,7 +47,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
   </section>
   <section id="save" hidden>
     <div id="skill-form" class="layout"><div class="panel"><h2 class="section-title">保存为技能</h2><label class="field"><span>技能名称</span><input id="skill-name" maxlength="100" placeholder="例如：零件放入托盘"></label><label class="field" style="margin-bottom:0"><span>使用条件</span><textarea id="skill-conditions" maxlength="1000" placeholder="例如：零件和托盘位置固定，双臂已恢复录制起点。"></textarea></label></div><aside class="panel soft"><div class="aside-block"><h3 class="success">✓ 试运行与效果已确认</h3></div><div id="compatibility-panel" class="aside-block" hidden><h3>适用设备</h3><p id="compatibility-label"></p><p class="note">型号与完整动作会一起保存在动作包中。</p></div><div id="save-auto-row" class="aside-block" hidden><label class="effect"><input id="save-auto-execute" type="checkbox"><span>保存后允许自动执行</span></label><p id="save-auto-hint" class="note"></p></div><div class="aside-block"><h3>以后可以这样说</h3><span id="phrase-preview" class="phrase">填写技能名称</span><p class="note">保存后加入现有技能库。</p></div></aside></div>
-    <div id="confirmation-result" class="panel saved" role="status" hidden><div class="saved-mark">✓</div><h2>技能已保存</h2><p id="saved-hint" class="muted"></p><span id="saved-phrase" class="phrase"></span><p class="note">可在现有技能列表中查看和管理。</p></div>
+    <div id="confirmation-result" class="panel saved" role="status" hidden><div class="saved-mark">✓</div><h2>技能已保存</h2><p id="saved-hint" class="muted"></p><span id="saved-phrase" class="phrase"></span><label class="field" style="margin-top:18px"><span>ASSET_ID（预览、运行和导出时使用）</span><input id="saved-asset-id" readonly aria-label="已保存技能的 ASSET_ID"></label><p class="note">可在现有技能列表中查看和管理。</p></div>
   </section>
       <details id="existing" class="details-card"><summary>使用已有录制</summary><div class="load"><select id="recordings" aria-label="选择已有录制"><option value="">选择完整录制…</option></select><button id="load-btn">载入</button></div></details>
       <details id="pending-drafts" class="details-card"><summary>待验证动作</summary><div class="load"><select id="drafts" aria-label="选择待验证动作"><option value="">暂无待验证动作</option></select><button id="open-draft-btn" disabled>继续验证</button></div></details>
@@ -198,6 +198,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
     $('to-save-btn').disabled=locked || moving || !$('effect').checked;
     $('save-btn').disabled=locked || moving || !$('effect').checked || installed;
     $('skill-form').hidden=installed;$('confirmation-result').hidden=!installed;
+    if(status.saved)$('saved-asset-id').value=draft.id || '';
     for(const key of ['name','conditions'])$('skill-'+key).readOnly=!!status.saved;
     $('footer-hint').textContent=installed?'已加入本机技能库':moving?'请留意机器人，必要时停止动作。':['检查不会启动机器人动作。','结束录制后进入试运行。','按录制速度执行。','保存后沿用现有技能调用流程。'][stage];
   }
@@ -270,6 +271,7 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
   $('import-enable-btn').onclick=()=>act(async()=>{
     const result=await request('save',{draft_id:draft.id,effect_confirmed:true,...draft.imported.metadata,...automaticArgs()});
     installed=true;stage=3;showContext(result.context);
+    $('saved-asset-id').value=result.asset_id || draft.id || '';
     $('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可对话调用：';
     $('saved-phrase').textContent=`“${draft.imported.metadata.name}”`;
   });
@@ -283,7 +285,8 @@ footer {position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;j
   $('stop-btn').onclick=async()=>{preview=null;$('confirm').hidden=true;try{await call('stop');await refresh();}catch(error){fail(error);}};
   function updatePhrase() {$('phrase-preview').textContent=$('skill-name').value.trim()?`“${$('skill-name').value.trim()}”`:'填写技能名称';}
   $('skill-name').oninput=updatePhrase;
-  $('save-btn').onclick=()=>act(async()=>{const args={draft_id:draft.id,effect_confirmed:$('effect').checked,...automaticArgs()};for(const key of ['name','conditions']){args[key]=$('skill-'+key).value.trim();if(!args[key])throw new Error('请填写技能名称和使用条件。');}const result=await request('save',args);installed=true;showContext(result.context);$('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可在对话里说：';$('saved-phrase').textContent=`“${args.name}”`;});
+  $('save-btn').onclick=()=>act(async()=>{const args={draft_id:draft.id,effect_confirmed:$('effect').checked,...automaticArgs()};for(const key of ['name','conditions']){args[key]=$('skill-'+key).value.trim();if(!args[key])throw new Error('请填写技能名称和使用条件。');}const result=await request('save',args);installed=true;showContext(result.context);$('saved-asset-id').value=result.asset_id || draft.id || '';$('saved-hint').textContent=result.context?.conversation_ready?'现在可以在对话里说：':'连接执行卡后，即可在对话里说：';$('saved-phrase').textContent=`“${args.name}”`;});
+  $('saved-asset-id').onfocus=event=>event.target.select();
   function showContext(context) {$('chat-hint').hidden=!!context?.conversation_ready;$('chat-hint').textContent=`对话调用待连接：将 ${context?.tool || '此执行卡'} 连接到决策核心，仅需配置一次。`;}
   window.addEventListener('message',async event=>{
     if(port || event.source!==parent || event.data?.protocol!=='motus.workbench/1' || !event.ports[0])return;

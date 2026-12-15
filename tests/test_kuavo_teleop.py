@@ -738,10 +738,21 @@ class TeachingCardTest(unittest.TestCase):
                 'conditions': '周围清空', 'effect_confirmed': True})
             self.assertIn('skill', saved)
             count = len(bundle.ros1.published)
-            preview = plugin.dispatch('preview', {'asset_id': saved['asset_id']})
+            asset_filename = saved['asset_id'] + '.json'
+            invalid = plugin.dispatch('preview', {'asset_id': '../' + asset_filename})
+            self.assertEqual(invalid['state'], 'error')
+            self.assertIn('invalid_teaching_asset_id', invalid['error'])
+            preview = plugin.dispatch('preview', {'asset_id': asset_filename})
             self.assertEqual(len(bundle.ros1.published), count)
             self.assertTrue(preview['confirmation_required'])
-            result = plugin.dispatch('run', {'asset_id': saved['asset_id'], 'execute': True,
+            self.assertEqual(preview['asset_id'], saved['asset_id'])
+            self.assertEqual(preview['execution_arguments']['asset_id'], saved['asset_id'])
+            rejected = plugin.dispatch('run', {'asset_id': asset_filename, 'execute': True,
+                'preview_id': 'wrong', 'workspace_clear': True, 'take_control': True})
+            self.assertEqual(rejected['state'], 'error')
+            self.assertIn('teaching_preview_mismatch_or_expired', rejected['error'])
+            self.assertEqual(len(bundle.ros1.published), count)
+            result = plugin.dispatch('run', {'asset_id': asset_filename, 'execute': True,
                 'preview_id': preview['preview_id'], 'workspace_clear': True, 'take_control': True})
             self.assertEqual(result['state'], 'running')
             plugin.response_sent(result['action_id'])
@@ -857,7 +868,7 @@ class TeachingCardTest(unittest.TestCase):
             draft = self.trial(plugin, self.record(plugin))
             saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '抬手',
                 'conditions': '路径畅通', 'effect_confirmed': True})
-            exported = plugin.dispatch('export', {'asset_id': saved['asset_id']})
+            exported = plugin.dispatch('export', {'asset_id': saved['asset_id'] + '.json'})
             self.assertTrue(Path(exported['path']).is_file())
             # Import into another local asset directory, as on a second robot.
             other, bundle = self.make(str(Path(folder)/'second'))

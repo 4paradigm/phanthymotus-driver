@@ -14,7 +14,7 @@
 
 `teleop_control.start_difference` 传录制文件的 `filename`，只读返回当前双臂关节减去录制首帧关节的 14 个弧度差及最大绝对差；它不会移动机器人。`teleop_control.play` 返回的 `action_id` 可传给 `action_status` 查看该次回放是否仍在运行、已完成或出错；此接口只保留最近一次回放，不查询示教卡的试运行。示教卡试运行结果看 `kuavo5w_teaching.info` 的 `draft.trial`。
 
-保存技能返回的 `asset_id` 与该草稿的 `id` 相同，也是技能定义中 `taught-<asset_id>` 的后缀。导出时调用 `kuavo5w_teaching.export` 并传 `asset_id`，返回动作包的设备路径；导入时在 `kuavo5w_teaching.import` 选择 `.motus-skill` 文件，上传后会生成待本机试运行的草稿，不会直接执行或启用。标准部署的持久目录为 `/opt/phanthy-motus/data/kuavo5w/`：录制在 `teleop_recordings/`，技能资产在 `skills/<asset_id>.json`，导出包在 `skills/exports/<asset_id>.motus-skill`，导入草稿在 `skills/drafts/`。上传原件暂存在驱动容器的 `/work/uploads/`；若设置了 `KUAVO_DATA_DIR` 或自定义 `recording_dir`，以相应配置和 `export.path` 返回值为准。
+保存技能返回的 `asset_id` 与该草稿的 `id` 相同，也是技能定义中 `taught-<asset_id>` 的后缀；保存成功页会显示可选中复制的 ASSET_ID。预览、运行和导出可传 32 位 ID，或直接传对应的 `<asset_id>.json` 文件名，但不接受目录路径。导出时调用 `kuavo5w_teaching.export` 并传 `asset_id`，返回动作包的设备路径；导入时在 `kuavo5w_teaching.import` 选择 `.motus-skill` 文件，上传后会生成待本机试运行的草稿，不会直接执行或启用。标准部署的持久目录为 `/opt/phanthy-motus/data/kuavo5w/`：录制在 `teleop_recordings/`，技能资产在 `skills/<asset_id>.json`，导出包在 `skills/exports/<asset_id>.motus-skill`，导入草稿在 `skills/drafts/`。上传原件暂存在驱动容器的 `/work/uploads/`；若设置了 `KUAVO_DATA_DIR` 或自定义 `recording_dir`，以相应配置和 `export.path` 返回值为准。
 
 ## 控制与停止
 
