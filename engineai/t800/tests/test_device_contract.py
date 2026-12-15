@@ -3080,7 +3080,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual("running", health["state"])
         self.assertFalse(health["stale"])
 
-    def test_camera_pointcloud_preserves_native_color_and_packs_xyz_preview(self):
+    def test_camera_pointcloud_negates_only_preview_z_and_preserves_native_xyzrgb(self):
         from camera_pointcloud import CameraPointCloudPlugin
 
         plugin = CameraPointCloudPlugin(CONFIG, "robot", self.ros)
@@ -3091,14 +3091,14 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertEqual(topic_out, plugin.get_tool()["topic_out"])
         self.assertEqual(topic_out, plugin.dispatch("info", args)["topic_out"])
 
-        # Two padded, big-endian rows with nonstandard field offsets.
-        def point(x, rgb):
-            return struct.pack(">Ifff", rgb, 2.0, x, 3.0) + bytes(8)
+        # Three padded, big-endian rows with nonstandard field offsets.
+        def point(x, rgb, z=3.0):
+            return struct.pack(">Ifff", rgb, 2.0, x, z) + bytes(8)
 
         msg = types.SimpleNamespace(
             header=types.SimpleNamespace(frame_id="odin_lidar", stamp=object()),
             width=1,
-            height=2,
+            height=3,
             point_step=20,
             row_step=24,
             is_bigendian=True,
@@ -3106,12 +3106,14 @@ class DevicePluginContractTests(unittest.TestCase):
                 types.SimpleNamespace(name=name, offset=offset, datatype=7)
                 for name, offset in (("rgb", 0), ("y", 4), ("x", 8), ("z", 12))
             ],
-            data=point(float("nan"), 0) + point(1.0, 0x00AE27F1),
+            data=point(float("nan"), 0) + point(1.0, 0x00AE27F1) + point(4.0, 0x00123456, -5.0),
         )
+        original = bytes(msg.data)
         plugin._on_cloud(msg)
         self.assertIs(msg, plugin._native_color_cloud_pub.messages[-1])
+        self.assertEqual(original, bytes(msg.data))
         self.assertEqual(
-            struct.pack("<IIfff", 12, 1, 1.0, 2.0, 3.0),
+            struct.pack("<II6f", 12, 2, 1.0, 2.0, -3.0, 4.0, 2.0, 5.0),
             bytes(plugin._color_cloud_pub.messages[-1].data),
         )
         self.assertEqual("running", plugin.dispatch("status", args)["state"])

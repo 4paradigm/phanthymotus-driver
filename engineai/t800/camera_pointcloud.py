@@ -143,6 +143,8 @@ class CameraPointCloudPlugin:
         preview = np.empty((sampled.size, len(xyz_names)), dtype="<f4")
         for column, name in enumerate(xyz_names):
             preview[:, column] = sampled[name]
+        # Match VisionPlugin: Core maps input Z to -Y. Leave native XYZRGB untouched.
+        preview[:, 2] *= -1.0
 
         out = UInt8MultiArray()
         header = struct.pack("<II", preview.strides[0], sampled.size)
