@@ -134,6 +134,29 @@ def test_mostly_bad_correspondences_cannot_create_motion():
     assert fit((old, new, depth, k, rotation)) is None
 
 
+def test_tracks_collapsed_to_one_pixel_yield_no_valid_proposal():
+    old, new, depth, k, rotation = geometry()
+    new[:] = [160., 120.]
+    with np.errstate(divide='raise', invalid='raise'):
+        assert fit((old, new, depth, k, rotation)) is None
+
+
+def test_batch_decomposition_failure_preserves_consensus(monkeypatch):
+    data = geometry()
+    data[1][:25] += [30., -20.]
+    expected = fit(data)
+    assert expected is not None and not expected['inliers'][:25].any()
+
+    def failed_svd(*args, **kwargs):
+        raise np.linalg.LinAlgError('SVD did not converge')
+
+    monkeypatch.setattr(np.linalg, 'svd', failed_svd)
+    result = fit(data)
+    assert result is not None
+    np.testing.assert_array_equal(result['inliers'], expected['inliers'])
+    np.testing.assert_allclose(result['translation'], expected['translation'], atol=1e-10)
+
+
 def test_large_motion_and_points_behind_camera_are_rejected():
     assert fit(geometry(translation=(2., -1., 0.))) is None
     assert fit(geometry(translation=(0., 0., -6.))) is None

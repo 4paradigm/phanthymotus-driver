@@ -94,6 +94,7 @@ class CameraStabilizer:
     _STATE_ZOOM = 1.0 / 0.76  # Remember clipped footfalls without following them.
     _SMOOTHING_S = 0.35
     _VERTICAL_SMOOTHING_S = 0.65
+    _PAN_WINDOW_S = 1.
 
     def __init__(self, intrinsics=None, *, camera_to_body=None,
                  imu_time_offset_s=0.0, imu_calibrated=False, imu_auto_sync=True):
@@ -118,6 +119,8 @@ class CameraStabilizer:
         self._accepted_gyro = self._gyro_step = None
         self._last_gyro_support = -math.inf
         self._imu_recent = deque(maxlen=60)
+        self._pan_history = deque(maxlen=60)
+        self._pan_follow = False
         self._quiet_s = 0.
         self._render_key = self._render_map = None
         self._crop_map = None
@@ -206,6 +209,7 @@ class CameraStabilizer:
         self._planes = np.array([[1, 0, -2], [-1, 0, w-3], [0, 1, -2],
                                  [0, -1, h-3], [0, 0, 1.]])
         self._lens_edges, self._lens_grid = {}, None
+        self._rest_grid = None
         self._render_key = self._render_map = self._crop_map = None
         if self._distortion is not None:
             # Every border pixel is checked: a distorted edge need not be a line.
@@ -349,6 +353,10 @@ class CameraStabilizer:
                 minDistance=6, mask=None if mask is None else mask[ys, xs])
             if found is not None:
                 points.append(found + np.float32([x, y]))
+        # LK cost scales with track count. Only thin a fully populated grid,
+        # keeping the strongest corners in each cell and full sparse support.
+        if len(points) == 12 and min(map(len, points)) >= 12:
+            points = [cell[:12] for cell in points]
         enough = sum(map(len, points)) >= 20
         self._depth_used = mask is not None and enough
         if mask is not None:
@@ -379,13 +387,7 @@ class CameraStabilizer:
         old, new = points[good, 0], current[good, 0]
         if len(old) < 10:
             return None
-        depths = None
-        if self._previous_depth is not None:
-            xy = np.rint(old).astype(int)
-            inside = ((xy >= 0).all(axis=1)
-                      & (xy < np.array(self._previous_depth.shape[::-1])).all(axis=1))
-            depths = np.zeros(len(old))
-            depths[inside] = self._previous_depth[xy[inside, 1], xy[inside, 0]]
+        depth_pixels = old  # Registered depth is in the distorted RGB grid.
         if self._distortion is not None:
             old, new = self._undistort(old, self._tracking_k), self._undistort(new, self._tracking_k)
         affine, inliers = cv2.estimateAffinePartial2D(
@@ -439,8 +441,13 @@ class CameraStabilizer:
                             and forward_error <= null_error
                             and forward_error <= inverse_error)
             depth_fit = None
-            if (not agrees and not directional and depths is not None
+            if (not agrees and not directional and self._previous_depth is not None
                     and gyro_size > 0.15):
+                xy = np.rint(depth_pixels).astype(int)
+                inside = ((xy >= 0).all(axis=1)
+                          & (xy < np.array(self._previous_depth.shape[::-1])).all(axis=1))
+                depths = np.zeros(len(old))
+                depths[inside] = self._previous_depth[xy[inside, 1], xy[inside, 0]]
                 reference = np.linalg.norm(new-(old @ affine[:, :2].T+affine[:, 2]), axis=1)
                 depth_fit = fit_depth_translation(
                     old, new, depths, self._tracking_k, self._gyro_step,
@@ -548,8 +555,6 @@ class CameraStabilizer:
         requested_center = self._project(requested, self._center[None, :2])[0]
 
         def bounded(zoom, prefer_rotation=False):
-            if fits(full_inverse, shift, zoom):
-                return requested, rotation
             if prefer_rotation and fits(full_inverse, np.zeros(2), zoom):
                 # A clipped vertical footfall must not modulate a roll that
                 # already fits. Only display allocation changes; remembered
@@ -591,21 +596,75 @@ class CameraStabilizer:
             return self._matrix(reduced_rotation, translation), reduced_rotation
 
         self._crop_limited = not fits(full_inverse, shift, self._zoom)
-        display, _ = bounded(self._zoom, prefer_rotation=True)
+        display = requested
+        if self._crop_limited:
+            display, _ = bounded(self._zoom, prefer_rotation=True)
         # Display clipping must not itself move the virtual trajectory on each
         # footfall. Bound the remembered state separately during sustained pans.
-        correction, state_rotation = bounded(self._STATE_ZOOM)
+        correction, state_rotation = requested, rotation
+        if not fits(full_inverse, shift, self._STATE_ZOOM):
+            correction, state_rotation = bounded(self._STATE_ZOOM)
         return crop @ display, correction, state_rotation
 
-    def _filter(self, motion, dt):
+    def _pan_release(self, dx, correction, dt):
+        """Follow sustained horizontal motion without spending the whole crop."""
+        if dt > .15 or self._quiet_s >= .1:
+            self._pan_history.clear()
+            return 0.
+        self._pan_history.append((dt, dx))
+        duration = sum(interval for interval, _ in self._pan_history)
+        window = self._PAN_WINDOW_S
+        while duration-self._pan_history[0][0] >= window-1e-9:
+            duration -= self._pan_history.popleft()[0]
+        net = sum(x for _, x in self._pan_history)
+        travel = sum(abs(x) for _, x in self._pan_history)
+        # Include only the fraction of the oldest interval inside the window.
+        # Even after a skipped preview frame the estimate uses capture time.
+        if duration > window:
+            interval, first = self._pan_history[0]
+            excess = first*(duration-window)/interval
+            net -= excess
+            travel -= abs(excess)
+        # Alternating steps, a stop or a reversal must not pull the view
+        # along the old pan. The trend can only release existing correction.
+        if net*dx < 0 and net*correction >= 0:
+            # The new direction has already taken up the old compensation.
+            self._pan_history.clear()
+        if (duration < .125 or abs(net) < .55*travel or abs(dx) < .15
+                or net*correction >= 0 or net*dx <= 0):
+            return 0.
+        # Ignore sway that can reverse within the crop. Ramp up over the
+        # next 30% of a margin, retaining half a margin for smoothing.
+        margin = self._center[0]*(1-1/self._ZOOM)-2
+        if margin <= 0 or abs(net) <= 1.1*margin:
+            return 0.
+        gain = min(1., (abs(net)-1.1*margin)/(.3*margin))
+        # Limit the influence of short bursts and stale estimates on slowdown.
+        speed = abs(net)/max(.25, min(duration, window))
+        deadband = margin/(2*self._SMOOTHING_S)
+        release = min(2*abs(dx), gain*max(0., speed-deadband)*dt)
+        return min(1., release/abs(correction))
+
+    def _filter(self, motion, dt, *, tracked=True):
         step_rotation = (self._accepted_gyro if self._accepted_gyro is not None
                          else cv2.Rodrigues(np.array([0., 0., motion[2]]))[0])
-        prior = self._correction @ np.linalg.inv(self._matrix(step_rotation, motion[:2]))
+        step = self._matrix(step_rotation, motion[:2])
+        prior = self._correction @ np.linalg.inv(step)
         rotation = self._rotation @ step_rotation.T
         center = self._center[None, :2]
-        shift = self._project(prior, center)[0]-self._project(self._k @ rotation @ self._ki, center)[0]
+        target = self._project(prior, center)[0]
+        shift = target-self._project(self._k @ rotation @ self._ki, center)[0]
         keep, vertical = math.exp(-dt/self._SMOOTHING_S), math.exp(-dt/self._VERTICAL_SMOOTHING_S)
         angles = cv2.Rodrigues(rotation)[0].ravel()*[vertical, keep, keep]
+        release = 0.
+        if tracked:
+            dx = self._project(step, center)[0, 0]-center[0, 0]
+            release = self._pan_release(dx, target[0]-center[0, 0], dt)
+        else:
+            self._pan_history.clear()
+        self._pan_follow = release > 0.
+        angles[1] *= 1-release
+        shift[0] *= 1-release
         return self._bounded_transform(cv2.Rodrigues(angles)[0], shift*[keep, vertical], dt)
 
     def _rest_matrix(self, matrix):
@@ -617,18 +676,21 @@ class CameraStabilizer:
         """
         if self._quiet_s < 0.25 or self._zoom == 1.:
             return matrix
-        h, w = self._shape
-        y, x = np.meshgrid(np.linspace(0, h-1, 7), np.linspace(0, w-1, 9))
-        pixels = np.column_stack((x.ravel(), y.ravel()))
-        if self._distortion is not None:
-            pixels = np.concatenate((pixels, self._border))
-        crop_pixels = self._center[:2]+(pixels-self._center[:2])/self._zoom
+        if self._rest_grid is None or self._rest_grid[0] != self._zoom:
+            h, w = self._shape
+            y, x = np.meshgrid(np.linspace(0, h-1, 7), np.linspace(0, w-1, 9))
+            pixels = np.column_stack((x.ravel(), y.ravel()))
+            if self._distortion is not None:
+                pixels = np.concatenate((pixels, self._border))
+            crop_pixels = self._center[:2]+(pixels-self._center[:2])/self._zoom
+            rays = self._undistort(crop_pixels) if self._distortion is not None else pixels
+            self._rest_grid = (self._zoom, crop_pixels, rays)
+        _, crop_pixels, rays = self._rest_grid
         crop = np.diag([self._zoom, self._zoom, 1.])
         crop[:2, 2] = (1-self._zoom)*self._center[:2]
         if self._distortion is None:
-            source = self._project(np.linalg.inv(matrix), pixels)
+            source = self._project(np.linalg.inv(matrix), rays)
         else:
-            rays = self._undistort(crop_pixels)
             source = self._distort(self._project(np.linalg.inv(matrix) @ crop, rays))
         if np.max(np.linalg.norm(source-crop_pixels, axis=1)) < 0.05:
             return crop
@@ -693,7 +755,8 @@ class CameraStabilizer:
                 imu_frame = "visual_rejected"
             self._imu_recent.append(imu_frame == "used")
         quiet = False
-        if model in ("background_flow", "depth_gyro_flow"):
+        tracked = model in ("background_flow", "depth_gyro_flow")
+        if tracked:
             step_rotation = (self._accepted_gyro if self._accepted_gyro is not None
                              else cv2.Rodrigues(np.array([0., 0., motion[2]]))[0])
             step = self._matrix(step_rotation, motion[:2])
@@ -706,7 +769,8 @@ class CameraStabilizer:
         self._quiet_s = self._quiet_s+capture_dt if quiet and continuous else 0.
         if motion is None:
             motion = np.zeros(3)  # Ease out compensation during a short dropout.
-        matrix, self._correction, self._rotation = self._filter(motion, capture_dt if continuous else 1/30)
+        matrix, self._correction, self._rotation = self._filter(
+            motion, capture_dt if continuous else 1/30, tracked=tracked)
         matrix = self._rest_matrix(matrix)
         output = self._render(color, matrix)
         self._previous, self._stamp, self._capture_stamp = gray, stamp, capture_stamp
@@ -721,6 +785,7 @@ class CameraStabilizer:
                        "imu_offset_ms": round(1000*self.gyro.offset, 1), "imu_frame": imu_frame,
                        "imu_used_pct": round(100*sum(self._imu_recent)/max(1, len(self._imu_recent))),
                        "zoom": round(self._zoom, 3), "crop_limited": self._crop_limited,
+                       "pan_follow": self._pan_follow,
                        "motion_model": model, "gyro_geometry": self._calibrated_k,
                        "lens_model": self._lens_model, "depth_motion": self._depth_motion,
                        "render_path": self._render_path, "render_map_cached": self._map_cached}

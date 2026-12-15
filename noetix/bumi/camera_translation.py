@@ -94,13 +94,15 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
         return translation
 
     def errors(translation):
-        moved = rotated+translation
-        positive = moved[:, 2] > 1e-5
-        predicted = np.full((len(indices), 2), np.nan)
-        projected = moved[positive] @ k.T
-        predicted[positive] = projected[:, :2]/projected[:, 2, None]
-        residual = np.full(len(indices), np.inf)
-        residual[positive] = np.linalg.norm(predicted[positive]-observed[positive], axis=1)
+        # Accept one translation or a batch of minimal-sample proposals.
+        moved = rotated+translation[..., None, :]
+        positive = moved[..., 2] > 1e-5
+        projected = moved @ k.T
+        predicted = np.full_like(projected[..., :2], np.nan)
+        np.divide(projected[..., :2], projected[..., 2:], out=predicted,
+                  where=positive[..., None])
+        residual = np.linalg.norm(predicted-observed, axis=-1)
+        residual[~positive] = np.inf
         return residual, predicted
 
     # Keep the number of hypotheses bounded and deterministic.
@@ -117,16 +119,30 @@ def fit_depth_translation(old, new, depth, k, rotation, *, reference_errors=None
     # hypotheses. Keep consensus refinement and all evidence gates below.
     if best is None or not (best.all() and np.median(residual) < 0.25):
         rng = np.random.default_rng(217)
-        for _ in range(48):
-            selected = rng.choice(len(indices), 3, replace=False)
-            translation = solve(selected)
-            if translation is None:
-                continue
-            residual, _ = errors(translation)
+        samples = np.array([rng.choice(len(indices), 3, replace=False) for _ in range(48)])
+        # NumPy lstsq only takes a single design matrix. Solve all 6x3 systems
+        # via stacked thin SVD, retaining the same conditioning and size gates.
+        try:
+            left, singular, right_t = np.linalg.svd(
+                design[samples].reshape(-1, 6, 3), full_matrices=False)
+            good = singular[:, -1] > 1e-4*singular[:, 0]
+            values = target[samples[good]].reshape(-1, 6, 1)
+            weights = (left[good].transpose(0, 2, 1) @ values)/singular[good, :, None]
+            proposals = (right_t[good].transpose(0, 2, 1) @ weights)[..., 0]
+            proposals = proposals[np.linalg.norm(proposals, axis=1) <= 0.35]
+        except np.linalg.LinAlgError:
+            # A failed decomposition must not discard the other triplets.
+            proposals = np.array([t for t in map(solve, samples) if t is not None])
+        if len(proposals):
+            residual, _ = errors(proposals)
             inliers = residual < max_error_px
-            score = (int(inliers.sum()), -float(np.minimum(residual, max_error_px).sum()))
+            counts = inliers.sum(axis=1)
+            costs = np.minimum(residual, max_error_px).sum(axis=1)
+            # Stable sort preserves the first sample on ties, as in scalar RANSAC.
+            winner = np.lexsort((costs, -counts))[0]
+            score = (int(counts[winner]), -float(costs[winner]))
             if score > best_score:
-                best, best_score = inliers, score
+                best = inliers[winner]
     if best is None:
         return None
     minimum = max(12, int(np.ceil(0.6*len(indices))))

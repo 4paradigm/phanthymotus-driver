@@ -61,6 +61,92 @@ def test_retains_intentional_pan_instead_of_freezing_the_view():
     assert (positions[-1] - positions[-31]) / 30 == pytest.approx(0.5 * CameraStabilizer._ZOOM, abs=0.05)
 
 
+@pytest.mark.parametrize('fps, use_gyro', [(15, False), (30, True)])
+def test_turn_preserves_pan_speed_and_smooths_footfalls(fps, use_gyro):
+    # Project a textured cylinder into a Brown lens. Measure the rendered scene,
+    # including perspective and crop, independently of the estimated transforms.
+    intr = brown_intrinsics()
+    st = CameraStabilizer(intr)
+    texture = np.random.default_rng(3621).integers(50, 200, (440, 1000), dtype=np.uint8)
+    panorama = cv2.cvtColor(cv2.GaussianBlur(texture, (3, 3), 0), cv2.COLOR_GRAY2BGR)
+    depth = np.full((240, 320), 3000, np.uint16)
+    y, x = np.indices(depth.shape, dtype=np.float32)
+    k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
+    rays = cv2.undistortPoints(np.stack((x, y), axis=-1).reshape(-1, 1, 2),
+                               k, np.array(intr['coeffs']))
+    u, v = rays.reshape(240, 320, 2).transpose(2, 0, 1)
+    azimuth = np.arctan(u)
+    rows = 220 + 300*v/np.hypot(u, 1.)
+    speed, amplitude, frequency = math.radians(20), 4/300, 4*math.pi
+    steps, limited, used = [], [], []
+    next_sample = 0.
+    for i in range(3*fps+1):
+        t = i/fps
+        yaw = speed*t + amplitude*math.sin(frequency*t)
+        frame = cv2.remap(panorama, 675 + 300*(azimuth-yaw), rows, cv2.INTER_CUBIC)
+        if use_gyro:
+            samples = []
+            while next_sample <= t+1e-9:
+                rate = speed + amplitude*frequency*math.cos(frequency*next_sample)
+                samples.append(dict(stamp_ns=round((100.+next_sample)*1e9), angular_vel=[0, -rate, 0]))
+                next_sample += .005
+            st.add_camera_imu(samples)
+        else:
+            st.reset_imu()  # Missing IMU timestamps must preserve visual tracking.
+        result = st.process(frame, depth, t, capture_stamp=100.+t)
+        view = result[60:180, 80:240, 0].astype(np.float32)
+        if i > fps:
+            steps.append(cv2.phaseCorrelate(previous, view)[0][0])
+            limited.append(st.status['crop_limited'])
+            used.append(st.status['imu_frame'] == 'used')
+        previous = view
+    expected = speed*300*st._ZOOM/fps
+    assert np.mean(steps) == pytest.approx(expected, rel=.06)
+    assert np.std(steps) < .18*expected
+    assert sum(limited) <= .1*len(steps)
+    if use_gyro:
+        assert sum(used) >= .9*len(steps)
+
+
+def test_pan_history_does_not_drive_a_stop_reversal_or_reacquisition(monkeypatch):
+    st, frame = CameraStabilizer(brown_intrinsics()), scene()
+    motion = np.array([5., 0., 0.])
+    monkeypatch.setattr(st, '_motion', lambda *args: motion)
+    for i in range(15):
+        st.process(frame, None, i/30)
+    assert st.status['pan_follow']
+    motion[0] = 0.
+    st.process(frame, None, 15/30)
+    assert not st.status['pan_follow']
+    motion[0] = -5.
+    st.process(frame, None, 16/30)
+    assert not st.status['pan_follow']
+    for i in range(17, 32):
+        st.process(frame, None, i/30)
+    assert st.status['pan_follow']
+    motion = None
+    st.process(frame, None, 32/30)
+    assert st.status['motion_model'] == 'none'
+    motion = np.array([-5., 0., 0.])
+    st.process(frame, None, 33/30)
+    assert not st.status['pan_follow']
+
+
+def test_sway_and_cancelled_rotation_do_not_start_a_pan():
+    st = CameraStabilizer(intrinsics())
+    st.process(scene(), None, 0.)
+    previous = 0.
+    for i in range(1, 91):
+        # A real yaw rate largely cancelled by sideways translation. The
+        # remaining image motion is oscillatory despite a continuous turn.
+        sway = 9.*math.sin(2*math.pi*.8*i/30)
+        st._accepted_gyro = cv2.Rodrigues(np.array([0., .01, 0.]))[0]
+        motion = np.array([sway-previous-300*math.tan(.01), 0., 0.])
+        previous = sway
+        _, st._correction, st._rotation = st._filter(motion, 1/30)
+        assert not st._pan_follow
+
+
 def test_pan_stop_does_not_coast_past_the_camera_position():
     stabilizer, base, positions = CameraStabilizer(), scene(), []
     for index in range(150):
