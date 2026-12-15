@@ -71,6 +71,29 @@ A light write is also refused with a `busy` state while a motion RPC is in
 flight, because the link process answers one request at a time; the reverse does
 not hold, so a light awaiting its receipt never delays a stop.
 
+## Body IMU
+
+Add **PrimeBot Q1 Explorer Bundle → imu** to the canvas and open its data stream.
+The card publishes `data/json` on `/primebot_q1/state/imu` at 10 Hz. Its fields are
+`quaternion` in WXYZ order, `rpy` as roll, pitch, and yaw in radians, `gyroscope` in rad/s, and
+`accelerometer` in m/s² including gravity. `source_topic`, `frame_id` and
+`source_stamp_ns` identify the original ROS message. The nanosecond timestamp
+is a string to preserve precision.
+
+The card prefers `/aima/hal/imu/state` (`sensor_msgs/msg/Imu`), which the Q1 SDK
+documents for low-level control mode. If its orientation is unavailable, a fresh
+`/torso_imu_orientation` supplies the quaternion and RPY. Valid IMU vectors are
+preserved. For mixed readings, `orientation_source` identifies the torso message
+and age is measured from the older sample. With only torso data, both vectors are `null`.
+
+The stream reports `waiting` before the first valid sample, `live` while the latest
+sample is at most 0.5 s old, and `stale` afterward. Unavailable and stale measurements
+are `null`. `info` returns the latest reading, and `start` and `stop` resume and pause
+publication independently of the other cards.
+
+The local DDS test in `test_dds_link.py` forwards simulated IMU samples
+from domain 93 to Core on domain 94.
+
 ## Walking state and odometry
 
 Add **PrimeBot Q1 Explorer Bundle → loco_state** to see base pose, body-frame twist,
@@ -148,8 +171,8 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the light, preset and locomotion cards. The
-driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
+profile for battery, body IMU, walking state, and commands from the light, preset and locomotion
+cards. The driver process itself only talks to Core on domain 42 with Core's loopback DDS profile. Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
 
