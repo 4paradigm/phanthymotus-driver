@@ -1,4 +1,4 @@
-"""One pick job on the driver's event loop. No replay of uncertain commands."""
+"""One visual manipulation job. No replay of uncertain commands."""
 import asyncio
 import math
 from asyncio import sleep
@@ -98,6 +98,7 @@ class Motion:
         self.opening = None
         self.open = raw_from_mm(cfg['open_mm'])
         self.close = raw_from_mm(cfg['close_mm'])
+        self.press_close = raw_from_mm(cfg.get('press_close_mm', 0.0))
         self.target, _ = validate_movej(cfg['observation_q'], .1)
         if cfg['arm'] != 'left' or _low(self.target, self.floor):
             raise ValueError('Unsafe observation posture or unsupported arm')
@@ -179,7 +180,7 @@ class Motion:
         return tcp, peer
 
     async def _settle(self, *, target=None, duration=0., poses=False, left=None, right=None,
-                      grip=None, verify=False, refine=False, read_only=False):
+                      grip=None, verify=False, refine=False, read_only=False, pressing=False):
         """Require distinct joint samples and correlated, stationary jaw and TCP replies."""
         not_before = monotonic() + duration
         deadline = not_before + ARRIVAL_GRACE
@@ -211,6 +212,8 @@ class Motion:
                 grip_ok = self.close - TOLERANCE <= opening <= self.opening - 2*TOLERANCE
             elif grip == 'open':
                 grip_ok = abs(opening - self.open) <= TOLERANCE
+            elif grip == 'closed_empty':
+                grip_ok = abs(opening - self.press_close) <= TOLERANCE
             else:
                 grip_ok = read_only or self.opening is None or abs(opening - self.opening) <= TOLERANCE
             if (speed > VELOCITY_RAW_TOLERANCE or jaw['left']['speed'] != 0 or not grip_ok
@@ -237,9 +240,14 @@ class Motion:
                     self.tcp, self.right = tcp, peer
                 if grip == 'open':
                     self.holding_object_possible = False
-                if not refine or _near(tcp, left):
+                reached = not refine or _near(tcp, left)
+                if pressing:
+                    # Contact may stop the press short in Z only, never relax XY or rotation.
+                    reached = (math.dist(tcp[:2], left[:2]) <= .003 and abs(tcp[2] - left[2]) <= .005
+                               and _angle(tcp, left) <= .025)
+                if reached:
                     self.motion_blocked = self.holding_object_possible
-                return
+                return reached
         raise ValueError('No fresh stable feedback before timeout; check robot manually')
 
     async def _joint(self, target, *, side_lift=False):
@@ -253,13 +261,17 @@ class Motion:
         await self._settle(target=target, duration=duration)
 
     async def _grip(self, action, right=None):
-        data = dict(left_opening=self.close if action == 'close' else self.open,
+        opening = {'open': self.open, 'close': self.close, 'closed_empty': self.press_close}[action]
+        data = dict(left_opening=opening,
                     left_speed=self.cfg['speed'], left_force=self.cfg['force'])
         await self.reader.send_gripper(data, guard=lambda: self._guard(action == 'close'))
         self.ack_until = monotonic()
         await self._settle(grip=action, target=self.q, poses=True, left=self.tcp, right=right or self.right)
 
-    async def observe(self):
+    async def observe_closed(self):
+        return await self.observe(closed=True)
+
+    async def observe(self, *, closed=False):
         if self.holding_object_possible or self.motion_blocked:
             raise ValueError('Operator recovery required')
         with self.reader.pose_feedback():
@@ -274,17 +286,26 @@ class Motion:
             await self._joint(self.target)
             await self._settle(target=self.target, poses=True)
             # observe confirmation includes operator verification that both jaws are empty.
-            await self._grip('open')
+            if not closed:
+                await self._grip('open')
+            elif abs(self.opening - self.press_close) > TOLERANCE:
+                await self._grip('closed_empty')
+            else:
+                await self._settle(target=self.target, grip='closed_empty', poses=True, verify=True,
+                                   left=self.tcp, right=self.right)
             return dict(tcp=self.tcp, right_tcp=self.right, q=self.q)
 
-    async def verify_observation(self, observation):
+    async def verify_observation_closed(self, observation):
+        await self.verify_observation(observation, grip='closed_empty')
+
+    async def verify_observation(self, observation, *, grip='open'):
         if self.motion_blocked or self.holding_object_possible:
             raise ValueError('Operator recovery required')
         with self.reader.pose_feedback():
-            await self._settle(target=observation['q'], grip='open', poses=True, verify=True,
+            await self._settle(target=observation['q'], grip=grip, poses=True, verify=True,
                                left=observation['tcp'], right=observation['right_tcp'])
 
-    async def _move(self, goal, right):
+    async def _move(self, goal, right, *, pressing=False, grip=None):
         if _near(self.tcp, goal):
             return
         # Distances normalized by the per-segment translation and rotation limits.
@@ -300,8 +321,8 @@ class Motion:
                                           guard=lambda: self._guard(continuous=continuous))
             self.ack_until = monotonic() + .2
             if _near(waypoint, goal, 1e-9, 1e-6):
-                await self._settle(duration=.2, poses=True, left=goal, right=right, refine=True)
-                if _near(self.tcp, goal):
+                if await self._settle(duration=.2, poses=True, left=goal, right=right, refine=True,
+                                      pressing=pressing, grip=grip):
                     return
                 if refinements >= 2:
                     raise ValueError('MoveP endpoint residual after refinement')
@@ -329,6 +350,55 @@ class Motion:
             self.tcp, self.right, self.q = tcp, peer, q
             continuous = True
         raise ValueError('MoveP segment limit reached')
+
+    async def press(self, observation, steps):
+        right = observation['right_tcp']
+        validate_movep('right', right)
+        stages = [stage for stage, _ in steps]
+        if any(stages.count(key) != 1 for key in ('press', 'hold', 'retract')):
+            raise ValueError('Expected a single press, hold and retract')
+        hold = stages.index('hold')
+        if stages[hold-1:hold+2] != ['press', 'hold', 'retract']:
+            raise ValueError('Hold must follow the press and precede retraction')
+        for stage, goal in steps:
+            if stage == 'hold':
+                if type(goal) not in (int, float) or not .1 <= goal <= 3:
+                    raise ValueError('Invalid hold duration')
+            else:
+                validate_movep('left', goal)
+                if goal[2] < self.floor:
+                    raise ValueError('Press target below safety floor')
+        if right[2] < self.floor or not _near(steps[-1][1], observation['tcp']):
+            raise ValueError('Unsafe right TCP or missing return to observation pose')
+
+        await self.verify_observation_closed(observation)
+        self.peer_q = observation['q'][7:]
+        contact_possible = False
+        with self.reader.pose_feedback():
+            with self.reader.pose_servo({'motion_tool': 'press_button'}) as token:
+                self.token = token
+                try:
+                    for stage, goal in steps:
+                        if stage == 'hold':
+                            end = monotonic() + goal
+                            while monotonic() < end:
+                                await sleep(.05)
+                                self._check()
+                                self._check_step(self._joints()[1])
+                            continue
+                        if stage == 'press':
+                            contact_possible = True
+                        await self._move(goal, right, pressing=stage == 'press', grip='closed_empty')
+                        if stage == 'retract':
+                            contact_possible = False
+                finally:
+                    self.token = None
+                    if contact_possible:
+                        # Stationary feedback cannot prove that the tool is clear of the button.
+                        self.motion_blocked = True
+                        self.clean_cancel = False
+            await self._joint(self.target)
+            await self._settle(target=self.target, grip='closed_empty', poses=True)
 
     async def transfer(self, observation, steps):
         right = observation['right_tcp']

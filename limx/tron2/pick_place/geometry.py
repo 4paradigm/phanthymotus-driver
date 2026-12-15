@@ -160,7 +160,10 @@ def load_config(reader, camera_meta=None) -> dict:
     except Exception:
         raise ValueError('Robot status is unavailable') from None
     try:
-        if set(cfg) != {*_OPTICS, 'arm', 'accid', 'firmware', 'camera_serial', 'T_tcp_from_color',
+        cfg.setdefault('press_offset_m', cfg['grasp_offset_m'])
+        cfg.setdefault('press_close_mm', 0.0)
+        if set(cfg) != {*_OPTICS, 'press_offset_m', 'press_close_mm',
+                       'arm', 'accid', 'firmware', 'camera_serial', 'T_tcp_from_color',
                        'accepted_for_robot_motion', 'depth_scale_m', 'observation_q', 'table_z_m',
                        'table_z_min_m', 'grasp_offset_m', 'approach_m', 'lift_m', 'open_mm',
                        'close_mm', 'speed', 'force'} or set(cfg['depth_to_color']) != {'rotation', 'translation'}:
@@ -184,6 +187,8 @@ def load_config(reader, camera_meta=None) -> dict:
             _number(cfg[name], 1, 100, name)
         if _number(cfg['open_mm'], 0, 85, 'open_mm') <= _number(cfg['close_mm'], 0, 85, 'close_mm') + 3:
             raise ValueError('Insufficient gripper opening range')
+        _number(cfg['press_offset_m'], -.08, .20, 'press_offset_m')
+        _number(cfg['press_close_mm'], 0, cfg['open_mm'] - 3, 'press_close_mm')
         _calibration(cfg, camera_meta)
         return cfg
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
@@ -261,6 +266,20 @@ def validate_args(action, args):
         raise ValueError('Specify a nonzero displacement or rotation')
 
 
+def validate_press_args(args):
+    if not isinstance(args, dict):
+        raise ValueError('Invalid press arguments')
+    for axis in ('point_x', 'point_y'):
+        _number(args.get(axis), -1, 1, axis)
+    oid = args.get('observation_id', '')
+    if not isinstance(oid, str) or len(oid) > 128:
+        raise ValueError('Invalid observation_id')
+    depth = _number(args.get('press_depth_mm', 4), 1, 10, 'press_depth_mm')
+    hold = _number(args.get('hold_s', .5), .1, 3, 'hold_s')
+    approach = _number(args.get('approach_m', .05), .03, .12, 'approach_m')
+    return depth, hold, approach
+
+
 def _surface(depth, u, v, k, d):
     h, w = depth.shape
     if not (0 <= u < w and 0 <= v < h and .05 <= depth[v, u] <= 1.):
@@ -286,31 +305,36 @@ def _clockwise(quat, angle):
     return [float(v) for v in (c*x - s*y, c*y + s*x, c*z + s*w, c*w - s*z)]
 
 
-def _targets(action, args, obs, cfg, tcp, quat):
-    rgb = cfg['rgb_intrinsics']
-    width, height = _size(rgb)
-    k = _intrinsics(rgb)
-    depth = obs['aligned_depth']
-    if obs['rgb_size'] != (width, height) or depth.shape != (height, width):
-        raise ValueError('Observation size mismatch')
+def _camera_pose(cfg, tcp, quat):
     handeye = np.asarray(cfg['T_tcp_from_color'])
     base_tcp = _rotation_matrix(quat)
     camera = base_tcp @ handeye[:3, :3]
     origin = tcp + base_tcp @ handeye[:3, 3]
     if camera[2, 2] > -.8:
         raise ValueError('Observation camera must face the table')
+    return camera, origin
 
-    def point(name):
-        u, v = (min(round((args[name + '_point_' + axis] + 1) * n / 2), n - 1)
-                for axis, n in zip('xy', (width, height)))
-        return origin + camera @ _surface(depth, u, v, k, rgb['D'])
 
-    pick = point('start')
+def _image_point(args, prefix, obs, rgb, camera, origin):
+    width, height = _size(rgb)
+    k = _intrinsics(rgb)
+    depth = obs['aligned_depth']
+    if obs['rgb_size'] != (width, height) or depth.shape != (height, width):
+        raise ValueError('Observation size mismatch')
+    u, v = (min(round((args[prefix + 'point_' + axis] + 1) * n / 2), n - 1)
+            for axis, n in zip('xy', (width, height)))
+    return origin + camera @ _surface(depth, u, v, k, rgb['D'])
+
+
+def _targets(action, args, obs, cfg, tcp, quat):
+    camera, origin = _camera_pose(cfg, tcp, quat)
+    rgb = cfg['rgb_intrinsics']
+    pick = _image_point(args, 'start_', obs, rgb, camera, origin)
     table = cfg['table_z_m']
     if not .01 <= pick[2] - table <= .20:
         raise ValueError('Pick surface is not above the calibrated table')
     if action == 'grab_to':
-        place = point('target')
+        place = _image_point(args, 'target_', obs, rgb, camera, origin)
     else:
         # Polar decomposition: nearest 2D orthonormal basis to both projected image axes.
         u, _, vt = np.linalg.svd(camera[:2, :2])
@@ -322,11 +346,13 @@ def _targets(action, args, obs, cfg, tcp, quat):
             ray = camera.T @ (place - origin)
             if ray[2] <= 0:
                 raise ValueError('Destination behind camera')
+            width, height = _size(rgb)
+            k = rgb['K']
             a, b = _distort(ray[0] / ray[2], ray[1] / ray[2], rgb['D'])
             u, v = round(a * k[0] + k[2]), round(b * k[4] + k[5])
             if not (0 <= u < width and 0 <= v < height):
                 raise ValueError('Destination is outside the camera view')
-            place[2] = (origin + camera @ _surface(depth, u, v, k, rgb['D']))[2]
+            place[2] = (origin + camera @ _surface(obs['aligned_depth'], u, v, k, rgb['D']))[2]
     if abs(place[2] - table) > .01:
         raise ValueError('Destination is not on the calibrated tabletop')
     pick[2] += cfg['grasp_offset_m']
@@ -334,9 +360,8 @@ def _targets(action, args, obs, cfg, tcp, quat):
     return pick, place
 
 
-def plan_transfer(action, args, observation, cfg) -> list:
-    """Preflight the entire TCP path, not link collisions or vendor IK."""
-    validate_args(action, args)
+def _path(observation, cfg):
+    """Accumulate checked straight segments, starting at the observed TCP."""
     validate_movej(observation['q'], 8)
     left, right = observation['tcp'], observation['right_tcp']
     validate_movep('left', left)
@@ -346,11 +371,6 @@ def plan_transfer(action, args, observation, cfg) -> list:
         raise ValueError('Observation violates table clearance')
     tcp = np.asarray(left[:3], dtype=float)
     quat = np.asarray(left[3:]) / math.hypot(*left[3:])
-    pick, place = _targets(action, args, observation, cfg, tcp, quat)
-    approach = pick + [0, 0, cfg['approach_m']]
-    lift = pick + [0, 0, cfg['lift_m']]
-    carry = place + [0, 0, cfg['lift_m']]
-    angle = args.get('rotation_deg', 0)
     steps = []
     previous = tcp
 
@@ -369,6 +389,48 @@ def plan_transfer(action, args, observation, cfg) -> list:
         steps.append((stage, pose))
         previous = xyz
 
+    return tcp, quat, steps, move
+
+
+def plan_press(args, observation, cfg) -> list:
+    depth_mm, hold, clearance = validate_press_args(args)
+    tcp, quat, steps, move = _path(observation, cfg)
+    camera, origin = _camera_pose(cfg, tcp, quat)
+    button = _image_point(args, '', observation, cfg['rgb_intrinsics'], camera, origin)
+    # Allow only floating-point subtraction noise at the 3 mm and 200 mm boundaries.
+    if not .003 - 1e-12 <= button[2] - cfg['table_z_m'] <= .20 + 1e-12:
+        raise ValueError('Button height outside the calibrated range')
+    contact = button + [0, 0, cfg.get('press_offset_m', cfg['grasp_offset_m'])]
+    approach = contact + [0, 0, clearance]
+    pre_contact = contact + [0, 0, .008]
+    if not approach[2] > pre_contact[2]:
+        raise ValueError('Approach must clear the pre-contact height')
+    if tcp[2] < approach[2]:
+        move('raise', np.r_[tcp[:2], approach[2]])
+    elif tcp[2] > approach[2]:
+        move('above_button', np.r_[button[:2], tcp[2]])
+    move('approach', approach)
+    move('pre_contact', pre_contact)
+    move('press', contact - [0, 0, depth_mm / 1000])
+    steps.append(('hold', hold))
+    move('retract', approach)
+    if approach[2] < tcp[2]:
+        move('return_raise', np.r_[button[:2], tcp[2]])
+    elif approach[2] > tcp[2]:
+        move('above_observation', np.r_[tcp[:2], approach[2]])
+    move('return', tcp)
+    return steps
+
+
+def plan_transfer(action, args, observation, cfg) -> list:
+    """Preflight the entire TCP path, not link collisions or vendor IK."""
+    validate_args(action, args)
+    tcp, quat, steps, move = _path(observation, cfg)
+    pick, place = _targets(action, args, observation, cfg, tcp, quat)
+    approach = pick + [0, 0, cfg['approach_m']]
+    lift = pick + [0, 0, cfg['lift_m']]
+    carry = place + [0, 0, cfg['lift_m']]
+    angle = args.get('rotation_deg', 0)
     if tcp[2] < approach[2]:
         move('raise', np.r_[tcp[:2], approach[2]])
     elif tcp[2] > approach[2]:

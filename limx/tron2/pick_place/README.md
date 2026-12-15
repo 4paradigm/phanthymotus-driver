@@ -20,7 +20,7 @@
 
 ## 设备配置
 
-驱动读取 `TRON2_VISION_PICK_AND_DROP_CONFIG` 指向的 JSON 文件，默认 `/config/tron2/vision_pick_and_drop.json`。随附服务将宿主 `/opt/phanthy-motus/data/tron2` 只读挂载到 `/config/tron2`。配置不超过 32 KiB，以下字段全部必填，不能添加其他字段、重复键或照搬别机数值。
+驱动读取 `TRON2_VISION_PICK_AND_DROP_CONFIG` 指向的 JSON 文件，默认 `/config/tron2/vision_pick_and_drop.json`。随附服务将宿主 `/opt/phanthy-motus/data/tron2` 只读挂载到 `/config/tron2`。配置不超过 32 KiB，以下字段全部必填；另允许[按键卡](../README.md#press_button)的 `press_offset_m` 和 `press_close_mm` 两个可选字段，不能添加其他字段、重复键或照搬别机数值。
 
 | 字段 | 含义 |
 | --- | --- |

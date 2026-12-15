@@ -26,6 +26,16 @@ def reject(code, message):
 
 
 class PickPlacePlugin:
+    name = NAME
+    motions = MOTIONS
+    params = PARAMS
+    optional = OPTIONAL
+    topics = TOPIC_IN
+    require_objects = True
+    input_error = 'Wire left wrist RGB, its depth and matching VOP objects'
+    argument_error = 'Invalid coordinates, displacement or rotation'
+    verification = {'grasp_checked': False, 'grasp_verified': False}
+
     def __init__(self, adapter):
         self.adapter = adapter
         self.inputs = self.observation = self.last = None
@@ -36,37 +46,59 @@ class PickPlacePlugin:
         descriptions = {
             'observe': 'Confirm both hands are empty and the path is clear. Move to observation, open the unloaded left jaw and capture settled RGB-D/VOP.',
             'grab_to': 'Use start and target coordinates from the same observation. Pick, lift, optionally rotate, place, release and return.',
-            'grab_by': 'As grab_to, but move by signed table millimetres along the image axes (+X right, +Y down).',
+            'grab_by': 'As grab_to, but move by signed table millimetres along the image axes (+X right, +Y down).'}
+        properties = {
+            'rotation_deg': {'type': 'number', 'minimum': -180, 'maximum': 180, 'default': 0,
+                             'description': 'Extra rotation after lifting, positive clockwise viewed from above.'},
+            **{k: {'type': 'number', 'minimum': -1, 'maximum': 1} for k in POINT + TARGET},
+            **{k: {'type': 'number', 'minimum': -1500, 'maximum': 1500,
+                   'description': 'Table displacement (mm)'} for k in DELTA}}
+        return self._tool(descriptions, properties, (
+            'TRON2 DACH left wrist. Call observe first. Use result.objects position X right/Y down '
+            'in [-1,1] around image centre. Do not guess missing targets. One transfer per observation '
+            'within 30 s. Each motion needs confirm_motion=true. Wait for ACP; do not retry automatically. '
+            'Completion does not prove grasp success. Operator recovery required if blocked.'))
+
+    def _tool(self, descriptions, properties, description):
+        descriptions.update({
             'recover': 'After on-site checks only: verify stationary feedback and clear a latched fault. No motion, release or ACP.',
-            'cancel': 'Cancel this card only. Suppresses further commands, never releases the jaw. Not a physical emergency stop.'}
+            'cancel': 'Cancel this card only. Suppresses further commands, never releases the jaw. Not a physical emergency stop.'})
         props = {
-            'action': {'type': 'string', 'enum': [*MOTIONS, 'cancel', 'recover']},
+            'action': {'type': 'string', 'enum': [*self.motions, 'cancel', 'recover']},
             'confirm_recovery': {'type': 'boolean', 'const': True,
                                  'description': 'Operator has verified the robot is stopped, both jaws are empty and the scene is safe.'},
             'confirm_motion': {'type': 'boolean', 'const': True,
                                'description': 'Explicit confirmation of motion, empty hands, clear surroundings and safe path.'},
             'observation_id': {'type': 'string', 'maxLength': 128,
                                'description': 'If supplied, must match the latest unconsumed observation.'},
-            'rotation_deg': {'type': 'number', 'minimum': -180, 'maximum': 180, 'default': 0,
-                             'description': 'Extra rotation after lifting, positive clockwise viewed from above.'},
-            **{k: {'type': 'number', 'minimum': -1, 'maximum': 1} for k in POINT + TARGET},
-            **{k: {'type': 'number', 'minimum': -1500, 'maximum': 1500,
-                   'description': 'Table displacement (mm)'} for k in DELTA},
+            **properties,
             **{k: {'type': 'string', 'maxLength': 128} for k in ('instance_id', '_trace_id')}}
         schema = {
             'type': 'object', 'required': ['action'], 'additionalProperties': False, 'properties': props,
             'allOf': [{'if': {'properties': {'action': {'const': a}}},
-                       'then': {'required': [k for k in PARAMS[a] if k not in OPTIONAL]}} for a in (*MOTIONS, 'recover')],
-            'x-action-params': {a: dict(params=list(PARAMS[a]), description=d) for a, d in descriptions.items()},
-            'x-completion': {'actions': list(MOTIONS), 'timeout': ACP_TIMEOUT},
+                       'then': {'required': [k for k in self.params[a] if k not in self.optional]}}
+                      for a in (*self.motions, 'recover')],
+            'x-action-params': {a: dict(params=list(self.params[a]), description=d) for a, d in descriptions.items()},
+            'x-completion': {'actions': list(self.motions), 'timeout': ACP_TIMEOUT},
             'x-hooks': {k: {'action': 'cancel'} for k in ('on_interrupt_motion', 'on_interrupt_all')},
             'x-is-dangerous': True, 'x-resource': ['arm_l', 'arm_r', 'head', 'gripper_l', 'gripper_r']}
-        return dict(name=NAME, type='actuator', multiInstance=False, inputSchema=schema,
-                    topic_in=copy.deepcopy(TOPIC_IN), topic_out=[], description=(
-                        'TRON2 DACH left wrist. Call observe first. Use result.objects position X right/Y down '
-                        'in [-1,1] around image centre. Do not guess missing targets. One transfer per observation '
-                        'within 30 s. Each motion needs confirm_motion=true. Wait for ACP; do not retry automatically. '
-                        'Completion does not prove grasp success. Operator recovery required if blocked.'))
+        return dict(name=self.name, type='actuator', multiInstance=False, inputSchema=schema,
+                    topic_in=copy.deepcopy(self.topics), topic_out=[], description=description)
+
+    def _busy_reason(self):
+        return self.adapter.pick_busy_reason()
+
+    def _validate(self, action, args):
+        validate_args(action, args)
+
+    def _observation_moves(self, motion):
+        return motion.observe, motion.verify_observation
+
+    async def _execute(self, job, motion, args, obs):
+        steps = plan_transfer(job['action'], args, obs, job['binding'][0])
+        job['state'] = 'transferring'
+        await motion.transfer(obs, steps)  # verifies drift before sending
+        return dict(transfer_completed=True, return_completed=True)
 
     def _config(self):
         depth = self.adapter.depth_cameras['camera_left_depth']
@@ -111,7 +143,7 @@ class PickPlacePlugin:
             except Exception:
                 self.observation = None
         state = 'error' if self.blocked else 'running' if self.active else 'ready' if self.inputs else 'idle'
-        return dict(state=state, motion_sent=False, topic_in=copy.deepcopy(TOPIC_IN), topic_out=[],
+        return dict(state=state, motion_sent=False, topic_in=copy.deepcopy(self.topics), topic_out=[],
                     inputs=self.inputs.info() if self.inputs else None, configured=error is None,
                     config_error=error, **self._safety(),
                     stage=self.active and self.active['state'], action_id=self.active and self.active['action_id'],
@@ -163,9 +195,9 @@ class PickPlacePlugin:
         if not isinstance(args, dict) or not isinstance(args.get('action', 'info'), str):
             return reject('INVALID_ARGUMENTS', 'Expected an action')
         action = args.get('action', 'info')
-        if action not in (*PARAMS, 'info', 'start', 'stop'):
+        if action not in (*self.params, 'info', 'start', 'stop'):
             return reject('INVALID_ACTION', 'Unknown action')
-        fields = set(PARAMS[action]) if action in PARAMS else {'input_topic', 'input_topics', 'camera_info'}
+        fields = set(self.params[action]) if action in self.params else {'input_topic', 'input_topics', 'camera_info'}
         if args.keys() - fields - {'action', 'instance_id', '_trace_id'}:
             return reject('INVALID_ARGUMENTS', 'Unexpected action arguments')
         if action == 'info':
@@ -182,24 +214,26 @@ class PickPlacePlugin:
         if action == 'start':
             self._cancel(stop=True)
             try:
-                self.inputs = ObservationInputs(self.adapter.publisher)
+                self.inputs = (ObservationInputs(self.adapter.publisher) if self.require_objects else
+                               ObservationInputs(self.adapter.publisher, require_objects=False))
                 self.inputs.start({k: v for k, v in args.items() if k != 'camera_info'})
             except Exception:
                 self._cancel(stop=True)
-                return reject('INPUTS_REQUIRED', 'Wire left wrist RGB, its depth and matching VOP objects')
+                return reject('INPUTS_REQUIRED', self.input_error)
             return self._info()
         if args.get('confirm_motion') is not True:
             return reject('CONFIRMATION_REQUIRED', 'confirm_motion must be true for every motion')
         if not self.inputs:
-            return reject('INPUTS_REQUIRED', 'Start the three inputs before motion')
+            count = 'three' if self.require_objects else 'two'
+            return reject('INPUTS_REQUIRED', f'Start the {count} inputs before motion')
         if action != 'observe':
             oid = args.get('observation_id', '')
             if not isinstance(oid, str) or len(oid) > 128:
                 return reject('INVALID_ARGUMENTS', 'Invalid observation_id')
             try:
-                validate_args(action, args)
+                self._validate(action, args)
             except (TypeError, ValueError, OverflowError):
-                return reject('INVALID_ARGUMENTS', 'Invalid coordinates, displacement or rotation')
+                return reject('INVALID_ARGUMENTS', self.argument_error)
         try:
             cfg = self._config()
             binding = self._binding(cfg)
@@ -215,11 +249,15 @@ class PickPlacePlugin:
                 return dict(reject('OBSERVATION_REQUIRED', 'Run observe again'), observation_required=True)
             if args.get('observation_id', obs['id']) != obs['id']:
                 return reject('OBSERVATION_MISMATCH', 'Not the current observation')
-        reason = self.adapter.pick_busy_reason()
+        reason = self._busy_reason()
         if reason:
             return reject('NOT_READY', reason)
         # No await between checking peers, consuming the observation and acquiring ownership.
         self.observation = None
+        # Another card may change the scene and return to the same pose.
+        for peer in getattr(self.adapter, 'vision_motions', {}).values():
+            if peer is not self:
+                peer.observation = None
         action_id = f'tron2_{action}_{uuid4().hex}'
         job = dict(action_id=action_id, action=action, state='admitted', cancel=cancel,
                    binding=binding, ws=self.adapter.reader.ws, motion=motion)
@@ -232,12 +270,13 @@ class PickPlacePlugin:
             raise asyncio.CancelledError
         binding = self._binding(self._config())
         if (job['ws'] is not self.adapter.reader.ws or job['binding'] != binding
-                or self.adapter.pick_busy_reason() or (obs and not self._valid(obs, binding))):
+                or self._busy_reason() or (obs and not self._valid(obs, binding))):
             raise ValueError('Admission or observation changed')
 
     async def _observe(self, job, motion):
         job['state'] = 'observing'
-        pose = await motion.observe()
+        move, verify = self._observation_moves(motion)
+        pose = await move()
         self._check(job)
         job['state'] = 'capturing'
         expires = time.monotonic() + TTL
@@ -248,12 +287,13 @@ class PickPlacePlugin:
         size = frame['rgb_size']
         aligned = await asyncio.to_thread(align_depth, frame['depth'], size, cfg)
         self._check(job)
-        await motion.verify_observation(pose)
+        await verify(pose)
         sync = frame['synchronization']
-        objects = frame['objects']
         oid = uuid4().hex
         public = dict(observation_id=oid, captured_at=sync['rgb_timestamp'], width=size[0], height=size[1],
-                      objects=objects, count=len(objects), synchronization=sync)
+                      synchronization=sync)
+        if self.require_objects:
+            public.update(objects=frame['objects'], count=len(frame['objects']))
         obs = dict(**pose, id=oid, ws=job['ws'], binding=job['binding'], expires=expires,
                    rgb_size=size, aligned_depth=aligned, result=public)
         self._check(job, obs)
@@ -267,7 +307,7 @@ class PickPlacePlugin:
             cancel.set()
 
         deadline = asyncio.get_running_loop().call_later(ACP_TIMEOUT - 60, expire)
-        result = dict(action=job['action'], completion_protocol='acp', grasp_checked=False, grasp_verified=False)
+        result = dict(action=job['action'], completion_protocol='acp', **self.verification)
         if obs:
             result['observation_id'] = obs['id']
         try:
@@ -280,16 +320,13 @@ class PickPlacePlugin:
                     raise ValueError('Pick owner changed')
                 if not motion.motion_sent:
                     self._check(job, obs)
-                elif self.adapter.pick_busy_reason():
+                elif self._busy_reason():
                     raise ValueError('Motion resource unavailable')
 
             motion.before_send = before_send
             if obs:
                 job['state'] = 'planning'
-                steps = plan_transfer(job['action'], args, obs, job['binding'][0])
-                job['state'] = 'transferring'
-                await motion.transfer(obs, steps)  # verifies drift before sending
-                result.update(transfer_completed=True, return_completed=True)
+                result.update(await self._execute(job, motion, args, obs))
             else:
                 self.observation = await self._observe(job, motion)
                 result.update(copy.deepcopy(self.observation['result']))
@@ -314,7 +351,7 @@ class PickPlacePlugin:
                       recovery_required=self.blocked, motion_blocked=self.blocked)
         job['state'] = 'reporting'
         try:
-            delivered = await self.adapter._report_completion(NAME, job['action_id'], status, result)
+            delivered = await self.adapter._report_completion(self.name, job['action_id'], status, result)
         except (Exception, asyncio.CancelledError):
             delivered = False
         if delivered is not True:

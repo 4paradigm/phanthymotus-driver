@@ -146,7 +146,7 @@ async def run():
                 for task in done:
                     task.result()
             finally:
-                await adapter.pick_place.close()
+                await asyncio.gather(adapter.pick_place.close(), adapter.press_button.close())
                 await adapter.close_lower(shutting_down=True)
                 await adapter.arm_servo.close()
                 if adapter.follow_runtime is not None:

@@ -24,13 +24,14 @@ from head import HeadCompletion, tool as head_tool, arguments as head_arguments,
 from camera import CameraStream, CAMERA_SOURCES
 from depth_camera import DEPTH_SOURCES, DepthCameraStream, depth_tool
 from pick_place import PickPlacePlugin
+from pick_place.press_button import PressButtonPlugin
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
 VERSION = '0.26.0'
 IMAGE_SOURCES = {**CAMERA_SOURCES, **DEPTH_SOURCES}
 ACTUATORS = {'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose',
-             'head_visual_follow', 'vision_pick_and_drop', *GRIPPER_SIDES}
+             'head_visual_follow', 'vision_pick_and_drop', 'press_button', *GRIPPER_SIDES}
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
@@ -91,10 +92,12 @@ class Adapter:
                          for name, side in GRIPPER_SIDES.items()}
         self.depth_cameras = {name: DepthCameraStream(name, publish) for name in DEPTH_SOURCES}
         self.pick_place = PickPlacePlugin(self)
-        self.motion.peers = [*self.grippers.values(), self.head, self.pick_place]
-        self.head.peers = [*self.grippers.values(), self.motion, self.pick_place]
+        self.press_button = PressButtonPlugin(self)
+        self.vision_motions = {'vision_pick_and_drop': self.pick_place, 'press_button': self.press_button}
+        self.motion.peers = [*self.grippers.values(), self.head, *self.vision_motions.values()]
+        self.head.peers = [*self.grippers.values(), self.motion, *self.vision_motions.values()]
         for owner in self.grippers.values():
-            owner.peer = MotionPeers(self.motion, self.head, self.pick_place)
+            owner.peer = MotionPeers(self.motion, self.head, *self.vision_motions.values())
             owner.pose_owner = self.motion
         self.pose.gripper_prepare = self.grippers['gripper_right'].prepare_pose
         self.motion.gripper_step = self.grippers['gripper_right'].execute_pose_step
@@ -122,8 +125,13 @@ class Adapter:
         return (isinstance(ctx, ssl.SSLContext) and ctx.check_hostname
                 and ctx.verify_mode == ssl.CERT_REQUIRED)
 
-    def pick_busy_reason(self):
-        # Called synchronously before admission and again from within the pick owner.
+    def pick_busy_reason(self, owner=None):
+        # Called before admission and again from within the current motion.
+        if owner is None:
+            owner = self.pick_place
+        if owner.closed or any(peer.closed or peer.active is not None
+                               for peer in self.vision_motions.values() if peer is not owner):
+            return 'Vision motion busy, closing or awaiting operator recovery'
         if self._admissions or self._lower_stopping:
             return 'Another motion is being admitted or stopped'
         if any(o.closed or o.active is not None for o in (self.motion, self.head, *self.grippers.values())):
@@ -141,9 +149,10 @@ class Adapter:
             return 'A motion writer is still running'
         reader = self.reader
         token = getattr(reader, '_pose_servo', None)
-        if token is not None and token.get('job', {}).get('motion_tool') != 'vision_pick_and_drop':
+        if token is not None and (owner.active is None or
+                self.vision_motions.get(token.get('job', {}).get('motion_tool')) is not owner):
             return 'Another ServoJ writer is active'
-        if self.pick_place.active is None and any(getattr(reader, key, None) for key in
+        if owner.active is None and any(getattr(reader, key, None) for key in
                 ('move_pending', 'head_pending', 'gripper_pending', 'movep_pending')):
             return 'Vendor acknowledgement pending'
         if not self._pick_acp_ready(os.environ.get('AGENT_CORE_URL', 'https://phanthy-motus:15678')):
@@ -176,7 +185,7 @@ class Adapter:
         payload = {'action_id': action_id, 'status': status, 'result': result,
                    'tool': tool, 'ts': time.time()}
         for attempt in range(3):
-            if tool == 'vision_pick_and_drop' and not self._pick_acp_ready(url):
+            if tool in self.vision_motions and not self._pick_acp_ready(url):
                 return False
             try:
                 async with self.session.post(url + '/api/acp/complete',
@@ -187,7 +196,7 @@ class Adapter:
                         if 'action_id' in body:
                             if body['action_id'] == action_id:
                                 return True
-                        elif tool != 'vision_pick_and_drop':
+                        elif tool not in self.vision_motions:
                             return True
             except (OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError):
                 pass
@@ -285,6 +294,8 @@ class Adapter:
             tools.append(vision_capture.tool(metadata_properties()))
         if 'vision_pick_and_drop' in self.enabled:
             tools.append(self.pick_place.tool())
+        if 'press_button' in self.enabled:
+            tools.append(self.press_button.tool())
         for name in self.enabled:
             if name not in SENSOR_TOPICS:
                 continue
@@ -367,8 +378,9 @@ class Adapter:
             allowed |= {'side','opening_mm','speed','force'}
         if name in GRIPPER_SIDES:
             allowed |= {'opening_mm', 'opening', 'speed', 'force'}
-        # Both vision tools validate their own action-specific fields.
-        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'vision_capture') and set(args) - allowed):
+        # Vision tools validate their own action-specific fields.
+        if not isinstance(args, dict) or (name not in ('vision_pick_and_drop', 'press_button', 'vision_capture')
+                                          and set(args) - allowed):
             raise ValueError('Only action and Core instance_id/_trace_id metadata are accepted')
         # Core injects both fields after the model has selected a tool. Accept
         # bounded identifiers, but do not forward, log, or echo them as robot data.
@@ -380,7 +392,7 @@ class Adapter:
         if name == 'vision_capture':
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
-            if self.pick_place.closed or self._lower_closed:
+            if any(peer.closed for peer in self.vision_motions.values()) or self._lower_closed:
                 raise ValueError('Driver is shutting down')
             return vision_capture.validate_arguments(args)
         if name == 'loco_servo_arm' and name in self.enabled:
@@ -401,7 +413,7 @@ class Adapter:
                 if form_number(args.get('vy'),'vy',0)!=0:raise ValueError('Lateral travel is not supported; remove the legacy vy field or set it to 0')
                 return {'status':'validated','duration':value,**{k:form_number(args.get(k),k,0) for k in ('vx','vyaw')}}
             return {'status':'validated'}
-        if name in ('head_visual_follow', 'vision_pick_and_drop'):
+        if name in ('head_visual_follow', 'vision_pick_and_drop', 'press_button'):
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
             return {'status':'validated','motion_sent':False}
@@ -598,8 +610,8 @@ class Adapter:
         data = self.call(name, args)
         if name == 'vision_capture':
             return await self.vision_capture.dispatch(data)
-        if name == 'vision_pick_and_drop':
-            return await self.pick_place.dispatch(args)
+        if name in ('vision_pick_and_drop', 'press_button'):
+            return await self.vision_motions[name].dispatch(args)
         if name == 'loco_leg':
             if args.get('action') == 'stop':
                 return await self.close_lower()
@@ -608,8 +620,9 @@ class Adapter:
             action = args.get('action', 'info')
             if action in ('info', 'start'):
                 return data
-            if 'vision_pick_and_drop' in self.enabled and self.pick_place.active is not None:
-                raise ValueError('Vision pick and drop owns the robot')
+            if ('vision_pick_and_drop' in self.enabled or 'press_button' in self.enabled) and any(
+                    peer.active is not None or peer.closed for peer in self.vision_motions.values()):
+                raise ValueError('Vision motion owns the robot or requires operator recovery')
             if action in ('stand_down', 'sit_down'):
                 return self.sit_down.dispatch()
             if action == 'stand_up':
@@ -628,8 +641,8 @@ class Adapter:
                 (name == 'gripper' or name in GRIPPER_SIDES) and data.get('action') in ('open', 'close', 'recover') or
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
                     args.get('action') == 'not_follow' and args.get('non_follow_action') == 'reset')):
-            if self.pick_place.active is not None or self.pick_place.closed:
-                raise ValueError('Vision pick and drop owns the robot or requires operator recovery')
+            if any(peer.active is not None or peer.closed for peer in self.vision_motions.values()):
+                raise ValueError('Vision motion owns the robot or requires operator recovery')
             # A pose/follow request may await feedback before setting its owner.
             self._admissions += 1
             try:
@@ -645,7 +658,7 @@ class Adapter:
                 raise ValueError('头部跟随尚未初始化')
             return await self.follow_runtime.call(args)
         if name in self.streams:
-            if self.pick_place.closed and args.get('action') == 'start':
+            if args.get('action') == 'start' and any(peer.closed for peer in self.vision_motions.values()):
                 raise ValueError('Driver is shutting down')
             return await self.streams[name].call(args.get('action', 'info'))
         if name == 'arm_control' and data.get('action') in ('move', 'reset'):
@@ -707,7 +720,7 @@ class Adapter:
             elif method == 'tools/call':
                 try:
                     data = await self.execute_tool(params.get('name'), params.get('arguments', {}))
-                    error = params.get('name') == 'vision_pick_and_drop' and data.get('state') == 'error'
+                    error = params.get('name') in self.vision_motions and data.get('state') == 'error'
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
                         'read_only': params.get('name') not in self.enabled or params.get('name') not in ACTUATORS or

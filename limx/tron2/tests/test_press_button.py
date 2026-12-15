@@ -1,0 +1,338 @@
+"""Offline press_button: real geometry, inputs, Adapter and motion; no ROS or sockets."""
+import asyncio
+import io
+import json
+import os
+import ssl
+import time
+import unittest
+import zlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from device import Adapter
+from pick_place import inputs as ip, motion
+from pick_place.geometry import load_config, plan_press, validate_press_args
+from ros2 import JsonPublisher
+from test_pick_geometry import bridge_meta, observation, profile
+from test_pick_inputs import FakeBus, image, jpeg, Z
+from test_pick_motion import CLAW, MOVE, fake_robot
+from test_sensors import settings
+
+PRESS, PICK = 'press_button', 'vision_pick_and_drop'
+POINT = dict(point_x=0., point_y=0.)
+OBSERVE = dict(action='observe', confirm_motion=True)
+REQUEST = dict(action='press', confirm_motion=True, **POINT)
+TOPICS = [t['topic'] for t in ip.TOPIC_IN_RGBD]
+
+
+def config(data):
+    path = MagicMock()
+    path.return_value.open.side_effect = lambda *a: io.BytesIO(json.dumps(data).encode())
+    return patch('pick_place.geometry.Path', path)
+
+
+class PressGeometry(unittest.TestCase):
+    def test_profile_compatibility(self):
+        cfg = profile()
+        with fake_robot() as reader:
+            with config(cfg):
+                loaded = load_config(reader)
+                self.assertEqual(loaded['press_offset_m'], cfg['grasp_offset_m'])
+                self.assertEqual(loaded['press_close_mm'], 0.)
+            with config(dict(cfg, press_close_mm=8)):
+                self.assertEqual(load_config(reader)['press_close_mm'], 8)
+            for changes in (dict(press_offset_m=-.081), dict(press_offset_m=.201),
+                            dict(press_close_mm=-.1), dict(press_close_mm=True),
+                            dict(press_close_mm=cfg['open_mm']-2), dict(press_force=1)):
+                with self.subTest(changes=changes), config(dict(cfg, **changes)), self.assertRaises(ValueError):
+                    load_config(reader)
+
+    def test_arguments(self):
+        limits = dict(point_x=(-1, 1), point_y=(-1, 1), press_depth_mm=(1, 10),
+                      hold_s=(.1, 3), approach_m=(.03, .12))
+        for key, (lo, hi) in limits.items():
+            for bound in (lo, hi):
+                validate_press_args({**POINT, key: bound})
+            for bad in (lo-.01, hi+.01, True, float('nan')):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    validate_press_args({**POINT, key: bad})
+        for args in ({'point_x': 0}, {'point_y': 0}, dict(POINT, observation_id='x'*129)):
+            with self.assertRaises(ValueError):
+                validate_press_args(args)
+
+    def test_five_mm_remote_and_overhang(self):
+        cfg, obs = dict(profile(), press_offset_m=.02), observation()
+        obs['aligned_depth'].fill(.345)
+        steps = plan_press(dict(POINT, point_x=.25), obs, cfg)
+        path = dict(steps)
+        self.assertEqual(list(path), ['above_button', 'approach', 'pre_contact', 'press', 'hold',
+                                      'retract', 'return_raise', 'return'])
+        self.assertEqual(path['hold'], .5)
+        for stage, z in [('approach', .045), ('pre_contact', .003), ('press', -.009), ('retract', .045)]:
+            self.assertAlmostEqual(path[stage][2], z)
+        self.assertEqual(path['return'], obs['tcp'])
+        self.assertEqual(path['above_button'][2], path['return_raise'][2])
+        self.assertAlmostEqual(path['above_button'][0], .42+.345*80/500)
+        self.assertLessEqual(max(p[2] for k, p in steps if k != 'hold'), obs['tcp'][2])
+        obs['aligned_depth'].fill(.06)
+        low = dict(plan_press(POINT, obs, dict(cfg, table_z_m=.25, table_z_min_m=.26)))
+        self.assertAlmostEqual(low['raise'][2], .33)
+        self.assertEqual(low['above_observation'][2], low['raise'][2])
+        obs['aligned_depth'].fill(.347)
+        plan_press(POINT, obs, cfg)
+        for invalid in (.348, .149, 0.):
+            obs['aligned_depth'].fill(invalid)
+            with self.assertRaises(ValueError):
+                plan_press(POINT, obs, cfg)
+        obs['aligned_depth'].fill(.345)
+        with self.assertRaises(ValueError):
+            plan_press(POINT, obs, dict(cfg, press_offset_m=.008))
+        obs['right_tcp'][:3] = [.42, .13, .182]  # Between otherwise clear endpoints.
+        with self.assertRaises(ValueError):
+            plan_press(POINT, obs, cfg)
+
+
+class Bus(FakeBus):
+    """Keep subscriptions distinct when both tools use the same cameras."""
+    def subscribe_image(self, topic, callback):
+        handle = (topic, callback)
+        self.callbacks[handle] = callback
+        return handle
+
+    subscribe_json = subscribe_image
+
+    def feed(self, stamp, depth=Z, skew=0.):
+        for topic, cb in self.callbacks:
+            if topic == ip.RGB:
+                cb(image(stamp, jpeg((640, 480))))
+            elif topic == ip.DEPTH:
+                cb(image(stamp-skew, depth, True))
+            else:
+                cb(json.dumps(dict(timestamp=stamp, count=0, objects=[])))
+
+
+class PressInputs(unittest.IsolatedAsyncioTestCase):
+    async def test_no_vop_and_independent_stop(self):
+        bus = Bus()
+        press = ip.ObservationInputs(bus, require_objects=False)
+        pick = ip.ObservationInputs(bus)
+        press.start(dict(input_topics=TOPICS))
+        self.assertEqual({t for t, cb in bus.callbacks}, {ip.DEPTH, ip.RGB})
+        after = time.time()
+        await asyncio.sleep(.001)
+        bus.feed(time.time())
+        frame = await asyncio.wait_for(press.snapshot(after, asyncio.Event()), 1)
+        self.assertEqual(frame['synchronization']['timestamp_source'], 'rgb_relay/depth_relay')
+        self.assertNotIn('objects', frame)
+        with patch.object(ip, 'SYNC_TIMEOUT', .02), self.assertRaisesRegex(RuntimeError, 'Timed out'):
+            await press.snapshot(time.time(), asyncio.Event())
+        for first, second in ((press, pick), (pick, press)):
+            pick.start(dict(input_topics=list(ip.TOPICS)))
+            self.assertEqual(len(bus.callbacks), 5)
+            first.stop()
+            bus.feed(time.time())
+            second.require_ready(profile())
+            second.stop()
+            press.start(dict(input_topics=TOPICS))
+        await asyncio.sleep(.21)
+        for stamp, skew in [(time.time(), .2), (time.time()-2, 0)]:
+            bus.feed(stamp, skew=skew)
+            with self.assertRaises(ValueError):
+                press.require_ready(profile())
+        press.stop()
+
+    def test_only_two_local_sources(self):
+        bus = JsonPublisher.__new__(JsonPublisher)
+        bus.image_topics, bus.node = set(TOPICS), MagicMock()
+        rows = {t: [SimpleNamespace(node_name=bus.node.get_name(), node_namespace=bus.node.get_namespace(),
+                                    endpoint_gid=[i])] for i, t in enumerate(TOPICS, 1)}
+        bus.node.get_publishers_info_by_topic.side_effect = rows.__getitem__
+        self.assertTrue(bus.observation_sources(ip.RGB, ip.DEPTH))
+        rows[ip.DEPTH][0].node_name = "foreign"
+        self.assertIsNone(bus.observation_sources(ip.RGB, ip.DEPTH))
+        bus.node.get_subscriptions_info_by_topic.assert_not_called()
+
+
+class PressDriver(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        robot = fake_robot()
+        self.reader = robot.__enter__()
+        self.addCleanup(robot.__exit__, None, None, None)
+        self.ws = self.reader.ws
+        self.ws.pos[2] = self.ws.pos[9] = -.12
+        cfg = dict(profile(), table_z_m=-.47, table_z_min_m=-.46, press_offset_m=.02)
+        for ctx in (patch.dict(os.environ, AGENT_CORE_URL='https://core.invalid'), config(cfg)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        session = MagicMock(closed=False)
+        self.post = session.post
+        self.reply = self.post.return_value.__aenter__.return_value
+        self.reply.status = 200
+        self.reply.json = AsyncMock(side_effect=lambda: dict(ok=True, action_id=self.post.call_args.kwargs['json']['action_id']))
+        cards = [PRESS, PICK, 'joints', 'camera_left', 'camera_left_depth', 'arm_control', 'move_head', 'gripper', 'loco_leg']
+        a = self.a = Adapter(lambda *a: None, settings(enabled_cards=cards), self.reader, session)
+        a.core_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        a.publisher = Bus()
+        depth = a.depth_cameras['camera_left_depth']
+        depth.meta = bridge_meta(cfg)
+        self.addAsyncCleanup(a.press_button.close)
+        self.addAsyncCleanup(a.pick_place.close)
+        await a.execute_tool(PRESS, dict(action='start', input_topics=TOPICS))
+        data = zlib.compress(b'\x59\x01' * (640 * 480))  # 345 mm: 5 mm above table
+
+        def feed():
+            for camera in (a.cameras['camera_left'], depth):
+                camera.active, camera.last_frame_at = True, time.monotonic()
+            a.publisher.feed(time.time(), data)
+            self.timer = asyncio.get_running_loop().call_later(.04, feed)
+
+        feed()
+        self.addCleanup(lambda: self.timer.cancel())
+
+    async def run_job(self, args, status='completed', name=PRESS):
+        count = self.post.call_count
+        accepted = await self.a.execute_tool(name, args)
+        self.assertEqual(accepted['state'], 'running', accepted)
+        owner = self.a.press_button if name == PRESS else self.a.pick_place
+        await asyncio.wait_for(owner.task, 8)
+        self.assertEqual(self.post.call_count, count + 1)
+        acp = self.post.call_args.kwargs['json']
+        self.assertEqual((acp['tool'], acp['action_id'], acp['status']),
+                         (name, accepted['action_id'], status), acp)
+        return acp['result']
+
+    async def test_observe_then_one_press_with_z_compliance(self):
+        tool = next(t for t in self.a.tools() if t['name'] == PRESS)
+        self.assertEqual(tool['topic_in'], ip.TOPIC_IN_RGBD)
+        schema = tool['inputSchema']
+        self.assertTrue(schema['x-is-dangerous'])
+        self.assertEqual(schema['x-completion']['actions'], ['observe', 'press'])
+        self.assertEqual((await self.a.execute_tool(PRESS, dict(OBSERVE, confirm_motion=1)))['state'], 'error')
+        seen = await self.run_job(OBSERVE)
+        self.assertFalse({'objects', 'count', 'image', '_mcp_images'} & seen.keys())
+        args = dict(REQUEST, observation_id=seen['observation_id'])
+        hits = []
+
+        def contact(title, reply):
+            if title == MOVE and self.ws.pos[2] < -.448:
+                hits.append(self.ws.pos[2])
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[2] += .0035
+
+        self.ws.fault = contact
+        result = await self.run_job(args)
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0], -.449)
+        self.assertTrue(result['press_motion_completed'] and result['return_completed'])
+        self.assertIs(result['press_verified'], False)
+        self.assertNotIn(CLAW, [m['title'] for m in self.reader.commands])
+        self.assertAlmostEqual(self.ws.pos[2], -.12)
+        again = await self.a.execute_tool(PRESS, args)
+        self.assertEqual(again['code'], 'OBSERVATION_REQUIRED')
+        self.assertEqual(self.post.call_count, 2)
+
+    async def test_expired_or_drifted_observation_cannot_press(self):
+        await self.run_job(OBSERVE)
+        commands = len(self.reader.commands)
+        wrong = await self.a.execute_tool(PRESS, dict(REQUEST, observation_id='other'))
+        self.assertEqual(wrong['code'], 'OBSERVATION_MISMATCH')
+        self.a.press_button.observation['expires'] = time.monotonic() - 1
+        self.assertEqual((await self.a.execute_tool(PRESS, REQUEST))['code'], 'OBSERVATION_REQUIRED')
+        self.assertEqual(len(self.reader.commands), commands)
+        await self.run_job(OBSERVE)
+        self.ws.opening = 10
+        result = await self.run_job(REQUEST, 'error')
+        self.assertFalse(result['motion_sent'])
+        self.assertNotIn(MOVE, [m['title'] for m in self.reader.commands])
+
+    async def test_open_closes_but_obstruction_fails(self):
+        self.ws.opening = 60
+        result = await self.run_job(OBSERVE, 'error')  # FakeSocket stops at raw 8, not zero
+        self.assertTrue(result['motion_blocked'])
+        self.assertFalse(result['holding_object_possible'])
+        self.assertEqual([m['data']['left_opening'] for m in self.reader.commands if m['title'] == CLAW], [0])
+
+    async def test_no_xy_compliance(self):
+        await self.run_job(OBSERVE)
+
+        def miss(title, reply):
+            if title == MOVE and self.ws.pos[2] < -.448:
+                self.ws.pos = self.ws.pos.copy()
+                self.ws.pos[0] += .0035
+
+        self.ws.fault = miss
+        result = await self.run_job(REQUEST, 'error')
+        self.assertTrue(result['motion_blocked'])
+
+    async def test_cancel_press_or_hold_needs_read_only_recovery(self):
+        for phase in (.1, .05):  # End-of-stroke feedback wait vs. dwell tick.
+            await self.run_job(OBSERVE)
+            count = []
+
+            async def tick(delay):
+                if not count and self.ws.pos[2] < -.448 and delay == phase:
+                    count.append(len(self.reader.commands))
+                    await self.a.execute_tool(PRESS, dict(action='cancel'))
+                await self.ws.sleep(delay)
+
+            with patch.object(motion, 'sleep', tick):
+                result = await self.run_job(REQUEST, 'cancelled')
+            self.assertTrue(result['recovery_required'])
+            callbacks = self.post.call_count
+            unconfirmed = await self.a.execute_tool(PRESS, dict(action='recover'))
+            self.assertEqual(unconfirmed['code'], 'CONFIRMATION_REQUIRED')
+            self.assertIsNotNone(self.a.press_button.active)
+            recovered = await self.a.execute_tool(PRESS, dict(action='recover', confirm_recovery=True))
+            self.assertTrue(recovered['ok'], recovered)
+            self.assertIsNone(self.a.press_button.active)
+            self.assertEqual(count, [len(self.reader.commands)])
+            self.assertEqual(callbacks, self.post.call_count)
+            self.assertNotIn(CLAW, [m['title'] for m in self.reader.commands])
+            self.ws.pos[2] = -.12  # Simulated operator cleared the contact before the next trial.
+
+    async def test_peer_observe_invalidates_both_directions(self):
+        await self.a.execute_tool(PICK, dict(action='start', input_topics=list(ip.TOPICS)))
+        await self.run_job(OBSERVE)
+        await self.run_job(OBSERVE, name=PICK)
+        self.assertIsNone(self.a.press_button.observation)
+
+        def empty(title, reply):
+            if title == CLAW:
+                self.ws.opening = 0
+
+        self.ws.fault = empty
+        await self.run_job(OBSERVE)
+        self.assertIsNone(self.a.pick_place.observation)
+        self.assertEqual(self.reader.commands[-1]['data']['left_opening'], 0)
+
+    async def test_two_way_exclusion(self):
+        a = self.a
+        await a.execute_tool(PICK, dict(action='start', input_topics=list(ip.TOPICS)))
+        await asyncio.sleep(.06)
+        owners = [a.motion, a.head, a.grippers['gripper_left'], a.pick_place]
+        for owner in owners:
+            with patch.object(owner, 'active', {}):
+                self.assertEqual((await a.execute_tool(PRESS, OBSERVE))['state'], 'error')
+        with patch.object(a.walk, 'task', asyncio.current_task()):
+            self.assertEqual((await a.execute_tool(PRESS, OBSERVE))['state'], 'error')
+        with patch.object(a.press_button, 'active', {}):
+            self.assertEqual((await a.execute_tool(PICK, OBSERVE))['state'], 'error')
+            for tool, args in [('arm_control', dict(action='move', joint=[0.]*14)),
+                               ('move_head', dict(pitch_deg=0, yaw_deg=0)),
+                               ('gripper', dict(side='left', opening_mm=50, speed=50, force=30)),
+                               ('loco_leg', dict(action='stand_up'))]:
+                with self.subTest(tool=tool), self.assertRaisesRegex(ValueError, 'Vision'):
+                    await a.execute_tool(tool, args)
+        self.assertFalse(self.reader.commands)
+        self.post.assert_not_called()
+
+    async def test_unverified_tls_and_unmatched_ack(self):
+        with patch.object(self.a, "core_ssl", True):
+            self.assertEqual((await self.a.execute_tool(PRESS, OBSERVE))['state'], 'error')
+        self.post.assert_not_called()
+        self.reply.json.side_effect = None
+        with patch('device.asyncio.sleep', AsyncMock()):
+            for body in (dict(ok=True), dict(ok=True, action_id='wrong')):
+                self.reply.json.return_value = body
+                self.assertFalse(await self.a._report_completion(PRESS, 'abc', 'completed', {}))

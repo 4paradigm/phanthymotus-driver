@@ -16,6 +16,7 @@
 | `vision_capture` | actuator（只读） | 头部或双腕新鲜抓拍；单视角支持 `bbox` 原生像素裁剪 | MCP 直接返回 JSON 说明与 JPEG 图像，不发布话题 |
 | `camera_left_depth` / `camera_right_depth` | sensor | 通过外部 RUA1 桥按需读取腕部深度 | `/limx_tron2/camera_left_depth` / `/limx_tron2/camera_right_depth` |
 | [`vision_pick_and_drop`](pick_place/README.md) | actuator | DACH 左臂桌面抓放；`observe` 也会运动，须先完成实机标定 | 左腕 RGB、左腕深度和同一 RGB 的 VOP 检测结果 |
+| [press_button](#press_button) | actuator | 闭合空载左爪，按同一次观察的像素点下压并返回 | 左腕深度和左腕 RGB，不使用 VOP |
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
@@ -107,7 +108,7 @@ VOP发布时间、可选处理耗时、本地接收时间只用于新鲜度/重�
 - 厂家关节时间戳的时钟及单位尚未验证，因此 `robot_timestamp` 仅作为原始值保留，`measurement_time_verified` 为 `false`。接收年龄不能证明测量数据的真实年龄。
 - 默认超过5秒没有对应数据则`available: false`、`sample_status: stale`、缓存`data: null`。骨架发布空joints与不可用状态。断连时立即清空。
 
-关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/vision_capture/vision_pick_and_drop 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
+关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/vision_capture/vision_pick_and_drop/press_button 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
 
 兼容Agent Core自动注入的instance_id和_trace_id：最长128字符、无控制字符，不参与机器人请求或回显。关节传感器通过内部info查看当前原始缓存。
 
@@ -217,6 +218,16 @@ Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺�
 `requirements.txt` 中的 `aiohttp` 和 `PyYAML` 是既有的 HTTP/WebSocket 和配置解析依赖。`pick_place/geometry.py` 使用 `numpy>=1.21,<2` 进行标定和 RGB-D 投影。ROS Humble 基础镜像 `release.261214.4490f01` 预装了 NumPy 1.21.5，pip 可直接复用，无需再安装约 59 MB 的 NumPy 1.26.4 wheel。
 
 基础镜像不含 `PIL`，因此新增 `Pillow>=10,<13`，供 `vision_capture` 按单视角 `bbox` 以原生像素裁剪 JPEG。复用系统 NumPy 后，ARM64 镜像增量约 22 MB；未复用时增加 81 MB（753 MB → 834 MB）。
+
+## press_button
+
+仅用于已标定的 DACH 左腕与静止桌面。沿用[抓放标定文件](pick_place/README.md#设备配置)，仅再接受两项可选值：`press_offset_m` 是按键表面到接触时左臂 TCP 的有符号 Z 偏移（−0.08 至 0.20 m，默认 `grasp_offset_m`）；`press_close_mm` 是空载闭合开口（0–85 mm，至多 `open_mm - 3`，默认 0）。请用实际闭爪姿态标定接触点；默认值不保证安全。
+
+1. 将 `camera_left_depth` 和 `camera_left` 接到卡片，`start` 只订阅这两路。先确认现场可安全停止、双爪空载且路径无人无障碍，再确认运动。
+2. `observe` 会移动双臂并按需闭合左爪。等待 ACP 成功，用同次左腕 RGB 选点；回执提供 `observation_id` 和图像尺寸，不附照片或检测结果。观察仅可使用一次，30 秒失效。另一张视觉运动卡获准执行后须重新观察。
+3. `press` 使用 `point_x`、`point_y`（图像中心为 0，范围 −1 至 1，向右、向下为正）；建议传回 `observation_id`。下压 `press_depth_mm` 为 1–10 mm（默认 4），停留 `hold_s` 为 0.1–3 s（默认 0.5），接近高度 `approach_m` 为 0.03–0.12 m（默认 0.05）。`observe` 与 `press` 每次均需 `confirm_motion=true`。
+
+只接受高出桌面 3–200 mm 的按键，接触高度减去下压深度不得低于 `table_z_min_m`。这是位姿控制，不是力控。`press_verified=false` 表示未验证物理按键是否生效。取消或停用不自动张爪、也不保证脱离接触；若锁定，人工确认已停稳、脱离接触、双爪空载且安全后，再用本卡 `recover` 和 `confirm_recovery=true` 申请只读回检。
 
 ## 只读抓拍 `vision_capture`
 

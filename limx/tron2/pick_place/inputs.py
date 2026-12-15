@@ -17,6 +17,7 @@ TOPICS = (RGB, DEPTH, OBJECTS)
 TOPIC_IN = [{'topic': DEPTH, 'format': 'image/depth-zlib', 'desc': '深度图像'},
             {'topic': RGB, 'format': 'image/jpeg', 'desc': 'RGB 图像'},
             {'topic': OBJECTS, 'format': 'data/json', 'desc': 'VOP 物品列表'}]
+TOPIC_IN_RGBD = [TOPIC_IN[0], TOPIC_IN[1]]
 MAX_AGE = 1.
 MAX_SKEW = .15
 SYNC_TIMEOUT = 5.
@@ -71,11 +72,13 @@ def image(topic, msg):
 
 
 class ObservationInputs:
-    def __init__(self, publisher):
+    def __init__(self, publisher, require_objects=True):
         self.publisher = publisher
+        self.require_objects = require_objects
+        self.topics = TOPICS if require_objects else (RGB, DEPTH)
         self.lock = threading.RLock()
         self.handles = []
-        self.streams = {topic: deque(maxlen=8) for topic in TOPICS}
+        self.streams = {topic: deque(maxlen=8) for topic in self.topics}
         self.epoch = self.generation = 0
         self.sources = None
         self.errors = {}
@@ -83,13 +86,15 @@ class ObservationInputs:
     def start(self, args):
         self.stop()
         topics = args.get('input_topics')
-        if (not isinstance(topics, list) or len(topics) != 3 or not all(t in topics for t in TOPICS)
-                or args.get('input_topic', RGB) not in TOPICS or self.publisher is None):
-            raise ValueError('Connect left wrist RGB, depth and matching VOP objects')
+        if (not isinstance(topics, list) or len(topics) != len(self.topics)
+                or not all(t in topics for t in self.topics)
+                or args.get('input_topic', RGB) not in self.topics or self.publisher is None):
+            raise ValueError('Connect left wrist RGB, depth and matching VOP objects' if self.require_objects
+                             else 'Connect left wrist RGB and depth')
         with self.lock:
             epoch = self.epoch
             try:
-                for topic in TOPICS:
+                for topic in self.topics:
                     subscribe = self.publisher.subscribe_json if topic == OBJECTS else self.publisher.subscribe_image
                     self.handles.append(subscribe(topic, lambda msg, t=topic: self._receive(epoch, t, msg)))
                 self._refresh()
@@ -117,7 +122,7 @@ class ObservationInputs:
         if not self.handles:
             return
         try:
-            sources = self.publisher.observation_sources(*TOPICS)
+            sources = self.publisher.observation_sources(*self.topics)
         except Exception:
             sources = None
         now, mono = time.time(), time.monotonic()
@@ -160,12 +165,14 @@ class ObservationInputs:
             active = bool(self.handles)
             fresh = bool(self.sources and not self.errors and all(self.streams.values()))
             state = 'running' if fresh else 'error' if self.errors else 'starting' if active else 'idle'
-            return dict(state=state, active=active, fresh=fresh, errors=dict(self.errors), topic_in=TOPIC_IN)
+            return dict(state=state, active=active, fresh=fresh, errors=dict(self.errors),
+                        topic_in=TOPIC_IN if self.require_objects else TOPIC_IN_RGBD)
 
     def require_ready(self, cfg):
         with self.lock:
             if not self.info()['fresh'] or self._pair(self.since, warmup=True) is None:
-                raise ValueError('Require fresh synchronized left wrist RGB, depth and VOP objects')
+                raise ValueError('Require fresh synchronized left wrist RGB, depth and VOP objects'
+                                 if self.require_objects else 'Require fresh synchronized left wrist RGB and depth')
             for topic, key in ((RGB, 'rgb_intrinsics'), (DEPTH, 'depth_intrinsics')):
                 calib = cfg[key]
                 if self.streams[topic][-1][1] != (calib['width'], calib['height']):
@@ -173,24 +180,31 @@ class ObservationInputs:
 
     def _pair(self, after, warmup=False):
         cutoff = max(after, time.time() - MAX_AGE)
-        # Drop the first inference after stopping: VOP has a one-frame pending queue.
-        detections = [row for row in self.streams[OBJECTS] if row[1] > cutoff]
-        if len(detections) < (1 if warmup else 2):
-            return None
-        published, started, objects, _ = detections[-1]
-        rgb = [row for row in self.streams[RGB] if cutoff < row[0] <= started + .001]
+        rgb = [row for row in self.streams[RGB] if row[0] > cutoff]
+        if self.require_objects:
+            # Drop the first inference after stopping: VOP has a one-frame pending queue.
+            detections = [row for row in self.streams[OBJECTS] if row[1] > cutoff]
+            if len(detections) < (1 if warmup else 2):
+                return None
+            published, started, objects, _ = detections[-1]
+            rgb = [row for row in rgb if row[0] <= started + .001]
         depth = [row for row in self.streams[DEPTH] if row[0] > cutoff]
         if not rgb or not depth:
             return None
         rs, size, _, _ = rgb[-1]
         ds, _, z, _ = min(depth, key=lambda row: abs(row[0] - rs))
-        if max(abs(ds - rs), abs(started - rs)) > MAX_SKEW:
+        if abs(ds - rs) > MAX_SKEW:
             return None
-        sync = dict(rgb_timestamp=rs, depth_timestamp=ds, objects_timestamp=published,
-                    rgb_depth_skew_ms=round(abs(ds - rs) * 1000, 2),
-                    detection_rgb_skew_ms=round(abs(started - rs) * 1000, 2),
-                    timestamp_source='rgb_relay/depth_relay/vop_processing', measurement_time_verified=False)
-        return dict(rgb_size=size, depth=z, objects=objects, synchronization=sync)
+        sync = dict(rgb_timestamp=rs, depth_timestamp=ds, rgb_depth_skew_ms=round(abs(ds - rs) * 1000, 2),
+                    timestamp_source='rgb_relay/depth_relay', measurement_time_verified=False)
+        frame = dict(rgb_size=size, depth=z, synchronization=sync)
+        if self.require_objects:
+            if abs(started - rs) > MAX_SKEW:
+                return None
+            sync.update(objects_timestamp=published, detection_rgb_skew_ms=round(abs(started - rs) * 1000, 2),
+                        timestamp_source='rgb_relay/depth_relay/vop_processing')
+            frame['objects'] = objects
+        return frame
 
     async def snapshot(self, after, cancelled):
         identity = self.identity()

@@ -73,22 +73,33 @@ class JsonPublisher:
             message.data = json.dumps(data, ensure_ascii=False, allow_nan=False)
         self.publishers[topic].publish(message)
 
-    def observation_sources(self, rgb, depth, objects):
-        """Bind the two local streams and the actual VOP subscriber, not just three topic suffixes."""
-        if not {rgb, depth} <= self.image_topics or objects != rgb + '/objects':
+    def observation_sources(self, rgb, depth, objects=None):
+        """Verify both local publishers, plus the VOP subscriber when requested."""
+        if not {rgb, depth} <= self.image_topics:
             return None
-        rows = [self.node.get_publishers_info_by_topic(t) for t in (rgb, depth, objects)]
+        rows = [self.node.get_publishers_info_by_topic(t) for t in (rgb, depth)]
         if any(len(row) != 1 for row in rows):
             return None
-        color, z, vop = (row[0] for row in rows)
+        color, z = (row[0] for row in rows)
         local = self.node.get_name(), self.node.get_namespace()
         if any((p.node_name, p.node_namespace) != local for p in (color, z)):
             return None
+        ids = (bytes(color.endpoint_gid), bytes(z.endpoint_gid))
+        if not all(ids):
+            return None
+        if objects is None:
+            return ids
+        if objects != rgb + '/objects':
+            return None
+        publishers = self.node.get_publishers_info_by_topic(objects)
+        if len(publishers) != 1:
+            return None
+        vop = publishers[0]
         subs = [s for s in self.node.get_subscriptions_info_by_topic(rgb)
                 if (s.node_name, s.node_namespace) == (vop.node_name, vop.node_namespace)]
         if len(subs) != 1 or not vop.node_name.startswith('vop_'):
             return None
-        ids = tuple(bytes(p.endpoint_gid) for p in (color, z, vop, subs[0]))
+        ids += (bytes(vop.endpoint_gid), bytes(subs[0].endpoint_gid))
         return ids if all(ids) else None
 
     def subscribe_image(self, topic, callback):
