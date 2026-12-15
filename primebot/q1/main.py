@@ -7,6 +7,7 @@ from expression import ExpressionCard
 from joints import JointsCard
 from led import LedCard
 from mic import MicCard
+from posture import PostureCard
 from preset_postures import PresetPosturesCard
 from loco import LocoCard
 from loco_state import LocoStateCard
@@ -20,6 +21,7 @@ def build_plugins(config, namespace, ros):
     link = VendorLink(config["ros"]["robot_domain_id"],
                       target=partial(run_link, loco_state_output=state.samples, locomotion=True))
     mic = MicCard.from_ros(namespace, ros, config.get("mic", {}))
+    joints = JointsCard(namespace, ros, config["ros"]["robot_domain_id"])
     return [
         state,
         BatteryCard(namespace, ros, link),
@@ -27,7 +29,8 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         mic,
         LocoCard(link),
-        JointsCard(namespace, ros, config["ros"]["robot_domain_id"]),
+        joints,
+        PostureCard(joints),
         ExpressionCard(config["ros"]["robot_domain_id"]),
         VisionCaptureCard(config.get("vision_capture", {}),
                           pulse_server=mic.pulse_server, pulse_source=mic.source),

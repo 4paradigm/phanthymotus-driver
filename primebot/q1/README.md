@@ -280,3 +280,15 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+# PrimeBot Q1 posture card
+
+The read-only `posture` sensor uses the live `joints` card telemetry and does not
+open another vendor DDS reader. Call `info` for a current estimate. It reports
+`standing`, `crouched`, `squat`, or `lying`; missing or stale joint/IMU samples
+report `unknown`. The result includes knee and hip angles, knee effort, torso
+roll/pitch, and a `loaded` effort hint.
+
+The classifier follows the G1 posture card's initial thresholds. Q1 thresholds
+have not yet been calibrated against the physical robot, so labels are
+heuristic and must not be used as a safety interlock. This sensor does not
+command motion.
