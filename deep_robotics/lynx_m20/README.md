@@ -34,9 +34,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 状态与事件卡
 
-- `hard_estop`、`charge_status`、`gps` 在画布以 1 Hz 发布当前样本和接收状态。急停使用可靠的持久订阅获取机器人保留值。GOS 没有可用 DDS 样本时，使用已连接的 `basic_server` 心跳收到的近期主动上报（`1002:6` 的急停和充电状态，`1002:5` 的 GPS）。`source` 指明实际来源，`publisher_count` 指 DDS 发布端数量。
-- 充电主动上报只有状态，故障码显示为 `null`。GPS 未定位时，画布经纬度显示为 `null`，查询结果中的 `sample` 保留机器人原始字段。缺少样本或连续数据过期时，监控流只显示数据状态。
-- `motion_events` 沿用 G1 的事件格式和 M20 的 `event` 字段。静止时也会周期发布 `motion_feedback`，内容来自真实的 `/MOTION_INFO`。首次采样建立状态和步态基线，后续真实变化才生成事件。
+- `hard_estop`、`charge_status` 和 `gps` 每秒刷新。DDS 急停值、充电状态或故障码变化时立即按相同格式发布，使用深度 10 的有界 FIFO。帧内 `source`、`publisher_count` 和 `sample_age_sec` 分别表示实际来源、DDS 发布端数量和样本年龄。
+- `/HES_STATUS` 使用 `RELIABLE + TRANSIENT_LOCAL`。持续连接时保留急停值，检测到发布端消失即失效，重连后等待新样本。现场 Pro 已验证发布端 QoS 和晚加入订阅，Standard 仅验证了订阅配置。
+- 其他连续样本超过 5 秒标记为过期。DDS 不可用时，优先取最近 5 秒内 `basic_server` 的有效上报。`1002:6` 的急停和充电独立计时，充电故障码为 `null`。`1002:5` 提供 GPS。未定位时画布隐藏经纬度，查询 `sample` 保留原始零值。非有限浮点数统一转为 `null`。
+- `motion_events` 的公共字段为 `type`、`event`、`seq` 和 `timestamp`（Unix 秒）。首次 `/MOTION_INFO` 只建立基线。连续 1 秒没有新事件时，定时器发送 `type` 和 `event` 均为 `motion_feedback` 的反馈。`seq` 沿用最近一次真实事件的序号，首次事件前为 0。
 
 ## 型号边界
 

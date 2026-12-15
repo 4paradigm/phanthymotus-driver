@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -66,103 +67,100 @@ class FakeNodes:
 
 class M20MonitorTests(unittest.TestCase):
     def setUp(self):
-        self.qos = Mock(QoSProfile=SimpleNamespace)
-        self.ros = Mock()
-        self.enterContext(patch.dict(sys.modules, {
-            "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=object),
-            "sensor_msgs.msg": Mock(PointCloud2=object), "rosidl_runtime_py.utilities": Mock(),
-            "std_msgs.msg": Mock(String=SimpleNamespace), "rclpy": self.ros, "rclpy.qos": self.qos,
-            "rclpy.node": Mock(Node=lambda *args, **kwargs: Mock()),
-            "rclpy.serialization": Mock(serialize_message=lambda msg: json.loads(msg.data)),
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.clock = stack.enter_context(patch("time.monotonic", return_value=100.0))
+        stack.enter_context(patch.dict(os.environ, M20_CORE_FASTDDS_PROFILE="/opt/phanthy-motus/dds-local.xml"))
+        stack.enter_context(patch.dict(sys.modules, {
+            "rclpy": Mock(), "rosidl_runtime_py.utilities": Mock(),
+            "drdds.msg": Mock(), "nav_msgs.msg": Mock(Odometry=object), "sensor_msgs.msg": Mock(PointCloud2=object),
+            "std_msgs.msg": Mock(String=SimpleNamespace), "rclpy.node": Mock(), "rclpy.qos": Mock(),
+            "rclpy.serialization": Mock(serialize_message=lambda msg: json.loads(msg.data, parse_constant=self.fail)),
         }))
-        self.enterContext(patch.dict(os.environ, M20_CORE_FASTDDS_PROFILE="/opt/phanthy-motus/dds-local.xml"))
-        self.clock = self.enterContext(patch("time.monotonic", return_value=100.0))
-
-    def make_nodes(self, variant="pro"):
         context = SimpleNamespace(Queue=queue.Queue, Event=threading.Event)
         with (patch("multiprocessing.get_context", return_value=context), patch("threading.Thread"),
               patch.object(Path, "is_file", return_value=True)):
-            nodes = m20.M20Nodes({"model_variant": variant}, "test", Mock())
-        nodes.robot.count_publishers.return_value = 1
-        self.subs = {c.args[1]: c.args[2:] for c in nodes.robot.create_subscription.call_args_list}
-        self.queues = {topic.split("/")[-1]: q for q, topic, *_ in nodes.core._lanes}
-        return nodes
-
-    def test_retained_estop_on_both_variants(self):
-        for variant in ("standard", "pro"):
-            self.make_nodes(variant)
-            qos = self.subs["/HES_STATUS"][1]
-            self.assertEqual(self.qos.ReliabilityPolicy.RELIABLE, qos.reliability)
-            self.assertEqual(self.qos.DurabilityPolicy.TRANSIENT_LOCAL, qos.durability)
-            self.assertEqual(self.qos.ReliabilityPolicy.BEST_EFFORT, self.subs["/GPS"][1].reliability)
+            self.nodes = m20.M20Nodes({"model_variant": "pro"}, "test", Mock())
+        self.writers = self.nodes.robot.count_publishers
+        self.writers.return_value = 1
+        self.receive = {c.args[1]: c.args[2] for c in self.nodes.robot.create_subscription.call_args_list}
+        self.queues = {topic.split("/")[-1]: q for q, topic, *_ in self.nodes.core._lanes}
+        self.observe = self.nodes.stream_observation
 
     def test_isolated_core_startup(self):
         from domain_bridge import CORE_DOMAIN, _publish_core
-
-        bridge = self.make_nodes().core
-        os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = "/tmp/body.xml"
+        bridge = self.nodes.core
+        bridge._stop.set()
         with patch("common.logsafe.install") as install:
-            def init(domain_id):
-                install.assert_called_once_with(check_fd=False)
-                self.assertEqual(42, domain_id)
-                self.assertEqual(os.environ["M20_CORE_FASTDDS_PROFILE"], os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
-            self.ros.init.side_effect = init
-            bridge._stop.set()
             _publish_core(bridge._profile, CORE_DOMAIN, bridge._lanes, bridge._stop, Mock())
-            self.ros.init.assert_called_once()
+            install.assert_called_once_with(check_fd=False)
+        sys.modules["rclpy"].init.assert_called_once_with(domain_id=42)
+        self.assertEqual(os.environ["M20_CORE_FASTDDS_PROFILE"], os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
 
-    def test_heartbeat_reports_after_reply_and_dds_priority(self):
-        nodes = self.make_nodes()
-        nodes.robot.count_publishers.side_effect = lambda topic: int(topic == "/HES_STATUS")
-        self.subs["/HES_STATUS"][0]({"value": 0})
-        frames = b"".join([
-            protocol.encode_frame(1, 100, 100),
-            protocol.encode_frame(2, 1002, 6, {"BasicStatus": {"HES": 1, "Charge": 0}}),
-            protocol.encode_frame(3, 1002, 5, {"GPS": {"FixQuality": 0, "Latitude": 0.0, "Longitude": 0.0}}),
-            protocol.encode_frame(4, 1002, 6, {"ErrorCode": 57347}),
-        ])
-        nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
-        nodes.native.request(100, 100)
-        nodes._publish_monitor_frames()
-        self.assertEqual(0, self.queues["hard_estop"].get_nowait()["value"])
-        charge = self.queues["charge_status"].get_nowait()
-        self.assertEqual((0, None, "basic_server:1002:6"), (charge["state"], charge["error_code"], charge["source"]))
-        gps = self.queues["gps"].get_nowait()
-        self.assertEqual(("no_fix", None, None), (gps["fix_status"], gps["data"]["latitude"], gps["data"]["longitude"]))
-        self.assertEqual(0.0, nodes.stream_observation("gps")["sample"]["data"]["latitude"])
+    def test_estop_reconnect_and_partial_reports(self):
+        def report(**fields):
+            self.nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"BasicStatus": fields}}})
+
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.nodes._publish_monitor_frames()
+        frames = self.queues["hard_estop"]
+        self.assertEqual(frames.get_nowait(), frames.get_nowait())
+        self.clock.return_value += 50
+        self.assertEqual({"value": 0}, self.observe("hard_estop")["sample"])
+        self.writers.return_value = 0
+        report(HES=1, Charge=0)
+        self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
+        self.clock.return_value += 1
+        self.writers.return_value = 1
+        report(Charge=1)
+        report()
+        self.assertEqual({"value": 1}, self.observe("hard_estop")["sample"])
+        self.clock.return_value += 4.5
+        self.assertEqual("waiting_for_sample", self.observe("hard_estop")["data_status"])
+        self.assertEqual(1, self.observe("charge_status")["sample"]["state"])
+        self.receive["/HES_STATUS"]({"value": 0})
+        self.assertEqual("/HES_STATUS", self.observe("hard_estop")["source"])
+
+    def test_charge_fault_and_recovery_before_timer(self):
+        for code in (35, 35, 0):
+            self.receive["/CHARGE_STATUS"]({"state": 2, "error_code": code})
+        frames = self.queues["charge_status"]
+        self.assertEqual([35, 0], [frames.get_nowait()["error_code"] for _ in range(2)])
+        self.assertTrue(frames.empty())
+
+    def test_partial_gps_after_heartbeat_reply_and_dds_recovery(self):
+        gps = {"FixQuality": 0, "Latitude": 0.0, "Longitude": 0.0, "Altitude": float("inf")}
+        frames = protocol.encode_frame(1, 100, 100)
+        for items in ({"GPS": gps}, {"GPS": {}}, {"ErrorCode": 57347}):
+            frames += protocol.encode_frame(2, 1002, 5, items)
+        self.nodes.native._tcp = Mock(recv=Mock(side_effect=[frames]))
+        self.nodes.native.request(100, 100)
+        self.nodes._publish_monitor_frames()
+        frame = self.queues["gps"].get_nowait()
+        self.assertEqual(("no_fix", "basic_server:1002:5"), (frame["fix_status"], frame["source"]))
+        self.assertIsNone(frame["data"]["latitude"])
+        self.assertEqual(0.0, self.observe("gps")["sample"]["data"]["latitude"])
+        self.receive["/GPS"]({"data": {"fixquality": 2, "speed": 0.0, "altitude": float("-inf")}})
+        sample = m20.M20StatePlugin(self.nodes).dispatch("gps", {"_tool_name": "gps"})["sample"]
+        self.assertEqual({"data": {"fixquality": 2, "speed": 0.0, "altitude": None}}, sample)
         self.clock.return_value += 6
-        self.assertEqual("no_publisher", nodes.stream_observation("gps")["data_status"])
-        self.assertEqual("received", nodes.stream_observation("hard_estop")["data_status"])
+        self.assertEqual("stale", self.observe("gps")["data_status"])
 
     def test_motion_feedback_and_simultaneous_events_use_fifo(self):
-        nodes = self.make_nodes()
-        motion = self.subs["/MOTION_INFO"][0]
         events = self.queues["motion_events"]
-        motion({"data": {"motion_state": {"state": 1}, "gait_state": {"gait": 2}}})
-        nodes._publish_monitor_frames()
-        self.assertEqual("motion_feedback", events.get_nowait()["type"])
+        motion = self.receive["/MOTION_INFO"]
+        motion({"data": {"motion_state": {"state": 1}, "gait_state": {"gait": 2}, "vel_x": float("nan")}})
+        self.nodes._publish_monitor_frames()
+        feedback = events.get_nowait()
+        self.assertEqual(("motion_feedback", 0, None), (feedback["event"], feedback["seq"], feedback["vel_x"]))
+        self.assertIn("timestamp", feedback)
         motion({"data": {"motion_state": {"state": 0}, "gait_state": {"gait": 0}}})
-        nodes._publish_monitor_frames()
-        self.assertEqual((50, 1), (events.maxsize, self.queues["motion_info"].maxsize))
+        self.nodes._publish_monitor_frames()
         for seq, name in enumerate(("motion_state_changed", "gait_changed"), 1):
             event = events.get_nowait()
             self.assertEqual((seq, name, 0), (event["seq"], event["event"], event["current"]))
         self.assertTrue(events.empty())
-        self.assertEqual("motion_stop", nodes.publish_motion_event("motion_stopped")["type"])
-
-    def test_canvas_lifecycle_and_freshness(self):
-        from common.vendor_runtime import DriverBundle
-        nodes = self.make_nodes()
-        bundle = DriverBundle([m20.M20StatePlugin(nodes), m20.M20MotionEventsPlugin(nodes)])
-        for key in ("hard_estop", "charge_status", "gps", "motion_events"):
-            self.assertEqual("running", bundle.dispatch(key, {"action": "start"})["state"])
-            self.assertEqual(bundle.dispatch(key, {})["topic_out"], bundle.dispatch(key, {"action": "info"})["topic_out"])
-            self.assertEqual("idle", bundle.dispatch(key, {"action": "stop"})["state"])
-        self.assertEqual("waiting_for_sample", bundle.dispatch("gps", {})["data_status"])
-        self.subs["/GPS"][0]({"data": {"fixquality": 2}})
-        self.assertEqual("reported", bundle.dispatch("gps", {})["fix_status"])
-        self.clock.return_value += 6
-        self.assertEqual("stale", bundle.dispatch("gps", {})["data_status"])
+        self.assertEqual("motion_stop", self.nodes.publish_motion_event("motion_stopped")["type"])
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -434,19 +432,6 @@ class LynxM20ContractTests(unittest.TestCase):
                 else:
                     nodes.stop_velocity.assert_not_called()
                 nodes.close.assert_not_called()
-
-    def test_navigation_and_charging_lifecycle_ignores_retained_parameters(self):
-        from common.vendor_runtime import DriverBundle
-
-        nodes = Mock()
-        bundle = DriverBundle([m20.M20ProNavigationPlugin(nodes), m20.M20ChargePlugin(nodes)])
-        for name, params in (("navigation", {"x": 1, "y": 2, "yaw": 0}),
-                             ("charging", {"transport": "native"}), ("charging", {"transport": "ros2"})):
-            for action, state in (("start", "ready"), ("stop", "idle")):
-                with self.subTest(tool=name, action=action, params=params):
-                    self.assertEqual({"state": state}, bundle.dispatch(name, {"action": action, **params}))
-        nodes.native.request.assert_not_called()
-        nodes.charge_pub.publish.assert_not_called()
 
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock

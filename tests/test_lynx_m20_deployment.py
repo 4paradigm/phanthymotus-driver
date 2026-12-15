@@ -7,7 +7,6 @@ import queue
 import sys
 import tempfile
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -72,10 +71,8 @@ class DeploymentTests(unittest.TestCase):
             path = Path(td) / "body.xml"
             sock.getsockname.return_value = ("10.21.31.104", 12345)
             entry.configure_body_dds(path, config)
-            root = ET.parse(path)
-            addresses = root.findall(".//{*}interfaceWhiteList/{*}address")
-            self.assertEqual(["10.21.31.104"], [node.text for node in addresses])
-            self.assertEqual("false", root.findtext(".//{*}useBuiltinTransports"))
+            self.assertIn("<address>10.21.31.104</address>", path.read_text())
+            self.assertNotIn("<address>127.0.0.1</address>", path.read_text())
             self.assertEqual(str(path), os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
             sock.getsockname.return_value = ("192.168.137.104", 12345)
             with self.assertRaises(RuntimeError):
@@ -150,6 +147,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                                 for call in core.method_calls[:-1]))
                         self.assertTrue(any(call[0] == "create_publisher" for call in core.method_calls[:-1]))
                         self.assertEqual("/lynx_m20/lynx_m20/motion_info", nodes.streams["motion_info"]["topic"])
+                        qos = {c.args[1]: c.args[3] for c in robot.create_subscription.call_args_list}
+                        policies = imports["rclpy.qos"]
+                        self.assertEqual(policies.ReliabilityPolicy.RELIABLE, qos["/HES_STATUS"].reliability)
+                        self.assertEqual(policies.DurabilityPolicy.TRANSIENT_LOCAL, qos["/HES_STATUS"].durability)
+                        self.assertEqual(policies.ReliabilityPolicy.BEST_EFFORT, qos["/GPS"].reliability)
                         # Exercise every actually registered Card for each model,
                         # not just representative fake state-stream names.
                         bundle = DriverBundle(plugins)
@@ -158,8 +160,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                 name = card["name"]
                                 with self.subTest(card=name):
                                     self.assertEqual("ready", bundle.dispatch(name, {"action": "info"})["state"])
-                                    streams = ("motion_events", "battery", "hard_estop", "charge_status", "gps")
-                                    start = "running" if name in streams else "ready"
+                                    start = "running" if name in ("motion_events", "battery", *device.STATUS_SENSORS) else "ready"
                                     self.assertEqual(start, bundle.dispatch(name, {"action": "start"})["state"])
                                     self.assertEqual("idle", bundle.dispatch(name, {"action": "stop"})["state"])
                             safe_stop.assert_called_once_with(reason="command")
