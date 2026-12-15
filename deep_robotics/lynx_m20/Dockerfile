@@ -13,6 +13,7 @@ RUN echo "${DEEP_ROBOTICS_MSG_SHA256}  /tmp/deep-robotics-msg.zip" | sha256sum -
     . /opt/ros/humble/setup.sh && cd /lynx_m20_ws && colcon build --packages-select drdds && \
     rm -rf /tmp/deep-robotics-msg.zip /tmp/deep-robotics-msg-unpacked
 WORKDIR /work
+COPY imu_readouts.py /work/deep_robotics/lynx_m20/
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py config.yaml driver.yaml /work/deep_robotics/lynx_m20/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work

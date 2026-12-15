@@ -547,7 +547,13 @@ class M20ProNavigationPlugin:
 
 
 def build_plugins(config, namespace, ros2):
+    readouts = config.get("imu_readouts", False)
+    if not isinstance(readouts, bool):
+        raise ValueError("imu_readouts must be a boolean")
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if readouts:
+        from imu_readouts import ImuReadout, READOUTS
+        plugins.extend(ImuReadout(nodes.core, nodes.streams["imu"]["topic"], name) for name in READOUTS)
     return plugins

@@ -9,7 +9,9 @@ mcp_url: "http://localhost:15716/mcp"
 description: "Lynx M20 official ROS 2/Fast DDS motion and perception interfaces, native basic_server TCP/UDP control, and Standard/Pro capability isolation"
 build_context_extras:
   - ../../common
-# Cards this bundle exposes, for resource-center's driver marketplace listing.
+# Cards enabled by default, for resource-center's driver marketplace listing.
+# imu_readouts is off by default. Enabling it also registers imu_tilt,
+# imu_rotation_rate, imu_stamp_cadence and imu_accel_variation as processors.
 # Kept in sync by hand with config.yaml's `model_variant` — this bundle has no
 # per-plugin enabled flags; M20ProNavigationPlugin (tool: navigation) and the
 # Pro-only "odometry" sensor stream are gated purely by `model_variant: pro`

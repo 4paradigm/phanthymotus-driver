@@ -202,7 +202,7 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(payload, nodes.values["imu"])
 
     def test_json_state_streams_use_agent_core_compatible_format(self):
-        source = (DRIVER / "device.py").read_text()
+        source = (DRIVER / "device.py").read_text(encoding="utf-8")
         self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
         self.assertIn('("imu", Imu, "/IMU", "data/json"', source)
         self.assertIn("core_msg_type = String if as_json else msg_type", source)
@@ -267,7 +267,7 @@ class LynxM20ContractTests(unittest.TestCase):
             self.stop_stream_nodes(nodes)
 
     def test_motion_stream_is_not_a_ros_timer(self):
-        source = (DRIVER / "device.py").read_text()
+        source = (DRIVER / "device.py").read_text(encoding="utf-8")
         self.assertIn('name="m20-motion-stream"', source)
         self.assertNotIn("create_timer(0.05, self._send_active_native_velocity)", source)
         self.assertNotIn("create_timer(0.1, self._publish_active_velocity)", source)
@@ -300,17 +300,17 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
     def test_standard_and_pro_boundaries_are_explicit(self):
-        config = (DRIVER / "config.yaml").read_text()
-        source = (DRIVER / "device.py").read_text()
-        readme = (DRIVER / "README.md").read_text()
+        config = (DRIVER / "config.yaml").read_text(encoding="utf-8")
+        source = (DRIVER / "device.py").read_text(encoding="utf-8")
+        readme = (DRIVER / "README.md").read_text(encoding="utf-8")
         self.assertIn('model_variant: "standard"', config)
         self.assertIn("if nodes.is_pro", source)
         self.assertIn("仅 M20 Pro", readme)
         self.assertIn("未提供舞蹈", readme)
 
     def test_ros2_uses_official_fastdds_topics_and_pinned_drdds(self):
-        config = (DRIVER / "config.yaml").read_text()
-        dockerfile = (DRIVER / "Dockerfile").read_text()
+        config = (DRIVER / "config.yaml").read_text(encoding="utf-8")
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
         for topic in ("/MOTION_STATE", "/GAIT", "/NAV_CMD", "/MOTION_INFO", "/IMU", "/LIDAR/POINTS", "/HES_STATUS", "/CHARGE", "/JOINTS_DATA"):
             self.assertIn(topic, config)
         self.assertIn("rmw_fastrtps_cpp", dockerfile)
@@ -331,7 +331,7 @@ class LynxM20ContractTests(unittest.TestCase):
         )
 
     def test_container_preserves_repository_depth_for_entrypoint(self):
-        dockerfile = (DRIVER / "Dockerfile").read_text()
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("/work/deep_robotics/lynx_m20/", dockerfile)
         self.assertIn("python3 /work/deep_robotics/lynx_m20/main.py", dockerfile)
         self.assertNotIn("python3 /work/main.py", dockerfile)
@@ -340,12 +340,20 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
-        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text(encoding="utf-8").lower()]
         self.assertEqual([], stale)
+        # Both indexes also list the separate deep_robotics/s10_pro driver.
+        # Check the M20's own row, including its identity, in each catalogue.
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("|") and "`deep_robotics/lynx_m20`" in line]
+            self.assertEqual(len(rows), 1, str(path))
+            model_cell = rows[0].split("|")[2].lower()
+            self.assertIn("m20", model_cell)
+            self.assertNotIn(old_model, rows[0].lower())
 
     def test_build_selector_metadata_is_english(self):
-        metadata = (DRIVER / "driver.yaml").read_text()
+        metadata = (DRIVER / "driver.yaml").read_text(encoding="utf-8")
         self.assertIn("name: DEEP Robotics Lynx M20 Driver", metadata)
         self.assertNotRegex(metadata, r"[\u4e00-\u9fff]")
 
