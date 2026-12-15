@@ -46,10 +46,10 @@ def main():
     estop = HeliosEstop(config, namespace, ros2)
     plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
-               estop,
                HeliosCamera(config, namespace, ros2),
                depth_card,
                HeliosImu(config, namespace, ros2),
+               estop,
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
