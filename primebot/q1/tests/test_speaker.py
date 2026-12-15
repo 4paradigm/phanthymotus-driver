@@ -159,16 +159,68 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(writes, [77])
         self.assertEqual((stream.received, stream.dropped, stream.sent), (2, 0, 6))
 
+    def test_volume_uses_shared_link_and_validates_reply(self):
+        link = Mock()
+        with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": ""}):
+            card = SpeakerCard(Mock(), link, {})
+        link.request.return_value = {"volume": 0}
+        self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
+        link.request.assert_called_once_with("volume", 0, 2)
+        self.assertEqual(card.dispatch("set_volume", {"volume": True})["state"], "error")
+        self.assertEqual(link.request.call_count, 1)
+        for reply in ({"message": "busy"}, {"volume": True}, {"volume": 101}):
+            link.request.return_value = reply
+            self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
+            link.request.assert_called_with("volume", None, 2)
+
+    def test_volume_future_does_not_block_motion_or_replay_after_timeout(self):
+        from vendor_link import LinkSession
+        from volume_rpc import VolumeTransport
+
+        modules = {"aimdk_msgs.srv": SimpleNamespace(GetVolume=type("GetVolume", (), {"Request": Mock()}),
+                                                   SetVolume=type("SetVolume", (), {"Request": Mock()})),
+                   "aimdk_msgs.msg": SimpleNamespace(CommonState=SimpleNamespace(SUCCESS=1))}
+        node, motion, sent = Mock(), Mock(), []
+        motion.handle.return_value = {"state": "stopping"}
+        client = node.create_client.return_value
+        future = client.call_async.return_value
+        future.done.return_value = False
+        with patch.dict(sys.modules, modules):
+            volume = VolumeTransport(node, sent.append)
+            session = LinkSession(Mock(), sent.append, motion=motion, volume=volume)
+            session.handle("volume", "volume", 0, time.monotonic() + 2)
+            self.assertEqual(client.call_async.call_args.args[0].audio_volume, 0)
+            session.tick()
+            self.assertFalse(sent)
+            session.handle("locomotion", "stop", ("stop_move", {}), time.monotonic() + 1)
+            self.assertEqual(sent.pop()[1], "stop")
+            with patch("volume_rpc.time.monotonic", return_value=float("inf")):
+                session.tick()
+            self.assertIn("超时", sent.pop()[2]["message"])
+            future.cancel.assert_called_once()
+            client.remove_pending_request.assert_called_once_with(future)
+            session.tick()
+            client.call_async.assert_called_once()
+            self.assertFalse(sent)
+            session.handle("volume", "read", None, time.monotonic() + 2)
+            future.done.return_value = True
+            reply = future.result.return_value
+            reply.response.header.code = 0
+            reply.response.status.value = 1
+            reply.audio_volume = 42
+            session.tick()
+            self.assertEqual(sent, [("reply", "read", {"volume": 42})])
+
     def test_speaker_endpoint_follows_wired_q1_or_override(self):
         with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": ""}, clear=False):
-            card = SpeakerCard(SimpleNamespace(), 0, {"host": "", "port": 6001, "timeout_s": 2})
+            card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})
             with patch("sdk_network.wired_endpoint", return_value=("eno1", "10.1.1.99")):
                 self.assertEqual(card._tcp_endpoint(), (("10.1.1.100", 6001), ("10.1.1.99", 0)))
             with patch("sdk_network.wired_endpoint", return_value=None):
                 self.assertEqual(card._tcp_endpoint(), (("127.0.0.1", 6001), None))
 
         with patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=False):
-            card = SpeakerCard(SimpleNamespace(), 0, {"host": "", "port": 6001, "timeout_s": 2})
+            card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})
             self.assertEqual(card._tcp_endpoint(), (("10.1.1.108", 6001), None))
 
     def test_pulse_partial_write_deadline_and_next_block(self):
@@ -279,7 +331,11 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(tools["battery"]["type"], "sensor")
                 self.assertEqual(tools["speaker"]["type"], "actuator")
                 self.assertEqual(tools["speaker"]["topic_in"][0]["format"], "audio/pcm-16k")
-                self.assertEqual(call("get_volume"), {"ret": 0, "volume": 26})
+                # The shared link discovers all vendor clients before accepting work.
+                deadline = time.monotonic() + 30
+                while (reply := call("get_volume")).get("state") == "error" and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(reply, {"ret": 0, "volume": 26})
                 self.assertEqual(call("set_volume", volume=0), {"ret": 0, "volume": 0})
                 self.assertEqual(call("set_volume", volume=101)["state"], "error")
                 self.assertEqual(call("get_volume")["volume"], 0)

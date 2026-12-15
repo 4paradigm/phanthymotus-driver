@@ -63,120 +63,151 @@ class Stream:
         self.max_queue_wait_ms = 0.0
         self.max_output_write_ms = 0.0
         self.output_write_timeouts = 0
-        output = open_output() if open_immediately else None
-        self.playback_buffer_ms = getattr(output, "target_buffer_ms", None)
-        self.output_open = output is not None
+        self.output = None
+        self.playback_buffer_ms = None
         self.error = ""
-        self.thread = Thread(target=self.run, args=(output,), name="q1-pcm-output", daemon=True)
+        self.next_send = 0.0
+        self.resample = Resample()
+        self.thread = Thread(target=self.run, name="q1-pcm-output", daemon=True)
+        if open_immediately:
+            self._connect()
         try:
             self.thread.start()
         except RuntimeError:
-            if output is not None:
-                output.close()
+            self._disconnect()
             raise
 
     def close(self):
         self.stopping.set()
         self.thread.join()
 
+    def _arrival(self, msg, now):
+        if self.last_input_at is not None:
+            self.max_input_gap_ms = max(self.max_input_gap_ms, 1000 * (now - self.last_input_at))
+        self.last_input_at = now
+        stamp = getattr(getattr(msg, "header", None), "stamp", None)
+        if stamp is not None and (stamp.sec or stamp.nanosec):
+            lag_ns = time.time_ns() - (stamp.sec * 1_000_000_000 + stamp.nanosec)
+            if 0 < lag_ns <= MAX_STAMP_AGE_NS:
+                return now - lag_ns / 1_000_000_000
+        return now
+
+    def _enqueue(self, block, arrival):
+        try:
+            self.blocks.put_nowait((block, arrival))
+        except queue.Full:
+            if not self.live:
+                return False
+            # Recover at the live edge by dropping the oldest microphone block.
+            try:
+                previous, _ = self.blocks.get_nowait()
+            except queue.Empty:
+                previous = None
+            if previous is not None:
+                self.dropped += len(previous) // 2
+            self.blocks.put_nowait((block, arrival))
+        return True
+
     def offer(self, msg):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or len(msg.data) == 0:
             return
         size = len(msg.data)
-        if not size:
-            return
         if msg.format not in PCM_FORMATS or size % 2 or size > INPUT_BYTES_PER_SECOND:
             self.invalid += 1
             return
         pcm = bytes(msg.data)
-        marker = pcm == EOF_MARKER
-        received_at = arrival = time.monotonic()
-        if not marker:
-            self.received += size // 2
-            if self.live:
-                if self.last_input_at is not None:
-                    self.max_input_gap_ms = max(self.max_input_gap_ms, 1000 * (arrival - self.last_input_at))
-                self.last_input_at = arrival
-                stamp = getattr(getattr(msg, "header", None), "stamp", None)
-                if stamp is not None and (stamp.sec or stamp.nanosec):
-                    stamped_at = stamp.sec * 1_000_000_000 + stamp.nanosec
-                    lag_ns = time.time_ns() - stamped_at
-                    if 0 < lag_ns <= MAX_STAMP_AGE_NS:
-                        arrival -= lag_ns / 1_000_000_000
-                if received_at - arrival > LIVE_MAX_QUEUE_AGE_S:
-                    self.dropped += size // 2
-                    return
-                if self.next_live_at is not None:
-                    arrival = max(arrival, self.next_live_at)
-        elif self.live:
+        now = time.monotonic()
+        if pcm == EOF_MARKER:
             self.next_live_at = None
+            self._enqueue(None, now)
+            return
+        self.received += size // 2
+        arrival = now
+        if self.live:
+            arrival = self._arrival(msg, now)
+            if now - arrival > LIVE_MAX_QUEUE_AGE_S:
+                self.dropped += size // 2
+                return
+            if self.next_live_at is not None:
+                arrival = max(arrival, self.next_live_at)
         block_bytes = LIVE_BLOCK_BYTES if self.live else BLOCK_BYTES
         for offset in range(0, size, block_bytes):
-            block = None if marker else pcm[offset:offset + block_bytes]
-            if self.live and block is not None:
-                # Give co-arriving frames successive playout times in their wire order.
-                # Bound lookahead so an overproducing sender cannot extend the delay.
-                if arrival - received_at >= LIVE_MAX_BURST_S:
-                    self.dropped += (size - offset) // 2
-                    break
-                self.next_live_at = arrival + len(block) / INPUT_BYTES_PER_SECOND
-            try:
-                self.blocks.put_nowait((block, arrival))
-            except queue.Full:
-                if not self.live:
-                    if not marker:
-                        self.dropped += (size - offset) // 2
-                    break
-                # Drop older microphone audio to recover at the live edge.
+            block = pcm[offset:offset + block_bytes]
+            # Keep the order of co-arriving frames, with at most one burst of lookahead.
+            if (self.live and arrival - now >= LIVE_MAX_BURST_S) or not self._enqueue(block, arrival):
+                self.dropped += (size - offset) // 2
+                break
+            if self.live:
+                arrival += len(block) / INPUT_BYTES_PER_SECOND
+                self.next_live_at = arrival
+
+    def _connect(self):
+        self.output = self.open_output()
+        self.playback_buffer_ms = getattr(self.output, "target_buffer_ms", None)
+
+    def _disconnect(self, *, finish=False):
+        if self.output is None:
+            return
+        if finish and not self.live and not self.stopping.wait(max(0.0, self.next_send - time.monotonic())):
+            drain = getattr(self.output, "drain", None)
+            if drain:
                 try:
-                    previous, _ = self.blocks.get_nowait()
-                except queue.Empty:
-                    previous = None
-                if previous is not None:
-                    self.dropped += len(previous) // 2
-                self.blocks.put_nowait((block, arrival))
-            if self.live and block is not None:
-                arrival = self.next_live_at
-
-    def run(self, output=None):
-        next_send = retry_after = 0.0
-        resample = Resample()
-
-        def close_output():
-            nonlocal output, next_send, resample
-            try:
-                if output is not None:
-                    output.close()
-            except OSError as exc:
-                self.error = f"播放输出关闭失败：{exc}"
-            finally:
-                output = None
-                self.output_open = False
-                next_send = 0.0
-                resample = Resample()
-
+                    drain()
+                except OSError as exc:
+                    self.error = f"播放结束前未能清空声卡缓冲：{exc}"
         try:
-            idle = time.monotonic()
+            self.output.close()
+        except OSError as exc:
+            self.error = f"播放输出关闭失败：{exc}"
+        finally:
+            self.output = None
+            self.next_send = 0.0
+            self.resample = Resample()
+
+    def _write(self, block, arrival, now):
+        if self.output is None:
+            self._connect()
+        queue_wait = time.monotonic() - arrival
+        if self.live and queue_wait > LIVE_MAX_QUEUE_AGE_S:
+            self.dropped += len(block) // 2
+            return
+        pcm = self.resample.convert(block)
+        started = time.monotonic()
+        try:
+            accepted = self.output.sendall(pcm)
+        except TimeoutError:
+            self.output_write_timeouts += 1
+            raise
+        finally:
+            self.max_output_write_ms = max(self.max_output_write_ms, 1000 * (time.monotonic() - started))
+        self.error = ""
+        self.max_queue_wait_ms = max(self.max_queue_wait_ms, 1000 * queue_wait)
+        # TCP sends all bytes or raises. Pulse may accept a partial block.
+        accepted = len(pcm) if accepted is None else accepted
+        if accepted < len(pcm):
+            self.output_write_timeouts += 1
+            self.dropped += (len(pcm) - accepted) // 6
+        self.sent += accepted // 2
+        if not self.live:
+            base = self.next_send if now - self.next_send < 0.05 else now
+            self.next_send = max(base + len(block) / INPUT_BYTES_PER_SECOND, time.monotonic())
+
+    def run(self):
+        retry_after = 0.0
+        idle = time.monotonic()
+        try:
             while not self.stopping.is_set():
                 try:
                     block, arrival = self.blocks.get(timeout=0.1)
                 except queue.Empty:
-                    if self.live or output is None or time.monotonic() - idle < 0.8:
-                        continue
-                    block = None  # sources without an EOF marker finish after silence on the topic
-                if block is None:
-                    if output is not None:
-                        stopping = self.stopping.wait(max(0.0, next_send - time.monotonic()))
-                        if not self.live and not stopping:
-                            drain = getattr(output, "drain", None)
-                            if drain is not None:
-                                try:
-                                    drain()
-                                except OSError as exc:
-                                    self.error = f"播放结束前未能清空声卡缓冲：{exc}"
-                        close_output()
+                    # Sources without an EOF marker finish after silence on the topic.
+                    if not self.live and time.monotonic() - idle >= 0.8:
+                        self._disconnect(finish=True)
                     continue
-                if not self.live and self.stopping.wait(max(0.0, next_send - time.monotonic())):
+                if block is None:
+                    self._disconnect(finish=True)
+                    continue
+                if not self.live and self.stopping.wait(max(0.0, self.next_send - time.monotonic())):
                     break
                 now = time.monotonic()
                 if now < retry_after or (self.live and now - arrival > LIVE_MAX_QUEUE_AGE_S):
@@ -184,59 +215,29 @@ class Stream:
                     continue
                 idle = now
                 try:
-                    if output is None:
-                        output = self.open_output()
-                        self.playback_buffer_ms = getattr(output, "target_buffer_ms", None)
-                        self.output_open = True
-                    queue_wait = time.monotonic() - arrival
-                    if self.live and queue_wait > LIVE_MAX_QUEUE_AGE_S:
-                        self.dropped += len(block) // 2
-                        continue
-                    pcm = resample.convert(block)
-                    write_started = time.monotonic()
-                    try:
-                        accepted = output.sendall(pcm)
-                    except TimeoutError:
-                        self.output_write_timeouts += 1
-                        raise
-                    finally:
-                        write_ms = 1000 * (time.monotonic() - write_started)
-                        self.max_output_write_ms = max(self.max_output_write_ms, write_ms)
+                    self._write(block, arrival, now)
                 except OSError as exc:
                     self.error = f"播放输出连接或写入失败：{exc}"
                     self.dropped += len(block) // 2
-                    close_output()
+                    self._disconnect()
                     retry_after = time.monotonic() + 1.0
-                    continue
-                self.error = ""
-                self.max_queue_wait_ms = max(self.max_queue_wait_ms, 1000 * queue_wait)
-                accepted = len(pcm) if accepted is None else accepted
-                if accepted < len(pcm):
-                    self.output_write_timeouts += 1
-                    self.dropped += (len(pcm) - accepted) // 6
-                self.sent += accepted // 2
-                if not self.live:
-                    # File/TTS input can arrive in bursts; the browser already paces live PCM.
-                    deadline = (next_send if now - next_send < 0.05 else now) + len(block) / INPUT_BYTES_PER_SECOND
-                    next_send = max(deadline, time.monotonic())
         except Exception as exc:
             self.error = f"播放线程停止：{exc}"
             logging.exception("PCM output stopped")
         finally:
-            close_output()
+            self._disconnect()
 
 
 class SpeakerCard:
     PREFIX = "speaker"
 
-    def __init__(self, ros, robot_domain, config):
+    def __init__(self, ros, link, config):
         self.ros = ros
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
         self.pulse_sink = os.environ.get("Q1_PULSE_PLAYBACK_SINK", "")
-        profile = os.environ.get("Q1_FASTDDS_PROFILE", "")
-        self.volume = RobotVolume(robot_domain, profile, self.timeout, pulse_sink=self.pulse_sink)
+        self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink)
         self.lock = Lock()
         self.node = self.stream = self.topic = None
 
@@ -344,7 +345,7 @@ class SpeakerCard:
             "max_output_write_ms": round(stream.max_output_write_ms, 1) if stream else 0,
             "output_write_timeouts": stream.output_write_timeouts if stream else 0,
             "playback_buffer_ms": stream.playback_buffer_ms if stream else None,
-            "output_open": stream.output_open if stream else False,
+            "output_open": stream is not None and stream.output is not None,
             "error": stream.error if stream else "",
         }
 

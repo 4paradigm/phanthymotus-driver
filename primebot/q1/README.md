@@ -1,5 +1,8 @@
 # PrimeBot Q1 Explorer Bundle
 
+Running the joints and expression cards from a separate Jetson, beside a stock Core, is
+documented in [JETSON.md](JETSON.md).
+
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
 publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
@@ -19,6 +22,54 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 `info` returns the card state, output topic and latest reading. `stop` and `start` pause and
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
+
+## Chest light
+
+In Core, add **Actuator → light** to control the Q1's chest strip. The card
+uses the same wired SDK link as the other Q1 controls to call
+`/aimdk_5Fmsgs/srv/LedStripCommand`.
+
+| Action | Parameters | Effect |
+| --- | --- | --- |
+| `steady` | `r`, `g`, `b` (integers 0–255) | Hold a single colour. |
+| `breathe` | RGB and `period_ms` (1–65535) | Fade from brightest to off over the chosen interval. |
+| `blink` | RGB and `period_ms` (1–65535) | Hold each of the on and off phases for the chosen interval. |
+| `effect` | `effect` | Choose one of nine built-in effects, including `rainbow` and `twinkle`. |
+| `off` | None | Turn off the strip. Refused while a warning is active, like any other write. |
+
+`start` and `stop` manage the card without writing to the strip. `info` shows
+service availability, the warning interlock below and the last request. A
+successful SDK reply gives `accepted=true`. The physical colour and effect remain
+unknown because the service provides no readback. A write whose reply is lost has
+an unknown outcome and the Driver does not repeat it.
+
+### The warning interlock, and what it does not cover
+
+The firmware uses this same strip to show its own state: a fault, the two
+low-battery levels and the power-off fade are all strip modes
+([Q1 SDK interface reference, §2.3.4.1](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)).
+An application write paints over whatever one of those is being displayed, which
+is how a warning stops reaching the person standing next to the robot.
+
+So every write, **including `off`**, is refused with `code: WARNING_ACTIVE` while
+the BMS reports a fault bit, a power-off trigger, or a charge at or below
+`light.low_battery_percent` in `config.yaml` (default 25, the level at which the
+firmware starts its own indication; set 15 to respect only the second stage).
+The bits come from the same `/aima/hal/bms/state` feed the `battery` card reads,
+off the shared vendor link. Charging, discharging, "full", the battery key and
+the firmware-version bits are state rather than warnings and do not block a
+write. `info.interlock` lists the active reasons and the threshold in force.
+
+Two limits to know. A sample older than 5 s, or none yet, reports
+`interlock.battery_sample_known: false` and does **not** block — the card says it
+cannot tell rather than silently treating silence as safe. And **an emergency
+stop is not interlocked**: the vendor's `McCommonState` carries `is_fallen` and
+`is_lifted` but no e-stop field, and it is not surfaced on the driver side, so
+nothing here can see one. Avoid light commands during an emergency stop.
+
+A light write is also refused with a `busy` state while a motion RPC is in
+flight, because the link process answers one request at a time; the reverse does
+not hold, so a light awaiting its receipt never delays a stop.
 
 ## Walking state and odometry
 
@@ -76,7 +127,7 @@ The canvas exposes two locomotion actuators. Both use the Q1 base and return an 
 
 | Card | Action | Input and result |
 |---|---|---|
-| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and `duration` (0.1–5 s). After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
+| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and nominal `duration` (0.1–5 s). The [timing calibration](移动控制验证事项.md#定时移动标定) adjusts the publish time for straight travel at ±0.20 m/s and in-place turns at ±45°/s. After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
 | `loco_relative_move` | `move_distance` | `x_m` forward, `y_m` left, relative to the starting pose. Negative values move backward or right. Both axes can be set for diagonal travel while holding the starting heading. Straight forward travel (`x_m > 0`, `y_m = 0`) supports 0.30–1.00 m. Other translation targets support 0.10–1.00 m. |
 | `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
 
@@ -97,7 +148,7 @@ After a successful stop, the originating card reports `cancelled` to Core using 
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
 host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
-profile for battery, walking state, and commands from the preset and locomotion cards. The
+profile for battery, walking state, and commands from the light, preset and locomotion cards. The
 driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
 DDS profiles are process-wide, which is why the two never share a process. If the link
 process dies it is restarted after 5 s, and no request is ever replayed.
@@ -171,13 +222,13 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 - `info` reports the input topic, sample counts, dropped samples and playback
   errors. With Pulse it also reports the negotiated buffer duration.
 
-For live input on `/remote_control/mic`, the driver uses DDS depth 2, queues up
+For live input on `/remote_control/mic`, the driver uses DDS depth 8, queues up
 to one legacy browser burst (eight 32 ms blocks). Frames in a burst keep their playback order, and frames more than 80 ms late for their scheduled time are dropped. With Pulse it
 opens the stream before subscribing and writes as space becomes available. File
 and TTS streams retain paced playback.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
-and uses the SDK volume services. On an external Jetson Orin connected via the wired
+and calls the SDK volume services through the shared vendor link. On an external Jetson Orin connected via the wired
 Ethernet link (`Q1_ROBOT_IP`), the driver automatically targets `<Q1_ROBOT_IP>:6001`
 over that wired interface; set `Q1_SPEAKER_HOST` in the Compose environment or
 `speaker.host` in `config.yaml` to override the playback address explicitly.
@@ -193,10 +244,25 @@ service. The container needs permission to connect to that socket.
 Board-local playback uses `libpulse0` and volume control uses `pactl` from
 `pulseaudio-utils`.
 
+## Photos and video with `vision_capture`
+
+Add **PrimeBot Q1 Explorer Bundle → vision_capture**. `capture_photo` grabs one frame
+from the head camera's RTSP stream and returns the saved JPEG. `record_video` records
+1–60 s (default 5 s) of MP4 and reports the file through ACP when it is finished;
+`stop` cancels it and keeps no partial file. Files go to
+`/opt/phanthy-motus/data/vision_capture/{photos,videos}` on the host, and each result
+carries the `channel_reply_path` Agent Core uses to send it.
+
+The stream defaults to the Q1 board's local
+`rtsp://127.0.0.1:2554/live_head_monocular_centra`; when the driver runs on an Orin, set
+`Q1_VISION_RTSP_URL` to the Q1's wired RTSP address. Recordings include a mono AAC
+track from the onboard microphone when `Q1_MIC_PULSE_SERVER` is set (`include_audio`,
+default true) and are video-only otherwise.
+
 ## Tests
 
-The unit tests for the posture state machine, microphone capture and speaker buffering
-need no ROS and run anywhere, from the repository root:
+The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
+anywhere, from the repository root:
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
@@ -214,3 +280,37 @@ docker run --rm --network none --platform linux/arm64 \
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
     /usr/bin/python3 -B -m unittest /work/primebot/q1/tests/test_speaker.py'
 ```
+
+## joints card
+
+Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.
+
+- `joints` publishes `sensor/skeleton` at 20 Hz on `/primebot_q1/state/joints`. Joints are matched by name; `idx` is the position in the full kinematic joint list (fixed joints included, e.g. `right_shoulder_pitch_joint` = 19).
+- Each frame carries `q` (rad), `dq`, `tau`, coil/motor temperature, source stamp, `source_age_s`, transport and `waiting/live/stale/error`. A frame is `live` only when the received sample and the vendor header stamp are both fresh (stamp ≤ 1.5 s old); zero/invalid stamps and republished old frames are rejected with joints withheld.
+- Body attitude: the card reads the raw IMU itself and attaches a normalized wxyz quaternion, so no extra IMU card or canvas wiring is needed.
+
+### ROS 2 source
+
+The joints card uses ROS 2 only. It subscribes to `JointStateArray` and `Imu` on the configured vendor topics. On an external Jetson Orin, Q1 must expose these topics through its supported network interface or a read-only bridge; this driver does not read Q1 shared memory. `Q1_JOINT_TOPIC` and `Q1_IMU_TOPIC` override the topics. The SDK profile is selected by `Q1_ROBOT_IP` and restricted to the direct wired interface; a wireless or gateway route is rejected.
+
+### Runtime and build
+
+The container needs host networking, the canonical read-only Core DDS profile, and the operator-provided read-only model directory `/opt/phanthy-motus/models/q1`. The Dockerfile uses the repository's standard ROS base, builds the official `aimdk_msgs` workspace plus the motion messages, and keeps the operator's URDF and meshes outside the image.
+
+### Verification
+
+Offline tests cover joints, ROS 2 reader startup/profile selection, deployment, Jetson/skeleton and expression contracts. The pre-existing battery suite requires ROS/vendor messages. An earlier integrated image on the Orin reported `state=live`, 22 joints, `transport=ros2`, and live IMU; that predates the current locomotion merge and ROS 2-only refactor, so it is not acceptance evidence for this revision.
+
+Not verified yet: elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).
+
+## Integrated expression card
+
+This branch integrates the joints work from #687 and expression work from #688 for joint acceptance. The default entry keeps the upstream battery, preset-posture, microphone and locomotion plugins, then adds joints (with its model resource) and expression. Upstream implementations are retained. The model resource is a supporting dependency for rendering joints, not a separate acceptance claim; no URDF or mesh is bundled.
+
+`expression` uses a spawned, long-lived `aimdk_msgs/srv/PlayEmotion` client. Emotion names in the tool schema are English (`calm`, `happy`, `cute`, ...); only these names are accepted. `reset` requests calm. A synchronous `accepted` response only confirms service admission. No animation-finished event or `x-completion` is advertised. Override `Q1_EXPRESSION_SERVICE` only when a compatible vendor gateway is available.
+
+The Dockerfile reuses the same generated vendor message workspace for all cards and keeps the upstream motion message additions. SDK workers select a direct-wired DDS profile from `Q1_ROBOT_IP`; the Core process keeps the fixed loopback DDS profile. The model bind mount is read-only.
+
+Building this branch does not update any running robot container.
+
+The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
