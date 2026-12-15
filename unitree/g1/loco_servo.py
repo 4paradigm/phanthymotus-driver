@@ -232,7 +232,10 @@ class G1LocoServoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "stop", "pause", "resume", "info", "config"],
+                        # `config` is handled by dispatch() but deliberately not
+                        # declared: the canvas drives it from configSchema, and
+                        # declaring it is what would hand the model the switch.
+                        "enum": ["start", "stop", "pause", "resume", "info"],
                     },
                     "input_topic": {
                         "type": "string",
@@ -252,22 +255,22 @@ class G1LocoServoPlugin:
                     },
                 },
                 "required": ["action"],
+                # **Only `pause`/`resume` are declared here, and that is the
+                # point.** agent-core expands each entry into its own
+                # LLM-callable function (`mcp_client._to_openai_schema`), so an
+                # entry carrying `dry_run` would let the model turn its own dry
+                # run off — this card's whole safety story is that disabling dry
+                # run is an operator's act. `start` is left out for the same
+                # reason R1's card leaves it out: it needs an `input_topic` the
+                # model does not have, and `api/config.py::_start_and_resolve`
+                # supplies that from the canvas wiring rather than from this
+                # schema, so the canvas is unaffected. A model that could stop
+                # this card could not start it again. `pause` stays reachable
+                # because it only ever brakes — it is what the `x-hooks` below
+                # fire on an interrupt.
                 "x-action-params": {
-                    "start": {
-                        "params": ["input_topic", "dry_run", "rotate_only", "require_standing"],
-                        "description": "订阅 control/velocity 指令流并启动底盘速度伺服",
-                    },
-                    "stop": {
-                        "params": [],
-                        "description": "停稳底盘并取消订阅，退回空闲态",
-                    },
-                    "info": {"params": [], "description": "查看当前状态、已执行计数、实时 FSM 姿态与安全开关"},
                     "pause": {"params": [], "description": "立即停稳底盘并暂停消费指令流"},
                     "resume": {"params": [], "description": "恢复消费指令流"},
-                    "config": {
-                        "params": ["dry_run", "rotate_only", "require_standing"],
-                        "description": "更新安全开关（dry_run / rotate_only / require_standing）",
-                    },
                 },
                 "x-hooks": {
                     "on_interrupt_motion": {"action": "pause"},

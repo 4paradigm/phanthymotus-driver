@@ -334,6 +334,12 @@ def fit_floor_plane(depth_mm, intrinsics: Intrinsics,
                     ransac_iters: int = 300) -> dict | None:
     """Estimate camera height (z_m) and downward pitch/roll from a flat floor depth frame.
 
+    **Calibration-time helper — nothing in the running driver calls this.** It
+    is what produced the `body_mount` numbers in `config.yaml` (z=1.285 m,
+    pitch=+8.0 deg, roll=-1.0 deg) from a corridor depth frame, and it is kept
+    beside them so the next recalibration measures the same way rather than
+    inventing a second method. The driver only ever publishes the result.
+
     Uses RANSAC (constrained to roughly horizontal floor normals with `normal[1] >= 0.70`)
     followed by least-squares refinement on all inliers, so corridor walls and furniture in
     the lower band cannot bias the fit.

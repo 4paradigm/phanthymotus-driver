@@ -149,6 +149,9 @@ class G1DeviceBundle:
                 servo_client, loco_state.node.get_fsm,
                 can_start=loco_plugin.is_base_available)
             loco_plugin.set_loco_servo(servo_plugin)
+            # Kept on the bundle, not in a local: the point card is registered in
+            # a separate block that tests exec on its own.
+            self._loco_servo_plugin = servo_plugin
             self._plugins.append(servo_plugin)
             print("[bundle] G1LocoServoPlugin loaded (bounded SetVelocity, chassis-arbitrated)")
 
@@ -190,6 +193,13 @@ class G1DeviceBundle:
                 plugins_cfg.get("loco_relative_move", {}),
                 PointBackend(relative_client, feedback, close_relative_feedback), _loco_acp_notify,
                 can_start=relative_base_available, admission=relative_locomotion_admission)
+            # `relative_base_available` reports SmartMotion / explicit-loco
+            # ownership only; it cannot see loco_servo. Wire the two directly so
+            # a point move pauses a running velocity stream, the same way
+            # LocoPlugin does for `loco`'s own moves.
+            servo_card = getattr(self, "_loco_servo_plugin", None)
+            if servo_card is not None:
+                self._point_card.set_loco_servo(servo_card)
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 

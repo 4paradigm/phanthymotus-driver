@@ -488,13 +488,29 @@ class TestG1LocoServo(unittest.TestCase):
         schema = tool["inputSchema"]
         actions = schema["properties"]["action"]["enum"]
         x_params = schema["x-action-params"]
-        # Every declared action must have an x-action-params entry whose params exist in properties.
-        self.assertEqual(set(actions), set(x_params.keys()))
-        self.assertIn("input_topic", x_params["start"]["params"])
-        self.assertEqual(x_params["stop"]["params"], [])
+        # **The model gets `pause`/`resume` and nothing else.** This assertion
+        # replaced an earlier `set(actions) == set(x_params)` one, which read as
+        # a schema-completeness invariant but in practice required every action
+        # to be exposed: agent-core turns each entry into its own LLM-callable
+        # function, so entries for `start`/`config` handed the model the
+        # `dry_run` switch and let it take this card live by itself. The
+        # invariant that actually matters is the other direction — every entry
+        # names a declared action, and no entry carries a safety switch.
+        self.assertEqual(set(x_params), {"pause", "resume"})
+        self.assertTrue(set(x_params) <= set(actions))
+        self.assertNotIn("config", actions)
         for act, spec in x_params.items():
+            self.assertEqual(spec["params"], [], msg=f"{act} must take no parameters")
             for param in spec["params"]:
                 self.assertIn(param, schema["properties"], msg=f"{act} references unknown param {param}")
+        for switch in ("dry_run", "rotate_only", "require_standing"):
+            self.assertIn(switch, schema["properties"], msg=f"{switch} stays callable from the canvas")
+            for act, spec in x_params.items():
+                self.assertNotIn(switch, spec["params"],
+                                 msg=f"{act} would let the model flip {switch}")
+        # `start` still takes `input_topic` on the dispatch side — api/config.py
+        # supplies it from the canvas wiring, not from x-action-params.
+        self.assertIn("input_topic", schema["properties"])
 
         # Lifecycle: start -> stop must return state="ready", then tear down node,
         # brake hardware, and return state="idle".
