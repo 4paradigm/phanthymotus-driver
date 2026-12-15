@@ -1,0 +1,158 @@
+"""Read-only Battery Card on the existing M20 ROS nodes."""
+
+import json
+import threading
+import time
+
+from common.vendor_runtime import action_schema, tool
+from deep_robotics.lynx_m20.battery import BatteryMonitor
+
+_TOPIC_SLOT_FIELDS = (
+    "state", "soc_percent", "voltage_v", "current_a",
+    "remaining_capacity_ah", "nominal_capacity_ah",
+)
+
+
+class M20BatteryPlugin:
+    def __init__(self, nodes, config, namespace, *, monotonic=time.monotonic, wall_time=time.time):
+        self._robot = nodes.robot
+        self._core = nodes.core
+        self._bridged = nodes.core_bridge is not None
+        self._input_topic = config.get("topics", {}).get("battery", "/BATTERY_DATA")
+        self._output_topic = f"/{namespace}/state/battery"
+        self._monitor = BatteryMonitor(config.get("battery", {}), self._input_topic)
+        self._monotonic = monotonic
+        self._wall_time = wall_time
+        self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._subscription = self._timer = self._publisher = None
+        self._state = "idle"
+        self._last_published = None
+        self._published_count = 0
+        self._last_publish_error = None
+
+    def _topic_out(self):
+        return [{"topic": self._output_topic, "format": "data/json"}]
+
+    def get_tool(self):
+        return tool("battery", "sensor", "山猫 M20 双电池槽位的只读 BMS 电量、电压、电流和容量",
+                    action_schema({
+                        "info": ([], "Read Battery stream and source status"),
+                        "start": ([], "Start Battery telemetry publication"),
+                        "stop": ([], "Stop Battery telemetry publication"),
+                        "query": ([], "Read current Battery data"),
+                    }, {}), topic_out=self._topic_out())
+
+    def prepare_publisher(self):
+        from std_msgs.msg import String
+
+        options = {"drainable": True} if self._bridged else {}
+        self._publisher = self._core.create_publisher(String, self._output_topic, 10, **options)
+
+    def start(self):
+        """Keep source reception available for queries even while the stream is idle."""
+        from drdds.msg import BatteryData
+        from rclpy.clock import Clock, ClockType
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+        with self._lifecycle_lock, self._lock:
+            if self._subscription is not None or self._state == "closed":
+                return
+            input_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
+                                   durability=DurabilityPolicy.VOLATILE)
+            self._subscription = self._robot.create_subscription(
+                BatteryData, self._input_topic, self._receive, input_qos)
+            try:
+                self._timer = self._robot.create_timer(
+                    0.25, self._publish_if_changed, clock=Clock(clock_type=ClockType.STEADY_TIME))
+            except Exception:
+                self._robot.destroy_subscription(self._subscription)
+                self._subscription = None
+                raise
+
+    def stop(self):
+        """During bundle shutdown, release endpoints owned by Battery."""
+        with self._lifecycle_lock, self._lock:
+            self._state = "closed"
+            if self._timer is not None:
+                self._robot.destroy_timer(self._timer)
+                self._timer = None
+            if self._subscription is not None:
+                self._robot.destroy_subscription(self._subscription)
+                self._subscription = None
+            if self._publisher is not None and not self._bridged:
+                self._core.destroy_publisher(self._publisher)
+            self._publisher = None
+
+    def _receive(self, msg):
+        with self._lock:
+            if self._state != "closed":
+                self._monitor.observe(msg, self._monotonic(), self._wall_time())
+
+    def _publish_if_changed(self):
+        from std_msgs.msg import String
+
+        with self._lock:
+            if self._state != "running":
+                return
+            now = self._monotonic()
+            key = self._monitor.sample_count, self._monitor.status(now)["state"]
+            if key == self._last_published:
+                return
+            snapshot = self._monitor.snapshot(now)
+            for slot in snapshot["slots"]:
+                prefix = f"battery_{slot['slot']}_"
+                snapshot.update({prefix + field: slot[field] for field in _TOPIC_SLOT_FIELDS})
+            output = String()
+            output.data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            try:
+                self._publisher.publish(output)
+            except Exception as exc:
+                self._last_publish_error = type(exc).__name__
+                return
+            self._last_published = key
+            self._published_count += 1
+            self._last_publish_error = None
+
+    def dispatch(self, action, args):
+        if action in ("battery", "query"):
+            with self._lock:
+                return self._monitor.snapshot(self._monotonic())
+        if action == "info":
+            with self._lock:
+                status = self._monitor.status(self._monotonic())
+                status["data_state"] = status.pop("state")
+                return {"state": "ready" if self._state == "idle" else self._state,
+                        **status, "topic_out": self._topic_out(), "dds_input_topic": self._input_topic,
+                        "received_samples": self._monitor.sample_count,
+                        "published_messages": self._published_count,
+                        "last_publish_error": self._last_publish_error}
+        if action == "start":
+            with self._lifecycle_lock, self._lock:
+                if self._state == "idle":
+                    self._state = "running"
+                    self._last_published = (self._monitor.sample_count,
+                                            self._monitor.status(self._monotonic())["state"])
+                return {"state": self._state, "topic_out": self._topic_out()}
+        if action == "stop":
+            with self._lifecycle_lock:
+                return self._stop_publishing()
+        return None
+
+    def _stop_publishing(self):
+        with self._lock:
+            if self._state not in ("running", "stop_unconfirmed"):
+                return {"state": self._state}
+            self._state = "stopping"
+        # The timer already stopped producing. The worker confirms that any
+        # accepted samples on this lane have passed the Core DDS publisher.
+        try:
+            if self._bridged:
+                self._publisher.fence()
+        except (RuntimeError, TimeoutError) as exc:
+            with self._lock:
+                self._state = "stop_unconfirmed"
+            return {"state": "stop_unconfirmed", "error": str(exc)}
+        with self._lock:
+            self._state = "idle"
+        return {"state": "idle"}

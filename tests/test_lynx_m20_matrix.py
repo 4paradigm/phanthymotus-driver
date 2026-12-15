@@ -13,12 +13,57 @@ def fixture(**changes):
     return (part(b"application/json",json.dumps({"JpegPictureWithAppendData":m}).encode())+
             part(b"image/jpeg",b"\xff\xd8\xff\xd9")+part(b"application/octet-stream",struct.pack("<4f",10,20,30,40))+b"--b--\r\n")
 class MatrixTests(unittest.TestCase):
+    def test_full_sensor_matrix_point_region_and_published_payload(self):
+        from array import array
+        import base64
+        values=array("f",[25.0])*(640*512)
+        if sys.byteorder!="little":
+            values.byteswap()
+        binary=values.tobytes()
+        metadata={"channelID":2,"jpegPicWidth":640,"jpegPicHeight":512,"jpegPicLen":0,
+                  "p2pDataLen":len(binary),"temperatureDataLength":4,"isFreezedata":False,"visiblePicLen":0}
+        raw=(b"--full\r\nContent-Type: application/json\r\n\r\n"+
+             json.dumps({"JpegPictureWithAppendData":metadata}).encode()+
+             b"\r\n--full\r\nContent-Type: application/octet-stream\r\n\r\n"+binary+b"\r\n--full--\r\n")
+        client=Mock()
+        client.request_response.return_value=("multipart/mixed; boundary=full",raw)
+        card=Thermometry(None,"test",{"enabled":True,"channel_id":2,"matrix_float32_c_verified":True},client)
+        result=card.dispatch("region",{"x":0,"y":0,"width":640,"height":512})
+        self.assertEqual(327680,result["valid_pixels"])
+        self.assertEqual(25.,result["mean_c"])
+        self.assertEqual(25.,card.dispatch("point",{"x":639,"y":511})["mean_c"])
+        card.pub=Mock()
+        with patch.dict(sys.modules,{"std_msgs.msg":type("Msg",(),{"String":type("String",(),{})})}):
+            self.assertEqual("ready",card.dispatch("matrix",{})["state"])
+        payload=json.loads(card.pub.publish.call_args.args[0].data)
+        self.assertEqual(binary,base64.b64decode(payload["data"]))
+        self.assertEqual("float32-le-base64",payload["encoding"])
+        self.assertEqual("C",payload["unit"])
+
+    def test_invalid_regions_do_not_acquire_device(self):
+        client=Mock()
+        card=Thermometry(None,"test",{"enabled":True,"channel_id":2,"matrix_float32_c_verified":True},client)
+        for args in ({"x":True,"y":0},{"x":640,"y":0},{"x":-1,"y":0}):
+            self.assertEqual("error",card.dispatch("point",args)["state"])
+        client.request_response.assert_not_called()
+
+    def test_dimensions_must_match_verified_sensor_and_nonfinite_is_not_zero(self):
+        client=Mock()
+        client.request_response.return_value=("multipart/mixed; boundary=b",fixture())
+        card=Thermometry(None,"test",{"enabled":True,"channel_id":2,"matrix_float32_c_verified":True},client)
+        self.assertEqual("error",card.dispatch("point",{"x":0,"y":0})["state"])
+        matrix={"width":2,"height":2,"binary":struct.pack("<4f",float("nan"),float("inf"),-2,4)}
+        self.assertEqual(2,measure(matrix,0,0,2,2)["valid_pixels"])
+        self.assertEqual(1,measure(matrix,0,0,2,2)["mean_c"])
+        self.assertIsNone(measure(matrix,0,0,2,1)["mean_c"])
+
     def test_matrix_publisher_prepared_before_bridge_start(self):
         std=ModuleType("std_msgs")
         msg=ModuleType("std_msgs.msg")
         msg.String=type("String",(),{})
         std.msg=msg
         nodes=Mock()
+        nodes.core_bridge=None
         card=Thermometry(nodes,"test",{"enabled":True})
         with patch.dict(sys.modules,{"std_msgs":std,"std_msgs.msg":msg}):
             card.prepare_core()
@@ -47,6 +92,7 @@ class MatrixTests(unittest.TestCase):
         c.request_response.assert_not_called()
     def test_read_only_point(self):
         c=Mock();c.request_response.return_value=("multipart/mixed; boundary=b",fixture())
-        p=Thermometry(None,"test",{"enabled":True,"channel_id":2,"matrix_float32_c_verified":True},c)
+        p=Thermometry(None,"test",{"enabled":True,"channel_id":2,"matrix_float32_c_verified":True,
+                                "matrix_width":2,"matrix_height":2},c)
         self.assertEqual(20,p.dispatch("point",{"x":1,"y":0})["mean_c"])
         self.assertEqual("GET",c.request_response.call_args.kwargs.get("method","GET"))

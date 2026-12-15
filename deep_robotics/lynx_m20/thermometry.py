@@ -3,13 +3,13 @@ import base64
 import json
 import math
 import struct
-import threading
 import time
 from email import policy
 from email.parser import BytesParser
 
 from common.vendor_runtime import action_schema, tool
 from hikvision_client import Client, positive_id
+from optional_query import QueryCard
 
 MAX_RESPONSE=16*1024*1024
 MAX_PIXELS=1024*1024
@@ -100,64 +100,118 @@ def measure(matrix,x,y,width,height):
             "valid_pixels":len(values),"total_pixels":width*height}
 
 
-class Thermometry:
+class Thermometry(QueryCard):
     def __init__(self,nodes,namespace,cfg,client=None):
-        self.nodes,self.cfg,self.client=nodes,cfg,client or Client(cfg)
-        self.topic=f"/{namespace}/lynx_m20/thermometry/matrix"
+        self.nodes,self.client=nodes,client or Client(cfg)
         self.pub=None
-        self.lock=threading.Lock()
+        super().__init__("thermometry","Verified Celsius radiometry",cfg,self._rules,
+                         namespace=namespace,publish=self._publish_sample,stream_query=self._stream_matrix)
+        self.topic=f"/{namespace}/lynx_m20/thermometry/matrix"
+        self._stream_lock=self._query_lock
 
     def get_tool(self):
-        schema=action_schema({"query":([], "Read existing rules"),"matrix":([], "Read and publish one radiometric matrix"),
+        schema=action_schema({"info":([], "Read configuration without device I/O"),
+                              "start":([], "Start radiometric matrix sampling"),"stop":([], "Stop sampling"),
+                              "query":([], "Read existing rules"),"matrix":([], "Read and publish one radiometric matrix"),
                               "point":(["x","y"],"Read pixel temperature"),"region":(["x","y","width","height"],"Read region temperature statistics")},
                              {k:{"type":"integer","minimum":0 if k in ("x","y") else 1} for k in ("x","y","width","height")})
         return tool("thermometry","sensor","Read-only thermal measurements in verified Celsius units",schema,
                     topic_out=[{"topic":self.topic,"format":"data/json"}])
 
-    def start(self):pass
-    def stop(self):return {"state":"idle"}
+    def info(self):
+        with self.lock:
+            running=self._running()
+            if not running and getattr(self,"_needs_drain",False):
+                return super().info()
+            sample=self._latest if running else None
+            summary={k:v for k,v in (sample or {}).items() if k!="data"}
+            return {**summary,"state":"running" if running else "idle","running":running,
+                    "available":summary.get("available",False),
+                    "data_status":summary.get("data_status","unavailable"),
+                    "topic_out":self.get_tool()["topic_out"]}
 
     def prepare_core(self):
         # CoreBridge publisher lanes must be registered before its process starts.
         from std_msgs.msg import String
         if self.pub is None:
-            self.pub=self.nodes.core.create_publisher(String,self.topic,1)
+            bridged=getattr(self.nodes,"core_bridge",None) is not None
+            self.pub=self.nodes.core.create_publisher(String,self.topic,1,**({"drainable":True} if bridged else {}))
+            if bridged:
+                self._fence=self.pub.fence
 
     def _matrix(self):
         if self.cfg.get("matrix_float32_c_verified") is not True:
             raise ValueError("matrix layout/unit not verified")
         ch=positive_id(self.cfg.get("channel_id"))
-        content,raw=self.client.request_response(f"/ISAPI/Thermal/channels/{ch}/thermometry/jpegPicWithAppendData?format=json",max_bytes=MAX_RESPONSE)
-        return decode_matrix(content,raw,ch)
+        content,raw=self.client.request_response(f"/ISAPI/Thermal/channels/{ch}/thermometry/jpegPicWithAppendData?format=json",
+                                               max_bytes=MAX_RESPONSE,timeout=self.cfg.get("request_timeout_s",2))
+        matrix=decode_matrix(content,raw,ch)
+        expected=(self.cfg.get("matrix_width",640),self.cfg.get("matrix_height",512))
+        if any(type(v) is not int for v in expected) or (matrix["width"],matrix["height"])!=expected:
+            raise ValueError("radiometric dimensions differ from verified sensor")
+        return matrix
 
-    def _publish(self,m):
+    def _publish_sample(self,sample):
         if self.pub is None:
             self.prepare_core()
         from std_msgs.msg import String
-        sample={"schema":"lynx.thermal_matrix/1","width":m["width"],"height":m["height"],
-                "encoding":"float32-le-base64","unit":"C","invalid_pixels":"nonfinite",
-                "received_at_ms":m["received_at_ms"],"data":base64.b64encode(m["binary"]).decode("ascii")}
         msg=String();msg.data=json.dumps(sample,allow_nan=False);self.pub.publish(msg)
+
+    @staticmethod
+    def _matrix_sample(m):
+        stats=measure(m,0,0,m["width"],m["height"])
+        status="invalid" if not stats["valid_pixels"] else "partial" if stats["valid_pixels"]!=stats["total_pixels"] else "fresh"
+        return {"state":"ready","available":bool(stats["valid_pixels"]),"data_status":status,
+                "schema":"lynx.thermal_matrix/1","width":m["width"],"height":m["height"],
+                "encoding":"float32-le-base64","unit":"C","invalid_pixels":"nonfinite",
+                "received_at_ms":m["received_at_ms"],"data":base64.b64encode(m["binary"]).decode("ascii"),**stats}
+
+    def _stream_matrix(self):
+        try:
+            return self._matrix_sample(self._matrix())
+        except (OSError,ValueError,TypeError,KeyError,RuntimeError,ImportError):
+            return {"state":"error","available":False,"data_status":"unavailable","data":None,
+                    "schema":"lynx.thermal_matrix/1","encoding":"float32-le-base64","unit":"C",
+                    "width":None,"height":None,"min_c":None,"mean_c":None,"max_c":None,
+                    "valid_pixels":0,"received_at_ms":int(time.time()*1000),
+                    "error":"temperature source unavailable, invalid or unverified"}
+
+    def _rules(self):
+        if self.cfg.get("rules_celsius_verified") is not True:
+            raise ValueError("rule unit not verified")
+        sample=parse(self.client.request(path(self.cfg)))
+        fresh=sum(r["frozen"] is False for r in sample["rules"])
+        return {"state":"ready" if fresh else "waiting","received_at_ms":int(time.time()*1000),
+                "available":bool(fresh),
+                "data_status":"fresh" if fresh==len(sample["rules"]) else "partial" if fresh else "invalid",**sample}
 
     def dispatch(self,action,args):
         if action=="stop":return self.stop()
         if self.cfg.get("enabled") is not True:return {"state":"error","error":"disabled"}
-        if action=="start":return {"state":"running","matrix_enabled":self.cfg.get("matrix_float32_c_verified") is True}
-        with self.lock:
+        if action=="info":return self.info()
+        if action=="start":
+            frequency=self.cfg.get("frequency_hz",1)
+            if (type(frequency) not in (int,float) or not math.isfinite(frequency)
+                    or not 0<frequency<=1 or self.cfg.get("matrix_float32_c_verified") is not True):
+                return {"state":"error","error":"verified matrix and frequency_hz in (0,1] required"}
+            return self._open()
+        with self._query_lock:
             try:
-                if action in ("info","query","thermometry"):
-                    if self.cfg.get("rules_celsius_verified") is not True:
-                        raise ValueError("rule unit not verified")
-                    sample=parse(self.client.request(path(self.cfg)))
-                    fresh=sum(r["frozen"] is False for r in sample["rules"])
-                    return {"state":"ready" if fresh else "waiting","received_at_ms":int(time.time()*1000),
-                            "data_status":"fresh" if fresh==len(sample["rules"]) else "partial" if fresh else "invalid",**sample}
+                if action in ("query","thermometry"):
+                    return self._rules()
                 if action not in ("matrix","point","region"):return None
+                if action in ("point","region"):
+                    x,y=args["x"],args["y"]
+                    width,height=(1,1) if action=="point" else (args["width"],args["height"])
+                    if (any(type(v) is not int for v in (x,y,width,height)) or min(x,y)<0
+                            or min(width,height)<1 or x+width>self.cfg.get("matrix_width",640)
+                            or y+height>self.cfg.get("matrix_height",512)):
+                        raise ValueError("invalid thermal pixel region")
                 m=self._matrix()
                 result={"state":"ready","unit":"C","received_at_ms":m["received_at_ms"],
                         "width":m["width"],"height":m["height"]}
                 if action=="matrix":
-                    self._publish(m)
+                    self._publish_sample(self._matrix_sample(m))
                     return {**result,"topic_out":self.get_tool()["topic_out"]}
                 x,y=args["x"],args["y"]
                 width,height=(1,1) if action=="point" else (args["width"],args["height"])
