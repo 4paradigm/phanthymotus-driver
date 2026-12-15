@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self.latest_received_at = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,20 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self.latest_received_at[key] = time.monotonic()
+
+    def cached_observation(self, command, field):
+        with self._state_lock:
+            matches = []
+            for key, report in self.latest.items():
+                body = report.get("PatrolDevice", {})
+                items = body.get("Items")
+                if body.get("Command") == command and isinstance(items, dict) and field in items:
+                    matches.append((self.latest_received_at[key], items[field]))
+            if not matches:
+                return None, None
+            stamp, value = max(matches, key=lambda entry: entry[0])
+        return value, max(0.0, time.monotonic() - stamp)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
