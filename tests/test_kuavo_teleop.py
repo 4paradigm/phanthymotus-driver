@@ -1385,11 +1385,26 @@ class WireAndOfflineTest(unittest.TestCase):
     def test_device_preview_help_and_bad_arguments_need_no_ros(self):
         import os
         env = dict(os.environ, PYTHONPATH=f"{ROOT}:{DRIVER}")
+        runner = '''
+import builtins
+import runpy
+import sys
+from common.logsafe import LineAtomicStream
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    if name == 'argparse':
+        assert isinstance(sys.stdout, LineAtomicStream), 'stdout is not atomic before CLI imports'
+        assert isinstance(sys.stderr, LineAtomicStream), 'stderr is not atomic before CLI imports'
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = guarded_import
+sys.argv = ['kuavo_teleop.preview', *sys.argv[1:]]
+runpy.run_module('kuavo_teleop.preview', run_name='__main__')
+'''
         for options, expected in [(["--help"], 0), (["--duration", "nan"], 2),
                                   (["--status-period", "0"], 2),
                                   (["--input-topic", "/teleop/state"], 2)]:
             with self.subTest(options=options):
-                result = subprocess.run([sys.executable, "-m", "kuavo_teleop.preview", *options],
+                result = subprocess.run([sys.executable, "-c", runner, *options],
                                         env=env, cwd=ROOT, text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertNotIn("ModuleNotFoundError", result.stderr)

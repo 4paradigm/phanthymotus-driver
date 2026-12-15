@@ -6,6 +6,9 @@ device-only integration and publishes the same preview feedback to the headset.
 """
 from __future__ import annotations
 
+from common import logsafe
+logsafe.install()
+
 import argparse
 import json
 import math
