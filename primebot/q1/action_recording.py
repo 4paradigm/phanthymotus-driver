@@ -18,6 +18,12 @@ NATURAL_END = 4  # Q1 task engine's MC playback-ended result
 SESSION_START_ACTIONS = ("start_recording", "play_recording")
 
 
+def _target_choices(recordings):
+    # Keep the versioned value so a stale selection cannot edit a new recording
+    # that happens to have the same user-given name.
+    return [{"const": row["name"], "title": row["resource_key"]} for row in recordings]
+
+
 class PlaybackAction(str):
     response_mark = "q1_recording_playback"
 
@@ -54,7 +60,7 @@ class ActionRecordingCard:
     def get_tool(self):
         with self._lock:
             options = list(self._options)
-            targets = [{"const": name, "title": name} for name in self._targets]
+            targets = _target_choices(self._targets.values())
         actions = {
             "start": ([], "启用卡片"),
             "stop": ([], "停用卡片"),
@@ -75,7 +81,7 @@ class ActionRecordingCard:
             choices = [{"const": "", "title": "使用卡片设置中的选择"}, *options]
             key_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
         target_schema = {"type": "string", "title": "指定动作",
-                         "description": "先检测动作库，选择或填写列表中的完整文件名（含时间戳和 .csv）"}
+                         "description": "先检测动作库，再按名称选择要删除或改名的动作。"}
         if targets:
             choices = [{"const": "", "title": "请选择要操作的动作"}, *targets]
             target_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
@@ -147,8 +153,7 @@ class ActionRecordingCard:
                 self._targets = {r["name"]: dict(r) for r in recordings}
         help_text = f"机身共有 {len(options)} 个可选示教动作。" if options else "动作库为空。结束并保存录制后，再次点击检测。"
         return {"state": "ready", "recordings": recordings, "count": len(options),
-                "options": {"resource_key": options,
-                            "target_recording": [{"const": r["name"], "title": r["name"]} for r in recordings]},
+                "options": {"resource_key": options, "target_recording": _target_choices(recordings)},
                 "help": {"resource_key": help_text}}
 
     @staticmethod

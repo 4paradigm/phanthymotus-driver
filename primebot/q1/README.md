@@ -151,8 +151,10 @@ the save. Leaving the name empty keeps the firmware name.
 
 ### Rename or delete one saved recording
 
-Refresh the list first. In `target_recording`, choose the exact file or enter the
-`name` field returned by **list_recordings**, including the timestamp and `.csv`.
+Refresh the list first. In `target_recording`, select the recording by its
+display name, such as `test1`. The selection stays bound to that specific
+recording even if the name is later reused. API clients should send the
+`const` value from `options.target_recording` returned by **list_recordings**.
 The playback setting is never used as the edit target.
 
 - **rename_recording** takes a new `recording_name`.
@@ -168,8 +170,7 @@ the library before taking any further action if the result is `unknown`.
 Choose **play_recording** and select the recording by its user-given name, such as
 `test1`. If the canvas still shows older choices, click **检测** in the sidebar
 settings, select **回放动作**, save and choose **使用卡片设置中的选择** on the canvas.
-Use **stop_playback** to request a stop. The edit and delete selectors retain full
-file names so that you can check the exact recording before changing it.
+Use **stop_playback** to request a stop.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
 service for teaching playback (task type 4). It checks the resource key and the

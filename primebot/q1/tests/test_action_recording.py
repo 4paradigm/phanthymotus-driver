@@ -124,7 +124,7 @@ class RecordingCardTests(unittest.TestCase):
         self.assertFalse(self.call("play_recording", confirm=True)["accepted"])
         self.assertEqual(self.vendor.writes, [])
 
-    def test_playback_choices_only_show_user_names_and_keep_edit_identity(self):
+    def test_playback_and_edit_choices_show_user_names_and_keep_edit_identity(self):
         self.vendor.records = [{"resource_key": "问好", "name": "问好_1234_15.csv", "timestamp": 1234, "duration": 15}]
         response = self.call("list_recordings")
         choice = {"const": "问好", "title": "问好"}
@@ -135,8 +135,25 @@ class RecordingCardTests(unittest.TestCase):
         field = schema["properties"]["resource_key"]
         self.assertEqual(field["enum"], ["", "问好"])
         self.assertEqual(field["oneOf"][1], choice)
-        self.assertEqual(schema["properties"]["target_recording"]["enum"][1], "问好_1234_15.csv")
+        target = schema["properties"]["target_recording"]
+        edit_choice = {"const": "问好_1234_15.csv", "title": "问好"}
+        self.assertEqual(response["options"]["target_recording"], [edit_choice])
+        self.assertEqual(target["enum"], ["", edit_choice["const"]])
+        self.assertEqual(target["oneOf"][1:], [edit_choice])
         self.assertEqual(schema["x-completion"]["actions"], ["play_recording"])
+
+    def test_delete_by_display_name_rejects_stale_selection_after_name_reuse(self):
+        self.vendor.delete_recording = Mock(return_value={"accepted": True, "catalog_confirmed": True})
+        self.vendor.records = [{"resource_key": "test3", "name": "test3_1234_15.csv", "timestamp": 1234, "duration": 15}]
+        self.call("list_recordings")
+        old = self.card.get_tool()["inputSchema"]["properties"]["target_recording"]["oneOf"][1]
+        self.vendor.records[0] = dict(self.vendor.records[0], name="test3_5678_15.csv", timestamp=5678)
+        new = self.call("list_recordings")["options"]["target_recording"][0]
+        self.assertEqual((old["title"], new["title"]), ("test3", "test3"))
+        self.assertFalse(self.call("delete_recording", target_recording=old["const"], confirm_delete=True)["accepted"])
+        self.vendor.delete_recording.assert_not_called()
+        self.assertTrue(self.call("delete_recording", target_recording=new["const"], confirm_delete=True)["accepted"])
+        self.vendor.delete_recording.assert_called_once_with(self.vendor.records[0])
 
     def _observe(self, receipt, *samples, timeout=5):
         done = Event()
