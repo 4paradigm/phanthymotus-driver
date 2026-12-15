@@ -9,7 +9,7 @@ import time
 import zlib
 
 from common.camera_info import build
-from agilex.piper.camera_live import PiperCameraLive, camera_settings
+from agilex.piper.camera_live import PiperCameraLive, camera_settings, usb_serial_from_sysfs
 from agilex.piper.camera_worker import CameraSession, capture_frames
 
 
@@ -82,14 +82,26 @@ def depth_to_color(profile, color):
     matrix = np.asarray(rotation).reshape(3, 3, order='F')
     if not np.allclose(matrix.T @ matrix, np.eye(3), atol=1e-4) or np.linalg.det(matrix) < 0:
         raise ValueError('Invalid depth-to-color rotation')
-    return dict(rotation=rotation, translation=translation)
+    return dict(rotation=rotation, rotation_order='column-major',
+                translation=translation, translation_unit='m')
+
+
+def _camera_info_value(device, field):
+    return device.get_info(field) if field is not None and device.supports(field) else None
 
 
 def calibration_metadata(device, rs, profile, color_size=(WIDTH, HEIGHT)):
-    """Keep native depth available when optional factory RGB metadata is absent."""
-    serial = (device.get_info(rs.camera_info.serial_number)
-              if device.supports(rs.camera_info.serial_number) else None)
-    result = {"serial": serial,
+    """Keep native depth available when optional factory RGB metadata is absent.
+
+    `usb_serial` is the USB descriptor serial read from sysfs via the SDK's
+    physical_port; it is the pairing identity published as `vendor.serial` on
+    both color and depth ports. `sdk_serial` is librealsense's own serial number
+    (used by `camera.depth.serial`) and is not comparable to it.
+    """
+    info = rs.camera_info
+    physical_port = _camera_info_value(device, getattr(info, 'physical_port', None))
+    result = {"usb_serial": usb_serial_from_sysfs(physical_port) if physical_port else None,
+              "sdk_serial": _camera_info_value(device, getattr(info, 'serial_number', None)),
               "depth": {**intrinsics(profile), "width": WIDTH, "height": HEIGHT}}
     try:
         color = color_profile(device, rs, color_size)
@@ -139,7 +151,8 @@ def depth_worker(settings, mailbox, stop):
             cleanup.callback(sensor.close)
             scale = sensor.get_depth_scale()
             metadata = calibration_metadata(device, rs, profile, settings['color_size'])
-            metadata["depth_scale_m"] = scale
+            # encode_depth rescales to millimetres, so never publish the raw
+            # native scale as depth_scale_m: the topic's unit is always mm.
             mailbox.set_metadata(metadata)
             sensor.start(frames)
             cleanup.callback(sensor.stop)
@@ -184,22 +197,20 @@ class PiperCameraDepth(PiperCameraLive):
         # interface, so there is no V4L2 path to check or share with photo capture.
         return None
 
-    def info(self):
-        with self._lock:
-            result = super().info()
-            metadata = self._metadata or {}
-            depth = metadata.get('depth') if isinstance(metadata.get('depth'), dict) else metadata
-            intrinsics_only = {key: value for key, value in depth.items()
-                               if key not in ('width', 'height')}
-            if metadata.get('serial'):
-                intrinsics_only['vendor'] = {**intrinsics_only.get('vendor', {}),
-                                             'serial': metadata['serial']}
-            if metadata.get('color') and metadata.get('depth_to_color'):
-                intrinsics_only['vendor'] = {**intrinsics_only.get('vendor', {}),
-                                             'realsense_rgbd': deepcopy(metadata)}
-            result['camera_info'] = [build(
-                topic=self.topic, id='intel/realsense/depth', format=self.FORMAT,
-                width=WIDTH, height=HEIGHT,
-                source='derived-from-K' if intrinsics_only.get('K') else 'unknown',
-                **intrinsics_only)]
-            return result
+    def _camera_info(self):
+        metadata = self._metadata or {}
+        depth = metadata.get('depth') or {}
+        vendor = dict(depth.get('vendor') or {})
+        vendor['serial'] = metadata.get('usb_serial')
+        vendor['sdk_serial'] = metadata.get('sdk_serial')
+        if metadata.get('color') and metadata.get('depth_to_color'):
+            vendor['realsense_rgbd'] = {
+                'color': deepcopy(metadata['color']),
+                'depth_to_color': deepcopy(metadata['depth_to_color']),
+            }
+        fields = {key: value for key, value in depth.items() if key not in ('width', 'height', 'vendor')}
+        return [build(
+            topic=self.topic, id='intel/realsense/depth', format=self.FORMAT,
+            width=WIDTH, height=HEIGHT,
+            source='derived-from-K' if fields.get('K') else 'unknown',
+            vendor=vendor, **fields)]
