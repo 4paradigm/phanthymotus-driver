@@ -1127,10 +1127,10 @@ def test_no_receipt_and_no_admission_is_unconfirmed():
     assert result["ok"] is False and result["code"] == "print_unconfirmed"
 
 
-def test_the_completion_timeout_covers_the_print_deadline():
+def test_the_completion_timeout_matches_the_bounded_print_deadline():
     plugin = device.VisitorBadgePlugin({})
     schema = plugin.get_tool()["inputSchema"]
-    assert schema["x-completion"]["timeout"] == int(plugin._print_timeout_s) + 300
+    assert schema["x-completion"]["timeout"] == device.PRINT_DEADLINE_S == 120
 
 
 def test_an_expired_login_snapshot_is_removed(tmp_path):

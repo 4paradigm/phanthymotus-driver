@@ -34,6 +34,9 @@ _ACTION_TITLES = {"list": "列出访客", "print": "打印访客贴"}
 _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，点右边的「检测」"
 # Said instead of the error where the next step differs for detect.
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
+# An async print (and its ACP barrier) is bounded to this. A first-time
+# install may not finish in time and returns `preparing`; 检测 installs it.
+PRINT_DEADLINE_S = 120
 
 
 def build_plugins(config: dict) -> list:
@@ -82,11 +85,9 @@ class VisitorBadgePlugin:
             },
         })
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
-        # The receipt now comes from the print page, but the job may still
-        # install/upgrade the front desk first (a few minutes). Keep the
-        # advertised timeout tied to the real async deadline so Agent Core does
-        # not release the barrier before that job reports.
-        schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
+        # Tied to the same bounded print deadline below, so Agent Core holds
+        # the barrier exactly as long as the job can run.
+        schema["x-completion"] = {"actions": ["print"], "timeout": PRINT_DEADLINE_S}
         # The physical resource is the front-desk PC (its Edge and its printer),
         # not the robot's mouth: undeclared, every call waited for the robot to
         # finish speaking. Jobs on that PC are serialised by the Windows worker
@@ -261,9 +262,12 @@ class VisitorBadgePlugin:
 
         def run():
             try:
-                # Asynchronous, so it may wait out a first-time install.
-                deadline = time.monotonic() + self._print_timeout_s + 300
-                result = {"status": "printed", **self._job(cfg, deadline, self._print_timeout_s,
+                # Bounded with the advertised completion timeout. A first-time
+                # install may not finish here and returns `preparing`; the
+                # settings 检测 installs it before the next print.
+                timeout = min(self._print_timeout_s, PRINT_DEADLINE_S)
+                deadline = time.monotonic() + timeout
+                result = {"status": "printed", **self._job(cfg, deadline, timeout,
                                                            action="print", name=name, host=host)}
                 result.pop("ok", None)
                 status = "completed"
