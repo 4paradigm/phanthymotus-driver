@@ -30,6 +30,13 @@ FRAMES = [
 LABELS = {"front": "全局", "left": "左", "right": "右"}
 
 
+def write_result(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False))
+    tmp.replace(path)
+
+
 class WorldCard:
     name = "piper_world_calibration"
     PREFIX = name
@@ -54,17 +61,23 @@ class WorldCard:
                 self.profile = saved
             else:
                 self.notice = "话题已变更，请重新标定"
+        self.lens_path = self.path.with_name("dual_cameras.json")
+        self.lenses = self.profile or {}
+        if self.lens_path.exists():
+            lenses = json.loads(self.lens_path.read_text())
+            if lenses["sources"] == self.streams.topics:
+                self.lenses = lenses
 
     def get_tools(self):
         actions = {
             "calibration_board": ([], "Open the data stream and scan the QR code for the checkerboard."),
             "begin": (
-                ["width_mm"],
-                "Start a new draft. Move the board to collect at least 12 views per camera.",
+                ["width_mm", "intrinsics"],
+                f"Measure the board. Collect at least {geo.MIN_INTRINSIC} views for each missing camera.",
             ),
             "collect_arm": (
-                [],
-                "Restart pose capture for both arms. Keep the board fixed and hold at least 13 poses per arm.",
+                ["wrist_mounts"],
+                "Keep the board fixed at the saved width. Refit if a wrist camera moved on its mount.",
             ),
             "solve": ([], "Compute transforms and validate against the last three poses per arm."),
             "apply": ([], "Save the calibration. Reopen the data stream to refresh the model."),
@@ -86,6 +99,14 @@ class WorldCard:
                     "title": "Board width (mm)",
                     "description": "Measure all ten squares along the long edge, excluding the white border.",
                 },
+                "intrinsics": choice(
+                    "Camera intrinsics", [("saved", "Reuse saved"), ("all", "Refit all")], "saved"
+                ),
+                "wrist_mounts": choice(
+                    "Wrist mounts",
+                    [("saved", "Reuse if unchanged"), ("refit", "Refit wrist mounts")],
+                    "saved",
+                ),
                 "source": choice("Source frame", FRAMES, "world"),
                 "target": choice("Target frame", FRAMES, "left"),
                 "pose_mm_deg": {
@@ -111,9 +132,9 @@ class WorldCard:
             "info": "Info",
         }
         schema["properties"]["action"].update(choice("Action", labels.items(), "calibration_board"))
-        for action, (fields, _) in actions.items():
-            if fields:
-                schema["x-action-params"][action]["required"] = fields
+        params = schema["x-action-params"]
+        params["begin"]["required"] = ["width_mm"]
+        params["convert"]["required"] = params["convert"]["params"]
         card = tool(
             self.name,
             "actuator",
@@ -160,6 +181,15 @@ class WorldCard:
                 self.resources = None
                 self.streams = Streams(self.streams.topics)
 
+    def _save_lenses(self, session):
+        result = {
+            "sources": self.streams.topics,
+            "width_mm": session.width,
+            "cameras": session.cameras.copy(),
+        }
+        write_result(self.lens_path, result)
+        self.lenses = result
+
     def capture(self):
         with self.lock:
             stage, session = self.collecting, self.session
@@ -173,14 +203,22 @@ class WorldCard:
             if session is not self.session or stage != self.collecting:
                 return
             if stage == "lens":
+                count = len(session.cameras)
                 messages = session.capture_lenses(detections)
+                if len(session.cameras) != count:
+                    try:
+                        self._save_lenses(session)
+                    except OSError as exc:
+                        self.collecting = None
+                        self.notice = f"相机参数保存失败：{exc}"
+                        return
                 if len(session.cameras) == len(geo.VIEWS):
                     self.collecting = None
                     self.notice = "三路完成。手机平放后执行 Calibrate arms"
                     return
             else:
                 messages = session.capture_arms(detections, joints)
-                if all(len(rows) >= geo.MIN_TRAIN + geo.HOLDOUT for rows in session.samples.values()):
+                if all(len(rows) >= session.targets[s] for s, rows in session.samples.items()):
                     self.notice = "可执行 Solve and validate"
                     return
             self.notice = " · ".join(LABELS[v] + " " + msg for v, msg in messages.items())
@@ -197,6 +235,8 @@ class WorldCard:
             "message": self.notice,
             "collecting": self.collecting,
             "calibrated": self.profile is not None,
+            "saved_cameras": list(self.lenses.get("cameras", {})),
+            "board_width_mm": self.lenses.get("width_mm"),
             "draft": self.session.summary() if self.session else None,
         }
         if self.profile:
@@ -235,16 +275,22 @@ class WorldCard:
             }
             if collecting == "lens":
                 values["采样"] = "三路内参"
-                values["进度"] = " ".join(
-                    LABELS[v]
-                    + ("✓" if v in session.cameras else f"{len(session.images[v])}/{geo.MIN_INTRINSIC}")
-                    for v in geo.VIEWS
-                )
+                progress = []
+                for v in geo.VIEWS:
+                    n = len(session.images[v])
+                    label = f"{n}/{geo.MIN_INTRINSIC}" if n < geo.MIN_INTRINSIC else f"{n}张，补倾角"
+                    progress.append(LABELS[v] + ("✓" if v in session.cameras else label))
+                values["进度"] = " ".join(progress)
             elif collecting == "arm":
-                values["采样"] = "双臂外参"
-                values["进度"] = " ".join(
-                    f"{LABELS[s]}{len(session.samples[s])}/{geo.MIN_TRAIN + geo.HOLDOUT}" for s in geo.ARMS
-                )
+                values["采样"] = "复用腕部安装" if session.mounts else "双臂外参"
+                progress = []
+                for s, rows in session.samples.items():
+                    remaining = session.targets[s] - len(rows)
+                    label = f"{len(rows)}/{session.targets[s]}" if remaining > 0 else "✓"
+                    if len(rows) >= geo.MIN_TRAIN and remaining > geo.HOLDOUT:
+                        label += " 换转动方向"
+                    progress.append(LABELS[s] + label)
+                values["进度"] = " ".join(progress)
             elif session and session.candidate:
                 values["进度"] = f"草稿臂距 {session.candidate['base_spacing_mm']:.1f} mm"
             elif session and len(session.cameras) == len(geo.VIEWS):
@@ -318,24 +364,43 @@ class WorldCard:
             elif action == "begin":
                 if self.resources is None:
                     raise ValueError("Start the card before sampling.")
-                self.session = Session(float(args.get("width_mm", 0)))
-                self.collecting, self.notice = "lens", "移动手机，每个角度停稳"
+                cached = self.lenses.get("cameras") if args.get("intrinsics", "saved") == "saved" else {}
+                session = Session(float(args.get("width_mm", 0)), cached)
+                self._save_lenses(session)
+                self.session = session
+                if len(session.cameras) == len(geo.VIEWS):
+                    self.collecting, self.notice = None, "已复用三路内参，手机平放后执行 Calibrate arms"
+                else:
+                    self.collecting, self.notice = "lens", "移动手机，交替左右和上下倾斜，每个角度停稳"
             elif action != "config":
-                self._calibrate(action)
+                self._calibrate(action, args)
             return self._status()[0]
 
-    def _calibrate(self, action):
-        if not self.session:
-            raise ValueError("请先执行 Calibrate cameras")
+    def _calibrate(self, action, args):
         if action == "collect_arm":
             if self.resources is None:
                 raise ValueError("Start the card before sampling.")
-            missing = [LABELS[v] for v in geo.VIEWS if v not in self.session.cameras]
+            cameras = self.lenses.get("cameras", {})
+            missing = [LABELS[v] for v in geo.VIEWS if v not in cameras]
             if missing:
-                raise ValueError("以下相机内参未完成：" + "、".join(missing))
-            self.session.clear_poses()
+                raise ValueError("请先执行 Calibrate cameras，缺少内参：" + "、".join(missing))
+            mounts = None
+            if (
+                self.profile
+                and cameras == self.profile["cameras"]
+                and args.get("wrist_mounts", "saved") == "saved"
+            ):
+                mounts = self.profile["link6_from_camera"]
+            session = Session(self.lenses["width_mm"], cameras, mounts)
+            if self.session:
+                session.images = self.session.images
+            self.session = session
             self.collecting = "arm"
-            self.notice = "手机保持固定，分别调整左右臂并停稳"
+            self.notice = (
+                f"棋盘 {self.session.width:g} mm 保持固定，左右各采至少 {self.session.targets['left']} 个姿态"
+            )
+        elif not self.session:
+            raise ValueError("请先执行 Calibrate arms")
         elif action == "solve":
             self.session.solve()
             self.collecting = None
@@ -344,10 +409,8 @@ class WorldCard:
             if not self.session.candidate:
                 raise ValueError("请先求解并检查留出误差")
             saved = dict(self.session.candidate, sources=self.streams.topics)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(saved, indent=2, allow_nan=False))
-            tmp.replace(self.path)
+            write_result(self.path, saved)
+            self.lenses = saved
             self.profile, self.session = saved, None
             self.notice = "重开模型以刷新"
         else:

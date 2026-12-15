@@ -30,13 +30,16 @@ def observe(frames, views):
 
 
 class Session:
-    def __init__(self, width_mm):
+    def __init__(self, width_mm, cameras=None, mounts=None):
         if not np.isfinite(width_mm) or width_mm <= 0:
             raise ValueError("请填写棋盘长边 10 格总宽度，单位 mm")
         self.width = width_mm
         self.images = {v: [] for v in geo.VIEWS}
-        self.sizes = {}
-        self.cameras = {}
+        self.cameras = dict(cameras or {})
+        self.sizes = {v: tuple(c["size"]) for v, c in self.cameras.items()}
+        self.mounts = mounts
+        minimum = (geo.REUSE_TRAIN if mounts else geo.MIN_TRAIN) + geo.HOLDOUT
+        self.targets = dict.fromkeys(geo.ARMS, minimum)
         self.samples = {s: [] for s in geo.ARMS}
         self.anchor = None
         self.previous = {}
@@ -48,14 +51,11 @@ class Session:
             "images": {v: len(rows) for v, rows in self.images.items()},
             "rms_px": {v: c["rms_px"] for v, c in self.cameras.items()},
             "poses": {s: len(rows) for s, rows in self.samples.items()},
+            "pose_targets": self.targets.copy(),
+            "reuse_mounts": bool(self.mounts),
             "holdout": self.candidate["holdout"] if self.candidate else None,
             "base_spacing_mm": self.candidate["base_spacing_mm"] if self.candidate else None,
         }
-
-    def clear_poses(self):
-        self.samples = {s: [] for s in geo.ARMS}
-        self.anchor = self.candidate = None
-        self.previous.clear()
 
     def _stable(self, view, detection):
         if detection is None or detection[2] is None:
@@ -63,7 +63,7 @@ class Session:
             raise ValueError("画面不可用" if detection is None else "请露出完整棋盘")
         stamp, size, pixels = detection
         if size != self.sizes.setdefault(view, size):
-            raise ValueError("分辨率变化，请重新标定")
+            raise ValueError("分辨率变化，请在 Calibrate cameras 选择 Refit all")
         previous = self.previous.get(view)
         self.previous[view] = stamp, pixels
         if not previous or not 0 < stamp - previous[0] < 1.5 or separation(previous[1], pixels) > 1.5:
@@ -126,7 +126,12 @@ class Session:
         if self.anchor is None:
             self.anchor = front
         self.samples[view].append((fk, camera))
+        # Begin collecting the three validation poses only after the fit
+        # can use two distinct rotation axes.
+        rows = self.samples[view]
+        if not self.mounts and len(rows) == self.targets[view] - geo.HOLDOUT and not geo.diverse_turns(rows):
+            self.targets[view] += 1
         self.candidate = None
 
     def solve(self):
-        self.candidate = geo.solve(self.samples, self.cameras, self.anchor, self.width)
+        self.candidate = geo.solve(self.samples, self.cameras, self.anchor, self.width, self.mounts)

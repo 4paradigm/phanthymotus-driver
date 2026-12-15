@@ -37,16 +37,20 @@ each action in the card and click **执行** once.
    Keep all white margins visible. Lock the phone orientation and zoom,
    measure the long edge of ten squares in mm without the margins, then
    close the QR view.
-2. **Calibrate cameras** — enter `width_mm`. This starts a new draft.
+2. **Calibrate cameras** — enter `width_mm`. Leave **Reuse saved** selected.
    Move the phone to different image positions, distances and tilts.
    Hold still at each position. All three cameras collect independently
-   and fit automatically after at least 12 distinct observations each.
+   and start fitting after 8 distinct observations each.
    Watch **最新** on `world/poses` until all three intrinsics are ready.
-   If one camera needs more tilt, the others keep their results.
+   Tilt the phone both horizontally and vertically if the fit needs more views.
+   Each successful fit is saved in `dual_cameras.json` so a restart only
+   requires collecting the missing cameras.
 3. **Calibrate arms** — lay the phone flat on the level table and leave
    it fixed. The front camera and the wrist being sampled must both see
-   all 54 inner corners. Set at least 13 stationary poses per arm, including
-   rotations about two nonparallel axes. Both arms collect independently.
+   all 54 inner corners. For a new wrist fit, collect at least 9 stationary
+   poses per arm. Include rotations about two nonparallel axes in the first
+   6 poses. The target increases only for an arm that needs more rotation
+   before the three validation poses. Both arms collect independently.
    Switch arms without clicking again. Repeating this action restarts
    both pose sets and retains all three intrinsics.
 4. **Solve and validate** — each fit excludes the last three observations
@@ -55,7 +59,25 @@ each action in the card and click **执行** once.
    `draft.base_spacing_mm` with an independent measurement.
 5. **Save and apply** — persist `dual_world.json` in `data_dir`. Reopen the
    stream or re-enter monitor mode to reload the fixed base transforms.
-   Only applied results survive restart.
+   The active world frame stays unchanged until this step.
+
+### Repeat calibration
+
+If the installation is unchanged, use the saved profile directly after
+restart. When the bases or front camera move, display the same board at
+the saved width and start at **Calibrate arms**. **Reuse if unchanged**
+keeps the applied link 6 to camera transforms when the intrinsics match.
+Each arm needs 6 poses, 3 to estimate the new base and 3 for validation.
+Check the measured spacing and residuals again before applying.
+
+- After moving a camera on its wrist, select **Refit wrist mounts** under
+  **Calibrate arms** to estimate both mounts again using the saved intrinsics.
+- When only the display width changes, enter its new value under
+  **Calibrate cameras** with **Reuse saved**.
+- After replacing a camera or changing focus, crop or resolution, choose
+  **Refit all** under **Calibrate cameras**. Reuse requires matching input
+  topics. The sampler checks image dimensions. The operator must confirm
+  camera identity and wrist mounting on the same topics.
 
 **Get status** returns both arms, draft progress and the active `profile`.
 Run it or **Calibrate cameras** to return from the QR view to the skeleton,

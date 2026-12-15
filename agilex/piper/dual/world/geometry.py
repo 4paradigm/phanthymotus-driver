@@ -13,8 +13,9 @@ ARMS = ("left", "right")
 VIEWS = ("front", *ARMS)
 PATTERN = (9, 6)
 BOARD_URL = "https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png"
-MIN_INTRINSIC = 12
-MIN_TRAIN = 10
+MIN_INTRINSIC = 8
+MIN_TRAIN = 6
+REUSE_TRAIN = 3
 HOLDOUT = 3
 
 
@@ -103,15 +104,17 @@ def angle_deg(r):
     return float(np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))))
 
 
-def hand_eye(samples):
+def diverse_turns(train):
+    initial = train[0][0][:3, :3]
+    turns = [cv2.Rodrigues(f[:3, :3].T @ initial)[0].ravel() for f, _ in train]
+    return np.linalg.svd(turns, compute_uv=False)[1] >= np.deg2rad(10)
+
+
+def fit_mount(train):
     """Solve C_T_board @ board_T_base = C_T_link6 @ link6_T_base."""
-    if len(samples) < MIN_TRAIN + HOLDOUT:
-        raise ValueError(f"每臂至少 {MIN_TRAIN + HOLDOUT} 个姿态，末 {HOLDOUT} 个留作验证")
-    train = samples[:-HOLDOUT]
     cameras = [c for _, c in train]
     links = [np.linalg.inv(f) for f, _ in train]
-    turns = [cv2.Rodrigues(t[:3, :3] @ links[0][:3, :3].T)[0].ravel() for t in links]
-    if np.linalg.svd(turns, compute_uv=False)[1] < np.deg2rad(10):
+    if not diverse_turns(train):
         raise ValueError("请围绕至少两个不同方向转动手腕，再增加姿态")
     rb, tb, rc, tc = cv2.calibrateRobotWorldHandEye(
         [c[:3, :3] for c in cameras],
@@ -122,12 +125,32 @@ def hand_eye(samples):
     base, wrist = rigid(rb, tb), rigid(rc, tc)
     if not np.isfinite([base, wrist]).all() or min(np.linalg.det(rb), np.linalg.det(rc)) < 0.99:
         raise ValueError("手眼求解退化，请增加不同方向的姿态")
+    return base, wrist
+
+
+def hand_eye(samples, mount=None):
+    required = (MIN_TRAIN if mount is None else REUSE_TRAIN) + HOLDOUT
+    if len(samples) < required:
+        raise ValueError(f"每臂至少 {required} 个姿态，末 {HOLDOUT} 个留作验证")
+    train = samples[:-HOLDOUT]
+    if mount is None:
+        base, wrist = fit_mount(train)
+        mount = np.linalg.inv(wrist)
+    else:
+        # With fixed wrist mounts each view independently locates the base.
+        # Project the mean rotation back onto SO(3).
+        wrist = np.linalg.inv(mount)
+        mean = np.mean([np.linalg.inv(c) @ wrist @ np.linalg.inv(f) for f, c in train], axis=0)
+        u, _, vt = np.linalg.svd(mean[:3, :3])
+        if np.linalg.det(u @ vt) < 0:
+            raise ValueError("基座观测不一致，请核对腕部相机安装并重采")
+        base = rigid(u @ vt, mean[:3, 3])
     errors = []
     for f, c in samples[-HOLDOUT:]:
         # Independently reconstruct link6 from a held-out image and compare to FK.
         delta = np.linalg.inv(base @ f) @ np.linalg.inv(c) @ wrist
         errors.append({"mm": float(np.linalg.norm(delta[:3, 3])), "deg": angle_deg(delta[:3, :3])})
-    return base, np.linalg.inv(wrist), errors
+    return base, mount, errors
 
 
 def world_frame(left, right):
@@ -145,10 +168,11 @@ def world_frame(left, right):
     return np.linalg.inv(rigid(np.column_stack((x, np.cross(z, x), z)), center))
 
 
-def solve(samples, cameras, front_pixels, width_mm):
+def solve(samples, cameras, front_pixels, width_mm, mounts=None):
     bases, wrists, errors = {}, {}, {}
     for side in ARMS:
-        bases[side], wrists[side], errors[side] = hand_eye(samples[side])
+        mount = np.array(mounts[side]) if mounts else None
+        bases[side], wrists[side], errors[side] = hand_eye(samples[side], mount)
     world_board = world_frame(*bases.values())
     front = board_pose(front_pixels, cameras["front"], width_mm)
     return {

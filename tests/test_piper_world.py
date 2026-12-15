@@ -114,8 +114,7 @@ def test_automatic_lens_and_arm_sampling():
     collect(10.4)
     collect(10.8)
     assert len(session.images["left"]) == 1
-    session = draft()
-    session.clear_poses()
+    session = Session(WIDTH, draft().cameras)
     history = [(t / 10, np.zeros(6)) for t in range(96, 102)]
     p = project(np.linalg.inv(FRONT) @ BOARD)
     session._arm("left", history, 10, 10, p, p)
@@ -158,7 +157,7 @@ def test_public_contract_and_phone_qr(tmp_path):
         "read",
         "convert",
     ]
-    for field in ("action", "source", "target"):
+    for field in ("action", "source", "target", "intrinsics", "wrist_mounts"):
         options = props[field]["oneOf"]
         assert [o["const"] for o in options] == props[field]["enum"]
         assert all(o["title"].isascii() and o["title"][0].isupper() for o in options)
@@ -239,7 +238,7 @@ def test_capture_continues_without_a_browser(tmp_path):
         with patch("agilex.piper.dual.world.time.time", return_value=t):
             card.streams.images["front"] = (t, jpg)
             card.capture()
-    assert "全局1/12" in card.frame()[1]["进度"]
+    assert "全局1/8" in card.frame()[1]["进度"]
     assert card.dispatch("read", {})["draft"]["images"] == {"front": 1, "left": 0, "right": 0}
     with pytest.raises(ValueError, match="左、右"):
         card.dispatch("collect_arm", {})
@@ -327,14 +326,14 @@ def test_combined_capture_auto_fits_each_camera_and_shares_the_front(tmp_path):
     with pytest.raises(ValueError, match="姿态"):
         card.dispatch("solve", {})
     assert card.collecting == "arm"
-    assert "左1/13" in card.frame()[1]["进度"]
+    assert "左1/9" in card.frame()[1]["进度"]
     card.stop()
 
 
 def test_camera_fit_failure_keeps_other_cameras_and_arm_capture_is_independent():
     session = Session(WIDTH)
     pixels = project(np.linalg.inv(FRONT) @ BOARD)
-    session.images = {v: [pixels + np.float32(30 * i) for i in range(1, 12)] for v in geo.VIEWS}
+    session.images = {v: [pixels + np.float32(30 * i) for i in range(1, 8)] for v in geo.VIEWS}
     session.previous = {v: (9.6, pixels) for v in geo.VIEWS}
     cameras = draft().cameras
     with patch.object(
@@ -343,7 +342,7 @@ def test_camera_fit_failure_keeps_other_cameras_and_arm_capture_is_independent()
         session.capture_lenses({v: (10, (640, 480), pixels) for v in geo.VIEWS})
     assert set(session.cameras) == {"front", "right"}
     session.cameras["left"] = cameras["left"]
-    session.clear_poses()
+    session = Session(WIDTH, session.cameras)
     history = [(i / 10, np.zeros(6)) for i in range(95, 101)]
     for t in (9.6, 10):
         session.capture_arms(
@@ -351,3 +350,99 @@ def test_camera_fit_failure_keeps_other_cameras_and_arm_capture_is_independent()
             {"left": [], "right": history},
         )
     assert session.summary()["poses"] == {"left": 0, "right": 1}
+
+
+def test_saved_mounts_relocate_bases_without_overwriting_active_profile(tmp_path):
+    cfg = config(tmp_path)
+    card = WorldCard(cfg, "bench", None)
+    card.session = draft()
+    for rows in card.session.samples.values():
+        del rows[9:]
+    card.dispatch("solve", {})
+    card.dispatch("apply", {})
+    original = card.path.read_text()
+
+    card = WorldCard(cfg, "bench", None)
+    card.resources = ExitStack()
+    status = card.dispatch("collect_arm", {})
+    assert status["draft"]["pose_targets"] == {"left": 6, "right": 6}
+    assert status["draft"]["reuse_mounts"]
+    assert status["draft"]["width_mm"] == WIDTH
+    assert card.session.cameras == card.profile["cameras"]
+    moved = RIGHT.copy()
+    moved[0, 3] += 40
+    card.session.anchor = project(np.linalg.inv(FRONT) @ BOARD)
+    for side, base in zip(geo.ARMS, [LEFT, moved]):
+        card.session.samples[side] = list(poses(base))[:6]
+    last = card.session.samples["right"].pop()
+    with pytest.raises(ValueError, match="6 个姿态"):
+        card.dispatch("solve", {})
+    card.session.samples["right"].append(last)
+    last[1][0, 3] += 12
+    result = card.dispatch("solve", {})
+    assert result["draft"]["base_spacing_mm"] == pytest.approx(660)
+    assert result["base_spacing_mm"] == pytest.approx(620)
+    assert result["draft"]["holdout"]["right"][-1]["mm"] == pytest.approx(12)
+    assert card.session.candidate["link6_from_camera"] == card.profile["link6_from_camera"]
+    assert card.path.read_text() == original
+
+    full = card.dispatch("collect_arm", {"wrist_mounts": "refit"})
+    assert full["draft"]["pose_targets"] == {"left": 9, "right": 9}
+    assert not full["draft"]["reuse_mounts"]
+    assert not full["draft"]["holdout"]
+    assert card.session.cameras == card.profile["cameras"]
+    with pytest.raises(ValueError, match="分辨率"):
+        card.session._stable("right", (1, (1280, 720), board()))
+    assert card.dispatch("begin", {"width_mm": 200})["collecting"] is None
+    assert card.dispatch("collect_arm", {})["draft"]["width_mm"] == 200
+    assert card.dispatch("begin", {"width_mm": 200, "intrinsics": "all"})["saved_cameras"] == []
+    assert card.path.read_text() == original
+
+
+def test_camera_progress_survives_restart_and_identifies_missing_tilt(tmp_path):
+    cfg = config(tmp_path)
+    card = WorldCard(cfg, "bench", None)
+    card.resources = ExitStack()
+    card.dispatch("begin", {"width_mm": WIDTH})
+    pixels = project(np.linalg.inv(FRONT) @ BOARD)
+    for v in geo.VIEWS:
+        card.session.images[v] = [pixels + np.float32(i * 16) for i in range(1, 8)]
+        card.session.previous[v] = (9.6, pixels)
+    cameras = draft().cameras
+    observations = {v: (10, (640, 480), pixels) for v in geo.VIEWS}
+    with (
+        patch("agilex.piper.dual.world.observe", return_value=observations),
+        patch.object(
+            geo, "intrinsics", side_effect=[cameras["front"], cameras["left"], ValueError("补角度")]
+        ),
+    ):
+        card.capture()
+    assert "右8张，补倾角" in card.frame()[1]["进度"]
+    assert not card.path.exists()
+    restored = WorldCard(cfg, "bench", None)
+    restored.resources = ExitStack()
+    state = restored.dispatch("begin", {"width_mm": WIDTH})
+    assert set(state["saved_cameras"]) == {"front", "left"}
+    with patch("agilex.piper.dual.world.observe", return_value={}) as observed:
+        restored.capture()
+        observed.assert_called_once_with({}, ["right"])
+    cfg["sources"]["left"] = "/replacement"
+    assert not WorldCard(cfg, "bench", None).dispatch("info", {})["saved_cameras"]
+
+
+def test_only_arm_with_parallel_rotations_needs_more_poses(tmp_path):
+    card = WorldCard(config(tmp_path), "bench", None)
+    card.collecting = "arm"
+    card.session = Session(WIDTH, draft().cameras)
+    pixels = project(np.linalg.inv(FRONT) @ BOARD)
+    for i in range(6):
+        q = np.zeros(6)
+        q[5] = 0.2 * i
+        history = [(t / 10, q) for t in range(95, 101)]
+        card.session._arm("left", history, 10, 10, pixels, pixels)
+    assert card.session.targets == {"left": 10, "right": 9}
+    assert "左6/10 换转动方向" in card.frame()[1]["进度"]
+    q = np.array([0, 0, 0, 0, 0.5, 0])
+    card.session._arm("left", [(t / 10, q) for t in range(95, 101)], 10, 10, pixels, pixels)
+    assert card.session.targets == {"left": 10, "right": 9}
+    assert "换转动方向" not in card.frame()[1]["进度"]
