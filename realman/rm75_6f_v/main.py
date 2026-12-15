@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RealMan RM75-6F-V entry point using the shared Driver runtime."""
 
-from common.vendor_runtime import run_driver
+from  common.vendor_runtime import run_driver
 from device import build_plugins
 
 
