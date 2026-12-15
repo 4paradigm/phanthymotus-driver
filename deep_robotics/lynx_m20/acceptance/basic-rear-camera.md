@@ -1,14 +1,10 @@
-# M20 Pro Rear camera preview
+# M20 Pro Rear-camera JPEG preview
 
-This draft defines acceptance for one basic card. Implementation, deployment, and device validation are pending.
+Set `rear_camera_jpeg: true` to opt into the `camera_rear` JPEG publisher. Start and stop it from the canvas. This setting keeps the front entry unchanged and defaults to false to preserve existing RTSP consumers. Fixture tests exercise the byte stream and publisher; an ARM64 image and camera round trip still need verification.
 
-## Current driver behavior
+## Remaining device validation
 
-[main device.py](https://github.com/4paradigm/phanthymotus-driver/blob/e020ad992e84555aa9fa77913ba07fb434c0c265/deep_robotics/lynx_m20/device.py#L330-L365) advertises `camera_rear` as a stream URL. Related camera work is in [#785](https://github.com/4paradigm/phanthymotus-driver/pull/785), [#732](https://github.com/4paradigm/phanthymotus-driver/pull/732). The cooperating front-camera scope is [#866](https://github.com/4paradigm/phanthymotus-driver/pull/866).
-
-## Scope
-
-Render frames from the independently verified physical rear camera in the existing canvas preview. Reuse the front-camera decoder and output format where compatible. Keep the rear stream lifecycle and error state independent so either camera can stay running while the other stops.
+Build the ARM64 image and verify a real rear stream, canvas preview, and independent start and stop.
 
 ## Acceptance checks
 
