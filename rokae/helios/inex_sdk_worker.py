@@ -40,6 +40,10 @@ def serve(client, wire, side, requests, reply):
                     rpc.set_servo_l(side)
                     servo_armed = True
                     result = {}
+                elif action == "servo_l_idle":
+                    rpc.set_servo_l(side, enabled=False)
+                    servo_armed = False
+                    result = {}
                 elif action == "servo_l_target" and servo_armed:
                     pose, deadline = args
                     servo_sequence += 1

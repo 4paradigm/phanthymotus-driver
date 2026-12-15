@@ -84,13 +84,14 @@ class InexSdkRpc:
             raise ValueError("side must be left or right")
         return 1 if side == "left" else 2
 
-    def set_servo_l(self, side, *, timeout_ms=1000):
+    def set_servo_l(self, side, *, enabled=True, timeout_ms=1000):
         wire = self._wire
-        request = struct.pack(wire.FMT_ROBOT_SET_MODE, self._arm_part(side), wire.PLAN_MODE_SERVO_L, 0)
+        mode = wire.PLAN_MODE_SERVO_L if enabled else wire.PLAN_MODE_IDLE
+        request = struct.pack(wire.FMT_ROBOT_SET_MODE, self._arm_part(side), mode, 0)
         status, reject, error = self._call("robot/set_mode", request,
                                           struct.Struct(wire.FMT_ROBOT_SET_MODE_REP), timeout_ms)
         if status or reject or error:
-            raise InexRpcError(f"robot/set_mode: ServoL rejected ({status}/{reject}/{error})")
+            raise InexRpcError(f"robot/set_mode: mode {mode} rejected ({status}/{reject}/{error})")
 
     def publish_servo_l(self, side, sequence, pose, deadline):
         """Publish one whole-body-base TCP target. The platform quaternion is xyzw."""
