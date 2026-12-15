@@ -24,6 +24,31 @@ MAX_STEP_RAD = .005      # per frame at speed 1, i.e. 0.3 rad/s at 60 Hz
 MAX_TRACKING_RAD = 1.0   # measured vs commanded before playback aborts
 MAX_BYTES = 64 * 1024 * 1024
 RECORDING_ROUNDING_TOLERANCE_RAD = 1e-6
+COMPLETION_TIMEOUT = 1500  # Includes slower replay, approach and completion delivery.
+PLAYBACK_BUDGET_SECONDS = COMPLETION_TIMEOUT - 200
+
+
+def validate_speed_scale(value):
+    if type(value) not in (int, float) or not .5 <= value <= 2.:
+        raise ValueError('invalid_speed_scale: expected a number between 0.5 and 2')
+    return float(value)
+
+
+def speed_scale_field():
+    return {'type': 'number', 'title': '回放倍速', 'minimum': .5, 'maximum': 2., 'default': 1.,
+            'description': '回放倍速，0.5～2，默认 1；实际速度受双臂限速约束，预览与执行须一致'}
+
+
+def check_playback_duration(frames, speed):
+    # Account for both retimed waits and the existing per-command slew limit.
+    # A slow clip must be rejected before motion rather than outlive Core's ACP.
+    elapsed = 0.
+    for previous, frame in zip(frames, frames[1:]):
+        delta = max(abs(a-b) for a,b in zip(previous['arms'], frame['arms']))
+        steps = math.ceil(max(0., delta - 1e-6) / MAX_STEP_RAD)
+        elapsed = max(elapsed, frame['t_ns'] / 1e9 / speed) + steps / 60
+    if elapsed > PLAYBACK_BUDGET_SECONDS:
+        raise ValueError('playback_duration_exceeds_completion_budget: choose a faster speed or shorter recording')
 
 
 class AcceptedActionId(str):
@@ -258,6 +283,7 @@ class Player:
         self._tracking = 0.
         self._action_id = None
         self._outcome = 'idle'
+        self._speed = 1.
 
     def status(self):
         with self._lock:
@@ -265,6 +291,7 @@ class Player:
                     'error': self._error, 'playing': self._state == 'playing',
                     'action_id': str(self._action_id) if self._action_id else None,
                     'status': self._outcome,
+                    'speed_scale': self._speed,
                     'result': {'error': self._error, 'reason': self._error,
                                'physical_stop_confirmed': False,
                                'published': self._published},
@@ -279,21 +306,24 @@ class Player:
             path = self.directory / name
             _, frames = read_recording(path)
             frames, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
-            speed = float(speed)
-            if not math.isfinite(speed) or not .1 <= speed <= 2.:
+            if type(speed) not in (int, float) or not math.isfinite(speed) or not .1 <= speed <= 2.:
                 raise ValueError('playback_speed_must_be_between_0.1_and_2')
+            speed = float(speed)
+            check_playback_duration(frames, speed)
             self.bundle.state.require_motion(MODES)
             with self.bundle.tracker.lock:
                 self._acquire(frames[0])
             self._response_sent.clear()
             self._stop.clear()
             self._published, self._error, self._file = 0, None, name
+            self._speed = speed
             self._state = 'playing'
             self._outcome = 'running'
             self._thread = threading.Thread(target=self._run, args=(frames, speed, start),
                                             name='kuavo-teleop-playback', daemon=True)
             self._thread.start()
             return {'state': 'playing', 'file': name, 'frames': len(frames), 'speed': speed,
+                    'speed_scale': speed,
                     'rounding_adjustments': rounding_adjustments,
                     'action_id': AcceptedActionId(self._action_id) if self.await_response
                                  else self._action_id, 'status': 'running',

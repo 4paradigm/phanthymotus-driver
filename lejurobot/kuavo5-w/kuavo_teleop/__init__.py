@@ -16,7 +16,8 @@ class KuavoTeleopPlugin:
     def __init__(self, plugin_cfg, namespace, ros2, *, session=None, bus_factory=None,
                  bundle=None, executor_factory=None):
         plugin_cfg = plugin_cfg or {}
-        self.mode = plugin_cfg.get("mode", "live" if bundle is not None else "preview")
+        # Live motion requires an explicit mode in the persisted operator config.
+        self.mode = plugin_cfg.get("mode", "preview")
         self.session = session or PreviewSession(
             require_chord=bool((plugin_cfg.get("live") or {}).get("require_chord", False)))
         self.ros2 = ros2
@@ -56,10 +57,11 @@ class KuavoTeleopPlugin:
 
     def get_tool(self):
         """Card face mirrors the G1 teleop_control card: same actions and params."""
+        from .teach import COMPLETION_TIMEOUT, speed_scale_field
         description = (
             "库瓦索 5-W 双臂遥操：在画布添加 teleop_device 并连接本卡；在设备卡齿轮页获取 App 下载和配对入口。"
             "启动项目后保持当前实测手臂位置，双握接通即可跟随，松任一握把暂停；需要重建映射时松手握持 X+A 一秒。"
-            "支持轨迹录制与回放：play 只需文件名，调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
+            "支持轨迹录制与回放：play 传文件名，可选 speed_scale 设置 0.5～2 倍速（默认 1）；调用后限速移动到起点并回放，请先确认运动空间无人、无障碍。"
             "本卡启动项目时自动恢复控制；松握只停止下发指令，不代表机器人已物理停止。")
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
                 "description": description,
@@ -76,8 +78,9 @@ class KuavoTeleopPlugin:
                                                                    "action_status"]},
                                                "input_topic": {"type": "string"},
                                                "filename": {"type": "string"},
+                                               "speed_scale": speed_scale_field(),
                                                "action_id": {"type": "string"}},
-                                "x-completion": {"actions": ["play"], "timeout": 620},
+                                "x-completion": {"actions": ["play"], "timeout": COMPLETION_TIMEOUT},
                                 "x-resource": ["arm_l", "arm_r"],
                                 "x-is-dangerous": True,
                                 "x-hooks": {"on_interrupt_motion": {"action": "stop"},
@@ -89,7 +92,7 @@ class KuavoTeleopPlugin:
                                     "recordings": {"params": []},
                                     "inspect": {"params": ["filename"]},
                                     "start_difference": {"params": ["filename"]},
-                                    "play": {"params": ["filename"]},
+                                    "play": {"params": ["filename", "speed_scale"]},
                                     "action_status": {"params": ["action_id"]}}},
                 "topic_in": [{"port_id": "command", "format": COMMAND_FORMAT}],
                 "topic_out": [{"port_id": "state", "topic": STATE_TOPIC, "format": FEEDBACK_FORMAT}]}
@@ -175,9 +178,10 @@ class KuavoTeleopPlugin:
                 "max_abs_rad": round(max(abs(v) for v in delta), 3)}
 
     def _play(self, name, speed=None):
-        from .teach import Player, latest_recording
-        if self._bundle is None:
-            raise ValueError("playback_requires_the_robot_bundle")
+        from .teach import Player, latest_recording, validate_speed_scale
+        speed = validate_speed_scale(1. if speed is None else speed)
+        if self._bundle is None or self.mode != "live" or self._executor is None:
+            raise ValueError(self._live_error or "playback_requires_explicit_live_teleop")
         if self.session.engaged:
             raise ValueError("stop_teleop_grips_before_playback")
         if self._executor is not None and self._executor.recorder.status()["recording"]:
@@ -193,7 +197,7 @@ class KuavoTeleopPlugin:
         if self._player is None:
             from .teach import Player as _Player
             self._player = _Player(self._bundle, self._recording_dir(), await_response=True)
-        return self._player.play(name, speed=speed or 1.)
+        return self._player.play(name, speed=speed)
 
     def response_sent(self, action_id):
         if self._player is not None:
@@ -247,8 +251,10 @@ class KuavoTeleopPlugin:
             if action == "start_difference":
                 return self._difference(args.get("filename") or args.get("file"))
             if action == "play":
+                from .teach import validate_speed_scale
+                speed = validate_speed_scale(args.get("speed_scale", args.get("speed", 1.)))
                 return self._play(args.get("filename") or args.get("file"),
-                                  args.get("speed"))
+                                  speed)
             if action == "action_status":
                 player = self._player
                 status = player.status() if player is not None else {"state": "idle"}

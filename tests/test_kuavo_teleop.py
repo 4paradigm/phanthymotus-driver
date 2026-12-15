@@ -19,7 +19,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "lejurobot/kuavo5-w"
@@ -487,6 +487,68 @@ class OrientationFallbackTest(unittest.TestCase):
 
 
 class RecordingTest(unittest.TestCase):
+    def test_slow_replay_cannot_outlive_the_completion_budget(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder, PLAYBACK_BUDGET_SECONDS
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.] * 14, [0., 0.])
+            rec.append([0.] * 14, [0., 0.])
+            path = Path(folder) / rec.stop()['file']
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+            duration_ns = int(PLAYBACK_BUDGET_SECONDS * .75 * 1e9)
+            lines[2]['t_ns'] = lines[-1]['duration_ns'] = duration_ns
+            path.write_text('\n'.join(json.dumps(line) for line in lines) + '\n')
+            bundle = FakeBundle([0.] * 20)
+            player = Player(bundle, folder)
+            with self.assertRaisesRegex(ValueError, 'playback_duration_exceeds_completion_budget'):
+                player.play(path.name, speed=.5)
+            self.assertEqual(bundle.ros1.published, [])
+            self.assertFalse(bundle.tracker.active)
+
+    def test_playback_speed_changes_timing_and_keeps_the_arm_targets_and_step_limit(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder, MAX_STEP_RAD
+        for speed in (.5, 1., 2.):
+            with self.subTest(speed=speed), tempfile.TemporaryDirectory() as folder:
+                rec = Recorder(folder)
+                rec.start({})
+                rec.append([.01] * 14, [0., 0.])
+                rec.append([.011] * 14, [0., 0.])
+                name = rec.stop()['file']
+                path = Path(folder) / name
+                lines = [json.loads(line) for line in path.read_text().splitlines()]
+                lines[1]['t_ns'], lines[2]['t_ns'] = 0, 1_000_000_000
+                lines[-1]['duration_ns'] = 1_000_000_000
+                path.write_text('\n'.join(json.dumps(line) for line in lines) + '\n')
+                bundle = FakeBundle([0.] * 20)
+                player = Player(bundle, folder)
+                now, sent = [0.], []
+                def advance(seconds):
+                    now[0] += seconds
+                    return False
+                original_publish = bundle.ros1.publish
+                def publish(topic, kind, payload):
+                    original_publish(topic, kind, payload)
+                    sent.append((now[0], [math.radians(v) for v in payload['position']]))
+                bundle.ros1.publish = publish
+                fake_time = types.SimpleNamespace(monotonic=lambda: now[0], sleep=advance)
+                with patch('kuavo_teleop.teach.time', fake_time), patch.object(player._stop, 'wait', side_effect=advance):
+                    result = player.play(name, speed=speed)
+                    player._thread.join(2)
+                self.assertEqual(player.status()['status'], 'completed')
+                self.assertEqual(result['speed_scale'], speed)
+                self.assertEqual(player.status()['speed_scale'], speed)
+                # The two commands approaching .01 rad are always 1/60 s apart.
+                self.assertAlmostEqual(sent[1][0], 2/60)
+                self.assertAlmostEqual(sent[-1][0] - sent[1][0], 1/speed + 1/60)
+                self.assertAlmostEqual(sent[-1][1][0], .011)
+                previous = [0.] * 14
+                for _, target in sent:
+                    self.assertLessEqual(max(abs(a-b) for a,b in zip(target, previous)), MAX_STEP_RAD + 1e-9)
+                    previous = target
+
     def test_playback_repairs_only_six_decimal_rounding_at_runtime_limits(self):
         import tempfile
         from kuavo_teleop.teach import Player, Recorder
@@ -718,6 +780,10 @@ class TeachingCardTest(unittest.TestCase):
             schema = plugin.get_tool()['inputSchema']
             public = schema['x-action-params']
             self.assertEqual(set(public), {'start', 'info', 'preview', 'run', 'stop', 'import', 'export'})
+            self.assertEqual(schema['properties']['speed_scale']['default'], 1.)
+            for action in ('preview', 'run'):
+                self.assertIn('speed_scale', public[action]['params'])
+                self.assertNotIn('speed_scale', public[action]['required'])
             self.assertEqual(schema['x-workbench']['protocol'], 'motus.workbench/1')
             self.assertEqual(schema['x-workbench']['entry'], 'ui')
             self.assertIn({'const': 'ui', 'title': '录制技能'}, schema['properties']['action']['oneOf'])
@@ -761,6 +827,63 @@ class TeachingCardTest(unittest.TestCase):
             self.assertEqual(plugin.dispatch('info', {})['last_run']['status'], 'completed')
             self.assertFalse(bundle.tracker.active)
             plugin.stop()
+
+    def test_teaching_speed_is_bound_to_preview_and_forwarded_to_playback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            draft = self.trial(plugin, self.record(plugin))
+            saved = plugin.dispatch('save', {'draft_id': draft['id'], 'name': '变速',
+                'conditions': '路径畅通', 'effect_confirmed': True})
+            for scale in (.5, 1., 2.):
+                with self.subTest(scale=scale):
+                    args = {'asset_id': saved['asset_id'], 'speed_scale': scale}
+                    preview = plugin.dispatch('preview', args)
+                    self.assertFalse(preview['executed'])
+                    self.assertEqual(preview['speed_scale'], scale)
+                    execution = dict(preview['execution_arguments'], workspace_clear=True, take_control=True)
+                    self.assertEqual(execution['speed_scale'], scale)
+                    count = len(bundle.ros1.published)
+                    wrong = plugin.dispatch('run', dict(execution, speed_scale=2. if scale != 2. else .5))
+                    self.assertEqual(wrong['state'], 'error')
+                    self.assertIn('teaching_preview_mismatch_or_expired', wrong['error'])
+                    self.assertEqual(len(bundle.ros1.published), count)
+                    result = plugin.dispatch('run', execution)
+                    self.assertEqual(result['speed_scale'], scale)
+                    plugin.response_sent(result['action_id'])
+                    plugin.workbench.observer.join(3)
+                    self.assertEqual(plugin.dispatch('info', {})['last_run']['status'], 'completed')
+            self.assertEqual(plugin.dispatch('preview', {'asset_id': saved['asset_id']})['speed_scale'], 1.)
+
+    def test_teaching_invalid_speed_rejected_before_accessing_robot_and_hidden_speed_ignored(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            with patch.object(plugin.adapter, 'info', side_effect=AssertionError('robot accessed')):
+                for value in (True, '2', None, 0, .49, 2.01, float('nan'), float('inf')):
+                    for action in ('preview', 'run'):
+                        result = plugin.dispatch(action, {'asset_id': 'a' * 32, 'speed_scale': value})
+                        self.assertIn('invalid_speed_scale', result['error'])
+                self.assertEqual(plugin.dispatch('start', {'speed_scale': 'stale'})['state'], 'ready')
+            self.assertNotIn('error', plugin.dispatch('info', {'speed_scale': 'stale'}))
+            self.assertEqual(plugin.dispatch('stop', {'speed_scale': 'stale'})['state'], 'idle')
+            self.assertEqual(bundle.ros1.published, [])
+
+    def test_preview_only_control_rejects_teaching_playback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            plugin, bundle = self.make(folder)
+            name = self.record(plugin)
+            control = types.SimpleNamespace(PREFIX='teleop_control', mode='preview',
+                _executor=None, _generation=0,
+                session=types.SimpleNamespace(server_epoch=0, run_id=0),
+                dispatch=lambda action, args: {'state': 'idle'})
+            bundle.plugins = [control]
+            preview = plugin.adapter.play(name, {'execute': False})
+            with self.assertRaisesRegex(ValueError, 'teaching_playback_requires_explicit_live_teleop'):
+                plugin.adapter.play(name, {'execute': True, 'preview_id': preview['preview_id'],
+                    'workspace_clear': True, 'take_control': True})
+            self.assertEqual(bundle.ros1.published, [])
 
     def test_http_trial_reply_confirms_playback_and_allows_save(self):
         import io
@@ -972,7 +1095,9 @@ class PluginTest(unittest.TestCase):
                           "recordings", "inspect", "start_difference", "play", "action_status"])
         self.assertIn("filename", tool["inputSchema"]["properties"])
         self.assertIn("usage_guide", tool["configSchema"]["properties"])
-        self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["play"], "timeout": 620})
+        from kuavo_teleop.teach import COMPLETION_TIMEOUT
+        self.assertEqual(tool["inputSchema"]["x-completion"], {"actions": ["play"], "timeout": COMPLETION_TIMEOUT})
+        self.assertEqual(tool['inputSchema']['x-action-params']['play']['params'], ['filename', 'speed_scale'])
         self.assertEqual(tool["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
 
     def test_unknown_mode_is_reported_not_raised(self):
@@ -1083,6 +1208,21 @@ class PluginTest(unittest.TestCase):
         teleop = next(t for t in bundle.plugins if t.PREFIX == "teleop_control")
         self.assertFalse(teleop.session.running)
         self.assertEqual(bundle.dispatch("teleop_control", {"action": "stop"})["state"], "idle")
+        self.assertIn('playback_requires_explicit_live_teleop',
+                      bundle.dispatch('teleop_control', {'action': 'play', 'filename': 'clip.jsonl'})['error'])
+        enabled_without_mode = namespace["KuavoBundle"](
+            {"plugins": {"teleop_control": {"enabled": True}}}, "test", ros1, None)
+        self.assertEqual(enabled_without_mode.dispatch('teleop_control', {'action': 'info'})['mode'], 'preview')
+        self.assertIn('playback_requires_explicit_live_teleop',
+                      enabled_without_mode.dispatch('teleop_control', {'action': 'play'})['error'])
+        old_config = namespace["KuavoBundle"]({"plugins": {"arm": {"enabled": True}}}, "test", ros1, None)
+        self.assertNotIn('teleop_control', [t['name'] for t in old_config.get_all_tools()])
+        self.assertNotIn('kuavo5w_teaching', [t['name'] for t in old_config.get_all_tools()])
+        no_plugins = namespace["KuavoBundle"]({}, "test", ros1, None)
+        self.assertFalse(no_plugins._teleop_loaded)
+        self.assertFalse(no_plugins._teaching_loaded)
+        with self.assertRaisesRegex(ValueError, 'plugins.teleop_control.enabled must be a YAML boolean'):
+            namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": "false"}}}, "test", ros1, None)
         disabled = namespace["KuavoBundle"]({"plugins": {"teleop_control": {"enabled": False}}}, "test", ros1, None)
         self.assertEqual(disabled.get_all_tools(), [])
 
@@ -1268,6 +1408,28 @@ URDF_TEXT = (ROOT / "lejurobot/kuavo5-w/resource/kuavo5w_model.urdf").read_text(
 
 
 class LiveExecutorTest(unittest.TestCase):
+    def test_play_card_forwards_speed_and_rejects_invalid_values_before_prepare(self):
+        import tempfile
+        from kuavo_teleop.teach import Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = FakeBundle([0.] * 20)
+            bundle.teleop_recorder = Recorder(folder)
+            executor = types.SimpleNamespace(baseline=lambda: None, prepare=Mock(),
+                recorder=bundle.teleop_recorder)
+            plugin = KuavoTeleopPlugin({'mode': 'live'}, 'test', None, bundle=bundle,
+                executor_factory=lambda *args: executor)
+            plugin._player = types.SimpleNamespace(play=Mock(return_value={'state': 'playing'}))
+            for value in (True, '2', None, 0, .49, 2.01, float('nan'), float('inf')):
+                result = plugin.dispatch('play', {'filename': 'clip.jsonl', 'speed_scale': value})
+                self.assertIn('invalid_speed_scale', result['error'])
+            executor.prepare.assert_not_called()
+            plugin._player.play.assert_not_called()
+            for scale in (.5, 1., 2.):
+                plugin.dispatch('play', {'filename': 'clip.jsonl', 'speed_scale': scale})
+                plugin._player.play.assert_called_with('clip.jsonl', speed=scale)
+            plugin.dispatch('play', {'filename': 'clip.jsonl'})
+            plugin._player.play.assert_called_with('clip.jsonl', speed=1.)
+
     def make(self, q=None, **live):
         from kuavo_teleop.live import LiveExecutor
         bundle = FakeBundle(q if q is not None else [0.] * 20)

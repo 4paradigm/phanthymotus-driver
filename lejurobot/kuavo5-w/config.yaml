@@ -59,6 +59,7 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
+  # New installations explicitly opt in; upgrades keep their existing config.
   teleop_control:
     enabled: true
     # Canvas start prepares BaseArm; dual grip anchors to fresh measured joints.
@@ -67,6 +68,7 @@ plugins:
       require_chord: false
       rate_hz: 30
       max_joint_speed_rad_s: 0.3
+  kuavo5w_teaching: {enabled: true}
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}

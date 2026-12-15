@@ -1,18 +1,22 @@
 # 库瓦索 5-W PICO 遥操与示教
 
-画布连接 `teleop_device → teleop_control`；`kuavo5w_teaching` 是同一驱动的独立卡，不需要接线。默认配置为 `mode: live`，双 Grip 建立实测关节基准并接通；松开任一握把暂停下发。需要重新建立基准时，先松握，再长按 X+A 一秒。录制在遥操卡完成，示教卡使用与宇树 G1 相同的网页工作台，支持设备检查、录制、试运行、保存技能、预览和运行。
+画布连接 `teleop_device → teleop_control`；`kuavo5w_teaching` 是同一驱动的独立卡，不需要接线。首次部署的镜像配置明确设置 `mode: live`；旧持久配置不会因升级自动启用新运动卡，需要显式设置 `plugins.teleop_control.enabled: true` 和 `mode: live`。双 Grip 建立实测关节基准并接通；松开任一握把暂停下发。需要重新建立基准时，先松握，再长按 X+A 一秒。录制在遥操卡完成，示教卡使用与宇树 G1 相同的网页工作台，支持设备检查、录制、试运行、保存技能、预览和运行。
 
 ## 现场使用
 
 机器人应稳定站立，关节反馈和运行时 URDF 可用，急停在手，官方 VR 控制已退出。画布启动后，`teleop_control` 会准备 BaseArm 控制并保持当前实测手臂位置。PICO 头显连接后，双握开始跟随。`teleop_control.info` 的 `mode` 应是 `live`；双握后 `preview_engaged: true`，`live.published` 持续增长，`live.measured` 有左右两条关节链。PICO 的当前姿态取自机器人实测关节反馈，不取 IK 目标。
 
-若设备上已有持久化的 `/config/config.yaml` 且其中仍写 `plugins.teleop_control.mode: preview`，它会覆盖镜像默认配置；改为 `live` 并重启驱动。`mode: preview` 仍可用于纯预览，绝不会驱动机器人。
+若设备上已有持久化的 `/config/config.yaml`，它会覆盖镜像默认配置。缺少 `teleop_control` 时遥操和默认示教卡均不加载；显式启用遥操但未写 `mode: live` 时仅提供纯预览，回放也会拒绝。现场确认后在持久配置中启用并重启驱动。
 
 `kuavo5w_teaching` 选择「录制技能」打开与 G1 相同的工作台。先检查设备，按页面步骤录制并试运行，现场确认效果后保存。技能资产绑定录制文件和运行时模型摘要；每次运行需先预览，使用本次返回的 `preview_id`。导入动作包后仍需本机试运行确认。
 
 画布先启动 `teleop_control`，再调用 `record_start` 开始录制；这个动作不负责接通运动，在 PICO 上双握后双臂才跟随。若画布未启动，`record_start` 会返回明确错误，避免生成空录制。录制文件保留头部实测值作为旧格式字段，回放只执行双臂关节。
 
 `teleop_control.start_difference` 传录制文件的 `filename`，只读返回当前双臂关节减去录制首帧关节的 14 个弧度差及最大绝对差；它不会移动机器人。`teleop_control.play` 返回的 `action_id` 可传给 `action_status` 查看该次回放是否仍在运行、已完成或出错；此接口只保留最近一次回放，不查询示教卡的试运行。示教卡试运行结果看 `kuavo5w_teaching.info` 的 `draft.trial`。
+
+`teleop_control` 选择 `play` 后，卡面可设置 `speed_scale`（回放倍速），范围 `0.5～2`，默认 `1`：`0.5` 表示半速、`2` 表示两倍时间轴速度。`kuavo5w_teaching` 的 `preview` 和「运行技能」使用同名参数；预览会把本次倍率放入 `execution_arguments`，正式执行须使用相同倍率，修改后需重新预览。示例：先预览 `{"asset_id":"<ID>","speed_scale":0.5}`，再按返回的 `execution_arguments` 确认并运行。倍率仅用于本次录制回放；移向起点保持原限速，实时 PICO 遥操和工作台试运行保持原设置。
+
+回放仍限制每次下发的关节变化量和跟随误差，实际动作速度可能达不到请求倍率。`play` 返回值和状态的 `speed_scale` 表示本次请求的时间轴倍率。慢速会延长动作时间，完成等待上限为 1500 秒；超过回放时间预算的录制会在运动前拒绝，需选择更快倍率或更短录制。
 
 保存技能返回的 `asset_id` 与该草稿的 `id` 相同，也是技能定义中 `taught-<asset_id>` 的后缀；保存成功页会显示可选中复制的 ASSET_ID。预览、运行和导出可传 32 位 ID，或直接传对应的 `<asset_id>.json` 文件名，但不接受目录路径。导出时调用 `kuavo5w_teaching.export` 并传 `asset_id`，返回动作包的设备路径；导入时在 `kuavo5w_teaching.import` 选择 `.motus-skill` 文件，上传后会生成待本机试运行的草稿，不会直接执行或启用。标准部署的持久目录为 `/opt/phanthy-motus/data/kuavo5w/`：录制在 `teleop_recordings/`，技能资产在 `skills/<asset_id>.json`，导出包在 `skills/exports/<asset_id>.motus-skill`，导入草稿在 `skills/drafts/`。上传原件暂存在驱动容器的 `/work/uploads/`；若设置了 `KUAVO_DATA_DIR` 或自定义 `recording_dir`，以相应配置和 `export.path` 返回值为准。
 

@@ -1214,21 +1214,23 @@ class KuavoBundle:
         plugins_cfg = config.get('plugins', {})
         teleop_config = plugins_cfg.get('teleop_control')
         if teleop_config is None:
-            # The card ships in this image, so a deployment whose config.yaml
-            # predates it must not need a manual edit to see it. An explicit
-            # plugins.teleop_control entry always wins, including enabled: false.
-            teleop_config = {'enabled': True, 'mode': 'live'}
-            print('[bundle] plugins.teleop_control absent: enabling live teleop', flush=True)
-        self._teleop_loaded = bool(teleop_config.get('enabled', False))
+            # Persisted operator configs survive image upgrades. Absence must
+            # never turn a newly shipped motion card on automatically.
+            teleop_config = {'enabled': False}
+        if not isinstance(teleop_config, dict) or type(teleop_config.get('enabled', False)) is not bool:
+            raise ValueError('plugins.teleop_control.enabled must be a YAML boolean')
+        self._teleop_loaded = teleop_config.get('enabled', False)
         if self._teleop_loaded:
             from kuavo_teleop import KuavoTeleopPlugin
             self.plugins.append(KuavoTeleopPlugin(teleop_config, namespace, ros2_node,
                                                  bundle=self))
-        teaching_config = plugins_cfg.get('teaching')
+        teaching_config = plugins_cfg.get('kuavo5w_teaching', plugins_cfg.get('teaching'))
         if teaching_config is None:
             # Teaching only makes sense next to the teleop card that feeds it.
             teaching_config = {'enabled': self._teleop_loaded}
-        self._teaching_loaded = bool(teaching_config.get('enabled', False))
+        if not isinstance(teaching_config, dict) or type(teaching_config.get('enabled', False)) is not bool:
+            raise ValueError('plugins.kuavo5w_teaching.enabled must be a YAML boolean')
+        self._teaching_loaded = teaching_config.get('enabled', False)
         if self._teaching_loaded:
             from kuavo_teleop.teaching import KuavoTeachingPlugin
             self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
@@ -1239,21 +1241,25 @@ class KuavoBundle:
         self.base_servo = BaseServo(self, ros2_node)
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
+            if 'teleop_control' in plugin_config:
+                plugin_config['teleop_control'] = teleop_config
+            if 'kuavo5w_teaching' in plugin_config:
+                plugin_config['kuavo5w_teaching'] = teaching_config
             # Preserve old deployments, but an explicit new setting wins.
             if 'base_drive' not in plugin_config and 'loco' in plugin_config:
                 plugin_config['base_drive'] = plugin_config['loco']
             plugin_config.pop('loco', None)
+            plugin_config.pop('teaching', None)
             if ('controlled_spatial' in plugin_config
                     and plugin_config['controlled_spatial'].get('enabled', True)):
                 plugin_config.setdefault('spatial_map', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "teleop_control", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         if self._teleop_loaded:
-            # Loaded either from an explicit config entry or the shipped default;
-            # _enabled is built from config alone, so add it back here.
+            # Also covers configurations that use the legacy teaching key.
             self._enabled.add('teleop_control')
         if getattr(self, '_teaching_loaded', False):
             self._enabled.add('kuavo5w_teaching')

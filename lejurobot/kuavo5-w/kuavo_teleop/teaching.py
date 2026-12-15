@@ -28,13 +28,14 @@ except ModuleNotFoundError as exc:
 
 from .live import LiveExecutor
 from .model import ARM_NAMES, SIDES
-from .teach import MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, list_recordings, read_recording
+from .teach import (COMPLETION_TIMEOUT, MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, check_playback_duration,
+                    list_recordings, read_recording, speed_scale_field, validate_speed_scale)
 
 
 class KuavoTeachingAdapter:
     title = "库瓦索 5-W · 双臂"
     resources = ["arm_l", "arm_r"]
-    completion_timeout = 750
+    completion_timeout = COMPLETION_TIMEOUT
     presentation = {
         "session_start": "controller",
         "joint_groups": [{"label": "左臂", "count": 7}, {"label": "右臂", "count": 7}],
@@ -44,7 +45,8 @@ class KuavoTeachingAdapter:
         "trial_hint": "恢复物体布置。先低速移动到录制起点，再按原时间回放。",
         "conditions_placeholder": "例如：物体位置与示教时一致，移向起点及录制动作的路径畅通。",
     }
-    replay_instruction = ("由库瓦索原遥操执行器限速移动到录制起点，再按录制时间回放双臂。"
+    replay_instruction = ("由库瓦索原遥操执行器限速移动到录制起点，再按 speed_scale 指定的 0.5～2 倍速回放双臂，默认 1 倍。"
+                          "预览和执行须使用相同倍率，修改倍率后需重新预览；实际速度受双臂限速约束。"
                           "确认须覆盖移向起点的路径和录制动作空间。停止仅确认停止发送指令，"
                           "不表示机器人已物理静止；动作效果仍需现场确认。")
     checks = (("feedback", "本体反馈"), ("model", "运行时模型"),
@@ -217,16 +219,20 @@ class KuavoTeachingAdapter:
             return {"ready": False, "can_trial": False, "error": str(exc)}
 
     def play(self, filename, args):
+        speed = validate_speed_scale(args.get('speed_scale', 1.))
         with self._lock:
             if self.info()["busy"]:
                 raise ValueError("stop_teleop_grips_before_playback")
             recording = self.inspect(filename)
+            _, frames = read_recording(self._path(filename))
+            check_playback_duration(frames, speed)
             context = self.execution_context()
-            signature = (filename, recording["sha256"], context)
+            signature = (filename, recording["sha256"], context, speed)
             if not args.get("execute"):
                 ident = uuid4().hex
                 self.preview = (ident, time.monotonic()+60, signature)
                 return {"preview_id": ident, "executed": False,
+                        "requested_speed_scale": speed, "speed_scale": speed,
                         "duration_seconds": recording["duration_seconds"], "binding": recording["binding"],
                         "binding_label": self.title, "description": self.presentation["trial_hint"]}
             if not args.get("preview_id") or args.get("workspace_clear") is not True or args.get("take_control") is not True:
@@ -234,6 +240,8 @@ class KuavoTeachingAdapter:
             preview = self.preview
             if not preview or preview[0] != args["preview_id"] or preview[1] <= time.monotonic() or preview[2] != signature:
                 raise ValueError("teaching_preview_mismatch_or_expired")
+            if self.control and (self.control.mode != "live" or self.control._executor is None):
+                raise ValueError("teaching_playback_requires_explicit_live_teleop")
             self.preview = None
             if self.control:
                 self._call("stop")
@@ -242,7 +250,7 @@ class KuavoTeachingAdapter:
                 executor = LiveExecutor(self.bundle, {'recording_dir': str(self.recorder.directory)})
                 self.bundle.teleop_recorder = self.recorder
             executor.prepare()
-            result = self.player.play(filename)
+            result = self.player.play(filename, speed=speed)
             return dict(result, state="running")
 
     def wait(self, action_id):
@@ -258,6 +266,36 @@ class KuavoTeachingAdapter:
         return {"action_id": action_id, "status": "error", "result": {"reason": "completion_timeout"}}
 
 
+class KuavoTeachingWorkbench(TeachingPlugin):
+    """Keep Kuavo's optional replay speed local to its own card schema."""
+
+    def get_tools(self):
+        tools = super().get_tools()
+        schema = tools[0]['inputSchema']
+        schema['properties']['speed_scale'] = speed_scale_field()
+        for action in ('preview', 'run'):
+            schema['x-action-params'][action]['params'].append('speed_scale')
+        return tools
+
+    def _validate(self, action, args):
+        if action in ('preview', 'run'):
+            validate_speed_scale(args.get('speed_scale', 1.))
+        super()._validate(action, args)
+
+    def _run(self, args):
+        result = super()._run(args)
+        if result.get('executed') is False:
+            result['execution_arguments']['speed_scale'] = args.get('speed_scale', 1.)
+        return result
+
+    def dispatch(self, action, args):
+        # Canvas retains hidden values after switching action. A stale speed
+        # must never prevent stop/info/save or alter a workbench trial.
+        if action not in ('preview', 'run'):
+            args = {key: value for key, value in args.items() if key != 'speed_scale'}
+        return super().dispatch(action, args)
+
+
 class KuavoTeachingPlugin:
     PREFIX = "kuavo5w_teaching"
 
@@ -268,7 +306,7 @@ class KuavoTeachingPlugin:
         if self.recorder is None:
             self.recorder = bundle.teleop_recorder = Recorder((plugin_cfg or {}).get("recording_dir"))
         self.adapter = KuavoTeachingAdapter(bundle, self.recorder)
-        self.workbench = TeachingPlugin(self.adapter, self.recorder.directory.parent / "skills", self.PREFIX)
+        self.workbench = KuavoTeachingWorkbench(self.adapter, self.recorder.directory.parent / "skills", self.PREFIX)
 
     def get_tool(self):
         return self.workbench.get_tools()[0]
