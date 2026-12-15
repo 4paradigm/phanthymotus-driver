@@ -360,7 +360,7 @@ class JointRepeatChannel:
             self._stop()
 
     def send(self, publish, duration_ms):
-        if not callable(publish) or type(duration_ms) is not int or not 0 <= duration_ms <= 60000:
+        if not callable(publish) or type(duration_ms) is not int or duration_ms < 0:
             raise ValueError("invalid_arm_repeat_request")
         with self.lock:
             self._stop()
@@ -377,17 +377,25 @@ class JointRepeatChannel:
                 return
             cancel = self.cancel
             def repeat():
-                deadline = time.monotonic()+duration_ms/1000.
-                next_due = time.monotonic()+.01
+                # arm_control accepts any non-negative integer duration. Keep
+                # the deadline in integer ns and wait at most one 100 Hz tick.
+                now = time.monotonic_ns()
+                deadline = now + duration_ms * 1_000_000
+                next_due = now + 10_000_000
                 try:
-                    while not cancel.wait(max(0., min(next_due, deadline)-time.monotonic())):
-                        if time.monotonic() >= deadline:
+                    while not cancel.wait(max(0, min(next_due, deadline) - time.monotonic_ns()) / 1e9):
+                        if time.monotonic_ns() >= deadline:
                             break
                         publish()
-                        next_due = max(next_due+.01, time.monotonic())
+                        next_due = max(next_due + 10_000_000, time.monotonic_ns())
                 except Exception as exc:
                     self.last_error = str(exc)
                 finally:
                     self.lease.release()
             self.thread = threading.Thread(target=repeat, name="a3-arm-repeat", daemon=True)
-            self.thread.start()
+            try:
+                self.thread.start()
+            except BaseException:
+                self.thread = None
+                self.lease.release()
+                raise

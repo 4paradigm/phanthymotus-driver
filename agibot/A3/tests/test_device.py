@@ -2681,6 +2681,31 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.velocity, [0.0] * 7)
         self.assertEqual(msg.effort, [0.0] * 7)
 
+    def test_arm_send_long_hold_can_be_stopped_and_replaced(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        self.addCleanup(arm.stop)
+        publisher = self.nodes.arm_command_pub
+        repeat = threading.Event()
+        publish = publisher.publish
+
+        def observe(frame):
+            publish(frame)
+            if len(publisher.published) >= 2:
+                repeat.set()
+
+        with patch.object(publisher, "publish", side_effect=observe):
+            result = arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 120_000})
+            self.assertEqual(result["duration_ms"], 120_000)
+            self.assertTrue(repeat.wait(1.))
+            thread = self.nodes._arm_repeat_channel.thread
+            self.assertEqual(arm.dispatch("stop", {})["state"], "idle")
+            self.assertFalse(thread.is_alive())
+        count = len(publisher.published)
+        arm.dispatch("send", {"right": [0.] * 7, "duration_ms": 0})
+        self.assertEqual(len(publisher.published), count + 1)
+        with self.assertRaisesRegex(ValueError, "duration_ms"):
+            arm.dispatch("send", {"left": [0.] * 7, "duration_ms": -1})
+
     def test_arm_control_rejects_wrong_count(self):
         arm = find_plugin(self.plugins, "arm_control")
         with self.assertRaises(ValueError):
