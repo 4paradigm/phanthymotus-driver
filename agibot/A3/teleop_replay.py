@@ -12,6 +12,7 @@ from .teleop_trajectory import MAX_DURATION_NS, model_limits
 REPLAY_START_TOLERANCE = .05  # 起点差异的显示参考，回放从当前实测姿态低速接近。
 START_SPEED_RAD_S = .1
 REPLAY_SPEED_RAD_S = .5
+ACCELERATED_REPLAY_SPEED_RAD_S = 2.  # 仅 Teaching 最终生效倍率大于 1 时使用。
 MIN_SPEED_SCALE = .5
 MAX_SPEED_SCALE = 2.
 # 一拍最多覆盖的原始 100 Hz 帧数。限制极密导入轨迹的单次查找开销。
@@ -47,6 +48,7 @@ def _recording_timing(frames, requested=1.):
     """按整段最快的单关节片段限制倍率，同时预留回放和停稳时间。"""
     if len(frames) < 2 or type(frames[0][0]) is not int or frames[0][0] != 0:
         raise ValueError("trajectory_time")
+    # 按原速限速估算最慢的步数，避免缩短慢放和被限回原速时的超时预算。
     step = REPLAY_SPEED_RAD_S * ReferenceExecutor.PERIOD_NS / 1e9
     elapsed = frame_cost = 0
     maximum = MAX_SPEED_SCALE
@@ -57,7 +59,7 @@ def _recording_timing(frames, requested=1.):
             raise ValueError("trajectory_time")
         delta = _distance(prior, target)
         if delta:
-            maximum = min(maximum, REPLAY_SPEED_RAD_S * (t1 - t0) / 1e9 / delta)
+            maximum = min(maximum, ACCELERATED_REPLAY_SPEED_RAD_S * (t1 - t0) / 1e9 / delta)
         # 到达录制时刻后，按最小步长估算还需几拍，每拍预留允许的最大间隔。
         cost = max(1, math.ceil((delta - 1e-12) / step)) * ReferenceExecutor.MAX_GAP_NS
         elapsed = max(elapsed, t1) + cost
@@ -105,6 +107,7 @@ class Replay:
         self._requested = validate_speed_scale(speed_scale)
         self.frames = tuple((stamp, _joints(q)) for stamp, q in frames)
         self._max_scale, self._scale, self._playback_budget = _recording_timing(self.frames, self._requested)
+        self._speed_limit = ACCELERATED_REPLAY_SPEED_RAD_S if self._scale > 1. else REPLAY_SPEED_RAD_S
         self._elapsed_ns = 0
         self.active, self.reason = True, "moving_to_start"
         self._owner = self._previous = self._last_write = None
@@ -215,7 +218,7 @@ class Replay:
                     deadline = min(deadline, self._start_sent + SETTLE_NS)
                     advance = advance and feedback_ns > self._start_sent
             else:
-                index, position, advance = self._waypoint(gap, REPLAY_SPEED_RAD_S * dt)
+                index, position, advance = self._waypoint(gap, self._speed_limit * dt)
 
         frame = ReferenceFrame(JOINT_NAMES, position, ZERO, ZERO, index, now, deadline, offline=False)
         self.bus.record(self._owner, frame)

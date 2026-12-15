@@ -4,7 +4,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const html = require('node:fs').readFileSync(__dirname + '/../skill_workbench/workbench.html', 'utf8');
 
-async function openPage(imported = false) {
+async function openPage(imported = false, maxSpeed = 1.5) {
   const elements = {};
   const element = () => ({
     classList: {add(){}, remove(){}, toggle(){}}, options: [{}], value: '',
@@ -25,7 +25,7 @@ async function openPage(imported = false) {
   require('node:vm').runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
     parent, window, document, clearTimeout(){}, setTimeout(fn, ms){ if (ms === 1000) poll = fn; },
   });
-  const recording = {filename:'current.json', duration_seconds: 5, min_speed_scale: 0.5, max_speed_scale: 1.5};
+  const recording = {filename:'current.json', duration_seconds: 5, min_speed_scale: 0.5, max_speed_scale: maxSpeed};
   const draft = {id: 'draft', recording};
   if (imported) draft.imported = {metadata: {name:'测试'}};
   const calls = [], info = {draft, busy: false, presentation:{manage_recordings:true}};
@@ -50,7 +50,7 @@ async function openPage(imported = false) {
           return reply(inspected);
         }
         case 'trial': {
-          const speed = {requested_speed_scale: args.speed_scale, speed_scale: Math.min(1.5, args.speed_scale)};
+          const speed = {requested_speed_scale: args.speed_scale, speed_scale: Math.min(recording.max_speed_scale, args.speed_scale)};
           if (args.execute === false) {
             if (port.deferTrial) { port.late = () => reply({...speed, preview_id: 'preview'}); return; }
             return reply({...speed, preview_id: 'preview'});
@@ -92,6 +92,23 @@ test('trial validates the input and sends the original speed for preview and con
   const trials = calls.filter(x => x.action === 'trial');
   assert.deepEqual(trials.map(x => [x.execute, x.speed_scale]), [[false, 2], [true, 2]]);
   assert.equal(trials[1].preview_id, 'preview');
+});
+
+test('ordinary and imported trials can use the full 2x allowed by the recording', async () => {
+  for (const imported of [false, true]) {
+    const {el, calls, enter} = await openPage(imported, 2);
+    enter('2');
+    assert.doesNotMatch(el['speed-hint'].textContent, /调整为/);
+    await el['trial-btn'].onclick();
+    if (!imported) {
+      assert.equal(el['confirm-speed'].textContent, '回放倍速 2×');
+      el['confirm-control'].checked = true;
+      el['confirm-control'].onchange();
+      await el['confirm-go'].onclick();
+    }
+    const trials = calls.filter(x => x.action === 'trial');
+    assert.deepEqual(trials.map(x => [x.execute, x.speed_scale]), [[false, 2], [true, 2]]);
+  }
 });
 
 test('imported trial locks its speed until completion and only polls ordinary status', async () => {

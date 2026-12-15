@@ -60,8 +60,9 @@ class ReplayTempoTest(unittest.TestCase):
             "active": True, "requested_speed_scale": 1., "speed_scale": 1., "current_speed_scale": 1.,
             "min_speed_scale": .5, "max_speed_scale": 2.})
 
-    def test_peak_joint_on_either_arm_caps_request_and_preserves_original_output_limit(self):
-        frames = [(0, pose()), (10_000_000, pose(.001, .001)), (25_000_000, pose(.001, .007))]
+    def test_peak_joint_on_either_arm_caps_request_at_two_rad_per_second(self):
+        # 旧文件右腕 5 ms 走 0.008 rad，最快片段为 1.6 rad/s。
+        frames = [(0, pose()), (10_000_000, pose(.001, .001)), (15_000_000, pose(.001, .009))]
         self.assertEqual(recording_speed_bounds(frames), (.5, 1.25))
         self.start(frames, 2.)
         self.assertEqual(self.replay.status()["current_speed_scale"], 1.25)
@@ -72,23 +73,41 @@ class ReplayTempoTest(unittest.TestCase):
         self.assertEqual(self.tick(), "settling")
         self.assertEqual(self.writes[-1], frames[-1][1])
         self.assertEqual(self.tick(), "replay_completed")
-        # 时间戳偏密的旧录制仍由原逐拍限速保护，不再加速。
-        self.start(line(1, step=.009), 2.)
-        self.assertEqual(self.replay.speed_info()["max_speed_scale"], 1.)
+
+    def test_slow_normal_and_capped_to_normal_replay_keep_original_step(self):
+        # 旧文件单步未越界，但最快片段已超过 2 rad/s。
+        frames = [(0, pose()), (4_000_000, pose(.009))]
+        for requested in (.5, 1., 2.):
+            with self.subTest(requested=requested):
+                self.start(frames, requested)
+                self.assertEqual(self.replay.speed_info()["max_speed_scale"], 1.)
+                self.assertEqual(self.replay.speed_info()["speed_scale"], min(1., requested))
+                self.tick()
+                self.tick()
+                self.assertEqual(self.writes[-1], pose(.005))
+                self.assertEqual(self.tick(), "settling")
+                self.assertEqual(self.tick(), "replay_completed")
+
+    def test_double_speed_reaches_two_rad_per_second_without_changing_the_send_period(self):
+        frames = [(i * 10_000_000, pose(.005 * i, -.01 * i)) for i in range(11)]
+        self.start(frames, 2.)
+        self.assertEqual(self.replay.speed_info()["speed_scale"], 2.)
         self.tick()
-        self.tick()
-        self.assertEqual(self.writes[-1], pose(.005))
+        for _ in range(5):
+            self.tick()
+        self.assertEqual(self.writes, [q for _, q in frames[::2]])
+        self.assertEqual(self.tick(), "replay_completed")
 
     def test_hundred_hz_retiming_reaches_exact_end_at_fixed_output_cadence(self):
         for speed, ticks in ((.5, 200), (1., 100), (1.25, 80), (2., 50)):
             with self.subTest(speed=speed):
-                self.start(line(step=.0025), speed)
+                self.start(line(step=.005), speed)
                 self.assertEqual(self.tick(), "replaying")
                 for i in range(1, ticks + 1):
                     self.tick(5)
                     self.assertEqual(len(self.writes), i)
                     self.tick(5)
-                    self.assertAlmostEqual(self.writes[-1][0], i * speed * .0025)
+                    self.assertAlmostEqual(self.writes[-1][0], i * speed * .005)
                 self.assertEqual(self.replay.reason, "settling")
                 self.assertEqual(self.replay.status()["frame"], 101)
                 self.assertTrue(self.replay.status()["active"])
@@ -114,15 +133,15 @@ class ReplayTempoTest(unittest.TestCase):
         self.assertEqual(self.tick(), "replay_completed")
 
     def test_approach_is_unscaled_and_late_ticks_obey_actual_step_limit(self):
-        self.start(line(step=.0025), 2.)
+        self.start(line(step=.01), 2.)
         self.assertEqual(self.tick(measured=pose(-.003)), "moving_to_start")
         self.tick()
         self.assertEqual(self.tick(), "replaying")
         self.assertEqual(self.writes, [pose(-.002), pose(-.001), pose()])
         self.tick(12)
-        self.assertAlmostEqual(self.writes[-1][0], .006)
+        self.assertAlmostEqual(self.writes[-1][0], .024)
         self.tick(30)
-        self.assertAlmostEqual(self.writes[-1][0], .016)
+        self.assertAlmostEqual(self.writes[-1][0], .064)
         self.assertEqual(self.tick(31), "command_deadline_missed")
         self.assertIsNone(self.bus.owner)
 

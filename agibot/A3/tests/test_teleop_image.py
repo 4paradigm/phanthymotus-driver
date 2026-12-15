@@ -28,8 +28,12 @@ class ImageTests(unittest.TestCase):
 
     def test_image_runs_selfcheck_after_modules_and_model_are_copied(self):
         dockerfile = (A3/"Dockerfile").read_text()
-        self.assertLess(dockerfile.index("COPY teleop_bridge.py"), dockerfile.index("teleop_selfcheck --image"))
-        self.assertLess(dockerfile.index("COPY resource/"), dockerfile.index("teleop_selfcheck --image"))
+        before_check = dockerfile[:dockerfile.index("python3 -m agibot.A3.teleop_selfcheck --image")]
+        copied = {name for line in before_check.splitlines() if line.startswith("COPY ")
+                  and line.split()[-1] == "/work/agibot/A3/" for name in line.split()[1:-1]}
+        self.assertIn("teleop_selfcheck.py", copied)
+        self.assertIn("teleop_bridge.py", copied)
+        self.assertIn("COPY resource/ /work/agibot/A3/resource/", before_check)
         self.assertIn("--only-binary=:all:", dockerfile)
         self.assertIn("python3 -m pip check", dockerfile)
         self.assertNotIn("COPY tests/", dockerfile)

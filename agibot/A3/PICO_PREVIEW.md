@@ -7,7 +7,7 @@
 - **`live` 模式（`config.yaml` 默认启用，用于真机 14 关节双臂遥操）**：
   - 开启「智能控制」时，已连线的 Control [自动关闭 `motion_player`](#motion_player-自动启停)。若无法确认 MDU `10.42.10.12:56444` 已停止监听，实机遥操不会启动。
   - 实时监测 MDU `GetAction`（`MOTION` / `RUNNING`，4 秒低频查询）、急停开关（三路硬件/无线/软件急停显式解码）及 `/motion/control/arm_joint_command` 外部写入流；任一条件不满足或检测到外部命令立即暂停。
-  - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`，默认限速 `0.5 rad/s` + `120 ms` 平滑）。
+  - 通过共享 `RobotReferenceBus` + `RosJointReferenceWriter` 以 100 Hz 发布完整 14 关节 `JointState`（velocity/effort 置零，严格 `gap_policy=halt`）。实时跟随的单关节指令限速为 `0.5 rad/s`，平滑时间为 `120 ms`。
   - 数值跟随使用连续指令种子与 `4 cm / 0.25 rad` 单步上限，避免小步长被静摩擦/重力下垂抵消；腰部平衡微动容差为 `0.15 rad`，超限时优雅暂停提示重标定。
   - 生产 Dockerfile 仅打包正式运行模块，不包含离线工程脚本（`teleop_behavior.py`、`teleop_probe.py`、`teleop_evidence.py`）。
 - **`preview` 模式（在驱动配置中设置 `default_mode: "preview"` 并重启驱动）**：
@@ -20,7 +20,10 @@
 - **ADU** 只更新 A3 驱动镜像。双臂正逆运动学所需的数值依赖在精简后占约 295 MB，实测 `release.261215.6a7bcba` 镜像总大小为 1,732,836,859 字节。PICO 和 G1 镜像保持原样。
 - **HDU** 由现场运维人员独立安装和更新[转发自启服务](../../scripts/a3-pico-forward/README.md#hdu-开机自启)。更新 A3 容器不会同步 HDU 文件。转发脚本或服务文件变更时，在头显断开后按安装说明更新这两个文件、重新加载 systemd 并重启对应实例，再验证配对页。
 - **Control 直接回放** 与 G1 一样，`play` 只填 `filename`。**点「执行」会直接低速移至录制起点，再原速回放，没有二次确认。** 执行前请确认全程路径畅通。只读检查用 `inspect` 和 `start_difference`。
-- **[回放倍速](README.md#调整回放倍速)** 仅在 Teaching 试运行或运行技能前设置，范围 0.5～2 倍，默认 1 倍。回放过程中倍速固定。关节限速继续生效，PICO 输入、录制和低速移至起点不受影响。
+- **[回放倍速](README.md#调整回放倍速)** 仅在 Teaching 试运行或运行技能前设置，范围 0.5～2 倍，默认 1 倍。回放过程中倍速固定。
+- **单关节指令限速** 仅在 Teaching 实际采用的倍率超过 1 倍时提高到 2.0 rad/s。原速和慢速回放、实时跟随与录制仍限 0.5 rad/s。移至起点始终限 0.1 rad/s。指令调度仍为 100 Hz。旧录制和导入动作如果选择加速，执行速度可能高于旧版，请重新核对预览。
+
+加速回放仅经过离线验证。移至起点、逐拍限速、折返和停稳等待都会影响总时长，无法保证精确耗时。下文的历史实测数据不能证明加速回放中断时实机能立即停稳，仍需在受控现场验证[停稳回执与实际停稳情况](#双臂断流和停稳回执)。
 
 实机跟踪沿用 300 ms 输入时效、200 ms 反馈时效和 150 ms 求解预算，取各自到期时间中的最早值。已经发令后，单次调度间隔超过 30 ms 会停发。桥接进程沿用原始指令截止时间。录制不会延长上述时间。
 

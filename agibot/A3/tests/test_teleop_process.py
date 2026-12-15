@@ -133,7 +133,9 @@ class ProcessCardTests(unittest.TestCase):
         card.process = Mock()
         args = {"filename": "a"}
         with patch.object(card, "_rpc", return_value={"state": "running"}) as rpc, patch.object(card, "_monitor_replay"):
-            self.assertEqual(card.dispatch("play", dict(args, speed_scale=.5))["error"], "use_teaching_for_speed_scale")
+            for speed in (.5, 2.):
+                self.assertEqual(card.dispatch("play", dict(args, speed_scale=speed))["error"],
+                                 "use_teaching_for_speed_scale")
             self.assertEqual(card.dispatch("play", dict(args, execute=False))["error"], "use_inspect_before_replay")
             rpc.assert_not_called()
             result = card.dispatch("play", dict(args, expected_mapping="hidden", expected_checksum="old"))

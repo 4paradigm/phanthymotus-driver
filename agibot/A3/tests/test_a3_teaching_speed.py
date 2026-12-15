@@ -59,13 +59,24 @@ class TeachingSpeedTests(unittest.TestCase):
             request.assert_not_called()
             info.assert_not_called()
 
+    def test_trial_at_full_tracking_speed_can_run_at_double_speed(self):
+        self.assertEqual(self.call("inspect", self.draft)["recording"]["max_speed_scale"], 2.)
+        trial = self.trial(speed_scale=2.)
+        self.assertEqual(trial["speed_scale"], 2.)
+        self.assertEqual(self.control.plays[0]["speed_scale"], 2.)
+
     def test_trial_binds_requested_speed_even_when_limited_to_same_target(self):
-        # The test recording already moves at 0.5 rad/s at normal speed.
+        # A legacy clip with a 1.6 rad/s peak is limited to 1.25x.
+        self.control.status["session"]["mapped"] = True
+        self.draft = {"draft_id": self.call("new", {})["id"]}
+        self.call("record", self.draft)
+        self.control.capture.append(15_000_000, (.013,) + (0.,)*13)
+        self.call("finish", self.draft)
         inspected = self.call("inspect", self.draft)["recording"]
         preview = self.call("trial", dict(self.draft, execute=False, speed_scale=2.))
         self.assertEqual(preview["requested_speed_scale"], 2.)
         self.assertEqual(preview["speed_scale"], inspected["max_speed_scale"])
-        self.assertLess(preview["speed_scale"], 1.5)
+        self.assertEqual(preview["speed_scale"], 1.25)
         self.assertEqual(preview["min_speed_scale"], inspected["min_speed_scale"])
         for speed in (1.5, 2.):
             with self.assertRaisesRegex(ValueError, "teaching_preview_expired"):
@@ -106,6 +117,13 @@ class TeachingSpeedTests(unittest.TestCase):
         self.control.last_action["action_id"] = str(result["action_id"])
         self.assertEqual(marked_strings(self.call("info", {})), [])
         self.assertEqual(marked_strings(self.service.pending), [])
+
+    def test_saved_skill_can_preview_and_run_at_double_speed(self):
+        preview = self.call("preview", {"asset_id": self.save_skill(), "speed_scale": 2.})
+        self.assertEqual(preview["speed_scale"], 2.)
+        args = dict(preview["execution_arguments"], workspace_clear=True, take_control=True)
+        self.assertEqual(self.call("run", args)["speed_scale"], 2.)
+        self.assertEqual(self.control.plays[-1]["speed_scale"], 2.)
 
     def test_stale_live_speed_actions_cannot_affect_a_running_trial_or_block_stop(self):
         trial = self.trial(speed_scale=.75)
