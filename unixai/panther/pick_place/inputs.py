@@ -169,6 +169,10 @@ class ObservationInputs:
         self._topics = []
         self._generation = 0
         self._buffers = {name: deque(maxlen=40) for name in ("rgb", "depth", "objects")}
+        # When each stream last delivered a valid message. snapshot() discards
+        # buffered frames from before its window, so readiness cannot be read
+        # from the buffers: at camera rate they are empty right after a restart.
+        self._last_received = {}
         self._errors = {}
         self._publishers = None
         self._session_id = uuid4().hex
@@ -242,6 +246,7 @@ class ObservationInputs:
         self._session_id = uuid4().hex
         for buffer in self._buffers.values():
             buffer.clear()
+        self._last_received.clear()
         self._condition.notify_all()
 
     def _read(self, outbox, generation):
@@ -331,6 +336,7 @@ class ObservationInputs:
                              "objects": [{key: obj[key] for key in ("name", "position", "confidence")}
                                          for obj in objects], "received_at": now}
                 self._buffers[name].append(entry)
+                self._last_received[name] = entry["received_at"]
                 self._errors.pop(name, None)
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
                 self._errors[name] = str(exc)
@@ -345,8 +351,9 @@ class ObservationInputs:
         with self._condition:
             now = time.time()
             self._expire_frames(now)
-            missing = [name for name, values in self._buffers.items()
-                       if not values or now - values[-1]["received_at"] > (5 if name == "objects" else MAX_FRAME_AGE)]
+            missing = [name for name in self._buffers
+                       if name not in self._last_received
+                       or now - self._last_received[name] > (5 if name == "objects" else MAX_FRAME_AGE)]
             error = next(iter(self._errors.values()), None)
             if not self._topics:
                 error = "Connect RGB, depth and VOP inputs and start the card"

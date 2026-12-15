@@ -290,6 +290,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._arm_fault = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
@@ -307,6 +308,7 @@ class PantherDriverTest(unittest.TestCase):
                 captured.update(targets)
                 with device._arm_lock:
                     device._arm_active = None
+                    device._arm_fault = None
                 completed.set()
 
             device._run_arm = capture
@@ -373,6 +375,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._arm_fault = None
             device._model_joint_limits = vendor_limits
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
@@ -503,6 +506,7 @@ class PantherDriverTest(unittest.TestCase):
         device._lock = threading.RLock()
         device._arm_lock = threading.RLock()
         device._arm_active = None
+        device._arm_fault = None
         names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
         device._model_joint_limits = contracts.parse_joint_limits(
             (DRIVER / "resource" / "panther.urdf").read_text()

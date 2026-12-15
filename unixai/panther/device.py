@@ -1359,8 +1359,8 @@ class PantherDevice:
             return self._recover_arm_controllers()
         if action not in ("move", "move_separate", "home"):
             raise ValueError(f"unsupported arm_control action: {action}")
-        self._check_arm_fault()
         self._ensure_motion_ready()
+        self._check_arm_fault()
         cfg = self._cfg["plugins"]["arm_control"]
         max_duration = float(cfg["max_duration_s"])
         side = "both" if action == "move_separate" else args.get(
@@ -1998,9 +1998,9 @@ class PantherDevice:
         return {"status": int(wrapped.status), "error_code": int(wrapped.result.error_code),
                 "duration_s": previous_time}
 
-    def camera_transform(self, parent_frame: str, frame_id: str, stamp_ns_value: int):
+    def camera_transform(self, parent_frame: str, frame_id: str, stamp_ns_value: int, wait_s: float = 0.0):
         """``parent_from_optical`` at one capture time, by the body_mount TF/CAD rule."""
-        return self._camera.capture_transform(parent_frame, frame_id, stamp_ns_value)
+        return self._camera.capture_transform(parent_frame, frame_id, stamp_ns_value, wait_s=wait_s)
 
     def camera_info(self, kind):
         card = "camera_color" if kind == "rgb" else "camera_depth"

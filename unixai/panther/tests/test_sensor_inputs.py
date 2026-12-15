@@ -208,6 +208,40 @@ class RuntimeContractTest(unittest.TestCase):
             runtime._watchdog_loop()
         runtime._run_host.assert_not_called()
 
+    def test_capture_transform_waits_for_tf_to_reach_the_capture_time(self):
+        from camera import PantherCameraRuntime
+
+        class ExtrapolationException(Exception):
+            pass
+
+        runtime = object.__new__(PantherCameraRuntime)
+        attempts = []
+
+        def lookup(parent, message):
+            attempts.append(message.header.stamp)
+            if len(attempts) < 3:
+                raise ExtrapolationException('Lookup would require extrapolation into the future')
+            return np.eye(4), False
+        runtime._mount_matrix = lookup
+        msg_module = NS(Time=lambda sec, nanosec: (sec, nanosec))
+        with patch.dict(sys.modules, {'builtin_interfaces': NS(msg=msg_module), 'builtin_interfaces.msg': msg_module}):
+            matrix, source = runtime.capture_transform('body_link', 'optical', 5_000_000_007, wait_s=1.0)
+            self.assertEqual((source, len(attempts)), ('tf', 3))
+            self.assertEqual(attempts[-1], (5, 7))  # always the capture time, never the latest TF
+            attempts.clear()
+            with self.assertRaises(ExtrapolationException):
+                runtime.capture_transform('body_link', 'optical', 5_000_000_007)  # no wait by default
+            self.assertEqual(len(attempts), 1)
+
+            def disconnected(parent, message):
+                attempts.append(1)
+                raise LookupError('disconnected TF trees')
+            runtime._mount_matrix = disconnected
+            attempts.clear()
+            with self.assertRaises(LookupError):
+                runtime.capture_transform('body_link', 'optical', 5_000_000_007, wait_s=1.0)
+            self.assertEqual(len(attempts), 1)  # only future extrapolation is worth waiting for
+
     def test_failed_tf_clears_previous_mount_matrix_without_blocking_images(self):
         from camera import PantherCameraRuntime
         runtime = object.__new__(PantherCameraRuntime)

@@ -25,6 +25,8 @@ from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged,
 
 
 MOTION_ACTIONS = ("observe", "grab_to", "grab_by")
+# How long observe waits for the head TF to reach the photograph's capture time.
+CAPTURE_TF_WAIT_S = 1.0
 STILL_JOINT_RAD = math.radians(0.2)
 STILL_LIFT_M = 0.001
 
@@ -536,8 +538,9 @@ class PickPlacePlugin:
 
         photo = self._inputs.snapshot(time.time() + 0.15, cancel, still,
                                       deadline=deadline, diagnostics=diagnostics)
+        # TF is on the ROS timeline, and the head TF reaches the driver after the image.
         camera, source = self.device.camera_transform(self._base_link, photo["frame_id"],
-                                                      photo["rgb_header_stamp_ns"])  # TF is on the ROS timeline
+                                                      photo["rgb_header_stamp_ns"], wait_s=CAPTURE_TF_WAIT_S)
         joints, lift = reference[0]
         odom = self.device.odom_pose()
         require_body_state(lift, odom)

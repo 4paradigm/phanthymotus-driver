@@ -429,8 +429,9 @@ class FakeDevice:
         return {"K": K.ravel().tolist(), "width": WIDTH, "height": HEIGHT,
                 "vendor": {"registration": "registered_rectified", "frame_id": "camera_color_optical_frame"}}
 
-    def camera_transform(self, parent, frame_id, stamp):
+    def camera_transform(self, parent, frame_id, stamp, wait_s=0.0):
         self.calls.append(("camera_transform", parent, frame_id))
+        assert wait_s > 0  # head TF lags the image on the robot
         return camera_pose(), "tf"
 
     def claim_arm(self, side, owner):
@@ -938,7 +939,9 @@ class InputTests(unittest.TestCase):
         thread = threading.Thread(target=feed, daemon=True)
         thread.start()
         try:
-            photo = inputs.snapshot(time.time() + 0.15, threading.Event(), lambda: True)
+            # The card's own readiness check: discarding pre-window frames must not read as a stale stream.
+            photo = inputs.snapshot(time.time() + 0.15, threading.Event(), lambda: inputs.info()["fresh"],
+                                    deadline=time.time() + 5)
         finally:
             stop.set()
             thread.join()
@@ -1110,7 +1113,6 @@ class DeviceArmTests(unittest.TestCase):
         info = self.device.arm({"action": "info"})
         self.assertEqual(info["state"], "fault")
         self.assertIn("switch_controller timed out", info["controller_fault"]["error"])
-        self.device._ensure_motion_ready.assert_not_called()
         # A recover whose switch fails, or whose read-back disagrees, keeps the fault.
         with self.assertRaises(RuntimeError):
             self.device.arm({"action": "recover"})
