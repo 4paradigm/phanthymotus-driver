@@ -5,16 +5,20 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import threading
 import time
+from array import array
 
 from basic_server import BasicServerClient, finite_json
-from common import lifecycle
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+STREAM_STALE_AFTER_S = 3.0
+MAX_LIDAR_POINTS = 10000
+LIDAR_CARDS = ("lidar", "lidar_rear")
 STATUS_SENSORS = {
     "hard_estop": "山猫 M20 硬件急停状态流",
     "charge_status": "山猫 M20 自动充电状态及故障码（需配备充电组件）",
@@ -25,9 +29,45 @@ CHANGE_FIELDS = {"hard_estop": ("value",), "charge_status": ("state", "error_cod
 MOTION_EVENT_TYPES = {"motion_started": "motion_start", "motion_updated": "new_command", "motion_stopped": "motion_stop"}
 
 
+def pack_lidar_cloud(msg, *, reject_combined=True):
+    """Read strided PointCloud2 fields and pack the canvas's little-endian XYZ records."""
+    import numpy as np
+
+    w, h, step, row = msg.width, msg.height, msg.point_step, msg.row_step
+    if min(w, h, step) <= 0 or row < w * step or len(msg.data) < h * row:
+        raise ValueError("invalid PointCloud2 layout")
+    fields = {field.name: field for field in msg.fields}
+
+    def column(name):
+        field = fields.get(name)
+        if field is None or field.count != 1 or field.datatype not in (7, 8):
+            raise ValueError(f"invalid PointCloud2 {name} field")
+        dtype = np.dtype((">" if msg.is_bigendian else "<") + {7: "f4", 8: "f8"}[field.datatype])
+        if not 0 <= field.offset <= step - dtype.itemsize:
+            raise ValueError(f"invalid PointCloud2 {name} field offset")
+        return np.ndarray((h, w), dtype, msg.data, field.offset, (row, step)).ravel()
+
+    xyz = np.column_stack([column(axis) for axis in "xyz"])
+    valid = (np.abs(xyz) <= np.finfo(np.float32).max).all(axis=1) & xyz.any(axis=1)
+    if reject_combined and "timestamp" in fields and fields["timestamp"].datatype == 8:
+        captured = column("timestamp")[valid]
+        captured = captured[np.isfinite(captured)]
+        # Lynx Pro's combined output contains overlapping or consecutive 100 ms sweeps.
+        if captured.size and ((np.diff(captured) < -0.025).any() or np.ptp(captured) > 0.15):
+            raise ValueError("combined LiDAR cloud: enable send_separately on the robot")
+    indices = np.flatnonzero(valid)
+    if not len(indices):
+        raise ValueError("PointCloud2 has no valid XYZ points")
+    if len(indices) > MAX_LIDAR_POINTS:
+        indices = indices[np.arange(MAX_LIDAR_POINTS) * len(indices) // MAX_LIDAR_POINTS]
+    xyz = xyz[indices]
+    return struct.pack("<II", 12, len(xyz)) + xyz.astype("<f4", copy=False).tobytes(), len(xyz)
+
+
 def resolve_model_variant(config):
     """Deployment environment overrides the image configuration."""
-    variant = str(os.environ.get("M20_MODEL_VARIANT", config.get("model_variant", "standard"))).strip().lower()
+    default = os.getenv("M20_MODEL_VARIANT_DEFAULT", config.get("model_variant", "standard"))
+    variant = str(os.getenv("M20_MODEL_VARIANT", default)).strip().lower()
     if variant not in ("standard", "pro"):
         raise ValueError("model_variant must be standard or pro")
     return variant
@@ -38,7 +78,7 @@ class M20Nodes:
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
         from nav_msgs.msg import Odometry
         from sensor_msgs.msg import Imu, PointCloud2
-        from std_msgs.msg import String
+        from std_msgs.msg import String, UInt8MultiArray
         from rclpy.node import Node
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
@@ -48,7 +88,6 @@ class M20Nodes:
         self._closed = False
         self.native = BasicServerClient(config)
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
-        ros2.executor_robot.add_node(self.robot)
         # Core domain 42 is published from a spawned process (see main.py):
         # one FastDDS profile per process, and this one is robot-facing.
         from domain_bridge import CoreBridge
@@ -62,7 +101,8 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
-        self._stream_received_at = {}
+        self._received_at = {}
+        self._disconnected = set()
         self._status_publishers = {}
         self.streams = {}
         self.frame_id = 0
@@ -89,8 +129,8 @@ class M20Nodes:
         streams = [
             ("motion_info", MotionInfo, "/MOTION_INFO", "data/json", 20),
             ("imu", Imu, "/IMU", "data/json", 50),
-            ("lidar", PointCloud2, "/LIDAR/POINTS", "pointcloud/ros2", 10),
-            ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "pointcloud/ros2", 10),
+            ("lidar", PointCloud2, "/LIDAR/POINTS", "sensor/pointcloud", 2),
+            ("lidar_rear", PointCloud2, "/LIDAR/POINTS2", "sensor/pointcloud", 2),
             ("hard_estop", StdMsgInt32, "/HES_STATUS", "data/json", 10),
             ("charge_status", StdStatus, "/CHARGE_STATUS", "data/json", 10),
             ("gps", NavSat, "/GPS", "data/json", 10),
@@ -101,6 +141,13 @@ class M20Nodes:
         for key, msg_type, default, fmt, depth in streams:
             robot_topic = topics.get(key, default)
             core_topic = f"/{namespace}/lynx_m20/{key}"
+            self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+            if msg_type is PointCloud2:
+                pub = self.core.create_publisher(UInt8MultiArray, core_topic, 1)
+                callback = self._lidar_callback(key, pub, UInt8MultiArray, reject_combined=self.is_pro)
+                qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+                self.robot.create_subscription(msg_type, robot_topic, callback, qos)
+                continue
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth, latest_only=key not in CHANGE_FIELDS)
@@ -111,38 +158,87 @@ class M20Nodes:
                 qos = QoSProfile(depth=depth,
                                  reliability=ReliabilityPolicy.RELIABLE if retained else ReliabilityPolicy.BEST_EFFORT,
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL if retained else DurabilityPolicy.VOLATILE)
-            self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
                 qos,
             )
+
         self._monitor_timer = self.robot.create_timer(1.0, self._publish_monitor_frames)
+        self._start_state_stream(String, f"/{namespace}/lynx_m20/state")
         self._motion_thread.start()
+
+    def _start_state_stream(self, string_type, topic):
+        self.state_output = [{"topic": topic, "format": "data/json"}]
+        publisher = self.core.create_publisher(string_type, topic, 1)
+        def publish():
+            payload = json.dumps(self.snapshot(), ensure_ascii=False, allow_nan=False)
+            publisher.publish(string_type(data=payload))
+        self.robot.create_timer(1.0, publish)
+
+    def _record_stream(self, key, value, received_at):
+        value = finite_json(value)
+        with self.lock:
+            previous = {} if key in self._disconnected else self.values.get(key, {})
+            self._disconnected.discard(key)
+            self.values[key] = value
+            if received_at is not None:
+                self._received_at[key] = received_at
+        if any(value.get(k) != previous.get(k) for k in CHANGE_FIELDS.get(key, ())):
+            self._publish_status_frame(key)
+        return value
+
+    def _lidar_callback(self, key, publisher, array_type, *, reject_combined=True):
+        last_stamp, last_at, reset_stamp = 0, float("-inf"), None
+
+        def publish(msg):
+            nonlocal last_stamp, last_at, reset_stamp
+            received_at = time.monotonic()
+            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            if last_stamp:
+                if not stamp or stamp == last_stamp or 0 < stamp - last_stamp <= 5_000_000:
+                    return
+                if stamp < last_stamp:
+                    # A clock reset requires a stale source and two advancing stamps in the new epoch.
+                    if received_at - last_at < STREAM_STALE_AFTER_S:
+                        return
+                    previous, reset_stamp = reset_stamp, stamp
+                    if previous is None or stamp <= previous + 5_000_000:
+                        return
+            value = dict(received=True, frame_id=msg.header.frame_id, timestamp=time.time(),
+                         point_count=msg.width * msg.height, output_points=0)
+            try:
+                packet, value["output_points"] = pack_lidar_cloud(msg, reject_combined=reject_combined)
+            except ValueError as exc:
+                value["error"] = str(exc)
+                received_at = None
+            else:
+                publisher.publish(array_type(data=array("B", packet)))
+                last_stamp, last_at, reset_stamp = stamp, received_at, None
+            self._record_stream(key, value, received_at)
+
+        return publish
 
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
-            if key.startswith("lidar"):
-                header = getattr(msg, "header", None)
-                value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
-            else:
-                value = jsonable(msg)
-            with self.lock:
-                if key in STATUS_SENSORS or key == "motion_info":
-                    value = finite_json(value)
-                    self._stream_received_at[key] = time.monotonic()
-                previous = self.values.get(key, {})
-                self.values[key] = value
+            received_at = time.monotonic()
+            value = jsonable(msg)
+            if key == "motion_info":
+                header = value.get("header", {})
+                if not any(header.get("stamp", {}).values()):
+                    header.pop("stamp", None)
+                    if not header.get("frame_id"):
+                        value.pop("header", None)
+                    value.update(timestamp=time.time(), stamp_source="received")
+            value = self._record_stream(key, value, received_at)
             if key in STATUS_SENSORS:
-                if any(value.get(k) != previous.get(k) for k in CHANGE_FIELDS.get(key, ())):
-                    self._publish_status_frame(key)
                 return
             if as_json:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
-                output.data = json.dumps(value, ensure_ascii=False)
+                output.data = json.dumps(value, ensure_ascii=False, allow_nan=False)
                 publisher.publish(output)
             else:
                 publisher.publish(msg)
@@ -167,12 +263,11 @@ class M20Nodes:
         with self.lock:
             count = self.robot.count_publishers(topic)
             if not count:
-                # Never revive a retained value from a disconnected publisher.
-                self._stream_received_at.pop(key, None)
-                self.values.pop(key, None)
-            received = self._stream_received_at.get(key)
-            if received is None:
-                return count, "waiting_for_sample" if count else "no_publisher", None, None, None
+                self._disconnected.add(key)
+                return count, "no_publisher", None, None, None
+            received = self._received_at.get(key)
+            if received is None or key in self._disconnected:
+                return count, "waiting_for_sample", None, None, None
             stale = key != "hard_estop" and now - received > STATUS_MAX_AGE_SEC
             return count, "stale" if stale else "received", received, topic, self.values[key]
 
@@ -296,6 +391,8 @@ class M20Nodes:
 
     def _start_motion_stream(self, transport, native_command, values, duration, motion, return_result=False):
         with self._motion_condition:
+            if self._motion_shutdown:
+                raise RuntimeError("Driver is stopping")
             previous_command = self._motion_command
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
@@ -409,22 +506,54 @@ class M20Nodes:
         }
 
     def snapshot(self):
-        with self.lock: values = dict(self.values)
-        values["basic_server"] = self.native.snapshot()
+        errors = self.core.errors()
+        with self.lock:
+            now = time.monotonic()
+            values = dict(self.values, stream_status={key: self._stream_status(key, now, errors) for key in self.streams})
+        if errors:
+            values["publish_errors"] = errors
+        motion = values.get("motion_info", {})
+        if motion.get("data", {}).get("payload") == 0:
+            # Hide zero load only in the dashboard summary, never in the vendor stream.
+            values["motion_info"] = dict(motion, data={k: v for k, v in motion["data"].items() if k != "payload"})
+        values["basic_server"] = finite_json(self.native.snapshot())
         return values
+
+    def _stream_status(self, key, now, errors):
+        age = now - self._received_at[key] if key in self._received_at else None
+        state = "fresh"
+        if self.streams[key]["topic"] in errors:
+            state = "publish_error"
+        elif key in LIDAR_CARDS and self.values.get(key, {}).get("error"):
+            state = "invalid"
+        elif age is None:
+            state = "waiting"
+        elif age >= STREAM_STALE_AFTER_S or key in self._disconnected:
+            state = "last_known" if key in STATUS_SENSORS else "stale"
+        return dict(robot_topic=self.streams[key]["robot_topic"], state=state,
+                    age_s=None if age is None else round(age, 3))
+
+    def lidar_status(self, key):
+        errors = self.core.errors()
+        with self.lock:
+            status = {**self.values.get(key, {}), **self._stream_status(key, time.monotonic(), errors)}
+        if status["state"] == "publish_error":
+            status["error"] = errors[self.streams[key]["topic"]]
+        status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
+        return status
 
     def close(self, *, stop_motion=True):
         if self._closed:
             return
         self._closed = True
+        with self._motion_condition:
+            self._motion_shutdown = True
+            self._motion_condition.notify_all()
         try:
             if stop_motion:
                 self.stop_velocity(reason="driver_shutdown")
             self._monitor_timer.cancel()
         finally:
-            with self._motion_condition:
-                self._motion_shutdown = True
-                self._motion_condition.notify_all()
             if self._motion_thread.is_alive():
                 self._motion_thread.join(timeout=1.0)
             try:
@@ -438,12 +567,20 @@ class M20Nodes:
 
 class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self, name):
+        if name == "state":
+            return self.nodes.state_output
+        item = self.nodes.streams.get(name) or self.nodes.rtsp_streams.get(name)
+        if item:
+            return [{"topic": item.get("topic") or item["url"], "format": item["format"]}]
+
     def get_tools(self):
-        result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        for key, item in self.nodes.streams.items():
+        result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态", topic_out=self._topic_out("state"))]
+        for key in self.nodes.streams:
             description = STATUS_SENSORS.get(key, f"山猫 M20 {key} 数据流")
-            result.append(tool(key, "sensor", description, topic_out=[{"topic": item["topic"], "format": item["format"]}]))
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
+            result.append(tool(key, "sensor", description, topic_out=self._topic_out(key)))
+        result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=self._topic_out(key)) for key in self.nodes.rtsp_streams)
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
@@ -456,31 +593,18 @@ class M20StatePlugin:
     def stop(self): self.nodes.close()
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if name in STATUS_SENSORS:
-            if action in ("start", "stop"):
-                return lifecycle.reply(action)
-            stream = self.nodes.streams[name]
-            output = {"topic": stream["topic"], "format": stream["format"]}
-            result = {"topic_out": [output], **self.nodes.stream_observation(name)}
+        if name in STATUS_SENSORS and action not in ("start", "stop"):
+            result = {"topic_out": self._topic_out(name), **self.nodes.stream_observation(name)}
             if action == "info":
                 return {"state": "ready", **result}
-            return {"state": "running", **stream, **result}
-        if action == "info":
-            if name in self.nodes.streams:
-                stream = self.nodes.streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
-                }
-            if name in self.nodes.rtsp_streams:
-                stream = self.nodes.rtsp_streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
-                }
+            return {"state": "running", **self.nodes.streams[name], **result}
+        if action in ("info", "start"):
+            if output := self._topic_out(name):
+                return {"state": "running" if action == "start" else "ready", "topic_out": output}
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        if action == "stop": return {"state": "idle"}
         if name == "state": return self.nodes.snapshot()
+        if name in LIDAR_CARDS: return {**self.nodes.streams[name], **self.nodes.lidar_status(name)}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
@@ -589,6 +713,7 @@ class M20MotionPlugin:
 
 class M20MotionEventsPlugin:
     def __init__(self, nodes): self.nodes = nodes
+
     def _topic_out(self):
         return [{"topic": self.nodes.motion_event_topic, "format": "data/json"}]
 
@@ -703,6 +828,7 @@ def build_plugins(config, namespace, ros2):
             battery.prepare_publisher()
             plugins.append(battery)
         nodes.core.start()
+        ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
         # No native heartbeat or motion command has been started yet.
         nodes.close(stop_motion=False)
