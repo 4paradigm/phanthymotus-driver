@@ -133,8 +133,90 @@ def _matches_aspect(size, aspects, tolerance=0.01) -> bool:
     return any(abs(ratio - a / float(b)) <= tolerance * (a / float(b)) for a, b in aspects)
 
 
+def _is_finite_number(value) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _validate_calibration(calibration) -> dict | None:
+    """Validate an A3 per-stream calibration dict, or return None."""
+    if not isinstance(calibration, dict):
+        return None
+    raw_w, raw_h = calibration.get("width"), calibration.get("height")
+    if (isinstance(raw_w, bool) or isinstance(raw_h, bool)
+            or not isinstance(raw_w, int) or not isinstance(raw_h, int)
+            or raw_w <= 0 or raw_h <= 0):
+        return None
+    k_raw = calibration.get("K")
+    if (not isinstance(k_raw, (list, tuple)) or len(k_raw) != 9
+            or not all(_is_finite_number(v) for v in k_raw)):
+        return None
+    k = [float(v) for v in k_raw]
+    if k[0] <= 0.0 or k[4] <= 0.0:
+        return None
+    if abs(k[6]) > 1e-12 or abs(k[7]) > 1e-12 or abs(k[8] - 1.0) > 1e-6:
+        return None
+
+    d = None
+    if "D" in calibration and calibration["D"] is not None:
+        d_raw = calibration["D"]
+        if not isinstance(d_raw, (list, tuple)) or not all(_is_finite_number(v) for v in d_raw):
+            return None
+        d = [float(v) for v in d_raw]
+
+    raw_model = calibration.get("distortion_model") or ""
+    if not isinstance(raw_model, str):
+        return None
+    allowed_models = ("", "pinhole", "fisheye", "equidistant", "unknown",
+                      "plumb_bob", "rational_polynomial")
+    if raw_model not in allowed_models:
+        return None
+
+    out = {
+        "width": raw_w,
+        "height": raw_h,
+        "K": k,
+        "D": d,
+        "distortion_model": raw_model,
+    }
+    if isinstance(calibration.get("source"), str) and calibration["source"]:
+        out["source"] = calibration["source"]
+    if isinstance(calibration.get("measured_on"), str) and calibration["measured_on"]:
+        out["measured_on"] = calibration["measured_on"]
+    if _is_finite_number(calibration.get("half_fov_rad")):
+        out["half_fov_rad"] = float(calibration["half_fov_rad"])
+    return out
+
+
+def _rescale_k(k: list[float], src_size: tuple[int, int], dst_size: tuple[int, int]) -> list[float]:
+    sx = float(dst_size[0]) / float(src_size[0])
+    sy = float(dst_size[1]) / float(src_size[1])
+    return [
+        k[0] * sx, k[1] * sx, k[2] * sx,
+        k[3] * sy, k[4] * sy, k[5] * sy,
+        k[6], k[7], k[8],
+    ]
+
+
+def _pinhole_half_fov(k: list[float], width: int, height: int) -> tuple[float, float]:
+    fx, cx, fy, cy = k[0], k[2], k[4], k[5]
+    if 0.0 < cx < width:
+        hfov = 0.5 * (math.atan(cx / fx) + math.atan((width - cx) / fx))
+    else:
+        hfov = math.atan((width / 2.0) / fx)
+    if 0.0 < cy < height:
+        vfov = 0.5 * (math.atan(cy / fy) + math.atan((height - cy) / fy))
+    else:
+        vfov = math.atan((height / 2.0) / fy)
+    return hfov, vfov
+
+
 def declare(key: str, topic: str, observed: tuple | None = None,
-            source_size: tuple | None = None, pipeline_extra=()) -> list:
+            source_size: tuple | None = None, pipeline_extra=(),
+            calibration: dict | None = None) -> list:
     """Return the `motus.camera/1` declaration list for one published stream."""
     from common.camera_info import build
 
@@ -146,7 +228,8 @@ def declare(key: str, topic: str, observed: tuple | None = None,
         observed = DEPTH_CONTRACT
     width, height = observed if observed else (None, None)
 
-    half_fov, source = None, "unknown"
+    half_fov, half_fov_v, source = None, None, "unknown"
+    k_out, d_out, measured_on = None, None, ""
     vendor = {
         "camera": camera["title"],
         "stream": key,
@@ -159,22 +242,54 @@ def declare(key: str, topic: str, observed: tuple | None = None,
     if channel == "depth" and source_size and tuple(source_size) != DEPTH_CONTRACT:
         vendor["resized"] = f"{source_size[0]}x{source_size[1]} -> {DEPTH_CONTRACT[0]}x{DEPTH_CONTRACT[1]}"
 
-    datasheet = (camera.get("datasheet") or {}).get(channel)
-    if datasheet:
-        vendor["datasheet_hfov_deg"] = datasheet["hfov_deg"]
-        if source_size and _matches_aspect(source_size, datasheet["aspects"]):
-            half_fov = math.radians(datasheet["hfov_deg"] / 2.0)
-            source = "vendor-spec"
-        else:
-            detail = f"native {source_size[0]}x{source_size[1]}" if source_size else "native size not known yet"
-            vendor["note"] = f"datasheet FOV skipped ({detail})"
-    else:
-        vendor["note"] = "fisheye lens without published spec"
-
+    cal = _validate_calibration(calibration)
     distortion = "fisheye" if camera["lens"] == "fisheye" else ("pinhole" if channel == "depth" else "unknown")
+
+    if cal is not None:
+        cal_model = cal["distortion_model"]
+        if cal_model:
+            vendor["native_distortion_model"] = cal_model
+        if "measured_on" in cal:
+            measured_on = cal["measured_on"]
+        if cal_model == "equidistant":
+            distortion = "equidistant"
+        elif camera["lens"] == "fisheye" or cal_model == "fisheye":
+            distortion = "fisheye"
+        elif not cal["D"] or all(abs(v) == 0.0 for v in cal["D"]):
+            distortion = "pinhole"
+        else:
+            distortion = "unknown"
+
+        if width and height:
+            k_out = _rescale_k(cal["K"], (cal["width"], cal["height"]), (width, height))
+            d_out = cal["D"]
+            source = cal.get("source") or "derived-from-K"
+            if distortion in ("fisheye", "equidistant"):
+                half_fov = cal.get("half_fov_rad")
+            else:
+                half_fov, half_fov_v = _pinhole_half_fov(k_out, width, height)
+        else:
+            vendor["native_calibration_ready"] = True
+
+    if k_out is None:
+        datasheet = (camera.get("datasheet") or {}).get(channel)
+        if datasheet:
+            vendor["datasheet_hfov_deg"] = datasheet["hfov_deg"]
+            if source_size and _matches_aspect(source_size, datasheet["aspects"]):
+                half_fov = math.radians(datasheet["hfov_deg"] / 2.0)
+                source = "vendor-spec"
+            else:
+                detail = f"native {source_size[0]}x{source_size[1]}" if source_size else "native size not known yet"
+                vendor["note"] = f"datasheet FOV skipped ({detail})"
+        else:
+            vendor["note"] = "fisheye lens without published spec"
+
     pipeline = [ident, *pipeline_extra]
     if "resized" in vendor:
         pipeline.append(f"{VENDOR_ID}/depth_to_{DEPTH_CONTRACT[0]}x{DEPTH_CONTRACT[1]}")
     return [build(topic=topic, format=spec["format"], id=ident,
                   width=width, height=height, distortion_model=distortion,
-                  half_fov_rad=half_fov, source=source, pipeline=pipeline, vendor=vendor)]
+                  D=d_out, K=k_out,
+                  half_fov_rad=half_fov, half_fov_v_rad=half_fov_v,
+                  source=source, measured_on=measured_on,
+                  pipeline=pipeline, vendor=vendor)]
