@@ -2342,26 +2342,6 @@ class ArmControlPlugin:
             return self._error(phase, "未达到实测到位条件，禁止追加目标。请查看 state")
         return self._measurement_error()
 
-    def _offset_conflicts(self, targets):
-        # A lagging joint that did not respond must not be driven farther
-        # away from its measurement. Never rewrite or drop a requested angle.
-        responses = dict(self._responses())
-        conflicts = {}
-        for i in self._misses():
-            name = ADAM_PRO_JOINTS[i]
-            if name not in targets or responses.get(i) == "moved":
-                continue
-            q = self._current_q[i]
-            current, proposed = abs(self._target_q[i] - q), abs(targets[name] - q)
-            if proposed > current + self._ANGLE_EPS:
-                key = next(k for k, v in ARM_JOINT_CONTROLS.items() if v[1] == name)
-                conflicts[key] = {"current_error_deg": round(math.degrees(current), 5),
-                                  "requested_gap_deg": round(math.degrees(proposed), 5)}
-        if conflicts:
-            return {**self._error("NO_PROGRESS", "以下关节已超差且未确认响应，新目标会继续增大偏差。本段未提交。"),
-                    "joints": conflicts}
-        return None
-
     def _measurement_error(self):
         if not self._speed_ok:
             axes = {ADAM_PRO_JOINTS[i]: round(math.degrees(v), 5)
@@ -2408,11 +2388,6 @@ class ArmControlPlugin:
         if error:
             return error
         offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
-        if offset is not None:
-            error = self._offset_conflicts(targets)
-            if error:
-                self._prepared = None
-                return error
         if hold_segment is not None:
             i, = self._misses()
             name = ADAM_PRO_JOINTS[i]
@@ -2476,10 +2451,6 @@ class ArmControlPlugin:
                 offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
                 if offset != review["offset_segment"]:
                     return self._error("REVIEW_CHANGED", "偏差状态已改变，请重新预览")
-                if offset is not None:
-                    error = self._offset_conflicts(targets)
-                    if error:
-                        return error
                 if (review["invalid"] or now - review["created"] > self._REVIEW_SECONDS
                         or self._tick == review["tick"]):
                     return self._error("REVIEW_CHANGED", "Expired, no new feedback or pose drifted")

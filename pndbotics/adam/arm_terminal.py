@@ -95,7 +95,7 @@ def show(s, plan=None):
     if phase == "OFFSET_WARNING":
         print("超差关节", "  ".join(f"{k} {s['joints'][k]['error_deg']:.5f}°"
                                     for k in s["offset_joints"]))
-        print("未确认响应的超差关节不能再加大偏差。若疑似受阻或反馈异常，请停止测试。")
+        print("请核对新目标和实测位置。若疑似受阻或反馈异常，请停止测试。")
     if s.get("arrival_mode"):
         observed = {None: "未评估", True: "有", False: "未确认"}[s.get("motion_observed")]
         print(f"插值中或未降至到位速度={s['moving']}   角度在容差内={s['within_tolerance']}   本段可测响应={observed}   "

@@ -514,7 +514,7 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(s["settled"])
         self.assertTrue(s["ready_for_next"])
         self.assertEqual(s["joints"]["left_wrist_pitch"]["target_deg"], -1.8)
-        self.assertEqual(self.plan(left_wrist_pitch=-2.1)["code"], "NO_PROGRESS")
+        self.assertTrue(self.plan(left_wrist_pitch=-2.1)["success"])
 
     def test_logged_offset_multiple_axes_and_manual_next(self):
         # Recorded endpoints at rows 004 and 006. The intermediate feedback
@@ -538,13 +538,11 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(set(s["offset_joints"]), {"left_shoulder_roll", "left_wrist_pitch"})
             self.assertIn("left_wrist_pitch 1.81183°", out.getvalue())
             self.assertFalse(self.hold_plan()["success"])
-            bad = self.plan(left_shoulder_roll=1.92117, left_wrist_pitch=-2.13834)
-            self.assertEqual(bad["code"], "NO_PROGRESS")
-            self.assertEqual(set(bad["joints"]), set(s["offset_joints"]))
-            self.assertEqual(bad["joints"]["left_wrist_pitch"],
-                             {"current_error_deg": 1.81183, "requested_gap_deg": 2.13434})
+            # Row 007 as typed, including both joints still outside tolerance.
+            next_row = dict(zip(left, [-3.28026, 1.92117, -.66589, -18.36386,
+                                       1.51263, -2.13834, .22940]))
             with patch.object(cli, "confirm", return_value=False) as confirm:
-                cli.send({"left_elbow": -16.}, .15)
+                cli.send(next_row, .15)
                 confirm.assert_called_once_with("SEND")
             self.assertEqual(self.status()["segment_id"], 1)
             wait = cli.wait_for_arrival
@@ -555,9 +553,9 @@ class TerminalTests(unittest.TestCase):
 
             with patch.object(cli, "wait_for_arrival", follow_next), \
                     patch.object(cli, "confirm", return_value=True) as confirm:
-                # Closer setpoints for the unresponsive axes, same takeover.
-                result = cli.send({"left_shoulder_roll": .4, "left_wrist_pitch": -.4,
-                                   "left_elbow": -16.}, .25)
+                result = cli.send(next_row, .25)
+                for key, angle in next_row.items():
+                    self.assertAlmostEqual(result["joints"][key]["target_deg"], angle)
                 confirm.assert_called_once_with("SEND")
             self.assertTrue(result["settled"])
             self.assertEqual((result["owner"], result["segment_id"]), ("terminal", 2))
