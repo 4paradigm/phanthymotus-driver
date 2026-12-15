@@ -25,7 +25,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
        -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends \
-    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
     && rm -rf /var/lib/apt/lists/*
 # ALSA tools for the mic/speaker cards, in their own layer so the camera layer above stays
 # identical to (and cached with) the camera build.
@@ -70,11 +70,14 @@ COPY depth.py orbbec.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py /driver/rokae/helios/
 COPY inex_sdk_rpc.py inex_sdk_worker.py /driver/rokae/helios/
 COPY arm_teach.py teach_inex.py teach_store.py trajectory_teach.py trajectory_data.py teach_servo.py teach_tracking.py /driver/rokae/helios/
+COPY common/snapshot_archive.py /driver/common/
+COPY vision_capture.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && command -v aplay >/dev/null && command -v arecord >/dev/null \
+    && gst-inspect-1.0 jpegdec >/dev/null && gst-inspect-1.0 x264enc >/dev/null && gst-inspect-1.0 mp4mux >/dev/null \
     && test -s /opt/orbbec-sdk/OrbbecSDKConfig.xml \
     && python3 -c "import ctypes; ctypes.CDLL('/opt/orbbec-sdk/libOrbbecSDK.so.2.9.3')" \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && source /audio_ws/install/setup.bash && python3 -c "import rokae.helios.main; import rclpy; from audio_msgs.msg import AudioChunk"'
