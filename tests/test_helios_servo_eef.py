@@ -56,7 +56,7 @@ def headless_plan():
     plan["global_active"] = 0
     now = time.monotonic()
     messages = {PLAN: (now, plan), ESTOP: (now, {"estop_active": 0}),
-                SYSTEM: (now, {"state": 1, "powered_mask": 3, "cart_ref_frame_right": 0,
+                SYSTEM: (now, {"state": 1, "powered_mask": 15, "cart_ref_frame_right": 0,
                                "robot_mode": 3, "profile": 1})}
     session = SimpleNamespace(messages=messages, part=2, side="right", group="right_arm",
                               head_feedback=HeadFeedback())
@@ -67,7 +67,8 @@ def headless_plan():
 
 
 @pytest.mark.parametrize("side,part,mode,powered", [("left", 1, 0, 1), ("right", 2, 1, 2),
-                                                     ("left", 1, 2, 3), ("right", 2, 2, 3)])
+                                                     ("left", 1, 2, 3), ("right", 2, 2, 3),
+                                                     ("left", 1, 3, 7), ("right", 2, 3, 7)])
 def test_arm_partition_without_powered_head(headless_plan, side, part, mode, powered):
     session = headless_plan
     session.part, session.side, session.group = part, side, side + "_arm"
@@ -76,7 +77,7 @@ def test_arm_partition_without_powered_head(headless_plan, side, part, mode, pow
     session.messages[JOINT][1]["vel"]["head"] = [1.0, 0.0]
     session.head_feedback = HeadFeedback()
     ServoSession.check(session, streaming=False)
-    assert session.head_feedback.source == "outside_arm_partition"
+    assert session.head_feedback.source == "head_unpowered"
     session.messages[PLAN][1][session.group]["plan_mode"] = SERVO_L_MODE
     ServoSession.check(session, streaming=True)
     system["powered_mask"] |= 8
