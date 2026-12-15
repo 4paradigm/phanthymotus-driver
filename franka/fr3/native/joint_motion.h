@@ -418,47 +418,60 @@ class ServoTracker {
   double max_speed_, max_acc_, max_jerk_;
 };
 
-// Strictly single-writer seqlock slot for 1 kHz servo target handoff.
-// Only the input thread calls store(); the 1 kHz RT thread only calls load().
-// Recording sequence() on the input thread before arming a new SERVO_START
-// lets the RT thread distinguish fresh targets from stale ones without writing.
+// Wait-free single-producer (input thread), single-consumer (1 kHz RT thread)
+// triple buffer for servo target handoff.
+// At every instant {write_idx_, read_idx_, shared_ >> 1} is a permutation of
+// {0, 1, 2}: store() and load() never access the same Slot concurrently, so
+// payload accesses are 100% data-race-free under the C++ memory model without locks.
 class ServoSlot {
  public:
   using Clock = std::chrono::steady_clock;
 
   void store(const Joints& target, Clock::time_point updated) noexcept {
-    const auto s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1, std::memory_order_release);
-    target_ = target;
-    updated_ = updated;
-    seq_.store(s + 2, std::memory_order_release);
+    const std::uint64_t next_seq = latest_seq_.load(std::memory_order_relaxed) + 1;
+    Slot& slot = slots_[write_idx_];
+    slot.target = target;
+    slot.updated = updated;
+    slot.seq = next_seq;
+    // Publish write_idx_ with has_new=1 (bit 0) and acquire the previous spare slot.
+    const std::uint8_t prev = shared_.exchange(
+        static_cast<std::uint8_t>((write_idx_ << 1) | 1U),
+        std::memory_order_acq_rel);
+    write_idx_ = static_cast<std::uint8_t>(prev >> 1);
+    latest_seq_.store(next_seq, std::memory_order_release);
   }
 
   std::uint64_t sequence() const noexcept {
-    return seq_.load(std::memory_order_acquire);
+    return latest_seq_.load(std::memory_order_acquire);
   }
 
-  bool load(Joints& target, Clock::time_point& updated, std::uint64_t& seq) const noexcept {
-    for (int tries = 0; tries < 4; ++tries) {
-      const auto s1 = seq_.load(std::memory_order_acquire);
-      if (s1 & 1U) continue;
-      const auto t = target_;
-      const auto u = updated_;
-      const auto s2 = seq_.load(std::memory_order_acquire);
-      if (s1 == s2) {
-        target = t;
-        updated = u;
-        seq = s1;
-        return true;
-      }
+  bool load(Joints& target, Clock::time_point& updated, std::uint64_t& seq) noexcept {
+    if (shared_.load(std::memory_order_acquire) & 1U) {
+      const std::uint8_t prev = shared_.exchange(
+          static_cast<std::uint8_t>((read_idx_ << 1) | 0U),
+          std::memory_order_acq_rel);
+      read_idx_ = static_cast<std::uint8_t>(prev >> 1);
     }
-    return false;
+    const Slot& slot = slots_[read_idx_];
+    if (slot.seq == 0) return false;
+    target = slot.target;
+    updated = slot.updated;
+    seq = slot.seq;
+    return true;
   }
 
  private:
-  std::atomic<std::uint64_t> seq_{0};
-  Joints target_{};
-  Clock::time_point updated_{};
+  struct Slot {
+    Joints target{};
+    Clock::time_point updated{};
+    std::uint64_t seq{0};
+  };
+
+  std::array<Slot, 3> slots_{};
+  std::uint8_t write_idx_{0};
+  std::uint8_t read_idx_{1};
+  std::atomic<std::uint8_t> shared_{static_cast<std::uint8_t>((2U << 1) | 0U)};
+  std::atomic<std::uint64_t> latest_seq_{0};
 };
 
 inline double max_error(const Joints& actual, const Joints& target) {

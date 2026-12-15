@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -11,6 +13,7 @@ import yaml
 
 from common.control import Verdict, parse_descriptor
 from common.vendor_runtime import DriverBundle
+from franka.fr3 import hardware
 from franka.fr3.servo import FrankaServoPlugin, JOINT_NAMES, build_descriptor
 
 
@@ -269,6 +272,127 @@ class FrankaServoTests(unittest.TestCase):
 
         plugin.dispatch("stop", {"_tool_name": "servo"})
         self.assertEqual(len(fake_mgr.released), 1)
+
+    def test_async_native_servo_rejection_transitions_session_and_rearms_or_rejects(self):
+        """Exercise real RobotSession._accept_event on async native servo/rejected."""
+        sent_lines = []
+        session = object.__new__(hardware.RobotSession)
+        session.address = "172.16.0.3"
+        session._stale_after = 2.0
+        session._motion_stop_timeout = 1.0
+        session._stop_timeout = 0.5
+        session._lock = threading.Lock()
+        session._changed = threading.Condition(session._lock)
+        session._stop = threading.Event()
+        session._closing = False
+        session._had_motion = False
+        session._connection_broken = False
+        session._owners = set()
+        session._motions = {}
+        session._active = None
+        session._latest_motion = None
+        session._state = "connected"
+        session._error = None
+        session._received = time.monotonic()
+        session._sample = {
+            "q": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+            "q_d": [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+            "dq": [0.0] * 7,
+            "tau_J": [0.0] * 7,
+            "robot_mode": 1,
+            "control_ready": True,
+            "control_error": None,
+        }
+        session._send_locked = sent_lines.append
+
+        class SingleSessionManager:
+            def acquire(self, _ip, owner):
+                session.register_owner(owner)
+                return session
+
+            def release(self, _ip, owner):
+                session.release_owner(owner)
+
+        clock = FakeClock()
+        plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=object(),
+            manager=SingleSessionManager(),
+            clock=clock,
+            wall_clock=clock,
+        )
+        plugin._subscribe = lambda _topic: None
+        self.addCleanup(plugin.stop)
+
+        started = plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+
+        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        self.assertEqual(plugin.ingest(make_command(clock, q1, seq=1)).verdict, Verdict.APPLIED)
+        first_cmd_id = plugin._servo_command_id
+        self.assertIsNotNone(first_cmd_id)
+
+        # Waiter watching first_cmd_id must be woken when native emits servo/rejected.
+        wait_results = []
+        waiter = threading.Thread(
+            target=lambda: wait_results.append(session.wait(first_cmd_id, timeout=1.0))
+        )
+        waiter.start()
+        session._accept_event(
+            {
+                "event": "servo",
+                "command_id": first_cmd_id,
+                "status": "rejected",
+                "error": "No active servo session matches this ID",
+            }
+        )
+        waiter.join(timeout=1.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(wait_results[0]["status"], "rejected")
+        self.assertIn("No active servo session", wait_results[0]["error"])
+        self.assertIsNone(session._active)
+
+        # While control_ready remains True, the next frame detects terminal "rejected"
+        # and re-arms a fresh SERVO_START rather than streaming against the dead ID.
+        session._received = time.monotonic()
+        clock.advance(33)
+        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        self.assertEqual(plugin.ingest(make_command(clock, q2, seq=2)).verdict, Verdict.APPLIED)
+        second_cmd_id = plugin._servo_command_id
+        self.assertNotEqual(second_cmd_id, first_cmd_id)
+        self.assertTrue(any(line.startswith(f"SERVO_START {second_cmd_id} ") for line in sent_lines))
+
+        # If native rejects again AND hardware is no longer control_ready, ingest()
+        # must NOT falsely report APPLIED — it must surface Verdict.REJECTED.
+        session._accept_event(
+            {
+                "event": "servo",
+                "command_id": second_cmd_id,
+                "status": "rejected",
+                "error": "Robot entered reflex mode",
+            }
+        )
+        session._sample["control_ready"] = False
+        session._sample["control_error"] = "Robot is in reflex mode"
+        session._received = time.monotonic()
+        clock.advance(33)
+        q3 = [0.004, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        failed_outcome = plugin.ingest(make_command(clock, q3, seq=3))
+        self.assertEqual(failed_outcome.verdict, Verdict.REJECTED)
+        self.assertIn("reflex mode", failed_outcome.reason)
+        info = plugin.dispatch("info", {"_tool_name": "servo"})
+        self.assertEqual(info["last_outcome"]["verdict"], "rejected")
+        self.assertEqual(info["sink"]["counters"].get("applied"), 2)
+        self.assertEqual(info["sink"]["counters"].get("rejected"), 1)
 
 
 if __name__ == "__main__":

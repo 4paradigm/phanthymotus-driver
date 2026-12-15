@@ -463,8 +463,6 @@ class RobotSession:
                 or not isinstance(status, str) or status not in valid[kind]
                 or not isinstance(command_id, str)):
             raise ValueError("Invalid native motion event")
-        if kind == "servo":
-            return
         error = event.get("error")
         if error is not None and not isinstance(error, str):
             raise ValueError("Motion error must be text or null")
@@ -474,6 +472,16 @@ class RobotSession:
                                     or not math.isfinite(maximum) or maximum < 0):
             raise ValueError("Motion max_error must be finite and non-negative")
         with self._changed:
+            if kind == "servo":
+                reason = error or "Native backend rejected servo target"
+                if command_id == self._active:
+                    self._finish_locked("rejected", reason)
+                elif command_id in self._motions:
+                    record = self._motions[command_id]
+                    if record["status"] not in TERMINAL_STATUSES:
+                        record.update(status="rejected", error=reason)
+                        self._changed.notify_all()
+                return
             if command_id != self._active:
                 return  # Delayed/duplicate events can never complete a new move.
             record = self._motions[command_id]

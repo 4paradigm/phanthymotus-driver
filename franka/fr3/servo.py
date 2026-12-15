@@ -29,7 +29,7 @@ import os
 import threading
 import time
 
-from common.control import ControlSink, Verdict, parse_descriptor
+from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
 try:
@@ -286,6 +286,13 @@ class FrankaServoPlugin:
         session = self._session
         if session is None:
             raise RuntimeError("FR3 servo session is not active")
+        if self._servo_command_id is not None and hasattr(session, "motion"):
+            try:
+                current = session.motion(self._servo_command_id)
+            except Exception:
+                current = {"status": "failed"}
+            if current.get("status") in ("succeeded", "cancelled", "failed", "rejected", "idle"):
+                self._servo_command_id = None
         if self._servo_command_id is None:
             self._servo_command_id = session.start_servo(
                 self._owner,
@@ -376,26 +383,22 @@ class FrankaServoPlugin:
             self._apply_fn(list(values), gripper)
             return
         arm_targets = list(values[:ARM_DOF])
+        with self._lock:
+            session, command_id = self._ensure_native_servo_locked()
         try:
-            with self._lock:
-                session, command_id = self._ensure_native_servo_locked()
-            try:
+            session.send_servo_target(self._owner, command_id, arm_targets)
+        except RuntimeError as exc:
+            # If the previous native SERVO_START session ended or rejected
+            # between motion() check and send_servo_target(), clear the stale ID
+            # and attempt one clean re-arm; raise on failure so ControlSink does
+            # not falsely record the command as applied.
+            if "No active servo session" in str(exc) or "no longer active" in str(exc):
+                with self._lock:
+                    self._servo_command_id = None
+                    session, command_id = self._ensure_native_servo_locked()
                 session.send_servo_target(self._owner, command_id, arm_targets)
-            except RuntimeError as exc:
-                # If the previous native SERVO_START session ended (e.g., after
-                # a hardware reflex/stop), clear the stale ID and re-arm once.
-                if "No active servo session" in str(exc) or "no longer active" in str(exc):
-                    with self._lock:
-                        self._servo_command_id = None
-                        session, command_id = self._ensure_native_servo_locked()
-                    session.send_servo_target(self._owner, command_id, arm_targets)
-                else:
-                    raise
-        except Exception as exc:
-            log.warning("[fr3-servo] arm apply failed: %s", exc)
-            with self._lock:
-                self._record_reject(f"apply_error: {exc}")
-            return
+            else:
+                raise
         if len(values) > ARM_DOF:
             self._apply_gripper(values[ARM_DOF])
 
@@ -570,7 +573,14 @@ class FrankaServoPlugin:
         with self._lock:
             if not self._running or self._paused or self._sink is None:
                 return None
-            outcome = self._sink.submit(payload)
+            try:
+                outcome = self._sink.submit(payload)
+            except Exception as exc:
+                log.warning("[fr3-servo] arm apply failed: %s", exc)
+                self._sink.counters[Verdict.REJECTED.value] = (
+                    self._sink.counters.get(Verdict.REJECTED.value, 0) + 1
+                )
+                outcome = Outcome(Verdict.REJECTED, f"apply_error: {exc}")
         with self._lock:
             self._last_outcome = {
                 "verdict": outcome.verdict.value,
