@@ -41,7 +41,7 @@ def _printable(value):
 
 
 def _catalog(motions, *, strict=False, reserved=()):
-    """A resource key selects a row. PlayCustomMotion takes the row's file name."""
+    """Keep the playback key separate from the timestamped file name used for edits."""
     rows = []
     keys, names = Counter(), Counter()
     other_keys = set()
@@ -207,14 +207,11 @@ class _Vendor:
             req.record_area = req.RECORD_AREA_UPPER
             req.operation_type = req.RECORD_OP_START if action == "record" else req.RECORD_OP_STOP
         else:
-            if action == "play":
-                catalog = self.catalog(deadline)
-                selected = next((m for m in catalog if m["resource_key"] == target), None)
-                if selected is None:
-                    raise ValueError("所选动作不在当前机身的示教动作库中，请重新检测")
-                target = selected["name"]
+            if action == "play" and not any(m["resource_key"] == target for m in self.catalog(deadline)):
+                raise ValueError("所选动作不在当前机身的示教动作库中，请重新检测")
             req.operation_type = req.START_PLAY if action == "play" else req.STOP_PLAY
             req.resource_type = 2  # CustomMotionInfo.RESOURCE_TYPE_TEACH
+            # Q1's task engine looks up resource_name by CustomMotionInfo.resource_key.
             req.resource_name = target
         if action in ("record", "play"):
             self.ready(deadline)
@@ -341,7 +338,7 @@ class RecordingRobot:
         self._lock = Lock()
         self._closed = Event()
         self._process = self._channel = None
-        self._play_target = None
+        self._play_key = None
 
     def _disconnect(self):
         if self._channel is not None:
@@ -373,10 +370,8 @@ class RecordingRobot:
         try:
             if self._closed.is_set():
                 raise RuntimeError("动作录制驱动已关闭")
-            if action == "stop":
-                if self._play_target is None or self._play_target[0] != target:
-                    raise ValueError("没有由此卡片发起的对应回放")
-                target = self._play_target[1]
+            if action == "stop" and (self._play_key is None or self._play_key != target):
+                return {"accepted": False, "message": "没有由此卡片发起的对应回放"}
             self._connect()
             budget = min(self.timeout, 2.0) if action in ("rename_saved", "rename", "delete") else self.timeout
             deadline = time.monotonic() + budget
@@ -388,16 +383,18 @@ class RecordingRobot:
                 if kind == "ready":
                     if self._closed.is_set() or time.monotonic() >= deadline:
                         raise TimeoutError("操作已过期，未向机器人下发")
+                    if action in ("play", "stop") and value != target:
+                        raise ValueError("回放动作标识不一致，未向机器人下发")
                     sent = True
                     if action == "play":
-                        self._play_target = (target, value)
+                        self._play_key = target
                     self._channel.send("dispatch")
                 elif kind == "error":
                     raise RuntimeError(value)
                 elif kind == "result":
                     if (action == "stop" and value["accepted"] is True
                             or action == "play" and value["accepted"] is False):
-                        self._play_target = None
+                        self._play_key = None
                     return value
             raise TimeoutError("厂家服务连接中断或等待超时")
         except Exception as exc:

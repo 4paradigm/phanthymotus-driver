@@ -19,7 +19,7 @@ def header(code=0, state=1):
 
 
 class RecordingTransportTests(unittest.TestCase):
-    def test_catalog_uses_vendor_key_for_selection_and_file_name_for_wire(self):
+    def test_catalog_keeps_resource_key_separate_from_file_name(self):
         rows = _catalog([resource("其它", "/motion/b.csv", 1),
                          resource("id-42", "/vendor/library/挥手.csv")])
         self.assertEqual(rows, [{"resource_key": "id-42", "name": "挥手.csv",
@@ -75,25 +75,56 @@ class RecordingTransportTests(unittest.TestCase):
         channel.send.assert_not_called()
         with self.assertRaises(TimeoutError):
             vendor.execute("play", "key", deadline, channel)
-        self.assertEqual(req.resource_name, "示教.csv")
-        channel.send.assert_called_once_with(("ready", "示教.csv"))
+        self.assertEqual(req.resource_name, "key")
+        channel.send.assert_called_once_with(("ready", "key"))
         vendor._rpc.assert_not_called()
 
-    def test_stop_only_addresses_this_cards_dispatched_file(self):
+    def test_play_and_stop_send_the_resource_key_even_for_timestamped_files(self):
+        vendor = object.__new__(_Vendor)
+        vendor.catalog = Mock(return_value=_catalog([resource("test1", "/motions/test1_1234_12.csv")]))
+        vendor.ready = Mock()
+        vendor._request = Mock(side_effect=lambda *_: NS(token=NS(), START_PLAY=1, STOP_PLAY=2))
+        vendor._write = Mock(return_value=NS(header=header()))
+        for action, op in (("play", 1), ("stop", 2)):
+            with self.subTest(action=action):
+                vendor.execute(action, "test1", time.monotonic() + 2, Mock())
+                service, req, target = vendor._write.call_args.args[:3]
+                self.assertEqual((service, req.operation_type, req.resource_type), ("PlayCustomMotion", op, 2))
+                self.assertEqual((req.resource_name, target), ("test1", "test1"))
+        vendor.catalog.assert_called_once()
+        vendor.ready.assert_called_once()
+
+    def test_stop_only_addresses_this_cards_dispatched_key(self):
         robot = RecordingRobot(0)
         robot._connect = Mock()
         self.assertIs(robot.stop_playback("other")["accepted"], False)
         robot._connect.assert_not_called()
+        robot._channel = Mock()
+        robot._channel.recv.side_effect = [("ready", "test1"), ("result", {"accepted": True})] * 2
+        self.assertTrue(robot.play_recording("test1")["accepted"])
+        self.assertFalse(robot.stop_playback("other")["accepted"])
+        self.assertTrue(robot.stop_playback("test1")["accepted"])
+        self.assertEqual(robot._channel.send.call_args_list[2].args[0][:2], ("stop", "test1"))
+        self.assertFalse(robot.stop_playback("test1")["accepted"])
+
+    def test_filename_substitution_is_rejected_before_dispatch(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        channel = robot._channel = Mock()
+        channel.recv.return_value = ("ready", "test1_1234_12.csv")
+        self.assertFalse(robot.play_recording("test1")["accepted"])
+        self.assertEqual(channel.send.call_count, 1)
+        self.assertIsNone(robot._play_key)
 
     def test_lost_reply_after_dispatch_is_unknown_and_not_retried(self):
         robot = RecordingRobot(0)
         channel = Mock()
         robot._channel = channel
         robot._connect = Mock()
-        channel.recv.side_effect = [("ready", "挥手.csv"), EOFError("DDS worker exited")]
+        channel.recv.side_effect = [("ready", "id"), EOFError("DDS worker exited")]
         reply = robot.play_recording("id")
         self.assertIsNone(reply["accepted"])
-        self.assertEqual(robot._play_target, ("id", "挥手.csv"))
+        self.assertEqual(robot._play_key, "id")
         self.assertEqual(channel.send.call_count, 2)
         self.assertEqual(channel.send.call_args.args, ("dispatch",))
         self.assertIs(robot.stop_playback("different")["accepted"], False)
