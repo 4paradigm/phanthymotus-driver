@@ -16,7 +16,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
-                 "VisionCaptureCard", "NativeTtsCard")
+                 "VisionCaptureCard", "NativeTtsCard", "DriverHealthCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Two cards are read for their attributes, so they stand in as objects
         # whose class is named after the card rather than as plain strings.
@@ -36,8 +36,13 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "NativeTtsCard", "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
-                          "VisionCaptureCard"])
+                          "VisionCaptureCard", "DriverHealthCard"])
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
+        constructors["DriverHealthCard"].assert_called_once_with(
+            "VendorLink", result[1], result[7], result[0], result[5])
+        constructors["BatteryCard"].assert_called_once()
+        constructors["JointsCard"].assert_called_once()
+        self.assertIn("driver_health.py", (Q1 / "Dockerfile").read_text())
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

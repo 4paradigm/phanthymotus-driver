@@ -23,6 +23,45 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Driver health
+
+Add **driver_health** from the standard Q1 bundle and run **status** once. For
+example, use these MCP `tools/call` parameters:
+
+```json
+{"name": "driver_health", "arguments": {"action": "status"}}
+```
+
+The result contains a summary `state` and seven entries in `checks`. Each entry
+has a state and, when applicable, sample ages in seconds (`null` before a valid
+age is available) or a troubleshooting hint. The check reads the existing cards
+sequentially, without starting a microphone, opening a camera, subscribing to
+topics or sending robot commands. Canvas `start`, `stop` and `info` lifecycle
+calls are handled as passive no-ops (`ready`/`idle`) and do not start or stop
+other cards. It is available in the full bundle only, and does not probe the
+standalone `expression` worker or on-demand `vision_capture` RTSP stream.
+
+| Check | What it measures |
+| --- | --- |
+| `link` | Local vendor worker state (`idle` includes not started or the 5 s restart backoff). A ready worker can still have stale data. |
+| `battery` | BMS sample freshness (5 s), independent of charge level. |
+| `joints` | Time since receipt (1 s) and source timestamp validity (1.5 s old or 5 s ahead allowed). A reader error is still reported even while publishing is paused. |
+| `imu` | Attitude attached to the `joints` skeleton stream (0.5 s), not a standalone IMU card. Unknown when joint data hides the attitude. |
+| `odom`, `motion` | Independent freshness of the two walking-state inputs (0.5 s each). |
+| `mic` | Existing recording state and published chunk count. Idle is normal and leaves audio untested; a previous start error persists until `mic` is stopped or restarted. |
+
+Summary states in priority order are `degraded` (error, stale data or idle
+vendor worker), `waiting` (startup or missing first samples), `partial`
+(paused publishers), and `ok`. A paused card stays paused. An `ok` result
+does not certify robot safety or readiness to move.
+
+For example, if the skeleton freezes, compare `checks.joints.age_s` with
+`checks.joints.source_age_s` and read `checks.joints.hint`. A recent receipt
+with an old `source_age_s` points to queued data or clock lag; when the source
+clock is ahead, `joints` clamps `source_age_s` to `0` and `checks.joints.hint`
+reports the future timestamp. Run **status** again after correcting the cause.
+No diagnostic history is retained.
+
 ## Chest light
 
 In Core, add **Actuator → light** to control the Q1's chest strip. The card
