@@ -88,6 +88,33 @@ def test_firmware_terminal(env, stop_mode, terminal, result):
         assert trace not in session.playing and trace not in session.stop_requests
 
 
+@pytest.mark.parametrize("terminal,state", [(3, "completed"), (4, "completed"), (5, "failed")])
+def test_terminal_before_play_tts_reply(env, terminal, state):
+    session, clients, replies = env
+    trace = "q1-tts-" + "a" * 32
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        args = {"text": "test", "_trace": trace, "_completion": writer}
+        session.handle("speech", ("speak", args), time.monotonic() + 13)
+        observe(session, trace, terminal)
+        assert not reader.poll()   # a queued request has not reached the firmware
+
+        session.tick()
+        clients["speak"].call_async.assert_called_once()
+        future = session.pending["speech"]["future"]
+        assert not future.done()
+        observe(session, trace, terminal)
+        assert reader.poll() and not replies
+
+        future.set_result(N(header=N(header=N(code=0), status=N(value=1), message=""),
+                            tts_resp=N(is_success=True, trace_id=trace)))
+        session.tick()
+        assert replies[-1][2]["accepted"]
+        result = reader.recv()
+        assert (result["trace_id"], result["state"]) == (trace, state)
+        assert trace not in session.playing
+
+
 def test_rpc_and_interrupt(env):
     s, clients, replies = env
     first = begin(env)

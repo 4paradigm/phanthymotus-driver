@@ -262,6 +262,8 @@ class TtsSession:
             req.is_interrupted = args.get("interrupt", False)
             if req.is_interrupted:
                 stop_target = self.active_trace
+            # Arm status tracking before call_async: firmware can end playback
+            # before the PlayTts acceptance reply arrives.
             if req.trace_id in self.playing:
                 writer, _ = self.playing[req.trace_id]
                 self.playing[req.trace_id] = (writer, now + PLAYBACK_TIMEOUT_S)
