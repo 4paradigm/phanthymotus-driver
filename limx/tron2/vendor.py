@@ -50,8 +50,15 @@ HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def _moveh_wire_order_yaw_first(sw_version):
+    if not isinstance(sw_version, str):
+        return False
+    match = re.search(r'(?<!\d)(\d+)\.(\d+)\.(\d+)(?!\d)', sw_version)
+    return match is not None and tuple(map(int, match.groups())) >= (2, 7, 16)
+
+
 def validate_moveh(joint, duration):
-    # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
+    # Internal targets and joint feedback are always pitch,yaw. Never clamp.
     limits = HEAD_RAD_LIMITS
     if not isinstance(joint, list) or len(joint) != 2:
         raise ValueError('MoveH requires exactly pitch,yaw in radians')
@@ -441,6 +448,7 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or not motion_readiness(status['data'])['ready'] or self.head_pending or self.move_pending:
             raise MoveError('核对头部模式期间运动状态改变，未发送转动指令',False)
+        wire_joint = [q[1], q[0]] if _moveh_wire_order_yaw_first(status['data'].get('sw_version')) else list(q)
         if guard is not None:
             guard()  # Recheck follow ownership, deadline and feedback AFTER the awaited mode probe.
         guid = str(uuid.uuid4()); future = asyncio.get_running_loop().create_future()
@@ -450,14 +458,14 @@ class RobotReader:
             try:
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_joint,'time':move_time}}), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
+            if not isinstance(reply, dict) or reply.get('result') not in ('success', 'accepted'):
                 raise MoveError('Vendor rejected MoveH; no arrival confirmed', True, 'vendor_rejected')
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
         finally:
