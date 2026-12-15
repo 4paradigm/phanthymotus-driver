@@ -17,6 +17,7 @@ build_context_extras:
 # config.yaml currently sets model_variant: "standard".
 cards:
   - { name: state,                 type: sensor }
+  - { name: battery,               type: sensor }
   - { name: motion_info,           type: sensor }
   - { name: imu,                   type: sensor }
   - { name: lidar,                 type: sensor }
