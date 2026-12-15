@@ -13,6 +13,11 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+map_waypoints:
+  enabled: false
+  map_id: ""  # Configure only for the verified active vendor map
+  frame: "map"
+  storage_path: ""  # File on a persistent writable volume
 topics:
   motion_info: "/MOTION_INFO"
   motion_state: "/MOTION_STATE"

@@ -106,6 +106,8 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
+                if key == "odometry":
+                    self.values["odometry_received_at"] = time.monotonic()
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -550,4 +552,8 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if nodes.is_pro and config.get("map_waypoints", {}).get("enabled") is True:
+        from map_waypoints import MapWaypoints
+        plugin = MapWaypoints(nodes, config["map_waypoints"])
+        plugins.append(plugin)
     return plugins
