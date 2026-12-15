@@ -407,6 +407,8 @@ def test_cancel_after_load_clears_queue_without_start():
             calls.append(action)
             if action == "load":
                 cancel.set()
+            if action == "query":
+                return {"global_active": 0, "waypoint_total": 0}
             return {}
 
         session.sample = AsyncMock(return_value=SimpleNamespace(not_ready=None))
@@ -415,7 +417,7 @@ def test_cancel_after_load_clears_queue_without_start():
         with pytest.raises(RuntimeError, match="cancelled"):
             await session.move([0, 0, 0, 3], 5, cancel,
                                timeout=10, start_timeout=2, tolerance=1.0)
-        assert calls == ["load", "cancel"]
+        assert calls == ["load", "cancel", "query"]
 
     asyncio.run(run())
 

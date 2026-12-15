@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
-from .controller import InexWaistController
+from .controller import InexWaistController, WaistMotionCancelled
 
 
 ANGLES = ("j1", "j2", "j3", "j4")
@@ -261,7 +261,7 @@ class WaistCard:
                 result = self._execute_power(action == "power_on")
             status = "completed"
         except Exception as exc:
-            status = "cancelled" if cancel.is_set() else "error"
+            status = "cancelled" if isinstance(exc, WaistMotionCancelled) else "error"
             result = {"error": str(exc) or type(exc).__name__}
         # Do not report an ACP completion before the MCP response carrying the
         # action id has been sent. Tests inject notify and bypass this wait.

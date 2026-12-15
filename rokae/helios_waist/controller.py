@@ -42,6 +42,10 @@ class WaistNotReady(RuntimeError):
     pass
 
 
+class WaistMotionCancelled(RuntimeError):
+    """Motion was never started, or stop/queue cleanup completed successfully."""
+
+
 @dataclass(frozen=True)
 class WaistFeedback:
     sequence: int
@@ -440,25 +444,28 @@ class InexWaistSession:
 
     async def move(self, target, speed_percent, cancel, *, timeout, start_timeout, tolerance):
         if cancel.is_set():
-            raise RuntimeError("motion cancelled before start")
+            raise WaistMotionCancelled("motion cancelled before start")
         sample = await self.sample()
         self.require_ready(sample)
         if cancel.is_set():
-            raise RuntimeError("motion cancelled before start")
+            raise WaistMotionCancelled("motion cancelled before start")
         await self.rpc("robot/set_motion_profile", {"part": PART, "profile": 1})
         if cancel.is_set():
-            raise RuntimeError("motion cancelled before start")
+            raise WaistMotionCancelled("motion cancelled before start")
         await self._native_command("load", (list(target), speed_percent / 100.0))
         if cancel.is_set():
             try:
                 await self._native_command("cancel")
+                plan = await self._native_command("query")
+                if plan.get("waypoint_total") != 0 or plan.get("global_active"):
+                    raise RuntimeError("waist queue clear was not confirmed")
             except Exception as exc:
                 raise RuntimeError("motion cancelled but queue clear failed") from exc
-            raise RuntimeError("motion cancelled before start")
+            raise WaistMotionCancelled("motion cancelled before start")
         await self._native_command("start")
         if cancel.is_set():
             await self.safe_stop()
-            raise RuntimeError("motion cancelled after start")
+            raise WaistMotionCancelled("motion cancelled after start")
         deadline = time.monotonic() + timeout
         start_deadline = time.monotonic() + start_timeout
         started = False
@@ -469,7 +476,7 @@ class InexWaistSession:
                     await self.renew_lease()
                     last_lease = time.monotonic()
                 if cancel.is_set():
-                    raise RuntimeError("motion cancelled")
+                    raise WaistMotionCancelled("motion cancelled")
                 sample = await self.sample()
                 if sample.state == "fault":
                     raise RuntimeError(sample.not_ready or "iNex reported a fault")

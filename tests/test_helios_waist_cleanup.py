@@ -213,3 +213,37 @@ def test_card_status_exposes_cleanup_fault(monkeypatch):
     status = plugin.dispatch("status", {})
     assert status["state"] == "error"
     assert status["not_ready"] == "iNex resources remain open"
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (RuntimeError("waist halt failed; queue state is unverified"), "error"),
+    (controller.WaistMotionCancelled("motion cancelled"), "cancelled"),
+])
+def test_cancel_event_does_not_hide_stop_failure(monkeypatch, failure, expected):
+    backend = MagicMock()
+    backend.feedback.return_value = SimpleNamespace(
+        powered=True, angles_deg=(1.0, 2.0, 3.0, 4.0),
+    )
+    backend.soft_limits.return_value = ((-70, 5), (-90, 140), (-90, 90), (-180, 90))
+
+    def move(target, speed, cancel):
+        cancel.set()
+        raise failure
+
+    backend.move.side_effect = move
+    monkeypatch.setattr(card, "InexWaistController", lambda config: backend)
+    completions = []
+    done = threading.Event()
+
+    def notify(action_id, status, result):
+        completions.append(status)
+        done.set()
+
+    plugin = card.WaistCard({"state_url": "ws://localhost/ws"}, notify=notify)
+    try:
+        plugin.start()
+        plugin.dispatch("rel_waist", {"j4": 3, "confirm_move": True})
+        assert done.wait(2)
+        assert completions == [expected]
+    finally:
+        plugin.stop()
