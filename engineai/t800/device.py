@@ -650,6 +650,11 @@ class StatePlugin:
         with self._lock:
             return list(self._last_joint_positions)
 
+    def teleop_snapshot(self) -> dict:
+        """Read all three streams under the same RLock, including their ages."""
+        with self._lock:
+            return {key: self._snapshot(key) for key in ("joints", "motion_state", "motor_health")}
+
     def register_health_provider(self, name: str, callback) -> None:
         """Add non-StatePlugin streams to the driver_health aggregation."""
         with self._lock:

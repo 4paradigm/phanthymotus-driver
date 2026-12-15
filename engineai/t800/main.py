@@ -25,10 +25,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import rclpy
-import rclpy.executors
 import yaml
-from rclpy.context import Context
+# The spawned teleop worker selects FastDDS before importing ROS.
+if __name__ != "__mp_main__":
+    import rclpy
+    import rclpy.executors
+    from rclpy.context import Context
 try:
     from common import lifecycle as _lifecycle
 except ImportError:  # a checkout rather than the container image, where
@@ -137,7 +139,7 @@ class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
         "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
-        "motion_recorder", "head", "speaker",
+        "motion_recorder", "head", "speaker", "teleop_control",
     })
     _SAFE_WHILE_MOTION_SETTLING = frozenset({
         "start", "stop", "info", "status", "list", "stop_move",
@@ -177,6 +179,7 @@ class T800DeviceBundle:
             _t800_acp_preflight,
             _t800_acp_status,
         )
+        from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         self._plugins: list = []
@@ -194,6 +197,7 @@ class T800DeviceBundle:
         plugins = config.get("plugins", {})
         motion_interrupt_group = MotionInterruptGroup()
         self._motion_interrupt_group = motion_interrupt_group
+        self._motion_gate = threading.Lock()
 
         motion_events = None
         if plugins.get("motion_events", {}).get("enabled", False):
@@ -308,6 +312,21 @@ class T800DeviceBundle:
             instances["virtual_gamepad"] = instance
             self._plugins.append(instance)
 
+        if plugins.get("teleop_control", {}).get("enabled", True):
+            for name in ("joint_override", "joint_bridge", "virtual_gamepad"):
+                stream = instances.get(name)
+                if stream is not None:
+                    motion_interrupt_group.register(
+                        name, stream.halt, lambda p=stream: p._stream.snapshot().active
+                    )
+            instance = TeleopControlPlugin(config, namespace, ros2, state)
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "teleop_control", instance.halt, instance.output_reserved
+            )
+            instances["teleop_control"] = instance
+            self._plugins.append(instance)
+
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
@@ -333,7 +352,7 @@ class T800DeviceBundle:
                     for key in (
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
-                        "speaker",
+                        "speaker", "teleop_control",
                     )
                     if key in instances
                 ]
@@ -431,6 +450,21 @@ class T800DeviceBundle:
         }
 
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:
+        # Serialize admission through dispatch, without delaying stop or status.
+        action = arguments.get("action", tool_name)
+        gate = getattr(self, "_motion_gate", None)
+        guarded = (action not in self._SAFE_WHILE_MOTION_SETTLING or action == "start"
+                   or (tool_name == "gesture" and action == "stop" and arguments.get("reset_after")))
+        if gate is not None and tool_name in self._MOTION_OUTPUT_TOOLS and guarded:
+            if not gate.acquire(blocking=False):
+                return {"error": "motion dispatch in progress", "tool": tool_name, "action": action}
+            try:
+                return self._dispatch_tool(tool_name, arguments)
+            finally:
+                gate.release()
+        return self._dispatch_tool(tool_name, arguments)
+
+    def _dispatch_tool(self, tool_name: str, arguments: dict) -> dict | None:
         for plugin in self._active_plugins:
             tools = plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()]
             for definition in tools:
@@ -466,8 +500,12 @@ class T800DeviceBundle:
                         and bool(args.get("reset_after", False))
                     ):
                         safe_action = False
-                    if not safe_action:
+                    if not safe_action or action == "start":
                         blocking_outputs = interrupt_group.blocking_outputs()
+                        if tool_name == "teleop_control" and action in ("start", "config"):
+                            blocking_outputs = [n for n in blocking_outputs if n != tool_name]
+                            if action == "config" and args.get("mode") == "shadow":
+                                blocking_outputs = []
                         if blocking_outputs:
                             return {
                                 "error": "motion output is active or still settling",

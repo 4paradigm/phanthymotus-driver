@@ -26,6 +26,7 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
     apt-get install -y --no-install-recommends \
         python3-colcon-common-extensions \
         python3-pip \
+        ros-humble-rmw-fastrtps-cpp \
         ros-humble-rmw-cyclonedds-cpp \
         ros-humble-nav-msgs \
         ros-humble-sensor-msgs \
@@ -72,7 +73,7 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
 COPY common/ /work/common/
-COPY main.py device.py control.py native_sdk.py virtual_gamepad.py config.yaml driver.yaml controlled_spatial_map.py /work/
+COPY main.py device.py control.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_execution.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
 # 不依赖运行时或镜像构建时的外部网络。
 COPY resource/ /work/resource/

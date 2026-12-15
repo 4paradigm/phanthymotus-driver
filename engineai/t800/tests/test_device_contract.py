@@ -328,6 +328,7 @@ class DevicePluginContractTests(unittest.TestCase):
         self.device._notify_acp_completion = self._original_notify_acp
 
     def test_complete_tool_surface_is_declared(self):
+        from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         motion_mode = self.device.SafeMotionModePlugin(CONFIG, "robot", self.ros, self.state)
@@ -357,6 +358,7 @@ class DevicePluginContractTests(unittest.TestCase):
             self.device.MotionEventsPlugin(CONFIG, "robot", self.ros),
             self.device.NativeInterfaceProbePlugin(CONFIG, "robot", self.ros),
             VirtualGamepadPlugin({}, "robot", self.ros),
+            TeleopControlPlugin(CONFIG, "robot", self.ros, self.state, auto_loop=False),
         ]
         names = set()
         definitions = []
@@ -373,11 +375,11 @@ class DevicePluginContractTests(unittest.TestCase):
              "loco", "safe_motion_mode", "dance", "joint_plan", "joint_plan_state", "gesture", "head",
              "joint_override", "joint_bridge",
              "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth",
-             "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk"},
+             "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk", "teleop_control"},
             names,
         )
-        self.assertEqual(44, len(names))
-        self.assertEqual(44, len(definitions), "tool names must be unique")
+        self.assertEqual(45, len(names))
+        self.assertEqual(45, len(definitions), "tool names must be unique")
         for tool in definitions:
             schema = tool.get("inputSchema")
             self.assertEqual("object", schema.get("type"), tool["name"])

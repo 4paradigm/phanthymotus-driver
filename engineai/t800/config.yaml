@@ -162,3 +162,16 @@ plugins:
     playback_stiffness: [200.0, 30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0, 100.0, 100.0]
     playback_damping: [3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0]
     recordings_dir: "/opt/phanthy-motus/data/recordings"
+  teleop_control:
+    enabled: true
+    mode: "shadow"           # shadow (safe VR preview) | live (100Hz dual-arm override)
+    position_scale: 1.0
+    max_joint_speed_rad_s: 1.0
+    orientation_weight: 0.12
+    entry_blend_sec: 0.4
+    release_ramp_sec: 0.3
+    rate_hz: 100.0
+    feedback_hz: 30.0
+    # Official T800 dual-arm gains: left arm J13..J17, right arm J18..J22
+    arm_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0]
+    arm_damping: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]

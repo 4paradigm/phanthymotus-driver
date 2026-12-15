@@ -40,6 +40,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
+| `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
 | `gesture` | actuator | 官方完整挥手/握手多步序列及任意自定义关节动作队列 |
@@ -233,6 +234,27 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+## PICO 双臂遥操
+
+将 PICO 4 Ultra 的 `teleop_device` 输出连接到 `teleop_control`。默认
+`shadow` 仅预览。输入和反馈复用 `common.teleop_contract`，Domain 42
+的 Fast DDS 子进程使用与 PICO 相同的只读 `dds-local.xml`。机器人侧
+继续使用 Domain 69。遥操由主驱动注册并参与运动互斥，勿并行启动独立遥操容器。
+
+- `live` 要求运动组空闲、模式为 `lower_body_balance`、关节反馈不超过
+  100 ms，运动与电机反馈不超过 300 ms。手臂电机必须在线、使能且无错误。
+- 松开双握把并持续按住 X+A 一秒确认基准。松键后双握跟随，松开任一握把暂停。
+  双握把松开后长按 Y+B 一秒清除基准并逐步交权。再次操作需重新确认基准。
+- 关节角度按 T800 URDF 限制，单关节限速最高 1 rad/s。没有环境避障功能。
+  头显对齐误差仅供显示。超过可达范围会暂停，需松握后重新握持。
+- 通过 `info` 区分会话状态 `session_state`、暂停原因 `reason`、首次故障
+  `first_fault` 和最近错误 `last_error`。若 `release_failed` 为真，驱动保留占用，
+  修复发布通道后可用 `stop` 重试。零权重发布成功只表示消息已提交给 ROS，
+  不代表固件已确认交权。
+
+在本目录运行 `python3 -m unittest discover -s tests -p test_teleop_control.py`
+执行离线测试。测试使用模拟状态和内存输出，不连接机器人。
 
 ## 运行
 
