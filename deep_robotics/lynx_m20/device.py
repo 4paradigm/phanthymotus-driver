@@ -550,4 +550,10 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("rear_camera_jpeg") is True:
+        from rear_camera import RearCamera
+        url = nodes.rtsp_streams["camera_rear"]["url"]
+        rear_camera = RearCamera(nodes.core, namespace, url)
+        del nodes.rtsp_streams["camera_rear"]
+        plugins.append(rear_camera)
     return plugins
