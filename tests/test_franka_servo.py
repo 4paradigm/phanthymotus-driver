@@ -532,6 +532,8 @@ class FrankaServoTests(unittest.TestCase):
         rej = ok_plugin.ingest(make_command(clock, q_fail, seq=2))
         self.assertEqual(rej.verdict, Verdict.REJECTED)
         self.assertIn("not homed", rej.reason.lower())
+        # Preflight must reject before sending any arm target for the failed 8-DOF frame.
+        self.assertEqual(len(arm_sess.targets), 1)
 
 
 if __name__ == "__main__":

@@ -369,11 +369,13 @@ class FrankaServoPlugin:
         self._announce_transition("held", "abort")
         self._slow_stop()
 
-    def _apply_gripper(self, closure: float):
-        """Translate normalized closure (0=open..1=closed) to Franka Hand width_m.
+    def _prepare_gripper(self, closure: float):
+        """Validate gripper readiness and compute target width_m before moving the arm.
 
         Raises RuntimeError if the advertised gripper axis is unavailable or not
-        control-ready so ControlSink never falsely reports APPLIED.
+        control-ready so a rejected 8-DOF command never moves the arm first.
+        Returns (grip_session, target_width_m) when a new command should be
+        dispatched, or None when debounced or a prior gripper move is in flight.
         """
         with self._lock:
             grip = self._gripper_session
@@ -394,10 +396,13 @@ class FrankaServoPlugin:
         clamped = max(0.0, min(1.0, float(closure)))
         target_width = round((1.0 - clamped) * max_width, 4)
         if last_width is not None and abs(target_width - last_width) < GRIPPER_MIN_DELTA_M:
-            return
+            return None
         motion = snap.get("motion") or {}
         if motion.get("status") in ("submitted", "accepted", "running", "stopping"):
-            return
+            return None
+        return grip, target_width
+
+    def _dispatch_gripper(self, grip, target_width: float):
         grip.command(
             self._owner,
             "set_position",
@@ -478,16 +483,19 @@ class FrankaServoPlugin:
         pub.publish(msg)
 
     def _apply(self, values, gripper=None):
-        resumed_from = None
-        with self._lock:
-            if self._hold_reason is not None:
-                resumed_from = self._hold_reason
-                self._hold_reason = None
-        if resumed_from is not None:
-            self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
         if self._apply_fn is not None:
+            resumed_from = None
+            with self._lock:
+                if self._hold_reason is not None:
+                    resumed_from = self._hold_reason
+                    self._hold_reason = None
+            if resumed_from is not None:
+                self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
             self._apply_fn(list(values), gripper)
             return
+        # Preflight gripper readiness before transmitting any arm target so a
+        # rejected 8-DOF command never causes an arm-only motion side effect.
+        pending_gripper = self._prepare_gripper(values[ARM_DOF]) if len(values) > ARM_DOF else None
         arm_targets = list(values[:ARM_DOF])
         with self._lock:
             session, command_id = self._ensure_native_servo_locked()
@@ -505,8 +513,15 @@ class FrankaServoPlugin:
                 session.send_servo_target(self._owner, command_id, arm_targets)
             else:
                 raise
-        if len(values) > ARM_DOF:
-            self._apply_gripper(values[ARM_DOF])
+        if pending_gripper is not None:
+            self._dispatch_gripper(*pending_gripper)
+        resumed_from = None
+        with self._lock:
+            if self._hold_reason is not None:
+                resumed_from = self._hold_reason
+                self._hold_reason = None
+        if resumed_from is not None:
+            self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
 
     def _slow_stop(self):
         if self._stop_fn is not None:
