@@ -18,26 +18,21 @@ RUN missing=""; \
     fi
 ARG ROS_APT_SOURCE_URL=https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.jammy_all.deb
 ARG ROS_APT_SOURCE_SHA256=110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76
-# The pinned project base intentionally carries only a small ROS runtime. Add
-# ROS's checksummed apt source and download dependencies without triggering
-# libc-bin postinst under ARM64 QEMU. Preserve Jammy's /lib -> usr/lib link
-# when a package such as liblzma5 includes a ./lib/ directory.
-RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ROS_APT_SOURCE_URL}', '/tmp/ros2-apt-source.deb')" \
+COPY install_moveit.sh /tmp/
+RUN timeout 120s python3 -c "from urllib.request import urlopen; from pathlib import Path; import os; Path('/tmp/ros2-apt-source.deb').write_bytes(urlopen(os.environ['ROS_APT_SOURCE_URL'], timeout=30).read())" \
     && echo "${ROS_APT_SOURCE_SHA256}  /tmp/ros2-apt-source.deb" | sha256sum -c - \
     && dpkg -i /tmp/ros2-apt-source.deb \
     && rm /tmp/ros2-apt-source.deb \
-    && apt-get update \
-    && apt-get install -y --download-only --no-install-recommends \
-       ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937 \
-       ros-humble-moveit-ros-move-group ros-humble-moveit-planners-ompl ros-humble-moveit-kinematics \
-    && bash -eo pipefail -c 'for package in /var/cache/apt/archives/*.deb; do \
-           dpkg-deb --fsys-tarfile "$package" | tar --keep-directory-symlink --no-overwrite-dir -xf - -C /; \
-       done' \
+    && apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update \
+    && sed -i 's/\r$//' /tmp/install_moveit.sh \
+    && bash /tmp/install_moveit.sh \
     && . /opt/ros/humble/setup.sh \
     && python3 -c "from rclpy.action import ActionClient; from rclpy.node import Node; from action_msgs.msg import GoalStatus; from geometry_msgs.msg import PoseStamped; from moveit_msgs.action import MoveGroup; from moveit_msgs.msg import Constraints, JointConstraint, OrientationConstraint, PositionConstraint; from shape_msgs.msg import SolidPrimitive" \
-    && deps="$(ldd /opt/ros/humble/lib/moveit_ros_move_group/move_group)" \
-    && ! printf '%s\n' "$deps" | grep -F 'not found' \
-    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
+    && deps="$(ldd /opt/ros/humble/lib/moveit_ros_move_group/move_group \
+                   /opt/ros/humble/lib/libmoveit_ompl_planner_plugin.so \
+                   /opt/ros/humble/lib/libmoveit_kdl_kinematics_plugin.so)" \
+    && if printf '%s\n' "$deps" | grep -F 'not found'; then exit 1; fi \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
@@ -48,6 +43,13 @@ RUN sed '/^piper-sdk @ /d' /work/agilex/piper/requirements.txt > /tmp/piper-depe
     && pip3 install --no-cache-dir --only-binary=pyrealsense2 -i ${PYPI_MIRROR} -r /tmp/piper-dependencies.txt \
        "${PIPER_SDK_URL}#sha256=${PIPER_SDK_SHA256}" \
     && rm /tmp/piper-dependencies.txt
+# Optional published COS archive. Otherwise use the checked model layer.
+ARG PIPER_MODEL_URL
+COPY fetch_moveit_model.py /tmp/
+COPY resource/moveit.sha256 /work/agilex/piper/resource/
+RUN cd /work/agilex/piper/resource \
+    && timeout 300s python3 -u /tmp/fetch_moveit_model.py . "$PIPER_MODEL_URL" \
+    && cd moveit && sha256sum -c ../moveit.sha256
 COPY common/ /work/common/
 COPY main.py device.py runtime.py cards.py arm.py arm_control.py control.py mac_can.py camera_capture.py config.yaml driver.yaml /work/agilex/piper/
 COPY monitor.py monitor_bundle.py /work/agilex/piper/
@@ -61,11 +63,7 @@ COPY moveit_bundled.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
-# Local ADD extracts only the pinned URDF meshes and SRDF. See resource/SOURCE.md.
-ADD third_party/piper-moveit.tar.xz /work/agilex/piper/resource/moveit/
-RUN cd /work/agilex/piper/resource/moveit \
-    && sha256sum -c ../moveit.sha256 \
-    && PYTHONPATH=/work python3 -c "from agilex.piper.moveit_bundled import move_group_parameters; move_group_parameters('/piper_ci')"
+RUN PYTHONPATH=/work python3 -c "from agilex.piper.moveit_bundled import move_group_parameters; move_group_parameters('/piper_ci')"
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0
 EXPOSE 15741

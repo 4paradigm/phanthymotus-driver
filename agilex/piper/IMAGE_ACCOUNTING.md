@@ -1,12 +1,44 @@
 # PiPER ARM64 image accounting
 
-Measured on 2026-10-16 on a native ARM64 Jetson. These are image and dependency
-checks; no test container received a host device, volume, CAN interface, or host
-network. The running driver and Core were not replaced.
+## Bundled MoveIt runtime
 
-## Immutable inputs
+The ARM64 PR image includes a local planner so the robot needs no separate
+MoveIt installation. The registry manifests give the compressed totals below.
+The uncompressed column sums gzip layer archive lengths, including tar headers
+and padding. It differs from Docker's logical image size and host disk usage.
 
-- Current official release: `release.261016.cde468d`, manifest
+| ARM64 PR build | Compressed bytes | Uncompressed tar bytes |
+|---|---:|---:|
+| Messages only, `release.261213.ddb2abe` | 319,799,879 | 952,405,504 |
+| Bundled, `release.261215.c154691` | 562,048,862 | 1,844,394,496 |
+| Increase | 242,248,983 | 891,988,992 |
+
+The first 16 layers match. The ROS dependency layer accounts for 238,956,028
+additional compressed bytes. The model layer is 3,132,900 compressed bytes.
+
+`install_moveit.sh` now filters development packages, compilers and LLVM
+offload tooling from APT's plan before downloading. Replaying the previous
+234-package list selects 125 packages (about 53 MB of debs instead of 175 MB).
+Measure the next CI image separately. ARM64 pins the five direct ROS requests.
+Transitive updates still depend on the active APT indexes. The build checks
+Python imports, shared libraries for move_group, OMPL and KDL, and all
+[model hashes](resource/SOURCE.md).
+
+## Source overlay
+
+`Dockerfile.arm64-dev` overlays sources on `release.261215.c154691` pinned by
+manifest digest `sha256:bb4feb5097558a45d8dc398fe1e9d050302934e195afbe6120a92b61620c41b4`.
+It inherits that image's runtime and resources. Dependency changes require
+a clean release build and a new verified base digest.
+
+## Historical measurements from 2026-10-16
+
+The following native ARM64 Jetson measurements predate bundled MoveIt.
+The running driver and Core were not replaced.
+
+### Immutable inputs
+
+- Official release at measurement time: `release.261016.cde468d`, manifest
   `sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680`,
   ARM64 config ID
   `sha256:12122bd0cd2a9eb5541393df4d7f440bcabf70dce4388de5d80e779eaab578de`.
@@ -26,7 +58,7 @@ multiarch base for `linux/amd64`, preserving the existing x86 build path. Explic
 caller build arguments follow this default and can override `ROS_BASE_IMAGE`.
 A raw amd64 Docker invocation must pass the official base explicitly.
 
-## Baseline and reuse
+### Baseline and reuse
 
 `docker image inspect .Size` is the logical sum of uncompressed image layer
 sizes. Registry transfer size below is the sum of compressed manifest layer
@@ -70,31 +102,7 @@ uses `--no-cache-dir`; SDK/download temporary files are removed in the same RUN.
 The existing Python dependency increment is over 10 MB and is reported here for
 maintainer review rather than described as a source-only growth of a few KB.
 
-## Bundled MoveIt runtime
-
-The current release image includes MoveIt messages, move_group, OMPL and KDL.
-The Dockerfile downloads their dependency closure and extracts the archives
-while preserving the base image's directory symlinks. It verifies the Python
-imports, shared library resolution and the pinned PiPER model resources.
-See [the runtime configuration](README.md#moveit-2-motion-planner-card).
-
-The 23.1 MB APT estimate for the earlier message-only build
-`release.261213.b249845` does not cover the bundled planner or CAD meshes.
-The current image size remains unmeasured. The development overlay copies
-both planner modules but still requires a base containing those dependencies
-and model resources for planning.
-
-## Source overlay limits
-
-`Dockerfile.arm64-dev` is an operator-only development shortcut. Its default now
-uses the verified immutable `cde468d` manifest above, never a mutable release tag.
-It copies source over the existing release and does not reinstall dependencies.
-This retains old lower-layer file contents, cannot prove a clean dependency
-build, and must not replace the production `Dockerfile` in release CI. Dependency
-changes require a clean production build and a new reviewed base digest before
-the overlay is used again.
-
-## Reproduction
+### Reproduction
 
 Run from the repository root:
 
@@ -112,7 +120,7 @@ set `PIPER_SOURCE_REV` to the source commit. Neither build script starts service
 or deploys an image. Native ARM64 build and schema/import evidence is recorded
 with the candidate measurement below; amd64 command selection is tested offline.
 
-## Clean candidate measurement
+### Clean candidate measurement
 
 The clean production Dockerfile was built natively from the pinned project base,
 with freshly installed application dependencies rather than an existing PiPER

@@ -12,10 +12,17 @@
 
 ## MoveIt model in the release image
 
-The release Dockerfile extracts `third_party/piper-moveit.tar.xz` locally and
-checks each file against `moveit.sha256`. The archive contains unmodified
-files from two revisions of the same MIT-licensed upstream repository.
-Both revisions have the license above.
+The release build fetches only the pinned 3.13 MB model layer from the
+project's Tencent registry (`release.261215.c154691`). If the layer expires,
+`fetch_moveit_model.py` downloads the individual upstream files below. The
+Dockerfile checks all eleven files against `moveit.sha256`. No model download
+runs on the robot. Both upstream revisions have the MIT license above.
+
+For COS, publish `piper-moveit-242390e6.tar.xz` under the project's public
+prefix and set the build argument `PIPER_MODEL_URL` to its verified HTTPS URL.
+The expected archive SHA-256 is
+`242390e6114e09c452b96364862740b30d67f603e558a75825b6713cb527fcb9`.
+An explicit URL must pass verification. Publication is pending.
 
 - `meshes/*.STL` contains only the ten files referenced by the URDF, relative
   to `src/piper_description/` at the pinned URDF commit above.
@@ -26,7 +33,7 @@ Both revisions have the license above.
 
 To reproduce the archive, put those files at `meshes/<name>.STL` and
 `piper.srdf` in a clean directory. From there, run
-`LC_ALL=C tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=0644 -cJf ../piper-moveit.tar.xz meshes/*.STL piper.srdf`.
+`LC_ALL=C tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=0644 -cJf ../piper-moveit-242390e6.tar.xz meshes/*.STL piper.srdf`.
 Verify the extracted files with `sha256sum -c /path/to/resource/moveit.sha256`.
 
 ## Monitor rendering

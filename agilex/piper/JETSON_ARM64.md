@@ -27,7 +27,9 @@ bash agilex/piper/build-arm64.sh piper-arm64-dev:local \
   --memory 1g --cpu-period 100000 --cpu-quota 50000 --network none
 ```
 
-The default developer base is the ARM64 Bot image release.261014.4f9cd06.
+The default developer base is the ARM64 Bot image `release.261215.c154691`.
+It includes MoveIt, OMPL, KDL and the arm model. The overlay checks for
+`move_group` and verifies the model hashes before accepting the base.
 This development overlay is not a new Bot Version or a clean release build.
 The normal Dockerfile and SDK commit/SHA256/source are retained; COS publication
 remains a separate paused task. No CUDA/GPU dependency is introduced.

@@ -20,7 +20,12 @@ motor state, faults, capabilities and actual task outcomes.
 ## MoveIt 2 motion planner card
 
 The release Dockerfile packages MoveIt 2, OMPL, the KDL solver, and the official
-PiPER arm and gripper meshes. The default `motion_planner.backend: bundled`
+PiPER arm and gripper meshes. The shipped configuration enables the card
+(`motion_planner.enabled: true`). The service defaults to motion disabled
+(`PIPER_MOTION_ENABLED=0`) with no arm or CAN binding. Use `info` to check
+the active configuration and blockers before testing.
+
+The default `motion_planner.backend: bundled`
 starts `move_group` inside the container on the first motion request. It feeds
 MoveIt measured joint positions and gripper width. MoveIt plans the path, and
 the PiPER joint controller follows its waypoints using live CAN feedback.

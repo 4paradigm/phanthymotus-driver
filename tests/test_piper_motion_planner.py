@@ -399,16 +399,16 @@ def test_bundle_metadata_and_image_package_the_card():
     dockerfile = (ROOT / 'agilex/piper/Dockerfile').read_text(encoding='utf-8')
     device = (ROOT / 'agilex/piper/device.py').read_text(encoding='utf-8')
     assert 'name: motion_planner' in driver
-    assert 'ros-humble-moveit-msgs' in dockerfile
+    installer = (ROOT / 'agilex/piper/install_moveit.sh').read_text()
     assert 'ros2-apt-source_1.3.0.jammy_all.deb' in dockerfile
     assert '110b9a462d55252decb8b7c816f61c2ba0d9890ce5fb93ac504e97cae5860d76' in dockerfile
     assert 'sha256sum -c -' in dockerfile
-    assert 'ros-humble-moveit-msgs=2.2.3-1jammy.20261106.144937' in dockerfile
-    assert 'apt-get install -y --download-only --no-install-recommends' in dockerfile
-    assert 'dpkg-deb -x "$package" /' not in dockerfile
-    assert 'dpkg-deb --fsys-tarfile "$package"' in dockerfile
-    assert 'tar --keep-directory-symlink' in dockerfile
-    assert 'bash -eo pipefail' in dockerfile
+    assert 'bash /tmp/install_moveit.sh' in dockerfile
+    for name in ('moveit-msgs', 'moveit-ros-move-group', 'moveit-planners-ompl', 'moveit-kinematics', 'ompl'):
+        assert f'ros-humble-{name}=' in installer
+    assert 'dpkg-deb --fsys-tarfile' in installer and 'tar --keep-directory-symlink' in installer
+    assert 'libmoveit_ompl_planner_plugin.so' in dockerfile
+    assert 'libmoveit_kdl_kinematics_plugin.so' in dockerfile
     assert 'from shape_msgs.msg import SolidPrimitive' in dockerfile
     overlay = (ROOT / 'agilex/piper/Dockerfile.arm64-dev').read_text(encoding='utf-8')
     for module in ('motion_planner.py', 'moveit_bundled.py'):
@@ -416,31 +416,90 @@ def test_bundle_metadata_and_image_package_the_card():
     assert 'PiperMotionPlanner(runtime, ros2)' in device
 
 
-def test_release_moveit_model_is_complete_offline(tmp_path):
-    from hashlib import sha256
-    import shutil
-    import tarfile
+def test_model_manifest_covers_all_planning_meshes():
     from xml.etree import ElementTree
 
-    from agilex.piper.moveit_bundled import move_group_parameters
+    resource = ROOT / 'agilex/piper/resource'
+    urdf = ElementTree.parse(resource / 'upstream/piper_description.urdf')
+    meshes = {'meshes/' + Path(mesh.get('filename')).name for mesh in urdf.iter('mesh')}
+    entries = (resource / 'moveit.sha256').read_text().splitlines()
+    assert sorted(line.split()[1] for line in entries) == sorted(meshes | {'piper.srdf'})
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Ubuntu APT build step')
+def test_moveit_download_plan_keeps_runtime_versions(tmp_path):
+    import os
+    import subprocess
+
+    installer = (ROOT / 'agilex/piper/install_moveit.sh').read_text()
+    # Simulate APT only. Exercise the actual filter without installing anything.
+    (tmp_path / 'apt-get').write_text("""#!/bin/sh
+if [ "$1" = -s ]; then
+    echo 'Inst libomp5-14 (14.0 ubuntu [arm64])'
+    echo 'Inst libllvm14 (14.0 ubuntu [arm64])'
+    echo 'Inst liblzma5 [5.2] (5.3 ubuntu [arm64])'
+    echo 'Inst g++-11 (11.0 ubuntu [arm64])'
+    echo 'Inst libboost-all-dev (1.74 ubuntu [arm64])'
+    echo 'Inst ros-humble-ompl (1.7.0-4jammy.1 ROS [arm64])'
+else
+    echo "$@" > "$PLAN"
+fi
+""")
+    (tmp_path / 'apt-get').chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PLAN=str(tmp_path / "downloaded"))
+    subprocess.run(['bash', '-c', installer], cwd=tmp_path, check=True, env=env)
+    downloaded = (tmp_path / 'downloaded').read_text().split('download ')[1].split()
+    assert downloaded == ['libomp5-14=14.0', 'liblzma5=5.3', 'ros-humble-ompl=1.7.0-4jammy.1']
+
+
+def test_release_moveit_model_fetch(tmp_path, monkeypatch):
+    import io
+    import tarfile
+    from hashlib import sha256
+    from agilex.piper import fetch_moveit_model as fetch
 
     driver = ROOT / 'agilex/piper'
-    dockerfile = (driver / 'Dockerfile').read_text(encoding='utf-8')
-    assert 'agilexrobotics/piper_ros' not in dockerfile
-    assert 'ADD third_party/piper-moveit.tar.xz /work/agilex/piper/resource/moveit/' in dockerfile
-    resource = shutil.copytree(driver / 'resource', tmp_path / 'resource')
-    hashes = (resource / 'moveit.sha256').read_text().splitlines()
-    expected = {name: digest for digest, name in (line.split() for line in hashes)}
-    with tarfile.open(driver / 'third_party/piper-moveit.tar.xz') as archive:
-        assert sorted(archive.getnames()) == sorted(expected)
-        assert all(member.isfile() for member in archive)
-        archive.extractall(resource / 'moveit', filter='data')
-    for name, digest in expected.items():
-        assert sha256((resource / 'moveit' / name).read_bytes()).hexdigest() == digest
+    dockerfile = (driver / 'Dockerfile').read_text()
+    assert 'ARG PIPER_MODEL_URL' in dockerfile and 'sha256sum -c ../moveit.sha256' in dockerfile
+    assert not (driver / 'third_party/piper-moveit.tar.xz').exists()
+    files = {'meshes/link1.STL': b'mesh', 'piper.srdf': b'srdf'}
+    (tmp_path / 'moveit.sha256').write_text(''.join(
+        f'{sha256(data).hexdigest()}  {name}\n' for name, data in files.items()))
 
-    params = move_group_parameters('/piper_ci', resource)
-    srdf = ElementTree.fromstring(params['robot_description_semantic'])
-    assert srdf.find("group[@name='arm']/chain").get('tip_link') == 'link6'
+    def archive(prefix):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w:gz') as tar:
+            for name, data in files.items():
+                item = tarfile.TarInfo(prefix + name)
+                item.size = len(data)
+                tar.addfile(item, io.BytesIO(data))
+        return stream.getvalue()
+
+    def check(url):
+        fetch.install(tmp_path, url)
+        for name, data in files.items():
+            path = tmp_path / 'moveit' / name
+            assert path.read_bytes() == data
+            path.unlink()
+
+    monkeypatch.setattr(fetch, 'registry_layer', lambda: archive('work/agilex/piper/resource/moveit/'))
+    check('')
+    bundle = archive('')
+    monkeypatch.setattr(fetch, 'ARCHIVE', sha256(bundle).hexdigest())
+    monkeypatch.setattr(fetch, 'urlopen', lambda url, timeout: io.BytesIO(bundle))
+    check('https://example.org/model')
+    monkeypatch.setattr(fetch, 'urlopen', lambda url, timeout: io.BytesIO(b'corrupt'))
+    with pytest.raises(ValueError, match='SHA-256'):
+        fetch.install(tmp_path, 'https://example.org/model')
+
+    def unavailable():
+        raise OSError('model layer expired')
+
+    monkeypatch.setattr(fetch, 'registry_layer', unavailable)
+    resources = {fetch.UPSTREAM + fetch.MODEL + 'meshes/link1.STL': b'mesh',
+                 fetch.UPSTREAM + fetch.SRDF: b'srdf'}
+    monkeypatch.setattr(fetch, 'urlopen', lambda url, timeout: io.BytesIO(resources[url]))
+    check('')
 
 
 def test_reset_reports_both_deployment_blockers_without_reserving_arm():

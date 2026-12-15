@@ -1,7 +1,7 @@
-# Operator-only offline source overlay over release.261016.cde468d (ARM64).
+# Operator-only offline source overlay over release.261215.c154691 (ARM64).
 # This immutable dependency snapshot is not the clean release Dockerfile.
 # See IMAGE_ACCOUNTING.md for the verified digest, sizes and limitations.
-ARG PIPER_DEV_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680
+ARG PIPER_DEV_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:bb4feb5097558a45d8dc398fe1e9d050302934e195afbe6120a92b61620c41b4
 FROM ${PIPER_DEV_BASE_IMAGE}
 ARG PIPER_SOURCE_REV=uncommitted
 COPY common/ /work/common/
@@ -14,4 +14,6 @@ COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agile
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
+RUN test -x /opt/ros/humble/lib/moveit_ros_move_group/move_group \
+    && cd /work/agilex/piper/resource/moveit && sha256sum -c ../moveit.sha256
 LABEL org.phanthy.source.revision=${PIPER_SOURCE_REV} org.phanthy.build.kind=arm64-development
