@@ -145,39 +145,6 @@ struct Sample {
   fr3::Joints tau_ext{};
 };
 
-// Lock-free seqlock slot for 1 kHz servo target updates from input_loop.
-class ServoSlot {
- public:
-  void store(const fr3::Joints& target, Clock::time_point updated) noexcept {
-    const auto s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1, std::memory_order_release);
-    target_ = target;
-    updated_ = updated;
-    seq_.store(s + 2, std::memory_order_release);
-  }
-
-  bool load(fr3::Joints& target, Clock::time_point& updated) const noexcept {
-    for (int tries = 0; tries < 4; ++tries) {
-      const auto s1 = seq_.load(std::memory_order_acquire);
-      if (s1 & 1U) continue;
-      const auto t = target_;
-      const auto u = updated_;
-      const auto s2 = seq_.load(std::memory_order_acquire);
-      if (s1 == s2) {
-        target = t;
-        updated = u;
-        return true;
-      }
-    }
-    return false;
-  }
-
- private:
-  std::atomic<std::uint64_t> seq_{0};
-  fr3::Joints target_{};
-  Clock::time_point updated_{};
-};
-
 // Single SDK producer, single stdout consumer. A full queue drops telemetry;
 // it never stalls or takes a lock in a realtime callback.
 class Samples {
@@ -340,6 +307,9 @@ class Session {
       return;
     }
     command_ = incoming;
+    if (command_.action == "SERVO_START") {
+      servo_start_seq_.store(servo_slot_.sequence(), std::memory_order_release);
+    }
     busy_ = true;
     cancelled_ = false;
     stop_called_ = false;
@@ -429,11 +399,12 @@ class Session {
         if (!stationary(initial)) throw std::runtime_error("Robot must be idle and stationary before motion");
         if (is_servo) {
           fr3::ServoTracker tracker(initial.q_d, command.speed);
-          servo_slot_.store(initial.q_d, Clock::now());
+          const auto start_seq = servo_start_seq_.load(std::memory_order_acquire);
           const auto watchdog = std::chrono::duration_cast<Clock::duration>(
               std::chrono::duration<double>(command.watchdog));
           fr3::Joints latest = initial.q_d;
-          Clock::time_point latest_time = Clock::now();
+          Clock::time_point latest_time{};
+          std::uint64_t latest_seq = start_seq;
           bool first = true;
           event("motion", command.id, "running", "", &initial.q_d);
           robot_.control([&](const franka::RobotState& state, franka::Duration period) {
@@ -457,11 +428,18 @@ class Session {
                 return franka::MotionFinished(franka::JointPositions(held));
               return franka::JointPositions(held);
             }
-            servo_slot_.load(latest, latest_time);
+            fr3::Joints candidate{};
+            Clock::time_point candidate_time{};
+            std::uint64_t candidate_seq = 0;
+            if (servo_slot_.load(candidate, candidate_time, candidate_seq) &&
+                candidate_seq > start_seq) {
+              latest = candidate;
+              latest_time = candidate_time;
+              latest_seq = candidate_seq;
+            }
             const auto now = Clock::now();
-            const auto next = (now - latest_time > watchdog)
-                                  ? tracker.hold(dt)
-                                  : tracker.step(latest, dt);
+            const bool has_fresh = (latest_seq > start_seq) && (now - latest_time <= watchdog);
+            const auto next = has_fresh ? tracker.step(latest, dt) : tracker.hold(dt);
             return franka::JointPositions(next);
           }, franka::ControllerMode::kJointImpedance, true);
         } else {
@@ -563,7 +541,8 @@ class Session {
   franka::Robot& robot_;
   RealtimeStatus rt_;
   Samples samples_;
-  ServoSlot servo_slot_;
+  fr3::ServoSlot servo_slot_;
+  std::atomic<std::uint64_t> servo_start_seq_{0};
   Clock::time_point next_sample_{};
   std::atomic<bool> quitting_{false}, pending_{false}, cancelled_{false}, in_control_{false};
   std::atomic<bool> abort_control_{false};

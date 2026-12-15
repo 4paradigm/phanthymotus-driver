@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -418,6 +421,49 @@ class ServoTracker {
  private:
   Joints q_{}, v_{}, a_{};
   double max_speed_, max_acc_, max_jerk_;
+};
+
+// Strictly single-writer seqlock slot for 1 kHz servo target handoff.
+// Only the input thread calls store(); the 1 kHz RT thread only calls load().
+// Recording sequence() on the input thread before arming a new SERVO_START
+// lets the RT thread distinguish fresh targets from stale ones without writing.
+class ServoSlot {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  void store(const Joints& target, Clock::time_point updated) noexcept {
+    const auto s = seq_.load(std::memory_order_relaxed);
+    seq_.store(s + 1, std::memory_order_release);
+    target_ = target;
+    updated_ = updated;
+    seq_.store(s + 2, std::memory_order_release);
+  }
+
+  std::uint64_t sequence() const noexcept {
+    return seq_.load(std::memory_order_acquire);
+  }
+
+  bool load(Joints& target, Clock::time_point& updated, std::uint64_t& seq) const noexcept {
+    for (int tries = 0; tries < 4; ++tries) {
+      const auto s1 = seq_.load(std::memory_order_acquire);
+      if (s1 & 1U) continue;
+      const auto t = target_;
+      const auto u = updated_;
+      const auto s2 = seq_.load(std::memory_order_acquire);
+      if (s1 == s2) {
+        target = t;
+        updated = u;
+        seq = s1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  std::atomic<std::uint64_t> seq_{0};
+  Joints target_{};
+  Clock::time_point updated_{};
 };
 
 inline double max_error(const Joints& actual, const Joints& target) {

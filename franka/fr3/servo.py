@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 
@@ -96,6 +97,7 @@ class FrankaServoPlugin:
         controller_configuration=None,
         apply_fn=None,
         stop_fn=None,
+        on_transition=None,
         clock=None,
         wall_clock=None,
     ):
@@ -106,6 +108,7 @@ class FrankaServoPlugin:
         self._controller_configuration = controller_configuration
         self._apply_fn = apply_fn
         self._stop_fn = stop_fn
+        self._on_transition = on_transition
         self._clock = clock
         self._wall_clock = wall_clock
         servo_cfg = self._config.get("servo", {}) or {}
@@ -128,6 +131,9 @@ class FrankaServoPlugin:
         self._owner = f"servo-{id(self)}"
         self._running = False
         self._paused = False
+        self._hold_reason: str | None = None
+        self._last_transition: dict | None = None
+        self._transitions: list[dict] = []
         self._last_outcome: dict | None = None
         self._rejects: list[str] = []
 
@@ -153,6 +159,11 @@ class FrankaServoPlugin:
                     "type": "string",
                     "enum": ["left", "right"],
                     "description": "Arm selector when controller_configuration is active.",
+                },
+                "confirm_motion": {
+                    "type": "boolean",
+                    "const": True,
+                    "description": "Explicit operator confirmation required to arm continuous FR3 motion.",
                 },
             },
         )
@@ -226,7 +237,44 @@ class FrankaServoPlugin:
             )
         return session, self._servo_command_id
 
+    def _announce_transition(self, event: str, reason: str):
+        entry = {
+            "event": event,
+            "reason": reason,
+            "robot_ip": self._robot_ip,
+            "at_ms": int(time.time() * 1000),
+        }
+        with self._lock:
+            self._last_transition = entry
+            self._transitions.append(entry)
+            if len(self._transitions) > 20:
+                self._transitions = self._transitions[-20:]
+        # Unthrottled operator-visible transition announcement.
+        print(f"[fr3-servo] transition={event} reason={reason} robot_ip={self._robot_ip}", flush=True)
+        log.warning("[fr3-servo] transition=%s reason=%s robot_ip=%s", event, reason, self._robot_ip)
+        if self._on_transition is not None:
+            self._on_transition(dict(entry))
+
+    def _on_watchdog(self):
+        with self._lock:
+            self._hold_reason = "watchdog"
+        self._announce_transition("held", "watchdog")
+        self._slow_stop()
+
+    def _on_abort(self):
+        with self._lock:
+            self._hold_reason = "abort"
+        self._announce_transition("held", "abort")
+        self._slow_stop()
+
     def _apply(self, values, gripper=None):
+        resumed_from = None
+        with self._lock:
+            if self._hold_reason is not None:
+                resumed_from = self._hold_reason
+                self._hold_reason = None
+        if resumed_from is not None:
+            self._announce_transition("motion_resumed", f"first_command_after_{resumed_from}")
         if self._apply_fn is not None:
             self._apply_fn(list(values), gripper)
             return
@@ -248,6 +296,16 @@ class FrankaServoPlugin:
                 log.warning("[fr3-servo] stop_motion failed: %s", exc)
 
     def _start(self, args):
+        if os.environ.get("FRANKA_MOTION_ENABLED", "1").strip().lower() in ("0", "false", "no", "off"):
+            return {
+                "state": "error",
+                "message": "FRANKA_MOTION_ENABLED is disabled; continuous FR3 servo motion is blocked",
+            }
+        if args.get("confirm_motion") is not True:
+            return {
+                "state": "error",
+                "message": "confirm_motion=true is required to arm continuous FR3 servo motion",
+            }
         topic = (args.get("input_topic") or "").strip()
         if not topic:
             topic = (args.get("input_topics") or [""])[0].strip()
@@ -272,8 +330,8 @@ class FrankaServoPlugin:
         sink = ControlSink(
             self._descriptor,
             self._apply,
-            on_watchdog=self._slow_stop,
-            on_abort=self._slow_stop,
+            on_watchdog=self._on_watchdog,
+            on_abort=self._on_abort,
             **sink_kwargs,
         )
 
@@ -289,6 +347,9 @@ class FrankaServoPlugin:
             self._input_topic = topic
             self._running = True
             self._paused = False
+            self._hold_reason = None
+            self._last_transition = None
+            self._transitions = []
             self._last_outcome = None
             self._rejects = []
             try:
@@ -397,8 +458,13 @@ class FrankaServoPlugin:
             if not self._running:
                 return {"state": "idle", "message": "servo is not running"}
             self._paused = pause
+            if pause:
+                self._hold_reason = "pause"
         if pause:
+            self._announce_transition("held", "pause")
             self._slow_stop()
+        else:
+            self._announce_transition("resume_armed", "awaiting_first_command")
         return self._info()
 
     def _stop(self):
@@ -447,6 +513,8 @@ class FrankaServoPlugin:
                 "committed_window_ms": int(1000.0 / self._expected_hz),
                 "sink": sink.stats() if sink is not None else None,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
+                "last_transition": dict(self._last_transition) if self._last_transition else None,
+                "recent_transitions": list(self._transitions),
                 "recent_rejects": list(self._rejects),
                 "topic_in": [
                     {

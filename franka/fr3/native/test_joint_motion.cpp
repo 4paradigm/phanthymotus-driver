@@ -195,6 +195,24 @@ int main() {
     require(std::abs(tracker.position()[0] - goal[0]) < 0.01, "ServoTracker did not converge to goal");
     for (int step = 0; step < 1000; ++step) tracker.hold(0.001);
     require(tracker.is_stationary(), "ServoTracker did not decelerate to stationary on hold");
+
+    // Single-writer ServoSlot startup sequence handoff: stale targets written before
+    // SERVO_START are ignored, and a target arriving before control() begins is preserved.
+    fr3::ServoSlot slot;
+    const auto t0 = fr3::ServoSlot::Clock::now();
+    slot.store(init, t0);
+    const auto start_seq = slot.sequence();
+    fr3::Joints loaded{};
+    fr3::ServoSlot::Clock::time_point loaded_time{};
+    std::uint64_t loaded_seq = 0;
+    require(slot.load(loaded, loaded_time, loaded_seq) && loaded_seq == start_seq,
+            "ServoSlot should not report stale pre-start target as newer than start_seq");
+    const auto t1 = t0 + std::chrono::milliseconds(5);
+    slot.store(goal, t1);
+    require(slot.load(loaded, loaded_time, loaded_seq) && loaded_seq > start_seq,
+            "ServoSlot lost target written after SERVO_START acceptance");
+    require(fr3::max_error(loaded, goal) < 1e-12 && loaded_time == t1,
+            "ServoSlot returned corrupted target or timestamp");
   }
   std::cout << "FR3 command validation and trajectory bounds passed\n";
 }

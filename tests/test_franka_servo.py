@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -44,12 +46,14 @@ class FrankaServoTests(unittest.TestCase):
     def setUp(self):
         self.clock = FakeClock()
         self.applied = []
+        self.transitions = []
         self.stops = 0
         self.plugin = FrankaServoPlugin(
             {},
             namespace="franka",
             apply_fn=lambda values, gripper: self.applied.append((values, gripper)),
             stop_fn=self._on_stop,
+            on_transition=self.transitions.append,
             clock=self.clock,
             wall_clock=self.clock,
         )
@@ -79,10 +83,37 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(spec["inputSchema"]["x-hooks"]["on_interrupt_all"], {"action": "pause"})
         self.assertEqual(spec["topic_in"][0]["format"], "control/joint")
 
+    def test_start_requires_operator_confirmation_and_motion_gate(self):
+        missing = self.plugin.dispatch(
+            "start",
+            {"_tool_name": "servo", "input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3"},
+        )
+        self.assertEqual(missing["state"], "error")
+        self.assertIn("confirm_motion", missing["message"])
+        self.assertEqual(self.plugin.dispatch("info", {"_tool_name": "servo"})["state"], "idle")
+
+        with mock.patch.dict(os.environ, {"FRANKA_MOTION_ENABLED": "0"}):
+            blocked = self.plugin.dispatch(
+                "start",
+                {
+                    "_tool_name": "servo",
+                    "input_topic": "/vla/control/joint",
+                    "robot_ip": "172.16.0.3",
+                    "confirm_motion": True,
+                },
+            )
+        self.assertEqual(blocked["state"], "error")
+        self.assertIn("FRANKA_MOTION_ENABLED", blocked["message"])
+
     def test_start_ingest_pause_resume_and_hard_limit_rejection(self):
         started = self.plugin.dispatch(
             "start",
-            {"_tool_name": "servo", "input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3"},
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
         )
         self.assertEqual(started["state"], "running")
 
@@ -98,19 +129,36 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(rejected.verdict, Verdict.REJECTED)
         self.assertEqual(len(self.applied), 1)
 
-        # Pause halts motion and drops incoming frames until resumed.
+        # Pause halts motion and announces transition; drops incoming frames until resumed.
         paused = self.plugin.dispatch("pause", {"_tool_name": "servo"})
         self.assertEqual(paused["state"], "paused")
         self.assertGreaterEqual(self.stops, 1)
+        self.assertEqual(self.transitions[-1]["event"], "held")
+        self.assertEqual(self.transitions[-1]["reason"], "pause")
         self.clock.advance(33)
         self.assertIsNone(self.plugin.ingest(make_command(self.clock, valid_q, seq=3)))
 
+        # Resume announces armed state; first applied command announces motion_resumed.
         resumed = self.plugin.dispatch("resume", {"_tool_name": "servo"})
         self.assertEqual(resumed["state"], "running")
+        self.assertEqual(self.transitions[-1]["event"], "resume_armed")
         self.clock.advance(33)
         outcome2 = self.plugin.ingest(make_command(self.clock, valid_q, seq=4))
         self.assertEqual(outcome2.verdict, Verdict.APPLIED)
         self.assertEqual(len(self.applied), 2)
+        self.assertEqual(self.transitions[-1]["event"], "motion_resumed")
+        self.assertEqual(self.transitions[-1]["reason"], "first_command_after_pause")
+
+        # Watchdog expiry announces held, and next valid command announces motion_resumed.
+        self.clock.advance(250)
+        self.plugin._sink.tick()
+        self.assertEqual(self.transitions[-1]["event"], "held")
+        self.assertEqual(self.transitions[-1]["reason"], "watchdog")
+        self.clock.advance(33)
+        outcome3 = self.plugin.ingest(make_command(self.clock, valid_q, seq=5))
+        self.assertEqual(outcome3.verdict, Verdict.APPLIED)
+        self.assertEqual(self.transitions[-1]["event"], "motion_resumed")
+        self.assertEqual(self.transitions[-1]["reason"], "first_command_after_watchdog")
 
         stopped = self.plugin.dispatch("stop", {"_tool_name": "servo"})
         self.assertEqual(stopped["state"], "idle")
@@ -175,7 +223,12 @@ class FrankaServoTests(unittest.TestCase):
 
         started = plugin.dispatch(
             "start",
-            {"_tool_name": "servo", "input_topic": "/vla/control/joint", "robot_ip": "172.16.0.3"},
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
         )
         self.assertEqual(started["state"], "running")
         self.assertEqual(len(fake_mgr.acquired), 1)
