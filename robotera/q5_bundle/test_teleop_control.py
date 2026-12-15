@@ -309,7 +309,15 @@ def t_live_waiting():
 # ---- Forwarder：live 显式 begin/calibrate ----
 def t_live_explicit():
     CLOCK[0] = 1_000_000_000
-    mcp = MockMcp()
+    mcp = SequenceMcp({
+        "start": [{"ok": True}],
+        # G1 流程：未校准时帧仍送到卡片，由 X+A 建立基准；这里模拟卡片
+        # 先返回 waiting，再在显式 calibrate 时返回 calibrated。
+        "submit_frame": [
+            {"ok": True, "state": "waiting_calibration"},
+            {"ok": True, "state": "calibrated"},
+        ],
+    })
     fwd = TeleopForwarder(mcp, explicit_mode="live",
                           clock_id="boot-1", clock=fake_clock)
     fwd.handle_message(make_operation("begin", CLOCK[0]))
@@ -493,6 +501,9 @@ def _live_plugin_ready():
     robot_poses = plugin._robot_anchor_poses(plugin._client.snapshot())
     plugin._mapping.calibrate(make_frame(1, 1_000_000_000), robot_poses)
     plugin._calibrated = True
+    plugin._needs_calibration = False
+    plugin._mapping_identity = ("pico-device", 10, 20)
+    plugin._mapping_instance = "vr_1"
     plugin._sink.rebase([0.0] * 14)
     # mock 环境无 ROS 发布器：打桩 router 发布成功，隔离真实硬件路径。
     plugin._router.publish = lambda positions: True
@@ -528,9 +539,50 @@ def t_ik_unsolved_rejected():
         "left": FakeArm(plugin._arms["left"].names),
         "right": FakeArm(plugin._arms["right"].names),
     }
+    plugin._enabled = True
+    plugin._gripped = True
     CLOCK[0] = 1_033_000_000
-    r = plugin.submit_frame(make_frame(2, 1_033_000_000))
-    assert r.get("code") == "IK_UNSOLVED", r
+    frame = make_frame(2, 1_033_000_000)
+    frame["left"]["grip"] = 1.0
+    frame["right"]["grip"] = 1.0
+    r = plugin.submit_frame(frame)
+    assert r.get("ok") is True and r.get("published") is False, r
+    assert r.get("reason") == "ik_unavailable", r
+    assert plugin._enabled is False, "持有失效解时必须 hold"
+
+
+# G1 同款：space/device/instance 代次变化立即失效映射，停止下发并要求重校准
+def t_identity_change_requires_recalibration():
+    plugin = _live_plugin_ready()
+    plugin._enabled = True
+    CLOCK[0] = 1_033_000_000
+    changed = make_frame(2, 1_033_000_000)
+    changed["space_epoch"] = 21
+    r = plugin.submit_frame(changed)
+    assert r.get("state") == "waiting_calibration", r
+    assert plugin._calibrated is False
+    assert plugin._needs_calibration is True
+    assert plugin._enabled is False
+
+
+# G1 同款：preview 必须先解算，双握把上升沿后才允许 live 下发
+def t_live_requires_grip_preview():
+    plugin = _live_plugin_ready()
+    CLOCK[0] = 1_033_000_000
+    first = make_frame(2, 1_033_000_000)
+    first["left"]["grip"] = 1.0
+    first["right"]["grip"] = 1.0
+    r1 = plugin.submit_frame(first)
+    assert r1.get("ok") is True and r1.get("published") is False, r1
+    assert plugin._enabled is False
+    CLOCK[0] = 1_066_000_000
+    second = make_frame(3, 1_066_000_000)
+    second["left"]["grip"] = 1.0
+    second["right"]["grip"] = 1.0
+    r2 = plugin.submit_frame(second)
+    assert r2.get("ok") is True and r2.get("published") is True, r2
+    assert plugin._enabled is True
+
 
 # 失败 start 不推进会话
 def t_failed_start():
@@ -865,13 +917,11 @@ def t_watchdog_hold_publishes_current_pose():
     assert published == []
 
 
-# 本 PR 只发 shadow：mode=live 结构性不可用
-def t_live_mode_alone_rejected():
-    try:
-        Plugin({"mode": "live"}, "", None, MockClient(False))
-        raise AssertionError("mode=live must fail closed in shadow-only PR")
-    except ValueError as exc:
-        assert "live_unavailable" in str(exc)
+# G1 一致：mode=live 可直接构造，由 X+A/握把状态机而不由构造器 fail-closed
+def t_live_mode_available():
+    plugin = Plugin({"mode": "live"}, "", None, MockClient(False))
+    assert plugin.info()["live_available"] is True
+    assert plugin.info()["live_blocked_reason"] is None
 
 
 # live 未配置配对源即 fail-closed：直连 MCP 帧被卡片拦截，不触达硬件
@@ -946,7 +996,11 @@ def t_fresh_capture_observation_published():
         published.append(dict(positions)) or True)
     CLOCK[0] = 1_033_000_000
     fresh = make_frame(2, 1_033_000_000)
-    fresh["source_monotonic_ns"] = 777_000_000  # 任意头显时钟，不影响 obs 映射
+    fresh["source_monotonic_ns"] = 777_000_000  # 头显时钟，不影响 obs 映射
+    fresh["left"]["grip"] = 1.0
+    fresh["right"]["grip"] = 1.0
+    plugin._gripped = True
+    plugin._enabled = True
     expected_obs = plugin._capture_wall_ms(fresh)
     r = plugin.dispatch("submit_frame", {"frame": fresh})
     assert r.get("published") is True
@@ -1026,7 +1080,7 @@ def t_play_declares_completion():
     assert completion["timeout"] >= 600
     info = plugin.info()
     assert info["live_available"] is False
-    assert "pending" in info["live_blocked_reason"]
+    assert info["live_blocked_reason"] == "shadow_mode"
 
 
 # live 校准后台异步：立即返回 preparing，worker 收尾后才就绪并可提交帧。
@@ -1051,6 +1105,25 @@ def t_live_calibrate_async():
 
 
 # 后台准备失败：落 failed 且不置就绪，info 暴露错误原因
+# G1 同款：live 的首帧不自动校准，必须双握把松开并按住 X+A 1 秒
+def t_live_xa_baseline():
+    preparer = _FakePreparer()
+    plugin = _live_async_plugin(preparer)
+    CLOCK[0] = 1_100_000_000
+    frame = make_frame(2, 1_100_000_000)
+    frame["left"]["controls"] = {
+        "buttons": {"x": {"available": True, "pressed": True}}}
+    frame["right"]["controls"] = {
+        "buttons": {"a": {"available": True, "pressed": True}}}
+    plugin._buttons["confirm"] = (0, 1_050_000_000, False)
+    r = plugin.submit_frame(frame)
+    assert r.get("state") == "preparing", r
+    assert _join_calib_worker(plugin)
+    assert _wait_calib_state(plugin, "ready")
+    assert plugin._calibrated is True
+    assert preparer.calls == 1
+
+
 def t_live_calibrate_failed():
     def boom():
         raise RuntimeError("prepare timed out")
@@ -1331,19 +1404,16 @@ def t_bridge_shadow_unconfigured_passes():
     assert "calibrate" not in actions
 
 
-# live 即便未配置也构造 fail-closed 准入器，未配对帧在调 MCP 前被拒
-def t_bridge_live_unconfigured_fail_closed():
+# G1 一致：live 未配置白名单/密钥时不挂 PICO 准入，帧可进入卡片状态机
+def t_bridge_live_unconfigured_passes():
     auth = build_source_authenticator(
         resolved_mode="live", allowed_device_id=None, pairing_secret=None)
-    assert auth is not None
-    mcp = ScriptedMcp({})
+    assert auth is None
+    mcp = MockMcp()
     fwd = TeleopForwarder(mcp, explicit_mode="live", clock_id="boot-1",
                           clock=fake_clock, source_auth=auth)
-    try:
-        fwd.handle_message(make_frame(1, 1_000_000_000))
-        raise AssertionError("should reject")
-    except ValueError:
-        pass
+    r = fwd.handle_message(make_frame(1, 1_000_000_000))
+    assert "waiting_begin" in r
     assert mcp.calls == []
 
 
@@ -1405,6 +1475,8 @@ CASES = [
     ("看门狗 hold 与升级", t_watchdog),
     ("stand-down 后可恢复", t_recover_after_standdown),
     ("IK 残差超差拒绝", t_ik_unsolved_rejected),
+    ("identity 变化要求重校准", t_identity_change_requires_recalibration),
+    ("双握把 preview 后才 live", t_live_requires_grip_preview),
     ("失败 start 不推进", t_failed_start),
     ("失败校准不推进", t_failed_calibrate),
     ("无输入校准拒绝", t_calibrate_no_pending),
@@ -1428,7 +1500,7 @@ CASES = [
     ("配对源通过卡片白名单", t_card_paired_source_passes),
     ("陈旧签名帧直连被新鲜度拦截", t_direct_stale_signed_frame_rejected),
     ("首次看门狗即回发当前位置 hold", t_watchdog_hold_publishes_current_pose),
-    ("live 未配置 fail-closed", t_live_unconfigured_rejects_direct),
+    ("可选签名未配置时拒绝直连", t_live_unconfigured_rejects_direct),
     ("签名帧越过时间戳注解仍通过", t_signed_frame_survives_stamp),
     ("重复/回退序列拦截", t_replay_sequence_rejected),
     ("代次回退拦截", t_old_generation_rejected),
@@ -1438,6 +1510,7 @@ CASES = [
     ("陈旧捕获观测超龄被拒", t_stale_capture_observation_rejected),
     ("新鲜捕获观测放行", t_fresh_capture_observation_published),
     ("live 校准后台异步就绪", t_live_calibrate_async),
+    ("live X+A 建立基准", t_live_xa_baseline),
     ("后台准备失败不落就绪", t_live_calibrate_failed),
     ("准备阶段取消不落就绪", t_live_prepare_cancelled_not_ready),
     ("校准中重复提交去重", t_live_calibrate_busy),
@@ -1450,9 +1523,9 @@ CASES = [
     ("NOT_CALIBRATED 后自动重校准", t_bridge_recovers_from_not_calibrated),
     ("校准 NOT_STARTED 回退会话", t_bridge_calibrate_not_started_resets_session),
     ("默认 shadow 未配置不挂准入", t_bridge_shadow_unconfigured_passes),
-    ("live 未配置仍 fail-closed", t_bridge_live_unconfigured_fail_closed),
+    ("live 未配置不挂 PICO 准入", t_bridge_live_unconfigured_passes),
     ("shadow 配白名单仍校验来源", t_bridge_shadow_configured_attaches_auth),
-    ("live 模式单独开启 fail-closed", t_live_mode_alone_rejected),
+    ("live 模式可直接开启", t_live_mode_available),
     ("旧校准 worker 不能标新会话 ready", t_stale_calibration_cannot_mark_new_session_ready),
     ("MCP 启动重试恢复", t_mcp_retry_recovers),
     ("start 按 input_topic 建立话题绑定", t_start_binding_input_topic),

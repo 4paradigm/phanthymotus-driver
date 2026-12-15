@@ -131,18 +131,16 @@ def build_source_authenticator(*, resolved_mode, allowed_device_id,
                                pairing_secret):
     """按同步后的模式与配置构造来源准入器。
 
-    - live：fail-closed，始终构造准入器；未配置配对源/密钥时 admit 仍会拒绝，
-      未认证帧不得进入转发链路。
-    - shadow：只算不发，仅在显式配置了白名单或密钥时才挂准入；缺省返回 None，
-      避免默认 shadow 配置把本地验证帧在调 MCP 前就挡掉。
+    - 与 G1 默认一致：PICO 输入不做 HMAC，未配置白名单/密钥时不挂准入；
+    - 显式配置时仍做纵深校验：白名单总生效，配置密钥时再校验签名。
     """
-    if resolved_mode == "live" or _configured_pairing(
-            allowed_device_id, pairing_secret):
-        return SourceAuthenticator(
-            allowed_device_id=allowed_device_id,
-            pairing_secret=pairing_secret,
-            require_signature=resolved_mode == "live")
-    return None
+    if not _configured_pairing(allowed_device_id, pairing_secret):
+        return None
+    return SourceAuthenticator(
+        allowed_device_id=allowed_device_id,
+        pairing_secret=pairing_secret,
+        require_signature=bool(
+            isinstance(pairing_secret, str) and pairing_secret.strip()))
 
 
 def _wait_for_mcp_sync(forwarder, *, timeout_s=30.0, poll_s=0.5):
@@ -421,6 +419,10 @@ class TeleopForwarder:
         elif state == "preparing":
             self._calibrating = True
             self.calibrated = False
+        elif state in ("waiting_calibration",
+                       "waiting_baseline_confirmation"):
+            self.calibrated = False
+            self._calibrating = False
         else:
             # 兼容未返回 state 的旧响应：ok 即视为就绪。
             self.calibrated = True
@@ -530,6 +532,13 @@ class TeleopForwarder:
                 return result
             self.started = True
         if not self.calibrated:
+            if self._mode == "live":
+                # G1 的 X+A 基准在卡片内完成；live 也必须把帧送到卡片，
+                # 否则按钮永远到不了状态机。未校准阶段只做 preview/等待按键。
+                result = self._call_card("submit_frame", stamped)
+                self._admit_calibration_result(result)
+                self._admit_submit_result(result)
+                return result
             if self._auto_calibrate:
                 if self._calibrating:
                     return {"waiting_calibration": True}
@@ -539,7 +548,6 @@ class TeleopForwarder:
                 self._admit_calibration_result(result)
                 self._admit_submit_result(result)
                 return result
-            # live 或关闭自动校准时，等待显式 calibrate。
             return {"waiting_calibration": True}
         result = self._call_card("submit_frame", stamped)
         self._admit_submit_result(result)

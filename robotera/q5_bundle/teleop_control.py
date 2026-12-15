@@ -83,6 +83,12 @@ LIVE_TTL_MS = 300      # 下发命令在 ControlSink 内的存活时间，超时
 MAX_OBS_AGE_MS = 300   # 观测新鲜度上限：帧观测年龄超过该值直接拒绝下发（待实测标定）
 MAX_STEP_RAD = 0.05
 MAX_VELOCITY_RADPS = 1.0
+# G1 uses 300ms preview/command validity, a 1s two-hand button dwell and a
+# 300ms gap that invalidates an in-progress button gesture. Keep the same
+# operator-facing timing on Q5 so the live state machine behaves identically.
+PREVIEW_TTL_NS = 300_000_000
+BUTTON_HOLD_NS = 1_000_000_000
+BUTTON_GAP_NS = 300_000_000
 
 
 # ---------- 基础变换 ----------
@@ -319,12 +325,9 @@ class Plugin:
         self._mode = plugin_config.get("mode", "shadow")
         if self._mode not in ("shadow", "live"):
             raise ValueError("invalid_mode")
-        # 本 PR 只发 shadow。live 需要真机实测的端到端 latency、排队分布和
-        # stop 行为来定 watchdog/ttl/观测年龄；在拿到这些数据前，live 不是
-        # 一个配置项，而是结构性不可用：只要 mode=live 就直接失败。
-        if self._mode != "shadow":
-            raise ValueError(
-                "live_unavailable_pending_hardware_latency_stop_calibration")
+        # G1 的 live 流程由输入状态机、preview 和硬件租约保护，不依赖 PICO
+        # 输入 HMAC。Q5 保留可选的白名单/签名，但默认与 G1 一样不要求密钥；
+        # 未配置来源准入时不拦截输入。
         self._watchdog_ms = WATCHDOG_MS
         self._live_ttl_ms = LIVE_TTL_MS
         self._max_obs_age_ms = MAX_OBS_AGE_MS
@@ -344,7 +347,9 @@ class Plugin:
         self._sink = None
         self._preparer = None
         self._guard_node = None
-        self._lock = threading.Lock()
+        # G1 uses a re-entrant lock: submit_frame may establish the baseline
+        # synchronously while already holding the operator-state lock.
+        self._lock = threading.RLock()
         self._started = False
         self._calibrated = False
         # live 校准走后台 worker：厂商位置直控准备是十几秒的长动作，不能在
@@ -374,24 +379,31 @@ class Plugin:
         # 输入帧防重放基线：identity=(device_id, connection_epoch, space_epoch)
         self._input_identity = None
         self._input_sequence = -1
-        # 卡片侧来源准入：与 bridge 同源配置（环境变量优先、config 回退）。
-        # live：始终启用，未配置配对源/密钥即 fail-closed，不允许未认证帧直达硬件；
-        # shadow：只算不发，未配置时跳过准入，便于本地验证业务链路。
+        # G1 同款 live 状态机：mapping identity、preview、双握把和双键手势。
+        self._mapping_identity = None
+        self._mapping_instance = None
+        self._needs_calibration = True
+        self._input_changed = False
+        self._enabled = False
+        self._gripped = False
+        self._ready_on_release = True
+        self._engage_sequence = None
+        self._processed = None
+        self._decision = None
+        self._buttons = {}
+        self._operator_state = "idle"
+        self._operator_reason = None
+        # 卡片侧来源准入：G1 默认可信 PICO 输入，不做 PICO HMAC。Q5 仅在
+        # 显式配置白名单/密钥时挂可选准入；live 不再强制签名密钥。
         _allowed = os.environ.get("Q5_TELEOP_ALLOWED_DEVICE_ID") \
             or plugin_config.get("allowed_device_id")
         if isinstance(_allowed, str):
             _allowed = _allowed.strip() or None
         _secret = os.environ.get("Q5_TELEOP_PAIRING_SECRET")
-        if self._mode == "live":
-            self._source_auth = SourceAuthenticator(
-                allowed_device_id=_allowed,
-                pairing_secret=_secret,
-                require_signature=True)
-        else:
-            self._source_auth = SourceAuthenticator(
-                allowed_device_id=_allowed,
-                pairing_secret=_secret,
-                require_signature=False) if (_allowed or _secret) else None
+        self._source_auth = SourceAuthenticator(
+            allowed_device_id=_allowed,
+            pairing_secret=_secret,
+            require_signature=False) if (_allowed or _secret) else None
         # 厂商位置直控准备与看门狗定时器都依赖 rclpy，STUB 环境降级为 None。
         if self._mode == "live":
             try:
@@ -480,7 +492,8 @@ class Plugin:
         })
 
     def _time_basis(self):
-        return "shadow_only_no_live_output"
+        return ("live_joint_position" if self._mode == "live"
+                else "shadow_only_no_live_output")
 
     def _build_descriptor(self):
         lower = list(self._arms["left"].lower) + list(self._arms["right"].lower)
@@ -519,7 +532,7 @@ class Plugin:
         command_topic = (self._binding or {}).get("command_topic", COMMAND_TOPIC)
         return {
             "name": CARD, "type": TYPE, "multiInstance": False,
-            "description": "Q5 双臂遥操（当前仅 shadow）：支持轨迹录制、检查与回放，PICO 输入帧经相对映射+逆解计算双臂目标。录制/回放需要 live 映射遥操；live 路径在真机 latency/stop 标定完成前结构性不可用。",
+            "description": "Q5 双臂遥操（G1 同款 live 门控）：PICO 输入帧经相对映射+逆解计算双臂目标；X+A 建立基准、双握把 deadman、preview 确认后下发，Y+B 复位，identity 变化自动 hold 并要求重校准。支持轨迹录制、检查与回放。",
             "configSchema": {"type": "object", "additionalProperties": False,
                              "properties": {"usage_guide": usage_guide}},
             "inputSchema": {
@@ -585,6 +598,85 @@ class Plugin:
         return (frame.get("device_id"),
                 frame.get("connection_epoch"),
                 frame.get("space_epoch"))
+
+    @staticmethod
+    def _grip(frame, side):
+        try:
+            value = float((frame.get(side) or {}).get("grip", 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+        return value if math.isfinite(value) else 0.0
+
+    @classmethod
+    def _held(cls, frame):
+        return all(cls._grip(frame, side) >= 0.5 for side in SIDES)
+
+    @classmethod
+    def _released(cls, frame):
+        return all(cls._grip(frame, side) < 0.5 for side in SIDES)
+
+    @staticmethod
+    def _pressed(frame, left, right):
+        def pressed(side, name):
+            controls = (frame.get(side) or {}).get("controls") or {}
+            buttons = controls.get("buttons") or {}
+            value = buttons.get(name) or {}
+            return (value.get("available") is True
+                    and value.get("pressed") is True)
+        return pressed("left", left) and pressed("right", right)
+
+    def _button_event(self, frame, name, pressed):
+        """Require a 1s dwell on distinct fresh samples, like G1."""
+        if not pressed:
+            self._buttons.pop(name, None)
+            return False
+        stamp = frame.get("received_monotonic_ns")
+        if type(stamp) is not int or isinstance(stamp, bool) or stamp < 0:
+            stamp = int(frame.get("sequence") or 0)
+        start, last, fired = self._buttons.get(name, (stamp, stamp, False))
+        if stamp - last > BUTTON_GAP_NS:
+            start = stamp
+        event = not fired and stamp - start >= BUTTON_HOLD_NS
+        self._buttons[name] = (start, stamp, fired or event)
+        return event
+
+    def _stop_output_locked(self, reason, *, release=False):
+        """G1-style hold: stop accepting output and leave the current pose held."""
+        self._enabled = False
+        self._engage_sequence = None
+        self._operator_state = "hold"
+        self._operator_reason = reason
+        if self._mode == "live" and self._started:
+            try:
+                self._publish_current_hold()
+            except (ValueError, RuntimeError, OSError):
+                pass
+            if release:
+                try:
+                    self._router.release(CARD)
+                except (ValueError, RuntimeError, OSError):
+                    pass
+
+    def _invalidate_mapping_locked(self, reason):
+        self._needs_calibration = True
+        self._calibrated = False
+        self._input_changed = True
+        self._processed = None
+        self._buttons.clear()
+        self._stop_output_locked(reason, release=True)
+
+    def _check_mapping_identity_locked(self, frame):
+        identity = self._identity(frame)
+        changed = False
+        if (self._mapping_identity is not None
+                and identity != self._mapping_identity):
+            changed = True
+        if self._mapping_instance is not None and (
+                frame.get("instance_id") != self._mapping_instance):
+            changed = True
+        if changed:
+            self._invalidate_mapping_locked("input_generation_changed")
+        return changed
 
     def _check_replay(self, frame):
         """卡片侧防重放/乱序/代次回退。
@@ -714,13 +806,23 @@ class Plugin:
     def _on_watchdog(self):
         # 首次超时：先回发当前位置 hold 住姿态，再暂停下发，等待新鲜输入恢复会话。
         self._watchdog_held = True
+        self._enabled = False
+        self._engage_sequence = None
+        self._ready_on_release = True
+        self._operator_state = "hold"
+        self._operator_reason = "input_stale"
         self._publish_current_hold()
 
     def _on_abort(self):
         # 升级（stand-down）：显式 hold 当前真实位置再释放租约。不锁死：sink 保持
-        # 可恢复，下一个通过 freshness/step-clamp 的新鲜帧会自动恢复控制。
+        # 可恢复，但操作员必须释放并重新握把，不能靠新帧静默恢复执行力。
         self._watchdog_held = True
         self._escalated = True
+        self._enabled = False
+        self._engage_sequence = None
+        self._ready_on_release = True
+        self._operator_state = "hold"
+        self._operator_reason = "transport_error"
         if not self._available:
             return
         self._publish_current_hold()
@@ -780,6 +882,19 @@ class Plugin:
             self._escalated = False
             self._input_identity = None
             self._input_sequence = -1
+            self._mapping_identity = None
+            self._mapping_instance = None
+            self._needs_calibration = True
+            self._input_changed = False
+            self._enabled = False
+            self._gripped = False
+            self._ready_on_release = True
+            self._engage_sequence = None
+            self._processed = None
+            self._decision = None
+            self._buttons = {}
+            self._operator_state = "ready"
+            self._operator_reason = "waiting_baseline_confirmation"
             self._calib_state = "idle"
             self._calib_error = None
             self._calib_thread = None
@@ -847,6 +962,18 @@ class Plugin:
                 else:
                     robot_poses = self._robot_anchor_poses(snap)
                     self._mapping.calibrate(frame, robot_poses)
+                    self._mapping_identity = self._identity(frame)
+                    self._mapping_instance = frame.get("instance_id")
+                    self._needs_calibration = False
+                    self._input_changed = False
+                    self._enabled = False
+                    self._gripped = self._held(frame)
+                    self._ready_on_release = not self._gripped
+                    self._engage_sequence = None
+                    self._processed = None
+                    self._buttons.clear()
+                    self._operator_state = "ready"
+                    self._operator_reason = "release_buttons_then_regrip"
                     if self._sink is not None:
                         joints = snap.get("joints", {})
                         baseline = [float(joints[n]) for n in self._joint_order]
@@ -902,6 +1029,18 @@ class Plugin:
         with self._lock:
             robot_poses = self._robot_anchor_poses(snap)
             self._mapping.calibrate(frame, robot_poses)
+            self._mapping_identity = self._identity(frame)
+            self._mapping_instance = frame.get("instance_id")
+            self._needs_calibration = False
+            self._input_changed = False
+            self._enabled = False
+            self._gripped = self._held(frame)
+            self._ready_on_release = not self._gripped
+            self._engage_sequence = None
+            self._processed = None
+            self._buttons.clear()
+            self._operator_state = "ready"
+            self._operator_reason = "release_buttons_then_regrip"
             self._calibrated = True
             self._calib_state = "ready"
             self._calib_error = None
@@ -915,22 +1054,78 @@ class Plugin:
         return self._calibrate_impl(frame)
 
     def submit_frame(self, frame):
-        frame = self._check_frame(frame)
+        try:
+            frame = self._check_frame(frame)
+        except ValueError as exc:
+            # G1 holds immediately when tracking is lost; do not wait for the
+            # 300ms sink watchdog before releasing live output.
+            with self._lock:
+                if self._started and self._mode == "live":
+                    reason = ("tracking_lost"
+                              if "tracked" in str(exc) else "invalid_input")
+                    self._stop_output_locked(reason, release=True)
+            raise
         frame = self._check_contract(frame)
         self._check_source(frame)
         self._check_replay(frame)
         if not self._started:
             return _failure("NOT_STARTED", "请先 start 建立操作员会话")
-        if not self._calibrated:
-            if self._calib_state == "preparing":
-                return {"ok": True, "state": "preparing",
-                        "reason": "calibration_in_progress"}
-            # 卡面不暴露 calibrate；bridge 用已有的 submit_frame 触发一次
-            # 内部校准，后续帧再正常解算。
-            return self._calibrate_impl(frame)
         result = {"mode": self._mode, "arms": {}}
         started = time.perf_counter()
         with self._lock:
+            self._check_mapping_identity_locked(frame)
+            if not self._calibrated:
+                if self._calib_state == "preparing":
+                    return {"ok": True, "state": "preparing",
+                            "reason": "calibration_in_progress"}
+                if self._mode == "shadow":
+                    # Shadow keeps the existing auto-calibration behaviour; it
+                    # never publishes and is not an operator live session.
+                    return self._calibrate_impl(frame)
+                # G1: X+A while both grips are released establishes the
+                # baseline. Do not auto-calibrate a live session.
+                confirm = (self._released(frame)
+                           and self._pressed(frame, "x", "a"))
+                if self._button_event(frame, "confirm", confirm):
+                    return self._calibrate_impl(frame)
+                self._operator_state = "ready"
+                self._operator_reason = "waiting_baseline_confirmation"
+                return {"ok": True, "state": "waiting_calibration",
+                        "reason": self._operator_reason}
+
+            # G1: Y+B while released requests a full mapping reset. The next
+            # live output requires a fresh X+A calibration.
+            reset = (self._released(frame)
+                     and self._pressed(frame, "y", "b"))
+            confirm = (self._released(frame)
+                       and self._pressed(frame, "x", "a"))
+            if self._mode == "live" and self._button_event(
+                    frame, "reset", reset and not confirm):
+                self._needs_calibration = True
+                self._calibrated = False
+                self._mapping.anchor = None
+                self._mapping_identity = None
+                self._mapping_instance = None
+                self._processed = None
+                self._buttons.clear()
+                self._stop_output_locked("reset_requested", release=True)
+                self._operator_state = "ready"
+                self._operator_reason = "waiting_baseline_confirmation"
+                return {"ok": True, "state": "waiting_calibration",
+                        "reason": self._operator_reason}
+
+            # G1: once enabled, X+A is an operator pause, not a live command.
+            if (self._mode == "live" and self._enabled
+                    and self._button_event(frame, "confirm",
+                                           confirm and not reset)):
+                self._stop_output_locked("operator_pause", release=True)
+                self._gripped = self._held(frame)
+                self._ready_on_release = not self._gripped
+                self._operator_state = "ready"
+                self._operator_reason = "release_buttons_then_regrip"
+                return {"ok": True, "published": False,
+                        "reason": self._operator_reason}
+
             targets = self._mapping.targets(frame)
             values14 = []
             all_solved = True
@@ -955,7 +1150,13 @@ class Plugin:
                 }
             result["ik_solved"] = bool(all_solved)
             self._frames += 1
-            if all_solved:
+            self._decision = {
+                "state": "preview" if all_solved else "hold",
+                "source_seq": int(frame.get("sequence") or 0),
+                "solved": bool(all_solved),
+                "monotonic_ns": self._clock(),
+            }
+            if all_solved and (self._mode == "shadow" or self._enabled):
                 self._record_frame(frame, values14)
             # 仅用于诊断：区分映射目标不可达、IK 迭代过多、还是 CPU/超时。
             self._last_submit = {
@@ -968,38 +1169,79 @@ class Plugin:
                     for side, arm in result["arms"].items()
                 },
             }
-            if self._mode == "live":
-                if not all_solved:
-                    # 残差超差：拒绝下发，不把局部解/停滞解发给硬件。
-                    return _failure(
-                        "IK_UNSOLVED",
-                        "存在不可达或残差超差的手臂，拒绝下发",
-                        arms=result["arms"])
-                self._seq += 1
-                # obs_stamp_ms 取签名内 received_monotonic_ns（接收主机时刻）反推，
-                # 不用本地接收时刻盖（否则观测年龄恒近零，陈旧观测被当新鲜放行）；
-                # source 头显时钟跨设备不可比，不参与；未签名 capture_wall_ms 不采纳。
-                obs_ms = self._capture_wall_ms(frame)
-                message = {
-                    "schema": SCHEMA, "mode": "joint_position",
-                    "dof": 14, "source": CARD, "seq": self._seq,
-                    "stamp_ms": int(self._wall_now_ms()),
-                    "obs_stamp_ms": obs_ms,
-                    "ttl_ms": self._live_ttl_ms, "values": values14,
-                }
-                outcome = self._sink.submit(message)
-                result["sink_verdict"] = outcome.verdict.value
-                result["reason"] = outcome.reason
-                result["published"] = outcome.applied
-                if outcome.applied:
-                    if self._watchdog_held:
-                        # 显式通告控制已恢复，而不仅靠 info 标志
-                        result["announcement"] = "control_resumed"
-                    # 新鲜帧成功：自动恢复，清除 stand-down/hold 标记。
-                    self._escalated = False
-                    self._watchdog_held = False
-            else:
+            if self._mode != "live":
                 result["published"] = False
+                self._last = result
+                return {"ok": True, **result}
+
+            # G1 live gate: preview must be solved, both grips form the
+            # deadman, and the grip edge must happen after the baseline.
+            held = self._held(frame)
+            rising = held and not self._gripped
+            self._gripped = held
+            if not held:
+                if self._enabled:
+                    self._stop_output_locked("operator_pause", release=True)
+                self._engage_sequence = None
+                self._ready_on_release = True
+                self._operator_state = "ready"
+                self._operator_reason = "regrip_required"
+                result["published"] = False
+                result["reason"] = self._operator_reason
+                self._last = result
+                return {"ok": True, **result}
+            elif not self._enabled:
+                if rising:
+                    self._engage_sequence = (
+                        int(frame.get("sequence") or 0)
+                        if self._ready_on_release else None)
+                    self._ready_on_release = False
+                elif self._engage_sequence is not None:
+                    decision = self._decision or {}
+                    fresh = (decision.get("state") == "preview"
+                             and 0 <= self._clock() - decision.get(
+                                 "monotonic_ns", 0) <= PREVIEW_TTL_NS)
+                    if (fresh and decision.get("solved") is True
+                            and decision.get("source_seq", -1)
+                            >= self._engage_sequence):
+                        self._enabled = True
+                        self._processed = None
+                        self._engage_sequence = None
+                        self._operator_state = "active"
+                        self._operator_reason = None
+                if not self._enabled:
+                    result["published"] = False
+                    result["reason"] = self._operator_reason or "regrip_required"
+                    self._last = result
+                    return {"ok": True, **result}
+            if self._enabled and not all_solved:
+                self._stop_output_locked("ik_unavailable", release=True)
+                result["published"] = False
+                result["reason"] = "ik_unavailable"
+                self._last = result
+                return {"ok": True, **result}
+
+            self._seq += 1
+            # obs_stamp_ms 取签名内 received_monotonic_ns（接收主机时刻）反推，
+            # 不用本地接收时刻盖（否则观测年龄恒近零，陈旧观测被当新鲜放行）；
+            # source 头显时钟跨设备不可比，不参与；未签名 capture_wall_ms 不采纳。
+            obs_ms = self._capture_wall_ms(frame)
+            message = {
+                "schema": SCHEMA, "mode": "joint_position",
+                "dof": 14, "source": CARD, "seq": self._seq,
+                "stamp_ms": int(self._wall_now_ms()),
+                "obs_stamp_ms": obs_ms,
+                "ttl_ms": self._live_ttl_ms, "values": values14,
+            }
+            outcome = self._sink.submit(message)
+            result["sink_verdict"] = outcome.verdict.value
+            result["reason"] = outcome.reason
+            result["published"] = outcome.applied
+            if outcome.applied:
+                if self._watchdog_held:
+                    result["announcement"] = "control_resumed"
+                self._escalated = False
+                self._watchdog_held = False
         self._last = result
         return {"ok": True, **result}
 
@@ -1012,8 +1254,14 @@ class Plugin:
             "ok": True,
             "state": ("active" if self._started else "idle"),
             "mode": self._mode, "calibrated": self._calibrated,
-            "live_available": False,
-            "live_blocked_reason": "pending_hardware_latency_stop_calibration",
+            "live_available": self._mode == "live",
+            "live_blocked_reason": (
+                None if self._mode == "live" else "shadow_mode"),
+            "needs_calibration": self._needs_calibration,
+            "output_enabled": self._enabled,
+            "operator_state": self._operator_state,
+            "operator_reason": self._operator_reason,
+            "decision": self._decision,
             "calibration_state": state,
             "calibration_error": self._calib_error,
             "calibration_action_id": self._calib_action_id,
