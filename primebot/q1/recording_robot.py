@@ -75,7 +75,7 @@ def _catalog(motions, *, strict=False, reserved=()):
                 or len(normalized) != len(unique)
                 or other_keys & normalized
                 or any(key and key.casefold() in other_keys for key in reserved)):
-            raise ValueError("动作库存在重名或无效记录，无法安全修改，请在厂家 App 中核对")
+            raise ValueError("Duplicate or invalid entries prevent safe edits. Check the recording library in the Q1 app.")
     return unique
 
 
@@ -85,7 +85,7 @@ def _snapshot(rows):
 
 def _check_name_available(rows, name):
     if any(r["resource_key"].casefold() == name.casefold() for r in rows):
-        raise ValueError(f"动作名称“{name}”已存在，请换一个名称")
+        raise ValueError(f"A recording named '{name}' already exists. Choose a different name.")
 
 
 def _upright(q):
@@ -98,18 +98,18 @@ def _upright(q):
 
 def _guard(info, native, orientations, now):
     if native is None or not 0 <= now - native[0] <= FRESH_SECONDS:
-        raise ValueError("运控状态未更新，无法确认机器人稳定站立")
+        raise ValueError("Motion data is missing or stale. Cannot confirm that the robot is standing steadily.")
     state = native[1]
     mode, status = info.current_action.value, info.status.value
     if ((mode, status) != (state.action_info.current_action.value, state.action_info.status.value)
             or status != 100 or mode not in STANDING_MODES or not state.action_info.switch_ready
             or state.is_moving or state.is_fallen or state.lift_state.is_lifted
             or state.motion_status.player_state.value != 0):
-        raise ValueError("机身未稳定站立、运控未就绪或状态不一致")
+        raise ValueError("The robot is unsteady, motion control is not ready, or the status reports disagree.")
     samples = [upright for stamp, upright in orientations.values()
                if 0 <= now - stamp <= FRESH_SECONDS and upright is not None]
     if not samples or not all(samples):
-        raise ValueError("缺少新鲜、一致的直立姿态反馈")
+        raise ValueError("Current sensor readings do not confirm that the robot is upright.")
 
 
 class _Vendor:
@@ -149,7 +149,7 @@ class _Vendor:
     def _spin(self, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("厂家服务回应超时")
+            raise TimeoutError("The Q1 service timed out.")
         self.ros.spin_once(self.node, timeout_sec=min(0.05, remaining))
 
     def _request(self, name, deadline):
@@ -158,7 +158,7 @@ class _Vendor:
             if name == CATALOG_SERVICE:
                 self._catalog_matched = False
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"{name} 未就绪")
+                raise TimeoutError(f"{name} is not ready.")
             self._spin(deadline)
         if name == CATALOG_SERVICE and not self._catalog_matched:
             # DDS can announce the service before both RPC endpoints match.
@@ -179,7 +179,7 @@ class _Vendor:
                 self._spin(deadline)
             response = future.result()
             if response is None:
-                raise RuntimeError(f"{name} 返回空响应")
+                raise RuntimeError(f"{name} returned an empty response.")
             return response
         finally:
             if not future.done():
@@ -192,7 +192,7 @@ class _Vendor:
             request = self._request(CATALOG_SERVICE, deadline)
             now = time.monotonic()
             if now >= deadline:
-                raise TimeoutError("动作库查询已超时")
+                raise TimeoutError("The recording library query timed out.")
             try:
                 response = self._rpc(CATALOG_SERVICE, request, min(deadline, now + CATALOG_REPLY_S))
                 break
@@ -201,7 +201,7 @@ class _Vendor:
                 if attempt or time.monotonic() + CATALOG_MATCH_S >= deadline:
                     raise
         if response.header.header.code != 0 or response.header.status.value != 1:
-            raise RuntimeError(response.header.message or "读取厂家动作库失败")
+            raise RuntimeError(response.header.message or "Could not read the recording library on the Q1.")
         return _catalog(response.motion_list, strict=strict, reserved=reserved)
 
     def playback_info(self, deadline):
@@ -210,11 +210,11 @@ class _Vendor:
         req.task_type.task_type = req.task_type.TASK_PLAY_CUS_MOTION
         response = self._rpc(name, req, deadline)
         if response.header.header.code != 0 or response.header.status.value != 1:
-            raise RuntimeError(response.header.message or "读取机身回放状态失败")
+            raise RuntimeError(response.header.message or "Could not read the playback status from the Q1.")
         try:
             info = json.loads(response.data)
         except (TypeError, ValueError) as exc:
-            raise ValueError("机身回放状态不是有效 JSON") from exc
+            raise ValueError("The Q1 returned invalid JSON for the playback status.") from exc
         # An idle Q1 omits task_type and finish_time_ms. Do not coerce strings,
         # booleans or missing timestamps to valid task state.
         if (not isinstance(info, dict) or type(info.get("is_playing")) is not bool
@@ -224,14 +224,14 @@ class _Vendor:
                        for field in ("task_type", "start_time_ms", "finish_time_ms", "finish_reason", "duration")
                        if field in info)
                 or info.get("task_type", req.task_type.task_type) != req.task_type.task_type):
-            raise ValueError("机身回放状态字段无效")
+            raise ValueError("The Q1 returned invalid playback status fields.")
         return info
 
     def ready(self, deadline):
         name = "GetMcAction"
         response = self._rpc(name, self._request(name, deadline), deadline)
         if response.header.code != 0:
-            raise RuntimeError("无法读取当前运控模式")
+            raise RuntimeError("Could not read the current motion control mode.")
         _guard(response.info, self.native, self.orientations, time.monotonic())
 
     def execute(self, action, target, deadline, channel):
@@ -242,7 +242,7 @@ class _Vendor:
         if action in ("rename_saved", "rename", "delete"):
             return self._edit(action, target, deadline, channel)
         if action not in ("record", "save", "play", "stop"):
-            raise ValueError("未知的示教操作")
+            raise ValueError("Unknown recording action.")
         baseline = None
         if action == "record":
             # RecordMotion creates a temporary "unnamed" entry. Never overwrite
@@ -251,7 +251,7 @@ class _Vendor:
                 self._request("RenameResource", deadline)
             rows = self.catalog(deadline, strict=True, reserved=(DEFAULT_KEY, target or ""))
             if any(r["resource_key"].casefold() == DEFAULT_KEY for r in rows):
-                raise ValueError("机身已有 unnamed 动作，请先用 rename_recording 为它改名")
+                raise ValueError("A recording named 'unnamed' already exists. Use rename_recording to rename it first.")
             if target:
                 _check_name_available(rows, target)
             baseline = _snapshot(rows)
@@ -267,16 +267,16 @@ class _Vendor:
         else:
             if action == "play":
                 if not any(m["resource_key"] == target for m in self.catalog(deadline)):
-                    raise ValueError("所选动作不在当前机身的示教动作库中，请重新检测")
+                    raise ValueError("The selected recording is missing from this Q1. Refresh the recording list.")
                 # GetTaskInfo consumes the last finish result. Drain it before
                 # dispatch so a repeat of the same name cannot finish early.
                 prior = self.playback_info(min(deadline, time.monotonic() + PLAYBACK_QUERY_S))
                 if prior["is_playing"]:
-                    raise ValueError("机身仍有回放任务，未发送新动作")
+                    raise ValueError("Playback is still in progress. No new command was sent.")
                 if prior["resource_name"] or prior["start_time_ms"] or prior.get("finish_time_ms") or prior["finish_reason"]:
                     if (not prior["resource_name"] or prior.get("task_type") != 4
                             or not prior["finish_reason"] or prior.get("finish_time_ms", 0) <= prior["start_time_ms"]):
-                        raise ValueError("机身回放状态不明确，未发送新动作")
+                        raise ValueError("Playback status is unclear. No new command was sent.")
                 after_ms = max(prior["start_time_ms"], prior.get("finish_time_ms", 0))
             req.operation_type = req.START_PLAY if action == "play" else req.STOP_PLAY
             req.resource_type = 2  # CustomMotionInfo.RESOURCE_TYPE_TEACH
@@ -296,7 +296,8 @@ class _Vendor:
                 try:
                     rows, _ = self._saved_recording(baseline, min(deadline, time.monotonic() + SAVE_VERIFY_S))
                 except Exception as exc:
-                    result["message"] = f"保存请求已受理，保存结果未确认（{exc}）。请核对动作库，勿重复提交。"
+                    result["message"] = ("The Q1 accepted the save request. The save is unconfirmed. "
+                                         f"Check the recording library. Do not resubmit the request. {exc}")
                 else:
                     result["save_confirmed"] = True
                     result["_catalog"] = rows
@@ -304,15 +305,15 @@ class _Vendor:
 
     def _write(self, name, req, target, deadline, channel):
         if time.monotonic() >= deadline:
-            raise TimeoutError("请求已过期")
+            raise TimeoutError("The request expired.")
         # The parent acknowledges this barrier before any write. A deadline, a
         # dead caller, or an unread packet cannot leave a delayed motion queued.
         channel.send(("ready", target))
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not channel.poll(remaining) or channel.recv() != "dispatch":
-            raise TimeoutError("操作未获本次调度确认")
+            raise TimeoutError("The driver did not authorize this command.")
         if time.monotonic() >= deadline:
-            raise TimeoutError("操作已过期")
+            raise TimeoutError("The command expired.")
         req.header.header.stamp = self.node.get_clock().now().to_msg()
         return self._rpc(name, req, deadline)
 
@@ -320,9 +321,9 @@ class _Vendor:
         # RecordMotion returns no recording ID. Only a single new unnamed
         # entry with all previous rows unchanged can confirm this save.
         if before is None:
-            raise ValueError("缺少录制前的动作库快照")
+            raise ValueError("The library snapshot from before recording is missing.")
         if time.monotonic() >= deadline:
-            raise TimeoutError("核对动作库超时")
+            raise TimeoutError("Verification of the recording library timed out.")
         rows = self.catalog(deadline, strict=True, reserved=reserved)
         while _snapshot(rows) == before and time.monotonic() + 0.15 < deadline:
             time.sleep(0.1)
@@ -330,7 +331,7 @@ class _Vendor:
         selected = next((r for r in rows if r["resource_key"] == DEFAULT_KEY), None)
         if (not selected or len(rows) != len(before) + 1
                 or _snapshot(rows) != before | _snapshot([selected])):
-            raise ValueError("无法唯一确定刚保存的动作")
+            raise ValueError("Could not uniquely identify the new recording.")
         return rows, selected
 
     def _edit(self, action, target, deadline, channel):
@@ -345,12 +346,12 @@ class _Vendor:
             rows = self.catalog(deadline, strict=True, reserved=reserved)
             selected = target["recording"]
             if selected not in rows:
-                raise ValueError("所选动作已变化或不存在，请重新检测动作库")
+                raise ValueError("The selected recording has changed or no longer exists. Refresh the recording list.")
         key = selected["resource_key"]
         if (key in (".", "..") or "/" in key or "\\" in key
                 or not selected["name"].startswith(f"{key}_{selected['timestamp']}_")
                 or not selected["name"].endswith(".csv")):
-            raise ValueError("文件名与机身动作标识或时间戳不匹配，未修改动作库")
+            raise ValueError("The filename does not match the recording key or timestamp. The library is unchanged.")
         if deleting:
             # Despite the field name the Q1 resource manager resolves resource keys.
             req.custome_motion_files = [key]
@@ -366,7 +367,7 @@ class _Vendor:
             result["deleted_files"] = list(response.deleted_files)
             result["failed_files"] = list(response.failed_files)
             if response.failed_files:
-                result.update(accepted=False, message="机身报告删除失败，请重新检测")
+                result.update(accepted=False, message="The Q1 reported a deletion failure. Refresh the recording list.")
         if result["code"] != 0:
             result["accepted"] = False
         if result["accepted"] is False:
@@ -385,7 +386,8 @@ class _Vendor:
                             and r["duration"] == selected["duration"]), None)
             verified = updated is not None and _snapshot(current) == remaining | _snapshot([updated])
         if not verified:
-            return {**result, "accepted": None, "message": "动作库变更尚未确认，请重新检测，勿重复提交"}
+            return {**result, "accepted": None,
+                    "message": "The change is unconfirmed. Refresh the recording list. Do not resubmit the request."}
         return {**result, "accepted": True, "resource_key": key if deleting else req.new_resource_name,
                 "previous_key": key, "catalog_confirmed": True, "_catalog": current}
 
@@ -457,15 +459,15 @@ class RecordingRobot:
             if action == "playback_info":
                 return None
             if action == "list":
-                raise RuntimeError("上一次厂家服务调用仍在处理中")
-            return {"accepted": False, "message": "上一次厂家服务调用仍在处理中"}
+                raise RuntimeError("The previous Q1 request is still in progress.")
+            return {"accepted": False, "message": "The previous Q1 request is still in progress."}
         sent = False
         kind = None
         try:
             if self._closed.is_set():
-                raise RuntimeError("动作录制驱动已关闭")
+                raise RuntimeError("The recording driver has shut down.")
             if action == "stop" and (self._play_key is None or self._play_key != target):
-                return {"accepted": False, "message": "没有由此卡片发起的对应回放"}
+                return {"accepted": False, "message": "This card has no matching playback session."}
             self._connect()
             budget = self.timeout
             if action == "list":
@@ -482,11 +484,11 @@ class RecordingRobot:
                 kind, value = self._channel.recv()
                 if kind == "ready":
                     if action in ("list", "playback_info"):
-                        raise RuntimeError("只读查询不能派发控制请求")
+                        raise RuntimeError("A read-only query cannot send a control command.")
                     if self._closed.is_set() or time.monotonic() >= deadline:
-                        raise TimeoutError("操作已过期，未向机器人下发")
+                        raise TimeoutError("The command expired before dispatch. Nothing was sent to the Q1.")
                     if action in ("play", "stop") and value != target:
-                        raise ValueError("回放动作标识不一致，未向机器人下发")
+                        raise ValueError("The recording key does not match. Nothing was sent to the Q1.")
                     sent = True
                     if action == "play":
                         self._play_key = target
@@ -505,7 +507,7 @@ class RecordingRobot:
                             or action == "play" and value["accepted"] is False):
                         self._play_key = None
                     return value
-            raise TimeoutError("厂家服务连接中断或等待超时")
+            raise TimeoutError("The connection to the Q1 service was lost or timed out.")
         except Exception as exc:
             # A complete list error leaves the pipe in sync and DDS discovery
             # running. A lost IPC reply still requires a fresh worker.

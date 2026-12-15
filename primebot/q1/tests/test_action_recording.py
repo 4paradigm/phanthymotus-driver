@@ -37,7 +37,7 @@ class Vendor:
 
     def play_recording(self, key):
         if not any(entry["resource_key"] == key for entry in self.records):
-            return {"accepted": False, "message": "动作已不存在"}
+            return {"accepted": False, "message": "The recording no longer exists."}
         self.writes.append(("play", key))
         return {"accepted": True, "_playback_after_ms": 1000}
 
@@ -64,6 +64,20 @@ class RecordingCardTests(unittest.TestCase):
 
     def call(self, action, instance="test", **args):
         return self.bundle.dispatch("action_recording", {"action": action, "instance_id": instance, **args})
+
+    def test_english_labels_and_hints_with_empty_and_populated_libraries(self):
+        # User-supplied recording names are independent of the UI language.
+        self.vendor.records[0]["name"] = "demo-1_1_2.csv"
+        for records, playback, edit in ((self.vendor.records, "Use card settings", "Select a recording"),
+                                        ([], "No recordings yet", "No recordings yet")):
+            with self.subTest(records=records):
+                self.vendor.records = records
+                result = self.call("list_recordings")
+                tool = self.card.get_tool()
+                props = tool["inputSchema"]["properties"]
+                self.assertEqual(props["resource_key"]["oneOf"][0]["title"], playback)
+                self.assertEqual(props["target_recording"]["oneOf"][0]["title"], edit)
+                self.assertNotRegex(str((tool, result["help"])), r"[\u3400-\u9fff]")
 
     def test_only_session_starts_require_motion_confirmation(self):
         tool = self.card.get_tool()

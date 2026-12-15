@@ -347,7 +347,8 @@ class VendorLink:
             none_sent = {"mode_request_sent": False, "motion_request_sent": False, "execution_confirmed": False}
             if changes_pose:
                 teaching_busy = {"state": "busy", "accepted": False, **none_sent,
-                                 "message": "示教录制占用机身，请先结束录制，本次未发送"}
+                                 "message": "Recording has reserved body control. End the recording first. "
+                                            "No motion command was sent."}
                 with self._lock:
                     if self._teaching_id is not None:
                         return teaching_busy

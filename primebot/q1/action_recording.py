@@ -81,38 +81,45 @@ class ActionRecordingCard:
             options = list(self._options) if self._options is not None else None
             targets = _target_choices(self._targets.values()) if self._targets is not None else None
         actions = {
-            "start": ([], "启用卡片"),
-            "stop": ([], "停用卡片"),
-            "config": (["resource_key"], "保存选中的回放动作"),
-            "info": ([], "查看本卡发起的录制或回放请求"),
-            "list_recordings": ([], "从机身刷新已录动作及回放选项"),
-            "start_recording": (["recording_name", "confirm"], "开始上肢示教录制，占用机身动作资源。请在原画布卡片结束并保存。"),
-            "finish_and_save_recording": ([], "结束本卡发起的录制并请求厂家保存"),
-            "play_recording": (["resource_key", "confirm"], "回放选定的动作，机身报告结束后自动解除本次会话"),
-            "stop_playback": ([], "请求停止本卡发起的回放"),
-            "rename_recording": (["target_recording", "recording_name"], "给指定的机身示教动作改名"),
-            "delete_recording": (["target_recording", "confirm_delete"], "永久删除指定的一条机身示教动作"),
-            "confirm_session_ended": ([], "仅供异常恢复：结果未知时，在现场确认已停止后清除会话"),
+            "start": ([], "Enable this card."),
+            "stop": ([], "Disable this card."),
+            "config": (["resource_key"], "Save the playback selection."),
+            "info": ([], "Check the recording or playback status for this card."),
+            "list_recordings": ([], "Refresh the list of recordings stored on the Q1."),
+            "start_recording": (["recording_name", "confirm"],
+                                "Record an upper-body motion. This reserves body control. Finish and save on this card."),
+            "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
+            "play_recording": (["resource_key", "confirm"],
+                               "Play the selected recording. The session closes when the Q1 reports completion."),
+            "stop_playback": ([], "Ask the Q1 to stop playback started by this card."),
+            "rename_recording": (["target_recording", "recording_name"], "Rename the selected recording on the Q1."),
+            "delete_recording": (["target_recording", "confirm_delete"],
+                                 "Permanently delete the selected recording from the Q1."),
+            "confirm_session_ended": ([], "For recovery only. If the outcome is unknown, verify on site that the "
+                                          "operation has stopped before clearing the session."),
         }
-        key_schema = {"type": "string", "title": "回放动作", "description": "在卡片设置中点检测刷新动作库"}
+        key_schema = {"type": "string", "title": "Recording to play",
+                      "description": "Refresh the recording list in the card settings."}
         if options is not None:
             # Core selects the first entry, so leave the first value empty.
-            choices = [{"const": "", "title": "使用卡片设置中的选择" if options else "暂无已录动作"}, *options]
+            choices = [{"const": "", "title": "Use card settings" if options else "No recordings yet"}, *options]
             key_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
-        target_schema = {"type": "string", "title": "指定动作",
-                         "description": "先检测动作库，再按名称选择要删除或改名的动作。"}
+        target_schema = {"type": "string", "title": "Recording to edit",
+                         "description": "Refresh the list, then select a recording by name to rename or delete it."}
         if targets is not None:
-            choices = [{"const": "", "title": "请选择要操作的动作" if targets else "暂无已录动作"}, *targets]
+            choices = [{"const": "", "title": "Select a recording" if targets else "No recordings yet"}, *targets]
             target_schema.update(enum=[item["const"] for item in choices], oneOf=choices)
         schema = action_schema(actions, {
             "resource_key": key_schema,
-            "recording_name": {"type": "string", "title": "动作名称", "maxLength": 32,
-                               "description": "1 至 32 个汉字、字母、数字或短横线。开始录制时可留空。"},
-            "confirm": {"type": "boolean", "title": "确认本次录制或回放",
-                        "description": "请确认机器人站立稳定、上肢活动范围无障碍且可随时急停，再勾选确认。"},
+            "recording_name": {"type": "string", "title": "Recording name", "maxLength": 32,
+                               "description": "Use 1 to 32 letters, Chinese characters, digits or hyphens. "
+                                              "You can leave this blank when starting a recording."},
+            "confirm": {"type": "boolean", "title": "Confirm recording or playback",
+                        "description": "Confirm that the Q1 is standing steadily, its arms can move freely "
+                                       "and you can reach the emergency stop."},
             "target_recording": target_schema,
-            "confirm_delete": {"type": "boolean", "title": "确认永久删除",
-                               "description": "确认从机身动作库永久删除所选动作，无法撤销。"},
+            "confirm_delete": {"type": "boolean", "title": "Confirm permanent deletion",
+                               "description": "Delete the selected recording from the Q1. This cannot be undone."},
         })
         schema["x-is-dangerous"] = True
         schema["x-completion"] = {"actions": list(SESSION_START_ACTIONS),
@@ -132,10 +139,11 @@ class ActionRecordingCard:
              "then": {"required": ["target_recording", "recording_name"],
                       "properties": {"recording_name": {"minLength": 1}, "target_recording": {"minLength": 1}}}},
         ]
-        definition = tool(self.PREFIX, "actuator", "Q1 上肢示教录制、命名、回放及指定动作删除", schema)
+        definition = tool(self.PREFIX, "actuator",
+                          "Record and play back upper-body motions on the Q1. List, rename or delete recordings.", schema)
         definition["configSchema"] = {"type": "object", "properties": {"resource_key": {
-            "type": "string", "title": "回放动作", "scope": "shared", "x-sensitive": True,
-            "description": "点击检测读取这台 Q1 保存的动作，选择后保存。",
+            "type": "string", "title": "Recording to play", "scope": "shared", "x-sensitive": True,
+            "description": "Load recordings from this Q1, select one and save your choice.",
             "oneOf": options or [], "x-options-action": "list_recordings",
         }}}
         return definition
@@ -164,10 +172,13 @@ class ActionRecordingCard:
             recordings = self.robot.list_recordings()
         except Exception as exc:
             self._update_catalog(None)
-            error = f"无法读取机身动作库：{exc}"
+            error = f"Could not load recordings from the Q1. {exc}"
             return {"state": "unavailable", "error": error, "help": {"resource_key": error}}
         options = self._update_catalog(recordings, playback_only=playback_only)
-        help_text = f"机身共有 {len(options)} 个可选示教动作。" if options else "动作库为空。结束并保存录制后，再次点击检测。"
+        if options:
+            help_text = "1 recording available." if len(options) == 1 else f"{len(options)} recordings available."
+        else:
+            help_text = "No recordings yet. Save a recording, then refresh the list."
         return {"state": "ready", "recordings": recordings, "count": len(options),
                 "options": {"resource_key": options, "target_recording": _target_choices(recordings)},
                 "help": {"resource_key": help_text}}
@@ -197,13 +208,13 @@ class ActionRecordingCard:
     def _edit(self, action, args, name):
         target = args.get("target_recording")
         if action == "delete_recording" and args.get("confirm_delete") is not True:
-            return self._reject("永久删除必须明确确认 confirm_delete=true")
+            return self._reject("Set confirm_delete=true to permanently delete this recording.")
         with self._lock:
             if self._session:
-                return self._reject("请先结束当前录制或回放，再修改动作库")
+                return self._reject("End the current recording or playback session before editing the library.")
             recording = (self._targets or {}).get(target) if isinstance(target, str) else None
         if not recording:
-            return self._reject("请先检测动作库，并单独选择要操作的动作")
+            return self._reject("Refresh the list and select a recording to rename or delete.")
         try:
             result = (self.robot.delete_recording(recording) if action == "delete_recording"
                       else self.robot.rename_recording(recording, name))
@@ -253,7 +264,8 @@ class ActionRecordingCard:
                     # left teaching mode. Keep the local motion guard engaged.
                     self._session = replace(current, uncertain=True)
                     action_id.finish("error", {"state": "unknown", "execution_confirmed": False,
-                                               "message": "录制结束未确认，请现场核对后再恢复。"})
+                                               "message": "Recording may still be active. Verify on site that it "
+                                                          "has stopped before clearing the session."})
         if action_id.outcome:
             status, result = action_id.outcome
             self._notify(str(action_id), status, result, self.PREFIX, retries=2, verify_ack=True)
@@ -301,7 +313,8 @@ class ActionRecordingCard:
             if terminal is None or (not current.stop_requested and terminal["finish_reason"] not in (3, NATURAL_END)):
                 status = "error"
                 self._session = replace(current, uncertain=True)
-                result.update(state="unknown", message="未收到本次回放结束结果，请现场核对后再恢复")
+                result.update(state="unknown", message="The Q1 did not confirm the end of playback. "
+                                                       "Verify on site that it has stopped before clearing the session.")
             else:
                 self._session = None
                 result.update({k: terminal[k] for k in ("start_time_ms", "finish_time_ms", "finish_reason")})
@@ -313,7 +326,7 @@ class ActionRecordingCard:
                     result.update(state="finished", execution_confirmed=True)
                 else:
                     status = "error"
-                    result.update(state="failed", message="机身报告回放异常结束")
+                    result.update(state="failed", message="The Q1 reported a playback failure.")
             self._last_playback = {**result, "action_id": session.action_id}
         self._notify(session.action_id, status, result, self.PREFIX, retries=2, verify_ack=True)
 
@@ -322,43 +335,46 @@ class ActionRecordingCard:
             session = self._session
         if action == "confirm_session_ended":
             if session and session.owner != owner:
-                return self._reject("请在发起操作的卡片中确认结束。")
+                return self._reject("Confirm the end of the session on the card that started it.")
             if session and session.kind == "recording" and not session.uncertain:
-                return self._reject("录制尚未结束，请使用 finish_and_save_recording 保存")
+                return self._reject("Recording is still active. Use finish_and_save_recording to save it.")
             if session and (not session.uncertain or self._watching):
-                return self._reject("当前操作尚未结束，回放会自动确认。需要中断时请使用 stop_playback")
+                return self._reject("Playback is still active. Wait for it to finish or use stop_playback.")
             if session and session.kind == "recording":
                 self._end_teaching(session, "cancelled", {"state": "manually_cleared", "execution_confirmed": False})
             else:
                 with self._lock:
                     self._session = None
-            return {"state": "idle", "message": "本卡会话记录已清除。"}
+            return {"state": "idle", "message": "Cleared the session on this card."}
 
         starting = action in SESSION_START_ACTIONS
         kind = "recording" if action in ("start_recording", "finish_and_save_recording") else "playback"
         if starting:
             if session:
                 if session.uncertain and not self._watching:
-                    return self._reject("上次结果未知，请现场确认已停止后用 confirm_session_ended 恢复")
+                    return self._reject("The previous outcome is unknown. Verify on site that the operation has "
+                                        "stopped, then use confirm_session_ended.")
                 if session.kind == "playback":
-                    return self._reject("正在等待机身报告回放结束，结束后自动解锁。可用 stop_playback 中断")
-                return self._reject("正在录制，请先结束并保存录制")
+                    return self._reject("The session will close when the Q1 confirms playback has ended. "
+                                        "Use stop_playback to interrupt it.")
+                return self._reject("Recording is in progress. Finish and save it first.")
             if kind == "playback" and not key:
-                return self._reject("请在卡片设置中检测并选择一个已录动作，或传入该动作的资源标识。")
+                return self._reject("Select a recording in the card settings or provide its resource_key.")
             session = Session(kind, owner, key if kind == "playback" else "", recording_name=name)
         elif not session or session.kind != kind or session.owner != owner:
-            return self._reject("当前卡片没有对应的录制或回放会话。")
+            return self._reject("This card has no matching recording or playback session.")
         elif session.uncertain and self._watching:
-            return self._reject("停止请求结果未知，正在等待机身报告回放结束")
+            return self._reject("The stop request is unconfirmed. Waiting for the Q1 to report the end of playback.")
         elif session.uncertain:
-            return self._reject("上次请求结果未知。请在厂家 App 或现场确认操作已结束，再清除本卡会话。")
+            return self._reject("The previous outcome is unknown. Check the Q1 app or verify on site that the "
+                                "operation has ended before clearing this session.")
         elif session.stop_requested:
-            return self._reject("已请求停止，正在等待机身报告回放结束")
+            return self._reject("Stop requested. Waiting for the Q1 to report the end of playback.")
 
         if action == "start_recording":
             action_id = TeachingAction(f"q1_record_{uuid4().hex}")
             if not self._motion_link.reserve_teaching(str(action_id)):
-                return self._reject("机身动作资源忙或状态未知，未开始录制。")
+                return self._reject("Recording did not start. Body control is busy or its status is unknown.")
             session = replace(session, action_id=action_id)
         try:
             if action == "start_recording":
@@ -372,7 +388,7 @@ class ActionRecordingCard:
             else:
                 result = self.robot.stop_playback(session.key)
         except Exception as exc:
-            result = {"accepted": None, "message": f"厂家请求结果未知：{exc}"}
+            result = {"accepted": None, "message": f"The outcome of the Q1 request is unknown. {exc}"}
         accepted = result.get("accepted")
         if action == "start_recording":
             if accepted is False:
@@ -400,13 +416,14 @@ class ActionRecordingCard:
                 with self._lock:
                     self._session = replace(session, uncertain=True)
                 return {**result, "state": "unknown", "execution_confirmed": False,
-                        "message": result.get("message") or "尚未确认本次录制已保存。请现场核对，勿重复提交。"}
+                        "message": result.get("message") or "Save unconfirmed. Check the Q1 before proceeding. "
+                                                            "Do not submit the request again."}
             if session.recording_name:
                 # The save and the rename are separate vendor requests. Losing
                 # the rename reply must never cause a second stop/save command.
                 try:
                     if session.baseline is None:
-                        raise ValueError("缺少录制前的动作库快照")
+                        raise ValueError("The library snapshot from before recording is missing.")
                     naming = self.robot.rename_saved(session.recording_name, session.baseline)
                 except Exception as exc:
                     naming = {"accepted": None, "message": str(exc)}
@@ -416,10 +433,11 @@ class ActionRecordingCard:
                 result["naming"] = naming
                 if naming.get("catalog_confirmed"):
                     result["recording_name"] = session.recording_name
-                    result["message"] = f"已保存并命名为“{session.recording_name}”"
+                    result["message"] = f"Saved the recording as '{session.recording_name}'."
                 else:
                     rows = None
-                    result["message"] = "已保存，命名未确认，请检测动作库后按需改名。"
+                    result["message"] = ("Recording saved, but the name is unconfirmed. "
+                                         "Refresh the list and rename the recording if needed.")
             self._update_catalog(rows, forget=DEFAULT_KEY)
             saved = {**result, "state": "saved", "execution_confirmed": True}
             self._end_teaching(session, "completed", saved)
@@ -439,17 +457,18 @@ class ActionRecordingCard:
 
     def dispatch(self, action, args):
         if action in SESSION_START_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
-            return {**self._reject("开始录制或回放前，请确认现场安全并显式传入布尔值 confirm=true。"),
+            return {**self._reject("Check that the area is safe, then pass confirm=true as a boolean "
+                                   "to start recording or playback."),
                     "code": "CONFIRM_REQUIRED", "action": action, "execution_confirmed": False}
         owner = args.get("instance_id", "")
         if not isinstance(owner, str):
-            return self._reject("卡片实例标识无效。")
+            return self._reject("Invalid card instance ID.")
         if action in ("start", "stop"):
             return {"state": "ready" if action == "start" else "idle"}
         if action == "config":
             key = args.get("resource_key", "")
             if not isinstance(key, str):
-                return {"state": "error", "adapter_ok": False, "error": "动作标识必须为字符串。"}
+                return {"state": "error", "adapter_ok": False, "error": "resource_key must be a string."}
             with self._lock:
                 # Core can replay a saved setting after deletion or rename.
                 if key and (self._options is None or any(item["const"] == key for item in self._options)):
@@ -474,7 +493,7 @@ class ActionRecordingCard:
                           "stop_playback", "confirm_session_ended", "rename_recording", "delete_recording"):
             return None
         if not self._operation.acquire(blocking=False):
-            return self._reject("上一项操作正在处理。")
+            return self._reject("The previous operation is still in progress.")
         try:
             if action == "list_recordings":
                 return self._list()
@@ -482,17 +501,18 @@ class ActionRecordingCard:
             if action in ("start_recording", "rename_recording"):
                 value = args.get("recording_name", "")
                 if not isinstance(value, str):
-                    return self._reject("动作名称必须为字符串")
+                    return self._reject("recording_name must be a string.")
                 name = value.strip()
                 if ((not name and (value or action == "rename_recording"))
                         or len(name) > 32 or name.casefold() == DEFAULT_KEY
                         or any(not (c.isalnum() or c == "-") for c in name)):
-                    return self._reject("请填写 1 至 32 个汉字、字母、数字或短横线，不能使用保留名 unnamed")
+                    return self._reject("Use 1 to 32 letters, Chinese characters, digits or hyphens. "
+                                        "The name 'unnamed' is reserved.")
             if action in ("rename_recording", "delete_recording"):
                 return self._edit(action, args, name)
             key = args.get("resource_key", "")
             if not isinstance(key, str):
-                return self._reject("动作标识必须为字符串。")
+                return self._reject("resource_key must be a string.")
             with self._lock:
                 key = key or self._selected.get(owner, self._selected.get("", ""))
             return self._command(action, owner, key, name)

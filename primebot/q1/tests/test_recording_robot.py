@@ -239,8 +239,8 @@ class RecordingTransportTests(unittest.TestCase):
         robot = RecordingRobot(0)
         robot._connect = Mock()
         channel = robot._channel = Mock()
-        channel.recv.side_effect = [("error", "厂家服务回应超时"), ("result", []), EOFError()]
-        with self.assertRaisesRegex(RuntimeError, "厂家服务回应超时"):
+        channel.recv.side_effect = [("error", "The Q1 service timed out."), ("result", []), EOFError()]
+        with self.assertRaisesRegex(RuntimeError, "The Q1 service timed out"):
             robot.list_recordings()
         self.assertLessEqual(channel.send.call_args.args[0][2], time.monotonic() + 2.5)
         self.assertEqual(robot.list_recordings(), [])
@@ -265,7 +265,7 @@ class RecordingTransportTests(unittest.TestCase):
         robot = RecordingRobot(0)
         robot._connect = Mock()
         channel = robot._channel = Mock()
-        channel.recv.return_value = ("error", "GetTaskInfo 未就绪")
+        channel.recv.return_value = ("error", "GetTaskInfo is not ready.")
         self.assertFalse(robot.play_recording("test1")["accepted"])
         channel.close.assert_not_called()
         self.assertEqual(channel.send.call_count, 1)
@@ -376,7 +376,7 @@ class RecordingLibraryTests(unittest.TestCase):
                 self.assertIs(saved["accepted"], True)
                 self.assertIs(saved["save_confirmed"], False)
                 self.assertNotIn("_catalog", saved)
-                self.assertIn("未确认", saved["message"])
+                self.assertIn("unconfirmed", saved["message"])
                 self.vendor._write.assert_called_once()
 
     def test_save_verification_respects_call_deadline_and_two_second_limit(self):

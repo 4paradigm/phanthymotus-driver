@@ -123,8 +123,8 @@ sends nothing.
 
 ## Upper-body recording and playback with `action_recording`
 
-Add **Actuator → action_recording** to the canvas. Click **检测** in the card settings
-or run **list_recordings** to read the Q1's teaching library. If an older recording
+Add **Actuator → action_recording** to the canvas. Refresh the list in the card
+settings or run **list_recordings** to load recordings from the Q1. If an older recording
 is still called `unnamed`, give it a name using **rename_recording** before starting.
 Q1 uses this temporary name for new recordings.
 
@@ -135,7 +135,7 @@ Recording, playback and library changes are never automatically resent.
 After a verified save, rename or deletion, the driver reuses the verified library
 to update the playback and edit choices together. It wakes the registration
 thread so Core can fetch the updated tool definition immediately. An open canvas
-may still display cached choices. Use **检测** to check the live library.
+may still display cached choices. Run **list_recordings** to check the live library.
 
 Each **start_recording** and **play_recording** call requires explicit boolean
 `confirm=true`. Check the robot's stance, arm clearance and emergency stop access
@@ -143,7 +143,7 @@ before confirming. Saving a playback selection does not store confirmation.
 **finish_and_save_recording** and **stop_playback** remain available without it.
 
 With the robot standing steadily, choose **start_recording**. Optionally set
-`recording_name` to a unique name such as `挥手问好` (1–32 letters, Chinese characters,
+`recording_name` to a unique name such as `Wave` (1–32 letters, Chinese characters,
 digits or hyphens). Once teaching is active, guide its upper body by hand and choose
 **finish_and_save_recording** directly on the same canvas card. A follow-up agent
 command for the body can wait behind the recording itself. Keep the manufacturer's
@@ -184,8 +184,9 @@ the library before taking any further action.
 ### Playback
 
 Choose **play_recording** and select the recording by its user-given name, such as
-`test1`. If the canvas still shows older choices, click **检测** in the sidebar
-settings, select **回放动作**, save and choose **使用卡片设置中的选择** on the canvas.
+`test1`. If the canvas still shows older choices, refresh the list in the card
+settings. Choose a recording under **Recording to play**, save your choice and
+select **Use card settings** on the canvas.
 Use **stop_playback** to request a stop.
 
 The initial reply acknowledges the request. The driver polls the Q1's `GetTaskInfo`
