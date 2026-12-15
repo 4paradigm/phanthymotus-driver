@@ -6171,8 +6171,21 @@ class FacePlayWiringTests(unittest.TestCase):
         face, transport, _ = self._face({"effects": self.EFFECTS})
         face.SPEECH_END_GRACE_SEC = 0.05
         face.dispatch("effect", {"hook_id": "on_speaking"})
-        self.assertEqual(face.dispatch("effect", {"hook_id": "on_idle"}), {"state": "skipped"})
+        # 回合结束和说完各一次 on_idle：都排到宽限期后，只收一次
+        self.assertEqual(face.dispatch("effect", {"hook_id": "on_idle"}), {"state": "scheduled"})
         face.dispatch("effect", {"hook_id": "on_idle", "after_speech": True})
+        deadline = time.monotonic() + 2
+        while len(self._emoticon_calls(transport)) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self._emoticon_calls(transport)[1:],
+                         [("PlayEmoticon", "/emo/speak", 1), ("StopEmoticon", None, None)])
+
+    def test_plain_idle_ends_perception_speech(self):
+        # perception 的 TTS 播完只发不带参数的 on_idle：说话表情不能一直停在屏上。
+        face, transport, _ = self._face({"effects": self.EFFECTS})
+        face.SPEECH_END_GRACE_SEC = 0.05
+        face.dispatch("effect", {"hook_id": "on_speaking"})
+        self.assertEqual(face.dispatch("effect", {"hook_id": "on_idle"}), {"state": "scheduled"})
         deadline = time.monotonic() + 2
         while len(self._emoticon_calls(transport)) < 3 and time.monotonic() < deadline:
             time.sleep(0.02)
