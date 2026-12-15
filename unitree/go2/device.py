@@ -1343,20 +1343,35 @@ class _LowStateNode(Node):
 
         # Remote controller: throttle to 10 Hz.
         if now - self._last_remote_time >= self._REMOTE_INTERVAL:
-            remote = _parse_wireless_remote(getattr(msg, "wireless_remote", None))
+            raw = getattr(msg, "wireless_remote", None)
+            remote = _parse_wireless_remote(raw)
             remote["timestamp_ms"] = int(time.time() * 1000)
             with self._remote_lock:
                 self._last_remote_time = now
+                # A live LowState stream can carry an entirely empty remote payload.
+                self._remote_has_data = raw is not None and len(raw) == 40 and any(raw)
                 self._last_remote = remote
             remote_out = String()
             remote_out.data = json.dumps(remote)
             self._remote_pub.publish(remote_out)
 
     @property
+    def motion_remote(self) -> dict | None:
+        return self._remote_snapshot(require_data=True)
+
+    @property
     def last_remote(self) -> dict | None:
+        return self._remote_snapshot(require_data=False)
+
+    def _remote_snapshot(self, require_data):
         with self._remote_lock:
+            if require_data and not getattr(self, '_remote_has_data', False):
+                return None
             remote = copy.deepcopy(self._last_remote)
             last_remote_time = self._last_remote_time
+        if require_data and remote is not None:
+            if not all(math.isfinite(axis) for axis in remote["axes"].values()):
+                return None
         if remote is not None and remote["available"]:
             remote["fresh"] = time.monotonic() - last_remote_time <= _REMOTE_STALE_AFTER
         return remote

@@ -203,7 +203,7 @@ class Go2DeviceBundle:
         def admission():
             sport = loco_state._node.get_sport_mode()
             age = time.monotonic() - sport["ts"] if sport else None
-            remote = state._node.last_remote
+            remote = state._node.motion_remote
             remote_blocked = not (isinstance(remote, dict) and remote.get("available") is True
                                   and remote.get("fresh") is True and remote.get("active") is False)
             admitted = (age is not None and 0 <= age < 1.0 and sport["mode"] in allowed_modes

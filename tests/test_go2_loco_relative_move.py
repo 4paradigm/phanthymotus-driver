@@ -288,7 +288,7 @@ class TestMainWiring(unittest.TestCase):
         loco_state = types.SimpleNamespace(PREFIX="loco_state", _node=mock.Mock())
         loco_state._node.get_sport_mode.return_value = sport
         loco = types.SimpleNamespace(PREFIX="loco", _continuous_move_stop=None)
-        state = types.SimpleNamespace(PREFIX="state", _node=types.SimpleNamespace(last_remote=remote))
+        state = types.SimpleNamespace(PREFIX="state", _node=types.SimpleNamespace(motion_remote=remote))
         spatial = types.SimpleNamespace(PREFIX="spatial", _nav_executing=nav)
         bundle._plugins = [loco_state, loco, spatial]
         if with_state:

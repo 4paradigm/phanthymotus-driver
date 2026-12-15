@@ -124,6 +124,7 @@ def test_lowstate_publishes_and_caches_remote_snapshot():
 
     with mock.patch.object(device.time, "monotonic", return_value=100.1):
         cached = node.last_remote
+        assert node.motion_remote == cached
     assert cached["timestamp_ms"] == 123456
     assert cached["buttons"]["A"] is True
     assert cached["fresh"] is True
@@ -132,6 +133,23 @@ def test_lowstate_publishes_and_caches_remote_snapshot():
     assert '"active": true' in published.data
     with mock.patch.object(device.time, "monotonic", return_value=100.51):
         assert node.last_remote["fresh"] is False
+    # Shanghai Go2: live LowState, but 2,500 successive empty remote frames.
+    now = node._last_remote_time
+    node._last_remote_time = now - 0.2
+    with mock.patch.object(device.time, 'monotonic', return_value=now), mock.patch.object(device, 'String', mock.Mock):
+        node._on_state(types.SimpleNamespace(wireless_remote=bytes(40)))
+        assert node.last_remote['available'] and not node.last_remote['active']
+        assert node.motion_remote is None
+
+    for axis in (float("nan"), float("inf"), float("-inf")):
+        raw = remote_bytes()
+        struct.pack_into("f", raw, 4, axis)
+        node._last_remote_time = now - 0.2
+        with mock.patch.object(device.time, "monotonic", return_value=now), \
+             mock.patch.object(device, "String", FakeString):
+            node._on_state(types.SimpleNamespace(wireless_remote=raw))
+            assert node.last_remote["available"]
+            assert node.motion_remote is None
 
 
 def state_plugin():
