@@ -254,6 +254,7 @@ def test_startup_is_inert_and_domain_routing_is_correct(setup):
 def test_declared_footprint_is_reported_and_survives_live_reconfiguration(setup):
     descriptor = setup.module.build_descriptor()
     assert descriptor["footprint"] == {"half_width": 0.275,
+                                       "turn_radius_m": 0.32,
                                        "source": "measured"}
 
     plugin = start(setup)

@@ -530,7 +530,7 @@ class TianyiDeviceBundle:
                 plugins_cfg["head_servo"], namespace, ros2,
                 conflict=self._head_motion_problem)
             if self._head_gesture is not None:
-                self._head_gesture._head_owner_busy = self._head_servo.reserves_head
+                self._head_gesture.set_head_owner(self._head_servo.reserves_head)
             self._plugins.append(self._head_servo)
             print("[bundle] HeadServoPlugin loaded")
 
@@ -638,7 +638,7 @@ class TianyiDeviceBundle:
 
     def _head_motion_problem(self) -> str:
         gesture = self._head_gesture
-        if gesture is not None and gesture._sequence.is_active():
+        if gesture is not None and gesture.is_active():
             return (
                 "head_gesture sequence is active; call head_gesture.cancel "
                 "before starting/resuming head_servo"

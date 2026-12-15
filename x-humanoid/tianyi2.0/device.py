@@ -3239,12 +3239,24 @@ class HeadGesturePlugin:
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
         self._sequence = _ActionSequence("HeadGesturePlugin")
+        # Set by the bundle when a continuous head owner (head_servo) exists;
+        # a running gesture stops at its next frame once that owner claims
+        # the head.
+        self._head_owner_busy = None
         self._feedback_condition = threading.Condition()
         self._head_status = {}
         self._head_status_seq = 0
         self._head_status_time = None
         self._power_status = {}
         self._power_status_time = None
+
+    def is_active(self) -> bool:
+        """Whether a gesture sequence is still driving the head."""
+        return self._sequence.is_active()
+
+    def set_head_owner(self, busy) -> None:
+        """Yield to a continuous head owner: `busy()` true stops the sequence."""
+        self._head_owner_busy = busy
 
     def get_tool(self) -> dict:
         return {
@@ -3402,7 +3414,7 @@ class HeadGesturePlugin:
 
         def _worker(cancel_event: threading.Event):
             for yaw, pitch, roll, delay in frames:
-                owner_busy = getattr(self, "_head_owner_busy", None)
+                owner_busy = self._head_owner_busy
                 if cancel_event.is_set() or (owner_busy is not None and owner_busy()):
                     return
                 result = self._publish_pose(yaw, pitch, roll, speed)
@@ -7952,7 +7964,11 @@ class HealthCheckPlugin:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class LaserScanPlugin:
-    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)，输出 sensor/pointcloud + data/json"""
+    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)。
+
+    端口顺序是对外契约：port 0 原始 JSON、port 1 俯视图沿用至今，已保存的画布按下标接线；
+    sensor/pointcloud 只能追加在后面（port 2），不能插到前面。
+    """
 
     PREFIX = "laser_scan"
 
@@ -7963,11 +7979,12 @@ class LaserScanPlugin:
         self._slamtec = slamtec_client
         self._lock = threading.Lock()
         self._topic = f"/{namespace}/state/laser_scan"
+        self._topic_viz = f"/{namespace}/state/laser_scan_viz"
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
         self._poll_hz = max(0.5, min(20.0, raw_hz))
         self._mount = dict(self._cfg.get("mount_to_base") or {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis",
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk",
         })
         self._scan_interface = {
             "schema": "motus.scan/1",
@@ -7983,10 +8000,18 @@ class LaserScanPlugin:
         }
         self._running = False
         self._thread = None
+        self._latest_raw = None
+        self._viz_due = 0.0
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
         self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
+        try:
+            from sensor_msgs.msg import CompressedImage
+            self._pub_viz = self._pub_node.create_publisher(
+                CompressedImage, self._topic_viz, _LOW_LAT_QOS)
+        except ImportError:
+            self._pub_viz = None
         try:
             from std_msgs.msg import UInt8MultiArray
             self._points_pub = self._pub_node.create_publisher(
@@ -7996,9 +8021,10 @@ class LaserScanPlugin:
 
     def _topic_out(self) -> list[dict]:
         return [
+            {"topic": self._topic, "format": "data/json"},
+            {"topic": self._topic_viz, "format": "image/jpeg"},
             {"topic": self._points_topic, "format": "sensor/pointcloud",
              "desc": "原始 laser 平面点云，z=0m"},
-            {"topic": self._topic, "format": "data/json"},
         ]
 
     def get_tool(self) -> dict:
@@ -8006,7 +8032,7 @@ class LaserScanPlugin:
             "name": "laser_scan",
             "type": "sensor",
             "multiInstance": False,
-            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 原生平面点云（sensor/pointcloud，base_link z=0）+ 原始测距 JSON（含 motus.scan/1 元数据）",
+            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 原始测距 JSON（含 motus.scan/1 元数据）+ 1Hz 俯视点云图 + 平面点云（sensor/pointcloud，base_link z=0）",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -8075,16 +8101,70 @@ class LaserScanPlugin:
                     msg.data = json.dumps(self._enrich_scan(data))
                     self._pub.publish(msg)
 
+                    laser_points = data.get("laser_points", data.get("data", []))
+                    self._latest_raw = laser_points
                     if self._points_pub is not None and UInt8MultiArray is not None:
-                        laser_points = data.get("laser_points", data.get("data", []))
                         cloud = UInt8MultiArray()
                         cloud.data = array("B", self._pack_pointcloud(laser_points))
                         self._points_pub.publish(cloud)
             except Exception:
                 pass
+            # 俯视图按墙钟 1Hz 出图，与轮询频率解耦。
+            if self._pub_viz and self._latest_raw and t0 >= self._viz_due:
+                self._viz_due = t0 + 1.0
+                self._publish_viz()
             remaining = period - (time.monotonic() - t0)
             if remaining > 0.005:
                 time.sleep(remaining)
+
+    def _publish_viz(self):
+        """生成俯视图 JPEG 发到 viz topic."""
+        try:
+            import cv2, numpy as np
+            from sensor_msgs.msg import CompressedImage
+        except ImportError:
+            return
+        pts = self._latest_raw
+        if not pts:
+            return
+        size = 400
+        scale = (size // 2) / 6.0
+        img = np.full((size, size, 3), (20, 20, 20), dtype=np.uint8)
+        for p in pts:
+            if not p.get("valid"):
+                continue
+            dist = p["distance"]
+            if dist > 6.0:
+                continue
+            angle = p["angle"]
+            px = int(size // 2 + dist * np.sin(angle) * scale)
+            py = int(size // 2 - dist * np.cos(angle) * scale)
+            if 0 <= px < size and 0 <= py < size:
+                ratio = min(dist / 3.0, 1.0)
+                r = int(255 * (1.0 - ratio))
+                b = int(255 * ratio)
+                cv2.circle(img, (px, py), 1, (b, 0, r), -1)
+        cv2.circle(img, (size // 2, size // 2), 6, (0, 255, 0), -1)
+        cv2.line(img, (size // 2, size // 2), (size // 2, 10), (0, 255, 0), 1)
+        for label, a_range, color in [
+            ("F", (-0.52, 0.52), (255, 255, 0)),
+            ("L", (1.04, 2.09), (0, 255, 255)),
+            ("R", (-2.09, -1.04), (255, 0, 255)),
+        ]:
+            mid = (a_range[0] + a_range[1]) / 2
+            lx = int(size // 2 + 3.5 * scale * np.sin(mid))
+            ly = int(size // 2 - 3.5 * scale * np.cos(mid))
+            cv2.putText(img, label, (lx - 8, ly + 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+        for r in [2, 4, 6]:
+            cv2.circle(img, (size // 2, size // 2), int(r * scale), (50, 50, 50), 1)
+            cv2.putText(img, f"{r}m", (size // 2 + 5, size // 2 - int(r * scale) + 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (80, 80, 80), 1)
+        _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        viz_msg = CompressedImage()
+        viz_msg.format = "jpeg"
+        viz_msg.data = buf.tobytes()
+        self._pub_viz.publish(viz_msg)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":

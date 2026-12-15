@@ -647,7 +647,6 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `state/odom` | Text / KV panel | `motus.odom/1` — see "Robot Odometry" |
 | `control/velocity` | Control bar panel | `motus.control/1` chassis `twist` — see "Continuous Control" |
 | `control/head_velocity` | Control bar panel | `motus.control/1` head `twist` (`wy`/`wz`; separates head from chassis ports) |
-| `control/waist_velocity` | Control bar panel | `motus.control/1` waist `twist` (separates waist from chassis ports) |
 | `control/joint` | Control bar panel | `motus.control/1` joint modes |
 | (no hint) | Activity stream | Fallback when no format specified |
 

@@ -435,9 +435,7 @@ def test_bidirectional_head_arbitration_blocks_start_resume_and_gestures(monkeyp
     bundle._loco_servo = None
     bundle._head_command_lock = threading.RLock()
     gesture_active = [True]
-    bundle._head_gesture = types.SimpleNamespace(
-        _sequence=types.SimpleNamespace(is_active=lambda: gesture_active[0])
-    )
+    bundle._head_gesture = types.SimpleNamespace(is_active=lambda: gesture_active[0])
     servo = HS.HeadServoPlugin(
         {"dry_run": True}, "nvidia_desktop", ros2=types.SimpleNamespace(),
         conflict=bundle._head_motion_problem,
@@ -677,9 +675,13 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
 
     tool = plugin.get_tool()
     assert tool["multiInstance"] is False
-    assert [t["format"] for t in tool["topic_out"]] == ["sensor/pointcloud", "data/json"]
-    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan/points"
-    assert tool["topic_out"][1]["topic"] == "/nvidia_desktop/state/laser_scan"
+    # Existing canvases wire laser_scan by port index: JSON and viz keep
+    # ports 0 and 1, the point cloud is appended as port 2.
+    assert [t["format"] for t in tool["topic_out"]] == [
+        "data/json", "image/jpeg", "sensor/pointcloud"]
+    assert tool["topic_out"][0]["topic"] == "/nvidia_desktop/state/laser_scan"
+    assert tool["topic_out"][1]["topic"] == "/nvidia_desktop/state/laser_scan_viz"
+    assert tool["topic_out"][2]["topic"] == "/nvidia_desktop/state/laser_scan/points"
 
     packed = plugin._pack_pointcloud([
         {"angle": 0.0, "distance": 2.0, "valid": True},
@@ -698,7 +700,8 @@ def test_laser_scan_plugin_prefix_unknown_action_and_lifecycle():
     assert plugin.dispatch("unknown_verb", {}) is None
     info = plugin.dispatch("info", {})
     assert info["state"] == "idle"
-    assert [t["format"] for t in info["topic_out"]] == ["sensor/pointcloud", "data/json"]
+    assert [t["format"] for t in info["topic_out"]] == [
+        "data/json", "image/jpeg", "sensor/pointcloud"]
     assert plugin.dispatch("start", {})["state"] == "running"
     assert plugin.dispatch("stop", {})["state"] == "idle"
 
@@ -784,7 +787,18 @@ def test_gesture_to_head_servo_ownership_transition(monkeypatch):
             active_flag[0] = False
             return True
 
-    gesture = types.SimpleNamespace(_sequence=FakeSequence())
+    class FakeGesture:
+        def __init__(self):
+            self.sequence = FakeSequence()
+            self.owner_busy = None
+
+        def is_active(self):
+            return self.sequence.is_active()
+
+        def set_head_owner(self, busy):
+            self.owner_busy = busy
+
+    gesture = FakeGesture()
     bundle._head_gesture = gesture
 
     servo = _make_plugin(dry_run=True)
@@ -792,13 +806,13 @@ def test_gesture_to_head_servo_ownership_transition(monkeypatch):
     monkeypatch.setattr(servo, "_open_ros", lambda _topic: None)
     monkeypatch.setattr(servo, "_start_watchdog", lambda: None)
     bundle._head_servo = servo
-    gesture._head_owner_busy = servo.reserves_head
+    gesture.set_head_owner(servo.reserves_head)
 
     def fake_dispatch(tool, args):
         if tool == "head_servo":
             return servo.dispatch(args.get("action", ""), args)
         if tool == "head_gesture" and args.get("action") == "cancel":
-            gesture._sequence.cancel()
+            gesture.sequence.cancel()
             return {"state": "idle"}
         return {"state": "ok"}
 
@@ -808,13 +822,13 @@ def test_gesture_to_head_servo_ownership_transition(monkeypatch):
     blocked = bundle.dispatch("head_servo", {"action": "start"})
     assert blocked["state"] == "error"
     assert "head_gesture" in blocked["error"]
-    assert not gesture._head_owner_busy()
+    assert not gesture.owner_busy()
 
     # 2) Cancel gesture -> head_servo.start succeeds and claims ownership.
     bundle.dispatch("head_gesture", {"action": "cancel"})
     started = bundle.dispatch("head_servo", {"action": "start"})
     assert started["state"] == "running"
-    assert gesture._head_owner_busy() is True
+    assert gesture.owner_busy() is True
 
     # 3) While head_servo owns the head, head_gesture.nod is rejected.
     denied = bundle.dispatch("head_gesture", {"action": "nod"})
