@@ -28,7 +28,7 @@ except ModuleNotFoundError as exc:
 
 from .live import LiveExecutor
 from .model import ARM_NAMES, SIDES
-from .teach import MAX_BYTES, Player, Recorder, SCHEMA, list_recordings, read_recording
+from .teach import MAX_BYTES, Player, Recorder, SCHEMA, checked_playback_frames, list_recordings, read_recording
 
 
 class KuavoTeachingAdapter:
@@ -204,11 +204,13 @@ class KuavoTeachingAdapter:
     def start_difference(self, filename):
         try:
             _, frames = read_recording(self._path(filename))
+            _, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
             q = self.bundle.sensors.joint_positions()[0]
             measured = list(q[4:18])
             target = frames[0]["arms"]
             return {"ready": True, "can_trial": True, "mode": "move_to_start",
                     "message": "将先限速移动到录制起点，请确认双臂移动路径畅通。",
+                    "rounding_adjustments": rounding_adjustments,
                     "target_joints_deg": [math.degrees(v) for v in target],
                     "joint_delta_deg": [math.degrees(a-b) for a,b in zip(target, measured)]}
         except Exception as exc:

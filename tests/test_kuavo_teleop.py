@@ -487,6 +487,53 @@ class OrientationFallbackTest(unittest.TestCase):
 
 
 class RecordingTest(unittest.TestCase):
+    def test_playback_repairs_only_six_decimal_rounding_at_runtime_limits(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder
+        limit = math.radians(20)
+        at_limit = [0.] * 14
+        at_limit[6] = at_limit[13] = limit
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append(at_limit, [0., 0.])
+            second = list(at_limit)
+            second[0] = .005
+            rec.append(second, [0., 0.])
+            name = rec.stop()['file']
+            q = [0.] * 20
+            q[4:18] = at_limit
+            bundle = FakeBundle(q)
+            for joint in (6, 13):
+                bundle.sensors.bounds[joint] = (-3., limit)
+            player = Player(bundle, folder)
+            result = player.play(name)
+            player._thread.join(2)
+            self.assertEqual(result['rounding_adjustments'], 4)
+            self.assertEqual(player.status()['status'], 'completed')
+            self.assertIsNone(player.status()['error'])
+            last = bundle.ros1.published[-1][2]['position']
+            self.assertTrue(all(math.radians(last[joint]) <= limit for joint in (6, 13)))
+
+    def test_material_limit_violation_is_rejected_before_any_playback_motion(self):
+        import tempfile
+        from kuavo_teleop.teach import Player, Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Recorder(folder)
+            rec.start({})
+            rec.append([0.] * 14, [0., 0.])
+            outside = [0.] * 14
+            outside[6] = .1
+            rec.append(outside, [0., 0.])
+            name = rec.stop()['file']
+            bundle = FakeBundle([0.] * 20)
+            bundle.sensors.bounds[6] = (-3., .05)
+            player = Player(bundle, folder)
+            with self.assertRaisesRegex(ValueError, 'frame=2,joint=6'):
+                player.play(name)
+            self.assertEqual(bundle.ros1.published, [])
+            self.assertFalse(bundle.tracker.active)
+
     def test_roundtrip_writes_frames_and_completes_atomically(self):
         import tempfile
         from kuavo_teleop.teach import Recorder, list_recordings, read_recording

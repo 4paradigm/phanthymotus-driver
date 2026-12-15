@@ -160,16 +160,18 @@ class KuavoTeleopPlugin:
                               for i in range(14)]}
 
     def _difference(self, name):
-        from .teach import read_recording
+        from .teach import checked_playback_frames, read_recording
         if not name:
             raise ValueError("start_difference_requires_filename")
         if not str(name).endswith(".jsonl"):
             name = str(name) + ".jsonl"
         _, frames = read_recording(self._recording_dir() / name)
+        _, rounding_adjustments = checked_playback_frames(self._bundle.sensors, frames)
         measured = list(self._bundle.sensors.joint_positions()[0][4:18])
         first = frames[0]["arms"]
         delta = [round(m - f, 3) for m, f in zip(measured, first)]
         return {"file": name, "start_difference_rad": delta,
+                "rounding_adjustments": rounding_adjustments,
                 "max_abs_rad": round(max(abs(v) for v in delta), 3)}
 
     def _play(self, name, speed=None):

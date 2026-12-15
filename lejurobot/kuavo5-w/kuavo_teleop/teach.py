@@ -23,6 +23,7 @@ MAX_FRAMES = 20000
 MAX_STEP_RAD = .005      # per frame at speed 1, i.e. 0.3 rad/s at 60 Hz
 MAX_TRACKING_RAD = 1.0   # measured vs commanded before playback aborts
 MAX_BYTES = 64 * 1024 * 1024
+RECORDING_ROUNDING_TOLERANCE_RAD = 1e-6
 
 
 class AcceptedActionId(str):
@@ -212,6 +213,31 @@ def read_recording(path):
     return header, frames
 
 
+def checked_playback_frames(sensors, frames):
+    """Check the whole clip before motion; repair only JSON rounding at limits.
+
+    Recorder writes six decimal places. A command exactly at a verified limit
+    can round a fraction of a microradian beyond it when read back.
+    """
+    bounds = sensors.joint_bounds('arm')
+    if len(bounds) != 14:
+        raise RuntimeError('runtime_arm_limit_count_mismatch')
+    checked, adjusted = [], 0
+    for frame_number, frame in enumerate(frames, 1):
+        arms = []
+        for joint, (value, (low, high)) in enumerate(zip(frame['arms'], bounds)):
+            excess = max(low-value, value-high, 0.)
+            if excess > RECORDING_ROUNDING_TOLERANCE_RAD:
+                raise ValueError(
+                    f'recording_arm_outside_runtime_limits:frame={frame_number},'
+                    f'joint={joint},excess_rad={excess:.6g}; record_again')
+            bounded = max(low, min(high, value))
+            adjusted += bounded != value
+            arms.append(bounded)
+        checked.append(dict(frame, arms=arms))
+    return checked, adjusted
+
+
 class Player:
     """Replays a recording on the robot topics under the teleop leases."""
 
@@ -252,6 +278,7 @@ class Player:
                 raise ValueError('invalid_recording_name')
             path = self.directory / name
             _, frames = read_recording(path)
+            frames, rounding_adjustments = checked_playback_frames(self.bundle.sensors, frames)
             speed = float(speed)
             if not math.isfinite(speed) or not .1 <= speed <= 2.:
                 raise ValueError('playback_speed_must_be_between_0.1_and_2')
@@ -267,6 +294,7 @@ class Player:
                                             name='kuavo-teleop-playback', daemon=True)
             self._thread.start()
             return {'state': 'playing', 'file': name, 'frames': len(frames), 'speed': speed,
+                    'rounding_adjustments': rounding_adjustments,
                     'action_id': AcceptedActionId(self._action_id) if self.await_response
                                  else self._action_id, 'status': 'running',
                     'stop_basis': 'command_stream_stopped_not_physical_stop_confirmation'}
