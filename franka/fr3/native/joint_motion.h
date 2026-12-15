@@ -391,14 +391,52 @@ class ServoTracker {
 
   Joints hold(double dt) noexcept {
     if (dt <= 0.0) return q_;
-    const double kd = 8.0;
+    const double max_da = max_jerk_ * dt;
+    auto stop_dv = [&](double mag_a) noexcept {
+      // Total velocity shed if we apply |a| = mag_a on this tick and then ramp
+      // |a| down to 0 by max_da per tick.
+      return mag_a * dt + (mag_a * mag_a) / (2.0 * max_jerk_);
+    };
     for (std::size_t i = 0; i < 7; ++i) {
       const double lo = kLower[i] + kLimitMargin;
       const double hi = kUpper[i] - kLimitMargin;
-      const double desired_a = std::clamp(-kd * v_[i], -max_acc_, max_acc_);
-      const double max_da = max_jerk_ * dt;
-      a_[i] = std::clamp(desired_a, a_[i] - max_da, a_[i] + max_da);
-      v_[i] = std::clamp(v_[i] + a_[i] * dt, -max_speed_, max_speed_);
+      const double prev_v = v_[i];
+      const double prev_a = a_[i];
+      if (prev_v == 0.0) {
+        a_[i] = std::clamp(0.0, prev_a - max_da, prev_a + max_da);
+        v_[i] = 0.0;
+        continue;
+      }
+      const double dir = (prev_v > 0.0) ? 1.0 : -1.0;
+      const double speed = std::abs(prev_v);
+      // braking_a > 0 means acceleration is opposing motion; < 0 means still accelerating.
+      const double braking_a = -dir * prev_a;
+      double next_braking_a = 0.0;
+      if (braking_a < 0.0) {
+        // Still accelerating in the direction of motion: ramp acceleration toward braking.
+        next_braking_a = std::min(max_acc_, braking_a + max_da);
+      } else {
+        const double harder = std::min(max_acc_, braking_a + max_da);
+        if (speed >= stop_dv(harder)) {
+          next_braking_a = harder;
+        } else if (speed >= stop_dv(braking_a)) {
+          next_braking_a = braking_a;
+        } else {
+          // Unwind braking smoothly toward 0, or land exactly on v == 0 if within max_da.
+          const double exact_stop_a = speed / dt;
+          if (std::abs(exact_stop_a - braking_a) <= max_da) {
+            next_braking_a = exact_stop_a;
+          } else {
+            next_braking_a = std::max(0.0, braking_a - max_da);
+          }
+        }
+      }
+      a_[i] = -dir * next_braking_a;
+      double next_v = std::clamp(prev_v + a_[i] * dt, -max_speed_, max_speed_);
+      if ((prev_v > 0.0 && next_v <= 0.0) || (prev_v < 0.0 && next_v >= 0.0)) {
+        next_v = 0.0;
+      }
+      v_[i] = next_v;
       q_[i] = std::clamp(q_[i] + v_[i] * dt, lo, hi);
     }
     return q_;

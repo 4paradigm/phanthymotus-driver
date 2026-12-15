@@ -29,6 +29,7 @@ class FakeClock:
 
 
 def make_command(clock: FakeClock, values, *, seq=1, ttl_ms=100, **overrides):
+    vals = list(values)
     payload = {
         "schema": "motus.control/1",
         "seq": seq,
@@ -38,8 +39,8 @@ def make_command(clock: FakeClock, values, *, seq=1, ttl_ms=100, **overrides):
         "source": "vla",
         "priority": 50,
         "mode": "joint_position",
-        "dof": 8,
-        "values": list(values),
+        "dof": len(vals),
+        "values": vals,
     }
     payload.update(overrides)
     return payload
@@ -67,14 +68,20 @@ class FrankaServoTests(unittest.TestCase):
         self.stops += 1
 
     def test_descriptor_conforms_to_motus_control_1(self):
-        raw = build_descriptor(30.0)
+        raw = build_descriptor(30.0, include_gripper=True)
         parsed = parse_descriptor(raw)
         self.assertEqual(parsed.dof, 8)
         self.assertEqual(list(parsed.joint_names), list(JOINT_NAMES))
         self.assertEqual([g["name"] for g in raw["groups"]], ["arm", "gripper"])
         self.assertIsNone(raw["force_torque"])
-        self.assertEqual(raw["urdf_ref"], "model")
+        self.assertNotIn("urdf_ref", raw)
         self.assertEqual(raw["control_interface"], "motus.control/1")
+
+        arm_only = build_descriptor(30.0, include_gripper=False)
+        parsed_arm = parse_descriptor(arm_only)
+        self.assertEqual(parsed_arm.dof, 7)
+        self.assertEqual([g["name"] for g in arm_only["groups"]], ["arm"])
+        self.assertEqual(arm_only["urdf_ref"], "model")
 
     def test_tool_schema_and_interrupt_hooks(self):
         tools = self.bundle.get_all_tools()
@@ -86,6 +93,8 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(spec["inputSchema"]["x-hooks"]["on_interrupt_motion"], {"action": "pause"})
         self.assertEqual(spec["inputSchema"]["x-hooks"]["on_interrupt_all"], {"action": "pause"})
         self.assertEqual(spec["topic_in"][0]["format"], "control/joint")
+        self.assertEqual(spec["topic_out"][0]["format"], "state/joint")
+        self.assertEqual(spec["topic_out"][0]["topic"], "/franka/servo/state")
 
     def test_start_requires_operator_confirmation_and_motion_gate(self):
         missing = self.plugin.dispatch(
@@ -249,8 +258,8 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(started["state"], "running")
         self.assertEqual(len(fake_mgr.acquired), 1)
 
-        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
-        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.5]
+        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
+        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
         self.assertEqual(plugin.ingest(make_command(clock, q1, seq=1)).verdict, Verdict.APPLIED)
         clock.advance(33)
         self.assertEqual(plugin.ingest(make_command(clock, q2, seq=2)).verdict, Verdict.APPLIED)
@@ -336,7 +345,7 @@ class FrankaServoTests(unittest.TestCase):
         )
         self.assertEqual(started["state"], "running")
 
-        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        q1 = [0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
         self.assertEqual(plugin.ingest(make_command(clock, q1, seq=1)).verdict, Verdict.APPLIED)
         first_cmd_id = plugin._servo_command_id
         self.assertIsNotNone(first_cmd_id)
@@ -365,7 +374,7 @@ class FrankaServoTests(unittest.TestCase):
         # and re-arms a fresh SERVO_START rather than streaming against the dead ID.
         session._received = time.monotonic()
         clock.advance(33)
-        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        q2 = [0.002, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
         self.assertEqual(plugin.ingest(make_command(clock, q2, seq=2)).verdict, Verdict.APPLIED)
         second_cmd_id = plugin._servo_command_id
         self.assertNotEqual(second_cmd_id, first_cmd_id)
@@ -385,7 +394,7 @@ class FrankaServoTests(unittest.TestCase):
         session._sample["control_error"] = "Robot is in reflex mode"
         session._received = time.monotonic()
         clock.advance(33)
-        q3 = [0.004, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        q3 = [0.004, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0]
         failed_outcome = plugin.ingest(make_command(clock, q3, seq=3))
         self.assertEqual(failed_outcome.verdict, Verdict.REJECTED)
         self.assertIn("reflex mode", failed_outcome.reason)
@@ -393,6 +402,136 @@ class FrankaServoTests(unittest.TestCase):
         self.assertEqual(info["last_outcome"]["verdict"], "rejected")
         self.assertEqual(info["sink"]["counters"].get("applied"), 2)
         self.assertEqual(info["sink"]["counters"].get("rejected"), 1)
+
+    def test_gripper_availability_gating_and_matching_state_feedback(self):
+        class FakeArmSession:
+            def __init__(self):
+                self.targets = []
+
+            def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+                return "arm-servo-1"
+
+            def send_servo_target(self, owner, command_id, target_rad):
+                self.targets.append(list(target_rad))
+
+            def stop_motion(self, owner=None, command_id=None):
+                return {"status": "stopping"}
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "q": [0.1, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0],
+                    "timestamp_ms": 2000,
+                }
+
+        class FakeGripperSession:
+            def __init__(self):
+                self.control_ready = True
+                self.width = 0.04
+                self.max_width = 0.08
+                self.commands = []
+
+            def snapshot(self):
+                return {
+                    "connected": True,
+                    "control_ready": self.control_ready,
+                    "control_error": None if self.control_ready else "Gripper not homed",
+                    "width": self.width,
+                    "max_width": self.max_width,
+                    "timestamp_ms": 1950,
+                    "motion": {"status": "idle"},
+                }
+
+            def command(self, owner, action, **kwargs):
+                self.commands.append((owner, action, kwargs))
+
+        class FakeMgr:
+            def __init__(self, sess, fail=False):
+                self.sess = sess
+                self.fail = fail
+                self.released = []
+
+            def acquire(self, ip, owner):
+                if self.fail:
+                    raise RuntimeError("hand disconnected")
+                return self.sess
+
+            def release(self, ip, owner):
+                self.released.append((ip, owner))
+
+        # 1) Start must fail and release the arm session if advertised gripper cannot be acquired.
+        arm_mgr = FakeMgr(FakeArmSession())
+        bad_grip_mgr = FakeMgr(None, fail=True)
+        clock = FakeClock()
+        failing = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=object(),
+            manager=arm_mgr,
+            gripper_manager=bad_grip_mgr,
+            clock=clock,
+            wall_clock=clock,
+        )
+        failing._subscribe = lambda _topic: None
+        self.addCleanup(failing.stop)
+        err = failing.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(err["state"], "error")
+        self.assertIn("gripper", err["message"].lower())
+        self.assertEqual(len(arm_mgr.released), 1)
+
+        # 2) When gripper is ready, 8-DOF commands apply and state_vector() matches descriptor;
+        #    when gripper becomes not control_ready, ingest() returns Verdict.REJECTED.
+        arm_sess = FakeArmSession()
+        grip_sess = FakeGripperSession()
+        ok_plugin = FrankaServoPlugin(
+            {},
+            namespace="franka",
+            ros2=object(),
+            manager=FakeMgr(arm_sess),
+            gripper_manager=FakeMgr(grip_sess),
+            clock=clock,
+            wall_clock=clock,
+        )
+        ok_plugin._subscribe = lambda _topic: None
+        self.addCleanup(ok_plugin.stop)
+        started = ok_plugin.dispatch(
+            "start",
+            {
+                "_tool_name": "servo",
+                "input_topic": "/vla/control/joint",
+                "robot_ip": "172.16.0.3",
+                "confirm_motion": True,
+            },
+        )
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(started["topic_out"][0]["format"], "state/joint")
+
+        state = ok_plugin.state_vector()
+        self.assertIsNotNone(state)
+        values, stamp_ms = state
+        self.assertEqual(len(values), 8)
+        self.assertAlmostEqual(values[7], 0.5, places=6)
+        self.assertEqual(stamp_ms, 1950)
+
+        q_ok = [0.1, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 1.0]
+        self.assertEqual(ok_plugin.ingest(make_command(clock, q_ok, seq=1)).verdict, Verdict.APPLIED)
+        self.assertEqual(len(grip_sess.commands), 1)
+        self.assertAlmostEqual(grip_sess.commands[0][2]["width_m"], 0.0)
+
+        grip_sess.control_ready = False
+        clock.advance(33)
+        q_fail = [0.1, -0.2, 0.0, -1.5, 0.0, 1.5, 0.0, 0.0]
+        rej = ok_plugin.ingest(make_command(clock, q_fail, seq=2))
+        self.assertEqual(rej.verdict, Verdict.REJECTED)
+        self.assertIn("not homed", rej.reason.lower())
 
 
 if __name__ == "__main__":

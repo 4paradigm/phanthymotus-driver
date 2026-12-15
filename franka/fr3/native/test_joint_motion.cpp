@@ -197,6 +197,47 @@ int main() {
     for (int step = 0; step < 1000; ++step) tracker.hold(0.001);
     require(tracker.is_stationary(), "ServoTracker did not decelerate to stationary on hold");
 
+    // Hold from active nonzero velocity and acceleration (both positive and negative
+    // directions): verify zero reverse overshoot past stop point and strict jerk continuity.
+    const fr3::Joints active_goal{0.8, -0.8, 0.5, -1.5, 0.0, 1.5, 0.0};
+    fr3::ServoTracker braking_tracker(init, 0.5);
+    fr3::Joints prev_q = init;
+    fr3::Joints prev_v{};
+    fr3::Joints prev_a{};
+    constexpr double kDt = 0.001;
+    // Accelerate for 120 ms so joint 0/2 have positive v,a and joint 1 has negative v,a.
+    for (int step = 0; step < 120; ++step) {
+      const auto q = braking_tracker.step(active_goal, kDt);
+      for (std::size_t j = 0; j < 7; ++j) {
+        const double v = (q[j] - prev_q[j]) / kDt;
+        const double a = (v - prev_v[j]) / kDt;
+        prev_v[j] = v;
+        prev_a[j] = a;
+      }
+      prev_q = q;
+    }
+    require(prev_v[0] > 0.1 && prev_v[1] < -0.1,
+            "ServoTracker did not build nonzero velocity before hold() test");
+    for (int step = 0; step < 1000; ++step) {
+      const auto q = braking_tracker.hold(kDt);
+      // Joint 0/2 were moving positively: must never reverse downward.
+      require(q[0] >= prev_q[0] - 1e-12, "ServoTracker::hold() overshot and reversed on +v joint");
+      require(q[2] >= prev_q[2] - 1e-12, "ServoTracker::hold() overshot and reversed on +v joint");
+      // Joint 1 was moving negatively: must never reverse upward.
+      require(q[1] <= prev_q[1] + 1e-12, "ServoTracker::hold() overshot and reversed on -v joint");
+      for (std::size_t j = 0; j < 7; ++j) {
+        const double v = (q[j] - prev_q[j]) / kDt;
+        const double a = (v - prev_v[j]) / kDt;
+        const double jerk = std::abs(a - prev_a[j]) / kDt;
+        require(jerk <= 40.5, "ServoTracker::hold() exceeded jerk limit");
+        prev_v[j] = v;
+        prev_a[j] = a;
+      }
+      prev_q = q;
+    }
+    require(braking_tracker.is_stationary(),
+            "ServoTracker::hold() did not come to rest from active motion");
+
     // Single-writer ServoSlot startup sequence handoff: stale targets written before
     // SERVO_START are ignored, and a target arriving before control() begins is preserved.
     fr3::ServoSlot slot;
