@@ -115,6 +115,30 @@ def test_terminal_before_play_tts_reply(env, terminal, state):
         assert trace not in session.playing
 
 
+@pytest.mark.parametrize("replacement_rejected,state", [(False, "stopped"), (True, "completed")])
+def test_preempt_before_first_progress(env, replacement_rejected, state):
+    session, _, replies = env
+    trace = "q1-tts-" + "b" * 32
+    reader, writer = mp.Pipe(duplex=False)
+    with reader, writer:
+        first = begin(env, args={"text": "first", "_trace": trace, "_completion": writer})
+        header = N(header=N(code=0), status=N(value=1), message="")
+        first["future"].set_result(N(header=header, tts_resp=N(is_success=True, trace_id=trace)))
+        session.tick()
+        assert replies[-1][2]["accepted"] and session.active_trace is None
+
+        replacement = begin(env, args={"text": "replace", "interrupt": True}, rid="replace")
+        if replacement_rejected:
+            replacement["future"].set_result(N(header=header, tts_resp=N(
+                is_success=False, error_message="rejected")))
+            session.tick()
+            assert replies[-1][2]["error"] == "vendor_rejected"
+
+        observe(session, trace, 4)
+        assert reader.poll()
+        assert reader.recv()["state"] == state
+
+
 def test_rpc_and_interrupt(env):
     s, clients, replies = env
     first = begin(env)
