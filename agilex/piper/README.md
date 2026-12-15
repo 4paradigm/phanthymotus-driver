@@ -46,7 +46,8 @@ stopping latency require separate supervised acceptance.
 
 Run [PiPER Dual-Arm System](dual/world/README.md) alongside both PiPER instances
 and the fixed camera. It subscribes to two Joints streams and three color
-streams, fits a shared coordinate frame and shows both arms in one 3D view.
+streams and shows both arms in one 3D view. Automatic calibration requires
+an accepted station route and motion permission on both Arm control services.
 Register paired-arm cards in [dual/__main__.py](dual/__main__.py).
 The two single-arm services keep their own card catalogues and device access.
 

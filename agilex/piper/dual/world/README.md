@@ -1,14 +1,15 @@
-# PiPER dual-arm world calibration
+# Dual-Arm Joints
 
-`piper_world_calibration` publishes one interactive dual-arm model and a live
-numeric panel in the standard Motus monitor. The card reads two Joints streams
-and three color images on the Core DDS domain. It sends no robot commands.
+`dual_arm_joints` displays one rotatable model and live values for both PiPER
+arms. It starts in monitoring mode. To run a commissioned calibration,
+place the 200 mm board flat, clear the workspace, select **Auto Calibrate**
+and click **执行** once.
 
 ## Run alongside the two arms and fixed camera
 
 Check [dual/config.yaml](../config.yaml) against the workstation. Bind the left wrist
 and left Joints by physical side as viewed by the operator, likewise the
-right pair. The fixed camera must see the board throughout both arm captures.
+right pair. The fixed camera must see the board throughout calibration.
 The three streams must share the host clock with the joint publishers.
 
 Use the PiPER image and the site's existing DDS profile. From the Driver
@@ -28,60 +29,29 @@ ending in `down`. The saved calibration stays in the host data directory.
 
 ## Canvas and monitor
 
-Add **Dual-arm world calibration** from **PiPER Dual-Arm System** and start
-the project with both Joints streams and the three color cameras. Select
-each action in the card and click **执行** once.
+Add **Dual-Arm Joints** from **PiPER Dual-Arm System**. Keep the two Joints
+and three color camera publishers running. **查看数据流** opens the model.
+Use **监控 → world/poses → 最新** for live progress and the final result.
 
-1. **Calibration board** — click **查看数据流** and scan the QR code.
-   The phone opens the [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png).
-   Keep all white margins visible. Lock the phone orientation and zoom,
-   measure the long edge of ten squares in mm without the margins, then
-   close the QR view.
-2. **Calibrate cameras** — enter `width_mm`. Leave **Reuse saved** selected.
-   Move the phone to different image positions, distances and tilts.
-   Hold still at each position. All three cameras collect independently
-   and start fitting after 8 distinct observations each.
-   Watch **最新** on `world/poses` until all three intrinsics are ready.
-   Tilt the phone both horizontally and vertically if the fit needs more views.
-   Each successful fit is saved in `dual_cameras.json` so a restart only
-   requires collecting the missing cameras.
-3. **Calibrate arms** — lay the phone flat on the level table and leave
-   it fixed. The front camera and the wrist being sampled must both see
-   all 54 inner corners. For a new wrist fit, collect at least 9 stationary
-   poses per arm. Include rotations about two nonparallel axes in the first
-   6 poses. The target increases only for an arm that needs more rotation
-   before the three validation poses. Both arms collect independently.
-   Switch arms without clicking again. Repeating this action restarts
-   both pose sets and retains all three intrinsics.
-4. **Solve and validate** — each fit excludes the last three observations
-   for that arm. Check `draft.holdout` for the difference between image-derived
-   link 6 and forward kinematics in mm and degrees. Compare
-   `draft.base_spacing_mm` with an independent measurement.
-5. **Save and apply** — persist `dual_world.json` in `data_dir`. Reopen the
-   stream or re-enter monitor mode to reload the fixed base transforms.
-   The active world frame stays unchanged until this step.
+- **Auto Calibrate** checks the station, observes both wrists at their
+  verified starts, then visits the left arm's sampling points and returns
+  by the same waypoints before moving the right arm. It solves and checks
+  both arms and updates the saved world frame without a second save action.
+- **Get Calibration Board** shows a QR code in **查看数据流**. The phone
+  opens the [OpenCV pattern](https://cdn.jsdelivr.net/gh/opencv/opencv@4.11.0/doc/pattern.png).
+  For screen or print, measure all ten squares across the long edge at
+  200 mm, excluding white margins. Leave all four margins visible.
+- **Stop Calibration** cancels further waypoints and requests a stop from
+  the moving arm. It also closes QR mode and stops first-time camera setup.
+  A stop request can take time to reach the controller. If the monitor
+  reports **Stop unconfirmed**, check the controller on site. No automatic
+  homing, return or recovery runs after interruption.
 
-### Repeat calibration
-
-If the installation is unchanged, use the saved profile directly after
-restart. When the bases or front camera move, display the same board at
-the saved width and start at **Calibrate arms**. **Reuse if unchanged**
-keeps the applied link 6 to camera transforms when the intrinsics match.
-Each arm needs 6 poses, 3 to estimate the new base and 3 for validation.
-Check the measured spacing and residuals again before applying.
-
-- After moving a camera on its wrist, select **Refit wrist mounts** under
-  **Calibrate arms** to estimate both mounts again using the saved intrinsics.
-- When only the display width changes, enter its new value under
-  **Calibrate cameras** with **Reuse saved**.
-- After replacing a camera or changing focus, crop or resolution, choose
-  **Refit all** under **Calibrate cameras**. Reuse requires matching input
-  topics. The sampler checks image dimensions. The operator must confirm
-  camera identity and wrist mounting on the same topics.
-
-**Get status** returns both arms, draft progress and the active `profile`.
-Run it or **Calibrate cameras** to return from the QR view to the skeleton,
-then click **查看数据流** again. The QR does not interrupt either monitor stream.
+**Calibration successful** means both arms returned to their starts,
+all six held-out poses passed and the new profile was written. Each of the
+last three poses per arm must be within 30 mm and 3 degrees of forward
+kinematics. Reopen the 3D viewer to reload the fixed mounts. A failed run
+leaves `dual_world.json` in place.
 
 | Topic suffix | Display |
 | --- | --- |
@@ -93,17 +63,65 @@ The numeric panel marks this as illustrative and leaves world poses blank.
 Feedback older than 0.5 s clears that arm's numbers and suspends publication
 of the paired skeleton. The renderer retains its last frame.
 
+## Station commissioning
+
+On first use, **Auto Calibrate** starts camera setup if intrinsics are
+missing. The arms stay still. Move and tilt the board in view of each
+camera. Each fit needs at least eight distinct, well-distributed views.
+Completed fits persist in `dual_cameras.json`. Camera setup ends without
+moving either arm. Place the board flat and start a separate run after
+commissioning.
+
+No motion route ships in the image. The station operator must validate
+the complete outbound and return paths with empty, closed grippers,
+camera mounts, table, other arm, supports and cables in their actual
+positions. Verify physical side assignments, stop response and exclusive
+control on site. The operator must remain outside the workspace with an
+independent stop available. Keep other motion clients idle.
+
+The site supplies `accepted_route.json` in `data_dir` after supervised
+acceptance. It is a JSON object with these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `accepted` | Boolean true after physical acceptance of this station and route |
+| `sources` | The three camera and two Joints topic bindings from the active config |
+| `front_corners_px` | Four [x, y] pairs from the reference front view, in canonical inner-corner order 0, 8, 53, 45 |
+| `arms.left`, `arms.right` | Objects containing the loopback MCP `port`, USB-CAN adapter `serial` and ordered `joints_deg` arrays of six angles each. The first row is the start pose. |
+| `reuse_mounts` | Boolean true only for unchanged wrist mounts and an applied matching camera calibration |
+
+A new wrist fit requires at least nine poses per arm, including rotations
+about two nonparallel axes before the validation poses. With saved mounts,
+six poses suffice. The first three locate the base and three verify it.
+For longer routes only the last three are held out. The board may shift
+between runs within 20 pixels of each reference corner. During a run the
+mean front-corner displacement must stay within 3 pixels.
+
+Both independent Arm control services must be in CAN control, enabled,
+idle at the accepted start within 1 degree and already permitted to move.
+The empty gripper feedback must be between 0 and 2 mm. The sequence uses
+absolute Set joints at 1% SDK speed with no motion retries. It never
+changes deployment permissions, switches out of teaching, commands a
+gripper or opens a CAN device. Missing feedback, mode loss, controller
+faults or an unexpected active task abort the run. The service relies on
+the single-arm controller for stopping and does not plan around obstacles.
+
+After changing optics, resolution, cropping or camera identity, archive
+the two calibration files and the route and repeat setup. After remounting
+a wrist camera, commission a full wrist fit before reusing mounts. The
+operator must revalidate the route after a physical station change.
+
 ## Transform pose
 
 `world_from_base.left` maps left-base coordinates into world coordinates.
 The origin is the midpoint of the two base origins. X follows the projected
 left-to-right baseline, Z points up along the board normal and Y is Z cross X.
 Positions use mm, roll/pitch/yaw use degrees with Rz(yaw) Ry(pitch) Rx(roll).
-`convert` transforms a pose between world, either base, either link6 and
+The `piper_transform_pose` resource transforms a pose between world, either base, either link6 and
 the three optical frames. Moving frames use current feedback.
 
 ```json
-{"action":"convert","source":"left","target":"right","pose_mm_deg":[100,0,200,0,0,0]}
+{"source":"left","target":"right","pose_mm_deg":[100,0,200,0,0,0]}
 ```
 
 ## Limits
@@ -114,8 +132,7 @@ URDF convention before interpreting the numbers. The holdout measures
 consistency with the same board and kinematic model. It cannot establish
 absolute physical accuracy. Recalibrate after changing mounts, camera modes,
 arm assignments or the installed kinematic model. If glare or the distance
-to the front camera prevents detection, use a larger screen or a flat print
-and measure its actual width before starting a new draft.
+to the front camera prevents detection, use a flat 200 mm print or a display large enough to show the full pattern.
 
 Run `python -m pytest -q tests/test_piper_world.py` with the PiPER image's
 NumPy and OpenCV versions to check frame directions, sampling, persistence,

@@ -68,7 +68,8 @@ class PiperDeploymentTests(unittest.TestCase):
                     server.shutdown()
                     thread.join()
         self.assertEqual({t["name"]: t["type"] for t in tools}, {
-            "piper_world_calibration": "actuator", "model": "resource", "calibration_pattern": "resource",
+            "dual_arm_joints": "actuator", "model": "resource", "calibration_pattern": "resource",
+            "piper_transform_pose": "resource",
         })
         pattern = next(t for t in tools if t["name"] == "calibration_pattern")
         self.assertEqual(pattern["topic_out"], [
