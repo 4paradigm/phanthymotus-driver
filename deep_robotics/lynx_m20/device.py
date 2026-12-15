@@ -15,6 +15,26 @@ GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agil
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 
 
+def _lidar_observation(message):
+    header = getattr(message, "header", None)
+    count = message.width * message.height
+    sample = {"received": True, "frame_id": getattr(header, "frame_id", ""),
+              "timestamp": time.time(), "received_at": time.monotonic(), "point_count": count}
+    if count == 0 and not message.data:
+        return {**sample, "state": "empty"}
+    size = {7: 4, 8: 8}
+    fields = {field.name: field for field in message.fields}
+    xyz = [fields.get(axis) for axis in "xyz"]
+    if (message.width <= 0 or message.height <= 0 or message.point_step <= 0
+            or message.row_step < message.width * message.point_step
+            or len(message.data) != message.row_step * message.height
+            or any(field is None or field.datatype not in size or field.count != 1
+                   or field.offset < 0 or field.offset + size[field.datatype] > message.point_step
+                   for field in xyz)):
+        return {**sample, "state": "invalid"}
+    return {**sample, "state": "received"}
+
+
 class M20Nodes:
     def __init__(self, config, namespace, ros2):
         from drdds.msg import Gait, JointsData, MotionInfo, MotionState, NavCmd, NavSat, StdMsgInt32, StdStatus
@@ -92,8 +112,11 @@ class M20Nodes:
     def _callback(self, key, publisher, *, as_json=False, string_type=None):
         def callback(msg):
             if key.startswith("lidar"):
-                header = getattr(msg, "header", None)
-                value = {"received": True, "frame_id": getattr(header, "frame_id", ""), "timestamp": time.time()}
+                value = _lidar_observation(msg)
+                if value["state"] == "invalid":
+                    with self.lock:
+                        self.values[key] = value
+                    return
             else:
                 value = jsonable(msg)
             if as_json:
@@ -348,10 +371,17 @@ class M20StatePlugin:
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
-                }
+                result = {"state": "ready", "topic_out": [{"topic": stream["topic"], "format": stream["format"]}]}
+                if name in ("lidar", "lidar_rear"):
+                    with self.nodes.lock:
+                        observation = dict(self.nodes.values.get(name, {"state": "waiting"}))
+                    stamp = observation.pop("received_at", None)
+                    if stamp is not None:
+                        observation["sample_age_s"] = max(0.0, time.monotonic() - stamp)
+                        if observation["sample_age_s"] > 3:
+                            observation["state"] = "stale"
+                    result["cloud_observation"] = observation
+                return result
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {

@@ -152,6 +152,9 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:
+            def __init__(self):
+                self.values = {}
+                self.lock = threading.Lock()
             streams = {
                 "motion_info": {"robot_topic": "/MOTION_INFO", "topic": "/host/lynx_m20/motion_info", "format": "data/json"},
                 "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
