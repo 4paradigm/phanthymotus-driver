@@ -392,7 +392,8 @@ class M20TCPHeartbeatPlugin:
         self._publisher = nodes.core.create_publisher(String, topic, 10)
         self._lock = threading.Lock()
         self._streaming = False
-        nodes.core.create_timer(1.0, self._publish)
+        # The Core bridge publishes across DDS domains. The robot node owns timers.
+        nodes.robot.create_timer(1.0, self._publish)
 
     def get_tool(self):
         return tool(

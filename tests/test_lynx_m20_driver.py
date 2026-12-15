@@ -160,11 +160,16 @@ class LynxM20ContractTests(unittest.TestCase):
         class String:
             data = ""
 
-        nodes = types.SimpleNamespace(native=protocol.BasicServerClient({}), core=Mock(), is_pro=False)
+        nodes = types.SimpleNamespace(
+            native=protocol.BasicServerClient({}),
+            core=Mock(spec_set=["create_publisher", "start"]),
+            robot=Mock(spec_set=["create_timer"]),
+            is_pro=False,
+        )
         messages = types.ModuleType("std_msgs.msg")
         messages.String = String
         with patch.dict(sys.modules, {"std_msgs.msg": messages}), patch.object(m20, "M20Nodes", return_value=nodes):
-            plugins = m20.build_plugins({}, "host", None)
+            plugins = m20.build_plugins({"battery": {"enabled": False}}, "host", None)
         plugin = next(item for item in plugins if isinstance(item, m20.M20TCPHeartbeatPlugin))
         bundle = DriverBundle([plugin])
         topic_out = [{"topic": "/host/lynx_m20/tcp_heartbeat", "format": "data/json"}]
@@ -174,7 +179,7 @@ class LynxM20ContractTests(unittest.TestCase):
         ))
         self.assertEqual(topic_out, definition["topic_out"])
         self.assertIn("{ name: tcp_heartbeat,", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
-        period, tick = nodes.core.create_timer.call_args.args
+        period, tick = nodes.robot.create_timer.call_args.args
         self.assertEqual(1.0, period)
         publisher = nodes.core.create_publisher.return_value
         with patch.object(nodes.native, "request") as request:
