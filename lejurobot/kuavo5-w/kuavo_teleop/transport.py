@@ -82,7 +82,7 @@ class PreviewBus:
 
     def _tick_executor(self, preview, engaged):
         try:
-            self.executor.tick(preview, engaged)
+            self.executor.tick(preview, engaged, operator_grips=self.session.operator_grips())
         except Exception as exc:
             error = f'{type(exc).__name__}: {exc}'[:500]
             with self._status_lock:

@@ -49,8 +49,8 @@ class LiveExecutor:
         self.max_jump = float(cfg.get('max_engage_jump_rad', .25))
         self.max_tracking = float(cfg.get('max_tracking_error_rad', 1.))
         # Feedback older than this is never used for a command: an old measured
-        # pose cannot validate limits. A gap pauses output, it does not kill the
-        # session, so a hiccup never forces a recalibrate.
+        # pose cannot validate limits. Faults latch output off until the operator
+        # releases both grips and deliberately grips again with healthy input.
         self.feedback_grace = float(cfg.get('max_feedback_age_s', 1.))
         for name, value, ceiling in (('rate_hz', self.rate_hz, 30.),
                                      ('max_joint_speed_rad_s', self.max_speed, .6),
@@ -74,6 +74,7 @@ class LiveExecutor:
         self._measurement_error = None
         self._output_active = False
         self._faulted = False
+        self._fault_release_seen = False
         self._tracking = {'arm': 0.}
         self._last_measured_arm = None
         self._last_commanded_arm = None
@@ -115,8 +116,9 @@ class LiveExecutor:
                               'connection': connection, 'body': q[:4], 'model': model}
             self._last = None
             self._last_mono = None
-            self._faulted = False
-            self._error = None
+            # A read-only (possibly automatic) re-anchor is not a fault resume.
+            if not self._faulted:
+                self._error = None
             return {'model': model, 'arms': arms, 'head': q[18:20]}
 
     def _measure(self):
@@ -161,6 +163,7 @@ class LiveExecutor:
             if not keep_baseline:
                 self._baseline = None
             self._faulted = False
+            self._fault_release_seen = False
             self._error = None
             self._measure()
             return {'state': 'ready', 'prepared': True, 'preparation': preparation,
@@ -174,6 +177,9 @@ class LiveExecutor:
                     'published': self._published, 'refused': self._refused,
                     'leased': bool(self._leases), 'streaming': self._output_active,
                     'faulted': self._faulted, 'error': self._error,
+                    'resume_required': self._faulted,
+                    'resume_ready': self._faulted and self._fault_release_seen,
+                    'resume_hint': ('请松开双手握把，再重新双握继续；故障须先恢复。' if self._faulted else None),
                     'max_tracking_error_rad': self.max_tracking,
                     'max_feedback_age_s': self.feedback_grace,
                     'tracking_error_rad': dict(self._tracking),
@@ -247,27 +253,46 @@ class LiveExecutor:
         if type(stamp) is not int or not 0 <= time.monotonic_ns()-stamp <= TARGET_GRACE_NS:
             raise RuntimeError('teleop_target_stale')
 
-    def tick(self, preview, engaged, now_mono=None):
+    def _latch_fault(self, reason):
+        self._refused += 1
+        self._error = reason
+        self._faulted = True
+        self._fault_release_seen = False
+        self.stop_publishing('fault_latched')
+
+    def tick(self, preview, engaged, now_mono=None, *, operator_grips=None):
         with self._lock, self.bundle.tracker.lock:
+            valid_grips = (isinstance(operator_grips, (list, tuple)) and len(operator_grips) == 2
+                           and all(type(g) in (int, float) and math.isfinite(g) and 0 <= g <= 1
+                                   for g in operator_grips))
+            paused = valid_grips and any(g < .5 for g in operator_grips)
+            released = valid_grips and all(g < .5 for g in operator_grips)
+            if self._faulted and released:
+                self._fault_release_seen = True
             try:
                 snapshot, q = self._measure()
             except Exception as exc:
                 self._measurement_error = str(exc)
                 self._measured, self._measurement_ns = [], None
                 self._output_active = False
-                if engaged:
-                    self._error = 'measured_joint_feedback_unavailable:' + str(exc)
+                if engaged or self._leases:
+                    self._latch_fault('measured_joint_feedback_unavailable:' + str(exc))
                 else:
                     self.stop_publishing('disengaged')
                 return
-            if not engaged or preview is None:
-                self.stop_publishing('disengaged')
+            if paused or not engaged or preview is None:
+                if self._leases and not paused:
+                    self._latch_fault('teleop_input_unavailable')
+                else:
+                    self.stop_publishing('disengaged')
+                return
+            if self._faulted and (not self._fault_release_seen or not valid_grips):
                 return
             try:
                 if self._baseline is None:
                     raise RuntimeError('live_baseline_required_recalibrate')
-                # A previous failure does not block recovery: the guards below
-                # re-validate everything before the next publish.
+                # Re-grip acknowledges a fault, but never bypasses readiness,
+                # reconciliation, fresh feedback, limits or the slew from q.
                 self._fresh_target(preview)
                 self._require_control()
                 if snapshot['model_sha256'] != self._baseline['model_sha256']:
@@ -326,16 +351,9 @@ class LiveExecutor:
                 self._output_active = True
                 self._error = None
                 self._faulted = False
+                self._fault_release_seen = False
             except Exception as exc:
-                # Never end the operator's session for a recovery-able condition.
-                # Pause output, keep the error visible in status, and try again on
-                # the next period; the arm simply holds where it is.
-                self._refused += 1
-                self._error = f'{type(exc).__name__}: {exc}'
-                self._faulted = True
-                self._output_active = False
-                # Keep the leases: releasing here would let another card grab the
-                # arms mid-session. Output resumes on the next good period.
+                self._latch_fault(f'{type(exc).__name__}: {exc}')
                 return
 
     def stop_publishing(self, reason='idle'):

@@ -452,6 +452,13 @@ class PreviewSession:
         with self.lock:
             self.execution_status = copy.deepcopy(status)
 
+    def operator_grips(self):
+        """Only fresh, tracked input can acknowledge a fault pause."""
+        with self.lock:
+            if not self.running or not self._fresh():
+                return None
+            return tuple(self.latest[side]['grip'] for side in SIDES)
+
     def info(self):
         with self.lock:
             if self.running and self.latest is not None and not self._fresh():
@@ -495,6 +502,8 @@ class PreviewSession:
             state = 'active' if streaming else info['state']
             if execution and execution.get('error') and not streaming:
                 reason = execution['error']
+                if execution.get('resume_required'):
+                    reason += '; ' + execution['resume_hint']
                 state = 'hold'
             alignment = {'state': 'unavailable', 'ready': False}
             poses = execution.get('measured_poses', {}) if execution else {}

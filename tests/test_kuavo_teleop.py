@@ -1364,9 +1364,10 @@ class PluginTest(unittest.TestCase):
 class WireAndOfflineTest(unittest.TestCase):
     def test_repeated_tick_failures_are_sampled_and_status_retains_latest_error(self):
         context = types.SimpleNamespace(get_domain_id=lambda: 42)
-        session = types.SimpleNamespace(input_topic='/teleop/command', set_execution=Mock())
+        session = types.SimpleNamespace(input_topic='/teleop/command', set_execution=Mock(),
+                                        operator_grips=lambda: (0., 0.))
         bus = PreviewBus(types.SimpleNamespace(context=context), session, 1)
-        def fail(preview, engaged):
+        def fail(preview, engaged, **kwargs):
             fail.count += 1
             raise RuntimeError(f'write failed sequence {fail.count}')
         fail.count = 0
@@ -1379,7 +1380,7 @@ class WireAndOfflineTest(unittest.TestCase):
             self.assertIn('sequence 205', status['error'])
             self.assertEqual(status['tick_error'], status['error'])
             self.assertEqual(len(logs.records), 3)
-            bus.executor.tick = lambda *args: None
+            bus.executor.tick = lambda *args, **kwargs: None
             bus._tick_executor(None, False)
             self.assertIsNone(bus.status()['error'])
             self.assertEqual(bus.status()['tick_error_count'], 0)
@@ -1681,7 +1682,7 @@ class LiveExecutorTest(unittest.TestCase):
         executor, bundle = self.make()
         self.baseline(executor)
         executor.tick(self.preview(), True)
-        executor.tick(None, False)
+        executor.tick(None, False, operator_grips=(0., 0.))
         self.assertFalse(bundle.tracker.active)
         self.assertTrue(bundle.tracker.finished)
         self.assertEqual(bundle.tracker.finished[0][4]["reason"], "disengaged")
@@ -1804,11 +1805,11 @@ class LiveExecutorTest(unittest.TestCase):
         self.assertTrue(status["measured"], "pose is readable without engaging")
         self.assertIsNotNone(status["measured_monotonic_ns"])
 
-    def test_a_feedback_gap_skips_the_period_without_faulting(self):
+    def test_a_feedback_fault_requires_release_and_regrip_after_feedback_recovers(self):
         executor, bundle = self.make()
         self.baseline(executor)
         original = bundle.sensors.teleop_snapshot
-        stale = {"on": True}
+        stale = {"on": False}
 
         def snapshot():
             value = original()
@@ -1817,22 +1818,134 @@ class LiveExecutorTest(unittest.TestCase):
             return value
 
         bundle.sensors.teleop_snapshot = snapshot
-        executor.tick(self.preview(.1), True, now_mono=1.)
-        self.assertFalse(executor.status()["faulted"])
-        self.assertEqual(executor.status()["published"], 0)
+        executor.tick(self.preview(.1), True, now_mono=1., operator_grips=(1., 1.))
+        self.assertEqual(executor.status()['published'], 1)
+        stale['on'] = True
+        executor.tick(self.preview(.1), True, now_mono=1.1, operator_grips=(1., 1.))
+        self.assertTrue(executor.status()["faulted"])
+        self.assertEqual(executor.status()["published"], 1)
         stale["on"] = False
-        executor.tick(self.preview(.1), True, now_mono=1.1)
-        self.assertGreaterEqual(executor.status()["published"], 1)
+        for i in range(5):
+            executor.tick(self.preview(.1), True, now_mono=1.1+i/30, operator_grips=(1., 1.))
+        self.assertEqual(executor.status()["published"], 1)
+        self.assertTrue(executor.status()['resume_required'])
+        executor.tick(None, False, operator_grips=(0., 0.))
+        self.assertTrue(executor.status()['resume_ready'])
+        executor.tick(self.preview(.1), True, now_mono=2., operator_grips=(1., 1.))
+        self.assertEqual(executor.status()["published"], 2)
+        self.assertFalse(executor.status()['faulted'])
 
-    def test_first_failure_is_reported_after_the_session_faults(self):
+    def test_publish_control_and_tracking_faults_latch_until_both_grips_are_released(self):
+        for failure in ('publish', 'control', 'tracking'):
+            with self.subTest(failure=failure):
+                executor, bundle = self.make()
+                self.baseline(executor)
+                start = time.monotonic()
+                executor.tick(self.preview(.1), True, now_mono=start, operator_grips=(1., 1.))
+                count = len(bundle.ros1.published)
+                self.assertEqual(count, 1)
+                publish, require_motion = bundle.ros1.publish, bundle.state.require_motion
+                if failure == 'publish':
+                    bundle.ros1.publish = Mock(side_effect=RuntimeError('publish failed'))
+                elif failure == 'control':
+                    bundle.state.require_motion = Mock(side_effect=RuntimeError('control disabled'))
+                else:
+                    bundle.sensors.q[4] = 1.5
+                executor.tick(self.preview(.1), True, now_mono=start+1/30, operator_grips=(1., 1.))
+                fault = executor.status()
+                self.assertTrue(fault['faulted'])
+                self.assertFalse(fault['streaming'])
+                self.assertFalse(bundle.tracker.active)
+                # Simulate healthy feedback and reconciled publication, while
+                # the operator has not yet acknowledged the fault pause.
+                bundle.ros1.publish, bundle.state.require_motion = publish, require_motion
+                bundle.state.motion_send_uncertain = bundle.state.motion_blocked = False
+                bundle.sensors.q = [0.] * 20
+                for i in range(6):
+                    executor.tick(self.preview(.1), True, now_mono=start+(i+2)/30,
+                                  operator_grips=(1., 1.))
+                self.assertEqual(len(bundle.ros1.published), count)
+                self.assertEqual(executor.status()['error'], fault['error'])
+                executor.tick(None, False)  # Lost input is not an acknowledgement.
+                executor.tick(None, False, operator_grips=(0., 1.))
+                executor.tick(self.preview(.1), True, operator_grips=(1., 1.))
+                self.assertFalse(executor.status()['resume_ready'])
+                self.assertEqual(len(bundle.ros1.published), count)
+                executor.tick(None, False, operator_grips=(0., 0.))
+                self.assertTrue(executor.status()['resume_ready'])
+                self.assertTrue(executor.status()['faulted'])
+                executor.tick(self.preview(.1), True, now_mono=start+1., operator_grips=(1., 1.))
+                self.assertEqual(len(bundle.ros1.published), count+1)
+                self.assertFalse(executor.status()['resume_required'])
+                # Acknowledgement reacquires from fresh q under the same slew cap.
+                self.assertLessEqual(abs(math.radians(bundle.ros1.published[-1][2]['position'][0])), .3/30+1e-9)
+
+    def test_regrip_never_clears_uncertain_control_or_skips_readiness_checks(self):
+        executor, bundle = self.make()
+        self.baseline(executor)
+        executor.tick(self.preview(), True, operator_grips=(1., 1.))
+        bundle.state.motion_send_uncertain = True
+        executor.tick(self.preview(), True, operator_grips=(1., 1.))
+        count = len(bundle.ros1.published)
+        executor.tick(None, False, operator_grips=(0., 0.))
+        executor.tick(self.preview(), True, operator_grips=(1., 1.))
+        self.assertTrue(bundle.state.motion_send_uncertain)
+        self.assertTrue(executor.status()['faulted'])
+        self.assertFalse(executor.status()['resume_ready'])
+        self.assertEqual(len(bundle.ros1.published), count)
+
+    def test_transport_requires_fresh_tracked_both_grip_release_to_resume(self):
+        executor, bundle = self.make()
+        session = PreviewSession(clock_id='offline-demo', require_chord=False)
+        session.baseline_provider = executor.baseline
+        run_id = session.start('/teleop/command')
+        context = types.SimpleNamespace(get_domain_id=lambda: 42)
+        bus = PreviewBus(types.SimpleNamespace(context=context), session, run_id)
+        bus.executor = executor
+        sequence = [0]
+        def push(grip, *, tracked=True):
+            sequence[0] += 1
+            frame = sample(sequence[0], time.monotonic_ns(), grip=grip)
+            frame['left']['tracked'] = tracked
+            if not tracked:
+                frame['left']['position'] = frame['left']['orientation_xyzw'] = None
+            self.assertTrue(session.receive(frame))
+            session.step()
+            preview, engaged = session.output()
+            bus._tick_executor(preview, engaged)
+        push(1.)
+        count = len(bundle.ros1.published)
+        self.assertEqual(count, 1)
+        push(1., tracked=False)
+        self.assertTrue(executor.status()['faulted'])
+        push(1.)
+        self.assertEqual(len(bundle.ros1.published), count)
+        self.assertIn('请松开双手握把', session.feedback()['reason'])
+        self.assertFalse(session.feedback()['execution']['armed'])
+        push(0., tracked=False)  # An untracked release cannot acknowledge.
+        push(1.)
+        self.assertFalse(executor.status()['resume_ready'])
+        self.assertEqual(len(bundle.ros1.published), count)
+        push(0.)
+        self.assertTrue(executor.status()['resume_ready'])
+        push(1.)
+        self.assertEqual(len(bundle.ros1.published), count+1)
+        self.assertFalse(executor.status()['faulted'])
+
+    def test_stale_target_fault_cannot_be_cleared_by_healthy_input_or_automatic_baseline(self):
         executor, bundle = self.make()
         self.baseline(executor)
         stale = self.preview()
         stale["received_monotonic_ns"] = time.monotonic_ns() - 2_000_000_000
         executor.tick(stale, True)
         self.assertIn("teleop_target_stale", executor.status()["error"])
-        executor.tick(self.preview(), True)
-        self.assertGreaterEqual(executor.status()["published"], 1, "recovers on its own")
+        executor.baseline()
+        executor.tick(self.preview(), True, operator_grips=(1., 1.))
+        self.assertTrue(executor.status()['faulted'])
+        self.assertEqual(executor.status()['published'], 0)
+        executor.tick(None, False, operator_grips=(0., 0.))
+        executor.tick(self.preview(), True, operator_grips=(1., 1.))
+        self.assertEqual(executor.status()['published'], 1)
 
     def test_prepare_holds_the_measured_pose_and_clears_the_fault(self):
         executor, bundle = self.make()
