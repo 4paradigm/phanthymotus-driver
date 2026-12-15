@@ -2,6 +2,7 @@
 import http.client
 import ipaddress
 import json
+import math
 import socket
 import ssl
 import urllib.request
@@ -13,6 +14,41 @@ def positive_id(v):
     if type(v) is not int or not 1 <= v <= 65535:
         raise ValueError("explicit positive channel/rule ID required")
     return v
+
+
+def credentials_from_config(cfg):
+    """One bounded Secret contract for video, ISAPI and TwoWayAudio."""
+    secret = PurePosixPath(cfg.get("credential_file") or "/run/secrets/m20_hikvision.json")
+    if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
+        raise ValueError("mount credential file under /run/secrets")
+    with Path(str(secret)).open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("invalid credential file")
+    try:
+        auth = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("invalid credential file") from None
+    if not isinstance(auth, dict) or any(not isinstance(auth.get(key), str) or not auth[key]
+                                        for key in ("username", "password")):
+        raise ValueError("invalid credential file")
+    return auth["username"], auth["password"]
+
+
+def tls_settings(cfg, *, require_ca=False):
+    host = str(ipaddress.IPv4Address(cfg.get("host", "10.21.31.64")))
+    name = cfg.get("tls_server_name", host)
+    if (not isinstance(name, str) or not name or len(name) > 253
+            or any(c in name for c in "/\\:@?#\r\n")):
+        raise ValueError("invalid TLS server name")
+    ca_file = cfg.get("tls_ca_file")
+    if ca_file:
+        ca = PurePosixPath(ca_file)
+        if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
+            raise ValueError("mount TLS trust certificate under /run/secrets")
+    elif require_ca or name != host:
+        raise ValueError("custom TLS identity requires mounted trust certificate")
+    return name, str(ca_file) if ca_file else None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -51,7 +87,12 @@ class Client:
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def request_response(self, path, method="GET", data=None, *, max_bytes=1024*1024):
+    def credentials(self):
+        return credentials_from_config(self.cfg)
+
+    def request_response(self, path, method="GET", data=None, *, max_bytes=1024*1024, timeout=3):
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 3:
+            raise ValueError("invalid request timeout")
         if not path.startswith("/ISAPI/") or not 1 <= max_bytes <= 16*1024*1024:
             raise ValueError("invalid request")
         host = str(ipaddress.IPv4Address(self.cfg["host"]))
@@ -65,30 +106,14 @@ class Client:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("invalid device service port")
 
-        secret = PurePosixPath(self.cfg["credential_file"])
-        if not secret.is_absolute() or secret.parent != PurePosixPath("/run/secrets"):
-            raise ValueError("mount credential file under /run/secrets")
-        auth = json.loads(Path(str(secret)).read_text())
-        if not isinstance(auth, dict) or not isinstance(auth.get("username"), str) or not isinstance(auth.get("password"), str):
-            raise ValueError("invalid credential file")
+        username, password = self.credentials()
 
         handlers = [urllib.request.ProxyHandler({}), NoRedirect()]
         headers = {}
         request_host = host
         if scheme == "https":
-            tls_name = self.cfg.get("tls_server_name", host)
-            if not isinstance(tls_name, str) or not tls_name or len(tls_name) > 253 or any(c in tls_name for c in "/\\\\:@?#"):
-                raise ValueError("invalid TLS server name")
-            ca_file = self.cfg.get("tls_ca_file")
-            if ca_file:
-                ca = PurePosixPath(ca_file)
-                if not ca.is_absolute() or ca.parent != PurePosixPath("/run/secrets"):
-                    raise ValueError("mount TLS trust certificate under /run/secrets")
-                context = ssl.create_default_context(cafile=str(ca))
-            else:
-                if tls_name != host:
-                    raise ValueError("custom TLS identity requires mounted trust certificate")
-                context = ssl.create_default_context()
+            tls_name, ca_file = tls_settings(self.cfg)
+            context = ssl.create_default_context(cafile=ca_file)
             handlers.append(DeviceHTTPSHandler(host, context))
             request_host = tls_name
             if tls_name != host:
@@ -99,20 +124,20 @@ class Client:
         authority = request_host if port == default_port else f"{request_host}:{port}"
         base = f"{scheme}://{authority}"
         mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        mgr.add_password(None, base, auth["username"], auth["password"])
+        mgr.add_password(None, base, username, password)
         handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
         opener = urllib.request.build_opener(*handlers)
         if data is not None:
             headers["Content-Type"] = "application/xml"
         req = urllib.request.Request(base+path, data=data, method=method, headers=headers)
-        with opener.open(req, timeout=3) as response:
+        with opener.open(req, timeout=timeout) as response:
             raw = response.read(max_bytes+1)
             if len(raw) > max_bytes:
                 raise ValueError("response too large")
             return response.headers.get("Content-Type", ""), raw
 
-    def request(self, path, method="GET", data=None, *, max_bytes=1024*1024):
-        return self.request_response(path, method, data, max_bytes=max_bytes)[1]
+    def request(self, path, method="GET", data=None, *, max_bytes=1024*1024, timeout=3):
+        return self.request_response(path, method, data, max_bytes=max_bytes, timeout=timeout)[1]
 
 
 def parse_xml(raw, expected):

@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT, _bytes
-from modbus_device import L20LiteConnection, SPEED_RATIOS, _named
+from modbus_device import SPEED_RATIOS, _named, joint_speeds
 
 
 ACTIONS = ("ok_gesture", "thumb_up_gesture", "v_sign_gesture", "number", "grasp", "custom_grasp")
@@ -49,8 +49,9 @@ class GesturePlugin:
         self.config = config
         self._lock = threading.RLock()
         self._bindings: dict[str, str] = {}
-        self._connections: dict[str, L20LiteConnection] = {}
+        self._connections: dict = {}
         self._active: dict | None = None
+        hand.register_motion_peer(self)
         self._stop = threading.Event()
         self._delivery_failed = False
         self._last_result: dict | None = None
@@ -147,7 +148,7 @@ class GesturePlugin:
                 connection.close()
                 connection = None
             if connection is None:
-                connection = L20LiteConnection({**self.hand.config, "side": side, "serial_port": port})
+                connection = self.hand.open_connection(side, port)
                 self._connections[instance_id] = connection
             return connection
 
@@ -165,12 +166,7 @@ class GesturePlugin:
         return min(255, round(base * SPEED_RATIOS[ratio]))
 
     def _joint_speeds(self, base):
-        speeds = [base] * JOINT_COUNT
-        if self.thumb_speed_scaling:
-            speeds[0] = max(1, round(base * 29.11 / 63.11))
-            speeds[1] = max(1, round(base * 29.11 / 63.21))
-            speeds[9] = max(1, round(base * 29.11 / 50.90))
-        return speeds
+        return joint_speeds(base, thumb_scaling=self.thumb_speed_scaling)
 
     def _prepare(self, args, action):
         if args.get("confirm_motion") is not True:
@@ -371,7 +367,16 @@ class GesturePlugin:
                     raise
                 time.sleep(0.5)
 
+    def is_moving(self) -> bool:
+        return self._active is not None
+
     def dispatch(self, action, args):
+        with self.hand.command_lock:
+            if action in ACTIONS and self.hand.is_moving():
+                raise RuntimeError("another hand/gesture motion is active")
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         instance_id = args.get("instance_id") or ""
         if action == "config":
             side = args.get("bound_side")
@@ -408,6 +413,7 @@ class GesturePlugin:
         if action not in ACTIONS:
             return None
         options = self._prepare(args, action)  # Validate before opening serial.
+        self.hand.preempt_streams(f"hand_gesture.{action}")
         side = self._bindings.get(instance_id)
         found = self.hand._discover()
         if side is None:
