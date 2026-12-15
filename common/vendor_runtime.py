@@ -408,6 +408,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
+    config: dict | None = None,
 ) -> None:
     # Every driver routed through this helper gets the atomic line writer, so a
     # noisy plugin cannot tear a Docker log record. Idempotent if main.py already
@@ -417,7 +418,7 @@ def run_driver(
         logsafe.install()
     except ImportError:
         pass
-    config = load_config(driver_file)
+    config = load_config(driver_file) if config is None else config
     namespace = resolve_namespace(config)
     interface = configure_cyclonedds(config)
     ros_cfg = config.get("ros", {})
@@ -431,15 +432,23 @@ def run_driver(
     ros2.start_spin()
     bundle = DriverBundle(build_plugins(config, namespace, ros2))
     bundle.start_all()
-    server = ThreadingHTTPServer((listen_host, port), make_handler(lambda: bundle, server_name, driver_id))
-    stopping = threading.Event()
+    stopping = threading.Lock()
 
-    def shutdown(signum, _frame):
-        if stopping.is_set():
+    def active_bundle():
+        if stopping.locked():
+            raise RuntimeError("Driver is stopping")
+        return bundle
+
+    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+
+    def shutdown(signum=None, _frame=None):
+        # One-shot gate. A second signal can interrupt the first handler on the main thread.
+        if not stopping.acquire(blocking=False):
             return
-        stopping.set()
-        print(f"[bundle] signal {signum}; stopping", flush=True)
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        bundle.stop_all()
+        if signum is not None:
+            print(f"[bundle] signal {signum}; stopping", flush=True)
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -448,5 +457,5 @@ def run_driver(
         start_registration(port, config, driver_id)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        shutdown()
         ros2.shutdown()

@@ -243,6 +243,28 @@ class LynxM20ContractTests(unittest.TestCase):
         finally:
             self.stop_stream_nodes(nodes)
 
+    def test_signal_stops_velocity_before_http_poll_returns(self):
+        from common import vendor_runtime as runtime
+
+        nodes = self.make_stream_nodes()
+        self.addCleanup(self.stop_stream_nodes, nodes)
+        handlers, server = {}, Mock()
+
+        def serve():
+            nodes.set_native_velocity(21, {"X": 0.2}, duration=0)
+            handlers[runtime.signal.SIGTERM](runtime.signal.SIGTERM, None)
+            handlers[runtime.signal.SIGINT](runtime.signal.SIGINT, None)
+            self.assertIsNone(nodes._motion_command)
+            time.sleep(0.12)  # Hold the HTTP loop open for two refresh intervals.
+            self.assertEqual([0.2, 0, 0, 0], [v["X"] for _, v in nodes.native.velocity_calls])
+
+        server.serve_forever.side_effect = serve
+        with (patch.multiple(runtime, configure_cyclonedds=Mock(), DualDomainROS2=Mock(),
+                             ThreadingHTTPServer=Mock(return_value=server), start_registration=Mock()),
+              patch.object(runtime.signal, "signal", handlers.__setitem__), patch("common.logsafe.install")):
+            runtime.run_driver(__file__, "test", "test", lambda *_: [m20.M20MotionPlugin(nodes)],
+                               config={"mcp_port": 9000})
+
     def test_switching_transport_stops_old_stream_before_new_command(self):
         nodes = self.make_stream_nodes()
         try:

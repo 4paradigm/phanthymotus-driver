@@ -50,8 +50,22 @@ class DriverLifecycleTests(unittest.TestCase):
             vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin])
         self.assertEqual([c[0] for c in events.mock_calls], [
             "ros", "ros().start_spin", "plugin.start", "bind", "register", "bind().serve_forever",
-            "bind().shutdown", "plugin.stop", "ros().shutdown",
+            "plugin.stop", "bind().shutdown", "ros().shutdown",
         ])
+
+    def test_isolated_driver_skips_core_executor_and_cleans_up_on_server_error(self):
+        events = Mock()
+        config = {"mcp_port": 9000, "ros": {"core_domain_id": None}}
+        events.server.return_value.serve_forever.side_effect = OSError
+        with (patch.multiple(vendor_runtime, load_config=Mock(side_effect=AssertionError),
+                             configure_cyclonedds=Mock(), DualDomainROS2=events.ros,
+                             ThreadingHTTPServer=events.server, start_registration=events.register),
+              patch.object(vendor_runtime.signal, "signal"), patch("common.logsafe.install"),
+              self.assertRaises(OSError)):
+            vendor_runtime.run_driver(__file__, "driver", "server", lambda *_: [events.plugin], config=config)
+        events.ros.assert_called_once_with(0, None)
+        events.plugin.stop.assert_called_once()
+        events.ros.return_value.shutdown.assert_called_once()
 
     def test_shutdown_joins_threads_after_both_contexts(self):
         events = Mock()
