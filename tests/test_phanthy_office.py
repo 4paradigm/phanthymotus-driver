@@ -768,8 +768,17 @@ def edge(monkeypatch):
         launched.append(_FakeContext(headless, state["landing"]))
         return launched[-1]
 
-    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(launch_persistent_context=launch),
-                               stop=lambda: None)
+    connected = []
+
+    def connect(url):
+        browser = types.SimpleNamespace(contexts=[_FakeContext(False, state["landing"])],
+                                        close=lambda: None)
+        connected.append((url, browser))
+        return browser
+
+    state["connected"] = connected
+    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(
+        launch_persistent_context=launch, connect_over_cdp=connect), stop=lambda: None)
     api = types.ModuleType("playwright.sync_api")
     api.sync_playwright = lambda: types.SimpleNamespace(start=lambda: pw)
     api.TimeoutError = TimeoutError
@@ -930,25 +939,23 @@ def test_every_automation_launch_replays_the_saved_login(edge, tmp_path):
     assert any("localStorage" in (script or "") for script in launched[0].scripts)
 
 
-def test_re_detecting_keeps_the_login_before_reopening_the_window(monkeypatch):
-    events = []
+def test_re_detecting_leaves_an_open_login_window_alone(monkeypatch):
+    opened = []
     monkeypatch.setattr(worker, "login_window_open", lambda _profile: True)
-    monkeypatch.setattr(worker, "capture_login_state",
-                        lambda _profile: events.append("capture") or True)
-    monkeypatch.setattr(worker, "close_profile_edge", lambda _profile: events.append("close"))
-    monkeypatch.setattr(worker, "open_for_login", lambda _profile, url: events.append("open"))
+    monkeypatch.setattr(worker, "open_for_login", lambda _profile, url: opened.append(url))
     assert worker.Worker().run({"action": "login", "page_url": CONFIG["page_url"]}) == {"ok": True}
-    assert events == ["capture", "close", "open"]
+    assert opened == [], "re-detecting must not replace the operator's open window"
 
 
-def test_a_job_captures_the_login_before_taking_the_profile(edge, tmp_path, monkeypatch):
-    events = []
+def test_a_job_reuses_the_open_login_window_instead_of_closing_it(edge, tmp_path, monkeypatch):
+    launched, state = edge
+    (tmp_path / "DevToolsActivePort").write_text("9222\n")
     monkeypatch.setattr(visitor_site, "login_window_open", lambda _profile: True)
-    monkeypatch.setattr(visitor_site, "capture_login_state",
-                        lambda _profile: events.append("capture") or True)
-    monkeypatch.setattr(visitor_site, "close_profile_edge", lambda _profile: events.append("close"))
+    monkeypatch.setattr(visitor_site, "close_profile_edge",
+                        lambda _profile: pytest.fail("must not close the operator's window"))
     visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)._browser()
-    assert events == ["capture", "close"]
+    assert [url for url, _ in state["connected"]] == ["http://127.0.0.1:9222"]
+    assert launched == [], "the open window is reused, not replaced"
 
 
 def test_the_documented_login_snapshot_path_is_the_real_one(tmp_path):
@@ -999,3 +1006,10 @@ def test_a_login_captured_while_the_window_is_open_is_replayed_later(edge, monke
     assert captured, "a login window that ends with the task must be snapshotted"
     visitor_site.VisitorSite(CONFIG["page_url"], profile)._browser()
     assert launched[-1].cookies[0]["name"] == "token"
+
+
+def test_the_login_window_is_its_own_persistent_kiosk_print_task():
+    install = (DRIVER / "windows" / "install.ps1").read_text(encoding="ascii")
+    assert "Visitor Login Window" in install and "login_window.ps1" in install
+    window = (DRIVER / "windows" / "login_window.ps1").read_text(encoding="ascii")
+    assert "--kiosk-printing" in window and "--remote-debugging-port=0" in window

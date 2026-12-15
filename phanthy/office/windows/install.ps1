@@ -16,6 +16,14 @@ if (!(New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole(
     throw 'VISITOR_NOT_ADMIN'
 }
 
+# An upgrade replaces the login window's script and launch flags, so stop the
+# old window; the next open starts the new one.
+Stop-ScheduledTask -TaskName 'Visitor Login Window' -ErrorAction SilentlyContinue | Out-Null
+$edgeProfile = Join-Path $app 'data\edge-profile'
+Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($edgeProfile, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 foreach ($line in Get-Content -LiteralPath (Join-Path $upload 'deps.txt')) {
     if (!$line.Trim() -or $line.StartsWith('#')) { continue }
     $name, $sha = ($line -split '\s+')[0, 1]
@@ -79,7 +87,7 @@ if (Test-Path -LiteralPath $stateFile) {
     if ($LASTEXITCODE) { throw "VISITOR_STATE_ACL_FAILED $LASTEXITCODE" }
 }
 
-foreach ($name in @('worker.py', 'visitor_site.py', 'run_job.ps1')) {
+foreach ($name in @('worker.py', 'visitor_site.py', 'run_job.ps1', 'login_window.ps1')) {
     Copy-Item -LiteralPath (Join-Path $upload $name) -Destination $app -Force
 }
 
@@ -102,6 +110,16 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhen
     -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName 'Visitor Badge Worker' -Action $action -Principal $principal `
     -Settings $settings -Force | Out-Null
+
+# The login window runs in its own task so it outlives the worker. Closing it
+# after every job is exactly what made the operator retype the username and
+# password: the page, and the fields already typed into it, were thrown away.
+$loginAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument "-NoProfile -WindowStyle Hidden -File `"$(Join-Path $app 'login_window.ps1')`" -DataDir `"$(Join-Path $app 'data')`""
+$loginSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'Visitor Login Window' -Action $loginAction -Principal $principal `
+    -Settings $loginSettings -Force | Out-Null
 
 Remove-Item -LiteralPath $upload -Recurse -Force
 # Written last: the robot reinstalls whenever this does not match its own version.

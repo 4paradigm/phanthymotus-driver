@@ -429,19 +429,39 @@ def login_window_open(profile_dir: Path) -> bool:
 
 
 def open_for_login(profile_dir: Path, url: str) -> None:
-    """Open a plain Edge window on the dedicated profile for the operator to log in.
+    """Open the dedicated Edge window from its own scheduled task.
 
-    Left alone if one is already open, so a repeated request does not close a
-    login in progress.
+    The task keeps Edge alive after the worker exits, so the operator's page
+    (and the username/password typed into it) survives between jobs instead of
+    being thrown away and re-entered. A front desk that has not been upgraded
+    yet falls back to starting Edge directly from here.
     """
     if login_window_open(profile_dir):
         return
+    request = profile_dir.parent / "login_window.json"
+    request.parent.mkdir(parents=True, exist_ok=True)
+    request.write_text(json.dumps({"profile": str(profile_dir), "url": url or "about:blank"},
+                                  ensure_ascii=False), encoding="utf-8")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    started = subprocess.run(["schtasks.exe", "/run", "/tn", "Visitor Login Window"],
+                             capture_output=True, check=False, creationflags=flags)
+    if started.returncode == 0:
+        return
+    # Not upgraded yet, or the task is unavailable: start it in this process.
     # A DevTools port, so the tabs open in it can be listed (open_pages). Port 0
     # lets Edge pick a free one and write it to DevToolsActivePort; it listens
     # on 127.0.0.1 only.
     subprocess.Popen(["cmd.exe", "/c", "start", "", "msedge", f"--user-data-dir={profile_dir}",
-                      "--no-first-run", "--remote-debugging-port=0", url or "about:blank"],
-                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                      "--no-first-run", "--disable-session-crashed-bubble", "--kiosk-printing",
+                      "--remote-debugging-port=0", url or "about:blank"], creationflags=flags)
+
+
+def devtools_port(profile_dir: Path) -> int:
+    """The DevTools port Edge wrote for this profile, or 0 when it is not open."""
+    try:
+        return int((profile_dir / "DevToolsActivePort").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
 
 
 def _offerable(url: str) -> bool:
@@ -505,55 +525,68 @@ class VisitorSite:
         self.query_url = f"{parts.scheme}://{parts.netloc}{QUERY_PATH}"
         self.profile_dir = profile_dir
         self._pw = self._context = self._page = None
+        self._cdp = None           # CDP connection to the operator's window, if attached
+        self._attached = False
         self._headless = True
         self._headers: dict[str, str] | None = None
 
     # ── Browser ──────────────────────────────────────────────────────────────
 
     def _browser(self, headless: bool = True):
-        """The automation Edge: headless to read, on the desktop only to print.
+        """The automation Edge: reuse the operator's window, else start one.
 
-        Reading must not show a window. When the site is not logged in, a
-        visible window would open on the login page and be closed a moment
-        later for the plain login window (`open_for_login`) — the front desk
-        saw the login page open, vanish and open again. Printing needs a real
-        window: kiosk printing does nothing headless.
+        While the operator's dedicated window is open, drive it over CDP instead
+        of closing it: the page (and the username/password typed into it) must
+        survive, so an expired session only asks for the verification code.
+        Otherwise a headless context reads, and printing opens a real window —
+        kiosk printing does nothing headless.
         """
         switched_own_context = False
-        if self._context is not None and self._headless != headless:
+        if self._context is not None and not self._attached and self._headless != headless:
             self._close_context()
             switched_own_context = True
         if self._page is not None and not self._page.is_closed():
             return self._page
         if self._context is None:
             from playwright.sync_api import sync_playwright
-            if not switched_own_context:
-                if login_window_open(self.profile_dir):
-                    with timings.phase("capture_login"):
-                        capture_login_state(self.profile_dir)
-                close_profile_edge(self.profile_dir)
             if self._pw is None:
                 with timings.phase("playwright"):
                     self._pw = sync_playwright().start()
-            try:
-                with timings.phase("launch_headless" if headless else "launch_window"):
-                    self._context = self._pw.chromium.launch_persistent_context(
-                        str(self.profile_dir), channel="msedge", headless=headless, accept_downloads=False,
-                        args=["--no-first-run", "--disable-session-crashed-bubble", "--kiosk-printing"])
-            except Exception as exc:
+            port = devtools_port(self.profile_dir)
+            if port and login_window_open(self.profile_dir):
+                # Reuse the operator's window instead of closing it and starting
+                # a new one. That page, and the username/password already typed
+                # into it, is what has to survive until the next sign-in.
+                with timings.phase("attach_login"):
+                    self._cdp = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                contexts = self._cdp.contexts
+                if contexts:
+                    self._context, self._headless, self._attached = contexts[0], False, True
+                else:
+                    self._cdp.close()
+                    self._cdp = None
+            if self._context is None:
                 if not switched_own_context:
-                    raise SiteError("edge_start_failed", f"无法启动专用 Edge：{exc}") from exc
-                close_profile_edge(self.profile_dir)
+                    close_profile_edge(self.profile_dir)
                 try:
                     with timings.phase("launch_headless" if headless else "launch_window"):
                         self._context = self._pw.chromium.launch_persistent_context(
                             str(self.profile_dir), channel="msedge", headless=headless, accept_downloads=False,
                             args=["--no-first-run", "--disable-session-crashed-bubble", "--kiosk-printing"])
-                except Exception as retry_exc:
-                    raise SiteError("edge_start_failed", f"无法启动专用 Edge：{retry_exc}") from retry_exc
-            self._headless = headless
-            self._context.add_init_script(script=_PRINT_READY_JS)
-            self._restore_login_state()
+                except Exception as exc:
+                    if not switched_own_context:
+                        raise SiteError("edge_start_failed", f"无法启动专用 Edge：{exc}") from exc
+                    close_profile_edge(self.profile_dir)
+                    try:
+                        with timings.phase("launch_headless" if headless else "launch_window"):
+                            self._context = self._pw.chromium.launch_persistent_context(
+                                str(self.profile_dir), channel="msedge", headless=headless, accept_downloads=False,
+                                args=["--no-first-run", "--disable-session-crashed-bubble", "--kiosk-printing"])
+                    except Exception as retry_exc:
+                        raise SiteError("edge_start_failed", f"无法启动专用 Edge：{retry_exc}") from retry_exc
+                self._headless = headless
+                self._context.add_init_script(script=_PRINT_READY_JS)
+                self._restore_login_state()
         self._page = next((p for p in self._context.pages if not p.is_closed()), None) or self._context.new_page()
         return self._page
 
@@ -583,11 +616,14 @@ class VisitorSite:
 
     def _close_context(self) -> None:
         try:
-            if self._context is not None:
+            if self._attached and self._cdp is not None:
+                self._cdp.close()   # disconnect; leave the operator's Edge open
+            elif self._context is not None:
                 self._context.close()
         except Exception:
             pass
-        self._context = self._page = None
+        self._context = self._page = self._cdp = None
+        self._attached = False
         self._headers = None
 
     def close(self) -> None:
@@ -608,6 +644,9 @@ class VisitorSite:
         """Open the list page and capture the headers of its own visit query."""
         from playwright.sync_api import TimeoutError as Timeout
 
+        # Never navigate away from the operator's login page: the typed
+        # username/password has to survive until they finish signing in.
+        self._check_login(page)
         captured = []
         observe = lambda r: captured.append(r) if QUERY_PATH in r.url and r.method == "POST" else None
         page.on("request", observe)

@@ -22,8 +22,7 @@ from datetime import date
 from pathlib import Path
 
 from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, STATUSES, SiteError, Visit, VisitorSite,
-                          capture_login_state, close_profile_edge, login_window_open, open_for_login,
-                          timings)
+                          capture_login_state, login_window_open, open_for_login, timings)
 
 
 BASE = Path(__file__).resolve().parent
@@ -98,16 +97,13 @@ class Worker:
         today = date.today().isoformat()
         if action == "login":
             if self._site is not None:
-                # Wait until the automation Edge has fully exited: a window
-                # opened while it is still shutting down is handed to it and
-                # closes with it a moment later.
+                # Release the automation connection; the operator's window is a
+                # separate browser and stays open.
                 self.close()
-            # Re-detecting used to close a window the operator had just logged
-            # in on. Keep that login before the fresh window replaces it.
-            if login_window_open(PROFILE):
-                capture_login_state(PROFILE)
-            close_profile_edge(PROFILE)
-            open_for_login(PROFILE, page_url)
+            # Never restart a window that is already open: the operator may be
+            # mid-sign-in, and the fields they typed must not be thrown away.
+            if not login_window_open(PROFILE):
+                open_for_login(PROFILE, page_url)
             return {"ok": True}
         if action == "list":
             wanted = str(job.get("status") or NOT_ADMITTED).strip() or NOT_ADMITTED

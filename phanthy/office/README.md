@@ -13,7 +13,9 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 卡片设置里选了打印机，就在打印前把它设成 Windows 默认打印机。Edge 本来会沿用上次打印用过的打印机，
 所以安装时会给 Edge 设 `PrintPreviewUseSystemDefaultPrinter` 策略，让它跟随系统默认打印机。
 
-查询访客用的是无界面的 Edge，只有真正打印时才会在桌面上打开窗口。
+访客系统用一个常驻的专用 Edge 窗口：登录、查询、打印都复用它，任务结束也不再关掉。这样访客系统掉登录时，
+页面里已经填好的账号密码还在，只需要补验证码；这个窗口由单独的「Visitor Login Window」计划任务拉起，
+不会随 worker 退出被带走。
 
 ## 卡片
 
