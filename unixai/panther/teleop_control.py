@@ -376,27 +376,27 @@ class TeleopControlPlugin:
         config_props = {
             "mode": {
                 "type": "string",
-                "title": "运行模式",
+                "title": "Operating mode",
                 "enum": ["live", "shadow"],
                 "default": self._mode,
-                "description": "shadow 仅预览。live 可遥操、录制和回放。切换前先停止遥操。",
+                "description": "Shadow only previews motion. Live enables teleoperation, recording and playback. Stop teleoperation before switching modes.",
                 "scope": "instance",
             },
             "position_scale": {
                 "type": "number",
-                "title": "位移缩放比例",
+                "title": "Position scale",
                 "minimum": 0.1,
                 "maximum": 1.0,
                 "default": self._position_scale,
-                "description": "手柄相对位移到机械臂末端的缩放系数 [0.1, 1.0]",
+                "description": "Scale relative controller movement to gripper displacement [0.1, 1.0]",
                 "scope": "instance",
                 "advanced": True,
             },
             "enable_gripper": {
                 "type": "boolean",
-                "title": "联动夹爪",
+                "title": "Enable grippers",
                 "default": self._enable_gripper,
-                "description": "启用左右手柄扳机 (trigger) 控制 Panther 左右夹爪",
+                "description": "Use the left and right PICO triggers to control the corresponding Panther grippers",
                 "scope": "instance",
                 "advanced": True,
             },
@@ -406,28 +406,28 @@ class TeleopControlPlugin:
             "config": {"params": []},
             "start": {"params": ["input_topic"]},
             "stop": {"params": []},
-            "record_start": {"params": [], "description": "开始录制已标定的 live 遥操"},
-            "record_stop": {"params": [], "description": "结束录制并保存轨迹"},
-            "recordings": {"params": [], "description": "查看已保存的轨迹", "readOnly": True},
+            "record_start": {"params": [], "description": "Start recording a calibrated live session"},
+            "record_stop": {"params": [], "description": "Finish recording and save the trajectory"},
+            "recordings": {"params": [], "description": "List saved trajectories", "readOnly": True},
             "inspect": {"params": ["filename"], "required": ["filename"],
-                        "description": "检查轨迹并预览关节位置", "readOnly": True},
+                        "description": "Inspect the trajectory and preview joint positions", "readOnly": True},
             "start_difference": {"params": ["filename"], "required": ["filename"],
-                                 "description": "查看双臂当前位置和轨迹起点的差值", "readOnly": True},
+                                 "description": "Compare current arm positions with the recorded start pose", "readOnly": True},
             "play": {"params": ["filename", "confirm"], "required": ["filename", "confirm"],
-                     "description": "回放会移动真实双臂。仅在操作员确认本次回放后传入 confirm=true。"},
+                     "description": "Playback moves both physical arms. Set confirm=true only after operator approval for this run."},
             "action_status": {"params": ["action_id"], "required": ["action_id"],
-                              "description": "查询回放进度和结果", "readOnly": True},
+                              "description": "Check playback progress and result", "readOnly": True},
         }
         return {
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
             "description": (
-                "Panther PICO 双臂遥操：在画布连接 teleop_device → teleop_control。"
-                "先连接已配对的 PICO 头显，再启动项目。双臂自然下垂，松开双握把长按 X+A 一秒标定基准；"
-                "松键后按住双 Grip 握把接通双臂实时跟随，扳机控制左右夹爪；"
-                "松开任一 Grip 暂停；松握后长按 Y+B 一秒清除基准并交还控制权。"
-                "live 模式可录制和回放。回放前先结束录制并交还遥操控制权。"
+                "Panther PICO dual-arm teleoperation. Connect teleop_device to teleop_control in Canvas. "
+                "Connect the paired headset before starting the project. Lower both arms, release both grips and hold X+A for one second to calibrate. "
+                "Release the buttons and squeeze both grips to follow the controllers. The triggers control the grippers. "
+                "Release either grip to pause. Release both grips and hold Y+B for one second to reset calibration and return control. "
+                "Recording and playback require live mode. Finish recording and release teleoperation control before playback."
             ),
             "configSchema": {
                 "type": "object",
@@ -443,14 +443,14 @@ class TeleopControlPlugin:
                         "enum": list(actions),
                     },
                     "input_topic": {"type": "string"},
-                    "filename": {"type": "string", "description": "从录制列表复制完整文件名"},
+                    "filename": {"type": "string", "description": "Copy the full filename from the recordings list"},
                     "confirm": {
                         "type": "boolean", "default": False, "enum": [False, True],
-                        "oneOf": [{"const": False, "title": "不回放"},
-                                  {"const": True, "title": "已确认，执行真机回放"}],
-                        "description": "请核对轨迹文件，确认双臂和夹爪的活动范围内无人且无障碍物。",
+                        "oneOf": [{"const": False, "title": "Do not play"},
+                                  {"const": True, "title": "Confirm playback on the robot"}],
+                        "description": "Verify the trajectory file and clear people and obstacles from both arm and gripper paths.",
                     },
-                    "action_id": {"type": "string", "description": "回放返回的 action_id"},
+                    "action_id": {"type": "string", "description": "The action_id returned by playback"},
                 },
                 "x-is-dangerous": True,
                 "x-completion": {"actions": ["play"], "timeout": 750},
@@ -849,7 +849,7 @@ class TeleopControlPlugin:
                     **self.info(),
                     "state": "error",
                     "reason": "input_topic_required",
-                    "error": "没有有效输入 topic，请连接 teleop_device → teleop_control",
+                    "error": "No valid input topic. Connect teleop_device to teleop_control",
                 }
             binding_from_topic(input_topic)
             source = _read_pico_source()
@@ -857,7 +857,7 @@ class TeleopControlPlugin:
                 return {
                     "state": "error",
                     "code": "pico_headset_not_connected",
-                    "error": "请先在已配对的 PICO 头显上打开 App 并连接，再启动项目",
+                    "error": "Open the app on the paired PICO headset and connect before starting the project",
                 }
             if args.get("instance_id"):
                 self.instance_id = str(args["instance_id"])
@@ -1285,13 +1285,13 @@ class TeleopControlPlugin:
                 else max(0.0, (self._clock() - int(self._latest["received_monotonic_ns"])) / 1e6)
             )
             if self._binding is None:
-                state, hint = "waiting_binding", "请连接 teleop_device → teleop_control 并启动项目"
+                state, hint = "waiting_binding", "Connect teleop_device to teleop_control and start the project"
             elif self._stop_event.is_set():
-                state, hint = "stopped", "请从 Canvas 启动项目"
+                state, hint = "stopped", "Start the project in Canvas"
             elif age_ms is None:
-                state, hint = "waiting_input", "已绑定，等待 teleop_device 新输入"
+                state, hint = "waiting_input", "Connected. Waiting for new teleop_device input"
             elif age_ms > (MAX_INPUT_AGE_NS / 1e6):
-                state, hint = "input_stale", "输入超时 (>300 ms)，已自动暂停"
+                state, hint = "input_stale", "Input timeout (>300 ms). Automatically paused"
             else:
                 state, hint = "fresh", ""
             return {
@@ -1313,10 +1313,10 @@ class TeleopControlPlugin:
                 else "teleop_device"
             )
             status_text = (
-                f"Panther 遥操：{self._state} | 输入：{in_status['state']} | "
-                f"模式：{self._mode} | 下发帧：{self._applied_sequence} | "
-                f"误差(m)：L={self._last_ik_err_m['left']:.3f} R={self._last_ik_err_m['right']:.3f} | "
-                f"提示：{self._reason or in_status['hint'] or '正常跟随中'}"
+                f"Panther teleop: {self._state} / Input: {in_status['state']} | "
+                f"Mode: {self._mode} / Commands: {self._applied_sequence} | "
+                f"Error (m): L={self._last_ik_err_m['left']:.3f} R={self._last_ik_err_m['right']:.3f} | "
+                f"Hint: {self._reason or in_status['hint'] or 'Following'}"
             )
             return {
                 "schema": FEEDBACK_SCHEMA,

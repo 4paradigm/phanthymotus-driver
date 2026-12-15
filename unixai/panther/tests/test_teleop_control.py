@@ -573,7 +573,13 @@ class TestPantherTeleopTrajectory(unittest.TestCase):
         self.assertEqual(spec["kind"], "skill-authoring")
         ui = bundle.dispatch("panther_teaching", {"action": "ui"})
         self.assertEqual(ui["protocol"], spec["protocol"])
-        self.assertIn("试运行", ui["html"])
+        self.assertIn("Start trial", ui["html"])
+        self.assertIn('lang="en"', ui["html"])
+        labels = tools["panther_teaching"]["inputSchema"]["properties"]["action"]["oneOf"]
+        titles = {item["const"]: item["title"] for item in labels}
+        self.assertEqual([titles[key] for key in ("ui", "preview", "run")],
+                         ["Record skill", "Preview skill", "Run skill"])
+        self.assertNotRegex(json.dumps([tools, ui], ensure_ascii=False), r"[\u3400-\u9fff]")
         self.assertFalse(bundle.dispatch("panther_teaching", {"action": "check"})["ready"])
         self.assertEqual(device.prepared_live, [])
 
